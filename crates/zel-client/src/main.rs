@@ -16,7 +16,7 @@ use std::io;
 use std::path::Path;
 use std::sync::Arc;
 use zel_client::{execute_cli_with_exec, normalize_canonical_path, perform_exec_request};
-use zel_vfs::{LocalFileSystem, PathFragment};
+use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 fn maybe_dispatch_embedded_tool() {
     let mut raw_args = std::env::args_os();
@@ -68,9 +68,20 @@ fn main() {
 
     let mut stdout = io::stdout();
     let mut stderr = io::stderr();
+    let proc_env = zel_client::BazeliskEnv::from_process_env();
+    let is_host_fs = proc_env
+        .current_exe
+        .as_ref()
+        .is_some_and(|exe| fs.exists(exe, true));
+    let env = if is_host_fs {
+        proc_env
+    } else {
+        zel_client::BazeliskEnv::default()
+    };
+
     let mut pending = None;
     let mut exit_code =
-        execute_cli_with_exec(&args, &cwd, fs, &mut stdout, &mut stderr, &mut pending);
+        execute_cli_with_exec(&args, &cwd, fs, &env, &mut stdout, &mut stderr, &mut pending);
     if exit_code == 0 {
         if let Some(p) = pending {
             use std::io::Write;

@@ -73,8 +73,8 @@ pub fn release_name() -> String {
 }
 
 /// Returns `"bazel"` when invoked under a `bazel*` binary name or with `BAZEL_EMBED_LABEL` /
-/// `BAZELISK_SKIP_WRAPPER` set (for seamless Bazelisk & `bazel.sh` compatibility), and `"zel"`
-/// otherwise.
+/// external `BAZELISK_SKIP_WRAPPER` set (for seamless Bazelisk & `bazel.sh` compatibility), and
+/// `"zel"` otherwise.
 pub fn version_product_prefix() -> &'static str {
     if let Ok(explicit) = std::env::var("ZEL_PRODUCT_PREFIX") {
         if explicit == "bazel" {
@@ -5123,6 +5123,10 @@ pub fn write_server_status_files(
         &server_dir.get_relative_str("server.pid.txt"),
         &to_latin1(&pid.to_string()),
     )?;
+    fs.write_file(
+        &server_dir.get_relative_str("build_label.txt"),
+        build_label().as_bytes(),
+    )?;
 
     let info = ServerInfo {
         pid,
@@ -5143,6 +5147,7 @@ pub fn cleanup_server_status_files(fs: &dyn FileSystem, server_dir: &PathFragmen
         "request_cookie",
         "response_cookie",
         "server.pid.txt",
+        "build_label.txt",
         "server_info.rawproto",
     ] {
         let _ = fs.delete(&server_dir.get_relative_str(name));

@@ -20,7 +20,9 @@ pub mod bazelisk;
 pub mod daemon_client;
 
 pub use bazelisk::{
-    plan_invocation, BazeliskEnv, LauncherAction, ResolvedVersionSpec, VersionSource,
+    escape_bazelisk_source_name, plan_invocation, populate_bazelisk_cache_entry,
+    resolve_version_binary, resolve_version_spec, BazeliskEnv, LauncherAction, ResolvedVersionSpec,
+    VersionSource,
 };
 
 use std::io::{self, BufReader, BufWriter, Write};
@@ -209,6 +211,23 @@ pub fn read_existing_server_info(
     ServerInfo::decode(&bytes).ok()
 }
 
+/// Reads `$OUTPUT_BASE/server/build_label.txt` if present.
+pub fn read_existing_server_build_label(
+    fs: &dyn FileSystem,
+    output_base: &PathFragment,
+) -> Option<String> {
+    let label_path = output_base
+        .get_relative_str("server")
+        .get_relative_str("build_label.txt");
+    let bytes = fs.read_file(&label_path).ok()?;
+    let label = String::from_utf8_lossy(&bytes).trim().to_string();
+    if label.is_empty() {
+        None
+    } else {
+        Some(label)
+    }
+}
+
 /// Entrypoint for running a CLI invocation and returning the numeric exit code.
 pub fn execute_cli<O: Write + Send, E: Write + Send>(
     raw_args: &[String],
@@ -217,11 +236,43 @@ pub fn execute_cli<O: Write + Send, E: Write + Send>(
     stdout_writer: &mut O,
     stderr_writer: &mut E,
 ) -> i32 {
+    let proc_env = BazeliskEnv::from_process_env();
+    let is_host_fs = proc_env
+        .current_exe
+        .as_ref()
+        .is_some_and(|exe| fs.exists(exe, true));
+    let env = if is_host_fs {
+        proc_env
+    } else {
+        BazeliskEnv::default()
+    };
     let mut exec_request = None;
     execute_cli_with_exec(
         raw_args,
         cwd,
         fs,
+        &env,
+        stdout_writer,
+        stderr_writer,
+        &mut exec_request,
+    )
+}
+
+/// Entrypoint for running a CLI invocation with an explicit `BazeliskEnv` configuration.
+pub fn execute_cli_with_env<O: Write + Send, E: Write + Send>(
+    raw_args: &[String],
+    cwd: &PathFragment,
+    fs: Arc<dyn FileSystem>,
+    env: &BazeliskEnv,
+    stdout_writer: &mut O,
+    stderr_writer: &mut E,
+) -> i32 {
+    let mut exec_request = None;
+    execute_cli_with_exec(
+        raw_args,
+        cwd,
+        fs,
+        env,
         stdout_writer,
         stderr_writer,
         &mut exec_request,
@@ -596,12 +647,12 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     raw_args: &[String],
     cwd: &PathFragment,
     fs: Arc<dyn FileSystem>,
+    env: &BazeliskEnv,
     stdout_writer: &mut O,
     stderr_writer: &mut E,
     exec_request: &mut Option<PendingExec>,
 ) -> i32 {
     let client_start = std::time::Instant::now();
-
     // Internal flag used when spawning the background server process
     if raw_args.first().map(|s| s.as_str()) == Some("--internal_server_daemon") {
         return run_background_daemon(&raw_args[1..]);
@@ -618,53 +669,41 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
 
     // Built-in Bazelisk behavior: version resolution (`USE_BAZEL_VERSION`, `.bazelversion`),
     // enforcement and `tools/bazel` wrapper delegation. Only against the host file system.
-    let proc_env = BazeliskEnv::from_process_env();
-    let is_host_fs = proc_env
-        .current_exe
-        .as_ref()
-        .is_some_and(|exe| fs.exists(exe, true));
-    let bazelisk_env = if is_host_fs {
-        proc_env
-    } else {
-        BazeliskEnv::default()
-    };
-    {
-        let ws = find_workspace_root(fs.as_ref(), cwd);
-        match bazelisk::plan_invocation(fs.as_ref(), cwd, &ws, raw_args, &bazelisk_env) {
-            Ok(LauncherAction::RunInProcess { spec }) => {
-                if let Some(ref warn) = spec.warn_message {
-                    let _ = writeln!(stderr_writer, "{warn}");
+    let ws = find_workspace_root(fs.as_ref(), cwd);
+    match bazelisk::plan_invocation(fs.as_ref(), cwd, &ws, raw_args, env) {
+        Ok(LauncherAction::RunInProcess { spec }) => {
+            if let Some(ref warn) = spec.warn_message {
+                let _ = writeln!(stderr_writer, "{warn}");
+            }
+        }
+        Ok(LauncherAction::ExecExternal {
+            program,
+            args,
+            env_vars,
+            spec,
+        }) => {
+            if let Some(ref warn) = spec.warn_message {
+                let _ = writeln!(stderr_writer, "{warn}");
+            }
+            return match bazelisk::execute_external_action(
+                &program,
+                &args,
+                &env_vars,
+                cwd,
+                env.inherit_stdio,
+                stdout_writer,
+                stderr_writer,
+            ) {
+                Ok(code) => code,
+                Err(e) => {
+                    let _ = writeln!(stderr_writer, "ERROR: {e}");
+                    ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code()
                 }
-            }
-            Ok(LauncherAction::ExecExternal {
-                program,
-                args,
-                env_vars,
-                spec,
-            }) => {
-                if let Some(ref warn) = spec.warn_message {
-                    let _ = writeln!(stderr_writer, "{warn}");
-                }
-                return match bazelisk::execute_external_action(
-                    &program,
-                    &args,
-                    &env_vars,
-                    cwd,
-                    bazelisk_env.inherit_stdio,
-                    stdout_writer,
-                    stderr_writer,
-                ) {
-                    Ok(code) => code,
-                    Err(e) => {
-                        let _ = writeln!(stderr_writer, "ERROR: {e}");
-                        ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code()
-                    }
-                };
-            }
-            Err(e) => {
-                let _ = writeln!(stderr_writer, "ERROR: {e}");
-                return ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code();
-            }
+            };
+        }
+        Err(e) => {
+            let _ = writeln!(stderr_writer, "ERROR: {e}");
+            return ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code();
         }
     }
 
@@ -683,7 +722,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     // Fast path for `zel --version` / `bazel --version` (does not start server or load rc files)
     if command == "version" && raw_cmd_args.iter().any(|a| a == "--startup_version") {
         let prefix = zel_server::version_product_prefix();
-        let _ = writeln!(stdout_writer, "{prefix} {}", bazelisk_env.current_version);
+        let _ = writeln!(stdout_writer, "{prefix} {}", env.current_version);
         return ExitCode::SUCCESS.numeric_exit_code();
     }
 
@@ -1717,5 +1756,318 @@ mod tests {
         );
         assert_eq!(execroot.path_string(), "//fileserver/share/ob/execroot");
         assert_eq!(execroot.drive_str_length(), 2);
+    }
+
+    #[test]
+    fn test_version_resolution_precedence_and_files() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let ws = PathFragment::create("/workspace");
+        fs.create_directory_and_parents(&ws).unwrap();
+        fs.write_file(
+            &ws.get_relative_str("MODULE.zel"),
+            b"module(name = \"ws\")\n",
+        )
+        .unwrap();
+        fs.write_file(&ws.get_relative_str(".bazelversion"), b"# comment\n8.0.0\n")
+            .unwrap();
+
+        let mut env = BazeliskEnv {
+            current_version: "0.0.1".to_string(),
+            os_name: "darwin".to_string(),
+            arch_name: "arm64".to_string(),
+            raw_arch_name: "aarch64".to_string(),
+            ..BazeliskEnv::default()
+        };
+
+        // 1. .bazelversion is picked up when .zelversion and env vars are absent
+        let spec = resolve_version_spec(fs.as_ref(), &ws, &ws, &env).unwrap();
+        assert_eq!(spec.version, "8.0.0");
+        assert_eq!(
+            spec.source,
+            VersionSource::BazelVersionFile(ws.get_relative_str(".bazelversion"))
+        );
+
+        // 2. .zelversion takes precedence over .bazelversion
+        fs.write_file(&ws.get_relative_str(".zelversion"), b"0.0.2\n")
+            .unwrap();
+        let spec = resolve_version_spec(fs.as_ref(), &ws, &ws, &env).unwrap();
+        assert_eq!(spec.version, "0.0.2");
+        assert_eq!(
+            spec.source,
+            VersionSource::ZelVersionFile(ws.get_relative_str(".zelversion"))
+        );
+
+        // 3. USE_BAZEL_VERSION takes precedence over .zelversion and .bazelversion
+        env.use_bazel_version = Some("9.1.0".to_string());
+        let spec = resolve_version_spec(fs.as_ref(), &ws, &ws, &env).unwrap();
+        assert_eq!(spec.version, "9.1.0");
+        assert_eq!(spec.source, VersionSource::UseBazelVersionEnv);
+
+        // 4. USE_ZEL_VERSION takes highest precedence
+        env.use_zel_version = Some("v0.0.3".to_string());
+        let spec = resolve_version_spec(fs.as_ref(), &ws, &ws, &env).unwrap();
+        assert_eq!(spec.version, "v0.0.3");
+        assert_eq!(spec.source, VersionSource::UseZelVersionEnv);
+    }
+
+    #[test]
+    fn test_version_enforcement_and_sibling_delegation() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let ws = PathFragment::create("/workspace");
+        let bin_dir = PathFragment::create("/usr/local/bin");
+        fs.create_directory_and_parents(&ws).unwrap();
+        fs.create_directory_and_parents(&bin_dir).unwrap();
+        fs.write_file(&ws.get_relative_str("MODULE.bazel"), b"")
+            .unwrap();
+        fs.write_file(&ws.get_relative_str(".zelversion"), b"0.0.2\n")
+            .unwrap();
+
+        let env = BazeliskEnv {
+            current_exe: Some(bin_dir.get_relative_str("zel")),
+            current_version: "0.0.1".to_string(),
+            no_download: true,
+            os_name: "darwin".to_string(),
+            arch_name: "arm64".to_string(),
+            raw_arch_name: "aarch64".to_string(),
+            ..BazeliskEnv::default()
+        };
+
+        // 1. Missing required version with no_download=true produces a version enforcement error
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = execute_cli_with_env(
+            &["--batch".to_string(), "version".to_string()],
+            &ws,
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            &env,
+            &mut out,
+            &mut err,
+        );
+        assert_ne!(code, 0);
+        let err_str = String::from_utf8_lossy(&err);
+        assert!(err_str.contains("requires Zel version '0.0.2'"));
+
+        // 2. Installing sibling binary `zel-0.0.2-darwin-arm64` resolves to ExecExternal
+        let sibling = bin_dir.get_relative_str("zel-0.0.2-darwin-arm64");
+        fs.write_file(&sibling, b"#!/bin/sh\n").unwrap();
+        let action = plan_invocation(fs.as_ref(), &ws, &ws, &["build".to_string()], &env).unwrap();
+        match action {
+            LauncherAction::ExecExternal { program, .. } => {
+                assert_eq!(program, sibling);
+            }
+            other => panic!("Expected ExecExternal, got {other:?}"),
+        }
+
+        // 3. Matching version runs in-process without external delegation
+        fs.write_file(&ws.get_relative_str(".zelversion"), b"v0.0.1\n")
+            .unwrap();
+        let action = plan_invocation(fs.as_ref(), &ws, &ws, &["build".to_string()], &env).unwrap();
+        assert!(matches!(action, LauncherAction::RunInProcess { .. }));
+    }
+
+    #[test]
+    fn test_auto_download_and_sha256_verification() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let ws = PathFragment::create("/workspace");
+        let mirror = PathFragment::create("/mirror/releases");
+        let cache_home = PathFragment::create("/cache/zel-home");
+        fs.create_directory_and_parents(&ws).unwrap();
+        fs.create_directory_and_parents(&mirror.get_relative_str("9.3.1"))
+            .unwrap();
+        fs.write_file(&ws.get_relative_str("MODULE.bazel"), b"")
+            .unwrap();
+        fs.write_file(&ws.get_relative_str(".bazelversion"), b"9.3.1\n")
+            .unwrap();
+
+        let fake_bin_bytes = b"fake-zel-9.3.1-binary-payload";
+        let fake_sha = zel_util::sha256::hex_digest(fake_bin_bytes);
+        let release_art = mirror
+            .get_relative_str("9.3.1")
+            .get_relative_str("zel-9.3.1-linux-x86_64");
+        let release_sha = mirror
+            .get_relative_str("9.3.1")
+            .get_relative_str("zel-9.3.1-linux-x86_64.sha256");
+        fs.write_file(&release_art, fake_bin_bytes).unwrap();
+        fs.write_file(
+            &release_sha,
+            format!("{fake_sha}  zel-9.3.1-linux-x86_64\n").as_bytes(),
+        )
+        .unwrap();
+
+        let mut env = BazeliskEnv {
+            current_version: "0.0.1".to_string(),
+            base_url: Some(format!("file://{}", mirror)),
+            home_dir: Some(cache_home.clone()),
+            os_name: "linux".to_string(),
+            arch_name: "x86_64".to_string(),
+            raw_arch_name: "x86_64".to_string(),
+            ..BazeliskEnv::default()
+        };
+
+        let action = plan_invocation(fs.as_ref(), &ws, &ws, &["info".to_string()], &env).unwrap();
+        let expected_cached = cache_home
+            .get_relative_str("downloads/zel")
+            .get_relative_str("zel-9.3.1-linux-x86_64");
+        match action {
+            LauncherAction::ExecExternal { program, .. } => {
+                assert_eq!(program, expected_cached);
+            }
+            other => panic!("Expected ExecExternal, got {other:?}"),
+        }
+        assert_eq!(
+            fs.read_file(&expected_cached).unwrap(),
+            fake_bin_bytes.to_vec()
+        );
+
+        // Verify tampered SHA-256 is rejected
+        env.verify_sha256 =
+            Some("0000000000000000000000000000000000000000000000000000000000000000".to_string());
+        let err = plan_invocation(fs.as_ref(), &ws, &ws, &["info".to_string()], &env).unwrap_err();
+        assert!(err.contains("SHA-256 checksum mismatch"));
+    }
+
+    #[test]
+    fn test_workspace_wrapper_delegation_and_fallback_env() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let ws = PathFragment::create("/workspace");
+        let tools_dir = ws.get_relative_str("tools");
+        let exe_path = PathFragment::create("/usr/local/bin/zel");
+        fs.create_directory_and_parents(&tools_dir).unwrap();
+        fs.write_file(&ws.get_relative_str("MODULE.bazel"), b"")
+            .unwrap();
+        let wrapper = tools_dir.get_relative_str("zel");
+        fs.write_file(&wrapper, b"#!/bin/sh\nexec \"$ZEL_REAL\" \"$@\"\n")
+            .unwrap();
+
+        let env = BazeliskEnv {
+            current_exe: Some(exe_path.clone()),
+            current_version: "0.0.1".to_string(),
+            fallback_version: Some((
+                "USE_ZEL_FALLBACK_VERSION".to_string(),
+                "warn:0.0.1".to_string(),
+            )),
+            ..BazeliskEnv::default()
+        };
+
+        let action = plan_invocation(fs.as_ref(), &ws, &ws, &["build".to_string()], &env).unwrap();
+        match action {
+            LauncherAction::ExecExternal {
+                program,
+                env_vars,
+                spec,
+                ..
+            } => {
+                assert_eq!(program, wrapper);
+                assert!(spec.warn_message.is_some());
+                assert!(env_vars.contains(&("ZEL_REAL".to_string(), exe_path.to_string())));
+                assert!(env_vars.contains(&("BAZEL_REAL".to_string(), exe_path.to_string())));
+                assert!(env_vars.contains(&("ZEL_SKIP_WRAPPER".to_string(), "true".to_string())));
+                assert!(
+                    env_vars.contains(&("BAZELISK_SKIP_WRAPPER".to_string(), "true".to_string()))
+                );
+            }
+            other => panic!("Expected ExecExternal to tools/zel wrapper, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_bazeliskrc_and_bazelisk_cache_interoperability() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let ws = PathFragment::create("/workspace");
+        let bhome = PathFragment::create("/cache/bazelisk-home");
+        fs.create_directory_and_parents(&ws).unwrap();
+        fs.write_file(&ws.get_relative_str("MODULE.bazel"), b"")
+            .unwrap();
+        fs.write_file(
+            &ws.get_relative_str(".bazeliskrc"),
+            b"BAZELISK_BASE_URL=https://github.com/scottpledger/zel/releases/download\nBAZELISK_HOME=/cache/bazelisk-home\n",
+        )
+        .unwrap();
+        fs.write_file(&ws.get_relative_str(".bazelversion"), b"9.3.1\n")
+            .unwrap();
+
+        let env = BazeliskEnv {
+            current_version: "0.0.1".to_string(),
+            no_download: true,
+            os_name: "darwin".to_string(),
+            arch_name: "arm64".to_string(),
+            raw_arch_name: "aarch64".to_string(),
+            ..BazeliskEnv::default()
+        };
+
+        // Populate Bazelisk's content-addressable cache (`downloads/metadata/...` + `downloads/sha256/<sha>/bin/bazel`)
+        let payload = b"#!/bin/sh\necho \"bazel 9.3.1\"\n";
+        let sha_bin = populate_bazelisk_cache_entry(
+            fs.as_ref(),
+            &bhome,
+            "9.3.1",
+            "https://github.com/scottpledger/zel/releases/download",
+            payload,
+            &env,
+        )
+        .unwrap();
+
+        // `zel` resolves the binary from Bazelisk's metadata/sha256 cache configured via `.bazeliskrc`
+        let action = plan_invocation(fs.as_ref(), &ws, &ws, &["info".to_string()], &env).unwrap();
+        match action {
+            LauncherAction::ExecExternal { program, .. } => {
+                assert_eq!(program, sha_bin);
+            }
+            other => panic!("Expected ExecExternal to cached sha256 binary, got {other:?}"),
+        }
+
+        // When invoked by external `bazelisk` (`bazelisk_skip_wrapper = true`), `.bazelversion` was
+        // already handled by `bazelisk`, so `zel` runs in-process.
+        let mut under_bazelisk = env.clone();
+        under_bazelisk.bazelisk_skip_wrapper = true;
+        let action = plan_invocation(
+            fs.as_ref(),
+            &ws,
+            &ws,
+            &["info".to_string()],
+            &under_bazelisk,
+        )
+        .unwrap();
+        assert!(matches!(action, LauncherAction::RunInProcess { .. }));
+
+        // If `.zelversion` is also present, `zel` enforces `.zelversion` even when invoked via `bazelisk`
+        fs.write_file(&ws.get_relative_str(".zelversion"), b"9.3.1\n")
+            .unwrap();
+        let action = plan_invocation(
+            fs.as_ref(),
+            &ws,
+            &ws,
+            &["info".to_string()],
+            &under_bazelisk,
+        )
+        .unwrap();
+        match action {
+            LauncherAction::ExecExternal { program, .. } => {
+                assert_eq!(program, sha_bin);
+            }
+            other => panic!(
+                "Expected ExecExternal when .zelversion differs under bazelisk, got {other:?}"
+            ),
+        }
+
+        // Workspace `.bazeliskrc` (`USE_BAZEL_VERSION`) takes precedence over user home `.zeliskrc` (`USE_ZEL_VERSION`)
+        let user_home = PathFragment::create("/home/user");
+        fs.create_directory_and_parents(&user_home).unwrap();
+        fs.write_file(
+            &ws.get_relative_str(".bazeliskrc"),
+            b"USE_BAZEL_VERSION=9.3.1\nBAZELISK_HOME=/cache/bazelisk-home\n",
+        )
+        .unwrap();
+        fs.write_file(
+            &user_home.get_relative_str(".zeliskrc"),
+            b"USE_ZEL_VERSION=0.0.1\n",
+        )
+        .unwrap();
+        let mut with_home_env = env.clone();
+        with_home_env.user_home = Some(user_home);
+        let merged = with_home_env.with_rc_files(fs.as_ref(), &ws);
+        let spec = resolve_version_spec(fs.as_ref(), &ws, &ws, &merged).unwrap();
+        assert_eq!(spec.version, "9.3.1");
+        assert_eq!(spec.source, VersionSource::UseBazelVersionEnv);
     }
 }
