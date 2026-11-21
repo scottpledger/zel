@@ -359,8 +359,8 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
         return Err(e);
     }
 
-    d.cancel_disk_cache_gc();
     *d.running.lock().unwrap() += 1;
+    d.cancel_disk_cache_gc();
     let result = run_locked(d, st, &req, &id, &cancel, &sink);
     d.cancels.lock().unwrap().remove(&id);
     d.sinks.lock().unwrap().remove(&id);
@@ -654,8 +654,12 @@ pub fn serve_grpc(
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut pid_file_lost = false;
     loop {
+        let mut accepted_client = false;
         match listener.accept() {
             Ok((s, _)) => {
+                accepted_client = true;
+                d.touch();
+                d.cancel_disk_cache_gc();
                 let _ = s.set_nonblocking(false);
                 let _ = s.set_nodelay(true);
                 if let (Ok(r), Ok(w)) = (s.try_clone(), s.try_clone()) {
@@ -752,6 +756,7 @@ pub fn serve_grpc(
         // `--idle_server_tasks` + `--experimental_disk_cache_gc_*`: run disk cache GC in the
         // background once per idle period after `disk_cache_gc_idle_delay`.
         if d.cfg.idle_server_tasks
+            && !accepted_client
             && active_disk_cache_gc.is_none()
             && *d.running.lock().unwrap() == 0
         {
