@@ -1657,21 +1657,19 @@ impl Rt {
                 }
                 let sv = build_attr_struct(self, cdefs, &t.attrs, &owner, "", (&repo, &pkg))?;
                 let Value::Struct(s) = sv else { unreachable!() };
-                let mut fields = s.fields.clone();
-                fields.insert("_dev_dependency".into(), Value::Bool(t.dev_dependency));
-                fields.insert(
-                    "_sort_key".into(),
-                    Value::Tuple(vec![
-                        Value::Int((graph_idx as i64).into()),
-                        Value::Int((tag_idx as i64).into()),
-                    ]),
+                let tag_arc = Arc::new(zel_starlark::StructValue::new(s.fields.clone()));
+                self.state.lock().unwrap().tag_meta.insert(
+                    Arc::as_ptr(&tag_arc) as usize,
+                    crate::rt::TagMeta {
+                        dev_dependency: t.dev_dependency,
+                        sort_key: (graph_idx as i64, tag_idx as i64),
+                        _pin: Arc::clone(&tag_arc),
+                    },
                 );
                 by_class
                     .entry(t.tag_name.clone())
                     .or_default()
-                    .push(Value::Struct(Arc::new(zel_starlark::StructValue::new(
-                        fields,
-                    ))));
+                    .push(Value::Struct(tag_arc));
                 if mk.is_root() && !t.dev_dependency {
                     root_has_non_dev = true;
                 }

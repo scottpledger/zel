@@ -214,47 +214,20 @@ fn delimited(m: &Msg) -> Vec<u8> {
     out
 }
 
-/// Wraps `data` in a zstd frame made of raw blocks (RFC 8878). Valid for every decoder.
+/// Compresses `data` into a standard RFC 8878 zstd frame using native Rust zstd encoding.
 pub fn zstd_store(data: &[u8]) -> Vec<u8> {
-    let mut out = vec![0x28, 0xB5, 0x2F, 0xFD];
-    // Single segment, 8-byte frame content size, no checksum, no dictionary.
-    out.push(0xE0);
-    out.extend_from_slice(&(data.len() as u64).to_le_bytes());
-    const MAX: usize = 128 * 1024;
-    if data.is_empty() {
-        out.extend_from_slice(&[0x01, 0x00, 0x00]); // last, raw, size 0
-    }
-    let mut chunks = data.chunks(MAX).peekable();
-    while let Some(c) = chunks.next() {
-        let last = chunks.peek().is_none();
-        let hdr = ((c.len() as u32) << 3) | (last as u32); // block type 0 = raw
-        out.extend_from_slice(&hdr.to_le_bytes()[..3]);
-        out.extend_from_slice(c);
-    }
-    out
+    ruzstd::encoding::compress_to_vec(data, ruzstd::encoding::CompressionLevel::Fastest)
 }
 
-/// Parses a zstd frame produced by [`zstd_store`] (raw blocks only).
+/// Decompresses a standard RFC 8878 zstd frame (compressed, RLE, or raw blocks).
 pub fn zstd_unstore(data: &[u8]) -> Result<Vec<u8>, String> {
-    if data.len() < 13 || data[..4] != [0x28, 0xB5, 0x2F, 0xFD] || data[4] != 0xE0 {
-        return Err("unsupported zstd frame".into());
-    }
-    let size = u64::from_le_bytes(data[5..13].try_into().unwrap()) as usize;
-    let mut p = 13;
-    let mut out = Vec::with_capacity(size);
-    loop {
-        let h = u32::from_le_bytes([data[p], data[p + 1], data[p + 2], 0]);
-        p += 3;
-        if (h >> 1) & 3 != 0 {
-            return Err("non-raw block".into());
-        }
-        let len = (h >> 3) as usize;
-        out.extend_from_slice(data.get(p..p + len).ok_or("truncated block")?);
-        p += len;
-        if h & 1 == 1 {
-            break;
-        }
-    }
+    use std::io::Read;
+    let mut decoder = ruzstd::decoding::StreamingDecoder::new(data)
+        .map_err(|e| format!("invalid zstd frame: {e}"))?;
+    let mut out = Vec::new();
+    decoder
+        .read_to_end(&mut out)
+        .map_err(|e| format!("failed to decode zstd frame: {e}"))?;
     Ok(out)
 }
 
@@ -603,27 +576,26 @@ mod tests {
     }
 
     #[test]
-    fn zstd_frame_is_valid_for_system_zstd() {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        for data in [Vec::new(), b"hello".to_vec(), vec![7u8; 300_000]] {
+    fn zstd_roundtrip_and_compression() {
+        let repetitive = b"tools.protos.ExecLogEntry repeated payload data ".repeat(4_000);
+        for data in [
+            Vec::new(),
+            b"hello".to_vec(),
+            vec![7u8; 300_000],
+            repetitive.clone(),
+        ] {
             let z = zstd_store(&data);
+            assert_eq!(&z[..4], &[0x28, 0xB5, 0x2F, 0xFD]);
             assert_eq!(zstd_unstore(&z).unwrap(), data);
-            let Ok(mut c) = Command::new("zstd")
-                .args(["-dc"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .spawn()
-            else {
-                return;
-            };
-            let mut stdin = c.stdin.take().unwrap();
-            let zc = z.clone();
-            let t = std::thread::spawn(move || stdin.write_all(&zc));
-            let out = c.wait_with_output().unwrap();
-            let _ = t.join();
-            assert_eq!(out.stdout, data);
         }
+        let compressed = zstd_store(&repetitive);
+        assert!(
+            compressed.len() < repetitive.len() / 10,
+            "expected native zstd compression on repetitive payload, got {} vs {} bytes",
+            compressed.len(),
+            repetitive.len()
+        );
+        assert!(zstd_unstore(b"not a zstd frame").is_err());
     }
 
     #[test]

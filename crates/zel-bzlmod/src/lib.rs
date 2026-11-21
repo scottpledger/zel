@@ -82,10 +82,3 @@ pub(crate) fn spawn_retry_etxtbsy(
 ) -> std::io::Result<std::process::Child> {
     crate::netrc::retry_etxtbsy(|| cmd.spawn())
 }
-
-/// Runs `cmd.output()`, retrying on Unix `ETXTBSY` (`ExecutableFileBusy` / `errno 26`).
-pub(crate) fn output_retry_etxtbsy(
-    cmd: &mut std::process::Command,
-) -> std::io::Result<std::process::Output> {
-    crate::netrc::retry_etxtbsy(|| cmd.output())
-}

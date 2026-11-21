@@ -889,29 +889,41 @@ fn fetch_url_bytes(fs: &dyn FileSystem, url: &str) -> Result<Vec<u8>, String> {
             .map_err(|e| format!("Failed to read {url}: {e}"));
     }
 
-    // Use curl (or wget fallback) for http:// / https:// URLs
-    if let Ok(output) = Command::new("curl")
-        .args(["-fsSL", "--connect-timeout", "10", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
-    }
-
-    if let Ok(output) = Command::new("wget")
-        .args(["-qO-", "--timeout=10", "--tries=1", url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        if output.status.success() {
-            return Ok(output.stdout);
-        }
+    // Native HTTP/HTTPS fetch via `ureq` + `rustls` (no external `curl`/`wget` required).
+    if url.starts_with("http://") || url.starts_with("https://") {
+        let native = rustls_native_certs::load_native_certs();
+        let root_certs = if native.certs.is_empty() {
+            ureq::tls::RootCerts::WebPki
+        } else {
+            let certs: Vec<ureq::tls::Certificate<'static>> = native
+                .certs
+                .into_iter()
+                .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
+                .collect();
+            ureq::tls::RootCerts::new_with_certs(&certs)
+        };
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(zel_remote::transport::tls_crypto_provider())
+            .root_certs(root_certs)
+            .build();
+        let cfg = ureq::Agent::config_builder()
+            .tls_config(tls)
+            .timeout_connect(Some(std::time::Duration::from_secs(10)))
+            .timeout_per_read(Some(std::time::Duration::from_secs(60)))
+            .timeout_per_write(Some(std::time::Duration::from_secs(60)))
+            .build();
+        let agent = ureq::Agent::new_with_config(cfg);
+        let resp = agent
+            .get(url)
+            .call()
+            .map_err(|e| format!("Failed to download {url}: {e}"))?;
+        let mut buf = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("Failed to read response body from {url}: {e}"))?;
+        return Ok(buf);
     }
 
     Err(format!("Failed to download {url}"))
@@ -1566,5 +1578,46 @@ mod tests {
             err,
             "The project requires Zel version '9.2.0' (specified in /ws/.bazelversion), but the running binary is version '9.3.2' and downloads are disabled ($ZEL_NO_DOWNLOAD / $BAZELISK_NO_DOWNLOAD)."
         );
+    }
+
+    #[test]
+    fn fetch_url_bytes_follows_http_redirect_and_errors_on_404() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 1024];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("");
+                let resp = match path {
+                    "/release/zel" => {
+                        "HTTP/1.1 302 Found\r\nLocation: /cdn/zel-bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    }
+                    "/cdn/zel-bin" => {
+                        "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nzel-binary"
+                    }
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                };
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let fs = InMemoryFileSystem::default();
+        let bytes = fetch_url_bytes(&fs, &format!("http://127.0.0.1:{port}/release/zel")).unwrap();
+        assert_eq!(bytes, b"zel-binary");
+
+        let err = fetch_url_bytes(&fs, &format!("http://127.0.0.1:{port}/missing")).unwrap_err();
+        assert!(err.contains("Failed to download"), "{err}");
+        srv.join().unwrap();
     }
 }

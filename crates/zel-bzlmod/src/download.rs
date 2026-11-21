@@ -1,6 +1,6 @@
-//! Download support: URL fallback, `file://`, plain `http://` over `std::net`, `https://` via the
-//! system `curl` binary, repository cache, `--distdir`, checksum verification and
-//! `--downloader_config` rewriting. Error messages follow Bazel's wording where known.
+//! Download support: URL fallback, `file://`, native `http://` and `https://` (via `ureq` +
+//! `rustls`), repository cache, `--distdir`, checksum verification and `--downloader_config`
+//! rewriting. Error messages follow Bazel's wording where known.
 
 use crate::hash::{base64_encode, Algorithm, Checksum};
 use std::collections::BTreeMap;
@@ -10,7 +10,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 // ===========================================================================
@@ -1031,7 +1031,14 @@ pub struct DownloadResult {
     pub from_cache: bool,
 }
 
-#[derive(Clone, Debug)]
+#[cfg(test)]
+type TestHttpsHopFn = Arc<
+    dyn Fn(&Url, &[(String, String)], Option<&str>, u32) -> Result<SingleHopResponse, FetchError>
+        + Send
+        + Sync,
+>;
+
+#[derive(Clone)]
 pub struct Downloader {
     pub repo_cache: Option<RepositoryCache>,
     pub distdirs: Vec<PathBuf>,
@@ -1042,9 +1049,29 @@ pub struct Downloader {
     pub rewriter: Option<UrlRewriter>,
     pub timeout: Duration,
     pub max_redirects: usize,
-    pub curl_binary: String,
     pub credential_helpers: Vec<(String, PathBuf)>,
     pub client_env: BTreeMap<String, String>,
+    #[cfg(test)]
+    pub(crate) extra_root_certs: Option<Vec<Vec<u8>>>,
+    #[cfg(test)]
+    pub(crate) https_hop_override: Option<TestHttpsHopFn>,
+}
+
+impl std::fmt::Debug for Downloader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Downloader")
+            .field("repo_cache", &self.repo_cache)
+            .field("distdirs", &self.distdirs)
+            .field("disable_download", &self.disable_download)
+            .field("retries", &self.retries)
+            .field("retry_wait", &self.retry_wait)
+            .field("rewriter", &self.rewriter)
+            .field("timeout", &self.timeout)
+            .field("max_redirects", &self.max_redirects)
+            .field("credential_helpers", &self.credential_helpers)
+            .field("client_env", &self.client_env)
+            .finish()
+    }
 }
 
 impl Default for Downloader {
@@ -1058,17 +1085,20 @@ impl Default for Downloader {
             rewriter: None,
             timeout: Duration::from_secs(60),
             max_redirects: 20,
-            curl_binary: "curl".to_string(),
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
+            #[cfg(test)]
+            extra_root_certs: None,
+            #[cfg(test)]
+            https_hop_override: None,
         }
     }
 }
 
 #[derive(Debug)]
-struct FetchError {
-    msg: String,
-    retryable: bool,
+pub(crate) struct FetchError {
+    pub(crate) msg: String,
+    pub(crate) retryable: bool,
 }
 
 fn fe(msg: impl Into<String>, retryable: bool) -> FetchError {
@@ -1451,135 +1481,29 @@ impl Downloader {
         }
     }
 
-    fn build_curl_command(
-        &self,
-        url: &str,
-        headers: &[(String, String)],
-        hdr_tmp: &Path,
-        body_tmp: &Path,
-        attempt: u32,
-    ) -> Command {
-        let connect_secs = self.connect_timeout_for(attempt).as_secs_f64().max(0.1);
-        let connect_str = if (connect_secs.fract()).abs() < 1e-6 {
-            format!("{}", connect_secs as u64)
-        } else {
-            format!("{connect_secs:.3}")
-        };
-        let mut cmd = Command::new(&self.curl_binary);
-        // Strip ambient server-process proxy variables so `curl` strictly obeys `self.client_env`
-        // (`ProxyHelper` in Bazel only consults `clientEnv`, never daemon process env).
-        for k in AMBIENT_PROXY_ENV_VARS {
-            cmd.env_remove(k);
-        }
-        // Single-hop invocation (no `-L`, no `-f`): `http_or_https_get` drives redirects
-        // hop-by-hop like `HttpConnector.connect` so each hop re-evaluates `ProxyHelper` and
-        // per-URI credentials/headers.
-        cmd.args(["-sS", "--connect-timeout", &connect_str]);
-        let speed_secs = self.timeout.as_secs();
-        if speed_secs > 0 {
-            cmd.args([
-                "--speed-time",
-                &speed_secs.to_string(),
-                "--speed-limit",
-                "1",
-            ]);
-        }
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-        {
-            cmd.args(["-A", "bazel/9.3.2"]);
-        }
-        cmd.args(curl_proxy_args(url, &self.client_env));
-        cmd.arg("-D").arg(hdr_tmp);
-        cmd.arg("-o").arg(body_tmp);
-        for (k, v) in headers {
-            cmd.arg("-H").arg(format!("{}: {}", k, v));
-        }
-        cmd.arg(url);
-        cmd
-    }
-
-    fn curl_single_hop(
+    fn https_single_hop(
         &self,
         url: &Url,
         headers: &[(String, String)],
         attempt: u32,
     ) -> Result<SingleHopResponse, FetchError> {
-        for (k, v) in headers {
-            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
-                return Err(fe("Invalid header containing newline", false));
-            }
+        #[cfg(test)]
+        if let Some(hook) = &self.https_hop_override {
+            let clean_url = url.to_url_string_without_userinfo();
+            let resolved_proxy = resolve_proxy_url(&clean_url, &self.client_env);
+            return hook(url, headers, resolved_proxy.as_deref(), attempt);
         }
-        let clean_url = url.to_url_string_without_userinfo();
-        let (hdr_tmp, body_tmp) = next_curl_temp_pair();
-        let mut cmd =
-            self.build_curl_command(&clean_url, headers, &hdr_tmp.0, &body_tmp.0, attempt);
-        let out = crate::output_retry_etxtbsy(&mut cmd).map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                fe(
-                    format!(
-                        "Cannot download {}: the system '{}' binary is required for https URLs but was not found",
-                        clean_url, self.curl_binary
-                    ),
-                    false,
-                )
-            } else {
-                fe(format!("Failed to run {}: {}", self.curl_binary, e), false)
-            }
-        })?;
-        let raw_hdrs = fs::read(&hdr_tmp.0).unwrap_or_default();
-        let mut blocks = parse_curl_header_blocks(&raw_hdrs);
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let code = out.status.code().unwrap_or(-1);
-            if code == 6 {
-                return Err(fe(format!("Unknown host: {}", url.host), false));
-            }
-            if code == 5 {
-                return Err(fe(format!("Unknown host: {stderr}"), false));
-            }
-            if code == 7 {
-                return Err(fe("Connection refused".to_string(), true));
-            }
-            if matches!(code, 51 | 58 | 60 | 77)
-                || (code == 35 && stderr.to_ascii_lowercase().contains("certificate"))
-            {
-                return Err(fe(format!("TLS error: {stderr}"), false));
-            }
-            if let Some(last) = blocks.last() {
-                if last.code >= 400 {
-                    let pcode = last.code;
-                    let retryable = pcode == 403
-                        || pcode == 408
-                        || pcode == 429
-                        || ((500..600).contains(&pcode) && pcode != 501 && pcode != 505);
-                    return Err(fe(
-                        format!("GET {} failed: {}", clean_url, stderr),
-                        retryable,
-                    ));
-                }
-            }
-            let retryable = matches!(code, 18 | 28 | 35 | 52 | 55 | 56);
-            return Err(fe(
-                format!("GET {} failed: {}", clean_url, stderr),
-                retryable,
-            ));
-        }
-        let body = fs::read(&body_tmp.0)
-            .map_err(|e| fe(format!("Failed to read curl output: {}", e), false))?;
-        // When `curl` tunnels through an HTTP `CONNECT` proxy (or receives `100 Continue`),
-        // `-D` records each HTTP status block in order; the final block is the origin response.
-        let (code, reason, resp_headers) = match blocks.pop() {
-            Some(blk) => (blk.code, blk.reason, blk.headers),
-            None => (200, "OK".to_string(), Vec::new()),
-        };
-        Ok(SingleHopResponse {
-            code,
-            reason,
-            headers: resp_headers,
-            body,
-        })
+        let connect_timeout = self.connect_timeout_for(attempt);
+        native_ureq_single_hop(
+            url,
+            headers,
+            &self.client_env,
+            connect_timeout,
+            self.timeout,
+            None,
+            #[cfg(test)]
+            self.extra_root_certs.as_deref(),
+        )
     }
 
     fn http_single_hop(
@@ -1590,173 +1514,16 @@ impl Downloader {
     ) -> Result<SingleHopResponse, FetchError> {
         let proxy = resolve_http_proxy(&url.host, &self.client_env);
         if proxy.as_ref().is_some_and(|px| px.scheme != "http") {
-            return self.curl_single_hop(url, headers, attempt);
+            return self.https_single_hop(url, headers, attempt);
         }
         let connect_timeout = self.connect_timeout_for(attempt);
-        let (connect_host, connect_port, request_target, proxy_auth) = match &proxy {
-            Some(px) => (
-                px.host.clone(),
-                px.port.unwrap_or(80),
-                url.to_url_string_without_userinfo(),
-                px.userinfo.as_ref().and_then(|ui| {
-                    ui.contains(':')
-                        .then(|| format!("Basic {}", base64_encode(percent_decode(ui).as_bytes())))
-                }),
-            ),
-            None => (
-                url.host.clone(),
-                url.port.unwrap_or(80),
-                url.path_and_query.clone(),
-                None,
-            ),
-        };
-        let addr_str = format!("{}:{}", connect_host, connect_port);
-        let addrs: Vec<_> = addr_str
-            .to_socket_addrs()
-            .map_err(|_| fe(format!("Unknown host: {}", connect_host), false))?
-            .collect();
-        let mut stream = None;
-        let mut last = String::from("no addresses");
-        for a in addrs {
-            match TcpStream::connect_timeout(&a, connect_timeout) {
-                Ok(s) => {
-                    stream = Some(s);
-                    break;
-                }
-                Err(e) => {
-                    last = if e.kind() == std::io::ErrorKind::ConnectionRefused {
-                        "Connection refused".to_string()
-                    } else {
-                        format!("{}: {}", addr_str, e)
-                    }
-                }
-            }
-        }
-        let stream = stream.ok_or_else(|| fe(last, true))?;
-        let _ = stream.set_read_timeout(Some(self.timeout));
-        let _ = stream.set_write_timeout(Some(self.timeout));
-        let mut w = stream.try_clone().map_err(|e| fe(e.to_string(), true))?;
-        let mut reqs = format!(
-            "GET {} HTTP/1.1\r\nHost: {}\r\n",
-            request_target,
-            url.host_header()
-        );
-        if !headers
-            .iter()
-            .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
-        {
-            reqs.push_str("User-Agent: bazel/9.3.2\r\n");
-        }
-        reqs.push_str("Accept: */*\r\nConnection: close\r\n");
-        if let Some(pa) = proxy_auth {
-            reqs.push_str(&format!("Proxy-Authorization: {}\r\n", pa));
-        }
-        for (k, v) in headers {
-            if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
-                return Err(fe("Invalid header containing newline", false));
-            }
-            reqs.push_str(&format!("{}: {}\r\n", k, v));
-        }
-        reqs.push_str("\r\n");
-        w.write_all(reqs.as_bytes())
-            .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
-        let mut r = BufReader::new(stream);
-        let mut line = String::new();
-        r.read_line(&mut line)
-            .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
-        let status_line = line.trim_end().to_string();
-        let mut it = status_line.splitn(3, ' ');
-        let version = it.next().unwrap_or("");
-        if !version.starts_with("HTTP/") {
-            return Err(fe(
-                format!("Invalid HTTP response from {}: '{}'", addr_str, status_line),
-                true,
-            ));
-        }
-        let code: u16 = it
-            .next()
-            .and_then(|c| c.parse().ok())
-            .ok_or_else(|| fe(format!("Invalid HTTP status line: '{}'", status_line), true))?;
-        let reason = it.next().unwrap_or("").to_string();
-        let mut hdrs: Vec<(String, String)> = Vec::new();
-        loop {
-            line.clear();
-            let n = r
-                .read_line(&mut line)
-                .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                hdrs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-            }
-        }
-        if code != 200 && code != 206 {
-            return Ok(SingleHopResponse {
-                code,
-                reason,
-                headers: hdrs,
-                body: Vec::new(),
-            });
-        }
-        let get = |k: &str| {
-            hdrs.iter()
-                .rev()
-                .find(|(n, _)| n == k)
-                .map(|(_, v)| v.clone())
-        };
-        let chunked = get("transfer-encoding")
-            .map(|v| v.to_ascii_lowercase().contains("chunked"))
-            .unwrap_or(false);
-        let mut body = Vec::new();
-        if chunked {
-            loop {
-                line.clear();
-                r.read_line(&mut line)
-                    .map_err(|e| fe(format!("Error reading chunk: {}", e), true))?;
-                let size_s = line.trim().split(';').next().unwrap_or("").to_string();
-                let size = usize::from_str_radix(&size_s, 16)
-                    .map_err(|_| fe(format!("Invalid chunk size '{}'", size_s), true))?;
-                if size == 0 {
-                    break;
-                }
-                let start_idx = body.len();
-                body.resize(start_idx + size, 0);
-                r.read_exact(&mut body[start_idx..])
-                    .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
-                let mut crlf = [0u8; 2];
-                r.read_exact(&mut crlf)
-                    .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
-            }
-        } else if let Some(cl) = get("content-length") {
-            let n: usize = cl
-                .parse()
-                .map_err(|_| fe(format!("Invalid Content-Length '{}'", cl), false))?;
-            let mut got = Vec::new();
-            r.take(n as u64)
-                .read_to_end(&mut got)
-                .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
-            if got.len() != n {
-                return Err(fe(
-                    format!(
-                        "Download size mismatch: Content-Length was {} but got {} bytes",
-                        n,
-                        got.len()
-                    ),
-                    true,
-                ));
-            }
-            body = got;
-        } else {
-            r.read_to_end(&mut body)
-                .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
-        }
-        Ok(SingleHopResponse {
-            code,
-            reason,
-            headers: hdrs,
-            body,
-        })
+        http_single_hop_direct_or_http_proxy(
+            url,
+            headers,
+            proxy.as_ref(),
+            connect_timeout,
+            self.timeout,
+        )
     }
 
     fn http_or_https_get(
@@ -1779,7 +1546,7 @@ impl Downloader {
             }
             let resp = match url.scheme.as_str() {
                 "http" => self.http_single_hop(&url, &headers, attempt)?,
-                "https" => self.curl_single_hop(&url, &headers, attempt)?,
+                "https" => self.https_single_hop(&url, &headers, attempt)?,
                 other => {
                     return Err(fe(
                         format!("Unsupported URL scheme '{}' in {}", other, current_url_str),
@@ -1860,99 +1627,388 @@ impl Downloader {
     }
 }
 
-struct SingleHopResponse {
-    code: u16,
-    reason: String,
-    headers: Vec<(String, String)>,
-    body: Vec<u8>,
+pub(crate) struct SingleHopResponse {
+    pub(crate) code: u16,
+    pub(crate) reason: String,
+    pub(crate) headers: Vec<(String, String)>,
+    pub(crate) body: Vec<u8>,
 }
 
-pub(crate) const AMBIENT_PROXY_ENV_VARS: [&str; 8] = [
-    "http_proxy",
-    "HTTP_PROXY",
-    "https_proxy",
-    "HTTPS_PROXY",
-    "all_proxy",
-    "ALL_PROXY",
-    "no_proxy",
-    "NO_PROXY",
-];
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls_rustcrypto::provider()))
+        .clone()
+}
 
-pub(crate) struct TempFileGuard(pub PathBuf);
+fn build_ureq_tls_config(
+    #[cfg(test)] extra_root_certs: Option<&[Vec<u8>]>,
+) -> ureq::tls::TlsConfig {
+    let root_certs = {
+        #[cfg(test)]
+        if let Some(der_certs) = extra_root_certs {
+            let certs: Vec<ureq::tls::Certificate<'static>> = der_certs
+                .iter()
+                .map(|der| ureq::tls::Certificate::from_der(der).to_owned())
+                .collect();
+            ureq::tls::RootCerts::new_with_certs(&certs)
+        } else {
+            load_system_or_webpki_root_certs()
+        }
+        #[cfg(not(test))]
+        {
+            load_system_or_webpki_root_certs()
+        }
+    };
+    ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .unversioned_rustls_crypto_provider(tls_crypto_provider())
+        .root_certs(root_certs)
+        .build()
+}
 
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.0);
+fn load_system_or_webpki_root_certs() -> ureq::tls::RootCerts {
+    let native = rustls_native_certs::load_native_certs();
+    if native.certs.is_empty() {
+        return ureq::tls::RootCerts::WebPki;
+    }
+    let certs: Vec<ureq::tls::Certificate<'static>> = native
+        .certs
+        .into_iter()
+        .map(|c| ureq::tls::Certificate::from_der(c.as_ref()).to_owned())
+        .collect();
+    ureq::tls::RootCerts::new_with_certs(&certs)
+}
+
+fn map_ureq_error(err: ureq::Error, url: &Url, clean_url: &str) -> FetchError {
+    match err {
+        ureq::Error::HostNotFound => fe(format!("Unknown host: {}", url.host), false),
+        ureq::Error::InvalidProxyUrl => fe(format!("Invalid proxy URL for {clean_url}"), false),
+        ureq::Error::Timeout(_) => fe("connect timed out".to_string(), true),
+        ureq::Error::Tls(msg) => fe(format!("TLS error: {msg}"), false),
+        ureq::Error::Rustls(e) => fe(format!("TLS error: {e}"), false),
+        ureq::Error::Pem(e) => fe(format!("TLS error: {e}"), false),
+        ureq::Error::Io(e) => {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                fe("Connection refused".to_string(), true)
+            } else if e.kind() == std::io::ErrorKind::TimedOut {
+                fe("connect timed out".to_string(), true)
+            } else if e
+                .get_ref()
+                .and_then(|r| r.downcast_ref::<rustls::Error>())
+                .is_some()
+            {
+                fe(format!("TLS error: {e}"), false)
+            } else {
+                fe(format!("GET {clean_url} failed: {e}"), true)
+            }
+        }
+        ureq::Error::BadUri(_) | ureq::Error::Http(_) => {
+            fe(format!("GET {clean_url} failed: {err}"), false)
+        }
+        other => fe(format!("GET {clean_url} failed: {other}"), true),
     }
 }
 
-pub(crate) fn next_curl_temp_pair() -> (TempFileGuard, TempFileGuard) {
-    let pid = std::process::id();
-    let id = next_counter();
-    let dir = std::env::temp_dir();
-    (
-        TempFileGuard(dir.join(format!("zel-curl-hdr-{pid}-{id}"))),
-        TempFileGuard(dir.join(format!("zel-curl-out-{pid}-{id}"))),
+fn native_ureq_single_hop(
+    url: &Url,
+    headers: &[(String, String)],
+    client_env: &BTreeMap<String, String>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    global_timeout: Option<Duration>,
+    #[cfg(test)] extra_root_certs: Option<&[Vec<u8>]>,
+) -> Result<SingleHopResponse, FetchError> {
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err(fe("Invalid header containing newline", false));
+        }
+    }
+    let clean_url = url.to_url_string_without_userinfo();
+    let resolved_proxy = match resolve_proxy_url(&clean_url, client_env) {
+        Some(proxy_str) => Some(
+            ureq::Proxy::new(&proxy_str)
+                .map_err(|e| fe(format!("Invalid proxy URL '{proxy_str}': {e}"), false))?,
+        ),
+        None => None,
+    };
+
+    let has_user_agent = headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"));
+    let user_agent = if has_user_agent {
+        ureq::config::AutoHeaderValue::None
+    } else {
+        ureq::config::AutoHeaderValue::Provided(Arc::new("bazel/9.3.2".to_string()))
+    };
+
+    let mut cfg = ureq::Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
+        // Always set `.proxy(...)` explicitly so ambient server-process proxy env vars are
+        // never consulted (`ProxyHelper` in Bazel only reads `clientEnv`).
+        .proxy(resolved_proxy)
+        .accept_encoding(ureq::config::AutoHeaderValue::None)
+        .user_agent(user_agent)
+        .tls_config(build_ureq_tls_config(
+            #[cfg(test)]
+            extra_root_certs,
+        ));
+    if !connect_timeout.is_zero() {
+        cfg = cfg.timeout_connect(Some(connect_timeout));
+    }
+    if !io_timeout.is_zero() {
+        cfg = cfg
+            .timeout_per_read(Some(io_timeout))
+            .timeout_per_write(Some(io_timeout))
+            .timeout_recv_response(Some(io_timeout));
+    }
+    if let Some(gt) = global_timeout.filter(|d| !d.is_zero()) {
+        cfg = cfg.timeout_global(Some(gt));
+    }
+    let agent = ureq::Agent::new_with_config(cfg.build());
+
+    let mut req = agent.get(&clean_url);
+    for (k, v) in headers {
+        req = req.header(k.as_str(), v.as_str());
+    }
+    let resp = req.call().map_err(|e| map_ureq_error(e, url, &clean_url))?;
+    let code = resp.status().as_u16();
+    let reason = resp.status().canonical_reason().unwrap_or("").to_string();
+    let mut resp_headers = Vec::new();
+    for (k, v) in resp.headers() {
+        if let Ok(val) = v.to_str() {
+            resp_headers.push((k.as_str().to_ascii_lowercase(), val.to_string()));
+        }
+    }
+    let body = if matches!(code, 301 | 302 | 303 | 307 | 308) {
+        Vec::new()
+    } else {
+        let mut buf = Vec::new();
+        resp.into_body()
+            .into_reader()
+            .read_to_end(&mut buf)
+            .map_err(|e| fe(format!("GET {clean_url} failed: {e}"), true))?;
+        buf
+    };
+    Ok(SingleHopResponse {
+        code,
+        reason,
+        headers: resp_headers,
+        body,
+    })
+}
+
+fn http_single_hop_direct_or_http_proxy(
+    url: &Url,
+    headers: &[(String, String)],
+    proxy: Option<&Url>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+) -> Result<SingleHopResponse, FetchError> {
+    let (connect_host, connect_port, request_target, proxy_auth) = match proxy {
+        Some(px) => (
+            px.host.clone(),
+            px.port.unwrap_or(80),
+            url.to_url_string_without_userinfo(),
+            px.userinfo.as_ref().and_then(|ui| {
+                ui.contains(':')
+                    .then(|| format!("Basic {}", base64_encode(percent_decode(ui).as_bytes())))
+            }),
+        ),
+        None => (
+            url.host.clone(),
+            url.port.unwrap_or(80),
+            url.path_and_query.clone(),
+            None,
+        ),
+    };
+    let addr_str = format!("{}:{}", connect_host, connect_port);
+    let addrs: Vec<_> = addr_str
+        .to_socket_addrs()
+        .map_err(|_| fe(format!("Unknown host: {}", connect_host), false))?
+        .collect();
+    let mut stream = None;
+    let mut last = String::from("no addresses");
+    for a in addrs {
+        match TcpStream::connect_timeout(&a, connect_timeout) {
+            Ok(s) => {
+                stream = Some(s);
+                break;
+            }
+            Err(e) => {
+                last = if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                    "Connection refused".to_string()
+                } else if e.kind() == std::io::ErrorKind::TimedOut {
+                    "connect timed out".to_string()
+                } else {
+                    format!("{}: {}", addr_str, e)
+                }
+            }
+        }
+    }
+    let stream = stream.ok_or_else(|| fe(last, true))?;
+    if !io_timeout.is_zero() {
+        let _ = stream.set_read_timeout(Some(io_timeout));
+        let _ = stream.set_write_timeout(Some(io_timeout));
+    }
+    let mut w = stream.try_clone().map_err(|e| fe(e.to_string(), true))?;
+    let mut reqs = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\n",
+        request_target,
+        url.host_header()
+    );
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("user-agent"))
+    {
+        reqs.push_str("User-Agent: bazel/9.3.2\r\n");
+    }
+    reqs.push_str("Accept: */*\r\nConnection: close\r\n");
+    if let Some(pa) = proxy_auth {
+        reqs.push_str(&format!("Proxy-Authorization: {}\r\n", pa));
+    }
+    for (k, v) in headers {
+        if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
+            return Err(fe("Invalid header containing newline", false));
+        }
+        reqs.push_str(&format!("{}: {}\r\n", k, v));
+    }
+    reqs.push_str("\r\n");
+    w.write_all(reqs.as_bytes())
+        .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
+    let mut r = BufReader::new(stream);
+    let mut line = String::new();
+    r.read_line(&mut line)
+        .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
+    let status_line = line.trim_end().to_string();
+    let mut it = status_line.splitn(3, ' ');
+    let version = it.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err(fe(
+            format!("Invalid HTTP response from {}: '{}'", addr_str, status_line),
+            true,
+        ));
+    }
+    let code: u16 = it
+        .next()
+        .and_then(|c| c.parse().ok())
+        .ok_or_else(|| fe(format!("Invalid HTTP status line: '{}'", status_line), true))?;
+    let reason = it.next().unwrap_or("").to_string();
+    let mut hdrs: Vec<(String, String)> = Vec::new();
+    loop {
+        line.clear();
+        let n = r
+            .read_line(&mut line)
+            .map_err(|e| fe(format!("{}: {}", addr_str, e), true))?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            hdrs.push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
+        }
+    }
+    if code != 200 && code != 206 {
+        return Ok(SingleHopResponse {
+            code,
+            reason,
+            headers: hdrs,
+            body: Vec::new(),
+        });
+    }
+    let get = |k: &str| {
+        hdrs.iter()
+            .rev()
+            .find(|(n, _)| n == k)
+            .map(|(_, v)| v.clone())
+    };
+    let chunked = get("transfer-encoding")
+        .map(|v| v.to_ascii_lowercase().contains("chunked"))
+        .unwrap_or(false);
+    let mut body = Vec::new();
+    if chunked {
+        loop {
+            line.clear();
+            r.read_line(&mut line)
+                .map_err(|e| fe(format!("Error reading chunk: {}", e), true))?;
+            let size_s = line.trim().split(';').next().unwrap_or("").to_string();
+            let size = usize::from_str_radix(&size_s, 16)
+                .map_err(|_| fe(format!("Invalid chunk size '{}'", size_s), true))?;
+            if size == 0 {
+                break;
+            }
+            let start_idx = body.len();
+            body.resize(start_idx + size, 0);
+            r.read_exact(&mut body[start_idx..])
+                .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
+            let mut crlf = [0u8; 2];
+            r.read_exact(&mut crlf)
+                .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
+        }
+    } else if let Some(cl) = get("content-length") {
+        let n: usize = cl
+            .parse()
+            .map_err(|_| fe(format!("Invalid Content-Length '{}'", cl), false))?;
+        let mut got = Vec::new();
+        r.take(n as u64)
+            .read_to_end(&mut got)
+            .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
+        if got.len() != n {
+            return Err(fe(
+                format!(
+                    "Download size mismatch: Content-Length was {} but got {} bytes",
+                    n,
+                    got.len()
+                ),
+                true,
+            ));
+        }
+        body = got;
+    } else {
+        r.read_to_end(&mut body)
+            .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
+    }
+    Ok(SingleHopResponse {
+        code,
+        reason,
+        headers: hdrs,
+        body,
+    })
+}
+
+/// Performs a single-hop HTTP or HTTPS GET without following redirects, strictly respecting
+/// `client_env` proxy settings (`ProxyHelper.createProxyIfNeeded`).
+pub(crate) fn native_http_get_single_hop(
+    url: &Url,
+    headers: &[(String, String)],
+    client_env: &BTreeMap<String, String>,
+    connect_timeout: Duration,
+    io_timeout: Duration,
+    global_timeout: Option<Duration>,
+) -> Result<SingleHopResponse, FetchError> {
+    if url.scheme == "http" {
+        let proxy = resolve_http_proxy(&url.host, client_env);
+        if proxy.as_ref().is_none_or(|px| px.scheme == "http") {
+            return http_single_hop_direct_or_http_proxy(
+                url,
+                headers,
+                proxy.as_ref(),
+                connect_timeout,
+                io_timeout,
+            );
+        }
+    }
+    native_ureq_single_hop(
+        url,
+        headers,
+        client_env,
+        connect_timeout,
+        io_timeout,
+        global_timeout,
+        #[cfg(test)]
+        None,
     )
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ParsedHeaderBlock {
-    pub code: u16,
-    pub reason: String,
-    pub headers: Vec<(String, String)>,
-}
-
-fn parse_http_status_line(line: &str) -> Option<(u16, String)> {
-    let mut it = line.splitn(3, ' ');
-    let proto = it.next()?;
-    if !proto.starts_with("HTTP/") {
-        return None;
-    }
-    let code: u16 = it.next()?.parse().ok()?;
-    if !(100..=999).contains(&code) {
-        return None;
-    }
-    let reason = it.next().unwrap_or("").trim().to_string();
-    Some((code, reason))
-}
-
-pub(crate) fn parse_curl_header_blocks(raw: &[u8]) -> Vec<ParsedHeaderBlock> {
-    let text = String::from_utf8_lossy(raw);
-    let mut blocks: Vec<ParsedHeaderBlock> = Vec::new();
-    let mut current: Option<ParsedHeaderBlock> = None;
-    let mut at_block_boundary = true;
-    for raw_line in text.split('\n') {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line.is_empty() {
-            if let Some(blk) = current.take() {
-                blocks.push(blk);
-            }
-            at_block_boundary = true;
-            continue;
-        }
-        if at_block_boundary || current.is_none() {
-            if let Some((code, reason)) = parse_http_status_line(line) {
-                current = Some(ParsedHeaderBlock {
-                    code,
-                    reason,
-                    headers: Vec::new(),
-                });
-                at_block_boundary = false;
-                continue;
-            }
-        }
-        if let Some(blk) = current.as_mut() {
-            if let Some((k, v)) = line.split_once(':') {
-                blk.headers
-                    .push((k.trim().to_ascii_lowercase(), v.trim().to_string()));
-            }
-        }
-    }
-    if let Some(blk) = current {
-        blocks.push(blk);
-    }
-    blocks
 }
 
 fn is_compressed_extension(path: &str) -> bool {
@@ -2019,34 +2075,27 @@ fn host_bypassed_by_no_proxy(host: &str, client_env: &BTreeMap<String, String>) 
     false
 }
 
-/// Computes single-hop `curl` proxy flags for `url` using Bazel `ProxyHelper.createProxyIfNeeded`
-/// semantics. Because `curl` is invoked without `-L` and redirects are driven hop-by-hop in Rust,
-/// each hop evaluates `no_proxy` and scheme-specific proxy selection (`http_proxy` vs
-/// `https_proxy`) exclusively for that hop's target URL.
-pub(crate) fn curl_proxy_args(url: &str, client_env: &BTreeMap<String, String>) -> Vec<String> {
-    let Ok(parsed) = Url::parse(url) else {
-        return vec!["--noproxy".to_string(), "*".to_string()];
-    };
+/// Resolves the single-hop proxy URL for `url` using Bazel `ProxyHelper.createProxyIfNeeded`
+/// semantics, consulting ONLY `client_env` (never ambient server process env vars).
+pub(crate) fn resolve_proxy_url(
+    url: &str,
+    client_env: &BTreeMap<String, String>,
+) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
     if !parsed.host.is_empty() && host_bypassed_by_no_proxy(&parsed.host, client_env) {
-        return vec!["--noproxy".to_string(), "*".to_string()];
+        return None;
     }
-    let Some(proxy) = select_proxy_env(&parsed.scheme, client_env) else {
-        return vec!["--noproxy".to_string(), "*".to_string()];
-    };
+    let proxy = select_proxy_env(&parsed.scheme, client_env)?;
     if proxy.is_empty() {
-        return vec!["--noproxy".to_string(), "*".to_string()];
+        return None;
     }
-    let proxy_arg = if let Some(rest) = proxy.strip_prefix("socks://") {
-        format!("socks5://{rest}")
+    if let Some(rest) = proxy.strip_prefix("socks://") {
+        Some(format!("socks5://{rest}"))
+    } else if proxy.contains("://") {
+        Some(proxy)
     } else {
-        proxy
-    };
-    vec![
-        "--proxy".to_string(),
-        proxy_arg,
-        "--noproxy".to_string(),
-        String::new(),
-    ]
+        Some(format!("http://{proxy}"))
+    }
 }
 
 fn resolve_http_proxy(host: &str, client_env: &BTreeMap<String, String>) -> Option<Url> {
@@ -2725,16 +2774,20 @@ mod tests {
     }
 
     #[test]
-    fn https_without_curl_is_clear_error() {
+    fn https_unknown_host_is_clear_error() {
         let d = tmpdir("https");
-        let dl = Downloader {
-            curl_binary: "zel-nonexistent-curl".into(),
-            ..quick()
-        };
+        let dl = quick();
         let e = dl
-            .download(&req(vec!["https://example.invalid/f".into()], d.join("o")))
+            .download(&req(
+                vec!["https://nonexistent.invalid/f".into()],
+                d.join("o"),
+            ))
             .unwrap_err();
-        assert!(e.contains("binary is required for https URLs"), "{}", e);
+        assert!(
+            e.contains("Unknown host") || e.contains("failed"),
+            "unexpected error: {}",
+            e
+        );
     }
 
     #[test]
@@ -3429,13 +3482,209 @@ mod tests {
         }
     }
 
-    #[test]
-    fn curl_proxy_args_and_empty_https_proxy_not_overridden_by_no_proxy() {
-        let d = tmpdir("curl-proxy-args");
+    fn make_test_https_cert_and_server_cfg() -> (Vec<u8>, Arc<rustls::ServerConfig>) {
+        // Static Ed25519 test keypair (CA + server) so native HTTPS tests run on every platform
+        // without external openssl/curl binaries.
+        const CA_SEED: [u8; 32] = [
+            176, 229, 137, 180, 254, 244, 219, 30, 37, 9, 141, 60, 0, 215, 212, 19, 114, 62, 28,
+            146, 32, 36, 134, 210, 186, 121, 152, 212, 56, 68, 82, 32,
+        ];
+        const CA_PUB: [u8; 32] = [
+            25, 47, 122, 61, 198, 12, 70, 231, 116, 176, 179, 81, 152, 37, 186, 106, 68, 48, 210,
+            127, 8, 80, 53, 187, 219, 65, 7, 134, 31, 8, 45, 57,
+        ];
+        const SRV_SEED: [u8; 32] = [
+            77, 176, 232, 241, 128, 211, 41, 39, 231, 173, 156, 62, 96, 242, 31, 154, 81, 245, 91,
+            160, 189, 217, 147, 149, 199, 211, 167, 233, 236, 174, 92, 122,
+        ];
+        const SRV_PUB: [u8; 32] = [
+            202, 57, 5, 10, 189, 48, 15, 95, 219, 211, 156, 88, 97, 134, 5, 10, 241, 40, 30, 105,
+            190, 15, 118, 101, 67, 76, 134, 118, 110, 222, 251, 174,
+        ];
+        fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if body.len() < 0x80 {
+                out.push(body.len() as u8);
+            } else if body.len() <= 0xFF {
+                out.push(0x81);
+                out.push(body.len() as u8);
+            } else {
+                out.push(0x82);
+                out.push((body.len() >> 8) as u8);
+                out.push((body.len() & 0xFF) as u8);
+            }
+            out.extend_from_slice(body);
+            out
+        }
+        fn seq(parts: &[Vec<u8>]) -> Vec<u8> {
+            let mut b = Vec::new();
+            for p in parts {
+                b.extend_from_slice(p);
+            }
+            tlv(0x30, &b)
+        }
+        fn cn(name: &str) -> Vec<u8> {
+            let atv = seq(&[
+                vec![0x06, 0x03, 0x55, 0x04, 0x03],
+                tlv(0x0C, name.as_bytes()),
+            ]);
+            seq(&[tlv(0x31, &atv)])
+        }
+        fn pkcs8(seed: &[u8; 32]) -> Vec<u8> {
+            let mut v = vec![
+                0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+                0x04, 0x20,
+            ];
+            v.extend_from_slice(seed);
+            v
+        }
+        fn spki(pub_k: &[u8; 32]) -> Vec<u8> {
+            let mut v = vec![
+                0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+            ];
+            v.extend_from_slice(pub_k);
+            v
+        }
+        fn build_cert(
+            serial: u8,
+            issuer_cn: &str,
+            issuer_seed: &[u8; 32],
+            subject_cn: &str,
+            subject_pub: &[u8; 32],
+            is_ca: bool,
+        ) -> Vec<u8> {
+            let alg = vec![0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+            let mut exts = vec![
+                seq(&[
+                    vec![0x06, 0x03, 0x55, 0x1D, 0x13],
+                    tlv(0x01, &[0xFF]),
+                    tlv(
+                        0x04,
+                        &if is_ca {
+                            seq(&[tlv(0x01, &[0xFF])])
+                        } else {
+                            seq(&[])
+                        },
+                    ),
+                ]),
+                seq(&[
+                    vec![0x06, 0x03, 0x55, 0x1D, 0x0F],
+                    tlv(0x01, &[0xFF]),
+                    tlv(
+                        0x04,
+                        &tlv(0x03, if is_ca { &[0x01, 0x06] } else { &[0x07, 0x80] }),
+                    ),
+                ]),
+            ];
+            if !is_ca {
+                let san = seq(&[tlv(0x82, b"localhost"), tlv(0x87, &[127, 0, 0, 1])]);
+                exts.push(seq(&[vec![0x06, 0x03, 0x55, 0x1D, 0x11], tlv(0x04, &san)]));
+                let eku = seq(&[vec![
+                    0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+                ]]);
+                exts.push(seq(&[vec![0x06, 0x03, 0x55, 0x1D, 0x25], tlv(0x04, &eku)]));
+            }
+            let tbs = seq(&[
+                tlv(0xA0, &tlv(0x02, &[2])),
+                tlv(0x02, &[serial]),
+                alg.clone(),
+                cn(issuer_cn),
+                seq(&[tlv(0x17, b"200101000000Z"), tlv(0x17, b"491231235959Z")]),
+                cn(subject_cn),
+                spki(subject_pub),
+                tlv(0xA3, &seq(&exts)),
+            ]);
+            let provider = tls_crypto_provider();
+            let key = provider
+                .key_provider
+                .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                    pkcs8(issuer_seed).into(),
+                ))
+                .unwrap();
+            let sig = key
+                .choose_scheme(&[rustls::SignatureScheme::ED25519])
+                .unwrap()
+                .sign(&tbs)
+                .unwrap();
+            let mut sb = Vec::with_capacity(sig.len() + 1);
+            sb.push(0);
+            sb.extend_from_slice(&sig);
+            seq(&[tbs, alg, tlv(0x03, &sb)])
+        }
 
-        // Explicit empty `https_proxy=""` with `no_proxy="localhost,127.0.0.1"` must keep
-        // `--noproxy *` without emitting a second `--noproxy` that would overwrite `*`, and must
-        // clear ambient process proxy env vars (`ProxyHelper.createProxyIfNeeded`).
+        let ca_der = build_cert(1, "ZelBzlmodCA", &CA_SEED, "ZelBzlmodCA", &CA_PUB, true);
+        let srv_der = build_cert(2, "ZelBzlmodCA", &CA_SEED, "localhost", &SRV_PUB, false);
+        let cfg = rustls::ServerConfig::builder_with_provider(tls_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![rustls::pki_types::CertificateDer::from(srv_der)],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(pkcs8(&SRV_SEED).into()),
+            )
+            .unwrap();
+        (ca_der, Arc::new(cfg))
+    }
+
+    fn serve_https<F>(
+        n: usize,
+        srv_cfg: Arc<rustls::ServerConfig>,
+        handler: F,
+    ) -> (u16, Arc<std::sync::Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, &str) -> Vec<u8> + Send + 'static,
+    {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..n {
+                let Ok((mut tcp, _)) = l.accept() else {
+                    break;
+                };
+                let mut conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                {
+                    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                    let mut req_buf = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    loop {
+                        match stream.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => {
+                                req_buf.extend_from_slice(&chunk[..k]);
+                                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if req_buf.is_empty() {
+                        continue;
+                    }
+                    let raw = String::from_utf8_lossy(&req_buf).into_owned();
+                    let path = raw
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("")
+                        .to_string();
+                    seen2.lock().unwrap().push(path.clone());
+                    let resp = handler(&path, &raw);
+                    let _ = stream.write_all(&resp);
+                    let _ = stream.flush();
+                }
+                conn.send_close_notify();
+                let _ = conn.write_tls(&mut tcp);
+            }
+        });
+        (port, seen)
+    }
+
+    #[test]
+    fn proxy_resolution_and_empty_https_proxy_ignore_ambient_env() {
+        // Explicit empty `https_proxy=""` overrides `HTTPS_PROXY` and returns `None` even when
+        // `no_proxy` is set (`ProxyHelper.createProxyIfNeeded`).
         let mut client_env = BTreeMap::new();
         client_env.insert("https_proxy".to_string(), String::new());
         client_env.insert(
@@ -3443,67 +3692,24 @@ mod tests {
             "http://should-not-win:8080".to_string(),
         );
         client_env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
-
-        let dl = Downloader {
-            client_env: client_env.clone(),
-            ..quick()
-        };
-        let cmd = dl.build_curl_command(
-            "https://bcr.bazel.build/modules/foo/1.0/MODULE.bazel",
-            &[],
-            &d.join("tmp.hdr"),
-            &d.join("tmp.out"),
-            0,
+        assert_eq!(
+            resolve_proxy_url(
+                "https://bcr.bazel.build/modules/foo/1.0/MODULE.bazel",
+                &client_env
+            ),
+            None
         );
-        let args: Vec<String> = cmd
-            .get_args()
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect();
-        assert!(
-            !args
-                .iter()
-                .any(|a| a == "-L" || a == "-fsSL" || a == "--max-redirs"),
-            "curl must be single-hop without -L: {args:?}"
-        );
-        let noproxy_vals: Vec<&str> = args
-            .windows(2)
-            .filter_map(|w| (w[0] == "--noproxy").then_some(w[1].as_str()))
-            .collect();
-        assert_eq!(noproxy_vals, vec!["*"], "args: {args:?}");
-        assert!(!args.iter().any(|a| a == "--proxy"), "args: {args:?}");
 
-        // On Windows, `std::process::Command` keys environment overrides ASCII-case-insensitively
-        // (keeping the first inserted casing, e.g. `"http_proxy"` when `"HTTP_PROXY"` is also
-        // removed), whereas Unix keeps distinct case-sensitive entries.
-        let envs: Vec<(String, Option<String>)> = cmd
-            .get_envs()
-            .map(|(k, v)| {
-                (
-                    k.to_string_lossy().into_owned(),
-                    v.map(|val| val.to_string_lossy().into_owned()),
-                )
-            })
-            .collect();
-        for key in AMBIENT_PROXY_ENV_VARS {
-            #[cfg(windows)]
-            let entry = envs
-                .iter()
-                .find(|(k, _)| k.eq_ignore_ascii_case(key))
-                .map(|(_, v)| v);
-            #[cfg(not(windows))]
-            let entry = envs.iter().find(|(k, _)| k.as_str() == key).map(|(_, v)| v);
-            assert_eq!(entry, Some(&None), "missing env_remove({key}): {envs:?}");
-        }
-
-        // Unset `https_proxy` with `no_proxy` set also emits `--noproxy *` only.
+        // Unset `https_proxy` with `no_proxy` set also returns `None`.
         let mut unset_env = BTreeMap::new();
         unset_env.insert("no_proxy".to_string(), "localhost,127.0.0.1".to_string());
         assert_eq!(
-            curl_proxy_args("https://bcr.bazel.build/a", &unset_env),
-            vec!["--noproxy", "*"]
+            resolve_proxy_url("https://bcr.bazel.build/a", &unset_env),
+            None
         );
 
-        // Non-empty `https_proxy` respects `ProxyHelper` leading-dot subdomain-only `no_proxy`.
+        // Non-empty `https_proxy` respects `ProxyHelper` leading-dot subdomain-only `no_proxy`,
+        // `socks://` normalization, and schemeless `host:port` normalization.
         let mut active_env = BTreeMap::new();
         active_env.insert(
             "https_proxy".to_string(),
@@ -3511,72 +3717,44 @@ mod tests {
         );
         active_env.insert("no_proxy".to_string(), ".example.com,localhost".to_string());
         assert_eq!(
-            curl_proxy_args("https://sub.example.com/pkg.tgz", &active_env),
-            vec!["--noproxy", "*"]
+            resolve_proxy_url("https://sub.example.com/pkg.tgz", &active_env),
+            None
         );
         assert_eq!(
-            curl_proxy_args("https://example.com/pkg.tgz", &active_env),
-            vec![
-                "--proxy",
-                "http://corp-proxy.internal:8080",
-                "--noproxy",
-                ""
-            ]
+            resolve_proxy_url("https://example.com/pkg.tgz", &active_env),
+            Some("http://corp-proxy.internal:8080".to_string())
         );
 
-        // End-to-end fake curl invocation under ambient `https_proxy=http://bad-proxy:8080`
-        // verifying the child sees empty proxy env and `--noproxy *`.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let fake_curl = d.join("fake-curl.sh");
-            let log_file = d.join("curl-invoked.log");
-            fs::write(
-                &fake_curl,
-                format!(
-                    "#!/bin/sh\nout=''\nnoproxy_seen=''\nproxy_seen=''\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    --noproxy) noproxy_seen=\"${{noproxy_seen}}|$2\"; shift 2 ;;\n    --proxy) proxy_seen=\"$2\"; shift 2 ;;\n    *) shift ;;\n  esac\ndone\nprintf 'noproxy=%s\\nproxy=%s\\nenv_https=%s\\nenv_HTTPS=%s\\n' \"$noproxy_seen\" \"$proxy_seen\" \"${{https_proxy:-}}\" \"${{HTTPS_PROXY:-}}\" > '{}'\nprintf 'ok-https-payload' > \"$out\"\n",
-                    log_file.display()
-                ),
-            )
-            .unwrap();
-            fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
+        let mut socks_env = BTreeMap::new();
+        socks_env.insert(
+            "https_proxy".to_string(),
+            "socks://127.0.0.1:1080".to_string(),
+        );
+        assert_eq!(
+            resolve_proxy_url("https://bcr.bazel.build/a", &socks_env),
+            Some("socks5://127.0.0.1:1080".to_string())
+        );
 
-            let dl_e2e = Downloader {
-                curl_binary: fake_curl.to_string_lossy().into_owned(),
-                client_env: client_env.clone(),
-                ..quick()
-            };
-            let r = req(
-                vec!["https://bcr.bazel.build/modules/foo/1.0/MODULE.bazel".to_string()],
-                d.join("downloaded.bin"),
-            );
-            dl_e2e.download(&r).unwrap();
-            assert_eq!(
-                fs::read(d.join("downloaded.bin")).unwrap(),
-                b"ok-https-payload"
-            );
-            let logged = fs::read_to_string(&log_file).unwrap();
-            assert_eq!(
-                logged, "noproxy=|*\nproxy=\nenv_https=\nenv_HTTPS=\n",
-                "{logged}"
-            );
-        }
-
-        // Cross-platform real `curl` / `curl.exe` single-hop check (verifies `-D`/`-o` temp file
-        // sharing on Windows NTFS as well as ambient proxy stripping on all platforms).
-        if net_ok() && Command::new("curl").arg("--version").output().is_ok() {
+        // Cross-platform native `ureq` single-hop check under ambient `http_proxy`/`https_proxy`
+        // verifying ambient server-process proxy env vars are completely ignored.
+        if net_ok() {
             let (port_direct, _) = serve(1, |_, _| {
                 b"HTTP/1.1 302 Found\r\nLocation: /next\r\nContent-Length: 0\r\n\r\n".to_vec()
             });
             let mut env_direct = client_env.clone();
             env_direct.insert("http_proxy".to_string(), String::new());
             env_direct.insert("no_proxy".to_string(), "other.example".to_string());
-            let dl_real = Downloader {
-                client_env: env_direct,
-                ..quick()
-            };
             let target = Url::parse(&format!("http://127.0.0.1:{port_direct}/step")).unwrap();
-            let hop = dl_real.curl_single_hop(&target, &[], 0).unwrap();
+            let hop = native_ureq_single_hop(
+                &target,
+                &[],
+                &env_direct,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                None,
+                None,
+            )
+            .unwrap();
             assert_eq!(hop.code, 302);
             assert!(
                 hop.headers
@@ -3587,20 +3765,20 @@ mod tests {
             );
         }
 
-        if std::env::var("ZEL_CURL_AMBIENT_SUBPROC").as_deref() == Ok("1") {
+        if std::env::var("ZEL_NATIVE_AMBIENT_SUBPROC").as_deref() == Ok("1") {
             assert_eq!(
                 std::env::var("https_proxy").as_deref(),
                 Ok("http://127.0.0.1:1")
             );
         } else {
             let exe = std::env::current_exe().unwrap();
-            let sub = Command::new(exe)
+            let sub = std::process::Command::new(exe)
                 .args([
                     "--exact",
-                    "download::tests::curl_proxy_args_and_empty_https_proxy_not_overridden_by_no_proxy",
+                    "download::tests::proxy_resolution_and_empty_https_proxy_ignore_ambient_env",
                     "--nocapture",
                 ])
-                .env("ZEL_CURL_AMBIENT_SUBPROC", "1")
+                .env("ZEL_NATIVE_AMBIENT_SUBPROC", "1")
                 .env("http_proxy", "http://127.0.0.1:1")
                 .env("HTTP_PROXY", "http://127.0.0.1:1")
                 .env("https_proxy", "http://127.0.0.1:1")
@@ -3617,49 +3795,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_curl_header_blocks_handles_connect_tunnel_and_interim_blocks() {
-        // HTTP CONNECT tunnel (`200 Connection established`) followed by HTTP/2 `302` redirect:
-        // must select the origin's `302` block without mixing proxy headers into origin headers.
-        let raw = concat!(
-            "HTTP/1.1 200 Connection established\r\n",
-            "Proxy-Agent: corp-gateway\r\n",
-            "Location: https://wrong-from-proxy.invalid/\r\n",
-            "\r\n",
-            "HTTP/2 302 \r\n",
-            "location: https://sub.bypass.test:8443/pkg.tgz?sig=a:b\r\n",
-            "x-origin: yes\r\n",
-            "\r\n",
-        );
-        let blocks = parse_curl_header_blocks(raw.as_bytes());
-        assert_eq!(blocks.len(), 2);
-        let last = blocks.last().unwrap();
-        assert_eq!(last.code, 302);
-        assert_eq!(last.reason, "");
-        assert_eq!(
-            last.headers,
-            vec![
-                (
-                    "location".to_string(),
-                    "https://sub.bypass.test:8443/pkg.tgz?sig=a:b".to_string()
-                ),
-                ("x-origin".to_string(), "yes".to_string()),
-            ]
-        );
-
-        // Proxy auth challenge (`407`) -> `200 Connection established` -> `100 Continue` -> `200 OK`.
-        let multi = concat!(
-            "HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n",
-            "HTTP/1.1 200 Connection established\r\n\r\n",
-            "HTTP/1.1 100 Continue\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n\r\n",
-        );
-        let mblocks = parse_curl_header_blocks(multi.as_bytes());
-        assert_eq!(mblocks.len(), 4);
-        assert_eq!(mblocks.last().unwrap().code, 200);
-        assert_eq!(mblocks.last().unwrap().reason, "OK");
-
-        // Relative `Location` with a URL inside its query string must stay relative on the same
-        // origin rather than misparsing `/auth?next=https` as a URI scheme.
+    fn relative_location_with_nested_scheme_stays_on_origin() {
         let base = Url::parse("https://origin.example:8443/dir/start").unwrap();
         let joined = base
             .join("/auth/step?next=https://other.example/landing#frag")
@@ -3673,120 +3809,51 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn curl_hop_by_hop_redirects_reevaluate_proxy_no_proxy_scheme_and_auth() {
-        if !net_ok() {
-            return;
-        }
-        // Check that real `curl` is available in PATH.
-        if Command::new("curl").arg("--version").output().is_err() {
-            return;
-        }
-        let d = tmpdir("curl-hop-redirects");
+    fn https_hop_by_hop_redirects_reevaluate_proxy_no_proxy_scheme_and_auth() {
+        let d = tmpdir("https-hop-redirects");
 
-        // Install a thin wrapper around real `curl` that records each single-hop invocation's
-        // `--proxy` / `--noproxy` / target URL, rewrites `https://<host>:<port>/...` to
-        // `http://<host>:<port>/...` so local loopback `TcpListener` servers can serve without TLS
-        // certs, and adds `--resolve <host>:<port>:127.0.0.1` when `--noproxy *` is active so
-        // synthetic test hostnames connect directly to `127.0.0.1`. All `--proxy`, `--noproxy`,
-        // `-D`, `-o`, and `-H` flags built by `Downloader::build_curl_command` are executed by the
-        // real system `curl` binary!
-        let wrapper = d.join("curl-loopback-wrapper.sh");
-        let hop_log = d.join("hops.log");
-        let real_curl = {
-            let out = Command::new("sh")
-                .args(["-c", "command -v curl"])
-                .output()
-                .unwrap();
-            String::from_utf8_lossy(&out.stdout).trim().to_string()
-        };
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-hop_log='{hop_log}'
-real_curl='{real_curl}'
-proxy_val='<none>'
-noproxy_val='<unset>'
-last_idx=$#
-i=0
-while [ $i -lt $# ]; do
-  i=$((i + 1))
-  eval "arg=\${{$i}}"
-  if [ "$arg" = "--proxy" ]; then
-    j=$((i + 1))
-    eval "proxy_val=\${{$j}}"
-  elif [ "$arg" = "--noproxy" ]; then
-    j=$((i + 1))
-    eval "noproxy_val=\${{$j}}"
-  fi
-done
-eval "orig_url=\${{$last_idx}}"
-printf 'url=%s|proxy=%s|noproxy=%s\n' "$orig_url" "$proxy_val" "$noproxy_val" >> "$hop_log"
-
-rewritten_url=$(printf '%s' "$orig_url" | sed 's|^https://|http://|')
-hostport=$(printf '%s' "$rewritten_url" | sed -e 's|^http://||' -e 's|/.*$||')
-
-# Rebuild "$@" replacing only the final URL argument (and adding --resolve for direct hops).
-idx=0
-for a in "$@"; do
-  idx=$((idx + 1))
-  if [ $idx -eq 1 ]; then
-    set --
-  fi
-  if [ $idx -eq $last_idx ]; then
-    if [ "$noproxy_val" = "*" ]; then
-      case "$hostport" in
-        *:*) set -- "$@" --resolve "${{hostport}}:127.0.0.1" ;;
-      esac
-    fi
-    set -- "$@" "$rewritten_url"
-  else
-    set -- "$@" "$a"
-  fi
-done
-exec "$real_curl" "$@"
-"#,
-            hop_log = hop_log.display(),
-            real_curl = real_curl,
-        );
-        fs::write(&wrapper, script).unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-
-        // -------------------------------------------------------------------
-        // 1. Bypassed `no_proxy` host -> redirects to proxied external host:
-        //    Hop 1 (`internal.corp`) must use `--noproxy *` (direct).
-        //    Hop 2 (`external.cdn.test`) must use `--proxy ... --noproxy ""`!
-        // -------------------------------------------------------------------
-        let (proxy_a_port, seen_proxy_a) = serve(1, |path, _| {
-            assert!(
-                path.starts_with("http://external.cdn.test:"),
-                "proxy should receive external hop, got {path}"
-            );
-            ok(b"payload-via-proxy-on-second-hop")
-        });
+        // 1. Bypassed `no_proxy` host -> redirects to proxied external host.
+        let recorded_a = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_a = recorded_a.clone();
         let ext_url = "https://external.cdn.test:18443/archive.tar.gz".to_string();
-        let ext_url_clone = ext_url.clone();
-        let (direct_internal_port, seen_internal) = serve(1, move |path, _| {
-            assert_eq!(path, "/initial.tar.gz");
-            format!("HTTP/1.1 302 Found\r\nLocation: {ext_url_clone}\r\nContent-Length: 0\r\n\r\n")
-                .into_bytes()
-        });
+        let ext_url_c = ext_url.clone();
         let mut env_a = BTreeMap::new();
         env_a.insert(
             "https_proxy".to_string(),
-            format!("http://127.0.0.1:{proxy_a_port}"),
+            "http://127.0.0.1:18888".to_string(),
         );
         env_a.insert(
             "no_proxy".to_string(),
             "internal.corp,localhost".to_string(),
         );
         let dl_a = Downloader {
-            curl_binary: wrapper.to_string_lossy().into_owned(),
             client_env: env_a,
+            https_hop_override: Some(Arc::new(move |url, _hdrs, proxy, _attempt| {
+                let u = url.to_url_string_without_userinfo();
+                rec_a
+                    .lock()
+                    .unwrap()
+                    .push(format!("url={u}|proxy={}", proxy.unwrap_or("<none>")));
+                if url.host == "internal.corp" {
+                    Ok(SingleHopResponse {
+                        code: 302,
+                        reason: "Found".into(),
+                        headers: vec![("location".into(), ext_url_c.clone())],
+                        body: Vec::new(),
+                    })
+                } else {
+                    Ok(SingleHopResponse {
+                        code: 200,
+                        reason: "OK".into(),
+                        headers: Vec::new(),
+                        body: b"payload-via-proxy-on-second-hop".to_vec(),
+                    })
+                }
+            })),
             ..quick()
         };
-        let start_a = format!("https://internal.corp:{direct_internal_port}/initial.tar.gz");
+        let start_a = "https://internal.corp:18080/initial.tar.gz".to_string();
         let out_a = d.join("out-a.bin");
         dl_a.download(&req(vec![start_a.clone()], out_a.clone()))
             .unwrap();
@@ -3794,48 +3861,49 @@ exec "$real_curl" "$@"
             fs::read(&out_a).unwrap(),
             b"payload-via-proxy-on-second-hop"
         );
-        assert_eq!(seen_internal.lock().unwrap().len(), 1);
-        assert_eq!(seen_proxy_a.lock().unwrap().len(), 1);
-        let hops_a = fs::read_to_string(&hop_log).unwrap();
-        let lines_a: Vec<&str> = hops_a.lines().collect();
         assert_eq!(
-            lines_a,
+            *recorded_a.lock().unwrap(),
             vec![
-                format!("url={start_a}|proxy=<none>|noproxy=*"),
-                format!("url={ext_url}|proxy=http://127.0.0.1:{proxy_a_port}|noproxy="),
+                format!("url={start_a}|proxy=<none>"),
+                format!("url={ext_url}|proxy=http://127.0.0.1:18888"),
             ]
         );
 
-        // -------------------------------------------------------------------
-        // 2. Proxied apex host (`bypass.test`) -> redirects to leading-dot
-        //    `no_proxy` subdomain (`sub.bypass.test` with `no_proxy=.bypass.test`):
-        //    Hop 1 (`bypass.test`) must go THROUGH `--proxy`.
-        //    Hop 2 (`sub.bypass.test`) must BYPASS the proxy (`--noproxy *`)!
-        // -------------------------------------------------------------------
-        let _ = fs::remove_file(&hop_log);
-        let (direct_sub_port, seen_direct_sub) = serve(1, |path, _| {
-            assert_eq!(path, "/sub-only.bin");
-            ok(b"payload-direct-from-subdomain")
-        });
-        let sub_url = format!("https://sub.bypass.test:{direct_sub_port}/sub-only.bin");
-        let sub_url_clone = sub_url.clone();
-        let (proxy_b_port, seen_proxy_b) = serve(1, move |path, _| {
-            assert!(
-                path.starts_with("http://bypass.test:"),
-                "only apex host should hit proxy, got {path}"
-            );
-            format!("HTTP/1.1 302 Found\r\nLocation: {sub_url_clone}\r\nContent-Length: 0\r\n\r\n")
-                .into_bytes()
-        });
+        // 2. Proxied apex host (`bypass.test`) -> redirects to leading-dot `no_proxy` subdomain.
+        let recorded_b = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_b = recorded_b.clone();
+        let sub_url = "https://sub.bypass.test:19080/sub-only.bin".to_string();
+        let sub_url_c = sub_url.clone();
         let mut env_b = BTreeMap::new();
         env_b.insert(
             "https_proxy".to_string(),
-            format!("http://127.0.0.1:{proxy_b_port}"),
+            "http://127.0.0.1:19888".to_string(),
         );
         env_b.insert("no_proxy".to_string(), ".bypass.test".to_string());
         let dl_b = Downloader {
-            curl_binary: wrapper.to_string_lossy().into_owned(),
             client_env: env_b,
+            https_hop_override: Some(Arc::new(move |url, _hdrs, proxy, _attempt| {
+                let u = url.to_url_string_without_userinfo();
+                rec_b
+                    .lock()
+                    .unwrap()
+                    .push(format!("url={u}|proxy={}", proxy.unwrap_or("<none>")));
+                if url.host == "bypass.test" {
+                    Ok(SingleHopResponse {
+                        code: 302,
+                        reason: "Found".into(),
+                        headers: vec![("location".into(), sub_url_c.clone())],
+                        body: Vec::new(),
+                    })
+                } else {
+                    Ok(SingleHopResponse {
+                        code: 200,
+                        reason: "OK".into(),
+                        headers: Vec::new(),
+                        body: b"payload-direct-from-subdomain".to_vec(),
+                    })
+                }
+            })),
             ..quick()
         };
         let start_b = "https://bypass.test:19443/apex.bin".to_string();
@@ -3843,54 +3911,33 @@ exec "$real_curl" "$@"
         dl_b.download(&req(vec![start_b.clone()], out_b.clone()))
             .unwrap();
         assert_eq!(fs::read(&out_b).unwrap(), b"payload-direct-from-subdomain");
-        assert_eq!(seen_proxy_b.lock().unwrap().len(), 1);
-        assert_eq!(seen_direct_sub.lock().unwrap().len(), 1);
-        let hops_b = fs::read_to_string(&hop_log).unwrap();
-        let lines_b: Vec<&str> = hops_b.lines().collect();
         assert_eq!(
-            lines_b,
+            *recorded_b.lock().unwrap(),
             vec![
-                format!("url={start_b}|proxy=http://127.0.0.1:{proxy_b_port}|noproxy="),
-                format!("url={sub_url}|proxy=<none>|noproxy=*"),
+                format!("url={start_b}|proxy=http://127.0.0.1:19888"),
+                format!("url={sub_url}|proxy=<none>"),
             ]
         );
 
-        // -------------------------------------------------------------------
-        // 3. Cross-scheme `http://` -> `https://` -> `https://` (`no_proxy`)
-        //    re-evaluates `http_proxy` on hop 1, `https_proxy` on hop 2, and
-        //    `no_proxy` on hop 3, while isolating per-host `req.auth` headers!
-        // -------------------------------------------------------------------
-        let _ = fs::remove_file(&hop_log);
-        let (direct_final_port, seen_final) = serve(1, |_, raw_req| {
-            assert!(
-                !raw_req.to_ascii_lowercase().contains("authorization:"),
-                "auth from earlier hops must never leak to third host: {raw_req}"
-            );
-            ok(b"three-hop-cross-scheme-ok")
-        });
-        let hop3_url = format!("https://direct.local:{direct_final_port}/final.bin");
-        let hop3_clone = hop3_url.clone();
-        let (https_proxy_c_port, seen_https_proxy_c) = serve(1, move |_, raw_req| {
-            assert!(
-                raw_req.contains("Authorization: Bearer hop2-secret"),
-                "hop 2 must receive its own auth header: {raw_req}"
-            );
-            assert!(
-                !raw_req.contains("hop1-secret"),
-                "hop 1 auth must not leak to hop 2: {raw_req}"
-            );
-            format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {hop3_clone}\r\nContent-Length: 0\r\n\r\n").into_bytes()
-        });
+        // 3. Cross-scheme `http://` -> `https://` -> `https://` (`no_proxy`) re-evaluates
+        //    `http_proxy`, `https_proxy`, and `no_proxy` while isolating per-host `req.auth`!
+        if !net_ok() {
+            return;
+        }
+        let hop3_url = "https://direct.local:21443/final.bin".to_string();
+        let hop3_c = hop3_url.clone();
         let hop2_url = "https://secure.remote:20443/step2".to_string();
-        let hop2_clone = hop2_url.clone();
+        let hop2_c = hop2_url.clone();
         let (http_proxy_c_port, seen_http_proxy_c) = serve(1, move |_, raw_req| {
             assert!(
                 raw_req.contains("Authorization: Bearer hop1-secret"),
                 "hop 1 must receive its own auth header: {raw_req}"
             );
-            format!("HTTP/1.1 302 Found\r\nLocation: {hop2_clone}\r\nContent-Length: 0\r\n\r\n")
+            format!("HTTP/1.1 302 Found\r\nLocation: {hop2_c}\r\nContent-Length: 0\r\n\r\n")
                 .into_bytes()
         });
+        let recorded_c = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let rec_c = recorded_c.clone();
         let mut env_c = BTreeMap::new();
         env_c.insert(
             "http_proxy".to_string(),
@@ -3898,12 +3945,42 @@ exec "$real_curl" "$@"
         );
         env_c.insert(
             "https_proxy".to_string(),
-            format!("http://127.0.0.1:{https_proxy_c_port}"),
+            "http://127.0.0.1:20888".to_string(),
         );
         env_c.insert("no_proxy".to_string(), "direct.local".to_string());
         let dl_c = Downloader {
-            curl_binary: wrapper.to_string_lossy().into_owned(),
             client_env: env_c,
+            https_hop_override: Some(Arc::new(move |url, hdrs, proxy, _attempt| {
+                let u = url.to_url_string_without_userinfo();
+                rec_c
+                    .lock()
+                    .unwrap()
+                    .push(format!("url={u}|proxy={}", proxy.unwrap_or("<none>")));
+                let auth_val = hdrs
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("authorization"))
+                    .map(|(_, v)| v.as_str());
+                if url.host == "secure.remote" {
+                    assert_eq!(auth_val, Some("Bearer hop2-secret"));
+                    Ok(SingleHopResponse {
+                        code: 307,
+                        reason: "Temporary Redirect".into(),
+                        headers: vec![("location".into(), hop3_c.clone())],
+                        body: Vec::new(),
+                    })
+                } else {
+                    assert_eq!(
+                        auth_val, None,
+                        "auth from earlier hops must never leak to third host"
+                    );
+                    Ok(SingleHopResponse {
+                        code: 200,
+                        reason: "OK".into(),
+                        headers: Vec::new(),
+                        body: b"three-hop-cross-scheme-ok".to_vec(),
+                    })
+                }
+            })),
             ..quick()
         };
         let hop1_url = "http://plain.remote:8080/step1".to_string();
@@ -3930,130 +4007,160 @@ exec "$real_curl" "$@"
             b"three-hop-cross-scheme-ok"
         );
         assert_eq!(seen_http_proxy_c.lock().unwrap().len(), 1);
-        assert_eq!(seen_https_proxy_c.lock().unwrap().len(), 1);
-        assert_eq!(seen_final.lock().unwrap().len(), 1);
-        let hops_c = fs::read_to_string(&hop_log).unwrap();
-        let lines_c: Vec<&str> = hops_c.lines().collect();
         assert_eq!(
-            lines_c,
+            *recorded_c.lock().unwrap(),
             vec![
-                format!("url={hop2_url}|proxy=http://127.0.0.1:{https_proxy_c_port}|noproxy="),
-                format!("url={hop3_url}|proxy=<none>|noproxy=*"),
+                format!("url={hop2_url}|proxy=http://127.0.0.1:20888"),
+                format!("url={hop3_url}|proxy=<none>"),
             ]
         );
     }
 
-    #[cfg(unix)]
     #[test]
-    fn curl_single_hop_handles_connect_headers_4xx_5xx_mirror_fallback_and_max_redirects() {
-        let d = tmpdir("curl-errors-and-limits");
-        let fake_curl = d.join("stateful-curl.sh");
-        let counter_file = d.join("count.txt");
-        // Stateful fake curl that writes realistic `-D` header blocks (including multi-block
-        // `HTTP/1.1 200 Connection established` tunnels) and `-o` bodies based on URL path.
-        let script = format!(
-            r#"#!/bin/sh
-set -eu
-cnt_file='{cnt}'
-hdr=''
-out=''
-url=''
-while [ $# -gt 0 ]; do
-  case "$1" in
-    -D) hdr="$2"; shift 2 ;;
-    -o) out="$2"; shift 2 ;;
-    --connect-timeout|--speed-time|--speed-limit|-A|--proxy|--noproxy|-H) shift 2 ;;
-    -*) shift ;;
-    *) url="$1"; shift ;;
-  esac
-done
-n=0
-if [ -f "$cnt_file" ]; then n=$(cat "$cnt_file"); fi
-n=$((n + 1))
-printf '%s' "$n" > "$cnt_file"
+    fn native_https_loopback_tls_connect_proxy_4xx_5xx_mirror_fallback_and_max_redirects() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("native-https-e2e");
+        let (ca_der, srv_cfg) = make_test_https_cert_and_server_cfg();
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let flaky_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let flaky_srv = flaky_hits.clone();
+        // Serve all 12 HTTPS requests in this end-to-end test:
+        // 1: untrusted CA check (TLS handshake aborted by client)
+        // 2-3: 301 /start -> 200 /landed via real HTTP CONNECT proxy
+        // 4-5: 404 /404 -> mirror 200 /ok
+        // 6-7: 503 /503 -> retry 200 /503
+        // 8: 501 /501 (no retry)
+        // 9: 302 /empty-loc (no retry)
+        // 10-12: 302 /hop0 -> /hop1 -> /hop2 (max_redirects = 2)
+        let (https_port, _) = serve_https(12, srv_cfg, move |path, _| {
+            let n = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            match path {
+                "/start" => {
+                    b"HTTP/1.1 301 Moved Permanently\r\nLocation: /landed\r\nContent-Length: 0\r\n\r\n"
+                        .to_vec()
+                }
+                "/landed" => ok(b"tunnel-good"),
+                "/404" => b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found".to_vec(),
+                "/ok" => ok(b"from-mirror"),
+                "/503" => {
+                    let f = flaky_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if f == 0 {
+                        b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec()
+                    } else {
+                        ok(b"recovered-503")
+                    }
+                }
+                "/501" => b"HTTP/1.1 501 Not Implemented\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                "/empty-loc" => b"HTTP/1.1 302 Found\r\nLocation: \r\nContent-Length: 0\r\n\r\n".to_vec(),
+                p if p.starts_with("/hop") => format!(
+                    "HTTP/1.1 302 Found\r\nLocation: /hop-{n}\r\nContent-Length: 0\r\n\r\n"
+                )
+                .into_bytes(),
+                _ => b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            }
+        });
 
-case "$url" in
-  https://connect-redir.test/start)
-    printf 'HTTP/1.1 200 Connection established\r\nProxy-Agent: test\r\n\r\nHTTP/1.1 301 Moved Permanently\r\nLocation: /landed\r\n\r\n' > "$hdr"
-    : > "$out"
-    ;;
-  https://connect-redir.test/landed)
-    printf 'HTTP/1.1 200 Connection established\r\n\r\nHTTP/2 200 \r\ncontent-length: 11\r\n\r\n' > "$hdr"
-    printf 'tunnel-good' > "$out"
-    ;;
-  https://missing.test/404)
-    printf 'HTTP/1.1 404 Not Found\r\n\r\n' > "$hdr"
-    printf 'not found' > "$out"
-    ;;
-  https://mirror.test/ok)
-    printf 'HTTP/1.1 200 OK\r\n\r\n' > "$hdr"
-    printf 'from-mirror' > "$out"
-    ;;
-  https://flaky.test/503)
-    if [ "$n" -eq 1 ]; then
-      printf 'HTTP/1.1 503 Service Unavailable\r\n\r\n' > "$hdr"
-      : > "$out"
-    else
-      printf 'HTTP/1.1 200 OK\r\n\r\n' > "$hdr"
-      printf 'recovered-503' > "$out"
-    fi
-    ;;
-  https://perm.test/501)
-    printf 'HTTP/1.1 501 Not Implemented\r\n\r\n' > "$hdr"
-    : > "$out"
-    ;;
-  https://empty-loc.test/302)
-    printf 'HTTP/1.1 302 Found\r\nLocation: \r\n\r\n' > "$hdr"
-    : > "$out"
-    ;;
-  https://chain.test/hop*)
-    printf 'HTTP/1.1 302 Found\r\nLocation: /hop-%s\r\n\r\n' "$n" > "$hdr"
-    : > "$out"
-    ;;
-  *)
-    printf 'HTTP/1.1 500 Unexpected\r\n\r\n' > "$hdr"
-    : > "$out"
-    ;;
-esac
-"#,
-            cnt = counter_file.display(),
-        );
-        fs::write(&fake_curl, script).unwrap();
-        fs::set_permissions(&fake_curl, fs::Permissions::from_mode(0o755)).unwrap();
-
-        let base_dl = Downloader {
-            curl_binary: fake_curl.to_string_lossy().into_owned(),
+        // 0. Untrusted CA fails immediately with a TLS error (non-retryable).
+        let untrusted_dl = Downloader {
             retries: 2,
             ..quick()
         };
-
-        // 1. Multi-block CONNECT + relative 301 redirect -> HTTP/2 200 OK.
-        let _ = fs::remove_file(&counter_file);
-        base_dl
+        let tls_err = untrusted_dl
             .download(&req(
-                vec!["https://connect-redir.test/start".to_string()],
+                vec![format!("https://127.0.0.1:{https_port}/landed")],
+                d.join("untrusted.bin"),
+            ))
+            .unwrap_err();
+        assert!(
+            tls_err.contains("TLS error"),
+            "expected TLS error for untrusted self-signed cert, got: {tls_err}"
+        );
+
+        // 1. Real HTTP CONNECT proxy tunneling HTTPS + relative 301 redirect -> 200 OK.
+        let connect_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let connect_port = connect_listener.local_addr().unwrap().port();
+        let connect_seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let connect_seen_t = connect_seen.clone();
+        std::thread::spawn(move || {
+            for _ in 0..2 {
+                let Ok((mut cli, _)) = connect_listener.accept() else {
+                    break;
+                };
+                connect_seen_t.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut head = Vec::new();
+                let mut b = [0u8; 1];
+                while cli.read_exact(&mut b).is_ok() {
+                    head.push(b[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&head);
+                let target = line
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap()
+                    .to_string();
+                let mut up = TcpStream::connect(&target).unwrap();
+                cli.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                    .unwrap();
+                let mut cli_r = cli.try_clone().unwrap();
+                let mut up_w = up.try_clone().unwrap();
+                let t = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut cli_r, &mut up_w);
+                    let _ = up_w.shutdown(std::net::Shutdown::Write);
+                });
+                let _ = std::io::copy(&mut up, &mut cli);
+                let _ = cli.shutdown(std::net::Shutdown::Write);
+                let _ = t.join();
+            }
+        });
+        let mut proxy_env = BTreeMap::new();
+        proxy_env.insert(
+            "https_proxy".to_string(),
+            format!("http://127.0.0.1:{connect_port}"),
+        );
+        let proxy_dl = Downloader {
+            client_env: proxy_env,
+            extra_root_certs: Some(vec![ca_der.clone()]),
+            retries: 2,
+            ..quick()
+        };
+        proxy_dl
+            .download(&req(
+                vec![format!("https://127.0.0.1:{https_port}/start")],
                 d.join("tunnel.bin"),
             ))
             .unwrap();
         assert_eq!(fs::read(d.join("tunnel.bin")).unwrap(), b"tunnel-good");
-        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "2");
+        assert_eq!(connect_seen.load(std::sync::atomic::Ordering::SeqCst), 2);
 
-        // 2. 404 Not Found on primary HTTPS URL is unrecoverable (no retries) and falls back to mirror!
-        let _ = fs::remove_file(&counter_file);
+        let base_dl = Downloader {
+            extra_root_certs: Some(vec![ca_der]),
+            retries: 2,
+            ..quick()
+        };
+
+        // 2. 404 Not Found on primary HTTPS URL is unrecoverable (no retries) and falls back to mirror.
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let _ = take_warnings();
         base_dl
             .download(&req(
                 vec![
-                    "https://missing.test/404".to_string(),
-                    "https://mirror.test/ok".to_string(),
+                    format!("https://127.0.0.1:{https_port}/404"),
+                    format!("https://127.0.0.1:{https_port}/ok"),
                 ],
                 d.join("mirror.bin"),
             ))
             .unwrap();
         assert_eq!(fs::read(d.join("mirror.bin")).unwrap(), b"from-mirror");
         assert_eq!(
-            fs::read_to_string(&counter_file).unwrap(),
-            "2",
+            hits.load(std::sync::atomic::Ordering::SeqCst) - before,
+            2,
             "404 must not retry before falling back to mirror"
         );
         let warnings = take_warnings();
@@ -4065,36 +4172,36 @@ esac
         );
 
         // 3. 503 Service Unavailable IS retried and recovers on second attempt.
-        let _ = fs::remove_file(&counter_file);
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         base_dl
             .download(&req(
-                vec!["https://flaky.test/503".to_string()],
+                vec![format!("https://127.0.0.1:{https_port}/503")],
                 d.join("503.bin"),
             ))
             .unwrap();
         assert_eq!(fs::read(d.join("503.bin")).unwrap(), b"recovered-503");
-        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "2");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst) - before, 2);
 
         // 4. 501 Not Implemented is permanent (not retried).
-        let _ = fs::remove_file(&counter_file);
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let err_501 = base_dl
             .download(&req(
-                vec!["https://perm.test/501".to_string()],
+                vec![format!("https://127.0.0.1:{https_port}/501")],
                 d.join("501.bin"),
             ))
             .unwrap_err();
         assert!(err_501.contains("501"), "{err_501}");
         assert_eq!(
-            fs::read_to_string(&counter_file).unwrap(),
-            "1",
+            hits.load(std::sync::atomic::Ordering::SeqCst) - before,
+            1,
             "501 must not be retried"
         );
 
         // 5. Empty `Location:` header on 302 fails cleanly without retrying.
-        let _ = fs::remove_file(&counter_file);
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let err_loc = base_dl
             .download(&req(
-                vec!["https://empty-loc.test/302".to_string()],
+                vec![format!("https://127.0.0.1:{https_port}/empty-loc")],
                 d.join("loc.bin"),
             ))
             .unwrap_err();
@@ -4102,17 +4209,17 @@ esac
             err_loc.contains("Redirect 302 without Location header"),
             "{err_loc}"
         );
-        assert_eq!(fs::read_to_string(&counter_file).unwrap(), "1");
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst) - before, 1);
 
         // 6. `max_redirects` limit is enforced on HTTPS redirect chains without retrying.
-        let _ = fs::remove_file(&counter_file);
+        let before = hits.load(std::sync::atomic::Ordering::SeqCst);
         let dl_cap = Downloader {
             max_redirects: 2,
             ..base_dl
         };
         let err_cap = dl_cap
             .download(&req(
-                vec!["https://chain.test/hop0".to_string()],
+                vec![format!("https://127.0.0.1:{https_port}/hop0")],
                 d.join("cap.bin"),
             ))
             .unwrap_err();
@@ -4121,8 +4228,8 @@ esac
             "{err_cap}"
         );
         assert_eq!(
-            fs::read_to_string(&counter_file).unwrap(),
-            "3",
+            hits.load(std::sync::atomic::Ordering::SeqCst) - before,
+            3,
             "max_redirects=2 must stop after initial hop + 2 redirects"
         );
     }

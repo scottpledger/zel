@@ -329,6 +329,12 @@ impl Drop for EvalPhaseGuard {
     }
 }
 
+pub(crate) struct TagMeta {
+    pub dev_dependency: bool,
+    pub sort_key: (i64, i64),
+    pub _pin: Arc<zel_starlark::StructValue>,
+}
+
 #[derive(Default)]
 pub(crate) struct RtState {
     pub rule_defs: Vec<RuleDef>,
@@ -366,6 +372,9 @@ pub(crate) struct RtState {
     /// Package loader used for `.bzl` files that do not define repository rules / extensions
     /// (rule definitions such as rules_cc, which need the full rule-building builtins).
     pub loader: Option<Arc<zel_packages::PackageLoader>>,
+    /// Side-table storing metadata + pinned `Arc` for Bzlmod tag structs keyed by `Arc::as_ptr`
+    /// so internal metadata does not leak into `dir(tag)` or `structs.to_dict(tag)`.
+    pub tag_meta: HashMap<usize, TagMeta>,
     pub me: Weak<Rt>,
 }
 
@@ -1658,13 +1667,18 @@ impl Rt {
                     v.type_name()
                 ));
             };
-            let Value::Struct(s) = v else {
+            // `attr.*()` values made by the package loader (`Value::Host("attribute", ..)` or
+            // `_attr_type` struct) are accepted alongside bzlmod's own `_attr_kind` structs.
+            let s = if let Some(pkg_attr) = zel_packages::loader::resolve_package_attr(v) {
+                pkg_attr
+            } else if let Value::Struct(s) = v {
+                if !s.fields.contains_key("_attr_kind") && !s.fields.contains_key("_attr_type") {
+                    return err("attrs must be created with attr.*()");
+                }
+                Arc::clone(s)
+            } else {
                 return err("attrs must be created with attr.*()");
             };
-            if !s.fields.contains_key("_attr_kind") && !s.fields.contains_key("_attr_type") {
-                return err("attrs must be created with attr.*()");
-            }
-            // `attr.*()` values made by the package loader (`_attr_type`) are accepted too.
             let kind = s
                 .fields
                 .get("_attr_kind")

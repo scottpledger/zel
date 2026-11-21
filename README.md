@@ -4,7 +4,7 @@
 
 ## Architecture
 
-Zel is organized into a 19-crate zero-external-dependency Rust workspace under `crates/`:
+Zel is organized into a 19-crate Rust workspace under `crates/`:
 
 | Crate | Responsibility |
 | :--- | :--- |
@@ -56,8 +56,7 @@ bazel test //crates/...
 
 ### Dependencies
 
-Zel requires no external crates or runtime dependencies, with the following system utilities expected on the host:
-- `curl` (used for standard network HTTP/HTTPS operations, such as accessing remote registries like `https://bcr.bazel.build` or downloading external dependencies).
+Zel compiles into a single self-contained native binary with no required runtime CLI tools for TLS (`rustls` + `rustls-rustcrypto`), HTTP/HTTPS downloads (`ureq`), or zstd execution log compression (`ruzstd`). System root CA certificates are loaded via `rustls-native-certs` with a built-in `webpki-roots` fallback for minimal containers.
 
 ### Development Helper (`scripts/zel_dev.sh`)
 
@@ -119,8 +118,8 @@ Option parsing differences that are inherent to the implementation language:
   order from a `HashSet<Class<? extends OptionsBase>>` (`BlazeCommandUtils.getOptions`), i.e. it depends on the identity
   hash codes of the option classes in the running JVM; ties between equally distant candidates (`--nobogus` ->
   `--noemacs` in Bazel 9.3.2) therefore cannot be reproduced. Zel iterates in declaration order.
-* `HttpConnector` retries (8 attempts, `100ms << n` jittered back-off, 1s..10s connect timeouts) are reproduced by
-  shelling out to `curl` per attempt (there is no TLS stack without external crates).
+* `HttpConnector` retries (8 attempts, `100ms << n` jittered back-off, 1s..10s connect timeouts) are implemented natively
+  in-process using `ureq` + `rustls` rather than Java's `HttpURLConnection`.
 
 ## License
 

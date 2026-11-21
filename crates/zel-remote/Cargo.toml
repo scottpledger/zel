@@ -9,4 +9,8 @@ zel-proto = { workspace = true }
 zel-sandbox = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
+rustls = { workspace = true }
+rustls-native-certs = { workspace = true }
+rustls-rustcrypto = { workspace = true }
+webpki-roots = { workspace = true }
 

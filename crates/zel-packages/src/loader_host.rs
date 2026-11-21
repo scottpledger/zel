@@ -2891,12 +2891,21 @@ fn serde_attr_id(fields: BTreeMap<String, Value>) -> String {
     idx.to_string()
 }
 
-fn resolve_attr_struct(v: &Value) -> Result<Arc<StructValue>, Option<&'static str>> {
+/// Resolves an opaque `Value::Host("attribute", id)` created by `PackageLoader`'s `attr.*()`
+/// into its backing attribute definition struct.
+pub fn resolve_package_attr(v: &Value) -> Option<Arc<StructValue>> {
     match v {
         Value::Host(kind, id) if kind == "attribute" => {
-            let idx: usize = id.parse().map_err(|_| None)?;
-            ATTR_DEFS.lock().unwrap().get(idx).cloned().ok_or(None)
+            let idx: usize = id.parse().ok()?;
+            ATTR_DEFS.lock().unwrap().get(idx).cloned()
         }
+        _ => None,
+    }
+}
+
+fn resolve_attr_struct(v: &Value) -> Result<Arc<StructValue>, Option<&'static str>> {
+    match v {
+        Value::Host(kind, _) if kind == "attribute" => resolve_package_attr(v).ok_or(None),
         Value::Struct(s) if s.fields.contains_key("_attr_type") => Ok(Arc::clone(s)),
         Value::Struct(_) => Err(Some("struct")),
         _ => Err(None),
