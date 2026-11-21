@@ -136,7 +136,13 @@ pub trait DiffAwareness: Send + Sync {
 
     /// Called right before a `FILE_STATE` or `DIRECTORY_LISTING_STATE` node reads `path` on disk
     /// so an active OS file watcher can attach a watch before the read occurs.
-    fn prepare_watch(&self, _path: &PathFragment, _is_dir: bool) {}
+    fn prepare_watch(&self, _root: &PathFragment, _path: &PathFragment, _is_dir: bool) {}
+
+    /// Called when this `DiffAwareness` is attached to an executor. `has_existing_nodes` is `true`
+    /// when the graph already contains cached filesystem nodes evaluated before this watcher was
+    /// active, so the watcher must reconcile them on the next diff even if watches are installed
+    /// before `get_diff` runs.
+    fn on_attached(&self, _has_existing_nodes: bool) {}
 
     /// Releases cached watch state (e.g. when the Skyframe graph is cleared).
     fn reset(&self) {}

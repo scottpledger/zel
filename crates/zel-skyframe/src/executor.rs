@@ -89,9 +89,9 @@ impl SkyframeExecutor {
         let diff = Arc::new(RwLock::new(default_awareness()));
         let watch_hook: crate::WatchHook = {
             let diff_slot = Arc::clone(&diff);
-            Arc::new(move |path, is_dir| {
+            Arc::new(move |root, path, is_dir| {
                 let d = Arc::clone(&diff_slot.read().unwrap());
-                d.prepare_watch(path, is_dir);
+                d.prepare_watch(root, path, is_dir);
             })
         };
         evaluator
@@ -176,6 +176,7 @@ impl SkyframeExecutor {
     }
 
     pub fn set_diff_awareness(&self, d: Arc<dyn DiffAwareness>) {
+        d.on_attached(self.evaluator.node_count() > 0);
         *self.diff.write().unwrap() = d;
     }
 

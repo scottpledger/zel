@@ -1675,3 +1675,145 @@ fn watchfs_get_current_view_and_directory_rename_fallback() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_dir_watches() {
+    let dir = tmpdir("watchfs_late_attach");
+    std::fs::write(dir.join("a.txt"), "v1").unwrap();
+    std::fs::write(dir.join("b.txt"), "b1").unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+
+    let k_a = SkyKey::FileState(rooted(&ws, "a.txt"));
+    let k_b = SkyKey::FileState(rooted(&ws, "b.txt"));
+    let k_missing = SkyKey::FileState(rooted(&ws, "late_dir/item.txt"));
+
+    // Populate `a.txt` under StatDiffAwareness before WatchFsDiffAwareness is attached.
+    let r1 = exec.evaluator.evaluate(std::slice::from_ref(&k_a));
+    assert!(!r1.has_error());
+
+    // Edit `a.txt` BEFORE attaching WatchFsDiffAwareness.
+    std::fs::write(dir.join("a.txt"), "v2-edited-before-watch").unwrap();
+
+    // Attach WatchFsDiffAwareness to the non-empty graph, then evaluate `b.txt` (which calls
+    // `prepare_watch` on `ws` BEFORE `sync()` runs!).
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+    assert!(!exec
+        .evaluator
+        .evaluate(&[k_b.clone(), k_missing.clone()])
+        .has_error());
+
+    // `sync()` must still detect the pre-attachment edit to `a.txt` even though `ws` is now
+    // watched via `b.txt`'s `prepare_watch`.
+    let report = exec.sync("opts");
+    assert!(
+        report.modified_keys >= 1,
+        "pre-existing edited node must be invalidated on first diff after attach: {report:?}"
+    );
+    let r2 = exec.evaluator.evaluate(std::slice::from_ref(&k_a));
+    assert!(matches!(
+        r2.get::<FileStateValue>(&k_a),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == "v2-edited-before-watch".len() as u64
+    ));
+
+    // Now create `late_dir/item.txt`, sync, re-evaluate (upgrading the previously missing-dir
+    // watch via `prepare_watch`), and verify subsequent edits inside `late_dir` are caught
+    // incrementally without needing fallback.
+    std::fs::create_dir_all(dir.join("late_dir")).unwrap();
+    std::fs::write(dir.join("late_dir").join("item.txt"), "created").unwrap();
+    let _ = exec.sync("opts");
+    let r3 = exec.evaluator.evaluate(std::slice::from_ref(&k_missing));
+    assert!(matches!(
+        r3.get::<FileStateValue>(&k_missing),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == 7
+    ));
+
+    std::fs::write(
+        dir.join("late_dir").join("item.txt"),
+        "edited-after-upgrade",
+    )
+    .unwrap();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![k_missing]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn watchfs_invalidates_descendants_when_directory_symlink_is_repointed() {
+    let dir = tmpdir("watchfs_symlink_repoint");
+    let target_a = dir.join("target_a");
+    let target_b = dir.join("target_b");
+    std::fs::create_dir_all(&target_a).unwrap();
+    std::fs::create_dir_all(&target_b).unwrap();
+    std::fs::write(target_a.join("foo.txt"), "from_a").unwrap();
+    std::fs::write(target_b.join("foo.txt"), "from_b_longer").unwrap();
+    std::fs::write(target_b.join("extra.txt"), "extra").unwrap();
+    std::os::unix::fs::symlink(&target_a, dir.join("link_dir")).unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+
+    let k_link_file = SkyKey::FileState(rooted(&ws, "link_dir/foo.txt"));
+    let k_link_dir = SkyKey::DirectoryListingState(rooted(&ws, "link_dir"));
+    let roots = [k_link_file.clone(), k_link_dir.clone()];
+    let r1 = exec.evaluator.evaluate(&roots);
+    assert!(matches!(
+        r1.get::<FileStateValue>(&k_link_file),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == 6
+    ));
+    assert_eq!(
+        r1.get::<DirectoryListingStateValue>(&k_link_dir)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+
+    // Atomically repoint `link_dir` from `target_a` to `target_b` (emits IN_MOVED_TO without
+    // IN_ISDIR because the moved entry is a symlink, not a directory).
+    let tmp_link = dir.join(".link_dir.new");
+    std::os::unix::fs::symlink(&target_b, &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, dir.join("link_dir")).unwrap();
+
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff else {
+        panic!("expected keys diff on symlink repoint, got {diff:?}");
+    };
+    assert!(
+        keys.contains(&k_link_file),
+        "descendant FILE_STATE under repointed symlink must be invalidated: {keys:?}"
+    );
+    assert!(
+        keys.contains(&k_link_dir),
+        "DIRECTORY_LISTING_STATE of repointed symlink must be invalidated: {keys:?}"
+    );
+
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    let r2 = exec.evaluator.evaluate(&roots);
+    assert!(matches!(
+        r2.get::<FileStateValue>(&k_link_file),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == "from_b_longer".len() as u64
+    ));
+    assert_eq!(
+        r2.get::<DirectoryListingStateValue>(&k_link_dir)
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+
+    // Subsequent edits inside `target_b` must be detected via the refreshed watch on `link_dir`.
+    std::fs::write(target_b.join("foo.txt"), "from_b_updated").unwrap();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_link_file]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

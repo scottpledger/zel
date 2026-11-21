@@ -691,7 +691,7 @@ pub trait SkyFunction: Send + Sync {
 
 /// Callback invoked before a filesystem SkyFunction reads a path on disk so an active OS file
 /// watcher can register a watch prior to the read.
-pub type WatchHook = Arc<dyn Fn(&PathFragment, bool) + Send + Sync>;
+pub type WatchHook = Arc<dyn Fn(&PathFragment, &PathFragment, bool) + Send + Sync>;
 
 /// Built-in `FILE_STATE` SkyFunction backed by `zel_vfs::FileSystem`. Digests are cached by
 /// `(path, size, mtime)` so re-checking an unchanged file does not re-read it.
@@ -816,7 +816,7 @@ impl SkyFunction for FileStateFunction {
         let full_path = rooted_path.as_path();
         if let Some(hook) = &self.watch_hook {
             if self.fs.is_os_filesystem() {
-                hook(&full_path, false);
+                hook(rooted_path.root(), &full_path, false);
             }
         }
         Ok(Some(Arc::new(self.compute_state(&full_path)?)))
@@ -1070,7 +1070,7 @@ impl SkyFunction for DirectoryListingStateFunction {
         let path = rp.as_path();
         if let Some(hook) = &self.watch_hook {
             if self.fs.is_os_filesystem() {
-                hook(&path, true);
+                hook(rp.root(), &path, true);
             }
         }
         Ok(Some(Arc::new(Self::compute_state(

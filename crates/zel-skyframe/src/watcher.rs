@@ -304,6 +304,61 @@ mod linux {
             }
         }
 
+        fn ensure_watched_with_ancestors(
+            &mut self,
+            root: &PathFragment,
+            target_dir: &PathFragment,
+            expect_exists: bool,
+        ) -> WatchOutcome {
+            let mut outcome = self.ensure_watched(target_dir, expect_exists);
+            if matches!(outcome, WatchOutcome::FallbackRequired) {
+                return outcome;
+            }
+            // Watch ancestor directories up to `root` (skipping filesystem root `/`) so that
+            // replacing an intermediate symlink or renaming a parent directory inside the root
+            // delivers an inotify event on its parent. Stops at the first already-watched ancestor
+            // so steady-state lookups do zero extra syscalls.
+            let is_fs_root = root.path_string().len() == root.drive_str_length();
+            let mut cur = target_dir.parent_directory();
+            while let Some(ancestor) = cur {
+                if is_fs_root {
+                    // For AbsoluteRoot keys, watch the immediate parent only (never `/`).
+                    if !self.dir_to_wd.contains_key(&ancestor)
+                        && ancestor.path_string().len() > ancestor.drive_str_length()
+                    {
+                        match self.ensure_watched(&ancestor, false) {
+                            WatchOutcome::AlreadyCovered => {}
+                            WatchOutcome::NewlyWatched => {
+                                outcome = WatchOutcome::NewlyWatched;
+                            }
+                            WatchOutcome::FallbackRequired => {
+                                return WatchOutcome::FallbackRequired;
+                            }
+                        }
+                    }
+                    break;
+                }
+                if !ancestor.starts_with(root) {
+                    break;
+                }
+                if self.dir_to_wd.contains_key(&ancestor) {
+                    break;
+                }
+                match self.ensure_watched(&ancestor, false) {
+                    WatchOutcome::AlreadyCovered => break,
+                    WatchOutcome::NewlyWatched => {
+                        outcome = WatchOutcome::NewlyWatched;
+                    }
+                    WatchOutcome::FallbackRequired => return WatchOutcome::FallbackRequired,
+                }
+                if &ancestor == root {
+                    break;
+                }
+                cur = ancestor.parent_directory();
+            }
+            outcome
+        }
+
         fn watch_tree_locked(&mut self, root: &PathFragment, max_depth: usize) {
             if self.fd < 0 {
                 return;
@@ -349,6 +404,14 @@ mod linux {
             self.watched_missing_dirs
                 .retain(|_, ancestor| !dirs.contains(ancestor));
             dirs
+        }
+
+        fn has_watches_or_missing_under(&self, prefix: &PathFragment) -> bool {
+            self.dir_to_wd.keys().any(|d| d.starts_with(prefix))
+                || self
+                    .watched_missing_dirs
+                    .keys()
+                    .any(|d| d.starts_with(prefix))
         }
 
         fn remove_watches_under(&mut self, prefix: &PathFragment) {
@@ -527,6 +590,28 @@ mod linux {
                         if (ev.mask & IN_ATTRIB) != 0 {
                             view.dirty_directories.insert(child);
                         }
+                    } else if (ev.mask & (DIR_ENTRY_EVENTS | IN_ATTRIB)) != 0 {
+                        // Inotify does not set `IN_ISDIR` on symlinks (including directory
+                        // symlinks). If a symlink is created, deleted, replaced, or moved — or
+                        // an entry that previously had watched/missing descendants changes —
+                        // invalidate the entire logical subtree beneath it, drop stale watches
+                        // pointing at the old target inode, and reconcile via fallback.
+                        let was_watched = self.has_watches_or_missing_under(&child);
+                        let is_symlink_now = std::fs::symlink_metadata(child.path_string())
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false);
+                        if was_watched || is_symlink_now {
+                            view.dirty_subtrees.push(child.clone());
+                            self.remove_watches_under(&child);
+                            self.prune_missing_under(&child);
+                            if std::fs::metadata(child.path_string())
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false)
+                            {
+                                new_subdirs.push(child);
+                            }
+                            view.requires_full_fallback = true;
+                        }
                     }
                 }
             }
@@ -668,11 +753,12 @@ mod linux {
             let mut state = self.state.lock().unwrap();
             let mut all_already_covered = true;
             for (k, v) in &nodes {
-                let Some((target, expect_exists)) = watch_target_for_node(k, v.as_ref()) else {
+                let Some((root, target, expect_exists)) = watch_target_for_node(k, v.as_ref())
+                else {
                     continue;
                 };
                 if !matches!(
-                    state.ensure_watched(&target, expect_exists),
+                    state.ensure_watched_with_ancestors(&root, &target, expect_exists),
                     WatchOutcome::AlreadyCovered
                 ) {
                     all_already_covered = false;
@@ -690,7 +776,7 @@ mod linux {
     fn watch_target_for_node(
         key: &SkyKey,
         value: &dyn crate::SkyValue,
-    ) -> Option<(PathFragment, bool)> {
+    ) -> Option<(PathFragment, PathFragment, bool)> {
         match key {
             SkyKey::FileState(rp) => {
                 let p = rp.as_path();
@@ -699,7 +785,7 @@ mod linux {
                     value.as_any().downcast_ref::<FileStateValue>(),
                     Some(FileStateValue::NonExistent)
                 );
-                Some((target, expect_exists))
+                Some((rp.root().clone(), target, expect_exists))
             }
             SkyKey::DirectoryListingState(rp) => {
                 let target = rp.as_path();
@@ -708,7 +794,7 @@ mod linux {
                     .downcast_ref::<DirectoryListingStateValue>()
                     .map(|d| d.exists)
                     .unwrap_or(true);
-                Some((target, expect_exists))
+                Some((rp.root().clone(), target, expect_exists))
             }
             _ => None,
         }
@@ -719,14 +805,24 @@ mod linux {
             "watchfs"
         }
 
-        fn prepare_watch(&self, path: &PathFragment, is_dir: bool) {
+        fn prepare_watch(&self, root: &PathFragment, path: &PathFragment, is_dir: bool) {
             let target = if is_dir {
                 path.clone()
             } else {
                 path.parent_directory().unwrap_or_else(|| path.clone())
             };
             let mut state = self.state.lock().unwrap();
-            let _ = state.ensure_watched(&target, false);
+            // Always try watching `target` itself first (`expect_exists = true`) so that a
+            // directory previously tracked as missing via an ancestor is upgraded to a direct
+            // watch before the node reads its contents, and ensure ancestors up to `root` are
+            // watched so symlink repointing or parent renames are observed.
+            let _ = state.ensure_watched_with_ancestors(root, &target, true);
+        }
+
+        fn on_attached(&self, has_existing_nodes: bool) {
+            if has_existing_nodes {
+                self.mark_needs_full_fallback();
+            }
         }
 
         fn reset(&self) {
@@ -759,14 +855,15 @@ mod linux {
                 // watched directory is reconciled once, not just the first node that added it.
                 let mut newly_watched_targets: HashSet<PathFragment> = HashSet::new();
                 for (idx, (k, v)) in nodes.iter().enumerate() {
-                    let Some((target, expect_exists)) = watch_target_for_node(k, v.as_ref()) else {
+                    let Some((root, target, expect_exists)) = watch_target_for_node(k, v.as_ref())
+                    else {
                         continue;
                     };
                     if newly_watched_targets.contains(&target) {
                         unwatched.push(idx);
                         continue;
                     }
-                    match state.ensure_watched(&target, expect_exists) {
+                    match state.ensure_watched_with_ancestors(&root, &target, expect_exists) {
                         WatchOutcome::AlreadyCovered => {}
                         WatchOutcome::NewlyWatched => {
                             newly_watched_targets.insert(target);
