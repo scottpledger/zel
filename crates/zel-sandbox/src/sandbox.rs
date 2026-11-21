@@ -2324,7 +2324,10 @@ impl SandboxRunner {
         }
         let use_external_timeout = linux_sandbox_used || external_pw_used;
         let opt = ProcessWrapperOptions {
-            graceful_sigterm: graceful,
+            // When invoking an external `linux-sandbox` or `process-wrapper` binary, send SIGTERM
+            // first on cancellation so the wrapper can cleanly terminate its child session/pgrp
+            // (avoiding orphaned grandchildren holding stdout/stderr pipes open).
+            graceful_sigterm: graceful || use_external_timeout,
             timeout_secs: if use_external_timeout {
                 0.0
             } else {

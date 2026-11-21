@@ -1342,7 +1342,8 @@ pub fn execute_spawn_local_with(
     let opt = process_wrapper::ProcessWrapperOptions {
         graceful_sigterm: spawn
             .execution_info
-            .contains_key("supports-graceful-termination"),
+            .contains_key("supports-graceful-termination")
+            || using_external_pw,
         timeout_secs: if using_external_pw {
             0.0
         } else {
