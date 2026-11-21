@@ -531,7 +531,11 @@ pub(crate) fn build_runtime(
             Some(cfg.kill_delay),
         ));
     }
-    if sandbox::linux_sandbox_supported() {
+    if sandbox::linux_sandbox_supported_at(
+        &exec_root,
+        cfg.kill_delay.as_secs(),
+        cfg.sandbox.linux_sandbox_path.as_deref(),
+    ) {
         runners.push(SandboxRunner::new(
             SandboxKind::Linux,
             &exec_root,

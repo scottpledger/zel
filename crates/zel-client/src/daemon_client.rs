@@ -1085,6 +1085,9 @@ pub fn ensure_correct_running_version(
             })?;
         }
     }
+    if ib.is_dir() {
+        let _ = zel_sandbox::sandbox::ensure_embedded_sandbox_tools(ib);
+    }
     Ok(killed)
 }
 

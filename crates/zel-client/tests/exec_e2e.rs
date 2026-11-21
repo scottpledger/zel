@@ -270,7 +270,9 @@ fn strategies_sandbox_and_error_messages() {
     );
     let (_, _) = w.build(&["//pkg:ok", "--nosandbox_debug"]);
     assert!(
-        !sb.join("processwrapper-sandbox").exists() && !sb.join("darwin-sandbox").exists(),
+        !sb.join("processwrapper-sandbox").exists()
+            && !sb.join("darwin-sandbox").exists()
+            && !sb.join("linux-sandbox").exists(),
         "cleaned after build"
     );
     // Invalid resource flags.

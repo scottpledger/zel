@@ -132,6 +132,150 @@ impl SandboxKind {
     }
 }
 
+static SELF_DISPATCH_EXE: OnceLock<PathBuf> = OnceLock::new();
+
+#[cfg(unix)]
+static DISPATCH_TMP_ID: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+extern "C" {
+    fn geteuid() -> u32;
+}
+
+/// Registers the running `zel` executable as capable of multi-call dispatch for `linux-sandbox`
+/// and `process-wrapper` when invoked via a symlink/argv0 with those names.
+///
+/// Called explicitly from `zel-client`'s `main()` so test harnesses (`cargo test`) never
+/// symlink the Rust test runner binary as `linux-sandbox` or `process-wrapper`.
+pub fn register_self_dispatch_exe(exe: PathBuf) {
+    let resolved = std::fs::canonicalize(&exe).unwrap_or(exe);
+    let _ = SELF_DISPATCH_EXE.set(resolved);
+}
+
+/// Returns the registered multi-call `zel` binary path, if running inside the `zel` binary.
+pub fn self_dispatch_exe() -> Option<&'static Path> {
+    SELF_DISPATCH_EXE.get().map(PathBuf::as_path)
+}
+
+#[cfg(unix)]
+fn materialize_dispatch_symlink(link_path: &Path, target_exe: &Path) -> io::Result<()> {
+    if let Ok(existing) = std::fs::read_link(link_path) {
+        if existing == target_exe {
+            return Ok(());
+        }
+    }
+    // Never overwrite a real (non-symlink) standalone binary placed at `link_path`.
+    if let Ok(md) = std::fs::symlink_metadata(link_path) {
+        if !md.file_type().is_symlink() {
+            return Ok(());
+        }
+    }
+    let Some(parent) = link_path.parent() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid dispatch symlink path: {}", link_path.display()),
+        ));
+    };
+    std::fs::create_dir_all(parent)?;
+    let name = link_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("tool");
+    let tmp = parent.join(format!(
+        ".{name}.tmp-{}-{}",
+        std::process::id(),
+        DISPATCH_TMP_ID.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::os::unix::fs::symlink(target_exe, &tmp)?;
+    if let Err(e) = std::fs::rename(&tmp, link_path) {
+        let _ = std::fs::remove_file(&tmp);
+        if std::fs::read_link(link_path).ok().as_deref() == Some(target_exe) {
+            return Ok(());
+        }
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_embedded_sandbox_tools_with(install_base: &Path, target_exe: &Path) -> io::Result<()> {
+    materialize_dispatch_symlink(&install_base.join("linux-sandbox"), target_exe)?;
+    materialize_dispatch_symlink(&install_base.join("process-wrapper"), target_exe)?;
+    Ok(())
+}
+
+/// Ensures `<install_base>/linux-sandbox` and `<install_base>/process-wrapper` symlinks point to
+/// the registered multi-call `zel` binary (no-op outside the `zel` binary or on non-Unix).
+pub fn ensure_embedded_sandbox_tools(install_base: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        if let Some(exe) = self_dispatch_exe() {
+            ensure_embedded_sandbox_tools_with(install_base, exe)?;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = install_base;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn self_dispatch_cache_dir(target_exe: &Path) -> PathBuf {
+    let hash = zel_util::md5::hex_digest(target_exe.to_string_lossy().as_bytes());
+    let uid = unsafe { geteuid() };
+    std::env::temp_dir().join(format!("zel-sandbox-dispatch-{uid}-{}", &hash[..16]))
+}
+
+fn find_embedded_tool_with(
+    exec_root: Option<&Path>,
+    tool_name: &str,
+    env_var: &str,
+    self_exe: Option<&Path>,
+) -> Option<String> {
+    if let Ok(p) = std::env::var(env_var) {
+        if !p.is_empty() && Path::new(&p).exists() {
+            return Some(p);
+        }
+    }
+    if let Some(er) = exec_root {
+        if let Some(output_base) = er.parent().and_then(|p| p.parent()) {
+            let install_dir = output_base.join("install");
+            let p = install_dir.join(tool_name);
+            if p.exists() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+            #[cfg(unix)]
+            if let Some(exe) = self_exe {
+                // Only create symlinks inside an already-initialized `<output_base>/install` dir
+                // so we never create a regular directory that collides with the install symlink.
+                if install_dir.is_dir()
+                    && materialize_dispatch_symlink(&p, exe).is_ok()
+                    && p.exists()
+                {
+                    return Some(p.to_string_lossy().into_owned());
+                }
+            }
+        }
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let cand = dir.join(tool_name);
+            if cand.exists() {
+                return Some(cand.to_string_lossy().into_owned());
+            }
+        }
+    }
+    #[cfg(unix)]
+    if let Some(exe) = self_exe {
+        let cand = self_dispatch_cache_dir(exe).join(tool_name);
+        if materialize_dispatch_symlink(&cand, exe).is_ok() && cand.exists() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = self_exe;
+    None
+}
+
 /// `LinuxSandboxedSpawnRunner.isSupported`: live-probes `linux-sandbox` when present on Linux.
 pub fn linux_sandbox_supported() -> bool {
     if !cfg!(target_os = "linux") {
@@ -161,46 +305,48 @@ pub fn linux_sandbox_supported_at(
     crate::linux::probe_linux_sandbox(&bin, Some(exec_root), kill_grace_secs).is_ok()
 }
 
-fn find_linux_sandbox_binary_default() -> Option<String> {
-    if let Ok(p) = std::env::var("ZEL_LINUX_SANDBOX") {
-        if !p.is_empty() && Path::new(&p).exists() {
-            return Some(p);
-        }
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let cand = dir.join("linux-sandbox");
-            if cand.exists() {
-                return Some(cand.to_string_lossy().into_owned());
-            }
-        }
-    }
-    None
+/// Locates `linux-sandbox` without a specific exec root (env override, sibling binary, or
+/// materialized multi-call dispatch symlink for the running `zel` binary).
+pub fn find_linux_sandbox_binary_default() -> Option<String> {
+    find_embedded_tool_with(
+        None,
+        "linux-sandbox",
+        "ZEL_LINUX_SANDBOX",
+        self_dispatch_exe(),
+    )
 }
 
-fn find_linux_sandbox_binary(exec_root: &Path) -> Option<String> {
-    if let Some(output_base) = exec_root.parent().and_then(|p| p.parent()) {
-        let p = output_base.join("install/linux-sandbox");
-        if p.exists() {
-            return Some(p.to_string_lossy().into_owned());
-        }
-    }
-    if let Some(p) = find_linux_sandbox_binary_default() {
-        return Some(p);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        let user = std::env::var("USER").unwrap_or_else(|_| "ubuntu".into());
-        let install_root = PathBuf::from(&home).join(format!(".cache/bazel/_bazel_{user}/install"));
-        if let Ok(rd) = std::fs::read_dir(&install_root) {
-            for e in rd.flatten() {
-                let cand = e.path().join("linux-sandbox");
-                if cand.exists() {
-                    return Some(cand.to_string_lossy().into_owned());
-                }
-            }
-        }
-    }
-    None
+/// Locates `linux-sandbox` for `exec_root`, preferring `<output_base>/install/linux-sandbox`
+/// (materializing a symlink to the running `zel` binary when available).
+pub fn find_linux_sandbox_binary(exec_root: &Path) -> Option<String> {
+    find_embedded_tool_with(
+        Some(exec_root),
+        "linux-sandbox",
+        "ZEL_LINUX_SANDBOX",
+        self_dispatch_exe(),
+    )
+}
+
+/// Locates `process-wrapper` without a specific exec root (env override, sibling binary, or
+/// materialized multi-call dispatch symlink for the running `zel` binary).
+pub fn find_process_wrapper_binary_default() -> Option<String> {
+    find_embedded_tool_with(
+        None,
+        "process-wrapper",
+        "ZEL_PROCESS_WRAPPER",
+        self_dispatch_exe(),
+    )
+}
+
+/// Locates `process-wrapper` for `exec_root`, preferring `<output_base>/install/process-wrapper`
+/// (materializing a symlink to the running `zel` binary when available).
+pub fn find_process_wrapper_binary(exec_root: &Path) -> Option<String> {
+    find_embedded_tool_with(
+        Some(exec_root),
+        "process-wrapper",
+        "ZEL_PROCESS_WRAPPER",
+        self_dispatch_exe(),
+    )
 }
 
 fn shell_escape_arg(s: &str) -> String {
@@ -1810,11 +1956,18 @@ impl SandboxRunner {
         let pw_bin = self
             .options
             .process_wrapper_path
-            .as_deref()
-            .or(spawn.process_wrapper_path.as_deref());
+            .clone()
+            .or_else(|| spawn.process_wrapper_path.clone())
+            .or_else(|| {
+                if matches!(self.kind, SandboxKind::ProcessWrapper | SandboxKind::Darwin) {
+                    find_process_wrapper_binary(&self.exec_root)
+                } else {
+                    None
+                }
+            });
         let mut external_pw_used = false;
         if self.kind == SandboxKind::ProcessWrapper {
-            if let Some(pw) = pw_bin {
+            if let Some(pw) = pw_bin.as_deref() {
                 let b = PwCommandLineBuilder {
                     wrapper: pw.to_string(),
                     args: argv,
@@ -1843,7 +1996,7 @@ impl SandboxRunner {
                 Some(&darwin_stats_path),
             );
             std::fs::write(&config, text)?;
-            if let Some(pw) = pw_bin {
+            if let Some(pw) = pw_bin.as_deref() {
                 let b = PwCommandLineBuilder {
                     wrapper: pw.to_string(),
                     args: argv,
@@ -2765,5 +2918,128 @@ mod tests {
                 "ok"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn self_dispatch_not_active_in_unit_tests_and_materializes_symlinks() {
+        // In unit tests (`cargo test`), `zel-client`'s `main()` has not run, so the test harness
+        // binary must never be registered or symlinked as `linux-sandbox` / `process-wrapper`.
+        assert!(self_dispatch_exe().is_none());
+
+        let root = tmp("self-dispatch");
+        let ob_with_install = root.join("ob1");
+        let er_with_install = ob_with_install.join("execroot/_main");
+        std::fs::create_dir_all(ob_with_install.join("install")).unwrap();
+        std::fs::create_dir_all(&er_with_install).unwrap();
+
+        let no_env = format!("ZEL_TEST_NO_ENV_{}", std::process::id());
+        assert!(
+            find_embedded_tool_with(Some(&er_with_install), "linux-sandbox", &no_env, None)
+                .is_none(),
+            "without registered self_exe, no symlink should be materialized"
+        );
+        assert!(!ob_with_install.join("install/linux-sandbox").exists());
+
+        // Synthetic `zel` executable path.
+        let fake_zel = root.join("bin/zel");
+        std::fs::create_dir_all(fake_zel.parent().unwrap()).unwrap();
+        std::fs::write(&fake_zel, "#!/bin/sh\nexit 0\n").unwrap();
+        crate::set_executable_mode(&fake_zel).unwrap();
+        let fake_zel = std::fs::canonicalize(&fake_zel).unwrap();
+
+        // With an initialized `<ob>/install` dir, `find_embedded_tool_with` creates the symlinks
+        // inside `<ob>/install/`.
+        let ls = find_embedded_tool_with(
+            Some(&er_with_install),
+            "linux-sandbox",
+            &no_env,
+            Some(&fake_zel),
+        )
+        .expect("linux-sandbox symlink materialized in install dir");
+        assert_eq!(
+            PathBuf::from(&ls),
+            ob_with_install.join("install/linux-sandbox")
+        );
+        assert_eq!(std::fs::read_link(&ls).unwrap(), fake_zel);
+
+        let pw = find_embedded_tool_with(
+            Some(&er_with_install),
+            "process-wrapper",
+            &no_env,
+            Some(&fake_zel),
+        )
+        .expect("process-wrapper symlink materialized in install dir");
+        assert_eq!(
+            PathBuf::from(&pw),
+            ob_with_install.join("install/process-wrapper")
+        );
+        assert_eq!(std::fs::read_link(&pw).unwrap(), fake_zel);
+
+        // When `<ob>/install` does NOT exist yet, do not create a real `install` directory (which
+        // would collide with the client's `install` -> `<install_base>` symlink); fall back to the
+        // temp dispatch cache directory instead.
+        let ob_no_install = root.join("ob2");
+        let er_no_install = ob_no_install.join("execroot/_main");
+        std::fs::create_dir_all(&er_no_install).unwrap();
+        let cached_ls = find_embedded_tool_with(
+            Some(&er_no_install),
+            "linux-sandbox",
+            &no_env,
+            Some(&fake_zel),
+        )
+        .expect("linux-sandbox symlink materialized in dispatch cache dir");
+        assert!(
+            !ob_no_install.join("install").exists(),
+            "must not create a real install dir before install symlink setup"
+        );
+        assert_eq!(
+            Path::new(&cached_ls).file_name().and_then(|s| s.to_str()),
+            Some("linux-sandbox")
+        );
+        assert_eq!(std::fs::read_link(&cached_ls).unwrap(), fake_zel);
+        let _ = std::fs::remove_dir_all(self_dispatch_cache_dir(&fake_zel));
+
+        // `ensure_embedded_sandbox_tools_with` refreshes stale symlinks but preserves real files.
+        let ib = root.join("install_base");
+        std::fs::create_dir_all(&ib).unwrap();
+        let old_zel = root.join("bin/old-zel");
+        std::fs::write(&old_zel, "#!/bin/sh\nexit 0\n").unwrap();
+        std::os::unix::fs::symlink(&old_zel, ib.join("linux-sandbox")).unwrap();
+        // Place a real regular file at `process-wrapper` to verify it is never clobbered.
+        std::fs::write(ib.join("process-wrapper"), "standalone-binary").unwrap();
+
+        ensure_embedded_sandbox_tools_with(&ib, &fake_zel).unwrap();
+        assert_eq!(
+            std::fs::read_link(ib.join("linux-sandbox")).unwrap(),
+            fake_zel
+        );
+        assert!(!std::fs::symlink_metadata(ib.join("process-wrapper"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(
+            std::fs::read_to_string(ib.join("process-wrapper")).unwrap(),
+            "standalone-binary"
+        );
+
+        // Explicit env var override takes precedence over install dir and self-dispatch.
+        let override_bin = root.join("custom-linux-sandbox");
+        std::fs::write(&override_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        let override_var = format!("ZEL_TEST_OVERRIDE_LS_{}", std::process::id());
+        std::env::set_var(&override_var, &override_bin);
+        let resolved = find_embedded_tool_with(
+            Some(&er_with_install),
+            "linux-sandbox",
+            &override_var,
+            Some(&fake_zel),
+        );
+        std::env::remove_var(&override_var);
+        assert_eq!(
+            resolved.as_deref(),
+            Some(override_bin.to_string_lossy().as_ref())
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

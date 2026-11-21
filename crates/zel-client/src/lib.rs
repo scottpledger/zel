@@ -1407,6 +1407,10 @@ fn run_background_daemon(args: &[String]) -> i32 {
     let Ok(listener) = TcpListener::bind(("127.0.0.1", command_port)) else {
         return ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code();
     };
+    let ib_path = std::path::Path::new(install_base.path_string());
+    if ib_path.is_dir() {
+        let _ = zel_sandbox::sandbox::ensure_embedded_sandbox_tools(ib_path);
+    }
     let runtime =
         create_default_runtime(workspace_dir, output_base, install_base, output_user_root);
     match zel_server::daemon::serve_grpc(listener, runtime, cfg) {

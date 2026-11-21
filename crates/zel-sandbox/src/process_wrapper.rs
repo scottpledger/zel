@@ -971,6 +971,46 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     Ok((termination, wrapper_sig))
 }
 
+/// Entry point for the `process-wrapper` standalone binary and multi-call `zel` dispatch.
+pub fn main_entry(argv: &[String]) -> ! {
+    let program = argv
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "process-wrapper".to_string());
+    let args = argv.get(1..).unwrap_or(&[]);
+    let opt = match parse_args(&program, args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprint!("{msg}");
+            std::process::exit(1);
+        }
+    };
+    let (termination, wrapper_sig) = match run_standalone(&opt) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("process-wrapper: execvp({}, ...): {e}", opt.args[0]);
+            std::process::exit(1);
+        }
+    };
+    if let Some(sig) = wrapper_sig {
+        #[cfg(unix)]
+        unsafe {
+            reraise_signal_to_self(sig);
+        }
+        std::process::exit(128 + sig);
+    }
+    match termination {
+        Termination::Signaled(sig) => {
+            #[cfg(unix)]
+            unsafe {
+                reraise_signal_to_self(sig);
+            }
+            std::process::exit(128 + sig);
+        }
+        Termination::Exited(c) => std::process::exit(c),
+    }
+}
+
 /// Normalizes `argv[0]` for Windows `CreateProcessW`, matching Bazel's
 /// `WindowsSubprocessFactory.processArgv0` and `AsExecutablePathForCreateProcess`: any executable
 /// path containing `'/'` or `'\\'` has `'/'` converted to `'\\'` so Windows command-line parsers
