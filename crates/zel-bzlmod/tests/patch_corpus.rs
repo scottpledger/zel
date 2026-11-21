@@ -13,14 +13,25 @@ fn copy_tree(from: &Path, to: &Path) {
     }
     for e in std::fs::read_dir(from).unwrap() {
         let e = e.unwrap();
-        let (src, dst) = (e.path(), to.join(e.file_name()));
+        let file_name = e.file_name();
+        let src = e.path();
         let ft = std::fs::symlink_metadata(&src).unwrap().file_type();
         if ft.is_symlink() {
-            std::os::unix::fs::symlink(std::fs::read_link(&src).unwrap(), &dst).unwrap();
+            std::os::unix::fs::symlink(std::fs::read_link(&src).unwrap(), to.join(file_name))
+                .unwrap();
         } else if ft.is_dir() {
-            copy_tree(&src, &dst);
+            copy_tree(&src, &to.join(file_name));
+        } else if let Some(link_name) = file_name
+            .to_str()
+            .and_then(|name| name.strip_suffix(".symlink"))
+        {
+            // Escaping symlinks (e.g. -> /tmp, -> /etc/hosts) are stored as declarative
+            // `<name>.symlink` marker files in git so tooling never walks host paths.
+            let target = std::fs::read_to_string(&src).unwrap();
+            let target = target.trim_end_matches(['\r', '\n']);
+            std::os::unix::fs::symlink(target, to.join(link_name)).unwrap();
         } else {
-            std::fs::copy(&src, &dst).unwrap();
+            std::fs::copy(&src, to.join(file_name)).unwrap();
         }
     }
 }
@@ -180,5 +191,36 @@ fn native_patch_matches_bazel_patchutil() {
         failures.len(),
         names.len(),
         failures.join("\n\n")
+    );
+}
+
+#[test]
+fn patch_corpus_contains_no_repo_escaping_symlinks() {
+    fn check_dir(dir: &Path, escapes: &mut Vec<String>) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            let ft = std::fs::symlink_metadata(&p).unwrap().file_type();
+            if ft.is_symlink() {
+                let target = std::fs::read_link(&p).unwrap();
+                if target.is_absolute()
+                    || target
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    escapes.push(format!("{} -> {}", p.display(), target.display()));
+                }
+            } else if ft.is_dir() {
+                check_dir(&p, escapes);
+            }
+        }
+    }
+
+    let corpus = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/patch_corpus");
+    let mut escapes = Vec::new();
+    check_dir(&corpus, &mut escapes);
+    assert!(
+        escapes.is_empty(),
+        "patch_corpus must store escaping symlinks as *.symlink marker files, found:\n{}",
+        escapes.join("\n")
     );
 }
