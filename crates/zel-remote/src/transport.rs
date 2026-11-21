@@ -529,7 +529,9 @@ impl Read for TlsReader {
                     self.raw_pos += fed;
                     let pr = c.process_new_packets();
                     let ww = c.wants_write();
-                    (pr, ww, fed > 0)
+                    let progressed =
+                        fed > 0 || pr.as_ref().is_ok_and(|s| s.plaintext_bytes_to_read() > 0);
+                    (pr, ww, progressed)
                 };
                 if wants_write {
                     self.try_flush_pending();
