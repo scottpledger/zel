@@ -2875,28 +2875,38 @@ impl PackageLoader {
         for (k, v) in kw {
             fields.insert(k, v);
         }
-        Ok(Value::Host(
-            "attribute".to_string(),
-            serde_attr_id(fields),
-        ))
+        Ok(register_attr_descriptor(fields))
     }
 }
 
 static ATTR_DEFS: Mutex<Vec<Arc<StructValue>>> = Mutex::new(Vec::new());
 
-fn serde_attr_id(fields: BTreeMap<String, Value>) -> String {
+/// Registers an `attr.*()` descriptor in the shared process-wide registry and returns the opaque
+/// `Value::Host("attribute", id)` value (`type(...) == "Attribute"`).
+pub fn register_attr_descriptor(fields: BTreeMap<String, Value>) -> Value {
     let mut reg = ATTR_DEFS.lock().unwrap();
     let idx = reg.len();
     reg.push(Arc::new(StructValue::new(fields)));
-    idx.to_string()
+    Value::Host("attribute".to_string(), idx.to_string())
+}
+
+/// Resolves an opaque `Value::Host("attribute", id)` descriptor back to its underlying fields.
+pub fn lookup_attr_descriptor(v: &Value) -> Option<Arc<StructValue>> {
+    let Value::Host(kind, id) = v else {
+        return None;
+    };
+    if kind != "attribute" {
+        return None;
+    }
+    let idx: usize = id.parse().ok()?;
+    ATTR_DEFS.lock().unwrap().get(idx).cloned()
 }
 
 fn resolve_attr_struct(v: &Value) -> Result<Arc<StructValue>, Option<&'static str>> {
+    if let Some(s) = lookup_attr_descriptor(v) {
+        return Ok(s);
+    }
     match v {
-        Value::Host(kind, id) if kind == "attribute" => {
-            let idx: usize = id.parse().map_err(|_| None)?;
-            ATTR_DEFS.lock().unwrap().get(idx).cloned().ok_or(None)
-        }
         Value::Struct(s) if s.fields.contains_key("_attr_type") => Ok(Arc::clone(s)),
         Value::Struct(_) => Err(Some("struct")),
         _ => Err(None),
