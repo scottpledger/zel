@@ -764,7 +764,6 @@ pub fn serve_grpc(
                         let still_idle = *d.running.lock().unwrap() == 0
                             && d.activity_epoch.load(Ordering::SeqCst) == epoch;
                         if still_idle {
-                            disk_cache_gc_done_epoch = Some(epoch);
                             let cancel = Arc::new(AtomicBool::new(false));
                             *d.active_gc_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
                             let output_base = d.rt.dirs.output_base.path_string().to_string();
@@ -781,11 +780,20 @@ pub fn serve_grpc(
                                     );
                                 }) {
                                 Ok(handle) => {
+                                    disk_cache_gc_done_epoch = Some(epoch);
                                     active_disk_cache_gc =
                                         Some(ActiveDiskCacheGc { cancel, handle });
                                 }
-                                Err(_) => {
+                                Err(err) => {
                                     *d.active_gc_cancel.lock().unwrap() = None;
+                                    let _ = zel_exec::layout::append_server_log(
+                                        std::path::Path::new(d.rt.dirs.output_base.path_string()),
+                                        d.rt.server_pid,
+                                        zel_exec::layout::server_start_secs(),
+                                        &format!(
+                                            "W Failed to spawn disk cache GC thread (will retry while idle): {err}"
+                                        ),
+                                    );
                                 }
                             }
                         }
