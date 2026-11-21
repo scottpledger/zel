@@ -1904,3 +1904,59 @@ fn watchfs_overflow_resets_stale_watch_mappings_and_rewatches_recreated_dir() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_absolute_root_keys_never_watch_workspace_parent_directory() {
+    let dir = tmpdir("watchfs_no_parent_escape");
+    let ws_dir = dir.join("my_workspace");
+    let sub_dir = ws_dir.join("pkg");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(ws_dir.join("MODULE.bazel"), "module(name = 't')\n").unwrap();
+    std::fs::write(sub_dir.join("BUILD"), "# build\n").unwrap();
+
+    let parent_pf = PathFragment::create(&dir.to_string_lossy());
+    let ws_pf = PathFragment::create(&ws_dir.to_string_lossy());
+    let sub_pf = PathFragment::create(&sub_dir.to_string_lossy());
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let k_module = SkyKey::FileState(
+        crate::recording_fs::rooted(&ws_pf.get_child("MODULE.bazel").unwrap()).unwrap(),
+    );
+    let k_build = SkyKey::FileState(
+        crate::recording_fs::rooted(&sub_pf.get_child("BUILD").unwrap()).unwrap(),
+    );
+
+    // 1. With root boundaries (as zel-server configures): watches `<ws>` and `<ws>/pkg`,
+    //    never escapes above `<ws>` to watch `<ws>.parent()`.
+    let exec_bounded = SkyframeExecutor::new(Arc::clone(&fs), ws_pf.clone());
+    let watcher_bounded = Arc::new(WatchFsDiffAwareness::with_root_boundaries(
+        std::slice::from_ref(&ws_pf),
+    ));
+    exec_bounded.set_diff_awareness(Arc::clone(&watcher_bounded) as Arc<dyn DiffAwareness>);
+    let _ = exec_bounded
+        .evaluator
+        .evaluate(&[k_module.clone(), k_build.clone()]);
+    assert!(watcher_bounded.is_directory_watched(&ws_pf));
+    assert!(watcher_bounded.is_directory_watched(&sub_pf));
+    assert!(
+        !watcher_bounded.is_directory_watched(&parent_pf),
+        "workspace parent directory {parent_pf} must never be watched"
+    );
+
+    // 2. Without root boundaries (`WatchFsDiffAwareness::new()`): AbsoluteRoot keys still
+    //    must not watch `<ws>.parent()`.
+    let exec_unbounded = SkyframeExecutor::new(Arc::clone(&fs), ws_pf.clone());
+    let watcher_unbounded = Arc::new(WatchFsDiffAwareness::new());
+    exec_unbounded.set_diff_awareness(Arc::clone(&watcher_unbounded) as Arc<dyn DiffAwareness>);
+    let _ = exec_unbounded
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_module));
+    assert!(watcher_unbounded.is_directory_watched(&ws_pf));
+    assert!(
+        !watcher_unbounded.is_directory_watched(&parent_pf),
+        "unbounded AbsoluteRoot watch must not escape to parent directory {parent_pf}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

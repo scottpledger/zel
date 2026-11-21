@@ -185,6 +185,10 @@ mod linux {
         /// Watch descriptors explicitly removed via `inotify_rm_watch` so their trailing
         /// `IN_IGNORED` notifications do not trigger spurious fallbacks.
         explicitly_removed_wds: HashSet<i32>,
+        /// Root directory boundaries (e.g. workspace root) used to bound ancestor watches for
+        /// `AbsoluteRoot` (`/`) keys so the watcher never escapes above a workspace into `$HOME`
+        /// or `/tmp`. Preserved across `reset()`.
+        root_boundaries: Vec<PathFragment>,
         needs_full_fallback: bool,
     }
 
@@ -210,8 +214,27 @@ mod linux {
                 dir_to_wd: HashMap::new(),
                 watched_missing_dirs: HashMap::new(),
                 explicitly_removed_wds: HashSet::new(),
+                root_boundaries: Vec::new(),
                 needs_full_fallback: fd < 0,
             }
+        }
+
+        fn effective_root(
+            &self,
+            root: &PathFragment,
+            target_dir: &PathFragment,
+        ) -> Option<PathFragment> {
+            let is_fs_root = root.path_string().len() == root.drive_str_length();
+            if !is_fs_root {
+                return Some(root.clone());
+            }
+            self.root_boundaries
+                .iter()
+                .filter(|b| {
+                    b.path_string().len() > b.drive_str_length() && target_dir.starts_with(b)
+                })
+                .max_by_key(|b| b.path_string().len())
+                .cloned()
         }
 
         fn add_watch_exact(&mut self, dir: &PathFragment) -> Result<bool, WatchErr> {
@@ -249,6 +272,15 @@ mod linux {
             target_dir: &PathFragment,
             expect_exists: bool,
         ) -> WatchOutcome {
+            self.ensure_watched_bounded(target_dir, expect_exists, None)
+        }
+
+        fn ensure_watched_bounded(
+            &mut self,
+            target_dir: &PathFragment,
+            expect_exists: bool,
+            boundary: Option<&PathFragment>,
+        ) -> WatchOutcome {
             if self.fd < 0 {
                 return WatchOutcome::FallbackRequired;
             }
@@ -274,6 +306,14 @@ mod linux {
                 Err(WatchErr::NotDirOrNotFound) => {
                     let mut cur = target_dir.parent_directory();
                     while let Some(ancestor) = cur {
+                        if ancestor.path_string().len() <= ancestor.drive_str_length() {
+                            break;
+                        }
+                        if let Some(bound) = boundary {
+                            if !ancestor.starts_with(bound) {
+                                break;
+                            }
+                        }
                         if self.dir_to_wd.contains_key(&ancestor) {
                             self.watched_missing_dirs
                                 .insert(target_dir.clone(), ancestor);
@@ -310,48 +350,39 @@ mod linux {
             target_dir: &PathFragment,
             expect_exists: bool,
         ) -> WatchOutcome {
-            let mut outcome = self.ensure_watched(target_dir, expect_exists);
+            let boundary = self.effective_root(root, target_dir);
+            let mut outcome =
+                self.ensure_watched_bounded(target_dir, expect_exists, boundary.as_ref());
             if matches!(outcome, WatchOutcome::FallbackRequired) {
                 return outcome;
             }
-            // Watch ancestor directories up to `root` (skipping filesystem root `/`) so that
-            // replacing an intermediate symlink or renaming a parent directory inside the root
-            // delivers an inotify event on its parent. Stops at the first already-watched ancestor
-            // so steady-state lookups do zero extra syscalls.
-            let is_fs_root = root.path_string().len() == root.drive_str_length();
+            // Watch ancestor directories up to the effective root boundary so that replacing an
+            // intermediate symlink or renaming a parent directory inside the root delivers an
+            // inotify event on its parent. For unrooted `AbsoluteRoot` (`/`) keys with no matching
+            // root boundary, do not walk up to `target_dir.parent_directory()` (which could be
+            // `$HOME` or `/tmp`).
+            let Some(bound) = boundary else {
+                return outcome;
+            };
+            if target_dir == &bound || !target_dir.starts_with(&bound) {
+                return outcome;
+            }
             let mut cur = target_dir.parent_directory();
             while let Some(ancestor) = cur {
-                if is_fs_root {
-                    // For AbsoluteRoot keys, watch the immediate parent only (never `/`).
-                    if !self.dir_to_wd.contains_key(&ancestor)
-                        && ancestor.path_string().len() > ancestor.drive_str_length()
-                    {
-                        match self.ensure_watched(&ancestor, false) {
-                            WatchOutcome::AlreadyCovered => {}
-                            WatchOutcome::NewlyWatched => {
-                                outcome = WatchOutcome::NewlyWatched;
-                            }
-                            WatchOutcome::FallbackRequired => {
-                                return WatchOutcome::FallbackRequired;
-                            }
-                        }
-                    }
-                    break;
-                }
-                if !ancestor.starts_with(root) {
+                if !ancestor.starts_with(&bound) {
                     break;
                 }
                 if self.dir_to_wd.contains_key(&ancestor) {
                     break;
                 }
-                match self.ensure_watched(&ancestor, false) {
+                match self.ensure_watched_bounded(&ancestor, false, Some(&bound)) {
                     WatchOutcome::AlreadyCovered => break,
                     WatchOutcome::NewlyWatched => {
                         outcome = WatchOutcome::NewlyWatched;
                     }
                     WatchOutcome::FallbackRequired => return WatchOutcome::FallbackRequired,
                 }
-                if &ancestor == root {
+                if ancestor == bound {
                     break;
                 }
                 cur = ancestor.parent_directory();
@@ -696,13 +727,29 @@ mod linux {
             }
         }
 
+        /// Creates a watcher configured with root directory boundaries (without eagerly walking
+        /// them) so ancestor watches for `AbsoluteRoot` (`/`) keys never escape above those roots.
+        pub fn with_root_boundaries(roots: &[PathFragment]) -> Self {
+            let watcher = Self::new();
+            {
+                let mut state = watcher.state.lock().unwrap();
+                state.root_boundaries = roots.to_vec();
+            }
+            watcher
+        }
+
         /// Creates a watcher and recursively watches every existing directory under `roots`.
         pub fn with_roots(roots: &[PathFragment]) -> Self {
-            let watcher = Self::new();
+            let watcher = Self::with_root_boundaries(roots);
             for root in roots {
                 watcher.watch_tree(root);
             }
             watcher
+        }
+
+        /// Returns `true` if `dir` is currently registered with `inotify`.
+        pub fn is_directory_watched(&self, dir: &PathFragment) -> bool {
+            self.state.lock().unwrap().dir_to_wd.contains_key(dir)
         }
 
         /// Returns `true` if the underlying `inotify` descriptor initialized successfully.
@@ -962,8 +1009,16 @@ mod fallback {
             }
         }
 
+        pub fn with_root_boundaries(_roots: &[PathFragment]) -> Self {
+            Self::new()
+        }
+
         pub fn with_roots(_roots: &[PathFragment]) -> Self {
             Self::new()
+        }
+
+        pub fn is_directory_watched(&self, _dir: &PathFragment) -> bool {
+            false
         }
 
         pub fn is_native_active(&self) -> bool {

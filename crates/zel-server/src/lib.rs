@@ -391,8 +391,13 @@ impl BlazeRuntime {
             return;
         }
         if want_watchfs {
-            self.skyframe
-                .set_diff_awareness(Arc::new(zel_skyframe::WatchFsDiffAwareness::new()));
+            let mut roots = vec![self.dirs.workspace_dir.clone()];
+            if let Ok(ext) = self.dirs.output_base.get_child("external") {
+                roots.push(ext);
+            }
+            self.skyframe.set_diff_awareness(Arc::new(
+                zel_skyframe::WatchFsDiffAwareness::with_root_boundaries(&roots),
+            ));
         } else {
             self.skyframe
                 .set_diff_awareness(zel_skyframe::diff::default_awareness());
