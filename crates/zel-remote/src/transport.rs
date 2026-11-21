@@ -555,12 +555,11 @@ impl Read for TlsReader {
                 let mut c = self.conn.lock().unwrap();
                 match c.reader().read(out) {
                     Ok(k) => return Ok(k),
-                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::UnexpectedEof,
-                            "peer closed connection without sending TLS close_notify",
-                        ));
-                    }
+                    // Many HTTP/1.1 servers and proxies close TCP on `Connection: close` without
+                    // sending a TLS `close_notify` alert; treat EOF after all decrypted bytes are
+                    // drained as clean EOF (`Ok(0)`) so `read_to_end` preserves complete bodies
+                    // (framing/digest validation catches genuine truncations at upper layers).
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
                     Err(e) => return Err(e),
                 }
             }
@@ -686,8 +685,11 @@ impl TlsConnector {
             )
         })?;
 
-        let deadline = (!dial_timeout.is_zero()).then(|| Instant::now() + dial_timeout);
         let mut stream = self.open_raw_stream(dial_timeout)?;
+        // Start the TLS handshake deadline after `open_raw_stream` succeeds so that a blackholed
+        // earlier address in dual-stack fallback does not exhaust the handshake budget for a
+        // subsequent connected address.
+        let deadline = (!dial_timeout.is_zero()).then(|| Instant::now() + dial_timeout);
         let mut conn =
             ClientConnection::new(client_config, server_name).map_err(tls_error_to_io)?;
 
@@ -2010,6 +2012,94 @@ mod tests {
         assert_eq!(&resp, b"ok!!");
         (tr.shutdown)();
         srv_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_reader_returns_eof_when_peer_closes_without_close_notify() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!(
+            "zel-tls-unclean-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ca_der = make_x509_cert(
+            30,
+            "ZelEofCA",
+            &CA_KEY_SEED,
+            "ZelEofCA",
+            &CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let srv_der = make_x509_cert(
+            31,
+            "ZelEofCA",
+            &CA_KEY_SEED,
+            "127.0.0.1",
+            &SERVER_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &[],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            true,
+            false,
+        );
+        let ca_pem = dir.join("ca.pem");
+        std::fs::write(&ca_pem, to_pem("CERTIFICATE", &ca_der)).unwrap();
+        let srv_cfg = build_server_config(srv_der, &SERVER_KEY_SEED, None, &[]);
+
+        let srv = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            {
+                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req = [0u8; 4];
+                stream.read_exact(&mut req).unwrap();
+                assert_eq!(&req, b"GET ");
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").unwrap();
+                stream.flush().unwrap();
+            }
+            // Drop TCP connection without sending TLS close_notify.
+            drop(tcp);
+        });
+
+        let tls_conn = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: None,
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem),
+                client_certificate: None,
+                client_key: None,
+                authority_override: None,
+            },
+            unix_proxy: None,
+        };
+        let mut tr = tls_conn.connect().unwrap();
+        tr.writer.write_all(b"GET ").unwrap();
+        tr.writer.flush().unwrap();
+        let mut body = Vec::new();
+        tr.reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"HTTP/1.1 200 OK\r\n\r\nhello");
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
