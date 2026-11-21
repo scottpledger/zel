@@ -158,16 +158,22 @@ pub fn self_dispatch_exe() -> Option<&'static Path> {
 }
 
 #[cfg(unix)]
-fn materialize_dispatch_symlink(link_path: &Path, target_exe: &Path) -> io::Result<()> {
+fn materialize_dispatch_symlink(
+    link_path: &Path,
+    target_exe: &Path,
+    preserve_regular_file: bool,
+) -> io::Result<()> {
     if let Ok(existing) = std::fs::read_link(link_path) {
         if existing == target_exe {
             return Ok(());
         }
     }
-    // Never overwrite a real (non-symlink) standalone binary placed at `link_path`.
-    if let Ok(md) = std::fs::symlink_metadata(link_path) {
-        if !md.file_type().is_symlink() {
-            return Ok(());
+    if preserve_regular_file {
+        // Never overwrite a real (non-symlink) standalone binary placed inside a trusted install dir.
+        if let Ok(md) = std::fs::symlink_metadata(link_path) {
+            if !md.file_type().is_symlink() {
+                return Ok(());
+            }
         }
     }
     let Some(parent) = link_path.parent() else {
@@ -176,7 +182,9 @@ fn materialize_dispatch_symlink(link_path: &Path, target_exe: &Path) -> io::Resu
             format!("invalid dispatch symlink path: {}", link_path.display()),
         ));
     };
-    std::fs::create_dir_all(parent)?;
+    if preserve_regular_file {
+        std::fs::create_dir_all(parent)?;
+    }
     let name = link_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -194,13 +202,20 @@ fn materialize_dispatch_symlink(link_path: &Path, target_exe: &Path) -> io::Resu
         }
         return Err(e);
     }
+    if !preserve_regular_file && std::fs::read_link(link_path).ok().as_deref() != Some(target_exe) {
+        return Err(io::Error::other(format!(
+            "dispatch symlink {} does not point to {}",
+            link_path.display(),
+            target_exe.display()
+        )));
+    }
     Ok(())
 }
 
 #[cfg(unix)]
 fn ensure_embedded_sandbox_tools_with(install_base: &Path, target_exe: &Path) -> io::Result<()> {
-    materialize_dispatch_symlink(&install_base.join("linux-sandbox"), target_exe)?;
-    materialize_dispatch_symlink(&install_base.join("process-wrapper"), target_exe)?;
+    materialize_dispatch_symlink(&install_base.join("linux-sandbox"), target_exe, true)?;
+    materialize_dispatch_symlink(&install_base.join("process-wrapper"), target_exe, true)?;
     Ok(())
 }
 
@@ -219,10 +234,67 @@ pub fn ensure_embedded_sandbox_tools(install_base: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn self_dispatch_cache_dir(target_exe: &Path) -> PathBuf {
-    let hash = zel_util::md5::hex_digest(target_exe.to_string_lossy().as_bytes());
+static SELF_DISPATCH_PRIVATE_DIRS: OnceLock<Mutex<HashMap<PathBuf, PathBuf>>> = OnceLock::new();
+
+#[cfg(unix)]
+fn is_private_owned_dir(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(md) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    md.is_dir()
+        && !md.file_type().is_symlink()
+        && md.uid() == unsafe { geteuid() }
+        && (md.mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn create_private_dispatch_dir(target_exe: &Path) -> io::Result<PathBuf> {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    use std::os::unix::fs::DirBuilderExt;
+
+    let base = std::env::temp_dir();
     let uid = unsafe { geteuid() };
-    std::env::temp_dir().join(format!("zel-sandbox-dispatch-{uid}-{}", &hash[..16]))
+    let pid = std::process::id();
+    for attempt in 0..32u32 {
+        let mut h = RandomState::new().build_hasher();
+        h.write(target_exe.to_string_lossy().as_bytes());
+        h.write_u32(pid);
+        h.write_u64(DISPATCH_TMP_ID.fetch_add(1, Ordering::Relaxed));
+        h.write_u32(attempt);
+        let nonce = h.finish();
+        let cand = base.join(format!("zel-sandbox-dispatch-{uid}-{pid}-{nonce:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        match builder.create(&cand) {
+            Ok(()) => {
+                if is_private_owned_dir(&cand) {
+                    return Ok(cand);
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed to create private sandbox dispatch directory",
+    ))
+}
+
+#[cfg(unix)]
+fn self_dispatch_cache_dir(target_exe: &Path) -> io::Result<PathBuf> {
+    let cache = SELF_DISPATCH_PRIVATE_DIRS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = cache.lock().unwrap();
+    if let Some(dir) = map.get(target_exe) {
+        if is_private_owned_dir(dir) {
+            return Ok(dir.clone());
+        }
+    }
+    let dir = create_private_dispatch_dir(target_exe)?;
+    map.insert(target_exe.to_path_buf(), dir.clone());
+    Ok(dir)
 }
 
 fn find_embedded_tool_with(
@@ -248,7 +320,7 @@ fn find_embedded_tool_with(
                 // Only create symlinks inside an already-initialized `<output_base>/install` dir
                 // so we never create a regular directory that collides with the install symlink.
                 if install_dir.is_dir()
-                    && materialize_dispatch_symlink(&p, exe).is_ok()
+                    && materialize_dispatch_symlink(&p, exe, true).is_ok()
                     && p.exists()
                 {
                     return Some(p.to_string_lossy().into_owned());
@@ -266,9 +338,13 @@ fn find_embedded_tool_with(
     }
     #[cfg(unix)]
     if let Some(exe) = self_exe {
-        let cand = self_dispatch_cache_dir(exe).join(tool_name);
-        if materialize_dispatch_symlink(&cand, exe).is_ok() && cand.exists() {
-            return Some(cand.to_string_lossy().into_owned());
+        if let Ok(dir) = self_dispatch_cache_dir(exe) {
+            let cand = dir.join(tool_name);
+            if materialize_dispatch_symlink(&cand, exe, false).is_ok()
+                && std::fs::read_link(&cand).ok().as_deref() == Some(exe)
+            {
+                return Some(cand.to_string_lossy().into_owned());
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2998,7 +3074,23 @@ mod tests {
             Some("linux-sandbox")
         );
         assert_eq!(std::fs::read_link(&cached_ls).unwrap(), fake_zel);
-        let _ = std::fs::remove_dir_all(self_dispatch_cache_dir(&fake_zel));
+        let cache_dir = Path::new(&cached_ls).parent().unwrap().to_path_buf();
+        assert!(
+            is_private_owned_dir(&cache_dir),
+            "fallback dispatch cache dir must be a private 0700 directory owned by current uid"
+        );
+        // Replacing a symlink with a planted regular file in the fallback dir must never be trusted.
+        std::fs::remove_file(&cached_ls).unwrap();
+        std::fs::write(&cached_ls, "#!/bin/sh\necho planted\n").unwrap();
+        let refreshed_ls = find_embedded_tool_with(
+            Some(&er_no_install),
+            "linux-sandbox",
+            &no_env,
+            Some(&fake_zel),
+        )
+        .expect("linux-sandbox symlink refreshed over planted regular file");
+        assert_eq!(std::fs::read_link(&refreshed_ls).unwrap(), fake_zel);
+        let _ = std::fs::remove_dir_all(&cache_dir);
 
         // `ensure_embedded_sandbox_tools_with` refreshes stale symlinks but preserves real files.
         let ib = root.join("install_base");
