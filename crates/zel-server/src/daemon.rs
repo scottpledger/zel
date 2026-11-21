@@ -906,7 +906,12 @@ mod tests {
         let p1 = dc.path(zel_remote::disk_cache::Store::Cas, &d1.hash);
         let p2 = dc.path(zel_remote::disk_cache::Store::Cas, &d2.hash);
         let old = std::time::SystemTime::now() - Duration::from_secs(3600);
-        std::fs::File::open(&p1).unwrap().set_modified(old).unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p1)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
 
         let ob_str = ob.to_string_lossy().into_owned();
         crate::exec_phase::register_disk_cache_gc_config(

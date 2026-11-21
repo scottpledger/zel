@@ -476,29 +476,36 @@ static DISK_CACHE_GC_CONFIGS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, DiskCacheGcTaskConfig>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+fn normalize_gc_output_base_key(output_base: &str) -> String {
+    PathFragment::create(output_base).path_string().to_string()
+}
+
 pub(crate) fn register_disk_cache_gc_config(output_base: &str, cfg: Option<DiskCacheGcTaskConfig>) {
+    let key = normalize_gc_output_base_key(output_base);
     if let Ok(mut map) = DISK_CACHE_GC_CONFIGS.lock() {
         match cfg {
             Some(c) if c.policy.is_enabled() => {
-                map.insert(output_base.to_string(), c);
+                map.insert(key, c);
             }
             _ => {
-                map.remove(output_base);
+                map.remove(&key);
             }
         }
     }
 }
 
 pub(crate) fn disk_cache_gc_config(output_base: &str) -> Option<DiskCacheGcTaskConfig> {
+    let key = normalize_gc_output_base_key(output_base);
     DISK_CACHE_GC_CONFIGS
         .lock()
         .ok()
-        .and_then(|map| map.get(output_base).cloned())
+        .and_then(|map| map.get(&key).cloned())
 }
 
 pub(crate) fn clear_disk_cache_gc_config(output_base: &str) {
+    let key = normalize_gc_output_base_key(output_base);
     if let Ok(mut map) = DISK_CACHE_GC_CONFIGS.lock() {
-        map.remove(output_base);
+        map.remove(&key);
     }
 }
 
