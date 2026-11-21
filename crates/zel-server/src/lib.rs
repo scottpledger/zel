@@ -627,6 +627,9 @@ impl BlazeRuntime {
                     zel_skyframe::SkyFunctionName::FILE,
                     zel_skyframe::SkyFunctionName::DIRECTORY_LISTING,
                 ]);
+                zel_exec::invalidate_computed_digests_under_prefix(
+                    self.dirs.output_base.path_string(),
+                );
                 self.invalidate_analysis_cache();
             }
         } else {

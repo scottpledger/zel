@@ -1658,22 +1658,14 @@ impl Rt {
                     v.type_name()
                 ));
             };
-            let Value::Struct(s) = v else {
+            let Some(s) = zel_packages::lookup_attr_descriptor(v) else {
                 return err("attrs must be created with attr.*()");
             };
-            if !s.fields.contains_key("_attr_kind") && !s.fields.contains_key("_attr_type") {
+            let Some(kind) = s.fields.get("_attr_type").and_then(|k| k.as_str()) else {
                 return err("attrs must be created with attr.*()");
-            }
-            // `attr.*()` values made by the package loader (`_attr_type`) are accepted too.
-            let kind = s
-                .fields
-                .get("_attr_kind")
-                .or_else(|| s.fields.get("_attr_type"))
-                .and_then(|k| k.as_str())
-                .unwrap_or("string")
-                .to_string();
+            };
             let def = AttrDef {
-                kind,
+                kind: kind.to_string(),
                 default: match s.fields.get("default") {
                     Some(Value::None) | None => None,
                     Some(x) => Some(AttrVal::from_value(x)),
@@ -1755,20 +1747,12 @@ impl Rt {
                 _ => {}
             }
         }
-        Ok(struct_value(vec![
-            ("_attr_kind", str_value(kind)),
-            ("default", default),
-            (
-                "mandatory",
-                Value::Bool(kw.get("mandatory").map(|v| v.is_truthy()).unwrap_or(false)),
-            ),
-            ("values", values),
-            (
-                "allow_empty",
-                Value::Bool(kw.get("allow_empty").map(|v| v.is_truthy()).unwrap_or(true)),
-            ),
-            ("doc", kw.get("doc").cloned().unwrap_or(Value::None)),
-        ]))
+        let mut fields = kw;
+        fields.insert("_attr_type".into(), str_value(kind));
+        if default != Value::None {
+            fields.insert("default".into(), default);
+        }
+        Ok(zel_packages::register_attr_descriptor(fields))
     }
 
     fn make_repository_rule(

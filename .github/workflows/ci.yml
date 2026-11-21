@@ -78,6 +78,35 @@ jobs:
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
 
+      - name: Verify zel CLI smoke tests (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          cargo build --locked --bin zel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zel = (Resolve-Path ".\target\debug\zel.exe").Path
+          $ws = Join-Path $env:RUNNER_TEMP "zel-ci-smoke-ws"
+          $ob = Join-Path $env:RUNNER_TEMP "zel-ci-smoke-ob"
+          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ws, $ob
+          New-Item -ItemType Directory -Force -Path $ws | Out-Null
+          Set-Content -Path (Join-Path $ws "WORKSPACE") -Value 'workspace(name = "smoke")'
+          Set-Content -Path (Join-Path $ws "hello.txt") -Value 'hello'
+          Set-Content -Path (Join-Path $ws "BUILD") -Value 'filegroup(name = "hello", srcs = ["hello.txt"])'
+          Push-Location $ws
+          try {
+            & $zel --batch --output_base=$ob version
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $zel --batch --output_base=$ob info release
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $zel --batch --output_base=$ob query --noenable_bzlmod //:all
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            & $zel --batch --output_base=$ob build --noenable_bzlmod //:hello
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Pop-Location
+          }
+
   bazel-rules-rs:
     name: Build & Test via Bazel (@rules_rs)
     runs-on: ubuntu-latest
