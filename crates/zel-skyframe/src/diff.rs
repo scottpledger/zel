@@ -22,9 +22,9 @@
 //!   to change pruning.
 //! * [`ExplicitDiffAwareness`] takes the modified paths from the caller (a file-watching
 //!   service, `--watchfs`-style integration, or tests).
-//!
-//! This build has no native file-watching backend (inotify/FSEvents need FFI or crates), so
-//! `--watchfs` falls back to the stat-based checker.
+//! * [`crate::WatchFsDiffAwareness`] uses the host OS file watcher (Linux `inotify` via direct
+//!   libc FFI syscalls) to detect edits incrementally without statting every tracked file, falling
+//!   back safely to [`StatDiffAwareness`] on queue overflow, watch limits, or non-Linux platforms.
 
 use crate::engine::InMemoryMemoizingEvaluator;
 use crate::{
@@ -133,6 +133,13 @@ pub trait DiffAwareness: Send + Sync {
         evaluator: &InMemoryMemoizingEvaluator,
         fs: &dyn FileSystem,
     ) -> ModifiedFileSet;
+
+    /// Called right before a `FILE_STATE` or `DIRECTORY_LISTING_STATE` node reads `path` on disk
+    /// so an active OS file watcher can attach a watch before the read occurs.
+    fn prepare_watch(&self, _path: &PathFragment, _is_dir: bool) {}
+
+    /// Releases cached watch state (e.g. when the Skyframe graph is cleared).
+    fn reset(&self) {}
 }
 
 pub struct StatDiffAwareness {
@@ -150,7 +157,7 @@ impl Default for StatDiffAwareness {
     }
 }
 
-fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileSystem) -> bool {
+pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileSystem) -> bool {
     match key {
         SkyKey::FileState(rp) => {
             let Some(old) = value.as_any().downcast_ref::<FileStateValue>() else {

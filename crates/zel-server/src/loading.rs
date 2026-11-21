@@ -282,6 +282,7 @@ impl BlazeRuntime {
                 .into_iter()
                 .map(|o| format!("override={o}")),
         );
+        self.configure_watchfs(parsed);
         self.sync_skyframe(&sig_parts);
         PackageLoader::new(cfg)
     }
@@ -1230,5 +1231,132 @@ mod tests {
         assert_eq!(o.code, 0, "{}{}", o.stdout, o.stderr);
         assert!(o.stdout.contains("bazel-out/k8-opt/bin/o"), "{}", o.stdout);
         assert!(o.stdout.contains("Configuration: k8-opt"), "{}", o.stdout);
+    }
+
+    #[test]
+    fn watchfs_flag_tracks_edits_and_switches_safely_with_nowatchfs() {
+        let base = std::env::temp_dir().join(format!("zel-server-watchfs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws_dir = base.join("ws");
+        let ob_dir = base.join("ob");
+        std::fs::create_dir_all(ws_dir.join("a")).unwrap();
+        std::fs::create_dir_all(ws_dir.join("b")).unwrap();
+        std::fs::create_dir_all(&ob_dir).unwrap();
+        std::fs::write(
+            ws_dir.join("MODULE.bazel"),
+            "module(name = 'watchfs_test')\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("a").join("BUILD"),
+            "filegroup(name = 'a1', srcs = [])\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws_dir.join("b").join("BUILD"),
+            "filegroup(name = 'b1', srcs = glob(['*.txt']))\n",
+        )
+        .unwrap();
+        std::fs::write(ws_dir.join("b").join("one.txt"), "1").unwrap();
+
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for p in [
+            ws_dir.join("MODULE.bazel"),
+            ws_dir.join("a").join("BUILD"),
+            ws_dir.join("b").join("BUILD"),
+            ws_dir.join("b").join("one.txt"),
+        ] {
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+
+        let fs: Arc<dyn FileSystem> = Arc::new(zel_vfs::LocalFileSystem::default());
+        let dirs = BlazeDirectories {
+            workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
+            output_base: PathFragment::create(ob_dir.to_str().unwrap()),
+            install_base: PathFragment::create(base.join("ib").to_str().unwrap()),
+            output_user_root: PathFragment::create(base.join("ur").to_str().unwrap()),
+        };
+        let rt = BlazeRuntime::new(dirs, fs, 1);
+        assert_eq!(rt.skyframe.diff_awareness_name(), "stat");
+
+        // 1. Cold build with --watchfs activates WatchFsDiffAwareness.
+        let o = run(
+            &rt,
+            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
+        let loads_1 = rt.skyframe.package_loads();
+        assert!(loads_1 >= 2);
+
+        // 2. Warm build with --watchfs and no edits -> zero package reloads.
+        let o = run(
+            &rt,
+            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.package_loads(), loads_1);
+
+        // 3. Edit a/BUILD while --watchfs is active -> only //a reloads.
+        std::fs::write(
+            ws_dir.join("a").join("BUILD"),
+            "filegroup(name = 'a1', srcs = [])\nfilegroup(name = 'a2', srcs = [])\n",
+        )
+        .unwrap();
+        let o = run(
+            &rt,
+            &["build", "--watchfs", "--nobuild", "//a:a2", "//b:b1"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.package_loads(), loads_1 + 1);
+
+        // 4. Switch from --watchfs to --nowatchfs after editing b/BUILD -> must not miss edit.
+        std::fs::write(
+            ws_dir.join("b").join("BUILD"),
+            "filegroup(name = 'b1', srcs = glob(['*.txt']))\nfilegroup(name = 'b2', srcs = [])\n",
+        )
+        .unwrap();
+        let o = run(
+            &rt,
+            &["build", "--nowatchfs", "--nobuild", "//a:a2", "//b:b2"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.diff_awareness_name(), "stat");
+        assert_eq!(rt.skyframe.package_loads(), loads_1 + 2);
+
+        // 5. Edit a/BUILD while --nowatchfs is active, then switch back to --watchfs ->
+        //    must still detect the edit made while watching was off!
+        std::fs::write(
+            ws_dir.join("a").join("BUILD"),
+            "filegroup(name = 'a1', srcs = [])\nfilegroup(name = 'a2', srcs = [])\nfilegroup(name = 'a3', srcs = [])\n",
+        )
+        .unwrap();
+        let o = run(
+            &rt,
+            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b2"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
+        assert_eq!(rt.skyframe.package_loads(), loads_1 + 3);
+
+        // 6. Another edit while --watchfs is active again -> detected cleanly.
+        std::fs::write(
+            ws_dir.join("b").join("BUILD"),
+            "filegroup(name = 'b1', srcs = glob(['*.txt']))\nfilegroup(name = 'b2', srcs = [])\nfilegroup(name = 'b3', srcs = [])\n",
+        )
+        .unwrap();
+        let o = run(
+            &rt,
+            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b3"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(rt.skyframe.package_loads(), loads_1 + 4);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

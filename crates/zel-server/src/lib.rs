@@ -241,6 +241,7 @@ pub struct BlazeRuntime {
     /// Persistent incremental graph: package loading is memoized across commands and
     /// invalidated by per-command file-system diffs (see `loading.rs`).
     pub skyframe: Arc<SkyframeExecutor>,
+    watchfs_enabled: AtomicBool,
     /// Monotonic command counter (one `sync` of the graph per command).
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
@@ -340,6 +341,7 @@ impl BlazeRuntime {
             dirs,
             fs,
             skyframe,
+            watchfs_enabled: AtomicBool::new(false),
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
@@ -372,6 +374,29 @@ impl BlazeRuntime {
     pub(crate) fn invalidate_analysis_cache(&self) {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
+    }
+
+    /// Configures Skyframe's `DiffAwareness` according to `--watchfs` / `--nowatchfs`.
+    ///
+    /// Switching modes across consecutive daemon commands is always sound:
+    /// * `--nowatchfs` -> `--watchfs`: installs a fresh `WatchFsDiffAwareness` with an empty
+    ///   watch set so the upcoming `sync` registers watches for all tracked directories and
+    ///   reconciles any edits made while watching was off.
+    /// * `--watchfs` -> `--nowatchfs`: swaps back to `StatDiffAwareness` (dropping the watcher
+    ///   and closing its OS file descriptor) so the upcoming `sync` stats all tracked nodes.
+    pub(crate) fn configure_watchfs(&self, parsed: &ParsedCommandOptions) {
+        let want_watchfs = parsed.get_bool("watchfs").unwrap_or(false);
+        let prev = self.watchfs_enabled.swap(want_watchfs, Ordering::SeqCst);
+        if want_watchfs == prev {
+            return;
+        }
+        if want_watchfs {
+            self.skyframe
+                .set_diff_awareness(Arc::new(zel_skyframe::WatchFsDiffAwareness::new()));
+        } else {
+            self.skyframe
+                .set_diff_awareness(zel_skyframe::diff::default_awareness());
+        }
     }
 
     pub fn host_cpu() -> &'static str {
@@ -627,6 +652,7 @@ impl BlazeRuntime {
                     zel_skyframe::SkyFunctionName::FILE,
                     zel_skyframe::SkyFunctionName::DIRECTORY_LISTING,
                 ]);
+                self.skyframe.reset_diff_awareness();
                 self.invalidate_analysis_cache();
             }
         } else {
@@ -785,6 +811,7 @@ impl BlazeRuntime {
         }
         if !keep_state {
             self.skyframe.evaluator.clear();
+            self.skyframe.reset_diff_awareness();
             self.repo_resolver.invalidate_cache();
             self.invalidate_analysis_cache();
             *self.last_build_options.lock().unwrap() = None;

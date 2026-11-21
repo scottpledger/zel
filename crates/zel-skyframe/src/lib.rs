@@ -30,6 +30,7 @@ pub mod diff;
 pub mod engine;
 pub mod executor;
 pub mod recording_fs;
+pub mod watcher;
 
 pub use cycles::{CycleInfo, CyclesReporter};
 pub use engine::{
@@ -37,6 +38,7 @@ pub use engine::{
     InMemoryMemoizingEvaluator, Version,
 };
 pub use executor::{loading_signature, SkyframeExecutor, SyncReport};
+pub use watcher::{WatchFsDiffAwareness, WatchView};
 
 /// Whether a [`SkyFunction`] reads external/untracked state (`FunctionHermeticity.java`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -687,12 +689,17 @@ pub trait SkyFunction: Send + Sync {
     ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError>;
 }
 
+/// Callback invoked before a filesystem SkyFunction reads a path on disk so an active OS file
+/// watcher can register a watch prior to the read.
+pub type WatchHook = Arc<dyn Fn(&PathFragment, bool) + Send + Sync>;
+
 /// Built-in `FILE_STATE` SkyFunction backed by `zel_vfs::FileSystem`. Digests are cached by
 /// `(path, size, mtime)` so re-checking an unchanged file does not re-read it.
 pub struct FileStateFunction {
     pub fs: Arc<dyn FileSystem>,
     #[allow(clippy::type_complexity)]
     digests: std::sync::Mutex<std::collections::HashMap<PathFragment, (u64, u64, Vec<u8>)>>,
+    watch_hook: Option<WatchHook>,
 }
 
 impl FileStateFunction {
@@ -700,6 +707,15 @@ impl FileStateFunction {
         Self {
             fs,
             digests: Default::default(),
+            watch_hook: None,
+        }
+    }
+
+    pub fn with_watch_hook(fs: Arc<dyn FileSystem>, watch_hook: WatchHook) -> Self {
+        Self {
+            fs,
+            digests: Default::default(),
+            watch_hook: Some(watch_hook),
         }
     }
 
@@ -797,7 +813,13 @@ impl SkyFunction for FileStateFunction {
         let SkyKey::FileState(rooted_path) = key else {
             return Err(SkyFunctionError::persistent("Expected FileState SkyKey"));
         };
-        Ok(Some(Arc::new(self.compute_state(&rooted_path.as_path())?)))
+        let full_path = rooted_path.as_path();
+        if let Some(hook) = &self.watch_hook {
+            if self.fs.is_os_filesystem() {
+                hook(&full_path, false);
+            }
+        }
+        Ok(Some(Arc::new(self.compute_state(&full_path)?)))
     }
 }
 
@@ -976,9 +998,24 @@ impl SkyFunction for FileFunction {
 /// Built-in `DIRECTORY_LISTING_STATE` SkyFunction (`DirectoryListingStateFunction`).
 pub struct DirectoryListingStateFunction {
     pub fs: Arc<dyn FileSystem>,
+    watch_hook: Option<WatchHook>,
 }
 
 impl DirectoryListingStateFunction {
+    pub fn new(fs: Arc<dyn FileSystem>) -> Self {
+        Self {
+            fs,
+            watch_hook: None,
+        }
+    }
+
+    pub fn with_watch_hook(fs: Arc<dyn FileSystem>, watch_hook: WatchHook) -> Self {
+        Self {
+            fs,
+            watch_hook: Some(watch_hook),
+        }
+    }
+
     pub fn compute_state(
         fs: &dyn FileSystem,
         path: &PathFragment,
@@ -1030,9 +1067,15 @@ impl SkyFunction for DirectoryListingStateFunction {
                 "Expected DirectoryListingState SkyKey",
             ));
         };
+        let path = rp.as_path();
+        if let Some(hook) = &self.watch_hook {
+            if self.fs.is_os_filesystem() {
+                hook(&path, true);
+            }
+        }
         Ok(Some(Arc::new(Self::compute_state(
             self.fs.as_ref(),
-            &rp.as_path(),
+            &path,
         )?)))
     }
 }
