@@ -3200,6 +3200,133 @@ my_ext = _make_ext()
     }
 
     #[test]
+    fn tag_class_and_repo_rule_accept_package_loader_attr_descriptors() {
+        let base = tmpdir("cross_loader_attrs");
+        let ws = base.join("ws");
+        write(&ws, "BUILD.bazel", "");
+        write(&ws, "lock.yaml", "lockfileVersion: '9.0'\n");
+        // Helper `.bzl` without `repository_rule`/`module_extension`/`tag_class` is loaded via
+        // `zel-packages::PackageLoader`, which returns opaque `Value::Host("attribute", id)` values.
+        write(
+            &ws,
+            "helper_lib.bzl",
+            concat!(
+                "helper_lib = struct(\n",
+                "    attrs = {\n",
+                "        'name': attr.string(mandatory = True),\n",
+                "        'mode': attr.string(default = 'fast', values = ['fast', 'full']),\n",
+                "        'lock': attr.label(allow_single_file = True),\n",
+                "        'items': attr.string_list(default = ['a'], allow_empty = False),\n",
+                "        'enabled': attr.bool(default = True),\n",
+                "    },\n",
+                "    doc = 'Shared attribute schema',\n",
+                ")\n",
+            ),
+        );
+        // Extension & repo rule evaluated by `zel-bzlmod` consume `helper_lib.attrs` and also
+        // export their own `attr.*()` dict for `zel-packages` to consume in `rule()`.
+        write(
+            &ws,
+            "ext.bzl",
+            concat!(
+                "load('//:helper_lib.bzl', 'helper_lib')\n",
+                "ATTR_TYPE = type(attr.string())\n",
+                "SHARED_RULE_ATTRS = {'msg': attr.string(default = 'from_bzlmod')}\n",
+                "def _repo_impl(rctx):\n",
+                "    if ATTR_TYPE != 'Attribute':\n",
+                "        fail('expected Attribute type, got ' + ATTR_TYPE)\n",
+                "    rctx.file('BUILD.bazel', '')\n",
+                "    rctx.file(\n",
+                "        'info.txt',\n",
+                "        '{}|{}|{}|{}'.format(\n",
+                "            rctx.attr.mode,\n",
+                "            rctx.attr.lock.name,\n",
+                "            ','.join(rctx.attr.items),\n",
+                "            rctx.attr.enabled,\n",
+                "        ),\n",
+                "    )\n",
+                "_gen_repo = repository_rule(\n",
+                "    implementation = _repo_impl,\n",
+                "    attrs = {\n",
+                "        'mode': helper_lib.attrs['mode'],\n",
+                "        'lock': helper_lib.attrs['lock'],\n",
+                "        'items': helper_lib.attrs['items'],\n",
+                "        'enabled': helper_lib.attrs['enabled'],\n",
+                "    },\n",
+                ")\n",
+                "def _ext_impl(mctx):\n",
+                "    for m in mctx.modules:\n",
+                "        for t in m.tags.translate:\n",
+                "            _gen_repo(\n",
+                "                name = t.name,\n",
+                "                mode = t.mode,\n",
+                "                lock = t.lock,\n",
+                "                items = t.items,\n",
+                "                enabled = t.enabled,\n",
+                "            )\n",
+                "ext = module_extension(\n",
+                "    implementation = _ext_impl,\n",
+                "    tag_classes = {\n",
+                "        'translate': tag_class(attrs = helper_lib.attrs, doc = helper_lib.doc),\n",
+                "    },\n",
+                ")\n",
+            ),
+        );
+        // Plain structs with `_attr_type` or `_attr_kind` must still be rejected.
+        write(
+            &ws,
+            "bad_struct_attr.bzl",
+            "bad = tag_class(attrs = {'x': struct(_attr_type = 'string', _attr_kind = 'string')})\n",
+        );
+        // Reverse direction: a package-loader `.bzl` file defines a `rule()` using attrs created
+        // by a `zel-bzlmod`-evaluated `.bzl` file.
+        write(
+            &ws,
+            "my_rule.bzl",
+            concat!(
+                "load('//:ext.bzl', 'SHARED_RULE_ATTRS')\n",
+                "def _impl(ctx):\n",
+                "    return []\n",
+                "my_rule = rule(implementation = _impl, attrs = SHARED_RULE_ATTRS)\n",
+            ),
+        );
+        write(
+            &ws,
+            "MODULE.bazel",
+            concat!(
+                "module(name = 'root')\n",
+                "ext = use_extension('//:ext.bzl', 'ext')\n",
+                "ext.translate(name = 'npm', lock = '//:lock.yaml')\n",
+                "use_repo(ext, 'npm')\n",
+            ),
+        );
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let rt = Rt::new(
+            ExternalOptions {
+                output_base: base.join("ob"),
+                workspace_root: ws.clone(),
+                client_env: std::env::vars().collect(),
+                ..Default::default()
+            },
+            res,
+        );
+        let dir = rt.fetch_repo("+ext+npm").unwrap_or_else(|e| panic!("{e}"));
+        let info = std::fs::read_to_string(dir.join("info.txt")).unwrap();
+        assert_eq!(info, "fast|lock.yaml|a|True");
+
+        assert!(rt
+            .load_bzl("//:bad_struct_attr.bzl", "", "")
+            .unwrap_err()
+            .contains("attrs must be created with attr.*()"));
+
+        let rule_exports = rt
+            .load_bzl("//:my_rule.bzl", "", "")
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert!(rule_exports.contains_key("my_rule"));
+    }
+
+    #[test]
     fn module_extension_impl_can_load_bzl_defining_module_extension() {
         let base = tmpdir("nested_me_from_ext");
         let ws = base.join("ws");
