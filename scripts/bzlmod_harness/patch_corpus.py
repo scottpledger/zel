@@ -322,7 +322,12 @@ def gen(out):
             open(fp, "wb").write(content if isinstance(content, bytes) else content.encode("utf-8"))
         for f, m in c["modes"].items(): os.chmod(os.path.join(d, "before", f), m)
         for f, tgt in c["links"].items():
-            fp = os.path.join(d, "before", f); os.makedirs(os.path.dirname(fp), exist_ok=True); os.symlink(tgt, fp)
+            fp = os.path.join(d, "before", f)
+            os.makedirs(os.path.dirname(fp), exist_ok=True)
+            if os.path.isabs(tgt) or ".." in tgt.split("/"):
+                open(fp + ".symlink", "w").write(tgt + "\n")
+            else:
+                os.symlink(tgt, fp)
         pt = c["patch"]
         open(os.path.join(d, "patch"), "wb").write(pt if isinstance(pt, bytes) else pt.encode("utf-8"))
         open(os.path.join(d, "strip"), "w").write(str(c["strip"]))
@@ -365,6 +370,14 @@ def oracle(out, jar, head_src=None):
             target = os.path.join(work, name + suffix)
             shutil.rmtree(target, ignore_errors=True)
             shutil.copytree(os.path.join(d, "before"), target, symlinks=True)
+            for dp, _, fn in os.walk(target):
+                for x in fn:
+                    if x.endswith(".symlink"):
+                        marker = os.path.join(dp, x)
+                        link_dst = marker[:-len(".symlink")]
+                        link_tgt = open(marker).read().rstrip("\r\n")
+                        os.remove(marker)
+                        os.symlink(link_tgt, link_dst)
             listing.append("\t".join([os.path.join(d, "patch"), open(os.path.join(d, "strip")).read().strip(), os.path.realpath(target)]))
         lf = os.path.join(work, "list" + suffix); rf = os.path.join(work, "res" + suffix)
         open(lf, "w").write("\n".join(listing) + "\n")

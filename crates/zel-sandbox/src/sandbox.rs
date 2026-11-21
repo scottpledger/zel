@@ -793,9 +793,92 @@ pub fn rewrite_local_env(
     r
 }
 
+fn lookup_env_ci<'a>(env: &'a BTreeMap<String, String>, key: &str) -> Option<(&'a str, &'a str)> {
+    if let Some((k, v)) = env.get_key_value(key) {
+        return Some((k.as_str(), v.as_str()));
+    }
+    env.iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(key))
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+}
+
+fn contains_env_ci(env: &BTreeMap<String, String>, key: &str) -> bool {
+    env.contains_key(key) || env.keys().any(|k| k.eq_ignore_ascii_case(key))
+}
+
+fn insert_env_ci(env: &mut BTreeMap<String, String>, key: &str, value: String) {
+    let dup_keys: Vec<String> = env
+        .keys()
+        .filter(|k| k.eq_ignore_ascii_case(key) && k.as_str() != key)
+        .cloned()
+        .collect();
+    for dk in dup_keys {
+        env.remove(&dk);
+    }
+    env.insert(key.to_string(), value);
+}
+
+/// `WindowsLocalEnvProvider.rewriteLocalEnv`:
+/// - Rewrites `TMP` and `TEMP` (with `\` separators) from `client_env["TMP"]`, falling back to
+///   `client_env["TEMP"]`, then `fallback_tmp_dir` (case-insensitive lookup).
+/// - Deduplicates case-insensitive Windows environment keys (e.g. `Path` vs `PATH`, preferring
+///   canonical `PATH`).
+/// - Preserves `SystemRoot`, `COMSPEC`, and `PATHEXT` from `client_env` when not already present
+///   in `env`.
+pub fn rewrite_windows_local_env(
+    env: &BTreeMap<String, String>,
+    client_env: &BTreeMap<String, String>,
+    fallback_tmp_dir: &str,
+) -> BTreeMap<String, String> {
+    let mut r = BTreeMap::new();
+    // Copy non-TMP/TEMP entries while deduplicating case variants (canonical `PATH` wins over `Path`).
+    for (k, v) in env {
+        if k.eq_ignore_ascii_case("TMP") || k.eq_ignore_ascii_case("TEMP") {
+            continue;
+        }
+        if k.eq_ignore_ascii_case("PATH") {
+            if k == "PATH" || !contains_env_ci(&r, "PATH") {
+                insert_env_ci(&mut r, "PATH", v.clone());
+            }
+        } else if let Some(existing_key) = r.keys().find(|ek| ek.eq_ignore_ascii_case(k)).cloned() {
+            if k.as_str() == existing_key.as_str() {
+                r.insert(k.clone(), v.clone());
+            }
+        } else {
+            r.insert(k.clone(), v.clone());
+        }
+    }
+
+    let tmp_raw = lookup_env_ci(client_env, "TMP")
+        .map(|(_, v)| v)
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            lookup_env_ci(client_env, "TEMP")
+                .map(|(_, v)| v)
+                .filter(|v| !v.is_empty())
+        })
+        .unwrap_or(fallback_tmp_dir);
+    let tmp_win = tmp_raw.replace('/', "\\");
+    insert_env_ci(&mut r, "TMP", tmp_win.clone());
+    insert_env_ci(&mut r, "TEMP", tmp_win);
+
+    for sys_var in ["SystemRoot", "COMSPEC", "PATHEXT"] {
+        if !contains_env_ci(&r, sys_var) {
+            if let Some((_, val)) = lookup_env_ci(client_env, sys_var) {
+                if !val.is_empty() {
+                    r.insert(sys_var.to_string(), val.to_string());
+                }
+            }
+        }
+    }
+
+    r
+}
+
 /// `LocalEnvProvider.forCurrentOs(clientEnv).rewriteLocalEnv(...)`:
 /// On Darwin, applies `XcodeLocalEnvProvider` (`TMPDIR` + `DEVELOPER_DIR`/`SDKROOT` when
 /// `XCODE_VERSION_OVERRIDE` or `APPLE_SDK_PLATFORM` is present, keeping those override keys).
+/// On Windows, applies `WindowsLocalEnvProvider`.
 /// On other Unix platforms, applies `PosixLocalEnvProvider`.
 pub fn rewrite_local_env_for_current_os(
     env: &BTreeMap<String, String>,
@@ -804,6 +887,9 @@ pub fn rewrite_local_env_for_current_os(
 ) -> io::Result<BTreeMap<String, String>> {
     if cfg!(target_os = "macos") {
         rewrite_xcode_local_env_with(env, client_env, query_developer_dir, query_sdk_root)
+    } else if cfg!(windows) {
+        let fallback = std::env::temp_dir().to_string_lossy().into_owned();
+        Ok(rewrite_windows_local_env(env, client_env, &fallback))
     } else {
         Ok(rewrite_local_env(env, client_env))
     }
@@ -3218,5 +3304,54 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn windows_local_env_rewrites_tmp_temp_preserves_system_vars_and_merges_path() {
+        let mut env = BTreeMap::new();
+        env.insert("TMP".to_string(), "/spawn/tmp".to_string());
+        env.insert("Temp".to_string(), "/spawn/temp".to_string());
+        env.insert("Path".to_string(), r"C:\old".to_string());
+        env.insert("PATH".to_string(), r"C:\canon".to_string());
+        env.insert("KEEP".to_string(), "1".to_string());
+
+        let mut client = BTreeMap::new();
+        client.insert("Tmp".to_string(), "C:/Users/runner/Tmp".to_string());
+        client.insert("TEMP".to_string(), "C:/Users/runner/Temp".to_string());
+        client.insert("SYSTEMROOT".to_string(), r"C:\Windows".to_string());
+        client.insert(
+            "ComSpec".to_string(),
+            r"C:\Windows\System32\cmd.exe".to_string(),
+        );
+        client.insert("PathExt".to_string(), ".COM;.EXE;.BAT;.CMD".to_string());
+
+        let r = rewrite_windows_local_env(&env, &client, "C:/Fallback/Temp");
+        assert_eq!(r["TMP"], r"C:\Users\runner\Tmp");
+        assert_eq!(r["TEMP"], r"C:\Users\runner\Tmp");
+        assert!(!r.contains_key("Temp"));
+        assert_eq!(r["PATH"], r"C:\canon");
+        assert!(!r.contains_key("Path"));
+        assert_eq!(r["SystemRoot"], r"C:\Windows");
+        assert_eq!(r["COMSPEC"], r"C:\Windows\System32\cmd.exe");
+        assert_eq!(r["PATHEXT"], ".COM;.EXE;.BAT;.CMD");
+        assert_eq!(r["KEEP"], "1");
+
+        // When TMP is absent/empty, TEMP is used; when both are absent, fallback is used.
+        client.insert("Tmp".to_string(), String::new());
+        let r_temp = rewrite_windows_local_env(&BTreeMap::new(), &client, "C:/Fallback/Temp");
+        assert_eq!(r_temp["TMP"], r"C:\Users\runner\Temp");
+        assert_eq!(r_temp["TEMP"], r"C:\Users\runner\Temp");
+
+        let r_fallback =
+            rewrite_windows_local_env(&BTreeMap::new(), &BTreeMap::new(), "C:/Fallback/Temp");
+        assert_eq!(r_fallback["TMP"], r"C:\Fallback\Temp");
+        assert_eq!(r_fallback["TEMP"], r"C:\Fallback\Temp");
+
+        // Explicit action SystemRoot is preserved without duplicating casing.
+        let mut custom = BTreeMap::new();
+        custom.insert("SYSTEMROOT".to_string(), r"D:\Win".to_string());
+        let r_custom = rewrite_windows_local_env(&custom, &client, "C:/Fallback");
+        assert_eq!(r_custom["SYSTEMROOT"], r"D:\Win");
+        assert!(!r_custom.contains_key("SystemRoot"));
     }
 }

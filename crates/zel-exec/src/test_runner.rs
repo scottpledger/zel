@@ -333,14 +333,40 @@ pub fn build_test_env_with_policy(
     // (action/test layers) unset what the earlier ones set.
     let mut env =
         zel_util::action_env::test_policy_environment(&rel(&spec.runfiles_dir), &rel(&tmp));
-    spec.base_env
-        .action_env
-        .resolve(&mut env, &spec.base_env.client_env);
-    spec.base_env
-        .test_env
-        .resolve(&mut env, &spec.base_env.client_env);
-    for (k, v) in &spec.env {
-        env.insert(k.clone(), v.clone());
+    if cfg!(windows) {
+        let resolved_action = crate::windows_env::resolve_spawn_env_for_os(
+            spec.base_env.action_env.fixed_env(),
+            spec.base_env.action_env.inherited_env(),
+            spec.base_env.action_env.unset_env(),
+            &spec.base_env.client_env,
+            true,
+        );
+        env = crate::windows_env::merge_windows_env(&env, &resolved_action);
+        for u in spec.base_env.action_env.unset_env() {
+            crate::windows_env::remove_env_ci(&mut env, u);
+        }
+        let resolved_test = crate::windows_env::resolve_spawn_env_for_os(
+            spec.base_env.test_env.fixed_env(),
+            spec.base_env.test_env.inherited_env(),
+            spec.base_env.test_env.unset_env(),
+            &spec.base_env.client_env,
+            true,
+        );
+        env = crate::windows_env::merge_windows_env(&env, &resolved_test);
+        for u in spec.base_env.test_env.unset_env() {
+            crate::windows_env::remove_env_ci(&mut env, u);
+        }
+        env = crate::windows_env::merge_windows_env(&env, &spec.env);
+    } else {
+        spec.base_env
+            .action_env
+            .resolve(&mut env, &spec.base_env.client_env);
+        spec.base_env
+            .test_env
+            .resolve(&mut env, &spec.base_env.client_env);
+        for (k, v) in &spec.env {
+            env.insert(k.clone(), v.clone());
+        }
     }
     // `TestRunnerAction.setupEnvVariables`: coverageEnv.forEach(env::putIfAbsent).
     for (k, v) in &policy.coverage_env {
@@ -815,10 +841,15 @@ fn run_attempt(
         // PATH lookup) is wrapped in a shell invocation.
         let words = shell_tokenize_words(ru.trim());
         if words.first().is_some_and(|w| !w.contains('/')) {
-            argv.push("/bin/bash".into());
+            let bash = if cfg!(windows) {
+                crate::windows_env::resolve_bazel_sh(None, &spec.base_env.client_env)
+            } else {
+                "/bin/bash".to_string()
+            };
+            argv.push(bash.clone());
             argv.push("-c".into());
             argv.push("\"$@\"".into());
-            argv.push("/bin/bash".into());
+            argv.push(bash);
         }
         argv.extend(words);
     }
