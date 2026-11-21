@@ -37,6 +37,7 @@ pub mod strategy;
 pub mod symlinks;
 pub mod test_runner;
 pub mod test_status;
+pub mod windows_env;
 pub use scheduler::*;
 use zel_analysis::{ActionAnalysisMetadata, Artifact};
 use zel_events::{Event, Reporter};
@@ -976,14 +977,15 @@ pub struct ToolRunfilesSpec {
 
 /// Resolves the environment of a spawn: fixed values, then the inherited variables present in
 /// the client environment, minus the explicitly unset ones (`ActionEnvironment.resolve`).
+/// On Windows, variable names (`PATH`/`Path`, `SystemRoot`, `COMSPEC`, `PATHEXT`, ...) are
+/// merged, inherited, and unset case-insensitively.
 pub fn resolve_spawn_env(
     fixed: &BTreeMap<String, String>,
     inherited: &std::collections::BTreeSet<String>,
     unset: &std::collections::BTreeSet<String>,
     client_env: &BTreeMap<String, String>,
 ) -> BTreeMap<String, String> {
-    zel_util::action_env::ActionEnvironment::create(fixed.clone(), inherited.clone(), unset.clone())
-        .resolved(client_env)
+    windows_env::resolve_spawn_env_for_os(fixed, inherited, unset, client_env, cfg!(windows))
 }
 
 fn shell_quote(s: &str) -> String {
@@ -1103,8 +1105,33 @@ pub fn invalidate_computed_digest(path: &str) {
     }
 }
 
+/// Evicts all entries in the computed file digest cache whose path equals or sits beneath
+/// `prefix` (used when external repository mappings or targets change across invocations).
+pub fn invalidate_computed_digests_under_prefix(prefix: &str) {
+    let norm_prefix = prefix.replace('\\', "/");
+    let trimmed = norm_prefix.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return;
+    }
+    let with_slash = format!("{trimmed}/");
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.retain(|(_, key_path), _| {
+            let norm = key_path.replace('\\', "/");
+            if cfg!(windows) {
+                let lower = norm.to_ascii_lowercase();
+                let t_lower = trimmed.to_ascii_lowercase();
+                let ws_lower = with_slash.to_ascii_lowercase();
+                lower != t_lower && !lower.starts_with(&ws_lower)
+            } else {
+                norm != trimmed && !norm.starts_with(&with_slash)
+            }
+        });
+    }
+}
+
 /// Computes `path`'s digest using `digest`, consulting the process-wide `(inode, size, mtime,
-/// ctime)` cache when `max_entries > 0` and the file is outside the 2-second racy-mtime window.
+/// ctime)` cache when `max_entries > 0`, the filesystem provides a non-zero `node_id`, and the
+/// file is outside the 2-second racy-mtime window.
 pub(crate) fn cached_file_digest_bytes(
     digest: DigestFunction,
     fs: &dyn FileSystem,
@@ -1117,6 +1144,7 @@ pub(crate) fn cached_file_digest_bytes(
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let cacheable = max_entries > 0
+        && st.node_id != 0
         && st.last_modified_time_ms != 0
         && now_ms.saturating_sub(st.last_modified_time_ms) >= 2000;
     if cacheable {
@@ -2090,15 +2118,14 @@ pub fn execute_action_with(
     // `ActionCacheChecker.computeEffectiveEnvironment`: the values of the inherited variables
     // that exist in the client environment.
     let used_client_env: BTreeMap<String, String> = match action {
-        ActionAnalysisMetadata::SpawnAction { inherited_env, .. } => inherited_env
-            .iter()
-            .filter_map(|k| opts.client_env.get(k).map(|v| (k.clone(), v.clone())))
-            .collect(),
-        ActionAnalysisMetadata::MapDirectoryAction(spec) => spec
-            .inherited_env
-            .iter()
-            .filter_map(|k| opts.client_env.get(k).map(|v| (k.clone(), v.clone())))
-            .collect(),
+        ActionAnalysisMetadata::SpawnAction { inherited_env, .. } => {
+            windows_env::used_client_env_for_os(inherited_env, &opts.client_env, cfg!(windows))
+        }
+        ActionAnalysisMetadata::MapDirectoryAction(spec) => windows_env::used_client_env_for_os(
+            &spec.inherited_env,
+            &opts.client_env,
+            cfg!(windows),
+        ),
         _ => BTreeMap::new(),
     };
     let env_digest = action_cache.client_env_digest(&used_client_env);

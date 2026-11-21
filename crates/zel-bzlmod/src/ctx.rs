@@ -1959,17 +1959,10 @@ fn dispatch_object_inner(
                     )));
                 }
                 // Match Bazel's Windows `createSymbolicLink`: use NTFS directory junctions for
-                // directories (`mklink /J`, falling back to `symlink_dir` / `copy_tree`) and
-                // copy files directly so callers do not need `SeCreateSymbolicLinkPrivilege`.
+                // directories (falling back to `symlink_dir` / `copy_tree`) and copy files
+                // directly so callers do not need `SeCreateSymbolicLinkPrivilege`.
                 if from.is_dir() {
-                    let junction_ok = std::process::Command::new("cmd")
-                        .args(["/c", "mklink", "/J"])
-                        .arg(&to)
-                        .arg(&from)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-                    if !junction_ok && std::os::windows::fs::symlink_dir(&from, &to).is_err() {
+                    if zel_vfs::create_directory_junction_or_symlink(&from, &to).is_err() {
                         crate::fetch::copy_tree(&from, &to)
                             .map_err(|e| StarlarkError(format!("java.io.IOException: {e}")))?;
                     }
