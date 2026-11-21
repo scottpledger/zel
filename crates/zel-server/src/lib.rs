@@ -653,6 +653,9 @@ impl BlazeRuntime {
                     zel_skyframe::SkyFunctionName::DIRECTORY_LISTING,
                 ]);
                 self.skyframe.reset_diff_awareness();
+                zel_exec::invalidate_computed_digests_under_prefix(
+                    self.dirs.output_base.path_string(),
+                );
                 self.invalidate_analysis_cache();
             }
         } else {

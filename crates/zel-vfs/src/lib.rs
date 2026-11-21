@@ -1088,7 +1088,18 @@ impl FileSystem for LocalFileSystem {
                 let nid = meta.ino() ^ meta.dev().rotate_left(32);
                 (ctime_ms, perms, nid)
             }
-            #[cfg(not(unix))]
+            #[cfg(windows)]
+            {
+                let perms = if meta.permissions().readonly() {
+                    0o555
+                } else {
+                    0o755
+                };
+                let (node_id, ctime_opt) =
+                    windows_file_identity_and_ctime(&std_path, follow_symlinks);
+                (ctime_opt.unwrap_or(mtime), perms, node_id)
+            }
+            #[cfg(all(not(unix), not(windows)))]
             {
                 let perms = if meta.permissions().readonly() {
                     0o555
@@ -1555,6 +1566,154 @@ pub fn create_directory_junction_or_symlink(target: &StdPath, link: &StdPath) ->
             "directory links not supported on this platform",
         ))
     }
+}
+
+/// Combines Windows `BY_HANDLE_FILE_INFORMATION` volume serial and 64-bit file index into a
+/// non-zero `node_id` (returning `0` when the underlying filesystem reports a zero file index).
+pub fn combine_windows_file_id(volume_serial: u32, index_high: u32, index_low: u32) -> u64 {
+    let file_index = ((index_high as u64) << 32) | (index_low as u64);
+    if file_index == 0 {
+        return 0;
+    }
+    let mixed = file_index ^ (volume_serial as u64).rotate_left(32);
+    if mixed == 0 {
+        file_index
+    } else {
+        mixed
+    }
+}
+
+/// Converts a Windows `FILETIME` / `LARGE_INTEGER` timestamp (100-ns intervals since
+/// 1601-01-01 UTC) into Unix epoch milliseconds.
+pub fn windows_filetime_100ns_to_unix_ms(ft_100ns: i64) -> Option<u64> {
+    const EPOCH_DIFF_100NS: i64 = 116_444_736_000_000_000;
+    let since_unix = ft_100ns.checked_sub(EPOCH_DIFF_100NS)?;
+    if since_unix < 0 {
+        return None;
+    }
+    Some((since_unix as u64) / 10_000)
+}
+
+#[cfg(windows)]
+fn windows_file_identity_and_ctime(path: &StdPath, follow_symlinks: bool) -> (u64, Option<u64>) {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileTime {
+        dw_low_date_time: u32,
+        dw_high_date_time: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct ByHandleFileInformation {
+        dw_file_attributes: u32,
+        ft_creation_time: FileTime,
+        ft_last_access_time: FileTime,
+        ft_last_write_time: FileTime,
+        dw_volume_serial_number: u32,
+        n_file_size_high: u32,
+        n_file_size_low: u32,
+        n_number_of_links: u32,
+        n_file_index_high: u32,
+        n_file_index_low: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct FileBasicInfo {
+        creation_time: i64,
+        last_access_time: i64,
+        last_write_time: i64,
+        change_time: i64,
+        file_attributes: u32,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateFileW(
+            lp_file_name: *const u16,
+            dw_desired_access: u32,
+            dw_share_mode: u32,
+            lp_security_attributes: *mut core::ffi::c_void,
+            dw_creation_disposition: u32,
+            dw_flags_and_attributes: u32,
+            h_template_file: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
+        fn GetFileInformationByHandle(
+            h_file: *mut core::ffi::c_void,
+            lp_file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn GetFileInformationByHandleEx(
+            h_file: *mut core::ffi::c_void,
+            file_information_class: i32,
+            lp_file_information: *mut core::ffi::c_void,
+            dw_buffer_size: u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+
+    const FILE_SHARE_READ: u32 = 0x0000_0001;
+    const FILE_SHARE_WRITE: u32 = 0x0000_0002;
+    const FILE_SHARE_DELETE: u32 = 0x0000_0004;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_BASIC_INFO_CLASS: i32 = 0;
+
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    wide.push(0);
+    let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+    if !follow_symlinks {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+    }
+    let invalid = (-1isize) as *mut core::ffi::c_void;
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle.is_null() || handle == invalid {
+        return (0, None);
+    }
+
+    let mut info = ByHandleFileInformation::default();
+    let node_id = if unsafe { GetFileInformationByHandle(handle, &mut info) } != 0 {
+        combine_windows_file_id(
+            info.dw_volume_serial_number,
+            info.n_file_index_high,
+            info.n_file_index_low,
+        )
+    } else {
+        0
+    };
+
+    let mut basic = FileBasicInfo::default();
+    let ctime_ms = if unsafe {
+        GetFileInformationByHandleEx(
+            handle,
+            FILE_BASIC_INFO_CLASS,
+            &mut basic as *mut FileBasicInfo as *mut core::ffi::c_void,
+            std::mem::size_of::<FileBasicInfo>() as u32,
+        )
+    } != 0
+    {
+        windows_filetime_100ns_to_unix_ms(basic.change_time)
+    } else {
+        None
+    };
+
+    unsafe {
+        let _ = CloseHandle(handle);
+    }
+    (node_id, ctime_ms)
 }
 
 #[cfg(windows)]
@@ -2887,11 +3046,13 @@ mod tests {
         let l_link = PathFragment::create(&tmp.join("b.txt").to_string_lossy());
         lfs.write_file(&l_orig, b"world").unwrap();
         lfs.create_hard_link(&l_link, &l_orig).unwrap();
-        #[cfg(unix)]
-        assert_eq!(
-            lfs.stat(&l_orig, false).unwrap().node_id,
-            lfs.stat(&l_link, false).unwrap().node_id
-        );
+        #[cfg(any(unix, windows))]
+        {
+            let orig_id = lfs.stat(&l_orig, false).unwrap().node_id;
+            let link_id = lfs.stat(&l_link, false).unwrap().node_id;
+            assert_ne!(orig_id, 0);
+            assert_eq!(orig_id, link_id);
+        }
         lfs.delete(&l_orig).unwrap();
         assert_eq!(lfs.read_file(&l_link).unwrap(), b"world");
         let _ = fs::remove_dir_all(&tmp);
@@ -3200,5 +3361,55 @@ mod tests {
             mem.read_symbolic_link(&link).unwrap(),
             PathFragment::create("target.txt")
         );
+    }
+
+    #[test]
+    fn windows_file_id_and_filetime_helpers() {
+        assert_eq!(combine_windows_file_id(0x1234_5678, 0, 0), 0);
+        let id1 = combine_windows_file_id(0xABCD_1234, 0x0001_0000, 0x0000_0042);
+        let id2 = combine_windows_file_id(0xABCD_1234, 0x0001_0000, 0x0000_0043);
+        let id3 = combine_windows_file_id(0x9999_8888, 0x0001_0000, 0x0000_0042);
+        assert_ne!(id1, 0);
+        assert_ne!(id1, id2);
+        assert_ne!(id1, id3);
+        // Exact XOR collision with volume serial still yields a non-zero file ID.
+        assert_ne!(combine_windows_file_id(0x0000_0042, 0x0000_0042, 0), 0);
+
+        // 1970-01-01T00:00:00Z -> 0 ms.
+        assert_eq!(
+            windows_filetime_100ns_to_unix_ms(116_444_736_000_000_000),
+            Some(0)
+        );
+        // 1970-01-01T00:00:01.234Z -> 1234 ms.
+        assert_eq!(
+            windows_filetime_100ns_to_unix_ms(116_444_736_000_000_000 + 12_340_000),
+            Some(1234)
+        );
+        // Pre-1970 timestamp -> None.
+        assert_eq!(windows_filetime_100ns_to_unix_ms(0), None);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn local_fs_stat_reports_distinct_nonzero_node_ids_for_distinct_files() {
+        let dir = std::env::temp_dir().join(format!("zel-vfs-nid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f1 = dir.join("a.txt");
+        let f2 = dir.join("b.txt");
+        fs::write(&f1, b"from_v1\n").unwrap();
+        fs::write(&f2, b"from_v2\n").unwrap();
+
+        let lfs = LocalFileSystem::default();
+        let st1 = lfs
+            .stat(&PathFragment::create(&f1.to_string_lossy()), true)
+            .unwrap();
+        let st2 = lfs
+            .stat(&PathFragment::create(&f2.to_string_lossy()), true)
+            .unwrap();
+        assert_ne!(st1.node_id, 0);
+        assert_ne!(st2.node_id, 0);
+        assert_ne!(st1.node_id, st2.node_id);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

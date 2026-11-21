@@ -90,27 +90,27 @@ if [[ -z "${VERSION}" ]]; then
 fi
 
 if [[ -n "${OS_OVERRIDE}" ]]; then
-  BAZELISK_OS="${OS_OVERRIDE}"
+  RAW_OS="$(printf '%s' "${OS_OVERRIDE}" | tr '[:upper:]' '[:lower:]')"
 else
-  UNAME_S="$(uname -s | tr '[:upper:]' '[:lower:]')"
-  case "${UNAME_S}" in
-    linux*) BAZELISK_OS="linux" ;;
-    darwin*) BAZELISK_OS="darwin" ;;
-    msys*|mingw*|cygwin*|windows*) BAZELISK_OS="windows" ;;
-    *) BAZELISK_OS="${UNAME_S}" ;;
-  esac
+  RAW_OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
 fi
+case "${RAW_OS}" in
+  linux*) BAZELISK_OS="linux" ;;
+  darwin*|macos*) BAZELISK_OS="darwin" ;;
+  msys*|mingw*|cygwin*|windows*) BAZELISK_OS="windows" ;;
+  *) BAZELISK_OS="${RAW_OS}" ;;
+esac
 
 if [[ -n "${ARCH_OVERRIDE}" ]]; then
-  BAZELISK_ARCH="${ARCH_OVERRIDE}"
+  RAW_ARCH="$(printf '%s' "${ARCH_OVERRIDE}" | tr '[:upper:]' '[:lower:]')"
 else
-  UNAME_M="$(uname -m | tr '[:upper:]' '[:lower:]')"
-  case "${UNAME_M}" in
-    x86_64|amd64) BAZELISK_ARCH="x86_64" ;;
-    aarch64|arm64) BAZELISK_ARCH="arm64" ;;
-    *) BAZELISK_ARCH="${UNAME_M}" ;;
-  esac
+  RAW_ARCH="$(uname -m | tr '[:upper:]' '[:lower:]')"
 fi
+case "${RAW_ARCH}" in
+  x86_64|amd64) BAZELISK_ARCH="x86_64" ;;
+  aarch64|arm64) BAZELISK_ARCH="arm64" ;;
+  *) BAZELISK_ARCH="${RAW_ARCH}" ;;
+esac
 
 EXE_EXT=""
 if [[ "${BAZELISK_OS}" == "windows" ]]; then
@@ -142,6 +142,11 @@ else
   BUILT_BIN="${WORKSPACE_ROOT}/target/${TARGET_DIR_NAME}/zel${EXE_EXT}"
 fi
 
+if [[ ! -f "${BUILT_BIN}" ]]; then
+  echo "ERROR: expected built binary not found at ${BUILT_BIN}" >&2
+  exit 1
+fi
+
 mkdir -p "${OUTPUT_DIR}"
 
 ZEL_ARTIFACT="zel-${VERSION}-${BAZELISK_OS}-${BAZELISK_ARCH}${EXE_EXT}"
@@ -159,14 +164,24 @@ compute_sha256() {
   dir="$(dirname "${file}")"
   local base
   base="$(basename "${file}")"
-  (
-    cd "${dir}"
-    if command -v sha256sum &>/dev/null; then
-      sha256sum "${base}" > "${base}.sha256"
-    elif command -v shasum &>/dev/null; then
-      shasum -a 256 "${base}" > "${base}.sha256"
-    fi
-  )
+  local digest=""
+  if command -v sha256sum &>/dev/null; then
+    digest="$(cd "${dir}" && sha256sum "${base}" | awk '{print $1}')"
+  elif command -v shasum &>/dev/null; then
+    digest="$(cd "${dir}" && shasum -a 256 "${base}" | awk '{print $1}')"
+  elif command -v openssl &>/dev/null; then
+    digest="$(cd "${dir}" && openssl dgst -sha256 -r "${base}" | awk '{print $1}')"
+  else
+    echo "ERROR: unable to compute SHA-256 checksum (no sha256sum, shasum, or openssl found)" >&2
+    exit 1
+  fi
+  digest="$(printf '%s' "${digest}" | tr '[:upper:]' '[:lower:]')"
+  if [[ ! "${digest}" =~ ^[0-9a-f]{64}$ ]]; then
+    echo "ERROR: invalid SHA-256 digest '${digest}' for ${file}" >&2
+    exit 1
+  fi
+  # Emit canonical `<hex>  <filename>\n` (two spaces, LF) across Linux, macOS, and Windows.
+  printf '%s  %s\n' "${digest}" "${base}" > "${dir}/${base}.sha256"
 }
 
 compute_sha256 "${OUTPUT_DIR}/${ZEL_ARTIFACT}"

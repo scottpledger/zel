@@ -5,25 +5,27 @@
 | Field | Value |
 | --- | --- |
 | Repo | https://github.com/scottpledger/yaml.bzl.git (`scottpledger/yaml.bzl`) |
-| Clone | `/tmp/bazel-vs-zel/repos/yaml-bzl` |
 | Tested commit | `5c99625b87ba0ffa24c77eef5b6d1ef28b020d1d` (`main`, 2026-04-17, "Merge pull request #3 from scottpledger/fix/force-bump") |
 | `.bazelversion` | `7.5.0` (first line; the rest of the file is comments). Bazel was still invoked as 9.3.2. Bazel 7.5.0 was not re-run: 9.3.2 builds the repo, and the only Bazel test failure is the preset diff CI already excludes on non-canonical versions. |
-| Bazel | 9.3.2 via Bazelisk 1.30.0 (`USE_BAZEL_VERSION=9.3.2 /tmp/bazel-vs-zel/bin/bazel --output_base=/tmp/bazel-vs-zel/ob/yaml-bzl-bazel --host_jvm_args=-Xmx1g`) |
-| Zel | release label 9.3.2, built from `6297ed54b710bb023dfc7c7f275e3c2515d9761a` (`/tmp/bazel-vs-zel/bin/zel --output_base=/tmp/bazel-vs-zel/ob/yaml-bzl-zel`). Same `USE_BAZEL_VERSION=9.3.2` so the provided binary runs in-process instead of trying to fetch Zel 7.5.0. |
+| Bazel | 9.3.2 via Bazelisk 1.30.0 (`USE_BAZEL_VERSION=9.3.2`, `--host_jvm_args=-Xmx1g`) |
+| Zel (refreshed) | release label `0.2.0` (`BAZEL_COMPAT_VERSION=9.3.2`), built from `main` at `56b028e4` (`ZEL_EMBED_LABEL=0.2.0 cargo build --release --bin zel`). Invoked with `USE_BAZEL_VERSION=9.3.2` so the binary runs in-process rather than delegating to `.bazelversion` `7.5.0`. |
+| Zel (baseline) | release label `9.3.2`, built from `6297ed54b710bb023dfc7c7f275e3c2515d9761a` (`2026-11-20`) |
 | OS / arch | Ubuntu 24.04.5, Linux 6.12.113+ x86_64 |
-| Date | 2026-11-20 |
-| Output bases | Bazel `/tmp/bazel-vs-zel/ob/yaml-bzl-bazel`, Zel `/tmp/bazel-vs-zel/ob/yaml-bzl-zel` |
+| Refreshed date | 2026-11-21 (sequential, uncontended run) |
 | Nested workspaces | none. Only root `MODULE.bazel` and `WORKSPACE.bazel`. `.bazelignore` lists `e2e/`, and that directory is not in the tree. |
 
-Both output bases were shut down afterward (`shutdown` exit 0). No `yaml-bzl` server processes remained. `build` and `test` were passed `--keep_going` so every analysis error was collected. `test` also used `--test_output=errors`.
+All output bases were shut down afterward (`shutdown` exit 0). `build` and `test` were passed `--keep_going` so every analysis error was collected. `test` also used `--test_output=errors`.
 
 ## Executive verdict
 
-**PARTIAL**
+**PARTIAL** (improved from baseline; all 83 tests now run and match Bazel 9.3.2's exact 82-pass / 1-preset-diff-fail outcome)
 
-`query //...` matches: both tools list the same 98 rules. All 82 Starlark `unittest` targets under `//tests` pass on both Bazel 9.3.2 and Zel. Those are the product tests (parser, serializer, errors).
-
-`build //...` is green on Bazel (exit 0, 94 targets) and red on Zel (exit 1, 91 of 94 configured). Zel cannot analyze `//tools:preset.update_test` because `ctx.build_file_path` is treated as removed, and it cannot analyze the two non-manual Gazelle targets because a non-split Starlark transition does not make `ctx.attr.dep` a list. `test //...` is exit 3 on Bazel (82 pass, 1 fail: the preset diff, which CI excludes) and exit 1 on Zel (those 82 pass, and the preset test never runs because analysis fails). With `--noincompatible_stop_exporting_build_file_path`, Zel runs the preset test and fails it the same way Bazel does.
+- `query //...` matches exactly (`98/98` rules).
+- Both baseline blockers are **resolved** on `56b028e4`:
+  - `ctx.build_file_path` default (PR #32): `//tools:preset.update_test` now analyzes and executes by default without any flags, failing with the exact same `tools/_preset.bazelrc` vs `tools/preset.bazelrc` diff as Bazel 9.3.2.
+  - `rules_go` non-split transition `ctx.attr.dep[0]` (PR #34): `@@rules_go++go_sdk+go_default_sdk//:builder_reset` now analyzes cleanly.
+  - Server elapsed time and warm caching (PR #37): warm `build //...` dropped from `81–153s` wall to `1.57s` elapsed / `1.65s` wall, and `INFO: Elapsed time` matches wall clock.
+- **One newly uncovered Zel bug** still blocks the two non-manual Gazelle targets (`//tools/gazelle:gazelle-runner`, `//tools/gazelle:gazelle_bin`): `type(provider_instance)` returns `"ProviderInstance"` instead of `"struct"`, causing `rules_go+/go/private/providers.bzl:73:15` to fail with `type 'ProviderInstance' is not indexable with 'Provider'`.
 
 ## Workspace and CI
 
@@ -31,7 +33,7 @@ Single Bzlmod module `yaml.bzl` (`version = ""`). Direct deps: `bazel_lib` 3.0.0
 
 Packages: `//` (`bzl_library` + package metadata), `//private`, `//tests` (three `unittest` suites), `//tools` (`bazelrc_preset`), `//tools/gazelle` (`gazelle` / `gazelle_binary`), `//.github/workflows` (`buildifier`).
 
-`.bazelrc` imports `tools/preset.bazelrc`, then sets `common --config=ruleset`, `common --enable_bzlmod`, and `common --lockfile_mode=update`. The committed lock (54,756 bytes, 484 lines) was therefore rewritten during these runs. After both `query` invocations the on-disk locks were identical (36,948 bytes). A later build grew the file again (61,080 bytes at the end). That is `--lockfile_mode=update` moving a Bazel 7 lock forward, not a query-result mismatch.
+`.bazelrc` imports `tools/preset.bazelrc`, then sets `common --config=ruleset`, `common --enable_bzlmod`, and `common --lockfile_mode=update`.
 
 `.github/workflows/ci.yaml` calls `bazel-contrib/.github` `bazel.yaml@v7.4.0` with `bazel_versions: ["9.x", "8.x", "7.x"]`, folder `.`, and:
 
@@ -39,109 +41,74 @@ Packages: `//` (`bzl_library` + package metadata), `//private`, `//tests` (three
 bazel test //... -- -//tools:preset.update_test
 ```
 
-WORKSPACE mode and Bazel 6.4.0 are excluded. A separate job runs `bazel test //tools:preset.update_test` with Bazelisk and the repo `.bazelversion` (7.5.0), because the generated preset depends on the running Bazel version and cannot match every matrix cell. Other workflows (`buildifier.yaml`, `release.yaml`, `publish.yaml`, `tag.yaml`, `conventional-commits.yaml`) are lint/release jobs, not `bazel test //...`.
+A separate job runs `bazel test //tools:preset.update_test` with Bazelisk and `.bazelversion` (`7.5.0`).
 
-Launcher note: the first Zel invocation in this tree, without `USE_BAZEL_VERSION`, exited 36:
-
-```text
-ERROR: The project requires Zel version '7.5.0' (specified in /tmp/bazel-vs-zel/repos/yaml-bzl/.bazelversion), but the running binary is version '9.3.2' and version '7.5.0' could not be found locally or downloaded from https://github.com/scottpledger/zel/releases/download.
-```
-
-That is Zel's Bazelisk-compatible resolver (`crates/zel-client/src/bazelisk.rs`: `USE_ZEL_VERSION`, then `USE_BAZEL_VERSION`, then `.zelversion`, then `.bazelversion`). `USE_BAZEL_VERSION=9.3.2` selects the provided binary, matching how Bazelisk was pinned to 9.3.2. Every result below uses that override.
+Launcher note: with PR #38/#39, `ZEL_EMBED_LABEL=0.2.0` decouples Zel's release version (`0.2.0`) from `BAZEL_COMPAT_VERSION` (`9.3.2`), so `USE_BAZEL_VERSION=9.3.2` runs Zel `0.2.0` in-process directly. Without `USE_BAZEL_VERSION`, Zel's Bazelisk layer honors `.bazelversion` (`7.5.0`) and delegates to a cached/downloaded Bazel 7.5.0 binary (or reports the updated Bazel compatibility error if unavailable).
 
 ## Summary
 
-Wall times are from a 4-core VM that was also running other Bazel and Zel servers (load was high enough that a Zel `build //...` whose own log says `Elapsed time: 0.08s` and `1 process` still took 81–153s of wall clock). Compare exit codes, target sets, and the tool-reported elapsed times. Wall clock is contaminated.
-
 `query //...` returns 98 rules. `build` / `test //...` analyze 94: Bazel omits the three `test_suite` rules (`//tests:yaml_{parser,serializer,error}_test`) and the `manual`-tagged `//tools/gazelle:gazelle`. Zel reports the same 94-target pattern.
 
-| Workspace | Command | Bazel 9.3.2 | Zel |
-| --- | --- | --- | --- |
-| root | `query //...` | exit 0, 98 targets, reported ~3.7s | exit 0, 98 targets, same set, wall 17.6s |
-| root | `build //...` cold | exit 0, 94 analyzed, 418 actions, elapsed 63.8s, wall 64.0s | exit 1, 94 analyzed / 91 configured, 340 internal actions, elapsed 0.078s, wall 172s |
-| root | `build //...` warm | exit 0, 1 internal action, critical path 0.01s, elapsed 2.85s, wall 2.95s | exit 1, same 3 analysis errors, elapsed 0.08s (repeat 0.34s), wall 81s then 153s |
-| root | `test //... --test_output=errors` | exit 3, 83 tests run, 82 pass, 1 fail, elapsed 2.48s, wall 2.66s | exit 1, 82 tests run, 82 pass, 0 executed failures, elapsed 4.14s, wall 167s |
-| root (diagnostic) | `test //tools:preset.update_test --noincompatible_stop_exporting_build_file_path` | not required (Bazel default already exports `ctx.build_file_path`) | exit 3, same preset diff failure as Bazel, elapsed 0.24s, wall 1.9s |
+| Workspace | Command | Bazel 9.3.2 | Zel (`6297ed54` baseline) | Zel (`56b028e4` refreshed) |
+| --- | --- | --- | --- | --- |
+| root | `query //...` | exit 0, **98** targets, ~3.7s | exit 0, 98 targets, wall 17.6s | exit 0, **98** targets (exact match), wall `24.10s` |
+| root | `build //... --keep_going` cold | exit 0, 94 analyzed, 418 actions, elapsed `63.8s`, wall `64.0s` | exit 1, 91/94 configured, 340 internal, elapsed `0.078s`, wall `172s` | exit 1, **92/94** configured, 345 internal actions, elapsed `107.45s`, wall `107.64s` |
+| root | `build //... --keep_going` warm | exit 0, 1 internal action, elapsed `2.85s`, wall `2.95s` | exit 1, elapsed `0.08s`, wall `81s–153s` | exit 1, 1 internal action, elapsed `1.57s`, wall `1.65s` |
+| root | `test //... --test_output=errors --keep_going` | exit 3, **83** run, **82 pass, 1 fail** (`preset.update_test`), elapsed `2.48s`, wall `2.66s` | exit 1, 82 run, 82 pass, `preset.update_test` aborted in analysis, elapsed `4.14s`, wall `167s` | exit 1, **83** run, **82 pass, 1 fail** (`preset.update_test` matches Bazel diff), elapsed `2.94s`, wall `3.05s` |
+| root | `test //tests/... --test_output=errors` (warm) | — | — | exit 0, **82/82 pass** (cached), elapsed `0.70s`, wall `0.77s` |
 
-Bazel test summary: `Found 11 targets and 83 test targets`. Zel test summary: `Found 9 targets and 82 test targets` plus `Build succeeded for only 91 of 94 top-level targets`. The three missing targets are exactly the analysis failures below (two non-test Gazelle targets and one test).
+Zel test summary on `56b028e4`: `Found 9 targets and 83 test targets`, `Build succeeded for only 92 of 94 top-level targets`, `Executed 83 out of 83 tests: 82 tests pass and 1 fails locally`. The only two missing targets are the non-test Gazelle targets below.
 
 ## Detailed findings
 
-### 1. Query parity
+### 1. Query parity & all 83 tests match Bazel 9.3.2
 
-Sorted `query //...` labels are identical (98). The set is the three `bzl_library` / metadata targets, 82 `unittest` rules, 3 `test_suite`s, stardoc extract + docs filegroup, buildifier, the preset generate/update/diff trio, and the three Gazelle rules (`gazelle`, `gazelle-runner`, `gazelle_bin`).
+Sorted `query //...` labels are identical (`98/98`). All 82 skylib `unittest` targets (`//tests:yaml_parser_test_test_{0..38}`, `yaml_error_test_test_{0..25}`, `yaml_serializer_test_test_{0..16}`) pass on both Bazel 9.3.2 and Zel.
 
-### 2. YAML unit tests pass on both
-
-`//tests:yaml_parser_test_test_{0..38}` (39), `//tests:yaml_error_test_test_{0..25}` (26), and `//tests:yaml_serializer_test_test_{0..16}` (17) are skylib `unittest` rules. Bazel: 82 PASSED. Zel: 82 PASSED. No assertion diffs. This is the yaml.bzl library itself (parse, dump, errors), loaded from `//:yaml` and `//private:yaml_impl`.
-
-### 3. Bazel `test //...` fails only `//tools:preset.update_test`
-
-Exit 3. The other 82 tests passed. The failure is a content diff, not an analysis error. Excerpt from the Bazel test log:
+With PR #32 fixing the `incompatible_stop_exporting_build_file_path` default to `false`, `//tools:preset.update_test` now analyzes and executes out of the box and produces the exact same preset diff failure as Bazel 9.3.2:
 
 ```text
 FAIL: files "tools/_preset.bazelrc" and "tools/preset.bazelrc" differ. The bazelrc preset has changed. Run 'bazel run //tools:preset.update' to update it.
 ```
 
-The diff is the Bazel 9 preset versus the file committed for the 7.5.0 pin (extra `coverage --build_runfile_links`, downloader/cache retry flags, `incompatible_disallow_empty_glob` in place of `incompatible_enforce_starlark_utf8`, `nolegacy_external_runfiles` in place of `module_mirrors`, and similar). CI runs `bazel test //... -- -//tools:preset.update_test` on the 7/8/9 matrix for this reason, and checks the preset only with `.bazelversion`. Treat this Bazel failure as expected on 9.3.2, not as a Zel gap.
+As documented in CI, this diff is expected when running Bazel 9.3.2 against a preset committed for `.bazelversion` `7.5.0`.
 
-`build //...` on Bazel still succeeds (exit 0), including `//tools/gazelle:gazelle_bin` and `//tools/gazelle:gazelle-runner` (rules_go / Go SDK compile and link, 53 linux-sandbox actions, critical path 46s).
+### 2. Newly uncovered Zel bug: `type(provider_instance)` breaks `rules_go` (`providers.bzl:73`)
 
-### 4. Zel drops `ctx.build_file_path` by default
-
-`//tools:preset.update_test` is a `bazel_lib` `diff_test`. Analysis fails before the test runs:
+With PR #34 fixing `ctx.attr.dep[0]` on `non_go_reset_target`, analysis of `//tools/gazelle:gazelle-runner` and `//tools/gazelle:gazelle_bin` now progresses into `go_tool_library` and fails in `rules_go+/go/private/providers.bzl:73`:
 
 ```text
-ERROR: /tmp/bazel-vs-zel/repos/yaml-bzl/tools/BUILD.bazel:3:15: in _diff_test rule //tools:preset.update_test:
-  .../external/bazel_lib+/lib/private/diff_test.bzl:89:37:
-  Deprecated API: ctx.build_file_path has been removed. Use ctx.label.package + '/BUILD' instead of ctx.build_file_path.
-Use --noincompatible_stop_exporting_build_file_path to temporarily continue using it.
-ERROR: Analysis of target '//tools:preset.update_test' failed
-```
-
-`diff_test.bzl` writes the path into the test script:
-
-```starlark
-"{build_file_path}": ctx.build_file_path,
-```
-
-Bazel 9.3.2 still provides that field: the same target analyzes, executes, and fails only on the file diff.
-
-Repeating the one target on Zel with the flag clears analysis and reproduces Bazel's failure (exit 3, same `tools/_preset.bazelrc` vs `tools/preset.bazelrc` message). The diff logic is fine. The default is not.
-
-### 5. Zel rejects `ctx.attr.dep[0]` on rules_go's non-split transition
-
-The two Gazelle targets that `build //...` includes fail while analyzing a `non_go_reset_target`:
-
-```text
-ERROR: .../external/rules_go++go_sdk+go_default_sdk/BUILD.bazel:90:20:
-  in non_go_reset_target rule @@rules_go++go_sdk+go_default_sdk//:builder_reset:
-  .../external/rules_go+/go/private/rules/transition.bzl:288:21:
-  unhashable or invalid provider key of type 'int'; expected a provider
-ERROR: Analysis of target '@@rules_go++go_sdk+go_default_sdk//:builder_reset' failed
+ERROR: .../external/rules_go+/go/tools/bzltestutil/BUILD.bazel:3:16:
+  in go_tool_library rule @@rules_go+//go/tools/bzltestutil:bzltestutil:
+  .../external/rules_go+/go/private/providers.bzl:73:15:
+  type 'ProviderInstance' is not indexable with 'Provider'
+ERROR: Analysis of target '@@rules_go+//go/tools/bzltestutil:bzltestutil' (config: cc4b0de) failed
 WARNING: errors encountered while analyzing target '//tools/gazelle:gazelle-runner', it will not be built.
 WARNING: errors encountered while analyzing target '//tools/gazelle:gazelle_bin', it will not be built.
 ```
 
-`//tools/gazelle:gazelle` itself is tagged `manual`, so neither tool builds it as part of `//...`. The Go toolchain never compiled under Zel (340 internal actions, critical path 0.03s, no sandbox compiles). Bazel did compile it.
-
-Line 288 of `transition.bzl` is the transition indexing, not the provider comprehension on the next line:
+Lines 70–73 of `rules_go+/go/private/providers.bzl`:
 
 ```starlark
-t = ctx.attr.dep[0]  # [0] seems to be necessary with the transition
-providers = [t[p] for p in [GoInfo, GoArchive] if p in t]
+def get_source(dep):
+    if type(dep) == "struct":
+        return dep
+    return dep[GoInfo]
 ```
 
-`dep` is `attr.label(cfg = non_go_tool_transition)` (and the same impl is used for `go_tool_transition`). Bazel makes `ctx.attr.<label>` a list when the attribute has a Starlark transition, including a 1:1 transition. Zel indexes the target with `0` and then rejects the int because target indexing only accepts providers (`host_index` in `crates/zel-analysis/src/starlark_rule_host.rs`).
+In Bazel Starlark, `type()` on a Starlark provider instance returns `"struct"`, so `get_source` returns `dep` directly when passed a `GoInfo` provider instance. In Zel, `Value::type_name` in `crates/zel-starlark/src/types/value.rs:177` returns `"ProviderInstance"`, causing `type(dep) == "struct"` to evaluate `False` and fall through to `dep[GoInfo]`.
 
-### 6. Timing caveat
+### 3. Timing & telemetry (resolved)
 
-Zel's reported elapsed time for the cold `build //...` is 0.078s with 340 internal actions, while wall clock was 172s. Warm repeats stayed under 0.4s of reported elapsed and over a minute of wall clock. Bazel cold build elapsed (63.8s) matched wall clock (64.0s) and included the Go compile. Do not read the Zel wall times as the action graph. The functional gap is the three analysis failures, not a slow no-op of the YAML tests (those 82 tests ran in a reported 4.1s).
+PR #37 fixed Zel's elapsed timer accounting and warm-build invalidation. Cold `build //...` elapsed (`107.45s`) matches wall clock (`107.64s`), and warm `build //...` dropped from `81–153s` wall to `1.57s` elapsed / `1.65s` wall.
 
 ## Root cause and next fixes
 
-1. **Default `incompatible_stop_exporting_build_file_path` to false, and honor that default.** `ctx.build_file_path` in `crates/zel-analysis/src/starlark_rule_host.rs` uses `cfg.bool_option("incompatible_stop_exporting_build_file_path", true)`. The fallback is `true`. `StarlarkSemantics::default` in `crates/zel-starlark/src/semantics.rs` also sets the field to `true`. `crates/zel-options/src/flag_tables.rs` already documents the Bazel default as `false`. Bazel 9.3.2 still exports the field. Until the live default matches, `bazel_lib` `diff_test` (and anything else still reading `ctx.build_file_path`) fails analysis on Zel and passes analysis on Bazel. Workaround confirmed: `--noincompatible_stop_exporting_build_file_path`.
+1. **Return `"struct"` for `Value::ProviderInstance` in `Value::type_name` (`crates/zel-starlark/src/types/value.rs:177`).** Align `type(provider_instance)` with Bazel Starlark (`"struct"` instead of `"ProviderInstance"`). This unblocks `rules_go`'s `get_source` / `get_archive` helpers (`providers.bzl:70-78`) and allows `//tools/gazelle:gazelle_bin` and `//tools/gazelle:gazelle-runner` to analyze and compile.
 
-2. **List-wrap label attributes that use a Starlark transition, including non-split transitions.** `attr_to_value` in `crates/zel-analysis/src/starlark_rule_driver.rs` returns the raw value when `cfgs.len() == 1 && cfgs[0].0.is_none()`. `apply_transition_split_with_exec_ctx` in `crates/zel-analysis/src/transition.rs` documents that a non-split transition uses key `None`. Bazel still exposes `ctx.attr.dep` as a one-element list, which is why rules_go writes `ctx.attr.dep[0]`. That mismatch is what turns the subscript into "provider key of type 'int'" and blocks `//tools/gazelle:gazelle_bin` and `//tools/gazelle:gazelle-runner`. Fix the `ctx.attr` shape for transitioned `attr.label` (and keep `ctx.split_attr` keyed). No Zel source was changed in this run.
+### Resolved since `6297ed54`
 
-No other command divergence showed up. Module resolution for `query` produced the same 98 targets and, at that point, the same lockfile. There is no nested workspace to compare.
+- `incompatible_stop_exporting_build_file_path` default (`false`) — fixed in PR #32.
+- Non-split Starlark transition `ctx.attr.<label>` list wrapping — fixed in PR #34.
+- Server elapsed time accounting and warm caching — fixed in PR #37.
+- Release label `0.2.0` vs `BAZEL_COMPAT_VERSION=9.3.2` — fixed in PR #38/#39.

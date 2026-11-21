@@ -5,185 +5,137 @@
 | Field | Value |
 | --- | --- |
 | Repo | https://github.com/scottpledger/rules_itest.git |
-| Clone | `/tmp/bazel-vs-zel/repos/rules-itest` |
 | Tested commit | `6b94fd2e513d1a964d2bd0b1ff423cb6183cbb31` (`master`) |
 | `.bazelversion` | `9.0.0` (root, `tests/`, and `examples/`) |
 | Bazel | 9.3.2 via Bazelisk 1.30.0 (`USE_BAZEL_VERSION=9.3.2`), `--host_jvm_args=-Xmx1g` |
-| Zel | label `9.3.2`, built from `6297ed54b710bb023dfc7c7f275e3c2515d9761a` |
-| OS / arch | Linux 6.12.113+ x86_64 |
-| Date | 2026-11-20 |
+| Zel (refreshed) | release label `0.2.0` (`BAZEL_COMPAT_VERSION=9.3.2`), built from `main` at `56b028e4` (`ZEL_EMBED_LABEL=0.2.0 cargo build --release --bin zel`). Invoked with `USE_BAZEL_VERSION=9.3.2` so the binary runs in-process. |
+| Zel (baseline) | release label `9.3.2`, built from `6297ed54b710bb023dfc7c7f275e3c2515d9761a` (`2026-11-20`) |
+| OS / arch | Ubuntu 24.04.5 LTS, Linux 6.12.113+ x86_64 |
+| Refreshed date | 2026-11-21 (sequential, uncontended run) |
 
-Output bases: `/tmp/bazel-vs-zel/ob/rules-itest-bazel` and `...-zel`, with `-tests` and `-examples` suffixes for the nested workspaces. Both sides were shut down afterward. Zel `shutdown` only succeeds with `--noworkspace_rc`, because `common --@rules_go//go/config:pure` is rejected on non-analysis commands (see below).
+All servers were shut down afterward — stock `zel shutdown` now succeeds without `--noworkspace_rc` (PR #25).
 
 ## Executive verdict
 
-**FAIL**
+**PARTIAL** (upgraded from `FAIL` on `6297ed54`; all 5 baseline blockers resolved and all 3 workspaces now pass `query //...` with stock `.bazelrc`)
 
-Bazel 9.3.2 builds this ruleset and passes its CI suite. Zel does not complete `query`, `build`, or `test` on the repo’s own `.bazelrc` in any of the three workspaces. With `USE_BAZEL_VERSION=9.3.2` (required; see version gate), the root `query //...` target set matches Bazel only after the Starlark flag is removed from the rc file. Every build dies in Bzlmod/Starlark loading: Gazelle and `llvm`/`tar.bzl` cannot define a `module_extension` while another extension is active, `tests/` cannot load `aspect_rules_js` because `native.bazel_version` is missing, and `examples/` also rejects bare `cc_*` rules and Gazelle’s duplicate `//:__subpackages__` visibility.
-
-`.bazelversion` pins 9.0.0. Bazel 9.3.2 itself succeeds on the root module and on `tests/` (the workflow command). The pin was not the reason Bazel worked.
+- **All five previous loading/Bzlmod blockers are fixed on `56b028e4`**:
+  - Starlark flags in `common` (`common --@rules_go//go/config:pure`) accepted on `query` and `shutdown` (PR #25) → **`query //...` now passes with exact target parity across all 3 workspaces with stock `.bazelrc`** (root `24/24`, `tests/` `143/143`, `examples/` `32/32`)!
+  - `native.bazel_version` exposed in `zel-packages` (PR #24) → `aspect_tools_telemetry` / `aspect_rules_js` (`//js_binary`) now load cleanly!
+  - Nested `module_extension()` allowed during `.bzl` initialization (PR #26) → `gazelle` `go_deps` and `llvm`/`tar.bzl` fetch and load cleanly!
+  - `--incompatible_autoload_externally=+@rules_cc` honored (PR #36) → `redis` and `sqlite4java` `cc_*` targets load without removed-rule stubs!
+  - Gazelle duplicate self-repo visibility allowed (PR #29) → all 62 duplicate visibility errors in `examples/` are gone!
+  - In `examples/`, Zel now gets all the way into action execution (36 actions, including running MySQL 8.4 DB initialization in the sandbox!).
+- **Three newly uncovered genuine Zel bugs** now block full build/test completion:
+  1. `type(provider_instance)` returns `"ProviderInstance"` instead of `"struct"` (`crates/zel-starlark/src/types/value.rs:177`), breaking `rules_go+/go/private/providers.bzl:73:15` on every Go library/binary and every `itest_service` target (which depends on Go `//cmd/svcinit`).
+  2. `check_platform_incompatibility` (`crates/zel-server/src/analysis_phase.rs:2124-2167`) re-implements `select()` evaluation on `target_compatible_with` and only checks `ConfigMatchingProvider`, ignoring `ConstraintValueInfo` (`@platforms//os:linux`), causing `@@llvm+//runtimes:crt_objects_directory` to fall through to `"//conditions:default": ["@platforms//:incompatible"]` and falsely skip `//:exit0`, `//:exit0_test`, and all LLVM-backed C++ targets!
+  3. Server RSS memory growth under repeated failed analysis in `tests/` (OOM-killed at `12.6 GiB` anon-rss on the 3rd consecutive invocation in the same server; completes in a fresh daemon).
 
 ## What was tested
 
-CI (`.github/workflows/run-tests.yml`) checks out the repo and runs `bazel test //...` with `working-directory: tests` on `ubuntu-latest` and `windows-latest`. Release/publish workflows only cut a BCR release; they do not build.
+CI (`.github/workflows/run-tests.yml`) runs `bazel test //...` in `tests/`. Workspaces (each with its own `MODULE.bazel`):
 
-Workspaces, each with its own `MODULE.bazel`:
+- **Root** `rules_itest` — rules, Go libraries/binaries (`svcinit`, `runner`, `svcctl`, `svclib`), C++ `//:exit0` / `//:exit0_test`, dev deps on Stardoc, Gazelle, and `llvm`.
+- **`tests/`** — integration suite (`local_path_override` of parent), adding `aspect_rules_js`, `rules_go`, `rules_shell`.
+- **`examples/`** — Redis, MySQL 8.4, DynamoDB local, and OpenTelemetry collector (`rules_java`, `rules_jvm_external`, large `go_deps`).
 
-- **Root** `rules_itest` — rules, Go libraries, a `cc_binary`/`cc_test`, dev deps on Stardoc, Gazelle, and `llvm`.
-- **`tests/`** — integration suite (`local_path_override` of the parent). Adds `aspect_rules_js`, `rules_go`, `rules_shell`. This is the CI workspace.
-- **`examples/`** — Redis, MySQL 8.4, DynamoDB local, and an OpenTelemetry collector. Adds `rules_java`, `rules_jvm_external`, and large `go_deps`.
-
-Shared `.bazelrc` (imported by the nested workspaces) sets `--enable_bzlmod`, `--watchfs`, `--nolegacy_external_runfiles`, `--incompatible_autoload_externally=` then `+@rules_cc`, `--@rules_go//go/config:pure`, and `BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN`.
-
-Zel runs below used `USE_BAZEL_VERSION=9.3.2` so the binary under test actually executed. Without that variable, every command in these trees exits before startup:
-
-```
-ERROR: The project requires Zel version '9.0.0' (specified in .../.bazelversion), but the running binary is version '9.3.2' and version '9.0.0' could not be found locally or downloaded from https://github.com/scottpledger/zel/releases/download.
-```
-
-That is `zel-client` Bazelisk handling (`crates/zel-client/src/bazelisk.rs`). Bazelisk with `USE_BAZEL_VERSION=9.3.2` ignores the pin; Zel does too when the same variable is set.
+Shared `.bazelrc` sets `--enable_bzlmod`, `--watchfs`, `--nolegacy_external_runfiles`, `--incompatible_autoload_externally=` then `+@rules_cc`, `--@rules_go//go/config:pure`, and `BAZEL_DO_NOT_DETECT_CPP_TOOLCHAIN`.
 
 ## Summary
 
-| Workspace | Command | Bazel 9.3.2 | Zel 9.3.2 |
-| --- | --- | --- | --- |
-| root | `query //...` | exit 0, **24** targets, ~5s cold / 3.5s warm | exit 2, 0 targets. `Unrecognized option: --@rules_go//go/config:pure` |
-| root | `query` with that one rc line removed | — | exit 0, **24** targets, 1.3s, identical to Bazel |
-| root | `build //...` cold | exit 0, **23** targets, 580 actions, **118.6s** | exit 1, **4.4s**, Gazelle `module_extension()` |
-| root | `build //...` warm | exit 0, **4.2s** | exit 1, **35.0s**, same class of error via `tar.bzl` / `llvm` |
-| root | `test //...` | exit 0, **1/1** pass (`//:exit0_test`), **2.2s** | exit 1, **0.2s**, analysis aborted (`@@llvm+//toolchain:all`) |
-| `tests/` | `query //...` | exit 0, **143** targets, **10.3s** | exit 2, same unrecognized `--@rules_go//go/config:pure` |
-| `tests/` | `query` with Starlark flags stripped | — | exit 7, 0 targets. `js/defs.bzl` failed to initialize |
-| `tests/` | `build //...` cold | exit 0, **107** targets, 1135 actions, **94.0s** | exit 1, **0.7s**, package `js_binary` |
-| `tests/` | `build //...` warm | exit 0, **1.6s** | exit 1, **0.5s**, same |
-| `tests/` | `test //...` | exit 0, **42/42** pass, **4.5s** | exit 1, **0.8s**, no tests started |
-| `examples/` | `query //...` | exit 0, **32** targets, **4.4s** | exit 2, unrecognized `--@rules_go//go/config:pure` |
-| `examples/` | `build //...` | exit 0, **31** targets, 3782 actions, **556s** after host libs (see note) | exit 1, **254s**, `cc_*` autoload + duplicate visibility + `tar.bzl` |
-| `examples/` | `build //...` warm | exit 0, **1.4s** | exit 1, **203s**, `llvm` / `tar.bzl` `module_extension()` |
-| `examples/` | `test //...` | **6/6** pass once `libncurses.so.6` is installed (see note) | exit 1, **0.8s**, no tests started |
-
-`build //...` counts are Bazel’s “Found N targets” (manual targets stay in `query` and drop out of the build). Root: query 24 vs build 23 (22 + 1 test). `tests/`: query 143 vs build 107 (65 + 42 tests). `examples/`: query 32 vs build 31 (25 + 6 tests).
-
-### `examples/` environment (Bazel, not Zel)
-
-The first `examples` build died in Gazelle `fetch_repo` with `net/http: TLS handshake timeout` against `proxy.golang.org` for `github.com/ClickHouse/clickhouse-go/v2@v2.40.3` (exit 1, 103s). The retry got past that and failed in `//mysql:vanilla` because the sandbox could not load `libaio.so.1` (exit 1, 133s). The following `test //...` skipped all 3 tests it tried to run.
-
-After `libaio1t64` plus a `libaio.so.1` symlink, `build //...` succeeded (31 targets, 556s) and a warm build was 1.4s. `test //...` then ran 6 tests: DynamoDB and both Redis hygiene tests passed; both MySQL hygiene tests and `//service_group:service_group_hygiene_test` hit the 300s timeout because `mysql_cli` could not load `libncurses.so.6` (mysqld itself became ready). After `libncurses6`, those three targets **PASSED in ~2.2s**. Count the Bazel examples suite as **6/6** on this host once those two libraries exist. Zel never reached MySQL.
+| Workspace | Command | Bazel 9.3.2 | Zel (`6297ed54` baseline) | Zel (`56b028e4` refreshed) |
+| --- | --- | --- | --- | --- |
+| root | `query //...` (stock `.bazelrc`) | exit 0, **24** targets, `~5s` | exit 2 (`Unrecognized option: --@rules_go//go/config:pure`) | **PASS exit 0, 24 targets** (exact match), wall `34.48s` |
+| root | `build //... --keep_going` cold | exit 0, **23** targets, 580 actions, `118.6s` | exit 1, `4.4s` (Gazelle `module_extension()`) | exit 1, elapsed `280.47s` / wall `280.66s`, 18 analyzed (5 skipped via LLVM), 10 configured, 2 internal actions |
+| root | `build //... --keep_going` warm | exit 0, `4.2s` | exit 1, `35.0s` (`tar.bzl` `module_extension()`) | exit 1, elapsed `7.55s` / wall `7.63s`, 1 action |
+| root | `test //... --test_output=errors --keep_going` | exit 0, **1/1** (`//:exit0_test`), `2.2s` | exit 1, `0.2s` (LLVM toolchain abort) | exit 1, elapsed `9.28s` / wall `9.46s`, `0/1` (`//:exit0_test NO STATUS`, falsely marked incompatible) |
+| root | `shutdown` (stock `.bazelrc`) | exit 0 | exit 2 (required `--noworkspace_rc`) | **PASS exit 0**, `0.22s` |
+| `tests/` | `query //...` (stock `.bazelrc`) | exit 0, **143** targets, `10.3s` | exit 2 / exit 7 (`native.bazel_version` missing) | **PASS exit 0, 143 targets** (exact match), wall `21.58s` |
+| `tests/` | `build //... --keep_going` cold | exit 0, **107** targets, 1135 actions, `94.0s` | exit 1, `0.7s` (`js_binary` load failure) | exit 1, elapsed `284.89s` / wall `285.00s`, 103 analyzed (4 skipped via LLVM), 30 configured, 28 processes |
+| `tests/` | `build //... --keep_going` warm | exit 0, `1.6s` | exit 1, `0.5s` | exit 1, elapsed `10.35s` / wall `10.42s`, 1 process |
+| `tests/` | `test //... --test_output=errors --keep_going` | exit 0, **42/42**, `4.5s` | exit 1, `0.8s`, 0 tests | exit 37 (OOM at `12.6 GiB` RSS on 3rd run in same daemon); fresh daemon exit 1, elapsed `258.72s` / wall `258.90s`, `0/1` (`//deferred:... NO STATUS`) |
+| `examples/` | `query //...` (stock `.bazelrc`) | exit 0, **32** targets, `4.4s` | exit 2 (`Unrecognized option`) | **PASS exit 0, 32 targets** (exact match), wall `18.75s` |
+| `examples/` | `build //... --keep_going` cold | exit 0, **31** targets, 3782 actions, `556s` | exit 1, `254s` (`cc_*` autoload + 62 duplicate visibility + `tar.bzl`) | exit 1, elapsed `288.92s` / wall `289.18s`, 26 analyzed (5 skipped via LLVM), 12 configured, **36 processes** (ran MySQL 8.4 DB init!) |
+| `examples/` | `build //... --keep_going` warm | exit 0, `1.4s` | exit 1, `203s` | exit 1, elapsed `25.37s` / wall `25.48s`, 1 action |
+| `examples/` | `test //... --test_output=errors --keep_going` | **6/6** (with `libaio1t64` + `libncurses6`) | exit 1, `0.8s`, 0 tests | exit 1, elapsed `23.88s` / wall `24.00s`, 0 test targets (Go `svcinit` blocked) |
 
 ## Detailed findings
 
-### 1. Starlark flags in `common` are illegal for `query` and `shutdown`
+### 1. Newly uncovered Zel bug: `type(provider_instance)` breaks `rules_go` (`providers.bzl:73`)
 
-`.bazelrc` contains `common --@rules_go//go/config:pure` (no `=true`). Bazel accepts it for `query`, `version`, and `shutdown`. Zel returns:
+Every Go target across root (`//cmd/get_assigned_port`, `//cmd/svcinit`, `//gazelle/...`, `//runner:runner`, `//svcctl:svcctl`, `//svclib:svclib`), `tests/` (`//go_service/...` and every `itest_service` depending on `svcinit`), and `examples/` (`//dynamodb/...`, `//mysql/...`, `//otel_collector/...`, `//redis/...`, `//service_group/...`) fails with the exact same error:
 
-```
-ERROR: --@rules_go//go/config:pure :: Unrecognized option: --@rules_go//go/config:pure
-```
-
-Exit code 2. `build` and `test` accept the flag and move on.
-
-`command_analyzes()` in `crates/zel-options/src/parser.rs` is only `build`, `test`, `coverage`, `run`, `cquery`, `aquery`, `fetch`, `vendor`, `print_action`, and `mobile-install`. Starlark prefixes (`--//`, `--@`, `--no//`, `--no@`) are skipped only when that is true. Bazel still parses those options from `common` lines for commands that do not analyze.
-
-A copy of the rc with that line (and the unused `enable-reload` config) removed makes root `query //...` match Bazel’s 24 labels exactly.
-
-### 2. `tests/` never loads `//js_binary` — `native.bazel_version`
-
-Stock `build //...` / `test //...` in `tests/`:
-
-```
-ERROR: Skipping '//...': error loading package 'js_binary': initialization of module 'js/defs.bzl' failed
-ERROR: Build did NOT complete successfully
+```text
+ERROR: .../external/rules_go+/go/tools/bzltestutil/BUILD.bazel:3:16:
+  in go_tool_library rule @@rules_go+//go/tools/bzltestutil:bzltestutil:
+  .../external/rules_go+/go/private/providers.bzl:73:15:
+  type 'ProviderInstance' is not indexable with 'Provider'
 ```
 
-The summary drops the cause. A build of `//js_binary:all` prints it:
+`rules_go`'s `get_source(dep)` (`providers.bzl:70-73`) checks `if type(dep) == "struct": return dep` before indexing `dep[GoInfo]`. `Value::type_name` in `crates/zel-starlark/src/types/value.rs:177` returns `"ProviderInstance"` instead of Bazel Starlark's `"struct"`.
 
-```
-ERROR: .../external/aspect_rules_js+/js/defs.bzl:3:6: Unable to find package for
-  @@aspect_tools_telemetry++telemetry+aspect_tools_telemetry_report//:defs.bzl
-...
-File ".../aspect_tools_telemetry+/collectors/bazel.bzl", line 38, column 18, in _bazel_version
-    return native.bazel_version
-Error: 'struct' value has no field or method 'bazel_version'
-Available attributes: action_listener, alias, cc_binary, ... package_name, ... toolchain_type
-```
+### 2. Newly uncovered Zel bug: `check_platform_incompatibility` ignores `ConstraintValueInfo` in `select()`
 
-`aspect_rules_js` loads `@aspect_tools_telemetry_report//:defs.bzl`. That repo is produced by a `tel_repository` rule whose collector calls `native.bazel_version`. The `.bzl` was evaluated by the package loader, whose `native` struct is the BUILD-rule struct (`StructValue::new` in `zel-packages`). It does not include `bazel_version`. `zel-bzlmod`’s own `.bzl` context (`crates/zel-bzlmod/src/rt.rs`, `new_context`) does insert `native.bazel_version`, but this file was not loaded through that path. The fetch fails, the repo is invisible, and every `tests/` package that loads `js/defs.bzl` is unloadable. That blocks the whole CI `//...` pattern before any `itest` target is analyzed.
+Explicitly running `zel test //:exit0_test` in the root workspace produces:
 
-### 3. `module_extension()` while an extension is already active
-
-Root `build //...` (4.4s, 0 actions):
-
-```
-ERROR: .../external/gazelle+/internal/go_repository.bzl:130:32: An error occurred during the fetch of repository 'gazelle++go_deps+org_golang_x_sys':
-   Traceback (most recent call last):
-    File ".../gazelle+/internal/bzlmod/non_module_deps.bzl", line 59, column 35, in <toplevel>
-        non_module_deps = module_extension(
-Error: module_extension() can only be used while initializing a .bzl file
+```text
+ERROR: Target //:exit0_test is incompatible and cannot be built, but was explicitly requested.
+Dependency chain:
+    //:exit0_test (5a5d24)
+    @@llvm+//toolchain:linux_x86_64_cc_toolchain (f874cb)
+    @@llvm+//runtimes:dynamic_runtime_lib (f874cb)
+    @@llvm+//runtimes/cxxstdlib:dynamic_runtime_lib (f874cb)
+    @@llvm++llvm+llvm-project//libcxx:libcxx.shared (f874cb)
+    @@llvm++llvm+llvm-project//libcxx:libcxx.shared_with_cfg (f874cb)
+    @@llvm++llvm+llvm-project//libcxx:libcxx.shared_/libcxx.shared (aeb203)
+    @@llvm+//toolchain:linux_x86_64_cc_toolchain (aeb203)
+    @@llvm+//toolchain/runtimes:toolchain_args (aeb203)
+    @@llvm+//toolchain/runtimes:default_startfiles (aeb203)
+    @@llvm+//toolchain:default_startfiles (aeb203)
+    @@llvm+//toolchain/args:crt_search_directory (aeb203)
+    @@llvm+//runtimes:crt_objects_directory (aeb203)   <-- target platform (@@bazel_tools//tools:host_platform) didn't satisfy constraint @@platforms//:incompatible
 ```
 
-The same string is raised for `@@tar.bzl+//tar:extensions.bzl` while fetching `llvm++llvm_source+llvm-raw` (root warm build, and `examples/`):
+In `@@llvm+//runtimes/BUILD.bazel:157-169`, `crt_objects_directory` is:
 
-```
-File ".../external/tar.bzl+/tar/extensions.bzl", line 15, column 30, in <toplevel>
-    toolchains = module_extension(
-Error: module_extension() can only be used while initializing a .bzl file
-ERROR: Error loading '@@llvm+//extensions:llvm.bzl' for module extensions, requested by
-  https://bcr.bazel.build/modules/llvm/0.8.4/MODULE.bazel:96:21
-```
-
-`make_module_extension` in `crates/zel-bzlmod/src/rt.rs` requires both a module label and **no** active extension context (`ctxs` all `None`). Gazelle’s `go_repository.bzl` loads `non_module_deps.bzl`, which calls `module_extension()` at top level, while `go_deps` is still running. `llvm`’s `http_bsdtar_archive` loads `tar.bzl`’s `extensions.bzl` the same way. Bazel treats that top-level call as ordinary `.bzl` initialization and returns the extension object. Zel aborts the load, so the registered `@@llvm+//toolchain:all` toolchain never materializes and C++ targets (`//:exit0`, Gazelle’s runner) fail analysis:
-
-```
-ERROR: invalid registered toolchain '@@llvm+//toolchain:all': error loading package 'toolchain':
-  initialization of module 'toolchain/bootstrap/declare_toolchains.bzl' failed
-ERROR: Analysis of target '//:exit0' failed; build aborted
-```
-
-On `examples/`, Gazelle’s `non_module_deps` extension happened to be evaluated first (the `fetch_repo` tool ran and downloaded modules). The `tar.bzl` failure still aborted the build, together with the two issues below.
-
-### 4. `--incompatible_autoload_externally=+@rules_cc` does not keep `cc_*` defined
-
-`examples/` Redis and sqlite4java BUILD files call `cc_library` / `cc_binary` with no `load()`. The rc flag is what makes that legal on Bazel 9. Zel still routes them through the removed-rule stub:
-
-```
-File ".../external/+http_archive+com_github_redis_redis/BUILD.bazel", line 3, column 11, in <toplevel>
-    cc_library(
-File "/tmp/zel-builtins-.../bazel/exports.bzl", line 40, column 9, in _removed_rule_failure
-    fail("""
-Error in fail:
-         This rule has been removed from Bazel. Please add a `load()` statement for it.
+```starlark
+alias(
+    name = "crt_objects_directory",
+    actual = select({
+        "@platforms//os:linux": ":crt_objects_directory_linux",
+        "@platforms//os:windows": ":crt_objects_directory_windows",
+    }),
+    target_compatible_with = select({
+        "@platforms//os:linux": [],
+        "@platforms//os:windows": [],
+        "//conditions:default": ["@platforms//:incompatible"],
+    }),
+)
 ```
 
-The flag is parsed (`zel-options` flag table) but the builtins path still installs the failure stub. Bazel 9.3.2 compiled those `cc_library` targets (libcxx actions appear in the successful examples build).
+In `crates/zel-server/src/analysis_phase.rs:2124-2167`, `check_platform_incompatibility` manually evaluates `AttrValue::Select` branches and **only** checks `cond_ct.providers.get("ConfigMatchingProvider")`. Because `@platforms//os:linux` provides `ConstraintValueInfo` (not `ConfigMatchingProvider`), it never matches, so every constraint-based `select()` in `target_compatible_with` falls through to `"//conditions:default": ["@platforms//:incompatible"]`. (It also checks against the top-level `target_plat` instead of `ct.configuration`'s platform.)
 
-### 5. Duplicate visibility after canonicalizing Gazelle’s self-repo labels
+This skips 5 targets in root (`23 → 18`, including `//:exit0` and `//:exit0_test`), 4 targets in `tests/` (`107 → 103`), and 5 targets in `examples/` (`31 → 26`, the four `//dynamodb:gen_libsqlite4java-*` targets plus `//dynamodb:bin`).
 
-`examples/` `build` also reports dozens of package errors (62 lines in the cold log), for example:
+### 3. Newly uncovered Zel bug: Server RSS memory growth under repeated analysis (`tests/`)
 
-```
-ERROR: .../gazelle++go_deps+com_github_aws_aws_sdk_go_v2_internal_configsources/BUILD.bazel:3:11:
-  Label '@@gazelle++go_deps+com_github_aws_aws_sdk_go_v2_internal_configsources//:__subpackages__'
-  is duplicated in the 'visibility' attribute of rule 'configsources'
-```
+In `rules_itest/tests`, after running `query //...`, cold `build //...`, and warm `build //...` in one Zel daemon, the subsequent `test //... --keep_going` invocation in the same server grew to **`12.6 GiB` anon-rss** (`12599664kB` in `dmesg`) and was killed by the Linux OOM killer (`exit 37`, `Server terminated abruptly (error code: 14, error message: 'transport error: failed to fill whole buffer')`). Retrying `test //... --keep_going` in a fresh daemon completed without OOM (`258.72s` elapsed).
 
-Gazelle writes both `//:__subpackages__` and `@com_github_aws_aws_sdk_go_v2_internal_configsources//:__subpackages__`. Inside that repo the apparent name is the repo itself, so both canonicalize to one label. `zel-packages` `loader_host.rs` rejects duplicate canonical labels on every label-list attribute, including `visibility`. Bazel loaded these BUILD files and compiled the OpenTelemetry collector (the successful 31-target build). The check is stricter than Bazel for this Gazelle pattern.
+### 4. Progress in `examples/`
 
-Direct-dependency version warnings (`bazel_lib` 3.0.0 vs 3.2.2, `rules_cc` 0.1.5 vs 0.2.18, `gazelle` 0.41.0 vs 0.45.0, `platforms` 0.0.11 vs 1.1.0, and the Go `golang.org/x/sys` bump) are printed by both tools and are not failures.
+With PR #26 (nested `module_extension`), PR #29 (duplicate self-repo visibility), and PR #36 (`+@rules_cc`), `examples/` loaded `1,108` packages cleanly with zero load errors, zero visibility errors, and zero removed-rule stub errors, and executed 36 build actions including `MySQL Server Initialization - end` (mysqld 8.4.0) inside `processwrapper-sandbox`.
 
 ## Root cause and next fixes
 
-All of these are in Zel. No `rules_itest` change is required for Bazel 9.3.2.
+1. **Return `"struct"` for `Value::ProviderInstance` in `Value::type_name` (`crates/zel-starlark/src/types/value.rs:177`).** Unblocks `rules_go` (`providers.bzl:73`) and every Go / `itest_service` target across root, `tests/`, and `examples/`.
+2. **Support `ConstraintValueInfo` keys (and per-configuration target platform) in `check_platform_incompatibility`'s `select()` evaluation (`crates/zel-server/src/analysis_phase.rs:2124-2190`), or delegate directly to `zel_analysis::select::resolve_select`.** Unblocks `@@llvm+//runtimes:crt_objects_directory` and all LLVM-backed C++ targets (`//:exit0`, `//:exit0_test`, `//dynamodb:bin`, etc.).
+3. **Investigate and cap server RSS memory retention across repeated failed analyses (`crates/zel-server/src/analysis_phase.rs`, `crates/zel-skyframe`).** Prevents `12.6 GiB` RSS blowup on consecutive `build`/`test` invocations in `rules_itest/tests`.
 
-1. **`zel-client` Bazelisk** — A workspace `.bazelversion` of `9.0.0` refuses to run a 9.3.2 binary and then fails the download from `scottpledger/zel` releases. Match Bazelisk: `USE_BAZEL_VERSION` already overrides the file; the default path should not hard-fail the only installed binary when the requested release artifact does not exist, or should document the override as mandatory. As tested, a stock `zel query` in this repo never starts.
+### Resolved since `6297ed54`
 
-2. **`zel-options`** — Recognize `--//` / `--@` / `--no//` / `--no@` on every command that reads rc files, including `query`, `info`, `version`, and `shutdown`. `common` lines in real rulesets use them. Today `query //...` and `shutdown` are dead on this repo’s rc.
-
-3. **`zel-packages` `native`** — Expose `native.bazel_version` (string, Bazel’s value) on `.bzl` modules loaded for packages and for repository rules, not only on the `zel-bzlmod` eval context. `aspect_tools_telemetry` is pulled in by `aspect_rules_js` 2.8.2 and is what stops `tests/`.
-
-4. **`zel-bzlmod` `make_module_extension`** — Allow `module_extension()` at top level of a `.bzl` file that is initializing, even if another extension context is on the stack. The `in_active_ctx` guard rejects Gazelle `non_module_deps.bzl` and `tar.bzl` `extensions.bzl`. That blocks `go_deps` fetches and the `llvm` toolchain this repo registers (`dev_dependency` on the root module, a normal dep in `tests/` and `examples/`).
-
-5. **Autoload `+@rules_cc`** — Honor `--incompatible_autoload_externally=+@rules_cc` so external BUILD files can call `cc_library` / `cc_binary` without a `load()`, which is what Bazel 9 does here. The removed-rule stub in the builtins `exports.bzl` currently fires anyway.
-
-6. **`zel-packages` duplicate label check** — Do not fail the package when `visibility` lists `//:__subpackages__` and the repo’s own apparent name for the same canonical label. Gazelle emits that pair; Bazel accepts it. Treating it as a hard error fails `examples/` `go_deps` packages even after the fetch succeeds.
-
-Fix order that unblocks CI: (2) so `query` runs, (3) so `tests/` can load `js_binary`, (4) so Go and `llvm` repos fetch, then (5) and (6) for `examples/`. (1) is what a user hits before any of that.
+- Starlark flags in `common` on `query` / `shutdown` — fixed in PR #25.
+- `native.bazel_version` in `zel-packages` — fixed in PR #24.
+- Nested `module_extension()` while an extension is active — fixed in PR #26.
+- `--incompatible_autoload_externally=+@rules_cc` autoloading — fixed in PR #36.
+- Gazelle duplicate self-repo visibility — fixed in PR #29.
+- Release label `0.2.0` vs `BAZEL_COMPAT_VERSION=9.3.2` — fixed in PR #38/#39.
