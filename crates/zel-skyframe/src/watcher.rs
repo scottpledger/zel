@@ -596,25 +596,27 @@ mod linux {
                         }
                     } else if (ev.mask & (DIR_ENTRY_EVENTS | IN_ATTRIB)) != 0 {
                         // Inotify does not set `IN_ISDIR` on symlinks (including directory
-                        // symlinks). If a symlink is created, deleted, replaced, or moved — or
-                        // an entry that previously had watched/missing descendants changes —
-                        // invalidate the entire logical subtree beneath it, drop stale watches
-                        // pointing at the old target inode, and reconcile via fallback.
+                        // symlinks). Only invalidate subtrees for paths that were already watched
+                        // (or had missing descendants tracked) or for newly created/moved symlinks
+                        // that resolve to a directory. Never recursively watch followed symlink
+                        // targets (e.g. workspace convenience links like `bazel-out`); tracked
+                        // nodes under directory symlinks are re-watched on demand by
+                        // `prepare_watch` / `ensure_watched_with_ancestors`.
                         let was_watched = self.has_watches_or_missing_under(&child);
-                        let is_symlink_now = std::fs::symlink_metadata(child.path_string())
-                            .map(|m| m.file_type().is_symlink())
-                            .unwrap_or(false);
-                        if was_watched || is_symlink_now {
+                        let is_dir_symlink_now = (ev.mask & (IN_CREATE | IN_MOVED_TO)) != 0
+                            && std::fs::symlink_metadata(child.path_string())
+                                .map(|m| m.file_type().is_symlink())
+                                .unwrap_or(false)
+                            && std::fs::metadata(child.path_string())
+                                .map(|m| m.is_dir())
+                                .unwrap_or(false);
+                        if was_watched {
                             view.dirty_subtrees.push(child.clone());
                             self.remove_watches_under(&child);
                             self.prune_missing_under(&child);
-                            if std::fs::metadata(child.path_string())
-                                .map(|m| m.is_dir())
-                                .unwrap_or(false)
-                            {
-                                new_subdirs.push(child);
-                            }
                             view.requires_full_fallback = true;
+                        } else if is_dir_symlink_now {
+                            view.dirty_subtrees.push(child);
                         }
                     }
                 }

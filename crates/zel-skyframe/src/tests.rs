@@ -1546,28 +1546,44 @@ fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
         assert!(watcher.watched_directory_count() >= 1);
         let fd = watcher.raw_fd();
         assert!(fd >= 0);
+        let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
         assert!(
-            std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists(),
-            "inotify fd {fd} should be open while watcher is alive"
+            target.to_string_lossy().contains("inotify"),
+            "fd {fd} should point to an inotify inode while watcher is alive, got {target:?}"
         );
         fd
     };
-    assert!(
-        !std::path::Path::new(&format!("/proc/self/fd/{fd}")).exists(),
-        "inotify fd {fd} must be closed on Drop"
-    );
+    // Another concurrent unit-test thread may immediately reuse the numeric fd for a regular file,
+    // so check that `/proc/self/fd/{fd}` is no longer our inotify descriptor if it still exists.
+    if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}")) {
+        assert!(
+            !target.to_string_lossy().contains("inotify"),
+            "inotify fd {fd} must be closed on Drop, but still points to {target:?}"
+        );
+    }
 
-    // Repeated create/drop cycles must not leak file descriptors.
-    let fds_before = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    // Repeated create/drop cycles must not leak inotify descriptors.
+    let count_inotify_fds = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                std::fs::read_link(e.path())
+                    .map(|t| t.to_string_lossy().contains("inotify"))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+    let before = count_inotify_fds();
     for _ in 0..64 {
         let w = WatchFsDiffAwareness::with_roots(std::slice::from_ref(&ws));
         assert!(w.is_native_active());
         drop(w);
     }
-    let fds_after = std::fs::read_dir("/proc/self/fd").unwrap().count();
+    let after = count_inotify_fds();
     assert!(
-        fds_after <= fds_before + 4,
-        "fd count grew unexpectedly: before={fds_before} after={fds_after}"
+        after <= before + 4,
+        "inotify fd count grew unexpectedly: before={before} after={after}"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
