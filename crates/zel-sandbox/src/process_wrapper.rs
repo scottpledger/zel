@@ -302,6 +302,10 @@ pub struct ProcessWrapperOptions {
     /// When set to true while the command runs, its process group is killed (dynamic execution
     /// cancels the losing branch, the equivalent of Bazel interrupting the spawn thread).
     pub cancel: Option<CancelFlag>,
+    /// On cancellation, send `SIGTERM` first (then escalate to `SIGKILL` after `kill_delay_secs`)
+    /// without installing a process-wide `SIGTERM` signal handler. Used when launching an external
+    /// `linux-sandbox` / `process-wrapper` child so it can reap its own child session cleanly.
+    pub cancel_with_sigterm: bool,
     /// Close child stdin (`/dev/null`) instead of inheriting the parent's stdin (`LocalSpawnRunner`).
     pub close_stdin: bool,
     /// Optional live output sink receiving stdout/stderr chunks while the child is running.
@@ -320,6 +324,7 @@ impl Default for ProcessWrapperOptions {
             debug: false,
             args: Vec::new(),
             cancel: None,
+            cancel_with_sigterm: false,
             close_stdin: false,
             stream_out: None,
         }
@@ -1204,8 +1209,10 @@ pub fn run(
                 if ext_sig == 0 {
                     cancelled = true;
                 }
-                if opt.graceful_sigterm {
-                    forwarded_sigterm = true;
+                if opt.graceful_sigterm || opt.cancel_with_sigterm {
+                    if opt.graceful_sigterm {
+                        forwarded_sigterm = true;
+                    }
                     if term_sent.is_none() {
                         signal_process_group(pid as u32, SIGTERM);
                         term_sent = Some(Instant::now());
