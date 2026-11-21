@@ -494,8 +494,12 @@ mod linux {
 
             for ev in events {
                 if (ev.mask & IN_Q_OVERFLOW) != 0 {
+                    // Kernel events (including `IN_IGNORED` / `IN_DELETE_SELF`) may have been
+                    // dropped during overflow. Reset all watch mappings so `get_diff` re-attaches
+                    // fresh watches against current inodes before falling back to stat.
+                    self.reset();
                     view.requires_full_fallback = true;
-                    continue;
+                    return;
                 }
                 if (ev.mask & IN_UNMOUNT) != 0 {
                     let dirs = self.remove_watch_wd_only(ev.wd);
@@ -630,6 +634,7 @@ mod linux {
             match self.drain_raw_events() {
                 Ok(events) => self.process_raw_events(&events, &mut view),
                 Err(()) => {
+                    self.reset();
                     view.requires_full_fallback = true;
                 }
             }

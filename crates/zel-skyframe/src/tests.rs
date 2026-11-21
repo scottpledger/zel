@@ -1817,3 +1817,74 @@ fn watchfs_invalidates_descendants_when_directory_symlink_is_repointed() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_overflow_resets_stale_watch_mappings_and_rewatches_recreated_dir() {
+    use crate::watcher::{RawInotifyEvent, IN_Q_OVERFLOW};
+
+    let dir = tmpdir("watchfs_overflow_reset");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "v1").unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+
+    let k_a = SkyKey::FileState(rooted(&ws, "sub/a.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_a))
+        .has_error());
+    assert!(watcher.watched_directory_count() >= 1);
+
+    // Replace `sub` with a brand-new directory (new inode) and simulate an `IN_Q_OVERFLOW` that
+    // dropped the kernel's `IN_DELETE_SELF` / `IN_IGNORED` notifications.
+    std::fs::remove_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "v2-recreated").unwrap();
+    {
+        let mut state = watcher.state.lock().unwrap();
+        let mut view = WatchView::default();
+        state.process_raw_events(
+            &[RawInotifyEvent {
+                wd: -1,
+                mask: IN_Q_OVERFLOW,
+                cookie: 0,
+                name: Vec::new(),
+            }],
+            &mut view,
+        );
+        assert!(view.requires_full_fallback);
+    }
+    assert_eq!(
+        watcher.watched_directory_count(),
+        0,
+        "IN_Q_OVERFLOW must clear stale watch mappings"
+    );
+
+    // First `get_diff` re-attaches fresh watches to the recreated `sub` inode and catches `v2`.
+    let diff1 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff1, ModifiedFileSet::Keys(vec![k_a.clone()]));
+    crate::diff::apply_diff(&exec.evaluator, &diff1);
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_a))
+        .has_error());
+
+    // Subsequent edits inside the recreated `sub` must be detected incrementally via the new watch!
+    std::fs::write(sub.join("a.txt"), "v3-after-rewatch").unwrap();
+    let fb_before = watcher.fallback_count();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_a]));
+    assert_eq!(
+        watcher.fallback_count(),
+        fb_before,
+        "post-overflow edits in recreated dir should be detected incrementally"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
