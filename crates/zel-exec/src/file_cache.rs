@@ -388,4 +388,128 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&d);
     }
+
+    #[test]
+    fn computed_digest_cache_never_serves_stale_digest_for_zero_node_id_or_switched_target() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        struct StubFs {
+            node_id: Arc<AtomicU64>,
+            content: Arc<Mutex<Vec<u8>>>,
+            mtime_ms: u64,
+        }
+        impl FileSystem for StubFs {
+            fn stat(&self, _path: &PathFragment, _follow: bool) -> io::Result<zel_vfs::FileStatus> {
+                let len = self.content.lock().unwrap().len() as u64;
+                Ok(zel_vfs::FileStatus {
+                    is_file: true,
+                    is_directory: false,
+                    is_symlink: false,
+                    is_special_file: false,
+                    size: len,
+                    last_modified_time_ms: self.mtime_ms,
+                    last_change_time_ms: self.mtime_ms,
+                    permissions: 0o644,
+                    node_id: self.node_id.load(Ordering::SeqCst),
+                })
+            }
+            fn read_file(&self, _path: &PathFragment) -> io::Result<Vec<u8>> {
+                Ok(self.content.lock().unwrap().clone())
+            }
+            fn write_file(&self, _path: &PathFragment, _content: &[u8]) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn create_directory(&self, _path: &PathFragment) -> io::Result<bool> {
+                unimplemented!()
+            }
+            fn delete(&self, _path: &PathFragment) -> io::Result<bool> {
+                unimplemented!()
+            }
+            fn readdir(&self, _path: &PathFragment) -> io::Result<Vec<zel_vfs::Dirent>> {
+                unimplemented!()
+            }
+            fn read_symbolic_link(&self, _path: &PathFragment) -> io::Result<PathFragment> {
+                unimplemented!()
+            }
+            fn create_symbolic_link(
+                &self,
+                _link: &PathFragment,
+                _target: &PathFragment,
+            ) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn rename(&self, _src: &PathFragment, _dst: &PathFragment) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn digest_hash_function(&self) -> zel_vfs::DigestHashFunction {
+                zel_vfs::DigestHashFunction::Sha256
+            }
+            fn create_directory_and_parents(&self, _path: &PathFragment) -> io::Result<()> {
+                unimplemented!()
+            }
+            fn set_last_modified_time(
+                &self,
+                _path: &PathFragment,
+                _mtime_ms: i64,
+            ) -> io::Result<()> {
+                unimplemented!()
+            }
+        }
+
+        // Fixed mtime well outside the 2-second racy window.
+        let old_mtime_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - 60_000;
+        let node_id = Arc::new(AtomicU64::new(0));
+        let content = Arc::new(Mutex::new(b"from_v1\n".to_vec()));
+        let fs: Arc<dyn FileSystem> = Arc::new(StubFs {
+            node_id: Arc::clone(&node_id),
+            content: Arc::clone(&content),
+            mtime_ms: old_mtime_ms,
+        });
+        let exec_root = PathFragment::create(&format!("/zel-sbfc-zero-nid-{}", std::process::id()));
+        let ext_path = PathFragment::create("external/dep_mod+/val.txt");
+
+        let mk_cache = || {
+            SingleBuildFileCache::new_owned(
+                exec_root.clone(),
+                None,
+                PathFragment::create("bazel-out"),
+                Arc::clone(&fs),
+                crate::DigestFunction::Sha256,
+            )
+            .with_computed_digest_cache(50_000)
+        };
+
+        // 1. With node_id == 0, identical size (8 bytes) and identical old mtime MUST NOT serve
+        //    a stale cached digest when content changes from "from_v1\n" to "from_v2\n".
+        let d1 = mk_cache().get_input_metadata(&ext_path).unwrap().digest;
+        *content.lock().unwrap() = b"from_v2\n".to_vec();
+        let d2 = mk_cache().get_input_metadata(&ext_path).unwrap().digest;
+        assert_ne!(
+            d1, d2,
+            "node_id == 0 must never return a stale cached digest"
+        );
+
+        // 2. With non-zero node_ids, switching to a distinct file (different node_id, same size
+        //    and same old mtime) immediately yields the new digest.
+        node_id.store(1001, Ordering::SeqCst);
+        *content.lock().unwrap() = b"from_v1\n".to_vec();
+        let dn1 = mk_cache().get_input_metadata(&ext_path).unwrap().digest;
+        node_id.store(1002, Ordering::SeqCst);
+        *content.lock().unwrap() = b"from_v2\n".to_vec();
+        let dn2 = mk_cache().get_input_metadata(&ext_path).unwrap().digest;
+        assert_ne!(dn1, dn2, "distinct node_id must invalidate cached digest");
+
+        // 3. Prefix invalidation clears cached entries under exec_root even if node_id stays fixed.
+        *content.lock().unwrap() = b"from_v3\n".to_vec();
+        crate::invalidate_computed_digests_under_prefix(exec_root.path_string());
+        let dn3 = mk_cache().get_input_metadata(&ext_path).unwrap().digest;
+        assert_ne!(
+            dn2, dn3,
+            "prefix invalidation must evict cached digest entries"
+        );
+    }
 }

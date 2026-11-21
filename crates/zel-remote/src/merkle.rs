@@ -813,8 +813,9 @@ pub(crate) fn classify_windows_symlink(
 /// Plants a symbolic link at `link -> target`, honoring `hint` and Bazel
 /// `WindowsFileSystem.createSymbolicLink` fallback rules on Windows (normalizing
 /// NT `\??\` prefixes and `/` -> `\` separators so NTFS reparse targets never
-/// fail traversal with `ERROR_INVALID_NAME`, using `symlink_dir` / NTFS junction
-/// `mklink /J` for directories, and `symlink_file` / copy fallback for files).
+/// fail traversal with `ERROR_INVALID_NAME`, using `symlink_dir` / native Win32
+/// NTFS directory junctions via `zel_vfs` for directories, and `symlink_file` /
+/// copy fallback for files).
 pub fn plant_symlink(link: &Path, target: &str, hint: SymlinkKindHint) -> io::Result<()> {
     #[cfg(windows)]
     let win_link = PathBuf::from(link.to_string_lossy().replace('/', r"\"));
@@ -867,14 +868,12 @@ pub fn plant_symlink(link: &Path, target: &str, hint: SymlinkKindHint) -> io::Re
                     let junc_link = normalize_windows_junction_path(&abs_link.to_string_lossy());
                     let junc_target =
                         normalize_windows_junction_path(&abs_target.to_string_lossy());
-                    let ok = std::process::Command::new("cmd")
-                        .args(["/c", "mklink", "/J"])
-                        .arg(&junc_link)
-                        .arg(&junc_target)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false);
-                    if ok {
+                    if zel_vfs::create_directory_junction_or_symlink(
+                        Path::new(&junc_target),
+                        Path::new(&junc_link),
+                    )
+                    .is_ok()
+                    {
                         Ok(())
                     } else {
                         Err(sym_err)

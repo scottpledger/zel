@@ -114,9 +114,11 @@ impl WindowsSandboxMode {
 
 /// Searches `PATH` in `client_env` for `docker` or `docker.exe` (`SandboxModule.getPathToDockerClient`).
 pub fn find_docker_client(client_env: &BTreeMap<String, String>) -> Option<std::path::PathBuf> {
+    if cfg!(windows) {
+        return crate::windows_env::resolve_windows_executable("docker", client_env);
+    }
     let path = client_env.get("PATH")?;
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    for elem in path.split(sep).map(str::trim).filter(|s| !s.is_empty()) {
+    for elem in path.split(':').map(str::trim).filter(|s| !s.is_empty()) {
         let dir = std::path::Path::new(elem);
         let Ok(rd) = std::fs::read_dir(dir) else {
             continue;

@@ -208,6 +208,208 @@ pub unsafe fn reraise_signal_to_self(sig: i32) {
     let _ = kill(getpid(), sig);
 }
 
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FileTime {
+    dw_low_date_time: u32,
+    dw_high_date_time: u32,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectBasicLimitInformation {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct IoCounters {
+    read_operation_count: u64,
+    write_operation_count: u64,
+    other_operation_count: u64,
+    read_transfer_count: u64,
+    write_transfer_count: u64,
+    other_transfer_count: u64,
+}
+
+#[cfg(any(windows, test))]
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct JobObjectExtendedLimitInformation {
+    basic_limit_information: JobObjectBasicLimitInformation,
+    io_info: IoCounters,
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
+/// Converts a Windows `FILETIME` pair `(dwLowDateTime, dwHighDateTime)` into a 64-bit count of
+/// 100-nanosecond intervals.
+pub fn filetime_to_u64(low: u32, high: u32) -> u64 {
+    ((high as u64) << 32) | (low as u64)
+}
+
+/// Converts Windows `GetProcessTimes` kernel and user durations (in 100-ns ticks) into
+/// [`ResourceUsage`] (`utime` / `stime` seconds and microseconds).
+pub fn resource_usage_from_windows_times(kernel_100ns: u64, user_100ns: u64) -> ResourceUsage {
+    let user_us = user_100ns / 10;
+    let kernel_us = kernel_100ns / 10;
+    ResourceUsage {
+        utime_sec: (user_us / 1_000_000) as i64,
+        utime_usec: (user_us % 1_000_000) as i64,
+        stime_sec: (kernel_us / 1_000_000) as i64,
+        stime_usec: (kernel_us % 1_000_000) as i64,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+mod win_job {
+    use super::{
+        filetime_to_u64, resource_usage_from_windows_times, FileTime,
+        JobObjectExtendedLimitInformation, ResourceUsage,
+    };
+    use std::os::windows::io::AsRawHandle;
+
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *mut core::ffi::c_void,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            h_job: *mut core::ffi::c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const core::ffi::c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            h_job: *mut core::ffi::c_void,
+            h_process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn TerminateJobObject(h_job: *mut core::ffi::c_void, u_exit_code: u32) -> i32;
+        fn GetProcessTimes(
+            h_process: *mut core::ffi::c_void,
+            lp_creation_time: *mut FileTime,
+            lp_exit_time: *mut FileTime,
+            lp_kernel_time: *mut FileTime,
+            lp_user_time: *mut FileTime,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+    }
+
+    pub(super) struct WindowsJobObject {
+        handle: *mut core::ffi::c_void,
+        assigned: bool,
+    }
+
+    impl WindowsJobObject {
+        /// Creates an anonymous Win32 Job Object configured with
+        /// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK`.
+        pub(super) fn create() -> Option<Self> {
+            let invalid = (-1isize) as *mut core::ffi::c_void;
+            let handle = unsafe { CreateJobObjectW(std::ptr::null_mut(), std::ptr::null()) };
+            if handle.is_null() || handle == invalid {
+                return None;
+            }
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags =
+                JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+            let ok = unsafe {
+                SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                    &info as *const JobObjectExtendedLimitInformation as *const core::ffi::c_void,
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                )
+            };
+            if ok == 0 {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return None;
+            }
+            Some(Self {
+                handle,
+                assigned: false,
+            })
+        }
+
+        pub(super) fn assign(&mut self, child: &std::process::Child) -> bool {
+            let ok = unsafe { AssignProcessToJobObject(self.handle, child.as_raw_handle()) != 0 };
+            if ok {
+                self.assigned = true;
+            }
+            ok
+        }
+
+        pub(super) fn terminate(&self, exit_code: u32) -> bool {
+            if !self.assigned {
+                return false;
+            }
+            unsafe { TerminateJobObject(self.handle, exit_code) != 0 }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub(super) fn terminate_child(
+        job: Option<&WindowsJobObject>,
+        child: &mut std::process::Child,
+        exit_code: u32,
+    ) {
+        if !job.is_some_and(|j| j.terminate(exit_code)) {
+            let _ = child.kill();
+        }
+    }
+
+    pub(super) fn query_process_usage(child: &std::process::Child) -> ResourceUsage {
+        let mut creation = FileTime::default();
+        let mut exit = FileTime::default();
+        let mut kernel = FileTime::default();
+        let mut user = FileTime::default();
+        let ok = unsafe {
+            GetProcessTimes(
+                child.as_raw_handle(),
+                &mut creation,
+                &mut exit,
+                &mut kernel,
+                &mut user,
+            )
+        };
+        if ok != 0 {
+            resource_usage_from_windows_times(
+                filetime_to_u64(kernel.dw_low_date_time, kernel.dw_high_date_time),
+                filetime_to_u64(user.dw_low_date_time, user.dw_high_date_time),
+            )
+        } else {
+            ResourceUsage::default()
+        }
+    }
+}
+
 /// Sends `sig` to the process group `pgid` (`kill(-pgid, sig)`).
 pub fn signal_process_group(pgid: u32, sig: i32) {
     #[cfg(unix)]
@@ -859,8 +1061,14 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     }
 
     let started = Instant::now();
+    #[cfg(windows)]
+    let mut win_job = win_job::WindowsJobObject::create();
     #[cfg_attr(unix, allow(unused_mut))]
     let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    if let Some(ref mut job) = win_job {
+        let _ = job.assign(&child);
+    }
     let pid = child.id() as i32;
     let timeout = (opt.timeout_secs > 0.0).then(|| Duration::from_secs_f64(opt.timeout_secs));
     let kill_delay = Duration::from_secs_f64(opt.kill_delay_secs.max(0.0));
@@ -943,7 +1151,47 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
         };
         (termination, usage)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (termination, usage) = {
+        let _ = (pid, &mut term_sent, kill_delay);
+        let st = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            let got_sig = STANDALONE_WRAPPER_SIG.swap(0, std::sync::atomic::Ordering::SeqCst);
+            if got_sig != 0 {
+                wrapper_sig = Some(got_sig);
+                if !killed {
+                    win_job::terminate_child(win_job.as_ref(), &mut child, 1);
+                    killed = true;
+                }
+            }
+            if let Some(t) = timeout {
+                if wrapper_sig.is_none() && started.elapsed() >= t {
+                    wrapper_sig = Some(SIGALRM);
+                    win_job::terminate_child(win_job.as_ref(), &mut child, 1);
+                    killed = true;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let usage = win_job::query_process_usage(&child);
+        if let Some(p) = opt.stats_path.as_deref().filter(|s| !s.is_empty()) {
+            std::fs::write(p, usage.encode_execution_statistics())?;
+        }
+        // Kill any surviving descendants in the job object before returning.
+        if let Some(job) = win_job.take() {
+            let _ = job.terminate(0);
+            drop(job);
+        }
+        let termination = if wrapper_sig == Some(SIGALRM) {
+            Termination::Signaled(SIGALRM)
+        } else {
+            Termination::Exited(st.code().unwrap_or(1))
+        };
+        (termination, usage)
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let (termination, usage) = {
         let _ = (pid, &mut term_sent, kill_delay);
         let st = loop {
@@ -1068,7 +1316,13 @@ pub fn run(
             });
         }
     }
+    #[cfg(windows)]
+    let mut win_job = win_job::WindowsJobObject::create();
     let mut child = cmd.spawn()?;
+    #[cfg(windows)]
+    if let Some(ref mut job) = win_job {
+        let _ = job.assign(&child);
+    }
     let pid = child.id() as i32;
     let readers: Vec<std::thread::JoinHandle<Vec<u8>>> = {
         let mut v = Vec::new();
@@ -1204,7 +1458,54 @@ pub fn run(
         };
         (termination, usage)
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let (termination, usage) = {
+        let _ = (pid, &mut term_sent, kill_delay);
+        let exit_status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if let Some(t) = timeout {
+                if !timed_out && started.elapsed() >= t {
+                    timed_out = true;
+                    win_job::terminate_child(win_job.as_ref(), &mut child, 1);
+                    killed = true;
+                }
+            }
+            let ext_sig = WRAPPER_SIGNAL.load(std::sync::atomic::Ordering::SeqCst);
+            let cancel_now = global_cancel_requested()
+                || opt.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+                || ext_sig != 0;
+            if !killed && cancel_now {
+                if ext_sig == 0 {
+                    cancelled = true;
+                }
+                win_job::terminate_child(win_job.as_ref(), &mut child, 1);
+                killed = true;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let usage = win_job::query_process_usage(&child);
+        if let Some(p) = opt.stats_path.as_deref().filter(|s| !s.is_empty()) {
+            std::fs::write(p, usage.encode_execution_statistics())?;
+        }
+        // Terminate any orphan descendants in the job object before joining stdout/stderr
+        // reader threads so inherited pipe handles are closed promptly.
+        if let Some(job) = win_job.take() {
+            let _ = job.terminate(0);
+            drop(job);
+        }
+        let received_sig = take_wrapper_signal();
+        let termination = if timed_out {
+            Termination::Signaled(SIGALRM)
+        } else if received_sig != 0 {
+            Termination::Signaled(received_sig)
+        } else {
+            Termination::Exited(exit_status.code().unwrap_or(1))
+        };
+        (termination, usage)
+    };
+    #[cfg(all(not(unix), not(windows)))]
     let (termination, usage) = {
         let _ = (pid, &mut term_sent, kill_delay);
         let exit_status = loop {
@@ -1598,5 +1899,73 @@ mod tests {
         assert_eq!(r.termination.exit_code(), 143);
         assert!(t.elapsed().as_secs_f64() < 3.0);
         assert!(String::from_utf8_lossy(&r.stdout).contains("got_term"));
+    }
+
+    #[test]
+    fn windows_job_struct_layouts_and_process_time_conversion() {
+        assert_eq!(std::mem::size_of::<FileTime>(), 8);
+        assert_eq!(std::mem::size_of::<IoCounters>(), 48);
+        if std::mem::size_of::<usize>() == 8 {
+            assert_eq!(std::mem::size_of::<JobObjectBasicLimitInformation>(), 64);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                144
+            );
+        } else {
+            assert_eq!(std::mem::size_of::<JobObjectBasicLimitInformation>(), 48);
+            assert_eq!(
+                std::mem::size_of::<JobObjectExtendedLimitInformation>(),
+                112
+            );
+        }
+
+        assert_eq!(
+            filetime_to_u64(0xDEAD_BEEF, 0x0000_0001),
+            0x0000_0001_DEAD_BEEF
+        );
+        // 1.25s user (12_500_000 ticks), 0.500_003s kernel (5_000_030 ticks).
+        let u = resource_usage_from_windows_times(5_000_030, 12_500_000);
+        assert_eq!(u.utime_sec, 1);
+        assert_eq!(u.utime_usec, 250_000);
+        assert_eq!(u.stime_sec, 0);
+        assert_eq!(u.stime_usec, 500_003);
+        assert_eq!(u.user_time(), Duration::from_micros(1_250_000));
+        assert_eq!(u.system_time(), Duration::from_micros(500_003));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_job_object_terminates_timeout_and_collects_stats() {
+        let dir = std::env::temp_dir().join(format!("zel-pw-job-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stats_path = dir.join("stats.pb");
+
+        // Timeout should terminate the job object and report SIGALRM promptly.
+        let o = ProcessWrapperOptions {
+            timeout_secs: 0.3,
+            stats_path: Some(stats_path.to_string_lossy().into_owned()),
+            args: vec![
+                "cmd.exe".into(),
+                "/d".into(),
+                "/c".into(),
+                "ping -n 30 127.0.0.1 >nul".into(),
+            ],
+            ..Default::default()
+        };
+        let t = Instant::now();
+        let r = run(&o, None, None).unwrap();
+        assert!(r.timed_out);
+        assert_eq!(r.termination, Termination::Signaled(SIGALRM));
+        assert!(
+            t.elapsed().as_secs_f64() < 10.0,
+            "job object timeout took {:?}",
+            t.elapsed()
+        );
+        let decoded =
+            ResourceUsage::decode_execution_statistics(&std::fs::read(&stats_path).unwrap())
+                .unwrap();
+        assert_eq!(Some(decoded), r.usage);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
