@@ -49,9 +49,7 @@ fn old_style_evaluator(
         )
         .register_function(
             SkyFunctionName::DIRECTORY_LISTING,
-            Arc::new(DirectoryListingStateFunction {
-                fs: Arc::clone(&dynfs),
-            }),
+            Arc::new(DirectoryListingStateFunction::new(Arc::clone(&dynfs))),
         )
         .register_function(
             SkyFunctionName::PACKAGE_LOOKUP,
@@ -241,9 +239,7 @@ fn stat_diff_detects_modification_deletion_creation_on_a_real_file_system() {
     );
     e.register_function(
         SkyFunctionName::DIRECTORY_LISTING,
-        Arc::new(DirectoryListingStateFunction {
-            fs: Arc::clone(&fs),
-        }),
+        Arc::new(DirectoryListingStateFunction::new(Arc::clone(&fs))),
     );
     let keys: Vec<SkyKey> = ["a.txt", "gone.txt", "absent.txt"]
         .iter()
@@ -348,7 +344,7 @@ fn explicit_diff_awareness_maps_paths_to_keys() {
     );
     e.register_function(
         SkyFunctionName::DIRECTORY_LISTING,
-        Arc::new(DirectoryListingStateFunction { fs: dynfs }),
+        Arc::new(DirectoryListingStateFunction::new(dynfs)),
     );
     let f = SkyKey::FileState(rooted(&ws, "d/f"));
     let g = SkyKey::FileState(rooted(&ws, "d/g"));
@@ -1067,4 +1063,909 @@ fn repository_directory_value_is_not_comparable_and_marks_dependents_dirty() {
     evaluator.invalidate(std::slice::from_ref(&repo_key));
     evaluator.evaluate(std::slice::from_ref(&dep_key));
     assert_eq!(evals.load(Ordering::SeqCst), 2);
+}
+
+// ---------------------------------------------------------------------------- watchfs
+
+struct CountingLocalFs {
+    inner: LocalFileSystem,
+    stats: std::sync::atomic::AtomicUsize,
+}
+
+impl CountingLocalFs {
+    fn new() -> Self {
+        Self {
+            inner: LocalFileSystem::default(),
+            stats: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn stat_count(&self) -> usize {
+        self.stats.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reset_stats(&self) {
+        self.stats.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl FileSystem for CountingLocalFs {
+    fn digest_hash_function(&self) -> zel_vfs::DigestHashFunction {
+        self.inner.digest_hash_function()
+    }
+    fn is_os_filesystem(&self) -> bool {
+        true
+    }
+    fn stat(
+        &self,
+        path: &PathFragment,
+        follow_symlinks: bool,
+    ) -> std::io::Result<zel_vfs::FileStatus> {
+        self.stats.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.inner.stat(path, follow_symlinks)
+    }
+    fn read_file(&self, path: &PathFragment) -> std::io::Result<Vec<u8>> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&self, path: &PathFragment, content: &[u8]) -> std::io::Result<()> {
+        self.inner.write_file(path, content)
+    }
+    fn create_directory(&self, path: &PathFragment) -> std::io::Result<bool> {
+        self.inner.create_directory(path)
+    }
+    fn create_directory_and_parents(&self, path: &PathFragment) -> std::io::Result<()> {
+        self.inner.create_directory_and_parents(path)
+    }
+    fn readdir(&self, path: &PathFragment) -> std::io::Result<Vec<zel_vfs::Dirent>> {
+        self.inner.readdir(path)
+    }
+    fn delete(&self, path: &PathFragment) -> std::io::Result<bool> {
+        self.inner.delete(path)
+    }
+    fn rename(&self, source: &PathFragment, target: &PathFragment) -> std::io::Result<()> {
+        self.inner.rename(source, target)
+    }
+    fn create_symbolic_link(
+        &self,
+        link_path: &PathFragment,
+        target_fragment: &PathFragment,
+    ) -> std::io::Result<()> {
+        self.inner.create_symbolic_link(link_path, target_fragment)
+    }
+    fn read_symbolic_link(&self, link_path: &PathFragment) -> std::io::Result<PathFragment> {
+        self.inner.read_symbolic_link(link_path)
+    }
+}
+
+fn backdate(path: &std::path::Path) {
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    std::fs::File::options()
+        .write(true)
+        .open(path)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+}
+
+#[test]
+fn watchfs_detects_file_edit_incrementally_without_full_stat_scan() {
+    let dir = tmpdir("watchfs-edit");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    std::fs::write(dir.join("a.txt"), "initial-a").unwrap();
+    std::fs::write(dir.join("b.txt"), "initial-b").unwrap();
+    backdate(&dir.join("a.txt"));
+    backdate(&dir.join("b.txt"));
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let ka = SkyKey::FileState(rooted(&ws, "a.txt"));
+    let kb = SkyKey::FileState(rooted(&ws, "b.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(&[ka.clone(), kb.clone()])
+        .has_error());
+
+    // Warm diff with no edits: zero stat calls on Linux.
+    counting.reset_stats();
+    let diff0 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff0, ModifiedFileSet::Nothing);
+    #[cfg(target_os = "linux")]
+    {
+        assert!(watcher.is_native_active());
+        assert_eq!(counting.stat_count(), 0, "warm no-op diff must not stat");
+        assert_eq!(watcher.fallback_count(), 0);
+    }
+
+    // Edit only a.txt: only a.txt is invalidated, without statting tracked files.
+    std::fs::write(dir.join("a.txt"), "updated-content-a").unwrap();
+    counting.reset_stats();
+    let diff1 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff1, ModifiedFileSet::Keys(vec![ka.clone()]));
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(
+            counting.stat_count(),
+            0,
+            "incremental edit diff must not run a stat scan"
+        );
+        assert_eq!(watcher.fallback_count(), 0);
+        assert!(watcher.incremental_diff_count() >= 2);
+    }
+
+    crate::diff::apply_diff(&exec.evaluator, &diff1);
+    let r = exec.evaluator.evaluate(&[ka.clone(), kb.clone()]);
+    assert!(matches!(
+        r.get::<FileStateValue>(&ka),
+        Some(FileStateValue::RegularFile { size: 17, .. })
+    ));
+    assert!(
+        !r.stats.evaluated.contains(&kb),
+        "untouched file must remain cached: {:?}",
+        r.stats.evaluated
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_file_creation_and_deletion_invalidate_parent_directory_listing() {
+    let dir = tmpdir("watchfs-create-delete");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    std::fs::create_dir_all(dir.join("pkg")).unwrap();
+    std::fs::write(dir.join("pkg").join("gone.txt"), "bye").unwrap();
+    backdate(&dir.join("pkg").join("gone.txt"));
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let k_dir = SkyKey::DirectoryListingState(rooted(&ws, "pkg"));
+    let k_gone = SkyKey::FileState(rooted(&ws, "pkg/gone.txt"));
+    let k_new = SkyKey::FileState(rooted(&ws, "pkg/added.txt"));
+    let roots = [k_dir.clone(), k_gone.clone(), k_new.clone()];
+    assert!(!exec.evaluator.evaluate(&roots).has_error());
+
+    // 1. Create a new file -> invalidates both FileState(added.txt) and DirectoryListingState(pkg).
+    std::fs::write(dir.join("pkg").join("added.txt"), "hello").unwrap();
+    counting.reset_stats();
+    let diff_create = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff_create else {
+        panic!("expected keys diff on file creation, got {diff_create:?}");
+    };
+    assert!(keys.contains(&k_new), "missing new file key: {keys:?}");
+    assert!(
+        keys.contains(&k_dir),
+        "missing parent directory listing key: {keys:?}"
+    );
+    assert!(!keys.contains(&k_gone), "unrelated file dirtied: {keys:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(counting.stat_count(), 0);
+
+    crate::diff::apply_diff(&exec.evaluator, &diff_create);
+    let r = exec.evaluator.evaluate(&roots);
+    assert!(matches!(
+        r.get::<FileStateValue>(&k_new),
+        Some(FileStateValue::RegularFile { size: 5, .. })
+    ));
+    assert_eq!(
+        r.get::<DirectoryListingStateValue>(&k_dir)
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+
+    // 2. Delete gone.txt -> invalidates both FileState(gone.txt) and DirectoryListingState(pkg).
+    std::fs::remove_file(dir.join("pkg").join("gone.txt")).unwrap();
+    counting.reset_stats();
+    let diff_del = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff_del else {
+        panic!("expected keys diff on file deletion, got {diff_del:?}");
+    };
+    assert!(keys.contains(&k_gone), "missing deleted file key: {keys:?}");
+    assert!(
+        keys.contains(&k_dir),
+        "missing parent directory listing key: {keys:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert_eq!(counting.stat_count(), 0);
+
+    crate::diff::apply_diff(&exec.evaluator, &diff_del);
+    let r2 = exec.evaluator.evaluate(&roots);
+    assert_eq!(
+        r2.get::<FileStateValue>(&k_gone),
+        Some(&FileStateValue::NonExistent)
+    );
+    assert_eq!(
+        r2.get::<DirectoryListingStateValue>(&k_dir)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_newly_created_subdirectory_and_file_inside_it_are_detected() {
+    let dir = tmpdir("watchfs-new-subdir");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let k_root_dir = SkyKey::DirectoryListingState(rooted(&ws, ""));
+    let k_sub_file = SkyKey::FileState(rooted(&ws, "sub/nested.txt"));
+    let roots = [k_root_dir.clone(), k_sub_file.clone()];
+    let r0 = exec.evaluator.evaluate(&roots);
+    assert!(!r0.has_error());
+    assert_eq!(
+        r0.get::<FileStateValue>(&k_sub_file),
+        Some(&FileStateValue::NonExistent)
+    );
+
+    // Create a brand new subdirectory and immediately write a file inside it.
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("nested.txt"), "v1").unwrap();
+
+    counting.reset_stats();
+    let diff1 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff1 else {
+        panic!("expected keys diff after creating sub/nested.txt, got {diff1:?}");
+    };
+    assert!(keys.contains(&k_root_dir), "{keys:?}");
+    assert!(keys.contains(&k_sub_file), "{keys:?}");
+    #[cfg(target_os = "linux")]
+    assert_eq!(counting.stat_count(), 0);
+
+    crate::diff::apply_diff(&exec.evaluator, &diff1);
+    let k_sub_dir = SkyKey::DirectoryListingState(rooted(&ws, "sub"));
+    let r1 = exec
+        .evaluator
+        .evaluate(&[k_root_dir.clone(), k_sub_dir.clone(), k_sub_file.clone()]);
+    assert!(matches!(
+        r1.get::<FileStateValue>(&k_sub_file),
+        Some(FileStateValue::RegularFile { size: 2, .. })
+    ));
+
+    // Subsequent edit inside the newly created subdirectory is detected incrementally.
+    std::fs::write(dir.join("sub").join("nested.txt"), "v2-longer").unwrap();
+    counting.reset_stats();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_sub_file.clone()]));
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(counting.stat_count(), 0);
+        assert_eq!(watcher.fallback_count(), 0);
+    }
+
+    crate::diff::apply_diff(&exec.evaluator, &diff2);
+    let r2 = exec.evaluator.evaluate(std::slice::from_ref(&k_sub_file));
+    assert!(matches!(
+        r2.get::<FileStateValue>(&k_sub_file),
+        Some(FileStateValue::RegularFile { size: 9, .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_file_rename_invalidates_both_old_and_new_paths() {
+    let dir = tmpdir("watchfs-rename");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    std::fs::write(dir.join("old.txt"), "moved-payload").unwrap();
+    std::fs::write(dir.join("keep.txt"), "steady").unwrap();
+    backdate(&dir.join("old.txt"));
+    backdate(&dir.join("keep.txt"));
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let k_old = SkyKey::FileState(rooted(&ws, "old.txt"));
+    let k_new = SkyKey::FileState(rooted(&ws, "new.txt"));
+    let k_keep = SkyKey::FileState(rooted(&ws, "keep.txt"));
+    let k_dir = SkyKey::DirectoryListingState(rooted(&ws, ""));
+    let roots = [k_old.clone(), k_new.clone(), k_keep.clone(), k_dir.clone()];
+    assert!(!exec.evaluator.evaluate(&roots).has_error());
+
+    std::fs::rename(dir.join("old.txt"), dir.join("new.txt")).unwrap();
+    counting.reset_stats();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff else {
+        panic!("expected keys diff on rename, got {diff:?}");
+    };
+    assert!(
+        keys.contains(&k_old),
+        "old path must be invalidated: {keys:?}"
+    );
+    assert!(
+        keys.contains(&k_new),
+        "new path must be invalidated: {keys:?}"
+    );
+    assert!(
+        keys.contains(&k_dir),
+        "parent listing must be invalidated: {keys:?}"
+    );
+    assert!(
+        !keys.contains(&k_keep),
+        "unrelated file must stay clean: {keys:?}"
+    );
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(counting.stat_count(), 0);
+        assert_eq!(watcher.fallback_count(), 0);
+    }
+
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    let r = exec.evaluator.evaluate(&roots);
+    assert_eq!(
+        r.get::<FileStateValue>(&k_old),
+        Some(&FileStateValue::NonExistent)
+    );
+    assert!(matches!(
+        r.get::<FileStateValue>(&k_new),
+        Some(FileStateValue::RegularFile { size: 13, .. })
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_overflow_and_fallback_trigger_safe_full_stat_reconciliation() {
+    let dir = tmpdir("watchfs-overflow");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    std::fs::write(dir.join("a.txt"), "v1").unwrap();
+    backdate(&dir.join("a.txt"));
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let ka = SkyKey::FileState(rooted(&ws, "a.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&ka))
+        .has_error());
+
+    // Edit file and simulate an inotify overflow / watch-limit fallback condition.
+    std::fs::write(dir.join("a.txt"), "v2-after-overflow").unwrap();
+    watcher.mark_needs_full_fallback();
+
+    let fallbacks_before = watcher.fallback_count();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![ka.clone()]));
+    assert_eq!(
+        watcher.fallback_count(),
+        fallbacks_before + 1,
+        "overflow must trigger full stat fallback"
+    );
+
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&ka))
+        .has_error());
+
+    // Subsequent edits recover back to incremental inotify mode on Linux.
+    std::fs::write(dir.join("a.txt"), "v3-incremental-again").unwrap();
+    counting.reset_stats();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![ka.clone()]));
+    #[cfg(target_os = "linux")]
+    {
+        assert_eq!(counting.stat_count(), 0);
+        assert_eq!(watcher.fallback_count(), fallbacks_before + 1);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_parses_inotify_buffer_and_flags_hazard_events_for_fallback() {
+    use crate::watcher::{
+        parse_inotify_buffer, RawInotifyEvent, IN_IGNORED, IN_ISDIR, IN_MOVED_FROM, IN_MOVED_TO,
+        IN_MOVE_SELF, IN_Q_OVERFLOW, IN_UNMOUNT,
+    };
+
+    // Build a binary buffer with two events: an IN_Q_OVERFLOW and a named event.
+    let mut buf = Vec::new();
+    // Event 1: wd = -1, mask = IN_Q_OVERFLOW, cookie = 0, len = 0
+    buf.extend_from_slice(&(-1i32).to_ne_bytes());
+    buf.extend_from_slice(&IN_Q_OVERFLOW.to_ne_bytes());
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    buf.extend_from_slice(&0u32.to_ne_bytes());
+    // Event 2: wd = 7, mask = IN_MOVED_TO, cookie = 42, len = 8, name = "foo\0\0\0\0\0"
+    buf.extend_from_slice(&7i32.to_ne_bytes());
+    buf.extend_from_slice(&IN_MOVED_TO.to_ne_bytes());
+    buf.extend_from_slice(&42u32.to_ne_bytes());
+    buf.extend_from_slice(&8u32.to_ne_bytes());
+    buf.extend_from_slice(b"foo\0\0\0\0\0");
+
+    let parsed = parse_inotify_buffer(&buf).unwrap();
+    assert_eq!(parsed.len(), 2);
+    assert_eq!(parsed[0].wd, -1);
+    assert_eq!(parsed[0].mask, IN_Q_OVERFLOW);
+    assert!(parsed[0].name.is_empty());
+    assert_eq!(parsed[1].wd, 7);
+    assert_eq!(parsed[1].cookie, 42);
+    assert_eq!(parsed[1].name, b"foo");
+
+    // Verify each hazard mask flags `requires_full_fallback`.
+    for mask in [
+        IN_Q_OVERFLOW,
+        IN_UNMOUNT,
+        IN_IGNORED,
+        IN_MOVE_SELF,
+        IN_MOVED_FROM | IN_ISDIR,
+        IN_MOVED_TO | IN_ISDIR,
+    ] {
+        let watcher = WatchFsDiffAwareness::new();
+        let mut view = WatchView::default();
+        watcher.state.lock().unwrap().process_raw_events(
+            &[RawInotifyEvent {
+                wd: if mask == IN_Q_OVERFLOW { -1 } else { 99 },
+                mask,
+                cookie: 0,
+                name: b"dir".to_vec(),
+            }],
+            &mut view,
+        );
+        assert!(
+            view.requires_full_fallback,
+            "mask {mask:#x} must trigger full fallback"
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
+    use std::os::unix::fs::MetadataExt;
+
+    let dir = tmpdir("watchfs-drop-fd");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    let ws_ino_marker = format!("ino:{:x} ", std::fs::metadata(&dir).unwrap().ino());
+
+    let fd = {
+        let watcher = WatchFsDiffAwareness::with_roots(std::slice::from_ref(&ws));
+        assert!(watcher.is_native_active());
+        assert!(watcher.watched_directory_count() >= 1);
+        let fd = watcher.raw_fd();
+        assert!(fd >= 0);
+        let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap();
+        assert!(
+            target.to_string_lossy().contains("inotify"),
+            "fd {fd} should point to an inotify inode while watcher is alive, got {target:?}"
+        );
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        assert!(
+            fdinfo.contains(&ws_ino_marker),
+            "fdinfo for fd {fd} should list watch for {ws_ino_marker:?}, got:\n{fdinfo}"
+        );
+        fd
+    };
+    // Another concurrent test thread may immediately recycle the numeric fd (even for another
+    // inotify instance), so verify `/proc/self/fdinfo/{fd}` no longer references our private dir's
+    // watch inode if the fd exists at all.
+    if let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) {
+        assert!(
+            !fdinfo.contains(&ws_ino_marker),
+            "inotify fd {fd} must be closed on Drop, but fdinfo still references {ws_ino_marker:?}:\n{fdinfo}"
+        );
+    }
+
+    // Repeated create/drop cycles must not leak inotify descriptors.
+    let count_inotify_fds = || {
+        std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                std::fs::read_link(e.path())
+                    .map(|t| t.to_string_lossy().contains("inotify"))
+                    .unwrap_or(false)
+            })
+            .count()
+    };
+    let before = count_inotify_fds();
+    for _ in 0..64 {
+        let w = WatchFsDiffAwareness::with_roots(std::slice::from_ref(&ws));
+        assert!(w.is_native_active());
+        drop(w);
+    }
+    let after = count_inotify_fds();
+    assert!(
+        after <= before + 16,
+        "inotify fd count grew unexpectedly: before={before} after={after}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_in_memory_fs_delegates_safely_to_stat_fallback() {
+    let (fs, ws) = mem_world(&[("a/BUILD", "filegroup(name = \"a\", srcs = [])\n")]);
+    let exec = SkyframeExecutor::new(fs.clone() as Arc<dyn FileSystem>, ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let k = SkyKey::FileState(rooted(&ws, "a/BUILD"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&k))
+        .has_error());
+
+    fs.write_file(
+        &ws.get_relative_str("a/BUILD"),
+        b"filegroup(name = \"a2\", srcs = [])\n",
+    )
+    .unwrap();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![k]));
+    assert!(watcher.fallback_count() >= 1);
+}
+
+#[test]
+fn watchfs_get_current_view_and_directory_rename_fallback() {
+    let dir = tmpdir("watchfs-view-dir-rename");
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    std::fs::create_dir_all(dir.join("sub1")).unwrap();
+    std::fs::write(dir.join("sub1").join("item.txt"), "one").unwrap();
+    backdate(&dir.join("sub1").join("item.txt"));
+
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+
+    let k_root = SkyKey::DirectoryListingState(rooted(&ws, ""));
+    let k_old_item = SkyKey::FileState(rooted(&ws, "sub1/item.txt"));
+    let k_new_item = SkyKey::FileState(rooted(&ws, "sub2/item.txt"));
+    let roots = [k_root.clone(), k_old_item.clone(), k_new_item.clone()];
+    assert!(!exec.evaluator.evaluate(&roots).has_error());
+
+    // Direct `get_current_view` is empty when idle and drains non-blockingly on edits.
+    #[cfg(target_os = "linux")]
+    {
+        let idle = watcher.get_current_view();
+        assert!(idle.is_empty(), "idle view should be empty: {idle:?}");
+        std::fs::write(dir.join("sub1").join("item.txt"), "one-edited").unwrap();
+        let active = watcher.get_current_view();
+        assert!(
+            active
+                .modified_paths
+                .contains(&ws.get_relative_str("sub1/item.txt")),
+            "view should report edited file: {active:?}"
+        );
+        assert!(
+            watcher.get_current_view().is_empty(),
+            "second drain should be empty"
+        );
+        // Re-sync node value before testing directory rename.
+        exec.evaluator.invalidate(std::slice::from_ref(&k_old_item));
+        assert!(!exec.evaluator.evaluate(&roots).has_error());
+    }
+
+    // Renaming a watched directory (`mv sub1 sub2`) safely triggers fallback reconciliation
+    // and attaches watches to `sub2`.
+    std::fs::rename(dir.join("sub1"), dir.join("sub2")).unwrap();
+    let fb_before = watcher.fallback_count();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff else {
+        panic!("expected keys diff on directory rename, got {diff:?}");
+    };
+    assert!(keys.contains(&k_root), "{keys:?}");
+    assert!(keys.contains(&k_old_item), "{keys:?}");
+    assert!(keys.contains(&k_new_item), "{keys:?}");
+    assert!(
+        watcher.fallback_count() > fb_before,
+        "directory move must reconcile via fallback"
+    );
+
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    let r = exec.evaluator.evaluate(&roots);
+    assert_eq!(
+        r.get::<FileStateValue>(&k_old_item),
+        Some(&FileStateValue::NonExistent)
+    );
+    assert!(matches!(
+        r.get::<FileStateValue>(&k_new_item),
+        Some(FileStateValue::RegularFile { .. })
+    ));
+
+    // Subsequent edit inside `sub2` works incrementally without stat scan.
+    std::fs::write(dir.join("sub2").join("item.txt"), "after-dir-move").unwrap();
+    counting.reset_stats();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_new_item]));
+    #[cfg(target_os = "linux")]
+    assert_eq!(counting.stat_count(), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_dir_watches() {
+    let dir = tmpdir("watchfs_late_attach");
+    std::fs::write(dir.join("a.txt"), "v1").unwrap();
+    std::fs::write(dir.join("b.txt"), "b1").unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+
+    let k_a = SkyKey::FileState(rooted(&ws, "a.txt"));
+    let k_b = SkyKey::FileState(rooted(&ws, "b.txt"));
+    let k_missing = SkyKey::FileState(rooted(&ws, "late_dir/item.txt"));
+
+    // Populate `a.txt` under StatDiffAwareness before WatchFsDiffAwareness is attached.
+    let r1 = exec.evaluator.evaluate(std::slice::from_ref(&k_a));
+    assert!(!r1.has_error());
+
+    // Edit `a.txt` BEFORE attaching WatchFsDiffAwareness.
+    std::fs::write(dir.join("a.txt"), "v2-edited-before-watch").unwrap();
+
+    // Attach WatchFsDiffAwareness to the non-empty graph, then evaluate `b.txt` (which calls
+    // `prepare_watch` on `ws` BEFORE `sync()` runs!).
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+    assert!(!exec
+        .evaluator
+        .evaluate(&[k_b.clone(), k_missing.clone()])
+        .has_error());
+
+    // `sync()` must still detect the pre-attachment edit to `a.txt` even though `ws` is now
+    // watched via `b.txt`'s `prepare_watch`.
+    let report = exec.sync("opts");
+    assert!(
+        report.modified_keys >= 1,
+        "pre-existing edited node must be invalidated on first diff after attach: {report:?}"
+    );
+    let r2 = exec.evaluator.evaluate(std::slice::from_ref(&k_a));
+    assert!(matches!(
+        r2.get::<FileStateValue>(&k_a),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == "v2-edited-before-watch".len() as u64
+    ));
+
+    // Now create `late_dir/item.txt`, sync, re-evaluate (upgrading the previously missing-dir
+    // watch via `prepare_watch`), and verify subsequent edits inside `late_dir` are caught
+    // incrementally without needing fallback.
+    std::fs::create_dir_all(dir.join("late_dir")).unwrap();
+    std::fs::write(dir.join("late_dir").join("item.txt"), "created").unwrap();
+    let _ = exec.sync("opts");
+    let r3 = exec.evaluator.evaluate(std::slice::from_ref(&k_missing));
+    assert!(matches!(
+        r3.get::<FileStateValue>(&k_missing),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == 7
+    ));
+
+    std::fs::write(
+        dir.join("late_dir").join("item.txt"),
+        "edited-after-upgrade",
+    )
+    .unwrap();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![k_missing]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn watchfs_invalidates_descendants_when_directory_symlink_is_repointed() {
+    let dir = tmpdir("watchfs_symlink_repoint");
+    let target_a = dir.join("target_a");
+    let target_b = dir.join("target_b");
+    std::fs::create_dir_all(&target_a).unwrap();
+    std::fs::create_dir_all(&target_b).unwrap();
+    std::fs::write(target_a.join("foo.txt"), "from_a").unwrap();
+    std::fs::write(target_b.join("foo.txt"), "from_b_longer").unwrap();
+    std::fs::write(target_b.join("extra.txt"), "extra").unwrap();
+    std::os::unix::fs::symlink(&target_a, dir.join("link_dir")).unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+
+    let k_link_file = SkyKey::FileState(rooted(&ws, "link_dir/foo.txt"));
+    let k_link_dir = SkyKey::DirectoryListingState(rooted(&ws, "link_dir"));
+    let roots = [k_link_file.clone(), k_link_dir.clone()];
+    let r1 = exec.evaluator.evaluate(&roots);
+    assert!(matches!(
+        r1.get::<FileStateValue>(&k_link_file),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == 6
+    ));
+    assert_eq!(
+        r1.get::<DirectoryListingStateValue>(&k_link_dir)
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+
+    // Atomically repoint `link_dir` from `target_a` to `target_b` (emits IN_MOVED_TO without
+    // IN_ISDIR because the moved entry is a symlink, not a directory).
+    let tmp_link = dir.join(".link_dir.new");
+    std::os::unix::fs::symlink(&target_b, &tmp_link).unwrap();
+    std::fs::rename(&tmp_link, dir.join("link_dir")).unwrap();
+
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    let ModifiedFileSet::Keys(keys) = &diff else {
+        panic!("expected keys diff on symlink repoint, got {diff:?}");
+    };
+    assert!(
+        keys.contains(&k_link_file),
+        "descendant FILE_STATE under repointed symlink must be invalidated: {keys:?}"
+    );
+    assert!(
+        keys.contains(&k_link_dir),
+        "DIRECTORY_LISTING_STATE of repointed symlink must be invalidated: {keys:?}"
+    );
+
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    let r2 = exec.evaluator.evaluate(&roots);
+    assert!(matches!(
+        r2.get::<FileStateValue>(&k_link_file),
+        Some(FileStateValue::RegularFile { size, .. }) if *size == "from_b_longer".len() as u64
+    ));
+    assert_eq!(
+        r2.get::<DirectoryListingStateValue>(&k_link_dir)
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+
+    // Subsequent edits inside `target_b` must be detected via the refreshed watch on `link_dir`.
+    std::fs::write(target_b.join("foo.txt"), "from_b_updated").unwrap();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_link_file]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_overflow_resets_stale_watch_mappings_and_rewatches_recreated_dir() {
+    use crate::watcher::{RawInotifyEvent, IN_Q_OVERFLOW};
+
+    let dir = tmpdir("watchfs_overflow_reset");
+    let sub = dir.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "v1").unwrap();
+
+    let ws = PathFragment::create(&dir.to_string_lossy());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(Arc::clone(&watcher) as Arc<dyn DiffAwareness>);
+
+    let k_a = SkyKey::FileState(rooted(&ws, "sub/a.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_a))
+        .has_error());
+    assert!(watcher.watched_directory_count() >= 1);
+
+    // Replace `sub` with a brand-new directory (new inode) and simulate an `IN_Q_OVERFLOW` that
+    // dropped the kernel's `IN_DELETE_SELF` / `IN_IGNORED` notifications.
+    std::fs::remove_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("a.txt"), "v2-recreated").unwrap();
+    {
+        let mut state = watcher.state.lock().unwrap();
+        let mut view = WatchView::default();
+        state.process_raw_events(
+            &[RawInotifyEvent {
+                wd: -1,
+                mask: IN_Q_OVERFLOW,
+                cookie: 0,
+                name: Vec::new(),
+            }],
+            &mut view,
+        );
+        assert!(view.requires_full_fallback);
+    }
+    assert_eq!(
+        watcher.watched_directory_count(),
+        0,
+        "IN_Q_OVERFLOW must clear stale watch mappings"
+    );
+
+    // First `get_diff` re-attaches fresh watches to the recreated `sub` inode and catches `v2`.
+    let diff1 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff1, ModifiedFileSet::Keys(vec![k_a.clone()]));
+    crate::diff::apply_diff(&exec.evaluator, &diff1);
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_a))
+        .has_error());
+
+    // Subsequent edits inside the recreated `sub` must be detected incrementally via the new watch!
+    std::fs::write(sub.join("a.txt"), "v3-after-rewatch").unwrap();
+    let fb_before = watcher.fallback_count();
+    let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![k_a]));
+    assert_eq!(
+        watcher.fallback_count(),
+        fb_before,
+        "post-overflow edits in recreated dir should be detected incrementally"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn watchfs_absolute_root_keys_never_watch_workspace_parent_directory() {
+    let dir = tmpdir("watchfs_no_parent_escape");
+    let ws_dir = dir.join("my_workspace");
+    let sub_dir = ws_dir.join("pkg");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    std::fs::write(ws_dir.join("MODULE.bazel"), "module(name = 't')\n").unwrap();
+    std::fs::write(sub_dir.join("BUILD"), "# build\n").unwrap();
+
+    let parent_pf = PathFragment::create(&dir.to_string_lossy());
+    let ws_pf = PathFragment::create(&ws_dir.to_string_lossy());
+    let sub_pf = PathFragment::create(&sub_dir.to_string_lossy());
+
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let k_module = SkyKey::FileState(
+        crate::recording_fs::rooted(&ws_pf.get_child("MODULE.bazel").unwrap()).unwrap(),
+    );
+    let k_build = SkyKey::FileState(
+        crate::recording_fs::rooted(&sub_pf.get_child("BUILD").unwrap()).unwrap(),
+    );
+
+    // 1. With root boundaries (as zel-server configures): watches `<ws>` and `<ws>/pkg`,
+    //    never escapes above `<ws>` to watch `<ws>.parent()`.
+    let exec_bounded = SkyframeExecutor::new(Arc::clone(&fs), ws_pf.clone());
+    let watcher_bounded = Arc::new(WatchFsDiffAwareness::with_root_boundaries(
+        std::slice::from_ref(&ws_pf),
+    ));
+    exec_bounded.set_diff_awareness(Arc::clone(&watcher_bounded) as Arc<dyn DiffAwareness>);
+    let _ = exec_bounded
+        .evaluator
+        .evaluate(&[k_module.clone(), k_build.clone()]);
+    assert!(watcher_bounded.is_directory_watched(&ws_pf));
+    assert!(watcher_bounded.is_directory_watched(&sub_pf));
+    assert!(
+        !watcher_bounded.is_directory_watched(&parent_pf),
+        "workspace parent directory {parent_pf} must never be watched"
+    );
+
+    // 2. Without root boundaries (`WatchFsDiffAwareness::new()`): AbsoluteRoot keys still
+    //    must not watch `<ws>.parent()`.
+    let exec_unbounded = SkyframeExecutor::new(Arc::clone(&fs), ws_pf.clone());
+    let watcher_unbounded = Arc::new(WatchFsDiffAwareness::new());
+    exec_unbounded.set_diff_awareness(Arc::clone(&watcher_unbounded) as Arc<dyn DiffAwareness>);
+    let _ = exec_unbounded
+        .evaluator
+        .evaluate(std::slice::from_ref(&k_module));
+    assert!(watcher_unbounded.is_directory_watched(&ws_pf));
+    assert!(
+        !watcher_unbounded.is_directory_watched(&parent_pf),
+        "unbounded AbsoluteRoot watch must not escape to parent directory {parent_pf}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

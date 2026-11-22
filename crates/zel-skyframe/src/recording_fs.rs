@@ -134,6 +134,9 @@ impl FileSystem for RecordingFileSystem {
     fn digest_hash_function(&self) -> DigestHashFunction {
         self.inner.digest_hash_function()
     }
+    fn is_os_filesystem(&self) -> bool {
+        self.inner.is_os_filesystem()
+    }
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
         self.record_with_symlinks(path, follow_symlinks);
         self.inner.stat(path, follow_symlinks)

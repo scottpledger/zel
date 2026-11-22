@@ -1026,6 +1026,12 @@ pub trait FileSystem: Send + Sync {
         let bytes = self.read_file(path)?;
         Ok(self.digest_hash_function().hash_bytes(&bytes))
     }
+
+    /// Whether this filesystem is backed by the host OS filesystem (and therefore observable by
+    /// OS-native file watchers such as Linux `inotify`).
+    fn is_os_filesystem(&self) -> bool {
+        false
+    }
 }
 
 /// Host OS filesystem implementation.
@@ -1047,6 +1053,10 @@ impl LocalFileSystem {
 impl FileSystem for LocalFileSystem {
     fn digest_hash_function(&self) -> DigestHashFunction {
         self.hash_function
+    }
+
+    fn is_os_filesystem(&self) -> bool {
+        true
     }
 
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
