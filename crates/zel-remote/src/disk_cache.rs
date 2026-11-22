@@ -21,10 +21,12 @@
 
 use crate::digest::DigestFn;
 use crate::merkle::{flatten_tree, BlobSource};
-use std::fs::File;
+use std::collections::BTreeSet;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime};
 use zel_proto::reapi::{ActionResult, Digest, Message, Tree};
 use zel_vfs::PathFragment;
 
@@ -79,6 +81,38 @@ pub enum Store {
     Cas,
 }
 
+/// Garbage collection policy for [`DiskCache`], mirroring Bazel's `CollectionPolicy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskCacheGcPolicy {
+    /// Maximum total cache size in bytes (`--experimental_disk_cache_gc_max_size`); `0` = unlimited.
+    pub max_size: u64,
+    /// Maximum entry age (`--experimental_disk_cache_gc_max_age`); `None` or zero = unlimited.
+    pub max_age: Option<Duration>,
+}
+
+impl DiskCacheGcPolicy {
+    pub fn is_enabled(&self) -> bool {
+        self.max_size > 0 || self.max_age.is_some_and(|d| !d.is_zero())
+    }
+}
+
+/// Summary statistics from a [`DiskCache::garbage_collect`] run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiskCacheGcStats {
+    pub deleted_entries: u64,
+    pub deleted_bytes: u64,
+    pub remaining_entries: u64,
+    pub remaining_bytes: u64,
+    /// True if GC was skipped because another process or thread holds `<disk_cache>/gc.lock`.
+    pub skipped_locked: bool,
+}
+
+/// RAII guard holding a non-blocking exclusive lock on `<disk_cache>/gc.lock`.
+#[derive(Debug)]
+pub struct GcLockGuard {
+    _file: File,
+}
+
 #[derive(Debug)]
 pub struct DiskCache {
     root: PathBuf,
@@ -122,6 +156,12 @@ impl DiskCache {
         std::fs::create_dir_all(&c.root)?;
         std::fs::create_dir_all(&c.tmp_root)?;
         Ok(c)
+    }
+
+    /// Creates a handle targeting `root` without creating directories on disk (used by idle GC
+    /// so a missing or removed cache directory is not recreated).
+    pub fn for_gc(root: &Path, f: DigestFn) -> Self {
+        Self::unopened(root, f, true)
     }
 
     pub fn with_verification(
@@ -396,6 +436,223 @@ impl DiskCache {
         }
         true
     }
+
+    pub fn gc_lock_path(&self) -> PathBuf {
+        self.root.join("gc.lock")
+    }
+
+    /// Acquires a non-blocking exclusive lock on `<disk_cache>/gc.lock` so concurrent daemons
+    /// sharing one `--disk_cache` do not thrash garbage collection simultaneously.
+    /// Returns `Ok(None)` when another process or thread currently holds the lock.
+    pub fn try_acquire_gc_lock(&self) -> io::Result<Option<GcLockGuard>> {
+        let lock_path = self.gc_lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        if try_lock_exclusive(&file)? {
+            Ok(Some(GcLockGuard { _file: file }))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Runs Bazel-compatible disk cache garbage collection (`DiskCacheGarbageCollector`):
+    /// evicts entries older than `policy.max_age` first, then evicts the oldest remaining entries
+    /// (by mtime ascending, path ascending for deterministic tie-breaking) until total size
+    /// `<= policy.max_size`.
+    pub fn garbage_collect(&self, policy: &DiskCacheGcPolicy) -> io::Result<DiskCacheGcStats> {
+        self.garbage_collect_cancellable(policy, None)
+    }
+
+    /// Like [`Self::garbage_collect`], but checks `cancel` periodically so background idle GC
+    /// can abort promptly when a new build starts or the daemon shuts down.
+    pub fn garbage_collect_cancellable(
+        &self,
+        policy: &DiskCacheGcPolicy,
+        cancel: Option<&AtomicBool>,
+    ) -> io::Result<DiskCacheGcStats> {
+        let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
+        if !policy.is_enabled() || cancelled() {
+            return Ok(DiskCacheGcStats::default());
+        }
+        match std::fs::metadata(&self.root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => return Ok(DiskCacheGcStats::default()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(DiskCacheGcStats::default());
+            }
+            Err(e) => return Err(e),
+        }
+
+        let _lock = match self.try_acquire_gc_lock() {
+            Ok(Some(guard)) => guard,
+            Ok(None) => {
+                return Ok(DiskCacheGcStats {
+                    skipped_locked: true,
+                    ..Default::default()
+                });
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Ok(DiskCacheGcStats::default());
+            }
+            Err(e) => return Err(e),
+        };
+
+        let now = SystemTime::now();
+        let mut store_roots: BTreeSet<PathBuf> = BTreeSet::new();
+        store_roots.insert(self.ac_root.clone());
+        store_roots.insert(self.cas_root.clone());
+        store_roots.insert(self.root.join("ac"));
+        store_roots.insert(self.root.join("cas"));
+        store_roots.insert(self.root.join("blake3").join("ac"));
+        store_roots.insert(self.root.join("blake3").join("cas"));
+
+        struct GcEntry {
+            path: PathBuf,
+            size: u64,
+            mtime: SystemTime,
+        }
+
+        let mut entries: Vec<GcEntry> = Vec::new();
+        for store_root in store_roots {
+            if cancelled() {
+                return Ok(DiskCacheGcStats::default());
+            }
+            let mut stack = vec![store_root];
+            while let Some(dir) = stack.pop() {
+                if cancelled() {
+                    return Ok(DiskCacheGcStats::default());
+                }
+                let read_dir = match std::fs::read_dir(&dir) {
+                    Ok(rd) => rd,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+                for entry in read_dir {
+                    let Ok(entry) = entry else { continue };
+                    let Ok(ft) = entry.file_type() else { continue };
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        stack.push(path);
+                    } else if ft.is_file() {
+                        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                        entries.push(GcEntry {
+                            path,
+                            size: meta.len(),
+                            mtime,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut deleted_entries: u64 = 0;
+        let mut deleted_bytes: u64 = 0;
+        let mut undeletable_entries: u64 = 0;
+        let mut undeletable_bytes: u64 = 0;
+
+        // Phase 1: age-based eviction (`--experimental_disk_cache_gc_max_age`).
+        let mut kept: Vec<GcEntry> = if let Some(max_age) = policy.max_age.filter(|d| !d.is_zero())
+        {
+            let cutoff = now.checked_sub(max_age).unwrap_or(SystemTime::UNIX_EPOCH);
+            let mut expired: Vec<GcEntry> = Vec::new();
+            let mut fresh: Vec<GcEntry> = Vec::with_capacity(entries.len());
+            for e in entries {
+                if e.mtime < cutoff {
+                    expired.push(e);
+                } else {
+                    fresh.push(e);
+                }
+            }
+            expired.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            for (idx, e) in expired.iter().enumerate() {
+                if cancelled() {
+                    let unvisited = &expired[idx..];
+                    let unvisited_bytes = unvisited
+                        .iter()
+                        .fold(0u64, |acc, item| acc.saturating_add(item.size));
+                    let fresh_bytes = fresh
+                        .iter()
+                        .fold(0u64, |acc, item| acc.saturating_add(item.size));
+                    return Ok(DiskCacheGcStats {
+                        deleted_entries,
+                        deleted_bytes,
+                        remaining_entries: undeletable_entries
+                            .saturating_add(unvisited.len() as u64)
+                            .saturating_add(fresh.len() as u64),
+                        remaining_bytes: undeletable_bytes
+                            .saturating_add(unvisited_bytes)
+                            .saturating_add(fresh_bytes),
+                        skipped_locked: false,
+                    });
+                }
+                match std::fs::remove_file(&e.path) {
+                    Ok(()) => {
+                        deleted_entries = deleted_entries.saturating_add(1);
+                        deleted_bytes = deleted_bytes.saturating_add(e.size);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => {
+                        undeletable_entries = undeletable_entries.saturating_add(1);
+                        undeletable_bytes = undeletable_bytes.saturating_add(e.size);
+                    }
+                }
+            }
+            fresh
+        } else {
+            entries
+        };
+
+        // Phase 2: size-based LRU eviction (`--experimental_disk_cache_gc_max_size`).
+        let kept_bytes = kept
+            .iter()
+            .fold(0u64, |acc, item| acc.saturating_add(item.size));
+        let mut remaining_bytes = undeletable_bytes.saturating_add(kept_bytes);
+        let mut remaining_entries = undeletable_entries.saturating_add(kept.len() as u64);
+
+        if policy.max_size > 0 && remaining_bytes > policy.max_size {
+            kept.sort_by(|a, b| a.mtime.cmp(&b.mtime).then_with(|| a.path.cmp(&b.path)));
+            for e in &kept {
+                if cancelled() || remaining_bytes <= policy.max_size {
+                    break;
+                }
+                match std::fs::remove_file(&e.path) {
+                    Ok(()) => {
+                        deleted_entries = deleted_entries.saturating_add(1);
+                        deleted_bytes = deleted_bytes.saturating_add(e.size);
+                        remaining_bytes = remaining_bytes.saturating_sub(e.size);
+                        remaining_entries = remaining_entries.saturating_sub(1);
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                        remaining_bytes = remaining_bytes.saturating_sub(e.size);
+                        remaining_entries = remaining_entries.saturating_sub(1);
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+
+        Ok(DiskCacheGcStats {
+            deleted_entries,
+            deleted_bytes,
+            remaining_entries,
+            remaining_bytes,
+            skipped_locked: false,
+        })
+    }
 }
 
 /// Writes `data` to a sibling temp file, applies `0755` / `0644` permissions (Bazel `0555` /
@@ -450,6 +707,87 @@ pub fn set_executable(p: &Path, exec: bool) {
 }
 #[cfg(not(unix))]
 pub fn set_executable(_p: &Path, _exec: bool) {}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX: i32 = 2;
+    const LOCK_NB: i32 = 4;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+    if rc == 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::WouldBlock
+            || matches!(err.raw_os_error(), Some(11 | 13 | 35))
+        {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(windows)]
+fn try_lock_exclusive(file: &File) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_low: u32,
+            n_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    let ok = unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut ov,
+        )
+    };
+    if ok != 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(33) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn try_lock_exclusive(_file: &File) -> io::Result<bool> {
+    Ok(true)
+}
 
 #[cfg(test)]
 mod tests {
@@ -559,6 +897,318 @@ mod tests {
                 0o111
             );
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn set_age(path: &Path, age: Duration) {
+        let target = SystemTime::now() - age;
+        open_for_mtime(path).unwrap().set_modified(target).unwrap();
+    }
+
+    #[test]
+    fn gc_max_size_lru_eviction() {
+        let root = tmpdir("gc-max-size");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+
+        let b1 = vec![b'a'; 100];
+        let b2 = vec![b'b'; 100];
+        let b3 = vec![b'c'; 100];
+        let d1 = DigestFn::Sha256.digest(&b1);
+        let d2 = DigestFn::Sha256.digest(&b2);
+        let d3 = DigestFn::Sha256.digest(&b3);
+        dc.put_blob(&d1, &b1).unwrap();
+        dc.put_blob(&d2, &b2).unwrap();
+        dc.put_blob(&d3, &b3).unwrap();
+
+        let ad = DigestFn::Sha256.digest(b"action-old");
+        let ar = ActionResult {
+            exit_code: 0,
+            ..Default::default()
+        };
+        dc.put_action_result(&ad, &ar).unwrap();
+        let ac_path = dc.path(Store::Ac, &ad.hash);
+        let ac_size = std::fs::metadata(&ac_path).unwrap().len();
+
+        // Also place an in-progress temp file in `tmp/` — GC must never delete it.
+        let tmp_file = root.join("tmp").join("in-flight");
+        std::fs::write(&tmp_file, vec![0u8; 500]).unwrap();
+
+        // Ages: ac_path (oldest, 400s) -> d1 (300s) -> d2 (200s) -> d3 (100s, newest).
+        set_age(&ac_path, Duration::from_secs(400));
+        set_age(&dc.path(Store::Cas, &d1.hash), Duration::from_secs(300));
+        set_age(&dc.path(Store::Cas, &d2.hash), Duration::from_secs(200));
+        set_age(&dc.path(Store::Cas, &d3.hash), Duration::from_secs(100));
+
+        // Allow 200 bytes: ac_path and d1 must be evicted; d2 and d3 (200 bytes total) survive.
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 200,
+                max_age: None,
+            })
+            .unwrap();
+        assert!(!stats.skipped_locked);
+        assert_eq!(stats.deleted_entries, 2);
+        assert_eq!(stats.deleted_bytes, ac_size + 100);
+        assert_eq!(stats.remaining_entries, 2);
+        assert_eq!(stats.remaining_bytes, 200);
+        assert!(!ac_path.exists());
+        assert!(!dc.path(Store::Cas, &d1.hash).exists());
+        assert!(dc.path(Store::Cas, &d2.hash).exists());
+        assert!(dc.path(Store::Cas, &d3.hash).exists());
+        assert!(tmp_file.exists(), "tmp/ files must be skipped by GC");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_max_age_eviction() {
+        let root = tmpdir("gc-max-age");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+
+        let old_blob = vec![1u8; 64];
+        let fresh_blob = vec![2u8; 80];
+        let d_old = DigestFn::Sha256.digest(&old_blob);
+        let d_fresh = DigestFn::Sha256.digest(&fresh_blob);
+        dc.put_blob(&d_old, &old_blob).unwrap();
+        dc.put_blob(&d_fresh, &fresh_blob).unwrap();
+
+        set_age(&dc.path(Store::Cas, &d_old.hash), Duration::from_secs(7200));
+        set_age(&dc.path(Store::Cas, &d_fresh.hash), Duration::from_secs(60));
+
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 0,
+                max_age: Some(Duration::from_secs(3600)),
+            })
+            .unwrap();
+        assert!(!stats.skipped_locked);
+        assert_eq!(stats.deleted_entries, 1);
+        assert_eq!(stats.deleted_bytes, 64);
+        assert_eq!(stats.remaining_entries, 1);
+        assert_eq!(stats.remaining_bytes, 80);
+        assert!(!dc.path(Store::Cas, &d_old.hash).exists());
+        assert!(dc.path(Store::Cas, &d_fresh.hash).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_combined_max_age_and_max_size() {
+        let root = tmpdir("gc-combined");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+
+        let blobs: Vec<(Digest, Vec<u8>)> = (0u8..4)
+            .map(|i| {
+                let data = vec![i + 10; 100];
+                (DigestFn::Sha256.digest(&data), data)
+            })
+            .collect();
+        for (d, data) in &blobs {
+            dc.put_blob(d, data).unwrap();
+        }
+        // Entry 0: 7200s old (evicted by max_age=3600s)
+        // Entry 1: 1800s old (evicted by max_size=200 after age pass leaves 300 bytes)
+        // Entry 2: 600s old (survives)
+        // Entry 3: 60s old (survives)
+        set_age(
+            &dc.path(Store::Cas, &blobs[0].0.hash),
+            Duration::from_secs(7200),
+        );
+        set_age(
+            &dc.path(Store::Cas, &blobs[1].0.hash),
+            Duration::from_secs(1800),
+        );
+        set_age(
+            &dc.path(Store::Cas, &blobs[2].0.hash),
+            Duration::from_secs(600),
+        );
+        set_age(
+            &dc.path(Store::Cas, &blobs[3].0.hash),
+            Duration::from_secs(60),
+        );
+
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 200,
+                max_age: Some(Duration::from_secs(3600)),
+            })
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 2);
+        assert_eq!(stats.deleted_bytes, 200);
+        assert_eq!(stats.remaining_entries, 2);
+        assert_eq!(stats.remaining_bytes, 200);
+        assert!(!dc.path(Store::Cas, &blobs[0].0.hash).exists());
+        assert!(!dc.path(Store::Cas, &blobs[1].0.hash).exists());
+        assert!(dc.path(Store::Cas, &blobs[2].0.hash).exists());
+        assert!(dc.path(Store::Cas, &blobs[3].0.hash).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_mtime_refresh_on_cache_hit_prevents_eviction_of_hot_entries() {
+        let root = tmpdir("gc-hot-hit");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+
+        let hot_blob = vec![b'h'; 100];
+        let cold_blob = vec![b'c'; 100];
+        let d_hot = DigestFn::Sha256.digest(&hot_blob);
+        let d_cold = DigestFn::Sha256.digest(&cold_blob);
+        dc.put_blob(&d_hot, &hot_blob).unwrap();
+        dc.put_blob(&d_cold, &cold_blob).unwrap();
+
+        let ad_hot = DigestFn::Sha256.digest(b"hot-action");
+        let ar_hot = ActionResult {
+            exit_code: 0,
+            output_files: vec![OutputFile {
+                path: "hot.out".into(),
+                digest: Some(d_hot.clone()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        dc.put_action_result(&ad_hot, &ar_hot).unwrap();
+        let ac_hot_size = std::fs::metadata(dc.path(Store::Ac, &ad_hot.hash))
+            .unwrap()
+            .len();
+
+        // Make hot entries initially older than the cold blob.
+        set_age(&dc.path(Store::Cas, &d_hot.hash), Duration::from_secs(3600));
+        set_age(&dc.path(Store::Ac, &ad_hot.hash), Duration::from_secs(3600));
+        set_age(&dc.path(Store::Cas, &d_cold.hash), Duration::from_secs(600));
+
+        // Cache hits refresh mtime on both the AC entry and referenced CAS blob.
+        assert_eq!(dc.get_action_result(&ad_hot).unwrap(), ar_hot);
+        assert_eq!(dc.get_blob(&d_hot).unwrap().unwrap(), hot_blob);
+
+        // Budget only fits the hot blob + hot action result, forcing the cold blob out.
+        let budget = 100 + ac_hot_size;
+        let stats = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: budget,
+                max_age: None,
+            })
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 1);
+        assert_eq!(stats.deleted_bytes, 100);
+        assert_eq!(stats.remaining_entries, 2);
+        assert_eq!(stats.remaining_bytes, budget);
+        assert!(!dc.path(Store::Cas, &d_cold.hash).exists());
+        assert!(dc.path(Store::Cas, &d_hot.hash).exists());
+        assert!(dc.path(Store::Ac, &ad_hot.hash).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_empty_and_missing_cache_dir_and_disabled_policy() {
+        let missing = tmpdir("gc-missing");
+        let dc_missing = DiskCache::for_gc(&missing, DigestFn::Sha256);
+        let stats = dc_missing
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 1024,
+                max_age: Some(Duration::from_secs(60)),
+            })
+            .unwrap();
+        assert_eq!(stats, DiskCacheGcStats::default());
+        assert!(
+            !missing.exists(),
+            "GC must not create a missing cache directory"
+        );
+
+        let empty = tmpdir("gc-empty");
+        let dc_empty = DiskCache::open(&empty, DigestFn::Sha256, true).unwrap();
+        let stats = dc_empty
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 1024,
+                max_age: Some(Duration::from_secs(60)),
+            })
+            .unwrap();
+        assert_eq!(stats, DiskCacheGcStats::default());
+
+        // Disabled policy (max_size = 0, max_age = None) is a no-op even with entries present.
+        let d = DigestFn::Sha256.digest(b"keep-me");
+        dc_empty.put_blob(&d, b"keep-me").unwrap();
+        let stats = dc_empty
+            .garbage_collect(&DiskCacheGcPolicy::default())
+            .unwrap();
+        assert_eq!(stats, DiskCacheGcStats::default());
+        assert!(dc_empty.path(Store::Cas, &d.hash).exists());
+
+        let _ = std::fs::remove_dir_all(&empty);
+    }
+
+    #[test]
+    fn gc_concurrent_lock_skips_when_held() {
+        let root = tmpdir("gc-lock");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+        let data = vec![b'z'; 128];
+        let d = DigestFn::Sha256.digest(&data);
+        dc.put_blob(&d, &data).unwrap();
+
+        let guard = dc.try_acquire_gc_lock().unwrap().expect("lock acquired");
+        // While another daemon/thread holds gc.lock, GC skips cleanly without deleting anything.
+        let skipped = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 1,
+                max_age: None,
+            })
+            .unwrap();
+        assert!(skipped.skipped_locked);
+        assert_eq!(skipped.deleted_entries, 0);
+        assert!(dc.path(Store::Cas, &d.hash).exists());
+
+        // Releasing the lock allows subsequent GC to proceed normally.
+        drop(guard);
+        let ran = dc
+            .garbage_collect(&DiskCacheGcPolicy {
+                max_size: 1,
+                max_age: None,
+            })
+            .unwrap();
+        assert!(!ran.skipped_locked);
+        assert_eq!(ran.deleted_entries, 1);
+        assert_eq!(ran.deleted_bytes, 128);
+        assert!(!dc.path(Store::Cas, &d.hash).exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn gc_cancellation_and_blake3_layout() {
+        let root = tmpdir("gc-cancel-b3");
+        let dc = DiskCache::open(&root, DigestFn::Blake3, true).unwrap();
+        let data = vec![b'k'; 200];
+        let d = DigestFn::Blake3.digest(&data);
+        dc.put_blob(&d, &data).unwrap();
+
+        let cancel = AtomicBool::new(true);
+        let stats = dc
+            .garbage_collect_cancellable(
+                &DiskCacheGcPolicy {
+                    max_size: 1,
+                    max_age: None,
+                },
+                Some(&cancel),
+            )
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 0);
+        assert!(dc.path(Store::Cas, &d.hash).exists());
+
+        cancel.store(false, Ordering::Relaxed);
+        let stats = dc
+            .garbage_collect_cancellable(
+                &DiskCacheGcPolicy {
+                    max_size: 1,
+                    max_age: None,
+                },
+                Some(&cancel),
+            )
+            .unwrap();
+        assert_eq!(stats.deleted_entries, 1);
+        assert_eq!(stats.deleted_bytes, 200);
+        assert!(!dc.path(Store::Cas, &d.hash).exists());
+
         let _ = std::fs::remove_dir_all(&root);
     }
 }

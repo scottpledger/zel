@@ -462,6 +462,53 @@ pub(crate) fn shutdown_worker_pools(output_base: &str) {
     }
 }
 
+/// Active disk cache GC configuration for a server's `output_base`, scheduled by
+/// `daemon::serve_grpc` once the server becomes idle (`DiskCacheGarbageCollectorIdleTask`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DiskCacheGcTaskConfig {
+    pub root: PathBuf,
+    pub digest_fn: zel_remote::digest::DigestFn,
+    pub policy: zel_remote::disk_cache::DiskCacheGcPolicy,
+    pub idle_delay: std::time::Duration,
+}
+
+static DISK_CACHE_GC_CONFIGS: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<String, DiskCacheGcTaskConfig>>,
+> = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+fn normalize_gc_output_base_key(output_base: &str) -> String {
+    PathFragment::create(output_base).path_string().to_string()
+}
+
+pub(crate) fn register_disk_cache_gc_config(output_base: &str, cfg: Option<DiskCacheGcTaskConfig>) {
+    let key = normalize_gc_output_base_key(output_base);
+    if let Ok(mut map) = DISK_CACHE_GC_CONFIGS.lock() {
+        match cfg {
+            Some(c) if c.policy.is_enabled() => {
+                map.insert(key, c);
+            }
+            _ => {
+                map.remove(&key);
+            }
+        }
+    }
+}
+
+pub(crate) fn disk_cache_gc_config(output_base: &str) -> Option<DiskCacheGcTaskConfig> {
+    let key = normalize_gc_output_base_key(output_base);
+    DISK_CACHE_GC_CONFIGS
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&key).cloned())
+}
+
+pub(crate) fn clear_disk_cache_gc_config(output_base: &str) {
+    let key = normalize_gc_output_base_key(output_base);
+    if let Ok(mut map) = DISK_CACHE_GC_CONFIGS.lock() {
+        map.remove(&key);
+    }
+}
+
 fn digest_hex_global(b: &[u8]) -> String {
     server_digest_function().hex(b)
 }
@@ -506,6 +553,16 @@ pub(crate) fn build_runtime(
     // The command's client environment (`--client_env`), not the daemon's own.
     let client_env: BTreeMap<String, String> = client_env.clone();
     cfg.remote.set_client_env(client_env.clone());
+    let gc_cfg = cfg.remote.disk_cache.as_ref().and_then(|dc_root| {
+        let policy = cfg.remote.disk_cache_gc_policy();
+        policy.is_enabled().then(|| DiskCacheGcTaskConfig {
+            root: PathBuf::from(dc_root),
+            digest_fn: cfg.remote.digest_fn,
+            policy,
+            idle_delay: cfg.remote.disk_cache_gc_idle_delay,
+        })
+    });
+    register_disk_cache_gc_config(&output_base.to_string_lossy(), gc_cfg);
     let sandbox_base =
         sandbox::compute_sandbox_base(&output_base.to_string_lossy(), &cfg.sandbox.base);
     sandbox::initialize_sandbox_base(&sandbox_base)
@@ -5095,5 +5152,61 @@ mod remote_setup_error_tests {
             format_remote_setup_error("unix:/tmp/remote.sock", unix_err),
             unix_err
         );
+    }
+
+    #[test]
+    fn build_runtime_registers_and_clears_disk_cache_gc_config() {
+        use super::{build_runtime, clear_disk_cache_gc_config, disk_cache_gc_config, exec_config};
+        use std::collections::BTreeMap;
+        use std::time::Duration;
+        use zel_options::ParsedCommandOptions;
+        use zel_vfs::PathFragment;
+
+        let root = std::env::temp_dir().join(format!(
+            "zel-ep-gc-{}-{}",
+            std::process::id(),
+            zel_util::uuid_v4()
+        ));
+        let ob = root.join("ob");
+        let execroot_dir = ob.join("execroot").join("_main");
+        let dc_dir = root.join("dc");
+        std::fs::create_dir_all(&execroot_dir).unwrap();
+        let execroot = PathFragment::create(&execroot_dir.to_string_lossy());
+        let ob_str = ob.to_string_lossy().into_owned();
+        let env = BTreeMap::new();
+
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[
+                format!("--disk_cache={}", dc_dir.display()),
+                "--experimental_disk_cache_gc_max_size=2M".to_string(),
+                "--experimental_disk_cache_gc_max_age=1d".to_string(),
+                "--experimental_disk_cache_gc_idle_delay=45s".to_string(),
+            ],
+        )
+        .unwrap();
+        let cfg = exec_config(&parsed).unwrap();
+        let _rt = build_runtime(cfg, &execroot, &env, "inv-gc-1")
+            .unwrap_or_else(|e| panic!("build_runtime failed: {}", e.message()));
+
+        let gc_cfg = disk_cache_gc_config(&ob_str).expect("GC config registered");
+        assert_eq!(gc_cfg.root, dc_dir);
+        assert_eq!(gc_cfg.policy.max_size, 2 * 1024 * 1024);
+        assert_eq!(gc_cfg.policy.max_age, Some(Duration::from_secs(86_400)));
+        assert_eq!(gc_cfg.idle_delay, Duration::from_secs(45));
+
+        // Subsequent build without GC limits clears the registered GC task config.
+        let parsed_off = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[format!("--disk_cache={}", dc_dir.display())],
+        )
+        .unwrap();
+        let cfg_off = exec_config(&parsed_off).unwrap();
+        let _rt2 = build_runtime(cfg_off, &execroot, &env, "inv-gc-2")
+            .unwrap_or_else(|e| panic!("build_runtime failed: {}", e.message()));
+        assert!(disk_cache_gc_config(&ob_str).is_none());
+
+        clear_disk_cache_gc_config(&ob_str);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
