@@ -21,7 +21,7 @@ use crate::BlazeRuntime;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -67,13 +67,99 @@ struct Daemon {
     sinks: Mutex<HashMap<String, Arc<crate::live::LiveSink>>>,
     next_id: AtomicU64,
     last_activity: Mutex<Instant>,
+    activity_epoch: AtomicU64,
+    active_connections: AtomicUsize,
+    active_gc_cancel: Mutex<Option<Arc<AtomicBool>>>,
     running: Mutex<usize>,
     shutdown: AtomicBool,
+}
+
+/// RAII guard tracking an accepted client transport or in-flight RPC stream so idle background
+/// tasks (such as disk cache GC) never start while a client is connecting, handshaking, or running.
+struct ActiveConnGuard {
+    daemon: Arc<Daemon>,
+}
+
+impl ActiveConnGuard {
+    fn enter(daemon: &Arc<Daemon>) -> Self {
+        daemon.active_connections.fetch_add(1, Ordering::SeqCst);
+        Self {
+            daemon: Arc::clone(daemon),
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.daemon
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Daemon {
     fn touch(&self) {
         *self.last_activity.lock().unwrap() = Instant::now();
+        self.activity_epoch.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn cancel_disk_cache_gc(&self) {
+        if let Some(flag) = self.active_gc_cancel.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+struct ActiveDiskCacheGc {
+    cancel: Arc<AtomicBool>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+fn run_disk_cache_gc_task(
+    cfg: &crate::exec_phase::DiskCacheGcTaskConfig,
+    cancel: &AtomicBool,
+    output_base: &str,
+    server_pid: u32,
+) {
+    let started = Instant::now();
+    let dc = zel_remote::disk_cache::DiskCache::for_gc(&cfg.root, cfg.digest_fn);
+    match dc.garbage_collect_cancellable(&cfg.policy, Some(cancel)) {
+        Ok(stats) if stats.skipped_locked => {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(output_base),
+                server_pid,
+                zel_exec::layout::server_start_secs(),
+                "I Disk cache GC skipped: another process holds gc.lock.",
+            );
+        }
+        Ok(stats) => {
+            let status = if cancel.load(Ordering::SeqCst) {
+                "cancelled"
+            } else {
+                "completed"
+            };
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(output_base),
+                server_pid,
+                zel_exec::layout::server_start_secs(),
+                &format!(
+                    "I Disk cache GC {status} in {:.3}s: deleted {} entries ({} bytes), remaining {} entries ({} bytes).",
+                    started.elapsed().as_secs_f64(),
+                    stats.deleted_entries,
+                    stats.deleted_bytes,
+                    stats.remaining_entries,
+                    stats.remaining_bytes,
+                ),
+            );
+        }
+        Err(e) => {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(output_base),
+                server_pid,
+                zel_exec::layout::server_start_secs(),
+                &format!("W Disk cache GC failed: {e}"),
+            );
+        }
     }
 }
 
@@ -114,15 +200,19 @@ fn send_msg(st: &Stream, bytes: &[u8]) -> io::Result<()> {
 /// Serves one accepted transport on a background thread.
 fn serve_transport(d: &Arc<Daemon>, t: Transport) {
     let d = Arc::clone(d);
+    let conn_guard = ActiveConnGuard::enter(&d);
     let _ = std::thread::Builder::new()
         .name("zel-grpc-conn".into())
         .spawn(move || {
+            let _conn_guard = conn_guard;
             let Ok((conn, rx)) = Conn::server_from(t, LocalSettings::default()) else {
                 return;
             };
             while let Ok(stream) = rx.recv() {
                 let d = Arc::clone(&d);
+                let stream_guard = ActiveConnGuard::enter(&d);
                 let _ = std::thread::spawn(move || {
+                    let _stream_guard = stream_guard;
                     let _ = handle_stream(&d, stream);
                 });
             }
@@ -298,10 +388,12 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
     }
 
     *d.running.lock().unwrap() += 1;
+    d.cancel_disk_cache_gc();
     let result = run_locked(d, st, &req, &id, &cancel, &sink);
     d.cancels.lock().unwrap().remove(&id);
     d.sinks.lock().unwrap().remove(&id);
     *d.running.lock().unwrap() -= 1;
+    d.touch();
     let (final_resp, shut) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -576,6 +668,9 @@ pub fn serve_grpc(
         sinks: Mutex::new(HashMap::new()),
         next_id: AtomicU64::new(1),
         last_activity: Mutex::new(Instant::now()),
+        activity_epoch: AtomicU64::new(0),
+        active_connections: AtomicUsize::new(0),
+        active_gc_cancel: Mutex::new(None),
         running: Mutex::new(0),
         shutdown: AtomicBool::new(false),
     });
@@ -584,10 +679,19 @@ pub fn serve_grpc(
     let pid_file = server_dir.get_relative_str("server.pid.txt");
     let mut last_mem_check = Instant::now();
     let mut idle_tasks_done = false;
+    let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
+    let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut pid_file_lost = false;
     loop {
+        let mut accepted_client = false;
         match listener.accept() {
             Ok((s, _)) => {
+                accepted_client = true;
+                // Refresh `last_activity` (without bumping `activity_epoch`) so a client
+                // connecting right as `--max_idle_secs` expires is not dropped before its first
+                // RPC reaches `handle_stream`, while an already-completed GC epoch is not re-armed.
+                *d.last_activity.lock().unwrap() = Instant::now();
+                d.cancel_disk_cache_gc();
                 let _ = s.set_nonblocking(false);
                 let _ = s.set_nodelay(true);
                 if let (Ok(r), Ok(w)) = (s.try_clone(), s.try_clone()) {
@@ -608,6 +712,20 @@ pub fn serve_grpc(
             }
             Err(_) => {}
         }
+        if let Some(ref gc) = active_disk_cache_gc {
+            if gc.handle.is_finished() {
+                let gc = active_disk_cache_gc.take().unwrap();
+                let mut guard = d.active_gc_cancel.lock().unwrap();
+                if guard
+                    .as_ref()
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &gc.cancel))
+                {
+                    *guard = None;
+                }
+                drop(guard);
+                let _ = gc.handle.join();
+            }
+        }
         if crate::sys::LAST_SIGNAL.load(Ordering::SeqCst) == crate::sys::SIGTERM {
             let _ = zel_exec::layout::append_server_log(
                 std::path::Path::new(d.rt.dirs.output_base.path_string()),
@@ -622,8 +740,9 @@ pub fn serve_grpc(
             std::thread::sleep(Duration::from_millis(100));
             break;
         }
+        let no_running_cmd = !accepted_client && *d.running.lock().unwrap() == 0;
         if d.cfg.max_idle_secs > 0
-            && *d.running.lock().unwrap() == 0
+            && no_running_cmd
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(d.cfg.max_idle_secs)
         {
             let _ = zel_exec::layout::append_server_log(
@@ -638,7 +757,7 @@ pub fn serve_grpc(
         // the server has been idle for at least 5 minutes (`IdleServerTasks` / Bazel behavior).
         if d.cfg.shutdown_on_low_sys_mem
             && d.cfg.max_idle_secs > 0
-            && *d.running.lock().unwrap() == 0
+            && no_running_cmd
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(300)
             && last_mem_check.elapsed() >= Duration::from_secs(5)
         {
@@ -656,7 +775,7 @@ pub fn serve_grpc(
         // `--idle_server_tasks`: persist the action cache once, after 10s of idleness.
         if d.cfg.idle_server_tasks
             && !idle_tasks_done
-            && *d.running.lock().unwrap() == 0
+            && no_running_cmd
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(10)
         {
             idle_tasks_done = true;
@@ -667,12 +786,73 @@ pub fn serve_grpc(
         if d.last_activity.lock().unwrap().elapsed() < Duration::from_secs(1) {
             idle_tasks_done = false;
         }
+        // `--idle_server_tasks` + `--experimental_disk_cache_gc_*`: run disk cache GC in the
+        // background once per idle period after `disk_cache_gc_idle_delay`.
+        if d.cfg.idle_server_tasks
+            && no_running_cmd
+            && active_disk_cache_gc.is_none()
+            && d.active_connections.load(Ordering::SeqCst) == 0
+        {
+            let epoch = d.activity_epoch.load(Ordering::SeqCst);
+            if disk_cache_gc_done_epoch != Some(epoch) {
+                if let Some(gc_cfg) =
+                    crate::exec_phase::disk_cache_gc_config(d.rt.dirs.output_base.path_string())
+                {
+                    if d.last_activity.lock().unwrap().elapsed() >= gc_cfg.idle_delay {
+                        let still_idle = d.active_connections.load(Ordering::SeqCst) == 0
+                            && *d.running.lock().unwrap() == 0
+                            && d.activity_epoch.load(Ordering::SeqCst) == epoch;
+                        if still_idle {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            *d.active_gc_cancel.lock().unwrap() = Some(Arc::clone(&cancel));
+                            let output_base = d.rt.dirs.output_base.path_string().to_string();
+                            let server_pid = d.rt.server_pid;
+                            let cancel_bg = Arc::clone(&cancel);
+                            match std::thread::Builder::new()
+                                .name("zel-disk-cache-gc".into())
+                                .spawn(move || {
+                                    run_disk_cache_gc_task(
+                                        &gc_cfg,
+                                        &cancel_bg,
+                                        &output_base,
+                                        server_pid,
+                                    );
+                                }) {
+                                Ok(handle) => {
+                                    disk_cache_gc_done_epoch = Some(epoch);
+                                    active_disk_cache_gc =
+                                        Some(ActiveDiskCacheGc { cancel, handle });
+                                }
+                                Err(err) => {
+                                    *d.active_gc_cancel.lock().unwrap() = None;
+                                    let _ = zel_exec::layout::append_server_log(
+                                        std::path::Path::new(d.rt.dirs.output_base.path_string()),
+                                        d.rt.server_pid,
+                                        zel_exec::layout::server_start_secs(),
+                                        &format!(
+                                            "W Failed to spawn disk cache GC thread (will retry while idle): {err}"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // If someone removed our pid file (e.g. `clean --expunge`), stop when no command is running.
         if *d.running.lock().unwrap() == 0 && !d.rt.fs.exists(&pid_file, true) {
             pid_file_lost = true;
             break;
         }
     }
+    d.cancel_disk_cache_gc();
+    if let Some(gc) = active_disk_cache_gc.take() {
+        gc.cancel.store(true, Ordering::SeqCst);
+        let _ = gc.handle.join();
+    }
+    *d.active_gc_cancel.lock().unwrap() = None;
+    crate::exec_phase::clear_disk_cache_gc_config(d.rt.dirs.output_base.path_string());
     crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
     if !pid_file_lost
         && !d.rt.expunge_requested.load(Ordering::SeqCst)
@@ -726,5 +906,101 @@ mod tests {
             None,
             "command lock must be released after panic"
         );
+    }
+
+    #[test]
+    fn test_daemon_idle_disk_cache_gc_runs_and_cleans_up() {
+        let listener = match TcpListener::bind(("127.0.0.1", 0)) {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let base = std::env::temp_dir().join(format!(
+            "zel-daemon-gc-{}-{}",
+            std::process::id(),
+            zel_util::uuid_v4()
+        ));
+        let ws = base.join("ws");
+        let ob = base.join("ob");
+        let ib = base.join("ib");
+        let our = base.join("our");
+        let dc_root = base.join("disk-cache");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&ob).unwrap();
+        std::fs::create_dir_all(&ib).unwrap();
+        std::fs::create_dir_all(&our).unwrap();
+
+        let dc = zel_remote::disk_cache::DiskCache::open(
+            &dc_root,
+            zel_remote::digest::DigestFn::Sha256,
+            true,
+        )
+        .unwrap();
+        let b1 = vec![b'1'; 100];
+        let b2 = vec![b'2'; 100];
+        let d1 = zel_remote::digest::DigestFn::Sha256.digest(&b1);
+        let d2 = zel_remote::digest::DigestFn::Sha256.digest(&b2);
+        dc.put_blob(&d1, &b1).unwrap();
+        dc.put_blob(&d2, &b2).unwrap();
+        let p1 = dc.path(zel_remote::disk_cache::Store::Cas, &d1.hash);
+        let p2 = dc.path(zel_remote::disk_cache::Store::Cas, &d2.hash);
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&p1)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let ob_str = ob.to_string_lossy().into_owned();
+        crate::exec_phase::register_disk_cache_gc_config(
+            &ob_str,
+            Some(crate::exec_phase::DiskCacheGcTaskConfig {
+                root: dc_root.clone(),
+                digest_fn: zel_remote::digest::DigestFn::Sha256,
+                policy: zel_remote::disk_cache::DiskCacheGcPolicy {
+                    max_size: 120,
+                    max_age: None,
+                },
+                idle_delay: Duration::from_millis(50),
+            }),
+        );
+
+        let rt = crate::create_default_runtime(
+            zel_vfs::PathFragment::create(&ws.to_string_lossy()),
+            zel_vfs::PathFragment::create(&ob_str),
+            zel_vfs::PathFragment::create(&ib.to_string_lossy()),
+            zel_vfs::PathFragment::create(&our.to_string_lossy()),
+        );
+        let cfg = DaemonConfig {
+            request_cookie: "req".into(),
+            response_cookie: "resp".into(),
+            max_idle_secs: 0,
+            shutdown_on_low_sys_mem: false,
+            idle_server_tasks: true,
+        };
+        let handle = std::thread::spawn(move || serve_grpc(listener, rt, cfg));
+
+        // Wait up to 3s for background idle GC to evict the older blob.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while p1.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(
+            !p1.exists(),
+            "older blob should have been evicted by daemon idle GC"
+        );
+        assert!(p2.exists(), "newer blob within max_size should survive");
+
+        // Trigger clean daemon shutdown by removing server.pid.txt.
+        let pid_file = ob.join("server").join("server.pid.txt");
+        let _ = std::fs::remove_file(&pid_file);
+        handle.join().unwrap().unwrap();
+
+        assert!(
+            crate::exec_phase::disk_cache_gc_config(&ob_str).is_none(),
+            "GC config must be cleared on daemon shutdown"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

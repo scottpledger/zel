@@ -21,6 +21,7 @@ use crate::credentials::{
     GoogleAuthCallCredentialsProvider, NetrcCredentialsProvider,
 };
 use crate::digest::DigestFn;
+use crate::disk_cache::DiskCacheGcPolicy;
 use crate::grpc::{Channel, ChannelConfig, RetryPolicy};
 use crate::hpack::Header;
 use crate::http_cache::{HttpCacheClient, HttpCacheConfig};
@@ -507,6 +508,12 @@ pub struct RemoteOptions {
     pub remote_executor: Option<String>,
     pub remote_instance_name: String,
     pub disk_cache: Option<String>,
+    /// `--experimental_disk_cache_gc_max_size`; `0` means unlimited.
+    pub disk_cache_gc_max_size: u64,
+    /// `--experimental_disk_cache_gc_max_age`; `None` (0 / unset) means unlimited.
+    pub disk_cache_gc_max_age: Option<Duration>,
+    /// `--experimental_disk_cache_gc_idle_delay` (Bazel default: `5m` / 300s).
+    pub disk_cache_gc_idle_delay: Duration,
     pub upload_local_results: bool,
     pub accept_cached: bool,
     pub download_mode: DownloadMode,
@@ -561,6 +568,9 @@ impl Default for RemoteOptions {
             remote_executor: None,
             remote_instance_name: String::new(),
             disk_cache: None,
+            disk_cache_gc_max_size: 0,
+            disk_cache_gc_max_age: None,
+            disk_cache_gc_idle_delay: Duration::from_secs(5 * 60),
             upload_local_results: true,
             accept_cached: true,
             download_mode: DownloadMode::TopLevel,
@@ -634,6 +644,55 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
     Ok(Duration::from_millis((v * mult_ms) as u64))
 }
 
+/// Parses a Bazel `Converters.DurationConverter` value (`0`, or `^([0-9]+)(d|h|m|s|ms|ns)$`),
+/// matching `zel-options`'s `convert_duration`.
+pub fn parse_strict_duration(input: &str) -> Result<Duration, String> {
+    if input == "0" {
+        return Ok(Duration::ZERO);
+    }
+    let illegal = || format!("Illegal duration '{input}'.");
+    let digits_end = input
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(input.len());
+    if digits_end == 0 {
+        return Err(illegal());
+    }
+    let (num_part, unit) = input.split_at(digits_end);
+    let num: i64 = num_part.parse().map_err(|_| illegal())?;
+    let num = num as u64;
+    match unit {
+        "d" => Ok(Duration::from_secs(num.saturating_mul(86_400))),
+        "h" => Ok(Duration::from_secs(num.saturating_mul(3_600))),
+        "m" => Ok(Duration::from_secs(num.saturating_mul(60))),
+        "s" => Ok(Duration::from_secs(num)),
+        "ms" => Ok(Duration::from_millis(num)),
+        "ns" => Ok(Duration::from_nanos(num)),
+        _ => Err(illegal()),
+    }
+}
+
+/// Parses a Bazel `Converters.ByteSizeConverter` value (`[0-9]+[KMGT]?`, upper-case multiplier
+/// only), matching `zel-options`'s `convert_bytesize`.
+pub fn parse_byte_size(input: &str) -> Result<u64, String> {
+    let invalid = || format!("Invalid size: {input}");
+    let (num_part, mult) = match input.as_bytes().last() {
+        Some(b'K') => (&input[..input.len() - 1], 1024i64),
+        Some(b'M') => (&input[..input.len() - 1], 1024 * 1024),
+        Some(b'G') => (&input[..input.len() - 1], 1024 * 1024 * 1024),
+        Some(b'T') => (&input[..input.len() - 1], 1024i64 * 1024 * 1024 * 1024),
+        _ => (input, 1),
+    };
+    if num_part.is_empty() || !num_part.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid());
+    }
+    let value: i64 = num_part.parse().map_err(|_| invalid())?;
+    value
+        .checked_mul(mult)
+        .map(|v| v as u64)
+        .ok_or_else(invalid)
+}
+
 fn parse_bool(flag: &str, v: &str) -> Result<bool, String> {
     match v.to_ascii_lowercase().as_str() {
         "true" | "1" | "yes" | "" => Ok(true),
@@ -688,6 +747,22 @@ impl RemoteOptions {
         o.disk_cache = src
             .last("disk_cache")
             .and_then(|v| normalize_path_option(&v));
+        if let Some(v) = src.last("experimental_disk_cache_gc_max_size") {
+            o.disk_cache_gc_max_size = parse_byte_size(&v).map_err(|e| {
+                format!("While parsing option --experimental_disk_cache_gc_max_size={v}: {e}")
+            })?;
+        }
+        if let Some(v) = src.last("experimental_disk_cache_gc_max_age") {
+            let d = parse_strict_duration(&v).map_err(|e| {
+                format!("While parsing option --experimental_disk_cache_gc_max_age={v}: {e}")
+            })?;
+            o.disk_cache_gc_max_age = (!d.is_zero()).then_some(d);
+        }
+        if let Some(v) = src.last("experimental_disk_cache_gc_idle_delay") {
+            o.disk_cache_gc_idle_delay = parse_strict_duration(&v).map_err(|e| {
+                format!("While parsing option --experimental_disk_cache_gc_idle_delay={v}: {e}")
+            })?;
+        }
         let b = |flag: &str, d: bool| -> Result<bool, String> {
             match src.last(flag) {
                 Some(v) => parse_bool(flag, &v),
@@ -940,6 +1015,13 @@ impl RemoteOptions {
 
     pub fn has_remote_cache(&self) -> bool {
         self.remote_cache.is_some() || self.remote_executor.is_some()
+    }
+
+    pub fn disk_cache_gc_policy(&self) -> DiskCacheGcPolicy {
+        DiskCacheGcPolicy {
+            max_size: self.disk_cache_gc_max_size,
+            max_age: self.disk_cache_gc_max_age.filter(|d| !d.is_zero()),
+        }
     }
 
     pub fn is_http_cache(&self) -> bool {
@@ -1435,6 +1517,101 @@ mod tests {
         let c = o.build_client("inv").unwrap().unwrap();
         assert!(c.executor.is_some());
         assert!(Arc::ptr_eq(&c.cache, c.executor.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn disk_cache_gc_options_parsing_and_defaults() {
+        // Defaults match Bazel: max_size=0 (unlimited), max_age=None, idle_delay=5m (300s).
+        let def = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert_eq!(def.disk_cache_gc_max_size, 0);
+        assert_eq!(def.disk_cache_gc_max_age, None);
+        assert_eq!(def.disk_cache_gc_idle_delay, Duration::from_secs(300));
+        assert!(!def.disk_cache_gc_policy().is_enabled());
+
+        // ByteSizeConverter suffixes (bytes, K, M, G, T) and DurationConverter units.
+        assert_eq!(parse_byte_size("0").unwrap(), 0);
+        assert_eq!(parse_byte_size("512").unwrap(), 512);
+        assert_eq!(parse_byte_size("2K").unwrap(), 2 * 1024);
+        assert_eq!(parse_byte_size("4M").unwrap(), 4 * 1024 * 1024);
+        assert_eq!(parse_byte_size("10G").unwrap(), 10 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1T").unwrap(), 1024u64 * 1024 * 1024 * 1024);
+        assert_eq!(parse_byte_size("1.5G").unwrap_err(), "Invalid size: 1.5G");
+        assert!(parse_byte_size("10g").is_err());
+        assert!(parse_byte_size("-1G").is_err());
+        assert!(parse_byte_size("").is_err());
+
+        assert_eq!(parse_strict_duration("0").unwrap(), Duration::ZERO);
+        assert_eq!(parse_strict_duration("0s").unwrap(), Duration::ZERO);
+        assert_eq!(
+            parse_strict_duration("7ns").unwrap(),
+            Duration::from_nanos(7)
+        );
+        assert_eq!(
+            parse_strict_duration("250ms").unwrap(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            parse_strict_duration("30s").unwrap(),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            parse_strict_duration("5m").unwrap(),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            parse_strict_duration("2h").unwrap(),
+            Duration::from_secs(7200)
+        );
+        assert_eq!(
+            parse_strict_duration("7d").unwrap(),
+            Duration::from_secs(7 * 86_400)
+        );
+        // Bare non-zero numbers and decimals are rejected by DurationConverter.
+        assert!(parse_strict_duration("60").is_err());
+        assert!(parse_strict_duration("1.5s").is_err());
+        assert!(parse_strict_duration("-5m").is_err());
+
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--disk_cache=/tmp/dc",
+            "--experimental_disk_cache_gc_max_size=10G",
+            "--experimental_disk_cache_gc_max_age=7d",
+            "--experimental_disk_cache_gc_idle_delay=30s",
+        ]))
+        .unwrap();
+        assert_eq!(o.disk_cache_gc_max_size, 10 * 1024 * 1024 * 1024);
+        assert_eq!(
+            o.disk_cache_gc_max_age,
+            Some(Duration::from_secs(7 * 86_400))
+        );
+        assert_eq!(o.disk_cache_gc_idle_delay, Duration::from_secs(30));
+        assert!(o.disk_cache_gc_policy().is_enabled());
+
+        // Zero max_age / max_size disable the respective criterion; zero idle_delay is valid.
+        let o_zero = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_disk_cache_gc_max_size=0",
+            "--experimental_disk_cache_gc_max_age=0",
+            "--experimental_disk_cache_gc_idle_delay=0",
+        ]))
+        .unwrap();
+        assert_eq!(o_zero.disk_cache_gc_max_size, 0);
+        assert_eq!(o_zero.disk_cache_gc_max_age, None);
+        assert_eq!(o_zero.disk_cache_gc_idle_delay, Duration::ZERO);
+        assert!(!o_zero.disk_cache_gc_policy().is_enabled());
+
+        // Invalid values produce Bazel-style parse errors.
+        let err = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_disk_cache_gc_max_size=1.5G",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("Invalid size: 1.5G"), "{err}");
+        assert!(RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_disk_cache_gc_max_age=60",
+        ]))
+        .is_err());
+        assert!(RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_disk_cache_gc_idle_delay=bad",
+        ]))
+        .is_err());
     }
 }
 
