@@ -9,4 +9,5 @@ zel-proto = { workspace = true }
 zel-util = { workspace = true }
 zel-remote = { workspace = true }
 zel-vfs = { workspace = true }
+ruzstd = { workspace = true }
 

@@ -12,20 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Byte transports for HTTP/2 and HTTP/1.1: plaintext TCP, TLS / mTLS (`grpcs://`, `https://`,
-//! `--tls_certificate`, `--tls_client_certificate`, `--tls_client_key`,
-//! `--tls_authority_override`), Unix domain sockets (`unix:...`), and an in-memory duplex pipe
-//! (used by in-process fake servers).
+//! Byte transports for HTTP/2 and HTTP/1.1: plaintext TCP, native in-process TLS / mTLS via
+//! `rustls` (`grpcs://`, `https://`, `--tls_certificate`, `--tls_client_certificate`,
+//! `--tls_client_key`, `--tls_authority_override`), Unix domain sockets (`unix:...`), and an
+//! in-memory duplex pipe (used by in-process fake servers).
 
 use std::collections::VecDeque;
-use std::ffi::OsString;
-use std::io::{self, BufRead, Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore};
 
 /// A connected byte stream split into halves plus a shutdown hook.
 pub struct Transport {
@@ -51,6 +53,14 @@ pub trait Connector: Send + Sync {
     }
     /// Value used for the HTTP/2 `:authority` pseudo-header (or HTTP/1.1 `Host`).
     fn authority(&self) -> String;
+}
+
+/// Shared pure-Rust `rustls` crypto provider.
+pub fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    static PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+    PROVIDER
+        .get_or_init(|| Arc::new(rustls_rustcrypto::provider()))
+        .clone()
 }
 
 fn effective_dial_timeout(configured: Duration, caller: Duration) -> Duration {
@@ -232,9 +242,10 @@ impl TlsConfig {
     }
 }
 
-/// TLS / mTLS transport backed by system `openssl s_client` with strict certificate verification,
-/// SNI, hostname/IP verification, optional custom CA bundle isolation, mTLS client cert/key, and
-/// ALPN (`h2` for gRPC, HTTP/1.1 when unset).
+/// Native in-process TLS / mTLS transport backed by `rustls` with strict certificate verification,
+/// SNI, hostname/IP SAN verification, optional custom CA bundle isolation, system root certificates
+/// with `webpki-roots` fallback, mTLS client cert/key, ALPN (`h2` for gRPC, HTTP/1.1 when unset),
+/// and optional Unix domain socket proxy tunneling.
 pub struct TlsConnector {
     pub host: String,
     pub port: u16,
@@ -245,448 +256,71 @@ pub struct TlsConnector {
     pub unix_proxy: Option<String>,
 }
 
-/// Detected capabilities of an `openssl` CLI binary's `s_client` subcommand.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct OpenSslCapabilities {
-    version: String,
-    verify_hostname: bool,
-    verify_ip: bool,
-    unix_socket: bool,
-    verify_return_error: bool,
-    servername: bool,
-    alpn: bool,
-    quiet: bool,
-    brief: bool,
-    no_capath: bool,
-    no_castore: bool,
-}
-
-impl OpenSslCapabilities {
-    fn supports_strict_tls(&self) -> bool {
-        self.verify_hostname && self.verify_ip && self.verify_return_error
-    }
-
-    fn missing_strict_flags(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if !self.verify_hostname {
-            missing.push("-verify_hostname");
-        }
-        if !self.verify_ip {
-            missing.push("-verify_ip");
-        }
-        if !self.verify_return_error {
-            missing.push("-verify_return_error");
-        }
-        missing
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct OpenSslBinary {
-    path: PathBuf,
-    caps: OpenSslCapabilities,
-}
-
-fn help_has_option(help_text: &str, opt: &str) -> bool {
-    for line in help_text.lines() {
-        let Some(first) = line.split_whitespace().next() else {
-            continue;
-        };
-        let token = first
-            .trim_start_matches('[')
-            .trim_end_matches(&[']', ',', ';'][..]);
-        if token == opt {
-            return true;
-        }
-    }
-    false
-}
-
-fn parse_s_client_capabilities(version_text: &str, help_text: &str) -> OpenSslCapabilities {
-    let version = version_text
-        .lines()
-        .map(str::trim)
-        .find(|l| !l.is_empty())
-        .unwrap_or("")
-        .to_string();
-    OpenSslCapabilities {
-        version,
-        verify_hostname: help_has_option(help_text, "-verify_hostname"),
-        verify_ip: help_has_option(help_text, "-verify_ip"),
-        unix_socket: help_has_option(help_text, "-unix"),
-        verify_return_error: help_has_option(help_text, "-verify_return_error"),
-        servername: help_has_option(help_text, "-servername"),
-        alpn: help_has_option(help_text, "-alpn"),
-        quiet: help_has_option(help_text, "-quiet"),
-        brief: help_has_option(help_text, "-brief"),
-        no_capath: help_has_option(help_text, "-no-CApath"),
-        no_castore: help_has_option(help_text, "-no-CAstore"),
-    }
-}
-
-fn default_openssl_candidates() -> Vec<PathBuf> {
-    let mut candidates = vec![PathBuf::from("openssl")];
+enum RawStream {
+    Tcp(TcpStream),
     #[cfg(unix)]
-    {
-        for p in [
-            "/opt/homebrew/opt/openssl@3/bin/openssl",
-            "/opt/homebrew/opt/openssl/bin/openssl",
-            "/opt/homebrew/opt/openssl@1.1/bin/openssl",
-            "/opt/homebrew/bin/openssl",
-            "/usr/local/opt/openssl@3/bin/openssl",
-            "/usr/local/opt/openssl/bin/openssl",
-            "/usr/local/opt/openssl@1.1/bin/openssl",
-            "/usr/local/bin/openssl",
-            "/opt/local/bin/openssl",
-            "/usr/bin/openssl",
-        ] {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    #[cfg(windows)]
-    {
-        for p in [
-            r"C:\Program Files\OpenSSL-Win64\bin\openssl.exe",
-            r"C:\Program Files\OpenSSL\bin\openssl.exe",
-            r"C:\Program Files\Git\mingw64\bin\openssl.exe",
-            r"C:\Program Files\Git\usr\bin\openssl.exe",
-        ] {
-            candidates.push(PathBuf::from(p));
-        }
-    }
-    candidates
+    Unix(std::os::unix::net::UnixStream),
 }
 
-fn run_probe_cmd(path: &Path, args: &[&str], timeout: Duration) -> Option<(ExitStatus, String)> {
-    let mut child = Command::new(path)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let mut stderr = child.stderr.take()?;
-    let out_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf);
-        buf
-    });
-    let err_t = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr.read_to_end(&mut buf);
-        buf
-    });
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_t.join();
-                    let _ = err_t.join();
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_t.join();
-                let _ = err_t.join();
-                return None;
-            }
-        }
-    };
-    let out_bytes = out_t.join().unwrap_or_default();
-    let err_bytes = err_t.join().unwrap_or_default();
-    let mut text = String::from_utf8_lossy(&out_bytes).into_owned();
-    if !err_bytes.is_empty() {
-        if !text.is_empty() && !text.ends_with('\n') {
-            text.push('\n');
-        }
-        text.push_str(&String::from_utf8_lossy(&err_bytes));
-    }
-    Some((status, text))
-}
-
-fn probe_openssl_binary(path: &Path) -> Option<OpenSslBinary> {
-    if path.is_absolute() && !path.is_file() {
-        return None;
-    }
-    let probe_timeout = Duration::from_secs(5);
-    let (version_status, version_text) = run_probe_cmd(path, &["version"], probe_timeout)?;
-    if !version_status.success() && version_text.trim().is_empty() {
-        return None;
-    }
-    // Note: LibreSSL and some OpenSSL versions exit non-zero for `s_client -help` while writing
-    // usage to stderr, so capture both stdout and stderr regardless of exit status.
-    let (_, help_text) = run_probe_cmd(path, &["s_client", "-help"], probe_timeout)?;
-    let caps = parse_s_client_capabilities(&version_text, &help_text);
-    Some(OpenSslBinary {
-        path: path.to_path_buf(),
-        caps,
-    })
-}
-
-fn select_openssl_with<F>(candidates: &[PathBuf], mut probe: F) -> Result<OpenSslBinary, String>
-where
-    F: FnMut(&Path) -> Option<OpenSslBinary>,
-{
-    let mut best_strict_without_unix: Option<OpenSslBinary> = None;
-    let mut first_unsupported: Option<OpenSslBinary> = None;
-
-    for cand in candidates {
-        let Some(bin) = probe(cand) else {
-            continue;
-        };
-        if bin.caps.supports_strict_tls() {
-            if cfg!(not(unix)) || bin.caps.unix_socket {
-                return Ok(bin);
-            }
-            if best_strict_without_unix.is_none() {
-                best_strict_without_unix = Some(bin);
-            }
-        } else if first_unsupported.is_none() {
-            first_unsupported = Some(bin);
+impl RawStream {
+    fn try_clone(&self) -> io::Result<Self> {
+        match self {
+            RawStream::Tcp(s) => Ok(RawStream::Tcp(s.try_clone()?)),
+            #[cfg(unix)]
+            RawStream::Unix(s) => Ok(RawStream::Unix(s.try_clone()?)),
         }
     }
 
-    if let Some(bin) = best_strict_without_unix {
-        return Ok(bin);
-    }
-
-    if let Some(bin) = first_unsupported {
-        let missing = bin.caps.missing_strict_flags().join("/");
-        let detected = if bin.caps.version.is_empty() {
-            bin.path.display().to_string()
-        } else {
-            format!("{} (at {})", bin.caps.version, bin.path.display())
-        };
-        return Err(format!(
-            "TLS requires OpenSSL 1.1+ or 3+ with s_client -verify_hostname/-verify_ip support, \
-             but only found {detected}, which does not support {missing}. \
-             Install OpenSSL 3 (e.g. `brew install openssl@3` on macOS) and ensure it is installed or on PATH."
-        ));
-    }
-
-    Err(
-        "failed to find an openssl binary for TLS connection; install OpenSSL 1.1+ or 3+ \
-         (e.g. `brew install openssl@3` on macOS) and ensure it is on PATH"
-            .to_string(),
-    )
-}
-
-fn resolve_default_openssl() -> Result<&'static OpenSslBinary, String> {
-    static OPENSSL_BIN: OnceLock<Result<OpenSslBinary, String>> = OnceLock::new();
-    match OPENSSL_BIN
-        .get_or_init(|| select_openssl_with(&default_openssl_candidates(), probe_openssl_binary))
-    {
-        Ok(bin) => Ok(bin),
-        Err(msg) => Err(msg.clone()),
-    }
-}
-
-const MAX_CAPTURED_STDERR_LINES: usize = 64;
-
-#[derive(Default)]
-struct StderrState {
-    established: bool,
-    eof: bool,
-    pre_lines: Vec<String>,
-    post_error_lines: Vec<String>,
-}
-
-fn is_brief_info_line(line: &str) -> bool {
-    let t = line.trim();
-    t == "CONNECTION ESTABLISHED"
-        || t == "Can't use SSL_get_servername"
-        || t.starts_with("Protocol version:")
-        || t.starts_with("Ciphersuite:")
-        || t.starts_with("Peer certificate:")
-        || t.starts_with("Hash used:")
-        || t.starts_with("Signature type:")
-        || t.starts_with("Verification: OK")
-        || t.starts_with("Verified peername:")
-        || t.starts_with("Server Temp Key:")
-        || t.starts_with("Supported Elliptic Curve Point Formats:")
-        || t.starts_with("Negotiated protocol:")
-        || t.starts_with("ALPN protocol:")
-        || t.starts_with("Reused,")
-        || t.starts_with("depth=")
-        || t.starts_with("verify return:1")
-}
-
-fn classify_tls_error_kind(detail: &str) -> io::ErrorKind {
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("connection refused") || lower.contains("actively refused") {
-        io::ErrorKind::ConnectionRefused
-    } else if lower.contains("timed out") || lower.contains("timeout") {
-        io::ErrorKind::TimedOut
-    } else if lower.contains("no such file or directory") {
-        io::ErrorKind::NotFound
-    } else if lower.contains("permission denied") {
-        io::ErrorKind::PermissionDenied
-    } else {
-        io::ErrorKind::Other
-    }
-}
-
-struct TlsProcState {
-    child: Mutex<Child>,
-    stderr: Arc<(Mutex<StderrState>, Condvar)>,
-    killed: AtomicBool,
-}
-
-impl TlsProcState {
-    fn wait_exit_bounded(&self, max_wait: Duration) -> Option<ExitStatus> {
-        let deadline = Instant::now() + max_wait;
-        loop {
-            if let Ok(mut child) = self.child.lock() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    return Some(status);
-                }
-            }
-            if Instant::now() >= deadline {
-                return None;
-            }
-            std::thread::sleep(Duration::from_millis(2));
+    fn set_read_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.set_read_timeout(dur),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.set_read_timeout(dur),
         }
     }
 
-    fn format_stderr_for_status(&self, status: ExitStatus) -> String {
-        let (lock, _) = &*self.stderr;
-        let st = lock.lock().unwrap();
-        let msg = if !st.established && !st.pre_lines.is_empty() {
-            st.pre_lines.join("\n")
-        } else if !st.post_error_lines.is_empty() {
-            st.post_error_lines.join("\n")
-        } else if !st.pre_lines.is_empty() {
-            st.pre_lines.join("\n")
-        } else {
-            String::new()
-        };
-        if !msg.is_empty() {
-            msg
-        } else {
-            format!("TLS handshake/connection failed ({status})")
+    fn set_write_timeout(&self, dur: Option<Duration>) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.set_write_timeout(dur),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.set_write_timeout(dur),
         }
     }
 
-    fn wait_error_detail(&self, max_wait: Duration) -> Option<String> {
-        if self.killed.load(Ordering::SeqCst) {
-            return None;
-        }
-        let deadline = Instant::now() + max_wait;
-        {
-            let (lock, cv) = &*self.stderr;
-            let mut st = lock.lock().unwrap();
-            while !st.eof {
-                if self.killed.load(Ordering::SeqCst) {
-                    return None;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                let (next_st, _) = cv.wait_timeout(st, deadline - now).unwrap();
-                st = next_st;
-            }
-        }
-        if self.killed.load(Ordering::SeqCst) {
-            return None;
-        }
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        let status = self.wait_exit_bounded(remaining)?;
-        if status.success() {
-            return None;
-        }
-        Some(self.format_stderr_for_status(status))
-    }
-
-    fn kill(&self) {
-        self.killed.store(true, Ordering::SeqCst);
-        {
-            let (lock, cv) = &*self.stderr;
-            let _g = lock.lock();
-            cv.notify_all();
-        }
-        if let Ok(mut child) = self.child.lock() {
-            let _ = child.kill();
-            let _ = child.wait();
+    fn shutdown(&self, how: Shutdown) -> io::Result<()> {
+        match self {
+            RawStream::Tcp(s) => s.shutdown(how),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.shutdown(how),
         }
     }
 }
 
-impl Drop for TlsProcState {
-    fn drop(&mut self) {
-        self.kill();
-    }
-}
-
-struct TlsReader {
-    stdout: ChildStdout,
-    state: Arc<TlsProcState>,
-}
-
-impl Read for TlsReader {
+impl Read for RawStream {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-        match self.stdout.read(buf) {
-            Ok(0) => {
-                if let Some(detail) = self.state.wait_error_detail(Duration::from_millis(200)) {
-                    return Err(io::Error::new(classify_tls_error_kind(&detail), detail));
-                }
-                Ok(0)
-            }
-            Ok(n) => Ok(n),
-            Err(e) => {
-                if let Some(detail) = self.state.wait_error_detail(Duration::from_millis(100)) {
-                    return Err(io::Error::new(e.kind(), detail));
-                }
-                Err(e)
-            }
+        match self {
+            RawStream::Tcp(s) => s.read(buf),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.read(buf),
         }
     }
 }
 
-struct TlsWriter {
-    stdin: Option<ChildStdin>,
-    state: Arc<TlsProcState>,
-}
-
-impl Write for TlsWriter {
+impl Write for RawStream {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let Some(stdin) = self.stdin.as_mut() else {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "TLS stream closed",
-            ));
-        };
-        match stdin.write(buf) {
-            Ok(n) => Ok(n),
-            Err(e) => {
-                if let Some(detail) = self.state.wait_error_detail(Duration::from_millis(100)) {
-                    return Err(io::Error::new(e.kind(), detail));
-                }
-                Err(e)
-            }
+        match self {
+            RawStream::Tcp(s) => s.write(buf),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.write(buf),
         }
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        if let Some(stdin) = self.stdin.as_mut() {
-            stdin.flush()
-        } else {
-            Ok(())
+        match self {
+            RawStream::Tcp(s) => s.flush(),
+            #[cfg(unix)]
+            RawStream::Unix(s) => s.flush(),
         }
-    }
-}
-
-impl Drop for TlsWriter {
-    fn drop(&mut self) {
-        self.stdin.take();
     }
 }
 
@@ -702,16 +336,6 @@ fn strip_port_from_authority(auth: &str) -> &str {
     }
 }
 
-fn format_openssl_connect_target(host: &str, port: u16) -> (&str, String) {
-    let lookup_host = strip_ipv6_brackets(host);
-    let target = if lookup_host.contains(':') {
-        format!("[{lookup_host}]:{port}")
-    } else {
-        format!("{lookup_host}:{port}")
-    };
-    (lookup_host, target)
-}
-
 fn resolve_verify_peer<'a>(host: &'a str, authority_override: Option<&'a str>) -> &'a str {
     authority_override
         .filter(|s| !s.is_empty())
@@ -720,334 +344,483 @@ fn resolve_verify_peer<'a>(host: &'a str, authority_override: Option<&'a str>) -
         .unwrap_or_else(|| strip_ipv6_brackets(host))
 }
 
-fn build_s_client_args(
-    connector: &TlsConnector,
-    openssl: &OpenSslBinary,
-    connect_target: Option<&str>,
-) -> io::Result<(Vec<OsString>, bool)> {
-    let caps = &openssl.caps;
-    let bin_desc = if caps.version.is_empty() {
-        openssl.path.display().to_string()
-    } else {
-        format!("{} ({})", caps.version, openssl.path.display())
-    };
-    if !caps.verify_return_error {
+fn read_pem_certs(path: &Path, label: &str) -> io::Result<Vec<CertificateDer<'static>>> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read {label} '{}': {e}", path.display()),
+        )
+    })?;
+    let mut certs = Vec::new();
+    for item in CertificateDer::pem_slice_iter(&bytes) {
+        let cert = item.map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid PEM in {label} '{}': {e}", path.display()),
+            )
+        })?;
+        certs.push(cert);
+    }
+    if certs.is_empty() {
         return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            format!(
-                "TLS requires OpenSSL 1.1+ or 3+ with s_client -verify_return_error support, \
-                 but {bin_desc} does not support -verify_return_error"
-            ),
+            io::ErrorKind::InvalidData,
+            format!("no certificates found in {label} '{}'", path.display()),
         ));
     }
+    Ok(certs)
+}
 
-    let mut args = vec![OsString::from("s_client")];
-    if caps.quiet {
-        args.push(OsString::from("-quiet"));
-    }
-    let use_brief = caps.brief;
-    if use_brief {
-        args.push(OsString::from("-brief"));
-    }
-    args.push(OsString::from("-verify_return_error"));
+fn read_pem_private_key(path: &Path) -> io::Result<PrivateKeyDer<'static>> {
+    let bytes = std::fs::read(path).map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("failed to read TLS client key '{}': {e}", path.display()),
+        )
+    })?;
+    PrivateKeyDer::from_pem_slice(&bytes).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid PEM in TLS client key '{}': {e}", path.display()),
+        )
+    })
+}
 
-    if let Some(unix_path) = &connector.unix_proxy {
-        if !caps.unix_socket {
+fn build_root_cert_store(ca_certificate: Option<&Path>) -> io::Result<RootCertStore> {
+    let mut roots = RootCertStore::empty();
+    if let Some(ca_path) = ca_certificate {
+        // Isolate trust store strictly to the configured `--tls_certificate` bundle.
+        let certs = read_pem_certs(ca_path, "TLS CA certificate")?;
+        let mut added = 0usize;
+        let mut last_err = None;
+        for cert in certs {
+            match roots.add(cert) {
+                Ok(()) => added += 1,
+                Err(e) => last_err = Some(e),
+            }
+        }
+        if added == 0 {
+            let detail = last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "no valid root certificates".to_string());
             return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
+                io::ErrorKind::InvalidData,
                 format!(
-                    "TLS over a Unix socket proxy requires an openssl binary with s_client -unix \
-                     support, but {bin_desc} does not support -unix"
+                    "failed to load TLS CA certificate '{}': {detail}",
+                    ca_path.display()
                 ),
             ));
         }
-        args.push(OsString::from("-unix"));
-        args.push(OsString::from(unix_path));
-    } else if let Some(target) = connect_target {
-        args.push(OsString::from("-connect"));
-        args.push(OsString::from(target));
+        return Ok(roots);
     }
 
-    let verify_peer =
-        resolve_verify_peer(&connector.host, connector.tls.authority_override.as_deref());
-    if let Ok(ip) = verify_peer.parse::<IpAddr>() {
-        if !caps.verify_ip {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "TLS IP verification requires OpenSSL 1.1+ or 3+ with s_client -verify_ip \
-                     support, but {bin_desc} does not support -verify_ip"
-                ),
-            ));
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    }
+    Ok(roots)
+}
+
+fn build_client_config(tls: &TlsConfig, alpn: Option<&str>) -> io::Result<Arc<ClientConfig>> {
+    let roots = build_root_cert_store(tls.ca_certificate.as_deref())?;
+    let builder = ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS config error: {e}")))?
+        .with_root_certificates(roots);
+
+    let mut cfg = match (&tls.client_certificate, &tls.client_key) {
+        (Some(cert_path), Some(key_path)) => {
+            let chain = read_pem_certs(cert_path, "TLS client certificate")?;
+            let key = read_pem_private_key(key_path)?;
+            builder.with_client_auth_cert(chain, key).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("TLS client certificate/key error: {e}"),
+                )
+            })?
         }
-        args.push(OsString::from("-verify_ip"));
-        args.push(OsString::from(ip.to_string()));
-    } else {
-        if !caps.verify_hostname {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "TLS hostname verification requires OpenSSL 1.1+ or 3+ with s_client \
-                     -verify_hostname support, but {bin_desc} does not support -verify_hostname"
-                ),
-            ));
-        }
-        if caps.servername {
-            args.push(OsString::from("-servername"));
-            args.push(OsString::from(verify_peer));
-        }
-        args.push(OsString::from("-verify_hostname"));
-        args.push(OsString::from(verify_peer));
+        _ => builder.with_no_client_auth(),
+    };
+
+    if let Some(alpn_str) = alpn {
+        cfg.alpn_protocols = alpn_str
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.as_bytes().to_vec())
+            .collect();
     }
 
-    if let Some(alpn) = &connector.alpn {
-        if !caps.alpn {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                format!(
-                    "TLS ALPN negotiation ({alpn}) requires an openssl binary with s_client -alpn \
-                     support, but {bin_desc} does not support -alpn"
-                ),
-            ));
+    Ok(Arc::new(cfg))
+}
+
+fn tls_error_to_io(err: rustls::Error) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("TLS verification/handshake error: {err}"),
+    )
+}
+
+fn drain_tls_writes(conn: &mut ClientConnection, out: &mut Vec<u8>) -> io::Result<()> {
+    while conn.wants_write() {
+        conn.write_tls(out)?;
+    }
+    Ok(())
+}
+
+/// Full-duplex TLS reader sharing `ClientConnection` without ever holding locks during blocking
+/// socket I/O. Lock hierarchy invariant: ALWAYS acquire `write_sock` before `conn`, NEVER hold
+/// either lock across blocking socket reads or writes.
+struct TlsReader {
+    read_sock: RawStream,
+    conn: Arc<Mutex<ClientConnection>>,
+    write_sock: Arc<Mutex<RawStream>>,
+    pending_tls_write: Arc<AtomicBool>,
+    raw_buf: Vec<u8>,
+    raw_pos: usize,
+    raw_len: usize,
+}
+
+/// Drains any buffered TLS ciphertext queued in `conn` (including control records generated by
+/// `TlsReader` such as TLS 1.3 `KeyUpdate` responses) onto `ws`, then releases `ws` using a
+/// lock-free handoff check so a concurrent `TlsReader::try_flush_pending` whose `try_lock()`
+/// raced with `drop(ws)` can never leave records unsent.
+fn flush_pending_tls_and_release<'a>(
+    conn: &Mutex<ClientConnection>,
+    write_sock: &'a Mutex<RawStream>,
+    mut ws: std::sync::MutexGuard<'a, RawStream>,
+    pending_tls_write: &AtomicBool,
+    flush_sock: bool,
+) -> io::Result<()> {
+    loop {
+        while pending_tls_write.swap(false, Ordering::SeqCst) {
+            let mut extra = Vec::new();
+            {
+                let mut c = conn.lock().unwrap();
+                drain_tls_writes(&mut c, &mut extra)?;
+            }
+            if !extra.is_empty() {
+                ws.write_all(&extra)?;
+            }
         }
-        args.push(OsString::from("-alpn"));
-        args.push(OsString::from(alpn));
+        if flush_sock {
+            ws.flush()?;
+        }
+        drop(ws);
+        if !pending_tls_write.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // A concurrent `TlsReader` set `pending_tls_write` before `drop(ws)` and may have failed
+        // `try_lock()`. Re-acquire non-blockingly; if another thread already holds `write_sock`,
+        // it will run this same drain-and-recheck protocol before releasing.
+        match write_sock.try_lock() {
+            Ok(next_ws) => ws = next_ws,
+            Err(_) => return Ok(()),
+        }
+    }
+}
+
+impl TlsReader {
+    fn try_flush_pending(&self) {
+        self.pending_tls_write.store(true, Ordering::SeqCst);
+        if let Ok(ws) = self.write_sock.try_lock() {
+            let _ = flush_pending_tls_and_release(
+                &self.conn,
+                &self.write_sock,
+                ws,
+                &self.pending_tls_write,
+                false,
+            );
+        }
+    }
+}
+
+impl Read for TlsReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let (read_res, wants_write) = {
+                let mut c = self.conn.lock().unwrap();
+                let r = c.reader().read(out);
+                let ww = c.wants_write();
+                (r, ww)
+            };
+            if wants_write {
+                self.try_flush_pending();
+            }
+            match read_res {
+                Ok(n) => return Ok(n),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) => return Err(e),
+            }
+
+            if self.raw_pos < self.raw_len {
+                let (proc_res, wants_write, made_progress) = {
+                    let mut c = self.conn.lock().unwrap();
+                    let mut slice = &self.raw_buf[self.raw_pos..self.raw_len];
+                    let fed = c.read_tls(&mut slice)?;
+                    self.raw_pos += fed;
+                    let pr = c.process_new_packets();
+                    let ww = c.wants_write();
+                    let progressed =
+                        fed > 0 || pr.as_ref().is_ok_and(|s| s.plaintext_bytes_to_read() > 0);
+                    (pr, ww, progressed)
+                };
+                if wants_write {
+                    self.try_flush_pending();
+                }
+                proc_res.map_err(tls_error_to_io)?;
+                if !made_progress {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "TLS deframer made no progress",
+                    ));
+                }
+                continue;
+            }
+
+            let n = match self.read_sock.read(&mut self.raw_buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                let mut c = self.conn.lock().unwrap();
+                match c.reader().read(out) {
+                    Ok(k) => return Ok(k),
+                    // Many HTTP/1.1 servers and proxies close TCP on `Connection: close` without
+                    // sending a TLS `close_notify` alert; treat EOF after all decrypted bytes are
+                    // drained as clean EOF (`Ok(0)`) so `read_to_end` preserves complete bodies
+                    // (framing/digest validation catches genuine truncations at upper layers).
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(0),
+                    Err(e) => return Err(e),
+                }
+            }
+            self.raw_pos = 0;
+            self.raw_len = n;
+        }
+    }
+}
+
+/// Full-duplex TLS writer. Encrypts plaintext into a temporary buffer under `conn`, releases
+/// `conn`, and writes ciphertext to `write_sock` so concurrent `TlsReader` never blocks on socket
+/// writes.
+struct TlsWriter {
+    conn: Arc<Mutex<ClientConnection>>,
+    write_sock: Arc<Mutex<RawStream>>,
+    pending_tls_write: Arc<AtomicBool>,
+}
+
+impl Write for TlsWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut ws = self.write_sock.lock().unwrap();
+        let mut encrypted = Vec::new();
+        let n = {
+            let mut c = self.conn.lock().unwrap();
+            self.pending_tls_write.store(false, Ordering::SeqCst);
+            drain_tls_writes(&mut c, &mut encrypted)?;
+            let n = c.writer().write(buf)?;
+            drain_tls_writes(&mut c, &mut encrypted)?;
+            n
+        };
+        if !encrypted.is_empty() {
+            ws.write_all(&encrypted)?;
+        }
+        flush_pending_tls_and_release(
+            &self.conn,
+            &self.write_sock,
+            ws,
+            &self.pending_tls_write,
+            false,
+        )?;
+        Ok(n)
     }
 
-    if let Some(ca) = &connector.tls.ca_certificate {
-        args.push(OsString::from("-CAfile"));
-        args.push(ca.as_os_str().to_os_string());
-        if caps.no_capath {
-            args.push(OsString::from("-no-CApath"));
+    fn flush(&mut self) -> io::Result<()> {
+        let mut ws = self.write_sock.lock().unwrap();
+        let mut encrypted = Vec::new();
+        {
+            let mut c = self.conn.lock().unwrap();
+            self.pending_tls_write.store(false, Ordering::SeqCst);
+            c.writer().flush()?;
+            drain_tls_writes(&mut c, &mut encrypted)?;
         }
-        if caps.no_castore {
-            args.push(OsString::from("-no-CAstore"));
+        if !encrypted.is_empty() {
+            ws.write_all(&encrypted)?;
         }
+        flush_pending_tls_and_release(
+            &self.conn,
+            &self.write_sock,
+            ws,
+            &self.pending_tls_write,
+            true,
+        )
     }
-
-    if let (Some(cert), Some(key)) = (&connector.tls.client_certificate, &connector.tls.client_key)
-    {
-        args.push(OsString::from("-cert"));
-        args.push(cert.as_os_str().to_os_string());
-        args.push(OsString::from("-key"));
-        args.push(key.as_os_str().to_os_string());
-    }
-
-    Ok((args, use_brief))
 }
 
 impl TlsConnector {
-    fn connect_with_binary(
+    fn open_raw_stream(&self, dial_timeout: Duration) -> io::Result<RawStream> {
+        if let Some(unix_path) = &self.unix_proxy {
+            #[cfg(unix)]
+            {
+                let s = std::os::unix::net::UnixStream::connect(unix_path)?;
+                return Ok(RawStream::Unix(s));
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = unix_path;
+                return Err(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "TLS over Unix socket proxy is only supported on Unix platforms",
+                ));
+            }
+        }
+
+        let lookup_host = strip_ipv6_brackets(&self.host);
+        let addrs: Vec<SocketAddr> = (lookup_host, self.port).to_socket_addrs()?.collect();
+        if addrs.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no addresses resolved",
+            ));
+        }
+
+        let per_addr_timeout = (!dial_timeout.is_zero()).then_some(dial_timeout);
+        let mut last = io::Error::new(io::ErrorKind::NotFound, "no addresses resolved");
+        for addr in addrs {
+            let attempt = match per_addr_timeout {
+                Some(dur) => TcpStream::connect_timeout(&addr, dur),
+                None => TcpStream::connect(addr),
+            };
+            match attempt {
+                Ok(s) => {
+                    let _ = s.set_nodelay(true);
+                    return Ok(RawStream::Tcp(s));
+                }
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
+    fn connect_internal(
         &self,
-        timeout: Duration,
-        openssl: &OpenSslBinary,
+        dial_timeout: Duration,
+        io_timeout: Option<Duration>,
     ) -> io::Result<Transport> {
         self.tls
             .validate()
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
 
-        let deadline = (!timeout.is_zero()).then(|| Instant::now() + timeout);
-
-        let connect_target = if self.unix_proxy.is_some() {
-            None
-        } else {
-            // Ensure hostname resolves first so DNS failures surface immediately and cleanly,
-            // while passing the host to `openssl s_client` so OpenSSL can fall back across all
-            // resolved addresses on dual-stack hosts.
-            let (lookup_host, connect_target) =
-                format_openssl_connect_target(&self.host, self.port);
-            let mut addrs = (lookup_host, self.port).to_socket_addrs()?;
-            if addrs.next().is_none() {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "no addresses resolved",
-                ));
-            }
-            Some(connect_target)
-        };
-
-        let (args, use_brief) = build_s_client_args(self, openssl, connect_target.as_deref())?;
-
-        let mut cmd = Command::new(&openssl.path);
-        cmd.args(&args);
-        if let Some(ca) = &self.tls.ca_certificate {
-            // Isolate trust store to the explicitly configured `--tls_certificate` root bundle.
-            cmd.env("SSL_CERT_FILE", ca)
-                .env("SSL_CERT_DIR", "/var/empty");
-        }
-
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        let mut child = cmd.spawn().map_err(|e| {
+        let client_config = build_client_config(&self.tls, self.alpn.as_deref())?;
+        let verify_peer = resolve_verify_peer(&self.host, self.tls.authority_override.as_deref());
+        let server_name = ServerName::try_from(verify_peer.to_string()).map_err(|e| {
             io::Error::new(
-                e.kind(),
-                format!(
-                    "failed to invoke openssl ({}) for TLS connection: {e}",
-                    openssl.path.display()
-                ),
+                io::ErrorKind::InvalidInput,
+                format!("invalid TLS server name '{verify_peer}': {e}"),
             )
         })?;
 
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let stderr_pipe = child.stderr.take().unwrap();
-        let stderr_sync = Arc::new((Mutex::new(StderrState::default()), Condvar::new()));
-        let stderr_bg = stderr_sync.clone();
-        std::thread::spawn(move || {
-            let mut reader = io::BufReader::new(stderr_pipe);
-            let mut raw = Vec::new();
-            loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let line = String::from_utf8_lossy(&raw);
-                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
-                        let (lock, cv) = &*stderr_bg;
-                        let mut st = lock.lock().unwrap();
-                        if !st.established {
-                            if trimmed.contains("CONNECTION ESTABLISHED") {
-                                st.established = true;
-                                cv.notify_all();
-                            } else if !trimmed.is_empty()
-                                && st.pre_lines.len() < MAX_CAPTURED_STDERR_LINES
-                            {
-                                st.pre_lines.push(trimmed);
-                            }
-                        } else if !trimmed.is_empty()
-                            && !is_brief_info_line(&trimmed)
-                            && st.post_error_lines.len() < MAX_CAPTURED_STDERR_LINES
-                        {
-                            st.post_error_lines.push(trimmed);
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-            let (lock, cv) = &*stderr_bg;
-            let mut st = lock.lock().unwrap();
-            st.eof = true;
-            cv.notify_all();
-        });
+        let mut stream = self.open_raw_stream(dial_timeout)?;
+        // Start the TLS handshake deadline after `open_raw_stream` succeeds so that a blackholed
+        // earlier address in dual-stack fallback does not exhaust the handshake budget for a
+        // subsequent connected address.
+        let deadline = (!dial_timeout.is_zero()).then(|| Instant::now() + dial_timeout);
+        let mut conn =
+            ClientConnection::new(client_config, server_name).map_err(tls_error_to_io)?;
 
-        let state = Arc::new(TlsProcState {
-            child: Mutex::new(child),
-            stderr: stderr_sync.clone(),
-            killed: AtomicBool::new(false),
-        });
-
-        if use_brief {
-            let (lock, cv) = &*stderr_sync;
-            let mut st = lock.lock().unwrap();
-            loop {
-                if st.established || st.eof {
-                    break;
+        while conn.is_handshaking() {
+            if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TLS connection/handshake timed out after {dial_timeout:?}"),
+                    ));
                 }
-                if let Some(dl) = deadline {
-                    let now = Instant::now();
-                    if now >= dl {
-                        drop(st);
-                        state.kill();
-                        return Err(io::Error::new(
-                            io::ErrorKind::TimedOut,
-                            format!("TLS connection/handshake timed out after {timeout:?}"),
-                        ));
-                    }
-                    let (next_st, _) = cv.wait_timeout(st, dl - now).unwrap();
-                    st = next_st;
-                } else {
-                    st = cv.wait(st).unwrap();
-                }
+                let _ = stream.set_read_timeout(Some(remaining));
+                let _ = stream.set_write_timeout(Some(remaining));
             }
-            let established = st.established;
-            let pre_err = st.pre_lines.join("\n");
-            drop(st);
-
-            if !established {
-                let status = state.wait_exit_bounded(Duration::from_millis(250));
-                let detail = if !pre_err.is_empty() {
-                    pre_err
-                } else if let Some(s) = status {
-                    format!("TLS handshake/connection failed ({s})")
-                } else {
-                    "TLS handshake/connection failed (openssl exited before handshake completed)"
-                        .to_string()
-                };
-                state.kill();
-                return Err(io::Error::new(classify_tls_error_kind(&detail), detail));
-            }
-
-            // Catch immediate post-handshake exit (e.g. fatal alert right after establishment).
-            if let Ok(mut child) = state.child.lock() {
-                if let Ok(Some(status)) = child.try_wait() {
-                    drop(child);
-                    if !status.success() {
-                        let detail = state
-                            .wait_error_detail(Duration::from_millis(100))
-                            .unwrap_or_else(|| state.format_stderr_for_status(status));
-                        state.kill();
-                        return Err(io::Error::new(classify_tls_error_kind(&detail), detail));
-                    }
+            match conn.complete_io(&mut stream) {
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TLS connection/handshake timed out after {dial_timeout:?}"),
+                    ));
                 }
-            }
-        } else {
-            // Without `-brief`, bound a short early-exit check to surface immediate startup/CLI
-            // errors instead of returning silent EOF on the first read.
-            let probe_wait = deadline
-                .map(|dl| {
-                    dl.saturating_duration_since(Instant::now())
-                        .min(Duration::from_millis(50))
-                })
-                .unwrap_or(Duration::from_millis(50));
-            let probe_deadline = Instant::now() + probe_wait;
-            let (lock, cv) = &*stderr_sync;
-            let mut st = lock.lock().unwrap();
-            while !st.eof {
-                let now = Instant::now();
-                if now >= probe_deadline {
-                    break;
-                }
-                let (next_st, _) = cv.wait_timeout(st, probe_deadline - now).unwrap();
-                st = next_st;
-            }
-            let eof = st.eof;
-            drop(st);
-
-            let exited = if eof {
-                state.wait_exit_bounded(Duration::from_millis(250))
-            } else {
-                state
-                    .child
-                    .lock()
-                    .ok()
-                    .and_then(|mut c| c.try_wait().ok().flatten())
-            };
-            if let Some(status) = exited {
-                if !status.success() {
-                    let detail = state
-                        .wait_error_detail(Duration::from_millis(100))
-                        .unwrap_or_else(|| state.format_stderr_for_status(status));
-                    state.kill();
-                    return Err(io::Error::new(classify_tls_error_kind(&detail), detail));
-                }
+                Err(e) => return Err(e),
             }
         }
 
-        let shutdown_state = state.clone();
+        // Flush any remaining post-handshake TLS flight (e.g., TLS 1.3 client Finished).
+        while conn.wants_write() {
+            if let Some(dl) = deadline {
+                let remaining = dl.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TLS connection/handshake timed out after {dial_timeout:?}"),
+                    ));
+                }
+                let _ = stream.set_write_timeout(Some(remaining));
+            }
+            conn.write_tls(&mut stream)?;
+        }
 
+        // Clear handshake timeouts or apply caller-requested post-handshake socket timeouts.
+        let active_io_timeout = io_timeout.filter(|t| !t.is_zero());
+        let _ = stream.set_read_timeout(active_io_timeout);
+        let _ = stream.set_write_timeout(active_io_timeout);
+
+        let read_sock = stream.try_clone()?;
+        let write_sock = stream.try_clone()?;
+        let _ = read_sock.set_read_timeout(active_io_timeout);
+        let _ = write_sock.set_write_timeout(active_io_timeout);
+
+        let conn = Arc::new(Mutex::new(conn));
+        let write_sock = Arc::new(Mutex::new(write_sock));
+        let pending_tls_write = Arc::new(AtomicBool::new(false));
+
+        let shutdown_conn = conn.clone();
+        let shutdown_write_sock = write_sock.clone();
         Ok(Transport {
             reader: Box::new(TlsReader {
-                stdout,
-                state: state.clone(),
+                read_sock,
+                conn: conn.clone(),
+                write_sock: write_sock.clone(),
+                pending_tls_write: pending_tls_write.clone(),
+                raw_buf: vec![0u8; 16 * 1024],
+                raw_pos: 0,
+                raw_len: 0,
             }),
             writer: Box::new(TlsWriter {
-                stdin: Some(stdin),
-                state,
+                conn,
+                write_sock,
+                pending_tls_write,
             }),
             shutdown: Box::new(move || {
-                shutdown_state.kill();
+                if let Ok(mut ws) = shutdown_write_sock.try_lock() {
+                    let mut bye = Vec::new();
+                    if let Ok(mut c) = shutdown_conn.lock() {
+                        c.send_close_notify();
+                        let _ = drain_tls_writes(&mut c, &mut bye);
+                    }
+                    if !bye.is_empty() {
+                        let _ = ws.write_all(&bye);
+                    }
+                }
+                let _ = stream.shutdown(Shutdown::Both);
             }),
         })
     }
@@ -1055,18 +828,16 @@ impl TlsConnector {
 
 impl Connector for TlsConnector {
     fn connect(&self) -> io::Result<Transport> {
-        self.connect_with_timeout(self.connect_timeout)
+        self.connect_internal(self.connect_timeout, None)
     }
 
     fn connect_with_timeout(&self, timeout: Duration) -> io::Result<Transport> {
-        let openssl = resolve_default_openssl()
-            .map_err(|msg| io::Error::new(io::ErrorKind::Unsupported, msg))?;
-        self.connect_with_binary(timeout, openssl)
+        self.connect_internal(timeout, Some(timeout))
     }
 
     fn connect_with_dial_timeout(&self, timeout: Duration) -> io::Result<Transport> {
         let effective = effective_dial_timeout(self.connect_timeout, timeout);
-        self.connect_with_timeout(effective)
+        self.connect_internal(effective, None)
     }
 
     fn authority(&self) -> String {
@@ -1226,6 +997,270 @@ pub fn memory_pair() -> (Transport, Transport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::net::IpAddr;
+
+    // Static Ed25519 test keypairs (seed + corresponding 32-byte public key) so TLS unit tests
+    // run cleanly on every platform without external `openssl` CLI dependencies.
+    const CA_KEY_SEED: [u8; 32] = [
+        176, 229, 137, 180, 254, 244, 219, 30, 37, 9, 141, 60, 0, 215, 212, 19, 114, 62, 28, 146,
+        32, 36, 134, 210, 186, 121, 152, 212, 56, 68, 82, 32,
+    ];
+    const CA_KEY_PUB: [u8; 32] = [
+        25, 47, 122, 61, 198, 12, 70, 231, 116, 176, 179, 81, 152, 37, 186, 106, 68, 48, 210, 127,
+        8, 80, 53, 187, 219, 65, 7, 134, 31, 8, 45, 57,
+    ];
+    const UNTRUSTED_CA_KEY_SEED: [u8; 32] = [
+        175, 241, 70, 175, 250, 151, 127, 240, 35, 60, 165, 187, 80, 21, 142, 60, 226, 151, 32,
+        131, 146, 48, 24, 105, 48, 213, 196, 144, 133, 100, 239, 201,
+    ];
+    const UNTRUSTED_CA_KEY_PUB: [u8; 32] = [
+        225, 38, 10, 177, 88, 0, 135, 150, 68, 151, 110, 96, 241, 89, 82, 27, 250, 62, 65, 36, 174,
+        191, 237, 163, 159, 240, 194, 212, 107, 153, 59, 64,
+    ];
+    const SERVER_KEY_SEED: [u8; 32] = [
+        77, 176, 232, 241, 128, 211, 41, 39, 231, 173, 156, 62, 96, 242, 31, 154, 81, 245, 91, 160,
+        189, 217, 147, 149, 199, 211, 167, 233, 236, 174, 92, 122,
+    ];
+    const SERVER_KEY_PUB: [u8; 32] = [
+        202, 57, 5, 10, 189, 48, 15, 95, 219, 211, 156, 88, 97, 134, 5, 10, 241, 40, 30, 105, 190,
+        15, 118, 101, 67, 76, 134, 118, 110, 222, 251, 174,
+    ];
+    const CLIENT_KEY_SEED: [u8; 32] = [
+        223, 234, 50, 104, 152, 223, 199, 61, 59, 243, 197, 119, 42, 246, 209, 201, 229, 42, 148,
+        103, 55, 110, 172, 91, 149, 101, 98, 97, 146, 16, 8, 186,
+    ];
+    const CLIENT_KEY_PUB: [u8; 32] = [
+        234, 27, 228, 73, 210, 185, 45, 132, 22, 30, 254, 0, 169, 253, 50, 158, 127, 242, 208, 144,
+        49, 54, 196, 236, 190, 254, 6, 170, 186, 128, 254, 41,
+    ];
+
+    fn der_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        if body.len() < 0x80 {
+            out.push(body.len() as u8);
+        } else if body.len() <= 0xFF {
+            out.push(0x81);
+            out.push(body.len() as u8);
+        } else {
+            out.push(0x82);
+            out.push((body.len() >> 8) as u8);
+            out.push((body.len() & 0xFF) as u8);
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn der_seq(parts: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = Vec::new();
+        for p in parts {
+            body.extend_from_slice(p);
+        }
+        der_tlv(0x30, &body)
+    }
+
+    fn der_cn(cn: &str) -> Vec<u8> {
+        let oid_cn = vec![0x06, 0x03, 0x55, 0x04, 0x03];
+        let val = der_tlv(0x0C, cn.as_bytes());
+        let atv = der_seq(&[oid_cn, val]);
+        let rdn = der_tlv(0x31, &atv);
+        der_seq(&[rdn])
+    }
+
+    fn ed25519_pkcs8_der(seed: &[u8; 32]) -> Vec<u8> {
+        let mut der = vec![
+            0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x04, 0x22,
+            0x04, 0x20,
+        ];
+        der.extend_from_slice(seed);
+        der
+    }
+
+    fn ed25519_spki_der(pub_key: &[u8; 32]) -> Vec<u8> {
+        let mut der = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        der.extend_from_slice(pub_key);
+        der
+    }
+
+    fn to_pem(label: &str, der: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut b64 = String::with_capacity(der.len().div_ceil(3) * 4);
+        for chunk in der.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            b64.push(TABLE[((n >> 18) & 63) as usize] as char);
+            b64.push(TABLE[((n >> 12) & 63) as usize] as char);
+            b64.push(if chunk.len() > 1 {
+                TABLE[((n >> 6) & 63) as usize] as char
+            } else {
+                '='
+            });
+            b64.push(if chunk.len() > 2 {
+                TABLE[(n & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+        let mut pem = format!("-----BEGIN {label}-----\n");
+        for chunk in b64.as_bytes().chunks(64) {
+            pem.push_str(std::str::from_utf8(chunk).unwrap());
+            pem.push('\n');
+        }
+        pem.push_str(&format!("-----END {label}-----\n"));
+        pem
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_x509_cert(
+        serial: u8,
+        issuer_cn: &str,
+        issuer_seed: &[u8; 32],
+        subject_cn: &str,
+        subject_pub: &[u8; 32],
+        not_before_utc: &str,
+        not_after_utc: &str,
+        is_ca: bool,
+        dns_sans: &[&str],
+        ip_sans: &[IpAddr],
+        eku_server: bool,
+        eku_client: bool,
+    ) -> Vec<u8> {
+        let version = der_tlv(0xA0, &der_tlv(0x02, &[2])); // v3
+        let serial_der = der_tlv(0x02, &[serial]);
+        let alg_id = vec![0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70]; // Ed25519
+        let issuer = der_cn(issuer_cn);
+        let validity = der_seq(&[
+            der_tlv(0x17, not_before_utc.as_bytes()),
+            der_tlv(0x17, not_after_utc.as_bytes()),
+        ]);
+        let subject = der_cn(subject_cn);
+        let spki = ed25519_spki_der(subject_pub);
+
+        let mut exts = Vec::new();
+        // BasicConstraints (2.5.29.19), critical
+        let bc_val = if is_ca {
+            der_seq(&[der_tlv(0x01, &[0xFF])])
+        } else {
+            der_seq(&[])
+        };
+        exts.push(der_seq(&[
+            vec![0x06, 0x03, 0x55, 0x1D, 0x13],
+            der_tlv(0x01, &[0xFF]),
+            der_tlv(0x04, &bc_val),
+        ]));
+        // KeyUsage (2.5.29.15), critical
+        let ku_bits = if is_ca {
+            der_tlv(0x03, &[0x01, 0x06]) // keyCertSign | cRLSign
+        } else {
+            der_tlv(0x03, &[0x07, 0x80]) // digitalSignature
+        };
+        exts.push(der_seq(&[
+            vec![0x06, 0x03, 0x55, 0x1D, 0x0F],
+            der_tlv(0x01, &[0xFF]),
+            der_tlv(0x04, &ku_bits),
+        ]));
+        // SubjectAlternativeName (2.5.29.17)
+        if !dns_sans.is_empty() || !ip_sans.is_empty() {
+            let mut names = Vec::new();
+            for dns in dns_sans {
+                names.push(der_tlv(0x82, dns.as_bytes()));
+            }
+            for ip in ip_sans {
+                match ip {
+                    IpAddr::V4(v4) => names.push(der_tlv(0x87, &v4.octets())),
+                    IpAddr::V6(v6) => names.push(der_tlv(0x87, &v6.octets())),
+                }
+            }
+            let san_seq = der_seq(&names);
+            exts.push(der_seq(&[
+                vec![0x06, 0x03, 0x55, 0x1D, 0x11],
+                der_tlv(0x04, &san_seq),
+            ]));
+        }
+        // ExtendedKeyUsage (2.5.29.37)
+        if eku_server || eku_client {
+            let mut oids = Vec::new();
+            if eku_server {
+                oids.push(vec![
+                    0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01,
+                ]);
+            }
+            if eku_client {
+                oids.push(vec![
+                    0x06, 0x08, 0x2B, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02,
+                ]);
+            }
+            let eku_seq = der_seq(&oids);
+            exts.push(der_seq(&[
+                vec![0x06, 0x03, 0x55, 0x1D, 0x25],
+                der_tlv(0x04, &eku_seq),
+            ]));
+        }
+        let exts_der = der_tlv(0xA3, &der_seq(&exts));
+
+        let tbs = der_seq(&[
+            version,
+            serial_der,
+            alg_id.clone(),
+            issuer,
+            validity,
+            subject,
+            spki,
+            exts_der,
+        ]);
+
+        let provider = tls_crypto_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(ed25519_pkcs8_der(issuer_seed).into()))
+            .unwrap();
+        let signer = signing_key
+            .choose_scheme(&[rustls::SignatureScheme::ED25519])
+            .unwrap();
+        let sig = signer.sign(&tbs).unwrap();
+        let mut sig_bits = Vec::with_capacity(sig.len() + 1);
+        sig_bits.push(0x00);
+        sig_bits.extend_from_slice(&sig);
+
+        der_seq(&[tbs, alg_id, der_tlv(0x03, &sig_bits)])
+    }
+
+    fn build_server_config(
+        server_cert_der: Vec<u8>,
+        server_key_seed: &[u8; 32],
+        client_ca_der: Option<Vec<u8>>,
+        alpn: &[&[u8]],
+    ) -> Arc<rustls::ServerConfig> {
+        let provider = tls_crypto_provider();
+        let builder = rustls::ServerConfig::builder_with_provider(provider.clone())
+            .with_safe_default_protocol_versions()
+            .unwrap();
+        let builder = if let Some(ca_der) = client_ca_der {
+            let mut client_roots = RootCertStore::empty();
+            client_roots.add(CertificateDer::from(ca_der)).unwrap();
+            let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+                Arc::new(client_roots),
+                provider,
+            )
+            .build()
+            .unwrap();
+            builder.with_client_cert_verifier(verifier)
+        } else {
+            builder.with_no_client_auth()
+        };
+        let mut cfg = builder
+            .with_single_cert(
+                vec![CertificateDer::from(server_cert_der)],
+                PrivateKeyDer::Pkcs8(ed25519_pkcs8_der(server_key_seed).into()),
+            )
+            .unwrap();
+        cfg.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
+        Arc::new(cfg)
+    }
 
     #[test]
     fn memory_pair_moves_bytes_both_ways_and_closes() {
@@ -1261,9 +1296,6 @@ mod tests {
             }
         });
 
-        // 1) Simulate a blackholed first address (e.g. IPv6 SYN drop) whose connect attempt
-        //    consumes the entire `connect_timeout` budget: the second address (IPv4) must still
-        //    receive its own full `connect_timeout` and succeed.
         let blackhole_addr: SocketAddr = "[::1]:9".parse().unwrap();
         let per_addr_timeout = Duration::from_millis(40);
         let mut dialed = Vec::new();
@@ -1299,8 +1331,6 @@ mod tests {
         assert_eq!(&reply, b"pong");
         (tr.shutdown)();
 
-        // 2) Real `connect_addrs` falls back from an unreachable/closed first `SocketAddr` to a
-        //    live second `SocketAddr`.
         let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let closed_addr = closed_listener.local_addr().unwrap();
         drop(closed_listener);
@@ -1317,8 +1347,6 @@ mod tests {
         assert_eq!(&reply, b"pong");
         (tr2.shutdown)();
 
-        // 3) Dual-stack `localhost` resolution against an IPv4-only listener (`127.0.0.1:port`)
-        //    falls back across `[::1]` -> `127.0.0.1`.
         let conn = TcpConnector::new(
             "localhost".into(),
             live_addr.port(),
@@ -1349,25 +1377,13 @@ mod tests {
         let cert = dir.join("client.crt");
         std::fs::write(&cert, "dummy").unwrap();
         let half = TlsConfig {
-            client_certificate: Some(cert.clone()),
+            client_certificate: Some(cert),
             client_key: None,
             ..Default::default()
         };
         assert!(half.validate().unwrap_err().contains("together"));
         let _ = std::fs::remove_dir_all(&dir);
 
-        assert_eq!(
-            format_openssl_connect_target("example.com", 443),
-            ("example.com", "example.com:443".into())
-        );
-        assert_eq!(
-            format_openssl_connect_target("::1", 8443),
-            ("::1", "[::1]:8443".into())
-        );
-        assert_eq!(
-            format_openssl_connect_target("[::1]", 8443),
-            ("::1", "[::1]:8443".into())
-        );
         assert_eq!(resolve_verify_peer("[::1]", None), "::1");
         assert!(resolve_verify_peer("[::1]", None).parse::<IpAddr>().is_ok());
         assert_eq!(resolve_verify_peer("127.0.0.1", Some("[::1]:9443")), "::1");
@@ -1378,625 +1394,774 @@ mod tests {
     }
 
     #[test]
-    fn openssl_capability_parsing_and_candidate_selection() {
-        let openssl3_help = "\
-Usage: s_client [options] [host:port]
- -connect val               TCP/IP where to connect
- -unix val                  Connect over the specified Unix-domain socket
- -quiet                     No s_client output
- -brief                     Restrict output to brief summary
- -servername val            Set TLS extension servername (SNI)
- -alpn val                  Enable ALPN extension
- -verify_hostname val       expected peer hostname
- -verify_ip val             expected peer IP address
- -verify_return_error       Close connection on verification error
- -no-CApath                 Do not load default CA dir
- -no-CAstore                Do not load default CA store
-";
-        let caps3 = parse_s_client_capabilities("OpenSSL 3.2.1 30 Jan 2024", openssl3_help);
-        assert_eq!(caps3.version, "OpenSSL 3.2.1 30 Jan 2024");
-        assert!(caps3.supports_strict_tls());
-        assert!(caps3.unix_socket);
-        assert!(caps3.brief);
-        assert!(caps3.alpn);
-        assert!(caps3.no_capath && caps3.no_castore);
-
-        let libressl_help = "\
-usage: s_client args
- -connect host:port - who to connect to (note: unlike -verify_hostname in OpenSSL)
- -verify depth      - turn on peer certificate verification
- -verify_return_error - return verification errors
- -servername host   - Set TLS extension servername in ClientHello
- -alpn arg          - enable the ALPN extension
- -quiet             - No s_client output
-";
-        let caps_libre = parse_s_client_capabilities("LibreSSL 3.3.6", libressl_help);
-        assert_eq!(caps_libre.version, "LibreSSL 3.3.6");
-        assert!(!caps_libre.verify_hostname);
-        assert!(!caps_libre.verify_ip);
-        assert!(!caps_libre.unix_socket);
-        assert!(!caps_libre.brief);
-        assert!(!caps_libre.supports_strict_tls());
-        assert_eq!(
-            caps_libre.missing_strict_flags(),
-            vec!["-verify_hostname", "-verify_ip"]
-        );
-
-        let win_openssl_help = "\
-Usage: s_client [options]
- -connect val
- -quiet
- -brief
- -servername val
- -alpn val
- -verify_hostname val
- -verify_ip val
- -verify_return_error
-";
-        let caps_win = parse_s_client_capabilities("OpenSSL 3.1.4", win_openssl_help);
-        assert!(caps_win.supports_strict_tls());
-        assert!(!caps_win.unix_socket);
-
-        // Candidate selection skips LibreSSL and picks Homebrew OpenSSL 3.
-        let libre_path = PathBuf::from("/usr/bin/openssl");
-        let brew_path = PathBuf::from("/opt/homebrew/opt/openssl@3/bin/openssl");
-        let picked = select_openssl_with(&[libre_path.clone(), brew_path.clone()], |p| {
-            if p == libre_path {
-                Some(OpenSslBinary {
-                    path: p.to_path_buf(),
-                    caps: caps_libre.clone(),
-                })
-            } else if p == brew_path {
-                Some(OpenSslBinary {
-                    path: p.to_path_buf(),
-                    caps: caps3.clone(),
-                })
-            } else {
-                None
-            }
-        })
-        .unwrap();
-        assert_eq!(picked.path, brew_path);
-
-        // On Unix, prefer an OpenSSL binary with -unix support when a later candidate has it.
-        #[cfg(unix)]
-        {
-            let win_path = PathBuf::from("/custom/openssl-no-unix");
-            let picked_unix = select_openssl_with(&[win_path.clone(), brew_path.clone()], |p| {
-                if p == win_path {
-                    Some(OpenSslBinary {
-                        path: p.to_path_buf(),
-                        caps: caps_win.clone(),
-                    })
-                } else if p == brew_path {
-                    Some(OpenSslBinary {
-                        path: p.to_path_buf(),
-                        caps: caps3.clone(),
-                    })
-                } else {
-                    None
-                }
-            })
-            .unwrap();
-            assert_eq!(picked_unix.path, brew_path);
-        }
-
-        // Only LibreSSL found -> actionable error instead of silent downgrade.
-        let err = select_openssl_with(std::slice::from_ref(&libre_path), |p| {
-            Some(OpenSslBinary {
-                path: p.to_path_buf(),
-                caps: caps_libre.clone(),
-            })
-        })
-        .unwrap_err();
-        assert!(err.contains("LibreSSL 3.3.6"), "{err}");
-        assert!(err.contains("-verify_hostname/-verify_ip"), "{err}");
-        assert!(err.contains("brew install openssl@3"), "{err}");
-
-        // No openssl found -> actionable error.
-        let err_none =
-            select_openssl_with(std::slice::from_ref(&libre_path), |_| None).unwrap_err();
-        assert!(
-            err_none.contains("failed to find an openssl binary"),
-            "{err_none}"
-        );
-    }
-
-    #[test]
-    fn build_s_client_args_respects_capabilities_and_target_types() {
-        let full_bin = OpenSslBinary {
-            path: PathBuf::from("/opt/homebrew/opt/openssl@3/bin/openssl"),
-            caps: OpenSslCapabilities {
-                version: "OpenSSL 3.2.0".into(),
-                verify_hostname: true,
-                verify_ip: true,
-                unix_socket: true,
-                verify_return_error: true,
-                servername: true,
-                alpn: true,
-                quiet: true,
-                brief: true,
-                no_capath: true,
-                no_castore: true,
-            },
-        };
-
-        let host_conn = TlsConnector {
-            host: "remote.example.com".into(),
-            port: 443,
-            connect_timeout: Duration::from_secs(5),
-            alpn: Some("h2".into()),
-            tls: TlsConfig {
-                ca_certificate: Some(PathBuf::from("/tmp/ca.pem")),
-                client_certificate: Some(PathBuf::from("/tmp/cli.pem")),
-                client_key: Some(PathBuf::from("/tmp/cli.key")),
-                authority_override: None,
-            },
-            unix_proxy: None,
-        };
-        let (args, use_brief) =
-            build_s_client_args(&host_conn, &full_bin, Some("remote.example.com:443")).unwrap();
-        let has_arg = |a: &[OsString], s: &str| a.iter().any(|x| x == s);
-        assert!(use_brief);
-        assert!(has_arg(&args, "-quiet"));
-        assert!(has_arg(&args, "-brief"));
-        assert!(has_arg(&args, "-verify_return_error"));
-        assert!(has_arg(&args, "-servername"));
-        assert!(has_arg(&args, "-verify_hostname"));
-        assert!(!has_arg(&args, "-verify_ip"));
-        assert!(has_arg(&args, "-alpn"));
-        assert!(has_arg(&args, "-no-CApath"));
-        assert!(has_arg(&args, "-no-CAstore"));
-        assert!(has_arg(&args, "-cert"));
-        assert!(has_arg(&args, "-key"));
-
-        // IPv6 peer uses -verify_ip, never -servername / -verify_hostname.
-        let ip_conn = TlsConnector {
-            host: "[::1]".into(),
-            port: 8443,
-            connect_timeout: Duration::from_secs(5),
-            alpn: None,
-            tls: TlsConfig::default(),
-            unix_proxy: None,
-        };
-        let (ip_args, _) = build_s_client_args(&ip_conn, &full_bin, Some("[::1]:8443")).unwrap();
-        assert!(has_arg(&ip_args, "-verify_ip"));
-        assert!(has_arg(&ip_args, "::1"));
-        assert!(!has_arg(&ip_args, "-servername"));
-        assert!(!has_arg(&ip_args, "-verify_hostname"));
-
-        // Unix proxy uses -unix and fails clearly when openssl lacks -unix.
-        let unix_conn = TlsConnector {
-            host: "remote.example.com".into(),
-            port: 443,
-            connect_timeout: Duration::from_secs(5),
-            alpn: Some("h2".into()),
-            tls: TlsConfig::default(),
-            unix_proxy: Some("/tmp/proxy.sock".into()),
-        };
-        let (unix_args, _) = build_s_client_args(&unix_conn, &full_bin, None).unwrap();
-        assert!(has_arg(&unix_args, "-unix"));
-        assert!(has_arg(&unix_args, "/tmp/proxy.sock"));
-        assert!(!has_arg(&unix_args, "-connect"));
-
-        let mut no_unix_bin = full_bin.clone();
-        no_unix_bin.caps.unix_socket = false;
-        let unix_err = build_s_client_args(&unix_conn, &no_unix_bin, None).unwrap_err();
-        assert_eq!(unix_err.kind(), io::ErrorKind::Unsupported);
-        assert!(unix_err.to_string().contains("-unix"), "{unix_err}");
-
-        // LibreSSL missing -verify_hostname returns Unsupported without weakening verification.
-        let mut libre_bin = full_bin.clone();
-        libre_bin.caps.version = "LibreSSL 3.3.6".into();
-        libre_bin.caps.verify_hostname = false;
-        libre_bin.caps.verify_ip = false;
-        libre_bin.caps.brief = false;
-        let host_err = build_s_client_args(&host_conn, &libre_bin, Some("remote.example.com:443"))
-            .unwrap_err();
-        assert_eq!(host_err.kind(), io::ErrorKind::Unsupported);
-        assert!(
-            host_err.to_string().contains("-verify_hostname"),
-            "{host_err}"
-        );
-        let ip_err = build_s_client_args(&ip_conn, &libre_bin, Some("[::1]:8443")).unwrap_err();
-        assert_eq!(ip_err.kind(), io::ErrorKind::Unsupported);
-        assert!(ip_err.to_string().contains("-verify_ip"), "{ip_err}");
-    }
-
-    #[test]
     fn tls_connect_with_timeout_bounds_hanging_server() {
-        if resolve_default_openssl().is_err() {
-            return;
-        }
         let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(l) => l,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
             Err(e) => panic!("{e}"),
         };
         let port = listener.local_addr().unwrap().port();
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_srv = stop.clone();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
-        let accept_thread = std::thread::spawn(move || {
-            if let Ok((_conn, _)) = listener.accept() {
-                if !stop_srv.load(Ordering::SeqCst) {
-                    let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        let server = std::thread::spawn(move || {
+            let _accepted = listener.accept().ok();
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        });
+
+        let conn = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(10),
+            alpn: Some("h2".into()),
+            tls: TlsConfig::default(),
+            unix_proxy: None,
+        };
+        let start = Instant::now();
+        let err = match conn.connect_with_timeout(Duration::from_millis(250)) {
+            Ok(_) => panic!("expected handshake against hanging server to time out"),
+            Err(e) => e,
+        };
+        let elapsed = start.elapsed();
+        let _ = done_tx.send(());
+        let _ = server.join();
+
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err: {err}");
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("timed out"),
+            "unexpected error: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "handshake timeout took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn tls_native_mtls_alpn_hostname_untrusted_and_expired_verification() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+
+        let ca_der = make_x509_cert(
+            1,
+            "ZelTestCA",
+            &CA_KEY_SEED,
+            "ZelTestCA",
+            &CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let untrusted_ca_der = make_x509_cert(
+            2,
+            "ZelUntrustedCA",
+            &UNTRUSTED_CA_KEY_SEED,
+            "ZelUntrustedCA",
+            &UNTRUSTED_CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let srv_der = make_x509_cert(
+            3,
+            "ZelTestCA",
+            &CA_KEY_SEED,
+            "localhost",
+            &SERVER_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &["localhost", "override.zel.test"],
+            &["127.0.0.1".parse().unwrap()],
+            true,
+            false,
+        );
+        let cli_der = make_x509_cert(
+            4,
+            "ZelTestCA",
+            &CA_KEY_SEED,
+            "zel-client",
+            &CLIENT_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &[],
+            &[],
+            false,
+            true,
+        );
+
+        let dir = std::env::temp_dir().join(format!("zel-mtls-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_pem = dir.join("ca.pem");
+        let untrusted_ca_pem = dir.join("untrusted-ca.pem");
+        let cli_crt_pem = dir.join("client.pem");
+        let cli_key_pem = dir.join("client.key");
+        std::fs::write(&ca_pem, to_pem("CERTIFICATE", &ca_der)).unwrap();
+        std::fs::write(&untrusted_ca_pem, to_pem("CERTIFICATE", &untrusted_ca_der)).unwrap();
+        std::fs::write(&cli_crt_pem, to_pem("CERTIFICATE", &cli_der)).unwrap();
+        std::fs::write(
+            &cli_key_pem,
+            to_pem("PRIVATE KEY", &ed25519_pkcs8_der(&CLIENT_KEY_SEED)),
+        )
+        .unwrap();
+
+        let srv_cfg = build_server_config(srv_der, &SERVER_KEY_SEED, Some(ca_der), &[b"h2"]);
+        let server_thread = std::thread::spawn(move || {
+            // Serve 5 connections:
+            // 1) valid mTLS + authority_override + ALPN h2
+            // 2) valid mTLS + direct IP SAN (127.0.0.1)
+            // 3) wrong hostname (client aborts during handshake)
+            // 4) untrusted CA (client aborts during handshake)
+            // 5) missing client cert (server rejects mTLS)
+            for idx in 0..5 {
+                let (mut tcp, _) = listener.accept().unwrap();
+                let mut conn = rustls::ServerConnection::new(srv_cfg.clone()).unwrap();
+                if idx < 2 {
+                    {
+                        let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                        let mut buf = [0u8; 15];
+                        stream.read_exact(&mut buf).unwrap();
+                        assert_eq!(&buf, b"ping-over-mtls\n");
+                        assert_eq!(stream.conn.alpn_protocol(), Some(&b"h2"[..]));
+                        stream.write_all(b"pong-over-mtls\n").unwrap();
+                        stream.flush().unwrap();
+                    }
+                    conn.send_close_notify();
+                    let _ = conn.write_tls(&mut tcp);
+                } else {
+                    let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                    let mut sink = [0u8; 16];
+                    let _ = stream.read(&mut sink);
                 }
             }
         });
 
-        struct AcceptGuard {
-            port: u16,
-            stop: Arc<AtomicBool>,
-            done_tx: std::sync::mpsc::Sender<()>,
-            handle: Option<std::thread::JoinHandle<()>>,
-        }
-        impl Drop for AcceptGuard {
-            fn drop(&mut self) {
-                self.stop.store(true, Ordering::SeqCst);
-                let _ = self.done_tx.send(());
-                // Wake `listener.accept()` if `openssl` timed out or failed before TCP connect
-                // (e.g. slow process startup on Windows CI).
-                let _ = TcpStream::connect_timeout(
-                    &SocketAddr::from(([127, 0, 0, 1], self.port)),
-                    Duration::from_secs(1),
-                );
-                if let Some(h) = self.handle.take() {
-                    let _ = h.join();
-                }
-            }
-        }
-        let _guard = AcceptGuard {
-            port,
-            stop,
-            done_tx,
-            handle: Some(accept_thread),
-        };
-
-        let tls_conn = TlsConnector {
-            host: "127.0.0.1".into(),
-            port,
-            connect_timeout: Duration::from_secs(30),
-            alpn: Some("h2".into()),
-            tls: TlsConfig::default(),
-            unix_proxy: None,
-        };
-        let started = Instant::now();
-        let err = match tls_conn.connect_with_timeout(Duration::from_millis(500)) {
-            Ok(_) => panic!("expected TLS handshake against silent server to time out"),
-            Err(e) => e,
-        };
-        let elapsed = started.elapsed();
-
-        assert_eq!(err.kind(), io::ErrorKind::TimedOut, "err={err}");
-        assert!(
-            err.to_string().contains("timed out"),
-            "unexpected error: {err}"
-        );
-        assert!(
-            elapsed < Duration::from_secs(5),
-            "connect_with_timeout took too long: {elapsed:?}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tls_early_exit_and_candidate_probing_via_scripts() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = std::env::temp_dir().join(format!("zel-tls-fake-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let make_script = |name: &str, body: &str| -> PathBuf {
-            let p = dir.join(name);
-            std::fs::write(&p, body).unwrap();
-            let mut perms = std::fs::metadata(&p).unwrap().permissions();
-            perms.set_mode(0o755);
-            std::fs::set_permissions(&p, perms).unwrap();
-            p
-        };
-
-        // 1) Fake LibreSSL + fake OpenSSL 3 probing.
-        let fake_libressl = make_script(
-            "fake-libressl",
-            "#!/bin/sh\n\
-             if [ \"$1\" = \"version\" ]; then\n\
-               echo \"LibreSSL 3.3.6\"\n\
-               exit 0\n\
-             fi\n\
-             echo \"usage: s_client args\" >&2\n\
-             echo \" -connect host:port - target\" >&2\n\
-             echo \" -verify_return_error - fail on verify error\" >&2\n\
-             echo \" -servername host - SNI\" >&2\n\
-             echo \" -alpn arg - ALPN\" >&2\n\
-             echo \" -quiet - quiet\" >&2\n\
-             exit 1\n",
-        );
-        let fake_openssl3 = make_script(
-            "fake-openssl3",
-            "#!/bin/sh\n\
-             if [ \"$1\" = \"version\" ]; then\n\
-               echo \"OpenSSL 3.2.0 23 Nov 2023\"\n\
-               exit 0\n\
-             fi\n\
-             echo \"Usage: s_client [options]\" >&2\n\
-             echo \" -connect val\" >&2\n\
-             echo \" -unix val\" >&2\n\
-             echo \" -quiet\" >&2\n\
-             echo \" -brief\" >&2\n\
-             echo \" -servername val\" >&2\n\
-             echo \" -alpn val\" >&2\n\
-             echo \" -verify_hostname val\" >&2\n\
-             echo \" -verify_ip val\" >&2\n\
-             echo \" -verify_return_error\" >&2\n\
-             exit 0\n",
-        );
-
-        let selected = select_openssl_with(
-            &[fake_libressl.clone(), fake_openssl3.clone()],
-            probe_openssl_binary,
-        )
-        .unwrap();
-        assert_eq!(selected.path, fake_openssl3);
-        assert!(selected.caps.supports_strict_tls());
-        assert!(selected.caps.brief);
-
-        let only_libre_err =
-            select_openssl_with(std::slice::from_ref(&fake_libressl), probe_openssl_binary)
-                .unwrap_err();
-        assert!(
-            only_libre_err.contains("LibreSSL 3.3.6"),
-            "{only_libre_err}"
-        );
-        assert!(
-            only_libre_err.contains("-verify_hostname/-verify_ip"),
-            "{only_libre_err}"
-        );
-
-        // 2) Early failure on startup surfaces stderr synchronously for both brief and non-brief.
-        let failing_bin_path = make_script(
-            "fake-failing-openssl",
-            "#!/bin/sh\n\
-             echo \"s_client: unknown option -verify_hostname\" >&2\n\
-             exit 1\n",
-        );
-        let conn = TlsConnector {
-            host: "127.0.0.1".into(),
-            port: 443,
-            connect_timeout: Duration::from_secs(2),
-            alpn: Some("h2".into()),
-            tls: TlsConfig::default(),
-            unix_proxy: None,
-        };
-        for brief in [true, false] {
-            let fake_bin = OpenSslBinary {
-                path: failing_bin_path.clone(),
-                caps: OpenSslCapabilities {
-                    version: "OpenSSL 3.2.0".into(),
-                    verify_hostname: true,
-                    verify_ip: true,
-                    unix_socket: true,
-                    verify_return_error: true,
-                    servername: true,
-                    alpn: true,
-                    quiet: true,
-                    brief,
-                    no_capath: false,
-                    no_castore: false,
-                },
-            };
-            let err = match conn.connect_with_binary(Duration::from_secs(2), &fake_bin) {
-                Ok(_) => panic!("expected early exit error (brief={brief})"),
-                Err(e) => e,
-            };
-            assert!(
-                err.to_string().contains("unknown option -verify_hostname"),
-                "brief={brief}, err={err}"
-            );
-        }
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tls_and_mtls_loopback_via_openssl_if_available() {
-        let Ok(openssl) = resolve_default_openssl() else {
-            return;
-        };
-        let Ok(probe) = std::net::TcpListener::bind("127.0.0.1:0") else {
-            return;
-        };
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-
-        let dir = std::env::temp_dir().join(format!("zel-tls-loop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let ca_key = dir.join("ca.key");
-        let ca_crt = dir.join("ca.crt");
-        let srv_key = dir.join("srv.key");
-        let srv_csr = dir.join("srv.csr");
-        let srv_crt = dir.join("srv.crt");
-        let srv_ext = dir.join("srv.ext");
-        let cli_key = dir.join("cli.key");
-        let cli_csr = dir.join("cli.csr");
-        let cli_crt = dir.join("cli.crt");
-
-        std::fs::write(&srv_ext, "subjectAltName=DNS:localhost,IP:127.0.0.1\n").unwrap();
-        let run_ok = |args: &[&str]| -> bool {
-            Command::new(&openssl.path)
-                .args(args)
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false)
-        };
-        if !run_ok(&[
-            "req",
-            "-x509",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            ca_key.to_str().unwrap(),
-            "-out",
-            ca_crt.to_str().unwrap(),
-            "-days",
-            "1",
-            "-subj",
-            "/CN=ZelTestCA",
-        ]) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        }
-        assert!(run_ok(&[
-            "req",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            srv_key.to_str().unwrap(),
-            "-out",
-            srv_csr.to_str().unwrap(),
-            "-subj",
-            "/CN=localhost",
-        ]));
-        assert!(run_ok(&[
-            "x509",
-            "-req",
-            "-in",
-            srv_csr.to_str().unwrap(),
-            "-CA",
-            ca_crt.to_str().unwrap(),
-            "-CAkey",
-            ca_key.to_str().unwrap(),
-            "-CAcreateserial",
-            "-out",
-            srv_crt.to_str().unwrap(),
-            "-days",
-            "1",
-            "-extfile",
-            srv_ext.to_str().unwrap(),
-        ]));
-        assert!(run_ok(&[
-            "req",
-            "-newkey",
-            "rsa:2048",
-            "-nodes",
-            "-keyout",
-            cli_key.to_str().unwrap(),
-            "-out",
-            cli_csr.to_str().unwrap(),
-            "-subj",
-            "/CN=zel-client",
-        ]));
-        assert!(run_ok(&[
-            "x509",
-            "-req",
-            "-in",
-            cli_csr.to_str().unwrap(),
-            "-CA",
-            ca_crt.to_str().unwrap(),
-            "-CAkey",
-            ca_key.to_str().unwrap(),
-            "-CAcreateserial",
-            "-out",
-            cli_crt.to_str().unwrap(),
-            "-days",
-            "1",
-        ]));
-
-        // Launch an mTLS `openssl s_server` accepting connections with ALPN h2.
-        let mut srv = Command::new(&openssl.path)
-            .args([
-                "s_server",
-                "-accept",
-                &format!("127.0.0.1:{port}"),
-                "-cert",
-                srv_crt.to_str().unwrap(),
-                "-key",
-                srv_key.to_str().unwrap(),
-                "-CAfile",
-                ca_crt.to_str().unwrap(),
-                "-Verify",
-                "1",
-                "-verify_return_error",
-                "-alpn",
-                "h2",
-                "-quiet",
-            ])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-
+        // 1) Valid mTLS with custom CA, authority_override DNS SAN, and ALPN h2.
         let tls_conn = TlsConnector {
             host: "127.0.0.1".into(),
             port,
             connect_timeout: Duration::from_secs(5),
             alpn: Some("h2".into()),
             tls: TlsConfig {
-                ca_certificate: Some(ca_crt.clone()),
-                client_certificate: Some(cli_crt.clone()),
-                client_key: Some(cli_key.clone()),
-                authority_override: Some("localhost".into()),
+                ca_certificate: Some(ca_pem.clone()),
+                client_certificate: Some(cli_crt_pem.clone()),
+                client_key: Some(cli_key_pem.clone()),
+                authority_override: Some("override.zel.test:8443".into()),
             },
             unix_proxy: None,
         };
-
-        // Retry briefly while s_server finishes binding its listening socket.
-        let mut connected = None;
-        for _ in 0..40 {
-            match tls_conn.connect() {
-                Ok(tr) => {
-                    connected = Some(tr);
-                    break;
-                }
-                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => panic!("unexpected mTLS connect error: {e}"),
-            }
-        }
-        let mut tr = connected.expect("mTLS loopback connect timed out waiting for s_server");
+        let mut tr = tls_conn.connect().unwrap();
         tr.writer.write_all(b"ping-over-mtls\n").unwrap();
         tr.writer.flush().unwrap();
-        let mut srv_out = srv.stdout.take().unwrap();
         let mut got = [0u8; 15];
-        srv_out.read_exact(&mut got).unwrap();
-        assert_eq!(&got, b"ping-over-mtls\n");
+        tr.reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"pong-over-mtls\n");
         (tr.shutdown)();
 
-        // Wrong hostname must fail synchronously during connect() with the real verify error.
-        let bad_host_conn = TlsConnector {
+        // 2) Valid mTLS verifying IP SAN `127.0.0.1` directly without authority_override.
+        let ip_conn = TlsConnector {
             host: "127.0.0.1".into(),
             port,
             connect_timeout: Duration::from_secs(5),
             alpn: Some("h2".into()),
             tls: TlsConfig {
-                ca_certificate: Some(ca_crt.clone()),
-                client_certificate: Some(cli_crt.clone()),
-                client_key: Some(cli_key.clone()),
+                ca_certificate: Some(ca_pem.clone()),
+                client_certificate: Some(cli_crt_pem.clone()),
+                client_key: Some(cli_key_pem.clone()),
+                authority_override: None,
+            },
+            unix_proxy: None,
+        };
+        let mut tr_ip = ip_conn.connect().unwrap();
+        tr_ip.writer.write_all(b"ping-over-mtls\n").unwrap();
+        tr_ip.writer.flush().unwrap();
+        tr_ip.reader.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"pong-over-mtls\n");
+        (tr_ip.shutdown)();
+
+        // 3) Wrong hostname must fail synchronously during connect().
+        let bad_host = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem.clone()),
+                client_certificate: Some(cli_crt_pem.clone()),
+                client_key: Some(cli_key_pem.clone()),
                 authority_override: Some("wrong-host.example.com".into()),
             },
             unix_proxy: None,
         };
-        let bad_err = match bad_host_conn.connect() {
-            Ok(_) => panic!("expected hostname mismatch to fail synchronously during connect()"),
-            Err(e) => e,
-        };
-        let bad_msg = bad_err.to_string().to_ascii_lowercase();
+        let bad_err = bad_host
+            .connect()
+            .err()
+            .expect("hostname mismatch must fail");
         assert!(
-            bad_msg.contains("hostname mismatch") || bad_msg.contains("verify"),
-            "expected real TLS verify error, got: {bad_err}"
+            bad_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("notvalidforname")
+                || bad_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("certificate"),
+            "unexpected hostname error: {bad_err}"
         );
 
-        let _ = srv.kill();
-        let _ = srv.wait();
+        // 4) Untrusted CA bundle must fail synchronously during connect().
+        let untrusted = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(untrusted_ca_pem),
+                client_certificate: Some(cli_crt_pem),
+                client_key: Some(cli_key_pem),
+                authority_override: Some("localhost".into()),
+            },
+            unix_proxy: None,
+        };
+        let untrusted_err = untrusted.connect().err().expect("untrusted CA must fail");
+        assert!(
+            untrusted_err
+                .to_string()
+                .to_ascii_lowercase()
+                .contains("unknownissuer")
+                || untrusted_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("certificate"),
+            "unexpected untrusted CA error: {untrusted_err}"
+        );
+
+        // 5) Missing client cert on mTLS server must fail (either during connect or on first read
+        //    when the TLS 1.3 CertificateRequired alert arrives).
+        let no_client_cert = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem.clone()),
+                client_certificate: None,
+                client_key: None,
+                authority_override: Some("localhost".into()),
+            },
+            unix_proxy: None,
+        };
+        let mtls_rejected = match no_client_cert.connect() {
+            Err(_) => true,
+            Ok(mut tr) => {
+                let _ = tr.writer.write_all(b"hello");
+                let mut b = [0u8; 1];
+                tr.reader.read(&mut b).is_err()
+            }
+        };
+        assert!(mtls_rejected, "mTLS server must reject missing client cert");
+        server_thread.join().unwrap();
+
+        // 6) Expired server certificate must fail synchronously during connect().
+        let exp_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let exp_port = exp_listener.local_addr().unwrap().port();
+        let expired_srv_der = make_x509_cert(
+            5,
+            "ZelTestCA",
+            &CA_KEY_SEED,
+            "localhost",
+            &SERVER_KEY_PUB,
+            "100101000000Z",
+            "200101000000Z",
+            false,
+            &["localhost"],
+            &[],
+            true,
+            false,
+        );
+        let exp_cfg = build_server_config(expired_srv_der, &SERVER_KEY_SEED, None, &[b"h2"]);
+        let exp_thread = std::thread::spawn(move || {
+            let (mut tcp, _) = exp_listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(exp_cfg).unwrap();
+            let mut sink = [0u8; 8];
+            let _ = rustls::Stream::new(&mut conn, &mut tcp).read(&mut sink);
+        });
+        let exp_conn = TlsConnector {
+            host: "127.0.0.1".into(),
+            port: exp_port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem),
+                client_certificate: None,
+                client_key: None,
+                authority_override: Some("localhost".into()),
+            },
+            unix_proxy: None,
+        };
+        let exp_err = exp_conn.connect().err().expect("expired cert must fail");
+        assert!(
+            exp_err.to_string().to_ascii_lowercase().contains("expired")
+                || exp_err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("certificate"),
+            "unexpected expired cert error: {exp_err}"
+        );
+        exp_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_native_full_duplex_http2_streaming_no_deadlock() {
+        use crate::http2::{Conn, Event, LocalSettings};
+
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+
+        let ca_der = make_x509_cert(
+            10,
+            "ZelH2CA",
+            &CA_KEY_SEED,
+            "ZelH2CA",
+            &CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let srv_der = make_x509_cert(
+            11,
+            "ZelH2CA",
+            &CA_KEY_SEED,
+            "localhost",
+            &SERVER_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &["localhost"],
+            &[],
+            true,
+            false,
+        );
+
+        let dir = std::env::temp_dir().join(format!("zel-h2-tls-duplex-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca_pem = dir.join("ca.pem");
+        std::fs::write(&ca_pem, to_pem("CERTIFICATE", &ca_der)).unwrap();
+
+        let srv_cfg = build_server_config(srv_der, &SERVER_KEY_SEED, None, &[b"h2"]);
+        let (client_done_tx, client_done_rx) = std::sync::mpsc::channel::<()>();
+        let server_thread = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let _ = tcp.set_nodelay(true);
+            let mut srv_tls = rustls::ServerConnection::new(srv_cfg).unwrap();
+            while srv_tls.is_handshaking() {
+                srv_tls.complete_io(&mut tcp).unwrap();
+            }
+            while srv_tls.wants_write() {
+                srv_tls.write_tls(&mut tcp).unwrap();
+            }
+            // Bridge TLS server socket to an in-memory Transport for http2::Conn::server_from.
+            let (h2_tr, mut bridge_tr) = memory_pair();
+            let tcp_clone = tcp.try_clone().unwrap();
+            let srv_tls = Arc::new(Mutex::new(srv_tls));
+            let srv_w = Arc::new(Mutex::new(tcp_clone));
+            let srv_tls_r = srv_tls.clone();
+            let srv_w_r = srv_w.clone();
+            let r_pump = std::thread::spawn(move || {
+                let mut raw = [0u8; 16 * 1024];
+                let mut plain = [0u8; 16 * 1024];
+                let mut drain_plain = |bridge_w: &mut Box<dyn Write + Send>| -> bool {
+                    loop {
+                        let res = srv_tls_r.lock().unwrap().reader().read(&mut plain);
+                        match res {
+                            Ok(0) => return false,
+                            Ok(k) => {
+                                if bridge_w.write_all(&plain[..k]).is_err() {
+                                    return false;
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return true,
+                            Err(_) => return false,
+                        }
+                    }
+                };
+                if !drain_plain(&mut bridge_tr.writer) {
+                    (bridge_tr.shutdown)();
+                    return;
+                }
+                loop {
+                    let n = match tcp.read(&mut raw) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    let mut pos = 0;
+                    while pos < n {
+                        let wants_write = {
+                            let mut c = srv_tls_r.lock().unwrap();
+                            let mut slice = &raw[pos..n];
+                            let fed = match c.read_tls(&mut slice) {
+                                Ok(fed) => fed,
+                                Err(_) => {
+                                    drop(c);
+                                    (bridge_tr.shutdown)();
+                                    return;
+                                }
+                            };
+                            pos += fed;
+                            if c.process_new_packets().is_err() {
+                                drop(c);
+                                (bridge_tr.shutdown)();
+                                return;
+                            }
+                            c.wants_write()
+                        };
+                        if wants_write {
+                            // Hold `srv_w_r` across draining `write_tls` and writing to the socket
+                            // so concurrent `w_pump` writes can never reorder TLS records.
+                            if let Ok(mut ws) = srv_w_r.lock() {
+                                let mut out_ctrl = Vec::new();
+                                {
+                                    let mut c = srv_tls_r.lock().unwrap();
+                                    while c.wants_write() {
+                                        let _ = c.write_tls(&mut out_ctrl);
+                                    }
+                                }
+                                if !out_ctrl.is_empty() {
+                                    let _ = ws.write_all(&out_ctrl);
+                                }
+                            }
+                        }
+                        if !drain_plain(&mut bridge_tr.writer) {
+                            (bridge_tr.shutdown)();
+                            return;
+                        }
+                    }
+                }
+                (bridge_tr.shutdown)();
+            });
+            let w_pump = std::thread::spawn(move || {
+                let mut buf = [0u8; 16 * 1024];
+                loop {
+                    match bridge_tr.reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(k) => {
+                            let mut ws = srv_w.lock().unwrap();
+                            let mut enc = Vec::new();
+                            {
+                                let mut c = srv_tls.lock().unwrap();
+                                if c.writer().write_all(&buf[..k]).is_err() {
+                                    break;
+                                }
+                                while c.wants_write() {
+                                    let _ = c.write_tls(&mut enc);
+                                }
+                            }
+                            if !enc.is_empty() && ws.write_all(&enc).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+
+            let (h2_srv, incoming) = Conn::server_from(h2_tr, LocalSettings::default()).unwrap();
+            let mut handlers = Vec::new();
+            for _ in 0..4 {
+                let st = incoming.recv().unwrap();
+                handlers.push(std::thread::spawn(move || {
+                    let mut body = Vec::new();
+                    loop {
+                        match st.recv(None).unwrap() {
+                            Event::Headers(_) | Event::Trailers(_) => {}
+                            Event::Data(d) => body.extend_from_slice(&d),
+                            Event::End => break,
+                            Event::Reset(c) => panic!("unexpected stream reset {c}"),
+                        }
+                    }
+                    st.send_headers(&[(":status".into(), "200".into())], false)
+                        .unwrap();
+                    st.send_data(&body, true, None).unwrap();
+                }));
+            }
+            for h in handlers {
+                h.join().unwrap();
+            }
+            // Wait until the client has finished receiving all echoed responses before closing so
+            // slow/unoptimized builds never tear down the TLS socket mid-transfer.
+            let _ = client_done_rx.recv_timeout(Duration::from_secs(30));
+            h2_srv.close();
+            let _ = r_pump.join();
+            let _ = w_pump.join();
+        });
+
+        let tls_conn = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem),
+                client_certificate: None,
+                client_key: None,
+                authority_override: Some("localhost".into()),
+            },
+            unix_proxy: None,
+        };
+        let tr = tls_conn.connect().unwrap();
+        let h2_cli = Arc::new(Conn::client_from(tr, LocalSettings::default()).unwrap());
+
+        // Drive 4 concurrent full-duplex HTTP/2 streams simultaneously over the single TLS
+        // Transport with 64 KiB payloads each to verify concurrent reader & writer threads never
+        // deadlock.
+        let mut workers = Vec::new();
+        for i in 0u8..4 {
+            let cli = h2_cli.clone();
+            workers.push(std::thread::spawn(move || {
+                let payload = vec![0x40 + i; 64 * 1024];
+                let st = cli
+                    .open_stream(
+                        &[
+                            (":method".into(), "POST".into()),
+                            (":scheme".into(), "https".into()),
+                            (":authority".into(), "localhost".into()),
+                            (":path".into(), format!("/echo/{i}")),
+                        ],
+                        false,
+                    )
+                    .unwrap();
+                st.send_data(&payload, true, None).unwrap();
+                let mut got_status = false;
+                let mut echoed = Vec::new();
+                loop {
+                    match st.recv(None).unwrap() {
+                        Event::Headers(h) => {
+                            if h.iter().any(|(k, v)| k == ":status" && v == "200") {
+                                got_status = true;
+                            }
+                        }
+                        Event::Trailers(_) => {}
+                        Event::Data(d) => echoed.extend_from_slice(&d),
+                        Event::End => break,
+                        Event::Reset(c) => panic!("unexpected reset {c}"),
+                    }
+                }
+                assert!(got_status);
+                assert_eq!(echoed, payload);
+            }));
+        }
+        for w in workers {
+            w.join().unwrap();
+        }
+        h2_cli.close();
+        let _ = client_done_tx.send(());
+        server_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_native_unix_socket_proxy() {
+        let dir = std::env::temp_dir().join(format!("zel-tls-unix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let candidate_sock = dir.join("proxy.sock");
+        // Bazel's sandbox `TEST_TMPDIR` can exceed the ~104-byte Unix `sun_path` limit; fall back
+        // to `/tmp` for the socket file when `temp_dir()` is too long.
+        let sock_path = if candidate_sock.as_os_str().len() >= 96 {
+            std::path::PathBuf::from("/tmp").join(format!("zel-tls-u-{}.sock", std::process::id()))
+        } else {
+            candidate_sock
+        };
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _ = std::fs::remove_file(&sock_path);
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+            Err(e) => panic!("{e}"),
+        };
+
+        let ca_der = make_x509_cert(
+            20,
+            "ZelUnixCA",
+            &CA_KEY_SEED,
+            "ZelUnixCA",
+            &CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let srv_der = make_x509_cert(
+            21,
+            "ZelUnixCA",
+            &CA_KEY_SEED,
+            "remote.internal",
+            &SERVER_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &["remote.internal"],
+            &[],
+            true,
+            false,
+        );
+        let ca_pem = dir.join("ca.pem");
+        std::fs::write(&ca_pem, to_pem("CERTIFICATE", &ca_der)).unwrap();
+
+        let srv_cfg = build_server_config(srv_der, &SERVER_KEY_SEED, None, &[b"h2"]);
+        let srv_thread = std::thread::spawn(move || {
+            let (mut unix_stream, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            {
+                let mut tls = rustls::Stream::new(&mut conn, &mut unix_stream);
+                let mut req = [0u8; 4];
+                tls.read_exact(&mut req).unwrap();
+                assert_eq!(&req, b"unix");
+                tls.write_all(b"ok!!").unwrap();
+                tls.flush().unwrap();
+            }
+            conn.send_close_notify();
+            let _ = conn.write_tls(&mut unix_stream);
+        });
+
+        let tls_conn = TlsConnector {
+            host: "remote.internal".into(),
+            port: 443,
+            connect_timeout: Duration::from_secs(5),
+            alpn: Some("h2".into()),
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem),
+                client_certificate: None,
+                client_key: None,
+                authority_override: None,
+            },
+            unix_proxy: Some(sock_path.to_string_lossy().into_owned()),
+        };
+        let mut tr = tls_conn.connect().unwrap();
+        tr.writer.write_all(b"unix").unwrap();
+        tr.writer.flush().unwrap();
+        let mut resp = [0u8; 4];
+        tr.reader.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"ok!!");
+        (tr.shutdown)();
+        srv_thread.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_reader_returns_eof_when_peer_closes_without_close_notify() {
+        let listener = match std::net::TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return,
+            Err(e) => panic!("{e}"),
+        };
+        let port = listener.local_addr().unwrap().port();
+        let dir = std::env::temp_dir().join(format!(
+            "zel-tls-unclean-eof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let ca_der = make_x509_cert(
+            30,
+            "ZelEofCA",
+            &CA_KEY_SEED,
+            "ZelEofCA",
+            &CA_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            true,
+            &[],
+            &[],
+            false,
+            false,
+        );
+        let srv_der = make_x509_cert(
+            31,
+            "ZelEofCA",
+            &CA_KEY_SEED,
+            "127.0.0.1",
+            &SERVER_KEY_PUB,
+            "200101000000Z",
+            "491231235959Z",
+            false,
+            &[],
+            &[IpAddr::V4(std::net::Ipv4Addr::LOCALHOST)],
+            true,
+            false,
+        );
+        let ca_pem = dir.join("ca.pem");
+        std::fs::write(&ca_pem, to_pem("CERTIFICATE", &ca_der)).unwrap();
+        let srv_cfg = build_server_config(srv_der, &SERVER_KEY_SEED, None, &[]);
+
+        let srv = std::thread::spawn(move || {
+            let (mut tcp, _) = listener.accept().unwrap();
+            let mut conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+            {
+                let mut stream = rustls::Stream::new(&mut conn, &mut tcp);
+                let mut req = [0u8; 4];
+                stream.read_exact(&mut req).unwrap();
+                assert_eq!(&req, b"GET ");
+                stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nhello").unwrap();
+                stream.flush().unwrap();
+            }
+            // Drop TCP connection without sending TLS close_notify.
+            drop(tcp);
+        });
+
+        let tls_conn = TlsConnector {
+            host: "127.0.0.1".into(),
+            port,
+            connect_timeout: Duration::from_secs(5),
+            alpn: None,
+            tls: TlsConfig {
+                ca_certificate: Some(ca_pem),
+                client_certificate: None,
+                client_key: None,
+                authority_override: None,
+            },
+            unix_proxy: None,
+        };
+        let mut tr = tls_conn.connect().unwrap();
+        tr.writer.write_all(b"GET ").unwrap();
+        tr.writer.flush().unwrap();
+        let mut body = Vec::new();
+        tr.reader.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"HTTP/1.1 200 OK\r\n\r\nhello");
+        srv.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

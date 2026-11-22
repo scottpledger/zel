@@ -53,6 +53,13 @@ zel-server = { path = "crates/zel-server" }
 zel-client = { path = "crates/zel-client" }
 zel-ffi-bridge = { path = "crates/zel-ffi-bridge" }
 
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+rustls-rustcrypto = "0.0.2-alpha"
+ruzstd = "=0.8.1"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
+webpki-roots = "1"
+
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.
 [profile.dev.package.zel-util]

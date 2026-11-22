@@ -82,6 +82,7 @@ rust_library(
         ":zel_remote",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:ruzstd",
     ],
 )
 
@@ -234,6 +235,10 @@ rust_library(
         ":zel_starlark",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:rustls",
+        "@crates//:rustls-native-certs",
+        "@crates//:rustls-rustcrypto",
+        "@crates//:ureq",
     ],
 )
 
@@ -365,6 +370,10 @@ rust_library(
         ":zel_sandbox",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:rustls",
+        "@crates//:rustls-native-certs",
+        "@crates//:rustls-rustcrypto",
+        "@crates//:webpki-roots",
     ],
 )
 
@@ -482,6 +491,8 @@ rust_library(
         ":zel_server",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:rustls-native-certs",
+        "@crates//:ureq",
     ],
 )
 

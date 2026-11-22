@@ -17,4 +17,6 @@ zel-sandbox = { workspace = true }
 zel-server = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
+rustls-native-certs = { workspace = true }
+ureq = { workspace = true }
 

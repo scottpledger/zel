@@ -2326,12 +2326,22 @@ fn dispatch_object_inner(
         "is_dev_dependency" => {
             let tag = args.first().or_else(|| kwr.get("tag"));
             match tag {
-                Some(Value::Struct(s)) => Ok(Value::Bool(
-                    s.fields
-                        .get("_dev_dependency")
-                        .map(|v| v.is_truthy())
-                        .unwrap_or(false),
-                )),
+                Some(Value::Struct(s)) => {
+                    let is_dev = rt
+                        .state
+                        .lock()
+                        .unwrap()
+                        .tag_meta
+                        .get(&(Arc::as_ptr(s) as usize))
+                        .map(|m| m.dev_dependency)
+                        .unwrap_or_else(|| {
+                            s.fields
+                                .get("_dev_dependency")
+                                .map(|v| v.is_truthy())
+                                .unwrap_or(false)
+                        });
+                    Ok(Value::Bool(is_dev))
+                }
                 _ => err("is_dev_dependency() expects a tag"),
             }
         }
@@ -2464,7 +2474,19 @@ fn dispatch_object_inner(
                 .ok_or_else(|| StarlarkError("tag_sort_key() missing 'tag'".into()))?;
             match tag {
                 Value::Struct(s) => {
-                    if let Some(sk) = s.fields.get("_sort_key") {
+                    if let Some(m) = rt
+                        .state
+                        .lock()
+                        .unwrap()
+                        .tag_meta
+                        .get(&(Arc::as_ptr(s) as usize))
+                    {
+                        let (g, t) = m.sort_key;
+                        Ok(Value::Tuple(vec![
+                            Value::Int(g.into()),
+                            Value::Int(t.into()),
+                        ]))
+                    } else if let Some(sk) = s.fields.get("_sort_key") {
                         Ok(sk.clone())
                     } else {
                         err("tag_sort_key() expects a tag object")

@@ -271,9 +271,9 @@ pub fn set_http_connector_attempts(n: u32) {
 
 const REGISTRY_MAX_REDIRECTS: usize = 40;
 
-/// Hop-by-hop HTTP GET through single-hop `curl` invocations, re-evaluating `ProxyHelper`
-/// (`curl_proxy_args`) and per-URI credentials on every redirect hop (`HttpConnector.connect`).
-fn curl_once(
+/// Hop-by-hop native HTTP/HTTPS GET re-evaluating `ProxyHelper` (`resolve_proxy_url`) and
+/// per-URI credentials on every redirect hop (`HttpConnector.connect`).
+fn native_http_get_once(
     start_url: &str,
     connect_timeout_ms: u64,
     max_time: u64,
@@ -282,6 +282,8 @@ fn curl_once(
     let mut current = crate::download::Url::parse(start_url).map_err(|e| (false, e))?;
     let mut current_url_str = start_url.to_string();
     let mut visited = vec![current.to_url_string()];
+    let connect_timeout = std::time::Duration::from_millis(connect_timeout_ms);
+    let io_timeout = std::time::Duration::from_secs(max_time);
     for _ in 0..=REGISTRY_MAX_REDIRECTS {
         let helper_hdrs = crate::netrc::resolve_credential_helper_headers(
             &current_url_str,
@@ -296,67 +298,18 @@ fn curl_once(
         } else {
             crate::netrc::resolve_netrc_headers(&current_url_str, &ctx.client_env)
         };
-        let clean_url = current.to_url_string_without_userinfo();
-        let (hdr_tmp, body_tmp) = crate::download::next_curl_temp_pair();
-        let mut cmd = std::process::Command::new("curl");
-        for k in crate::download::AMBIENT_PROXY_ENV_VARS {
-            cmd.env_remove(k);
-        }
-        cmd.args([
-            "-sS",
-            "--connect-timeout",
-            &format!("{:.3}", connect_timeout_ms as f64 / 1000.0),
-            "--max-time",
-            &max_time.to_string(),
-            "-A",
-            "bazel/9.3.2",
-        ]);
-        cmd.args(crate::download::curl_proxy_args(
-            &clean_url,
+        let resp = crate::download::native_http_get_single_hop(
+            &current,
+            &auth_hdrs,
             &ctx.client_env,
-        ));
-        cmd.arg("-D").arg(&hdr_tmp.0);
-        cmd.arg("-o").arg(&body_tmp.0);
-        for (k, v) in &auth_hdrs {
-            cmd.arg("-H").arg(format!("{k}: {v}"));
-        }
-        cmd.arg(&clean_url);
-        let out = crate::output_retry_etxtbsy(&mut cmd).map_err(|e| (false, e.to_string()))?;
-        let raw_hdrs = std::fs::read(&hdr_tmp.0).unwrap_or_default();
-        let mut blocks = crate::download::parse_curl_header_blocks(&raw_hdrs);
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(match out.status.code() {
-                Some(7) => (true, "Connection refused".to_string()),
-                Some(6) => (false, format!("Unknown host: {}", current.host)),
-                Some(5) => (false, format!("Unknown host: {stderr}")),
-                Some(28) => (true, "connect timed out".to_string()),
-                Some(51 | 58 | 60 | 77) => (false, format!("TLS error: {stderr}")),
-                Some(35) if stderr.to_ascii_lowercase().contains("certificate") => {
-                    (false, format!("TLS error: {stderr}"))
-                }
-                _ => {
-                    if let Some(last) = blocks.last() {
-                        if last.code >= 400 {
-                            let c = last.code;
-                            let retryable = c == 403
-                                || c == 408
-                                || c == 429
-                                || ((500..600).contains(&c) && c != 501 && c != 505);
-                            return Err((retryable, format!("HTTP status {c}")));
-                        }
-                    }
-                    (true, stderr)
-                }
-            });
-        }
-        let body = std::fs::read(&body_tmp.0).map_err(|e| (false, e.to_string()))?;
-        let Some(blk) = blocks.pop() else {
-            return Ok(Some(body));
-        };
-        let code = u32::from(blk.code);
-        if matches!(blk.code, 301 | 302 | 303 | 307 | 308) {
-            let loc = blk
+            connect_timeout,
+            io_timeout,
+            Some(io_timeout),
+        )
+        .map_err(|e| (e.retryable, e.msg))?;
+        let code = u32::from(resp.code);
+        if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+            let loc = resp
                 .headers
                 .iter()
                 .rev()
@@ -378,7 +331,7 @@ fn curl_once(
             continue;
         }
         return match code {
-            200 | 206 => Ok(Some(body)),
+            200 | 206 => Ok(Some(resp.body)),
             404 => Ok(None),
             401 => Err((false, "GET returned 401 Unauthorized".to_string())),
             // HttpConnector: 403, 408, 429 and 5xx other than 501/505 are retried; other 4xx (including 410) are permanent.
@@ -402,7 +355,7 @@ fn fetch_http_with_retries(
     let mut connect_ms: u64 = 1000;
     let mut retries: u32 = 0;
     loop {
-        match curl_once(url, connect_ms, max_time.max(20), ctx) {
+        match native_http_get_once(url, connect_ms, max_time.max(20), ctx) {
             Ok(r) => return Ok(r),
             Err((retryable, msg)) => {
                 let base_url = if let Some(idx) = url.find("/modules/") {
