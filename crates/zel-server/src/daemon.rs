@@ -21,7 +21,7 @@ use crate::BlazeRuntime;
 use std::collections::HashMap;
 use std::io;
 use std::net::TcpListener;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -68,9 +68,33 @@ struct Daemon {
     next_id: AtomicU64,
     last_activity: Mutex<Instant>,
     activity_epoch: AtomicU64,
+    active_connections: AtomicUsize,
     active_gc_cancel: Mutex<Option<Arc<AtomicBool>>>,
     running: Mutex<usize>,
     shutdown: AtomicBool,
+}
+
+/// RAII guard tracking an accepted client transport or in-flight RPC stream so idle background
+/// tasks (such as disk cache GC) never start while a client is connecting, handshaking, or running.
+struct ActiveConnGuard {
+    daemon: Arc<Daemon>,
+}
+
+impl ActiveConnGuard {
+    fn enter(daemon: &Arc<Daemon>) -> Self {
+        daemon.active_connections.fetch_add(1, Ordering::SeqCst);
+        Self {
+            daemon: Arc::clone(daemon),
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.daemon
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Daemon {
@@ -176,15 +200,19 @@ fn send_msg(st: &Stream, bytes: &[u8]) -> io::Result<()> {
 /// Serves one accepted transport on a background thread.
 fn serve_transport(d: &Arc<Daemon>, t: Transport) {
     let d = Arc::clone(d);
+    let conn_guard = ActiveConnGuard::enter(&d);
     let _ = std::thread::Builder::new()
         .name("zel-grpc-conn".into())
         .spawn(move || {
+            let _conn_guard = conn_guard;
             let Ok((conn, rx)) = Conn::server_from(t, LocalSettings::default()) else {
                 return;
             };
             while let Ok(stream) = rx.recv() {
                 let d = Arc::clone(&d);
+                let stream_guard = ActiveConnGuard::enter(&d);
                 let _ = std::thread::spawn(move || {
+                    let _stream_guard = stream_guard;
                     let _ = handle_stream(&d, stream);
                 });
             }
@@ -641,6 +669,7 @@ pub fn serve_grpc(
         next_id: AtomicU64::new(1),
         last_activity: Mutex::new(Instant::now()),
         activity_epoch: AtomicU64::new(0),
+        active_connections: AtomicUsize::new(0),
         active_gc_cancel: Mutex::new(None),
         running: Mutex::new(0),
         shutdown: AtomicBool::new(false),
@@ -658,7 +687,6 @@ pub fn serve_grpc(
         match listener.accept() {
             Ok((s, _)) => {
                 accepted_client = true;
-                d.touch();
                 d.cancel_disk_cache_gc();
                 let _ = s.set_nonblocking(false);
                 let _ = s.set_nodelay(true);
@@ -758,6 +786,7 @@ pub fn serve_grpc(
         if d.cfg.idle_server_tasks
             && !accepted_client
             && active_disk_cache_gc.is_none()
+            && d.active_connections.load(Ordering::SeqCst) == 0
             && *d.running.lock().unwrap() == 0
         {
             let epoch = d.activity_epoch.load(Ordering::SeqCst);
@@ -766,7 +795,8 @@ pub fn serve_grpc(
                     crate::exec_phase::disk_cache_gc_config(d.rt.dirs.output_base.path_string())
                 {
                     if d.last_activity.lock().unwrap().elapsed() >= gc_cfg.idle_delay {
-                        let still_idle = *d.running.lock().unwrap() == 0
+                        let still_idle = d.active_connections.load(Ordering::SeqCst) == 0
+                            && *d.running.lock().unwrap() == 0
                             && d.activity_epoch.load(Ordering::SeqCst) == epoch;
                         if still_idle {
                             let cancel = Arc::new(AtomicBool::new(false));
