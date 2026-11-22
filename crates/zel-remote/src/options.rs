@@ -1502,7 +1502,15 @@ mod socket_tests {
     #[cfg(unix)]
     #[test]
     fn grpc_over_unix_socket_proxy() {
-        let path = std::env::temp_dir().join(format!("zel-reapi-{}.sock", std::process::id()));
+        let sock_name = format!("zel-reapi-{}.sock", std::process::id());
+        let candidate = std::env::temp_dir().join(&sock_name);
+        // Bazel's sandbox `TEST_TMPDIR` can exceed the ~104-byte Unix `sun_path` limit; fall back
+        // to `/tmp` for the socket file when `temp_dir()` is too long.
+        let path = if candidate.as_os_str().len() >= 96 {
+            std::path::PathBuf::from("/tmp").join(&sock_name)
+        } else {
+            candidate
+        };
         let _ = std::fs::remove_file(&path);
         let l = match std::os::unix::net::UnixListener::bind(&path) {
             Ok(l) => l,

@@ -1777,8 +1777,7 @@ mod tests {
                     };
                     let mut pos = 0;
                     while pos < n {
-                        let mut out_ctrl = Vec::new();
-                        {
+                        let wants_write = {
                             let mut c = srv_tls_r.lock().unwrap();
                             let mut slice = &raw[pos..n];
                             let fed = match c.read_tls(&mut slice) {
@@ -1795,13 +1794,22 @@ mod tests {
                                 (bridge_tr.shutdown)();
                                 return;
                             }
-                            while c.wants_write() {
-                                let _ = c.write_tls(&mut out_ctrl);
-                            }
-                        }
-                        if !out_ctrl.is_empty() {
+                            c.wants_write()
+                        };
+                        if wants_write {
+                            // Hold `srv_w_r` across draining `write_tls` and writing to the socket
+                            // so concurrent `w_pump` writes can never reorder TLS records.
                             if let Ok(mut ws) = srv_w_r.lock() {
-                                let _ = ws.write_all(&out_ctrl);
+                                let mut out_ctrl = Vec::new();
+                                {
+                                    let mut c = srv_tls_r.lock().unwrap();
+                                    while c.wants_write() {
+                                        let _ = c.write_tls(&mut out_ctrl);
+                                    }
+                                }
+                                if !out_ctrl.is_empty() {
+                                    let _ = ws.write_all(&out_ctrl);
+                                }
                             }
                         }
                         if !drain_plain(&mut bridge_tr.writer) {
@@ -1818,6 +1826,7 @@ mod tests {
                     match bridge_tr.reader.read(&mut buf) {
                         Ok(0) | Err(_) => break,
                         Ok(k) => {
+                            let mut ws = srv_w.lock().unwrap();
                             let mut enc = Vec::new();
                             {
                                 let mut c = srv_tls.lock().unwrap();
@@ -1828,7 +1837,7 @@ mod tests {
                                     let _ = c.write_tls(&mut enc);
                                 }
                             }
-                            if !enc.is_empty() && srv_w.lock().unwrap().write_all(&enc).is_err() {
+                            if !enc.is_empty() && ws.write_all(&enc).is_err() {
                                 break;
                             }
                         }
@@ -1934,10 +1943,19 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zel-tls-unix-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let sock_path = dir.join("proxy.sock");
+        let candidate_sock = dir.join("proxy.sock");
+        // Bazel's sandbox `TEST_TMPDIR` can exceed the ~104-byte Unix `sun_path` limit; fall back
+        // to `/tmp` for the socket file when `temp_dir()` is too long.
+        let sock_path = if candidate_sock.as_os_str().len() >= 96 {
+            std::path::PathBuf::from("/tmp").join(format!("zel-tls-u-{}.sock", std::process::id()))
+        } else {
+            candidate_sock
+        };
+        let _ = std::fs::remove_file(&sock_path);
         let listener = match std::os::unix::net::UnixListener::bind(&sock_path) {
             Ok(l) => l,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                let _ = std::fs::remove_file(&sock_path);
                 let _ = std::fs::remove_dir_all(&dir);
                 return;
             }
@@ -2012,6 +2030,7 @@ mod tests {
         assert_eq!(&resp, b"ok!!");
         (tr.shutdown)();
         srv_thread.join().unwrap();
+        let _ = std::fs::remove_file(&sock_path);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
