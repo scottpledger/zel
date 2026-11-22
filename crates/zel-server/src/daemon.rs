@@ -736,8 +736,11 @@ pub fn serve_grpc(
             std::thread::sleep(Duration::from_millis(100));
             break;
         }
+        let server_idle = !accepted_client
+            && d.active_connections.load(Ordering::SeqCst) == 0
+            && *d.running.lock().unwrap() == 0;
         if d.cfg.max_idle_secs > 0
-            && *d.running.lock().unwrap() == 0
+            && server_idle
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(d.cfg.max_idle_secs)
         {
             let _ = zel_exec::layout::append_server_log(
@@ -752,7 +755,7 @@ pub fn serve_grpc(
         // the server has been idle for at least 5 minutes (`IdleServerTasks` / Bazel behavior).
         if d.cfg.shutdown_on_low_sys_mem
             && d.cfg.max_idle_secs > 0
-            && *d.running.lock().unwrap() == 0
+            && server_idle
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(300)
             && last_mem_check.elapsed() >= Duration::from_secs(5)
         {
@@ -770,7 +773,7 @@ pub fn serve_grpc(
         // `--idle_server_tasks`: persist the action cache once, after 10s of idleness.
         if d.cfg.idle_server_tasks
             && !idle_tasks_done
-            && *d.running.lock().unwrap() == 0
+            && server_idle
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(10)
         {
             idle_tasks_done = true;
@@ -783,12 +786,7 @@ pub fn serve_grpc(
         }
         // `--idle_server_tasks` + `--experimental_disk_cache_gc_*`: run disk cache GC in the
         // background once per idle period after `disk_cache_gc_idle_delay`.
-        if d.cfg.idle_server_tasks
-            && !accepted_client
-            && active_disk_cache_gc.is_none()
-            && d.active_connections.load(Ordering::SeqCst) == 0
-            && *d.running.lock().unwrap() == 0
-        {
+        if d.cfg.idle_server_tasks && server_idle && active_disk_cache_gc.is_none() {
             let epoch = d.activity_epoch.load(Ordering::SeqCst);
             if disk_cache_gc_done_epoch != Some(epoch) {
                 if let Some(gc_cfg) =
