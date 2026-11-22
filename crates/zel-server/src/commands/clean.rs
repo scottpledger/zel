@@ -293,8 +293,10 @@ impl BlazeRuntime {
             None => format!("{}-", product_name()),
         };
 
+        self.configure_watchfs(&parsed);
         if expunge && !r#async {
             self.skyframe.evaluator.clear();
+            self.skyframe.reset_diff_awareness();
             // Delete the subdirectories first, keeping server directory intact until daemon shutdown
             make_writable_tree(&output_base);
             if let Ok(rd) = std::fs::read_dir(&output_base) {
@@ -313,6 +315,7 @@ impl BlazeRuntime {
             }
         } else if expunge {
             self.skyframe.evaluator.clear();
+            self.skyframe.reset_diff_awareness();
             match move_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
@@ -335,6 +338,7 @@ impl BlazeRuntime {
             }
         } else {
             self.skyframe.evaluator.clear();
+            self.skyframe.reset_diff_awareness();
             let execroot = output_base.join("execroot");
             let is_symlink = std::fs::symlink_metadata(&execroot)
                 .map(|m| m.file_type().is_symlink())

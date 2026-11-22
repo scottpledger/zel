@@ -594,6 +594,10 @@ pub struct ProcessWrapperOptions {
     /// When set to true while the command runs, its process group is killed (dynamic execution
     /// cancels the losing branch, the equivalent of Bazel interrupting the spawn thread).
     pub cancel: Option<CancelFlag>,
+    /// On cancellation, send `SIGTERM` first (then escalate to `SIGKILL` after `kill_delay_secs`)
+    /// without installing a process-wide `SIGTERM` signal handler. Used when launching an external
+    /// `linux-sandbox` / `process-wrapper` child so it can reap its own child session cleanly.
+    pub cancel_with_sigterm: bool,
     /// Close child stdin (`/dev/null`) instead of inheriting the parent's stdin (`LocalSpawnRunner`).
     pub close_stdin: bool,
     /// Optional live output sink receiving stdout/stderr chunks while the child is running.
@@ -612,6 +616,7 @@ impl Default for ProcessWrapperOptions {
             debug: false,
             args: Vec::new(),
             cancel: None,
+            cancel_with_sigterm: false,
             close_stdin: false,
             stream_out: None,
         }
@@ -1306,6 +1311,46 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     Ok((termination, wrapper_sig))
 }
 
+/// Entry point for the `process-wrapper` standalone binary and multi-call `zel` dispatch.
+pub fn main_entry(argv: &[String]) -> ! {
+    let program = argv
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "process-wrapper".to_string());
+    let args = argv.get(1..).unwrap_or(&[]);
+    let opt = match parse_args(&program, args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprint!("{msg}");
+            std::process::exit(1);
+        }
+    };
+    let (termination, wrapper_sig) = match run_standalone(&opt) {
+        Ok(res) => res,
+        Err(e) => {
+            eprintln!("process-wrapper: execvp({}, ...): {e}", opt.args[0]);
+            std::process::exit(1);
+        }
+    };
+    if let Some(sig) = wrapper_sig {
+        #[cfg(unix)]
+        unsafe {
+            reraise_signal_to_self(sig);
+        }
+        std::process::exit(128 + sig);
+    }
+    match termination {
+        Termination::Signaled(sig) => {
+            #[cfg(unix)]
+            unsafe {
+                reraise_signal_to_self(sig);
+            }
+            std::process::exit(128 + sig);
+        }
+        Termination::Exited(c) => std::process::exit(c),
+    }
+}
+
 /// Normalizes `argv[0]` for Windows `CreateProcessW`, matching Bazel's
 /// `WindowsSubprocessFactory.processArgv0` and `AsExecutablePathForCreateProcess`: any executable
 /// path containing `'/'` or `'\\'` has `'/'` converted to `'\\'` so Windows command-line parsers
@@ -1502,8 +1547,10 @@ pub fn run(
                 if ext_sig == 0 {
                     cancelled = true;
                 }
-                if opt.graceful_sigterm {
-                    forwarded_sigterm = true;
+                if opt.graceful_sigterm || opt.cancel_with_sigterm {
+                    if opt.graceful_sigterm {
+                        forwarded_sigterm = true;
+                    }
                     if term_sent.is_none() {
                         signal_process_group(pid as u32, SIGTERM);
                         term_sent = Some(Instant::now());

@@ -31,7 +31,7 @@ use crate::{
 };
 use std::any::Any;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use zel_cmdline::PackageIdentifier;
 use zel_packages::{Package, PackageCache, PackageLoadError, PackageLoader};
 use zel_vfs::{FileSystem, PathFragment, RootedPath};
@@ -54,7 +54,7 @@ pub struct SkyframeExecutor {
     raw_fs: Arc<dyn FileSystem>,
     recording_fs: Arc<dyn FileSystem>,
     pkg_ctx: Arc<PackageLoadContext>,
-    diff: Mutex<Arc<dyn DiffAwareness>>,
+    diff: Arc<RwLock<Arc<dyn DiffAwareness>>>,
     last_loading_options: Mutex<Option<String>>,
     track_incremental_state: std::sync::atomic::AtomicBool,
     analysis_cache_discarded: std::sync::atomic::AtomicBool,
@@ -86,17 +86,29 @@ impl SkyframeExecutor {
     ) -> Arc<Self> {
         let mut evaluator = InMemoryMemoizingEvaluator::new();
         let pkg_ctx = Arc::new(PackageLoadContext::default());
+        let diff = Arc::new(RwLock::new(default_awareness()));
+        let watch_hook: crate::WatchHook = {
+            let diff_slot = Arc::clone(&diff);
+            Arc::new(move |root, path, is_dir| {
+                let d = Arc::clone(&diff_slot.read().unwrap());
+                d.prepare_watch(root, path, is_dir);
+            })
+        };
         evaluator
             .register_function(
                 SkyFunctionName::FILE_STATE,
-                Arc::new(FileStateFunction::new(Arc::clone(&raw_fs))),
+                Arc::new(FileStateFunction::with_watch_hook(
+                    Arc::clone(&raw_fs),
+                    Arc::clone(&watch_hook),
+                )),
             )
             .register_function(SkyFunctionName::FILE, Arc::new(crate::FileFunction))
             .register_function(
                 SkyFunctionName::DIRECTORY_LISTING,
-                Arc::new(DirectoryListingStateFunction {
-                    fs: Arc::clone(&raw_fs),
-                }),
+                Arc::new(DirectoryListingStateFunction::with_watch_hook(
+                    Arc::clone(&raw_fs),
+                    watch_hook,
+                )),
             )
             .register_function(
                 SkyFunctionName::PACKAGE_LOOKUP,
@@ -136,7 +148,7 @@ impl SkyframeExecutor {
             recording_fs: RecordingFileSystem::new(Arc::clone(&raw_fs)),
             raw_fs,
             pkg_ctx,
-            diff: Mutex::new(default_awareness()),
+            diff,
             last_loading_options: Mutex::new(None),
             track_incremental_state: std::sync::atomic::AtomicBool::new(true),
             analysis_cache_discarded: std::sync::atomic::AtomicBool::new(false),
@@ -164,7 +176,20 @@ impl SkyframeExecutor {
     }
 
     pub fn set_diff_awareness(&self, d: Arc<dyn DiffAwareness>) {
-        *self.diff.lock().unwrap() = d;
+        d.on_attached(self.evaluator.node_count() > 0);
+        *self.diff.write().unwrap() = d;
+    }
+
+    pub fn diff_awareness(&self) -> Arc<dyn DiffAwareness> {
+        Arc::clone(&self.diff.read().unwrap())
+    }
+
+    pub fn diff_awareness_name(&self) -> &'static str {
+        self.diff.read().unwrap().name()
+    }
+
+    pub fn reset_diff_awareness(&self) {
+        self.diff.read().unwrap().reset();
     }
 
     /// `--notrack_incremental_state` (or `--batch && --discard_analysis_cache`): disables
@@ -173,6 +198,7 @@ impl SkyframeExecutor {
         let prev = self.track_incremental_state.swap(track, Ordering::SeqCst);
         if !track && prev {
             self.evaluator.clear();
+            self.reset_diff_awareness();
         }
     }
 
@@ -220,6 +246,7 @@ impl SkyframeExecutor {
         let mut state_reset = false;
         if !self.track_incremental_state.load(Ordering::SeqCst) {
             self.evaluator.clear();
+            self.reset_diff_awareness();
             *self.last_loading_options.lock().unwrap() = None;
             state_reset = true;
         } else if self.analysis_cache_discarded.swap(false, Ordering::SeqCst) {
@@ -238,7 +265,7 @@ impl SkyframeExecutor {
             SkyKey::Precomputed(LOADING_OPTIONS_KEY.to_string()),
             Arc::new(StringSkyValue(loading_options.to_string())),
         );
-        let diff = self.diff.lock().unwrap().clone();
+        let diff = Arc::clone(&self.diff.read().unwrap());
         report.diff = diff.name().to_string();
         let modified = diff.get_diff(&self.evaluator, self.raw_fs.as_ref());
         if let ModifiedFileSet::Keys(k) = &modified {

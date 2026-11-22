@@ -1351,6 +1351,7 @@ pub fn execute_spawn_local_with(
         kill_delay_secs: kill_delay.as_secs_f64(),
         args,
         cancel: hooks.cancel.clone(),
+        cancel_with_sigterm: using_external_pw,
         close_stdin: true,
         stream_out: hooks
             .stream_out

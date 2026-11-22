@@ -1223,6 +1223,7 @@ dependencies = [
  "zel-options",
  "zel-proto",
  "zel-remote",
+ "zel-sandbox",
  "zel-server",
  "zel-util",
  "zel-vfs",

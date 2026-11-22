@@ -13,9 +13,37 @@
 // limitations under the License.
 
 use std::io;
+use std::path::Path;
 use std::sync::Arc;
 use zel_client::{execute_cli_with_exec, normalize_canonical_path, perform_exec_request};
 use zel_vfs::{LocalFileSystem, PathFragment};
+
+fn maybe_dispatch_embedded_tool() {
+    let mut raw_args = std::env::args_os();
+    let Some(arg0) = raw_args.next() else {
+        return;
+    };
+    let Some(tool_name) = Path::new(&arg0).file_name().and_then(|n| n.to_str()) else {
+        return;
+    };
+    let stem = tool_name
+        .strip_suffix(".exe")
+        .or_else(|| tool_name.strip_suffix(".EXE"))
+        .unwrap_or(tool_name);
+    match stem {
+        "linux-sandbox" | "zel-linux-sandbox" => {
+            let mut argv = vec![arg0.to_string_lossy().into_owned()];
+            argv.extend(raw_args.map(|a| a.to_string_lossy().into_owned()));
+            zel_sandbox::linux_sandbox::main_entry(&argv);
+        }
+        "process-wrapper" | "zel-process-wrapper" => {
+            let mut argv = vec![arg0.to_string_lossy().into_owned()];
+            argv.extend(raw_args.map(|a| a.to_string_lossy().into_owned()));
+            zel_sandbox::process_wrapper::main_entry(&argv);
+        }
+        _ => {}
+    }
+}
 
 fn canonical_cwd() -> String {
     let Ok(cur) = std::env::current_dir() else {
@@ -26,6 +54,11 @@ fn canonical_cwd() -> String {
 }
 
 fn main() {
+    maybe_dispatch_embedded_tool();
+    if let Ok(exe) = std::env::current_exe() {
+        zel_sandbox::sandbox::register_self_dispatch_exe(exe);
+    }
+
     zel_server::sys::setup_std_streams();
     zel_server::sys::unlimit_resources();
 
