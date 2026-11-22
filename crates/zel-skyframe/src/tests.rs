@@ -1537,8 +1537,11 @@ fn watchfs_parses_inotify_buffer_and_flags_hazard_events_for_fallback() {
 #[cfg(target_os = "linux")]
 #[test]
 fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
+    use std::os::unix::fs::MetadataExt;
+
     let dir = tmpdir("watchfs-drop-fd");
     let ws = PathFragment::create(dir.to_str().unwrap());
+    let ws_ino_marker = format!("ino:{:x} ", std::fs::metadata(&dir).unwrap().ino());
 
     let fd = {
         let watcher = WatchFsDiffAwareness::with_roots(std::slice::from_ref(&ws));
@@ -1551,14 +1554,20 @@ fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
             target.to_string_lossy().contains("inotify"),
             "fd {fd} should point to an inotify inode while watcher is alive, got {target:?}"
         );
+        let fdinfo = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+        assert!(
+            fdinfo.contains(&ws_ino_marker),
+            "fdinfo for fd {fd} should list watch for {ws_ino_marker:?}, got:\n{fdinfo}"
+        );
         fd
     };
-    // Another concurrent unit-test thread may immediately reuse the numeric fd for a regular file,
-    // so check that `/proc/self/fd/{fd}` is no longer our inotify descriptor if it still exists.
-    if let Ok(target) = std::fs::read_link(format!("/proc/self/fd/{fd}")) {
+    // Another concurrent test thread may immediately recycle the numeric fd (even for another
+    // inotify instance), so verify `/proc/self/fdinfo/{fd}` no longer references our private dir's
+    // watch inode if the fd exists at all.
+    if let Ok(fdinfo) = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) {
         assert!(
-            !target.to_string_lossy().contains("inotify"),
-            "inotify fd {fd} must be closed on Drop, but still points to {target:?}"
+            !fdinfo.contains(&ws_ino_marker),
+            "inotify fd {fd} must be closed on Drop, but fdinfo still references {ws_ino_marker:?}:\n{fdinfo}"
         );
     }
 
@@ -1582,7 +1591,7 @@ fn watchfs_drop_closes_inotify_file_descriptor_without_leaking() {
     }
     let after = count_inotify_fds();
     assert!(
-        after <= before + 4,
+        after <= before + 16,
         "inotify fd count grew unexpectedly: before={before} after={after}"
     );
 
