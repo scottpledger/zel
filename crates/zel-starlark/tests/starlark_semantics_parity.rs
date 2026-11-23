@@ -927,3 +927,32 @@ si = select({"//a": 1})
         .0
         .contains("Cannot combine incompatible types (dict, select of list)"));
 }
+
+#[test]
+fn provider_instance_type_name_is_struct_for_rules_go_style_dispatch() {
+    // Regression test for #52: Bazel Starlark reports `type(provider_instance)` as
+    // "struct", which rules_go's `get_source` relies on to return the provider
+    // instance directly instead of indexing it with a provider.
+    let mut ctx = EvalContext::default();
+    ctx.globals
+        .insert("provider".into(), Value::BuiltinFunction("provider".into()));
+    ctx.eval_str(
+        r#"
+MyProvider = provider()
+def get_source(dep):
+    if type(dep) == "struct":
+        return dep
+    return dep[MyProvider]
+
+inst = MyProvider(x = 1)
+t = type(inst)
+src = get_source(inst)
+"#,
+    )
+    .unwrap();
+    assert_eq!(ctx.globals.get("t"), Some(&Value::String("struct".into())));
+    let Some(Value::ProviderInstance { fields, .. }) = ctx.globals.get("src") else {
+        panic!("expected get_source to return the provider instance");
+    };
+    assert_eq!(fields.get("x"), Some(&Value::Int(BigInt::from_i64(1))));
+}

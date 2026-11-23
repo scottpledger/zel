@@ -174,7 +174,7 @@ impl Value {
             }
             Self::Struct(_) => "struct",
             Self::Provider { .. } => "Provider",
-            Self::ProviderInstance { .. } => "ProviderInstance",
+            Self::ProviderInstance { .. } => "struct",
             Self::RuleCallable { .. } => "rule",
             Self::UserFunction(_) => "function",
             Self::BuiltinFunction(_) => "builtin_function_or_method",
