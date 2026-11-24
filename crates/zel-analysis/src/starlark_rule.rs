@@ -56,6 +56,14 @@ pub trait DepResolver: Send + Sync {
         Ok(cfg.clone())
     }
 
+    fn scope_configuration(
+        &self,
+        _label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
     /// Resolves execution-platform and target properties for an action's execution group.
     fn execution_properties(
         &self,

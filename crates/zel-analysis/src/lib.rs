@@ -63,6 +63,10 @@ pub struct BuildConfigurationKey {
     pub flag_values: BTreeMap<String, String>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
+    /// Resolved scopes for explicitly set Starlark build settings.
+    pub flag_scopes: BTreeMap<String, String>,
+    /// Original encoded values and types of Starlark settings touched by transitions.
+    pub flag_transition_baseline: BTreeMap<String, Option<(String, String)>>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: BTreeMap<String, String>,
@@ -175,6 +179,8 @@ impl BuildConfigurationKey {
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
+            flag_scopes: BTreeMap::new(),
+            flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
             transition_changes: BTreeMap::new(),
@@ -433,10 +439,15 @@ impl BuildConfigurationKey {
         if exclude_defines {
             out.user_defines.clear();
         }
-        if exclude_starlark_flags {
-            out.flag_values.clear();
-            out.flag_types.clear();
-        }
+        let keep_starlark = |name: &str| match self.flag_scopes.get(name).map(String::as_str) {
+            Some("PROJECT" | "UNIVERSAL") => true,
+            Some("TARGET") => false,
+            _ => !exclude_starlark_flags,
+        };
+        out.flag_values.retain(|name, _| keep_starlark(name));
+        out.flag_types.retain(|name, _| keep_starlark(name));
+        out.flag_scopes.retain(|name, _| keep_starlark(name));
+        out.flag_transition_baseline.retain(|name, _| keep_starlark(name));
         let overridden_non_preserved: Vec<String> = out
             .options
             .keys()
@@ -453,7 +464,7 @@ impl BuildConfigurationKey {
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
             Some("platforms") => true,
             Some(name) => is_preserved_native(name),
-            None => !exclude_starlark_flags,
+            None => keep_starlark(k),
         };
         out.transition_changes.retain(|k, _| keep_change(k));
         out.transition_baseline.retain(|k, _| keep_change(k));
@@ -834,6 +845,9 @@ impl BuildConfigurationKey {
                 None => v.clone(),
             };
             o.starlark.insert(label.to_string(), rendered);
+            if let Some(scope) = self.flag_scopes.get(k) {
+                o.scopes.insert(label.to_string(), scope.clone());
+            }
         }
         o.normalize();
         if self.is_exec {

@@ -900,12 +900,22 @@ impl BuildOptions {
                 o.set("define", d.clone());
             }
         }
-        if src
+        let exclude_starlark_flags = src
             .get("incompatible_exclude_starlark_flags_from_exec_config")
             .map(|v| v.display())
-            != Some("true".into())
-        {
-            o.starlark = src.starlark.clone();
+            == Some("true".into());
+        for (label, value) in &src.starlark {
+            let keep = match src.scopes.get(label).map(String::as_str) {
+                Some("PROJECT" | "UNIVERSAL") => true,
+                Some("TARGET") => false,
+                _ => !exclude_starlark_flags,
+            };
+            if keep {
+                o.starlark.insert(label.clone(), value.clone());
+                if let Some(scope) = src.scopes.get(label) {
+                    o.scopes.insert(label.clone(), scope.clone());
+                }
+            }
         }
         let get = |o: &BuildOptions, n: &str| o.get(n).cloned().unwrap_or(ConfigValue::Null);
         let orig = src;
@@ -1149,6 +1159,30 @@ fn add_string(buf: &mut Vec<u8>, s: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exec_preserves_project_and_universal_flags() {
+        let mut options = BuildOptions::defaults("k8");
+        options.set(
+            "incompatible_exclude_starlark_flags_from_exec_config",
+            ConfigValue::Scalar("true".into()),
+        );
+        for (label, scope) in [
+            ("//:project", "PROJECT"),
+            ("//:universal", "UNIVERSAL"),
+            ("//:target", "TARGET"),
+            ("//:default", "DEFAULT"),
+        ] {
+            options.starlark.insert(label.into(), "value".into());
+            options.scopes.insert(label.into(), scope.into());
+        }
+        let exec = options.exec("//:exec");
+        assert!(exec.starlark.contains_key("//:project"));
+        assert!(exec.starlark.contains_key("//:universal"));
+        assert!(!exec.starlark.contains_key("//:target"));
+        assert!(!exec.starlark.contains_key("//:default"));
+        assert_eq!(exec.scopes.get("//:project").map(String::as_str), Some("PROJECT"));
+    }
 
     #[test]
     fn schema_is_sorted_for_binary_search() {

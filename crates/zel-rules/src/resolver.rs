@@ -706,6 +706,227 @@ impl TargetResolver {
         }
     }
 
+    fn project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let package = flag.package_identifier();
+        let root = self
+            .loader
+            .config()
+            .lookup
+            .resolver
+            .repo_root(package.repository())
+            .ok_or_else(|| format!("Cannot find repository for {}", flag.canonical_form()))?;
+        let fs = &self.loader.config().lookup.fs;
+        let mut dir = Some(package.package_fragment().clone());
+        let mut project = None;
+        while let Some(path) = dir {
+            let package_dir = root.get_relative(&path);
+            let has_build = ["BUILD.bazel", "BUILD"]
+                .iter()
+                .try_fold(false, |found, name| {
+                    let status = fs
+                        .stat_if_found(&package_dir.get_relative_str(name), true)
+                        .map_err(|e| e.to_string())?;
+                    Ok::<_, String>(found || status.is_some_and(|s| s.is_file))
+                })?;
+            if has_build {
+                let file = package_dir.get_relative_str("PROJECT.scl");
+                if let Some(status) = fs.stat_if_found(&file, true).map_err(|e| e.to_string())? {
+                    if !status.is_file {
+                        return Err(format!("{file} is not a file"));
+                    }
+                    let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                        .map_err(|e| e.to_string())?;
+                    project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
+                    break;
+                }
+            }
+            dir = path.parent_directory();
+        }
+        let Some(mut label) = project else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            if !seen.insert(label.clone()) {
+                return Err(format!(
+                    "PROJECT.scl alias cycle at {}",
+                    label.canonical_form()
+                ));
+            }
+            let project = self.loader.load_bzl_export(&label, "project")?;
+            let zel_starlark::Value::Dict(project) = project else {
+                return Err(format!(
+                    "{}: project must be a dictionary",
+                    label.canonical_form()
+                ));
+            };
+            let entries = project.lock().unwrap().items();
+            let find = |name: &str| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(name))
+                    .map(|(_, v)| v)
+            };
+            if entries.iter().any(|(key, _)| key.as_str().is_none()) {
+                return Err(format!(
+                    "{}: project keys must be strings",
+                    label.canonical_form()
+                ));
+            }
+            if let Some(actual) = find("actual") {
+                if entries.len() != 1 {
+                    return Err(format!(
+                        "{}: project alias cannot contain other keys",
+                        label.canonical_form()
+                    ));
+                }
+                let raw = actual.as_str().ok_or_else(|| {
+                    format!(
+                        "{}: project actual must be a string",
+                        label.canonical_form()
+                    )
+                })?;
+                let mapping = self
+                    .loader
+                    .config()
+                    .lookup
+                    .resolver
+                    .mapping(label.repository());
+                label =
+                    Label::parse_with_package_context(raw, label.package_identifier(), &mapping)
+                        .map_err(|e| e.to_string())?;
+                continue;
+            }
+            let Some(directories) = find("active_directories") else {
+                return Ok(None);
+            };
+            let zel_starlark::Value::Dict(directories) = directories else {
+                return Err(format!(
+                    "{}: active_directories must be a dictionary",
+                    label.canonical_form()
+                ));
+            };
+            let entries = directories.lock().unwrap().items();
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            for (name, value) in &entries {
+                if name.as_str().is_none() {
+                    return Err(format!(
+                        "{}: active_directories keys must be strings",
+                        label.canonical_form()
+                    ));
+                }
+                let zel_starlark::Value::List(dirs) = value else {
+                    return Err(format!(
+                        "{}: active_directories must contain lists of strings",
+                        label.canonical_form()
+                    ));
+                };
+                if dirs
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .any(|item| item.as_str().is_none())
+                {
+                    return Err(format!(
+                        "{}: active_directories must contain strings",
+                        label.canonical_form()
+                    ));
+                }
+            }
+            let Some((_, default)) = entries.iter().find(|(k, _)| k.as_str() == Some("default"))
+            else {
+                return Err(format!(
+                    "{}: active_directories must contain 'default'",
+                    label.canonical_form()
+                ));
+            };
+            let zel_starlark::Value::List(directories) = default else {
+                return Err(format!(
+                    "{}: active_directories must contain lists of strings",
+                    label.canonical_form()
+                ));
+            };
+            let mut result = Vec::new();
+            for value in &directories.lock().unwrap().elements {
+                result.push(
+                    value
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: active_directories must contain strings",
+                                label.canonical_form()
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            return Ok((!result.is_empty()).then_some(result));
+        }
+    }
+
+    fn scoped_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let mut out = cfg.clone();
+        let flags: std::collections::BTreeSet<String> = cfg
+            .flag_values
+            .keys()
+            .chain(cfg.flag_transition_baseline.keys())
+            .cloned()
+            .collect();
+        for key in flags {
+            let flag = Label::parse_canonical(&key).map_err(|e| e.to_string())?;
+            let pkg = self.package(flag.package_identifier())?;
+            let Some(Target::Rule(rule)) = pkg.targets.get(flag.name()) else {
+                return Err(format!("No build setting found for {key}"));
+            };
+            let scope = match rule.extra.attr_values.get("scope") {
+                Some(AttrValue::Str(scope)) => match scope.to_ascii_uppercase().as_str() {
+                    "UNIVERSAL" => "UNIVERSAL",
+                    "TARGET" => "TARGET",
+                    "PROJECT" => "PROJECT",
+                    _ => return Err(format!("{key}: invalid scope '{scope}'")),
+                },
+                _ => continue,
+            };
+            if scope == "PROJECT" {
+                let in_scope = self.project_directories(&flag)?.is_some_and(|dirs| {
+                    let target = label.canonical_form();
+                    dirs.iter().any(|path| target.starts_with(path))
+                });
+                if !in_scope {
+                    if let Some(baseline) = cfg.flag_transition_baseline.get(&key) {
+                        match baseline {
+                            Some((value, ty)) => {
+                                out.flag_values.insert(key.clone(), value.clone());
+                                out.flag_types.insert(key.clone(), ty.clone());
+                            }
+                            None => {
+                                out.flag_values.remove(&key);
+                                out.flag_types.remove(&key);
+                            }
+                        }
+                        out.transition_changes.remove(&key);
+                    }
+                }
+            }
+            if out.flag_values.contains_key(&key) {
+                out.flag_scopes.insert(key, scope.to_string());
+            } else {
+                out.flag_scopes.remove(&key);
+            }
+        }
+        Ok(out)
+    }
+
     /// Analyses `label` in `cfg` (memoized).
     pub fn analyze(
         &self,
@@ -759,6 +980,9 @@ impl TargetResolver {
             } else {
                 cfg
             };
+            let scoped = self.scoped_configuration(label, cfg)?;
+            adj_cfg = scoped;
+            let cfg = &adj_cfg;
             if !cfg.is_exec && !cfg.core_only {
                 let keep =
                     loaded_target
@@ -781,13 +1005,8 @@ impl TargetResolver {
                             _ => false,
                         })
                         .unwrap_or(false);
-                if keep != cfg.keep_test {
-                    adj_cfg = cfg.clone();
-                    adj_cfg.keep_test = keep;
-                    &adj_cfg
-                } else {
-                    cfg
-                }
+                adj_cfg.keep_test = keep;
+                &adj_cfg
             } else {
                 cfg
             }
@@ -1826,6 +2045,14 @@ impl DepResolver for TargetResolver {
         cfg: &BuildConfigurationKey,
     ) -> Result<BuildConfigurationKey, String> {
         self.config.platform_mapping.map(cfg)
+    }
+
+    fn scope_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        self.scoped_configuration(label, cfg)
     }
 
     fn execution_properties(

@@ -814,6 +814,9 @@ fn set_setting_with_spec(
         None
     };
 
+    cfg.flag_transition_baseline
+        .entry(resolved.clone())
+        .or_insert_with(|| cfg.flag_values.get(resolved).map(|v| (v.clone(), spec.ty.clone())));
     if new_rendered == def_rendered {
         cfg.flag_values.remove(resolved);
         cfg.flag_types.remove(resolved);

@@ -184,6 +184,140 @@ probe(name = "use")
 }
 
 #[test]
+fn project_scoped_flag_transitions_reset_outside_active_directories() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "package_group(name = 'allow', packages = ['//...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.attr._flag[Info].value)]
+probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
+def _transition(settings, attr):
+    return {"//proj:flag": "changed"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//proj:flag"])
+def _parent(ctx):
+    return [Info(value = ctx.attr.dep[0][Info].value)]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "//:allow"),
+})
+def _exec_parent(ctx):
+    return [Info(value = ctx.attr.dep[Info].value)]
+exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg = "exec")})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "proj/BUILD",
+        r#"
+load("//:defs.bzl", "flag", "probe", "parent", "exec_parent")
+package(default_visibility = ["//visibility:public"])
+flag(name = "flag", scope = "project", build_setting_default = "default")
+probe(name = "inside")
+parent(name = "inside_parent", dep = ":inside")
+parent(name = "outside_parent", dep = "//outside:probe")
+exec_parent(name = "exec_parent", dep = ":inside")
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "proj/PROJECT.scl",
+        r#"project = {"active_directories": {"default": ["//proj"]}}"#,
+    );
+    write(
+        &fs,
+        &root,
+        "outside/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    for (baseline, outside) in [(Some("baseline"), "baseline"), (None, "default")] {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        if let Some(value) = baseline {
+            cfg.flag_values.insert("//proj:flag".into(), value.into());
+            cfg.flag_types.insert("//proj:flag".into(), "string".into());
+        }
+        for (name, expected) in [("inside_parent", "changed"), ("outside_parent", outside)] {
+            let label = Label::parse_canonical(&format!("//proj:{name}")).unwrap();
+            let ct = resolver.analyze(&label, &cfg).unwrap();
+            let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected));
+        }
+    }
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.flag_values
+        .insert("//proj:flag".into(), "baseline".into());
+    cfg.flag_types.insert("//proj:flag".into(), "string".into());
+    cfg.options.insert(
+        "incompatible_exclude_starlark_flags_from_exec_config".into(),
+        "true".into(),
+    );
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//proj:exec_parent").unwrap(), &cfg)
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("baseline"));
+
+    write(
+        &fs,
+        &root,
+        "proj/PROJECT.scl",
+        r#"project = {"actual": "//:PROJECT.scl"}"#,
+    );
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = {"active_directories": {"default": ["//proj", "//outside"]}}"#,
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let ct = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("changed"));
+
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = {"active_directories": {"other": ["//outside"]}}"#,
+    );
+    let resolver = resolver_for(fs, root);
+    let err = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap_err();
+    assert!(err.contains("must contain 'default'"), "{err}");
+}
+
+#[test]
 fn ctx_features_merges_package_rule_and_global_features() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

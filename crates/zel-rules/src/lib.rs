@@ -670,6 +670,7 @@ fn analyze_rule_inner(
                     )
                 })?;
                 cfg = resolver.map_platform_configuration(&cfg)?;
+                cfg = resolver.scope_configuration(&rule.label, &cfg)?;
             }
         }
         let mut inputs = AnalysisInputs::new(resolver.clone());
