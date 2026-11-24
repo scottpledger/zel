@@ -61,6 +61,8 @@ pub struct BuildConfigurationKey {
     pub user_defines: BTreeMap<String, String>,
     /// Starlark build-setting values (`--//pkg:flag=v`), keyed by canonical label string.
     pub flag_values: BTreeMap<String, String>,
+    /// Exact elements of list-valued Starlark settings in `flag_values`.
+    pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
@@ -174,6 +176,7 @@ impl BuildConfigurationKey {
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
+            flag_list_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
@@ -435,6 +438,7 @@ impl BuildConfigurationKey {
         }
         if exclude_starlark_flags {
             out.flag_values.clear();
+            out.flag_list_values.clear();
             out.flag_types.clear();
         }
         let overridden_non_preserved: Vec<String> = out
@@ -829,9 +833,14 @@ impl BuildConfigurationKey {
                 .strip_prefix("@@")
                 .filter(|r| r.starts_with("//"))
                 .unwrap_or(k);
-            let rendered = match self.flag_types.get(k) {
-                Some(ty) => starlark_rule::render_flag_value(ty, v),
-                None => v.clone(),
+            let rendered = if let Some(items) = self.flag_list_values.get(k) {
+                o.starlark_lists.insert(label.to_string(), items.clone());
+                format!("[{}]", items.join(", "))
+            } else {
+                match self.flag_types.get(k) {
+                    Some(ty) => starlark_rule::render_flag_value(ty, v),
+                    None => v.clone(),
+                }
             };
             o.starlark.insert(label.to_string(), rendered);
         }

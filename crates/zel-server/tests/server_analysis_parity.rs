@@ -4,6 +4,8 @@ use zel_proto::command_server::{ExecRequest, RunRequest};
 use zel_server::{BlazeDirectories, BlazeRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
+mod common;
+
 struct Ws {
     ws: PathBuf,
     rt: BlazeRuntime,
@@ -52,7 +54,18 @@ impl Ws {
     }
 
     fn run(&self, argv: &[&str]) -> (i32, String, String, Option<ExecRequest>) {
-        let arg: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let mut args = vec![argv[0].to_string()];
+        if matches!(
+            argv[0],
+            "build" | "query" | "aquery" | "run" | "test" | "coverage"
+        ) {
+            args.push(format!(
+                "--registry={}",
+                zel_bzlmod::file_url_for_path(common::local_registry())
+            ));
+        }
+        args.extend(argv[1..].iter().map(|s| s.to_string()));
+        let arg: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let req = RunRequest {
             cookie: "c".into(),
             arg,

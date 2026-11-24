@@ -32,6 +32,42 @@ fn eval_err(src: &str) -> String {
 }
 
 #[test]
+fn native_provider_defaults_and_test_environment_identity() {
+    let mut ctx = EvalContext::default();
+    ctx.globals.insert(
+        "DefaultInfo".into(),
+        Value::Provider {
+            name: "DefaultInfo".into(),
+        },
+    );
+    ctx.globals.insert(
+        "TestEnvironment".into(),
+        Value::Provider {
+            name: "TestEnvironment".into(),
+        },
+    );
+    ctx.eval_str(
+        r#"
+empty = DefaultInfo()
+explicit = DefaultInfo(files = None, data_runfiles = None, default_runfiles = None)
+a = empty.files
+b = empty.files_to_run
+c = empty.data_runfiles
+d = empty.default_runfiles
+e = explicit.files
+env = TestEnvironment({"FOO": "bar"})
+"#,
+    )
+    .unwrap();
+    for name in ["a", "b", "c", "d", "e"] {
+        assert_eq!(ctx.globals.get(name), Some(&Value::None), "{name}");
+    }
+    assert!(
+        matches!(ctx.globals.get("env"), Some(Value::ProviderInstance { provider_name, .. }) if provider_name == "RunEnvironmentInfo")
+    );
+}
+
+#[test]
 fn non_associative_comparisons_rejected_unless_parenthesized() {
     let err = eval_err("x = 1 < 2 < 3");
     assert!(err.contains("not associative"), "got: {err}");

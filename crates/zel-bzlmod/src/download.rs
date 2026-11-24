@@ -1501,8 +1501,11 @@ impl Downloader {
             connect_timeout,
             self.timeout,
             None,
-            #[cfg(test)]
-            self.extra_root_certs.as_deref(),
+            UreqTlsOptions {
+                cache: None,
+                #[cfg(test)]
+                extra_root_certs: self.extra_root_certs.as_deref(),
+            },
         )
     }
 
@@ -1710,6 +1713,12 @@ fn map_ureq_error(err: ureq::Error, url: &Url, clean_url: &str) -> FetchError {
     }
 }
 
+struct UreqTlsOptions<'a> {
+    cache: Option<&'a OnceLock<ureq::tls::TlsConfig>>,
+    #[cfg(test)]
+    extra_root_certs: Option<&'a [Vec<u8>]>,
+}
+
 fn native_ureq_single_hop(
     url: &Url,
     headers: &[(String, String)],
@@ -1717,7 +1726,7 @@ fn native_ureq_single_hop(
     connect_timeout: Duration,
     io_timeout: Duration,
     global_timeout: Option<Duration>,
-    #[cfg(test)] extra_root_certs: Option<&[Vec<u8>]>,
+    tls: UreqTlsOptions<'_>,
 ) -> Result<SingleHopResponse, FetchError> {
     for (k, v) in headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
@@ -1742,6 +1751,28 @@ fn native_ureq_single_hop(
         ureq::config::AutoHeaderValue::Provided(Arc::new("bazel/9.3.2".to_string()))
     };
 
+    #[cfg(test)]
+    let tls_cache = if tls.extra_root_certs.is_some() {
+        None
+    } else {
+        tls.cache
+    };
+    #[cfg(not(test))]
+    let tls_cache = tls.cache;
+    let tls_config = match tls_cache {
+        Some(cache) => cache
+            .get_or_init(|| {
+                build_ureq_tls_config(
+                    #[cfg(test)]
+                    None,
+                )
+            })
+            .clone(),
+        None => build_ureq_tls_config(
+            #[cfg(test)]
+            tls.extra_root_certs,
+        ),
+    };
     let mut cfg = ureq::Agent::config_builder()
         .http_status_as_error(false)
         .max_redirects(0)
@@ -1751,10 +1782,7 @@ fn native_ureq_single_hop(
         .proxy(resolved_proxy)
         .accept_encoding(ureq::config::AutoHeaderValue::None)
         .user_agent(user_agent)
-        .tls_config(build_ureq_tls_config(
-            #[cfg(test)]
-            extra_root_certs,
-        ));
+        .tls_config(tls_config);
     if !connect_timeout.is_zero() {
         cfg = cfg.timeout_connect(Some(connect_timeout));
     }
@@ -1986,6 +2014,7 @@ pub(crate) fn native_http_get_single_hop(
     connect_timeout: Duration,
     io_timeout: Duration,
     global_timeout: Option<Duration>,
+    tls_cache: Option<&OnceLock<ureq::tls::TlsConfig>>,
 ) -> Result<SingleHopResponse, FetchError> {
     if url.scheme == "http" {
         let proxy = resolve_http_proxy(&url.host, client_env);
@@ -2006,8 +2035,11 @@ pub(crate) fn native_http_get_single_hop(
         connect_timeout,
         io_timeout,
         global_timeout,
-        #[cfg(test)]
-        None,
+        UreqTlsOptions {
+            cache: tls_cache,
+            #[cfg(test)]
+            extra_root_certs: None,
+        },
     )
 }
 
@@ -3752,7 +3784,10 @@ mod tests {
                 Duration::from_secs(5),
                 Duration::from_secs(5),
                 None,
-                None,
+                UreqTlsOptions {
+                    cache: None,
+                    extra_root_certs: None,
+                },
             )
             .unwrap();
             assert_eq!(hop.code, 302);
@@ -4014,6 +4049,62 @@ mod tests {
                 format!("url={hop3_url}|proxy=<none>"),
             ]
         );
+    }
+
+    #[test]
+    fn registry_tls_cache_reuses_trust_without_leaking_it() {
+        if !net_ok() {
+            return;
+        }
+        let (ca_der, server_config) = make_test_https_cert_and_server_cfg();
+        let (port, _) = serve_https(5, server_config, |_, _| ok(b"cached"));
+        let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
+        let cache = OnceLock::new();
+        let response = native_ureq_single_hop(
+            &url,
+            &[],
+            &BTreeMap::new(),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Some(Duration::from_secs(5)),
+            UreqTlsOptions {
+                cache: Some(&cache),
+                extra_root_certs: Some(std::slice::from_ref(&ca_der)),
+            },
+        )
+        .unwrap();
+        assert_eq!(response.body, b"cached");
+        assert!(cache.get().is_none());
+        assert!(cache.set(build_ureq_tls_config(Some(&[ca_der]))).is_ok());
+        for _ in 0..2 {
+            let response = native_http_get_single_hop(
+                &url,
+                &[],
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+                Some(&cache),
+            )
+            .unwrap();
+            assert_eq!(response.body, b"cached");
+        }
+        let fresh_cache = OnceLock::new();
+        for tls_cache in [Some(&fresh_cache), None] {
+            let Err(error) = native_http_get_single_hop(
+                &url,
+                &[],
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+                tls_cache,
+            ) else {
+                panic!("an untrusted certificate was accepted");
+            };
+            assert!(error.msg.contains("TLS error"), "{}", error.msg);
+        }
+        assert!(fresh_cache.get().is_some());
     }
 
     #[test]

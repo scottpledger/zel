@@ -107,6 +107,8 @@ pub struct ActionFailure {
     pub messages: Vec<String>,
     pub exit_code: i32,
     pub catastrophic: bool,
+    /// Exec paths of generated inputs (or outputs) lost during execution.
+    pub lost_inputs: Vec<String>,
 }
 
 /// Builder for execution configuration (`ExecutorBuilder.java`).
@@ -2101,6 +2103,29 @@ pub fn execute_action_with(
     reporter: &Reporter,
     opts: &ExecOptions,
 ) -> io::Result<ActionExecutionOutcome> {
+    execute_action_with_rewind(
+        action,
+        execroot,
+        fs,
+        action_cache,
+        reporter,
+        opts,
+        false,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_action_with_rewind(
+    action: &ActionAnalysisMetadata,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    action_cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    force_rewind: bool,
+    implicit_generated_input: Option<&PathFragment>,
+) -> io::Result<ActionExecutionOutcome> {
     let digest = opts.digest;
     let outputs = action.outputs();
     let started = std::time::Instant::now();
@@ -2163,6 +2188,37 @@ pub fn execute_action_with(
         .map(|a| (a.exec_path.path_string(), a))
         .collect();
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+    let builtin_ijar_exe = match action {
+        ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
+            if should_run_builtin_ijar(mnemonic, argv, execroot, fs, remote_runner) =>
+        {
+            argv.first().map(String::as_str)
+        }
+        _ => None,
+    };
+    let missing_generated_inputs = || -> Vec<String> {
+        let mut missing: Vec<String> = action_inputs
+            .iter()
+            .filter(|input| {
+                !input.is_source
+                    && builtin_ijar_exe != Some(input.exec_path.path_string())
+                    && !exists_in_action_fs(
+                        fs,
+                        execroot,
+                        input.exec_path.path_string(),
+                        !input.is_unresolved_symlink,
+                        remote_runner,
+                    )
+            })
+            .map(|input| input.exec_path.path_string().to_string())
+            .collect();
+        if let Some(input) = implicit_generated_input {
+            if !exists_in_action_fs(fs, execroot, input.path_string(), true, remote_runner) {
+                missing.push(input.path_string().to_string());
+            }
+        }
+        missing
+    };
     let input_digest_with = |p: &str, check_ttl: bool| -> Option<String> {
         let lookup_hybrid =
             || hybrid_path_digest(digest, fs, execroot, p, remote_runner, check_ttl);
@@ -2230,7 +2286,8 @@ pub fn execute_action_with(
     } else {
         false
     };
-    let is_unconditional = is_busted
+    let is_unconditional = force_rewind
+        || is_busted
         || matches!(
             action,
             ActionAnalysisMetadata::BuildInfoTranslateAction {
@@ -2265,7 +2322,10 @@ pub fn execute_action_with(
             &md_digest_of,
             &current,
         );
-        if !is_unconditional && reason == MustExecuteReason::UpToDate {
+        if !is_unconditional
+            && missing_generated_inputs().is_empty()
+            && reason == MustExecuteReason::UpToDate
+        {
             return Ok(ActionExecutionOutcome::ok(true));
         }
         if let Some(path) = &opts.explain {
@@ -2356,6 +2416,7 @@ pub fn execute_action_with(
                 messages,
                 exit_code: 1,
                 catastrophic: false,
+                lost_inputs: Vec::new(),
             }),
             wall_time_ms: 0,
             runner: None,
@@ -2389,6 +2450,7 @@ pub fn execute_action_with(
                 messages,
                 exit_code: code,
                 catastrophic,
+                lost_inputs: Vec::new(),
             }),
             wall_time_ms: started.elapsed().as_millis() as u64,
             runner,
@@ -2402,6 +2464,84 @@ pub fn execute_action_with(
                 runner: Option<String>| {
         fail_ext(messages, code, stdout, stderr, runner, false)
     };
+    let lost = |paths: Vec<String>, stdout: Vec<u8>, stderr: Vec<u8>, runner: Option<String>| {
+        let detail = if opts.rewind_lost_inputs {
+            "attempting action rewinding"
+        } else {
+            "action rewinding is disabled"
+        };
+        let mut result = fail(
+            vec![format!(
+                "ERROR: {loc}: Unexpected lost inputs ({detail}): {}",
+                paths.join(", ")
+            )],
+            1,
+            stdout,
+            stderr,
+            runner,
+        );
+        if opts.rewind_lost_inputs {
+            result.failure.as_mut().unwrap().lost_inputs = paths;
+        }
+        result
+    };
+    let missing = missing_generated_inputs();
+    if !missing.is_empty() {
+        return Ok(lost(missing, Vec::new(), Vec::new(), None));
+    }
+    if matches!(
+        action,
+        ActionAnalysisMetadata::TemplateExpansionAction { .. }
+            | ActionAnalysisMetadata::BuildInfoTranslateAction { .. }
+            | ActionAnalysisMetadata::MapDirectoryAction(_)
+    ) {
+        if let Some(remote) = remote_runner {
+            let paths: Vec<String> = action_inputs
+                .iter()
+                .filter(|input| !input.is_source)
+                .map(|input| input.exec_path.path_string().to_string())
+                .collect();
+            if let Err(error) =
+                remote.materialize_with_lost(&paths, std::path::Path::new(execroot.path_string()))
+            {
+                if let Some(path) = error.lost_path {
+                    return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
+                }
+                return Ok(fail(
+                    vec![format!("ERROR: {loc}: {}", error.message)],
+                    1,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+    }
+    if matches!(
+        action,
+        ActionAnalysisMetadata::SymlinkAction {
+            is_executable: true,
+            ..
+        }
+    ) {
+        if let (Some(remote), Some(input)) = (remote_runner, implicit_generated_input) {
+            if let Err(error) = remote.materialize_with_lost(
+                &[input.path_string().to_string()],
+                std::path::Path::new(execroot.path_string()),
+            ) {
+                if let Some(path) = error.lost_path {
+                    return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
+                }
+                return Ok(fail(
+                    vec![format!("ERROR: {loc}: {}", error.message)],
+                    1,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+    }
 
     let pre_exec_inputs: BTreeMap<String, Option<String>> = declared_inputs
         .iter()
@@ -2715,6 +2855,14 @@ pub fn execute_action_with(
             let tmpl_path = execroot.get_relative(&template.exec_path);
             let raw = match fs.read_file(&tmpl_path) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !template.is_source => {
+                    return Ok(lost(
+                        vec![template.exec_path.path_string().to_string()],
+                        Vec::new(),
+                        Vec::new(),
+                        None,
+                    ));
+                }
                 Err(_) => {
                     return Ok(fail(
                         vec![format!(
@@ -2762,6 +2910,9 @@ pub fn execute_action_with(
             let tmpl_path = execroot.get_relative(&template.exec_path);
             let raw = match fs.read_file(&tmpl_path) {
                 Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+                Err(e) if e.kind() == io::ErrorKind::NotFound && !template.is_source => {
+                    return Ok(lost(vec![template.exec_path.path_string().to_string()], Vec::new(), Vec::new(), None));
+                }
                 Err(_) => {
                     return Ok(fail(
                         vec![format!(
@@ -2919,17 +3070,8 @@ pub fn execute_action_with(
                         missing_sources.push(format!(
                             "ERROR: {loc}: {progress} failed: missing input file '{lbl}'"
                         ));
-                    } else if !opts.rewind_lost_inputs {
-                        return Ok(fail(
-                            vec![format!(
-                                "ERROR: {loc}: {progress}: Unexpected lost inputs (pass --rewind_lost_inputs to enable recovery): {}",
-                                input.exec_path.path_string()
-                            )],
-                            1,
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                        ));
+                    } else {
+                        return Ok(lost(vec![rel.to_string()], Vec::new(), Vec::new(), None));
                     }
                 }
             }
@@ -3053,6 +3195,10 @@ pub fn execute_action_with(
                     .filter(|a| a.is_unresolved_symlink)
                     .map(|a| a.exec_path.clone())
                     .collect();
+                let mut spawn_execution_info = execution_info.clone();
+                if force_rewind {
+                    spawn_execution_info.insert("zel-rewind".to_string(), String::new());
+                }
                 let spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
@@ -3066,7 +3212,7 @@ pub fn execute_action_with(
                         .filter(|a| a.is_tree_artifact)
                         .map(|a| a.exec_path.clone())
                         .collect(),
-                    execution_info: execution_info.clone(),
+                    execution_info: spawn_execution_info,
                     kill_delay: opts.runtime.as_ref().and_then(|r| r.kill_delay),
                     tool_inputs,
                     symlink_inputs,
@@ -3127,11 +3273,18 @@ pub fn execute_action_with(
                             .map(|p| p.path_string().to_string())
                             .filter(|rel| rel != exe_first)
                             .collect();
-                        if let Err(msg) = rr
-                            .materialize(&need_paths, std::path::Path::new(execroot.path_string()))
-                        {
+                        if let Err(error) = rr.materialize_with_lost(
+                            &need_paths,
+                            std::path::Path::new(execroot.path_string()),
+                        ) {
+                            if let Some(path) = error.lost_path {
+                                return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
+                            }
                             return Ok(fail(
-                                vec![format!("ERROR: {loc}: {progress} failed: {msg}")],
+                                vec![format!(
+                                    "ERROR: {loc}: {progress} failed: {}",
+                                    error.message
+                                )],
                                 1,
                                 Vec::new(),
                                 Vec::new(),
@@ -3164,7 +3317,54 @@ pub fn execute_action_with(
                         None => execute_spawn_local(&spawn, execroot, fs),
                     }
                 };
-                let res = run?;
+                let res = match run {
+                    Ok(res) => res,
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                        let missing: Vec<String> = inputs
+                            .iter()
+                            .filter(|input| {
+                                !(input.is_source
+                                    || (builtin_ijar && input.exec_path.path_string() == exe_first)
+                                    || exists_in_action_fs(
+                                        fs,
+                                        execroot,
+                                        input.exec_path.path_string(),
+                                        !input.is_unresolved_symlink,
+                                        remote_runner,
+                                    ))
+                            })
+                            .map(|input| input.exec_path.path_string().to_string())
+                            .collect();
+                        if missing.is_empty() {
+                            return Err(error);
+                        }
+                        return Ok(lost(missing, Vec::new(), Vec::new(), None));
+                    }
+                    Err(error) => return Err(error),
+                };
+                let missing_after_spawn: Vec<String> = inputs
+                    .iter()
+                    .filter(|input| {
+                        !(input.is_source
+                            || (builtin_ijar && input.exec_path.path_string() == exe_first)
+                            || exists_in_action_fs(
+                                fs,
+                                execroot,
+                                input.exec_path.path_string(),
+                                !input.is_unresolved_symlink,
+                                remote_runner,
+                            ))
+                    })
+                    .map(|input| input.exec_path.path_string().to_string())
+                    .collect();
+                if !missing_after_spawn.is_empty() {
+                    return Ok(lost(
+                        missing_after_spawn,
+                        res.stdout,
+                        res.stderr,
+                        Some(res.runner_name),
+                    ));
+                }
                 if opts.announce_subcommands
                     && sandbox_debug
                     && !matches!(res.status, SpawnStatus::MissingInputs)
@@ -3282,6 +3482,19 @@ pub fn execute_action_with(
                         outcome.stderr = res.stderr;
                     }
                     SpawnStatus::MissingInputs => {
+                        let missing_generated: Vec<String> = res
+                            .missing
+                            .iter()
+                            .filter(|path| {
+                                inputs.iter().any(|a| {
+                                    !a.is_source && a.exec_path.path_string() == path.as_str()
+                                })
+                            })
+                            .cloned()
+                            .collect();
+                        if !missing_generated.is_empty() {
+                            return Ok(lost(missing_generated, res.stdout, res.stderr, runner));
+                        }
                         let mut msgs = Vec::new();
                         for m in &res.missing {
                             let lbl = if m.starts_with("//") {
@@ -3361,6 +3574,9 @@ pub fn execute_action_with(
                         ));
                     }
                     SpawnStatus::RemoteCacheEvicted => {
+                        if !res.missing.is_empty() {
+                            return Ok(lost(res.missing, res.stdout, res.stderr, runner));
+                        }
                         let msg = res.failure_message.unwrap_or_else(|| {
                             "Lost inputs no longer available remotely".to_string()
                         });
