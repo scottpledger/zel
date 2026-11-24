@@ -17,12 +17,18 @@ fn local_registry() -> PathBuf {
         if dir.exists() {
             std::fs::remove_dir_all(&dir).expect("failed to remove stale test registry");
         }
-        let status = std::process::Command::new("python3")
-            .arg(root.join("scripts/make_vendored_registry.py"))
-            .arg(&dir)
-            .status()
-            .expect("python3 is required to build the local test registry");
-        assert!(status.success(), "failed to build local test registry");
+        let script = root.join("scripts/make_vendored_registry.py");
+        let ok = ["python3", "python"].iter().any(|python| {
+            std::process::Command::new(python)
+                .arg(&script)
+                .arg(&dir)
+                .status()
+                .is_ok_and(|status| status.success())
+        });
+        assert!(
+            ok,
+            "python3 or python is required to build the test registry"
+        );
         dir
     })
     .clone()
