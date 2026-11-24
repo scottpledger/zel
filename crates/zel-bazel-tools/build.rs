@@ -40,13 +40,20 @@ fn table(out: &mut String, name: &str, root: &Path, prebuilt: Option<&Path>) {
     }
     if let Some(prebuilt) = prebuilt {
         println!("cargo:rerun-if-changed={}", prebuilt.display());
-        for name in ["launcher.exe", "launcher_maker.exe"] {
-            let path = prebuilt.join(name);
-            out.push_str(&format!(
-                "    ({:?}, include_bytes!({:?})),\n",
-                format!("tools/launcher/{name}"),
-                path.to_string_lossy()
-            ));
+        for (arch, rust_arch) in [("windows-x86_64", "x86_64"), ("windows-arm64", "aarch64")] {
+            for name in ["launcher.exe", "launcher_maker.exe"] {
+                let path = prebuilt.join(arch).join(name);
+                out.push_str(&format!(
+                    "    ({:?}, include_bytes!({:?})),\n",
+                    format!("tools/launcher/{arch}/{name}"),
+                    path.to_string_lossy()
+                ));
+                out.push_str(&format!(
+                    "    #[cfg(target_arch = {rust_arch:?})]\n    ({:?}, include_bytes!({:?})),\n",
+                    format!("tools/launcher/{name}"),
+                    path.to_string_lossy()
+                ));
+            }
         }
     }
     out.push_str("];\n");
@@ -61,7 +68,7 @@ fn main() {
         &mut out,
         "FILES",
         &Path::new(&manifest).join("resources"),
-        Some(&Path::new(&manifest).join("prebuilt/windows-x86_64")),
+        Some(&Path::new(&manifest).join("prebuilt")),
     );
     table(
         &mut out,

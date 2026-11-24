@@ -33,6 +33,9 @@ pub mod delimited;
 pub mod dynamic;
 pub mod embedded;
 pub mod exec_log;
+mod exec_log_compact;
+mod exec_log_json;
+pub mod json;
 pub mod reapi;
 pub mod schema;
 

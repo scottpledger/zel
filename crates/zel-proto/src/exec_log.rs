@@ -7,6 +7,25 @@ use crate::dynamic::{Msg, Value};
 use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 
+pub fn read_json<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
+    let mut data = Vec::new();
+    input.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    crate::exec_log_json::read(&data)
+}
+
+pub fn read_compact<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
+    crate::exec_log_compact::read(input)
+}
+
+pub fn read<R: Read>(format: &str, input: &mut R) -> Result<Vec<Msg>, String> {
+    match format {
+        "binary" => read_binary(input),
+        "json" => read_json(input),
+        "compact" => read_compact(input),
+        _ => Err(format!("unknown execution log format: {format}")),
+    }
+}
+
 pub fn read_binary<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
     let mut records = Vec::new();
     while let Some(bytes) = crate::delimited::read(input).map_err(|e| e.to_string())? {
@@ -27,8 +46,7 @@ pub fn write_binary<W: Write>(output: &mut W, records: &[Msg]) -> Result<(), Str
 
 pub fn write_json<W: Write>(output: &mut W, records: &[Msg]) -> Result<(), String> {
     for record in records {
-        let json = record.to_json_pretty();
-        let json = if json == "{}" { "{\n}" } else { &json };
+        let json = crate::exec_log_json::write(record);
         output
             .write_all(json.as_bytes())
             .map_err(|e| e.to_string())?;

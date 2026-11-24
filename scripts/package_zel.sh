@@ -118,7 +118,7 @@ if [[ "${BAZELISK_OS}" == "windows" ]]; then
   EXE_EXT=".exe"
 fi
 
-CARGO_ARGS=(--bin zel --bin zel-workspace-log-parser)
+CARGO_ARGS=(--bin zel --bin zel-workspace-log-parser --bin zel-execlog-parser --bin zel-execlog-converter)
 if [[ "${PROFILE}" == "release" ]]; then
   CARGO_ARGS+=(--release)
 fi
@@ -167,6 +167,12 @@ fi
 cp -f "${PARSER_BIN}" "${OUTPUT_DIR}/${WORKSPACE_LOG_ARTIFACT}"
 chmod 0755 "${OUTPUT_DIR}/${WORKSPACE_LOG_ARTIFACT}"
 
+for tool in zel-execlog-parser zel-execlog-converter; do
+  artifact="${tool}-${VERSION}-${BAZELISK_OS}-${BAZELISK_ARCH}${EXE_EXT}"
+  cp -f "$(dirname "${BUILT_BIN}")/${tool}${EXE_EXT}" "${OUTPUT_DIR}/${artifact}"
+  chmod 0755 "${OUTPUT_DIR}/${artifact}"
+done
+
 compute_sha256() {
   local file="$1"
   local dir
@@ -197,6 +203,10 @@ compute_sha256 "${OUTPUT_DIR}/${ZEL_ARTIFACT}"
 compute_sha256 "${OUTPUT_DIR}/${BAZEL_ARTIFACT}"
 compute_sha256 "${OUTPUT_DIR}/${NOJDK_ARTIFACT}"
 compute_sha256 "${OUTPUT_DIR}/${WORKSPACE_LOG_ARTIFACT}"
+
+for tool in zel-execlog-parser zel-execlog-converter; do
+  compute_sha256 "${OUTPUT_DIR}/${tool}-${VERSION}-${BAZELISK_OS}-${BAZELISK_ARCH}${EXE_EXT}"
+done
 
 echo "+++ Packaged Zel & Bazelisk release artifacts in ${OUTPUT_DIR}:"
 echo "  - ${OUTPUT_DIR}/${ZEL_ARTIFACT}"

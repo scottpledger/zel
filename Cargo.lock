@@ -1298,6 +1298,9 @@ dependencies = [
 [[package]]
 name = "zel-proto"
 version = "0.0.1"
+dependencies = [
+ "ruzstd",
+]
 
 [[package]]
 name = "zel-query"

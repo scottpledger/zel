@@ -52,16 +52,11 @@ fn run() -> Result<(), String> {
     let output = output.ok_or("--output must be specified")?;
     let (input_format, input_path) = format_path(&input)?;
     let (output_format, output_path) = format_path(&output)?;
-    if input_format != "binary" {
-        return Err(format!(
-            "{input_format} execution logs are not yet supported as input"
-        ));
-    }
     if output_format == "compact" {
         return Err("compact output is not supported".into());
     }
     let file = File::open(input_path).map_err(|e| format!("{input_path}: {e}"))?;
-    let mut records = exec_log::read_binary(&mut BufReader::new(file))?;
+    let mut records = exec_log::read(input_format, &mut BufReader::new(file))?;
     if sort {
         exec_log::stable_sort(&mut records)?;
     }

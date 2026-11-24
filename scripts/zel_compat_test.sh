@@ -17,7 +17,8 @@ unset ZEL_VERIFY_SHA256 BAZELISK_VERIFY_SHA256 ZEL_WRAPPER BAZEL_WRAPPER ZEL_PRO
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/zel-pkg-test.XXXXXX")"
+TEST_TMP="${WORKSPACE_ROOT}/.zel-pkg-test.$$"
+mkdir -m 700 "${TEST_TMP}"
 trap 'if [[ -n "${ZEL_BIN:-}" && -x "${ZEL_BIN:-}" ]]; then "${ZEL_BIN}" --output_base="${OB_DIR}" shutdown >/dev/null 2>&1 || true; fi; rm -rf "${TEST_TMP}"' EXIT
 
 READ_VERSION="$(cat "${WORKSPACE_ROOT}/.bazelversion" 2>/dev/null | tr -d '[:space:]' || echo "9.3.2")"
@@ -56,6 +57,18 @@ WORKSPACE_LOG_BIN="${REL_DIR}/zel-workspace-log-parser-${READ_VERSION}-${OS_NAME
 [[ -f "${BAZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${BAZEL_BIN}.sha256" >&2; exit 1; }
 [[ -x "${WORKSPACE_LOG_BIN}" && -f "${WORKSPACE_LOG_BIN}.sha256" ]] || { echo "FAIL: Missing workspace log parser or checksum" >&2; exit 1; }
 "${WORKSPACE_LOG_BIN}" --log_path="${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-workspace-os.log" | grep -q 'os_event {'
+
+EXECLOG_PARSER="${REL_DIR}/zel-execlog-parser-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+EXECLOG_CONVERTER="${REL_DIR}/zel-execlog-converter-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+for tool in "${EXECLOG_PARSER}" "${EXECLOG_CONVERTER}"; do
+  [[ -x "${tool}" && -f "${tool}.sha256" ]] || { echo "FAIL: Missing ${tool} or checksum" >&2; exit 1; }
+done
+"${EXECLOG_CONVERTER}" \
+  --input="binary:${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-execlog.binary" \
+  --output="json:${TEST_TMP}/execlog.json"
+"${EXECLOG_CONVERTER}" --input="json:${TEST_TMP}/execlog.json" --output="binary:${TEST_TMP}/execlog.binary"
+cmp "${TEST_TMP}/execlog.binary" "${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-execlog.binary"
+"${EXECLOG_PARSER}" --log_path="${TEST_TMP}/execlog.json" | grep -q 'target_label: "//:first"'
 
 # 2. Verify native `zel --version` and `bazel --version` output formats
 ZEL_VER_OUT="$("${ZEL_BIN}" --version)"

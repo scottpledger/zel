@@ -30,6 +30,7 @@ rust_library(
     compile_data = glob(["zel-proto/protos/**/*.proto"]),
     crate_name = "zel_proto",
     edition = "2021",
+    deps = ["@crates//:ruzstd"],
 )
 
 rust_test(
@@ -184,6 +185,14 @@ emit() {
     rel=$${f#*$$2/}
     rel=$${rel%.zel_data}
     echo "    (\\"$$rel\\", include_bytes!(\\"$$up$$f\\")),"
+    case "$$rel" in
+      tools/launcher/windows-x86_64/*.exe) arch=x86_64 ;;
+      tools/launcher/windows-arm64/*.exe) arch=aarch64 ;;
+      *) continue ;;
+    esac
+    base=$${rel##*/}
+    echo "    #[cfg(target_arch = \\"$$arch\\")]"
+    echo "    (\\"tools/launcher/$$base\\", include_bytes!(\\"$$up$$f\\")),"
   done
   echo "];"
 }

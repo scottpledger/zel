@@ -10,13 +10,14 @@ fn read(path: &str, runner: Option<&str>) -> Result<Vec<Msg>, String> {
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut input = BufReader::new(file);
     let prefix = input.fill_buf().map_err(|e| e.to_string())?;
-    if prefix.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        return Err("compact execution logs are not yet supported".into());
-    }
-    if prefix.starts_with(b"{\n") {
-        return Err("JSON execution logs are not yet supported as input".into());
-    }
-    let mut records = exec_log::read_binary(&mut input)?;
+    let format = if prefix.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        "compact"
+    } else if prefix.iter().copied().find(|c| !c.is_ascii_whitespace()) == Some(b'{') {
+        "json"
+    } else {
+        "binary"
+    };
+    let mut records = exec_log::read(format, &mut input)?;
     if let Some(runner) = runner {
         records.retain(|record| record.get_str("runner") == runner);
     }

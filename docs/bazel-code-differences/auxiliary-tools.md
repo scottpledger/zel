@@ -49,7 +49,7 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 - Verdict: partial
 - Differences:
   - Zel reads binary `SpawnExec` streams and writes binary or protobuf JSON; `--sort` orders producers before consumers and otherwise by Bazel's primary-output key.
-  - [P2] JSON and compact input are not yet supported. JSON output omits default-valued fields that Bazel prints, though it is semantically equivalent protobuf JSON.
+  - [P2] JSON and compact input reconstruction is implemented, with default-valued JSON fields as Bazel prints. Full real-Bazel/Zel differential validation, especially transitive runfiles reconstruction, remains pending.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ExecLogParser.java`
 - Bazel lines: 291
@@ -57,7 +57,7 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 - Verdict: partial
 - Differences:
   - Zel parses binary logs, filters runners, emits protobuf text, and supports two-file ordering by first output.
-  - [P2] JSON and compact input are not yet supported, and error diagnostics differ from Bazel.
+  - [P2] JSON and compact input are implemented; error diagnostics differ from Bazel. End-to-end format-sniffing validation remains pending.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ParserOptions.java`
 - Bazel lines: 63
