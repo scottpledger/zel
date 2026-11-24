@@ -52,6 +52,7 @@ pub use digest::DigestFunction;
 
 /// Plants the `$EXECROOT/_main` directory and workspace convenience symlinks
 /// (`bazel-bin`, `bazel-out`, `bazel-testlogs`).
+#[allow(clippy::too_many_arguments)]
 pub fn plant_symlink_forest(
     fs: &dyn FileSystem,
     workspace_dir: &PathFragment,
