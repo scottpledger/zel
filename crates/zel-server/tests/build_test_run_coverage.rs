@@ -747,6 +747,9 @@ def _map_child(f):
 def _map_tree(f, expander):
     return [child.tree_relative_path for child in expander.expand(f)]
 
+def _map_two_args(f, expander):
+    return "tree" if f.is_directory else f.tree_relative_path
+
 def _impl(ctx):
     tree = ctx.actions.declare_directory("tree")
     ctx.actions.run_shell(
@@ -759,6 +762,7 @@ def _impl(ctx):
     args.add_joined([tree], join_with = ",", format_each = "[%s]")
     args.add_all([tree], map_each = _map_child, format_each = "child=%s")
     args.add_all([tree, tree], map_each = _map_child, format_each = "unique=%s", uniquify = True)
+    args.add_all([tree], map_each = _map_two_args, format_each = "two=%s")
     args.add_all([tree], map_each = _map_tree, expand_directories = False)
     ctx.actions.write(out, args)
     return [DefaultInfo(files = depset([out]))]
@@ -787,7 +791,7 @@ tree_args = rule(implementation = _impl)
     assert_eq!(
         content,
         format!(
-            "[{tree}/a],[{tree}/sub/b]\nchild=a\nchild=sub/b\nunique=a\nunique=sub/b\na\nsub/b\n"
+            "[{tree}/a],[{tree}/sub/b]\nchild=a\nchild=sub/b\nunique=a\nunique=sub/b\ntwo=a\ntwo=sub/b\na\nsub/b\n"
         )
     );
     let bzl = std::fs::read_to_string(w.ws.join("defs.bzl")).unwrap();
@@ -804,7 +808,7 @@ tree_args = rule(implementation = _impl)
         std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
     assert_eq!(
         content,
-        format!("[{tree}/a],[{tree}/sub/b]\nchild=new=a\nchild=new=sub/b\nunique=new=a\nunique=new=sub/b\na\nsub/b\n")
+        format!("[{tree}/a],[{tree}/sub/b]\nchild=new=a\nchild=new=sub/b\nunique=new=a\nunique=new=sub/b\ntwo=a\ntwo=sub/b\na\nsub/b\n")
     );
     let bzl = std::fs::read_to_string(w.ws.join("defs.bzl")).unwrap();
     w.write(
@@ -817,7 +821,7 @@ tree_args = rule(implementation = _impl)
         std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
     assert_eq!(
         content,
-        format!("[{tree}/a],[{tree}/sub/c]\nchild=new=a\nchild=new=sub/c\nunique=new=a\nunique=new=sub/c\na\nsub/c\n")
+        format!("[{tree}/a],[{tree}/sub/c]\nchild=new=a\nchild=new=sub/c\nunique=new=a\nunique=new=sub/c\ntwo=a\ntwo=sub/c\na\nsub/c\n")
     );
 }
 
