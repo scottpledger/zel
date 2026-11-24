@@ -23,6 +23,91 @@ fn resolver_for(fs: Arc<InMemoryFileSystem>, root: PathFragment) -> Arc<TargetRe
 }
 
 #[test]
+fn target_identity_repr_and_provider_field_isolation() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["secret"])
+Result = provider(fields = ["same", "dict_size", "depset_size", "reprs", "secret"])
+def _dep_impl(ctx):
+    return [Info(secret = "accessible through provider")]
+dep = rule(implementation = _dep_impl)
+def _aspect_impl(target, ctx):
+    return []
+asp = aspect(implementation = _aspect_impl)
+def _check_impl(ctx):
+    a = ctx.attr.first
+    b = ctx.attr.second
+    m = ctx.attr.merged
+    n = ctx.attr.merged_again
+    d = {a: 1, m: 3}
+    d[b] = 2
+    d[n] = 4
+    return [Result(
+        same = a == b and m == n and a != m and a != ctx.attr.alias,
+        dict_size = len(d),
+        depset_size = len(depset([a, b, m, n]).to_list()),
+        reprs = [repr(a), repr(ctx.attr.alias), repr(m)],
+        secret = a[Info].secret,
+    )]
+check = rule(implementation = _check_impl, attrs = {
+    "first": attr.label(), "second": attr.label(), "alias": attr.label(),
+    "merged": attr.label(aspects = [asp]), "merged_again": attr.label(aspects = [asp]),
+})
+def _bad_impl(ctx):
+    return [Info(secret = ctx.attr.dep.secret)]
+bad = rule(implementation = _bad_impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "dep", "check", "bad")
+dep(name = "d")
+alias(name = "a", actual = ":d")
+check(name = "ok", first = ":d", second = ":d", alias = ":a", merged = ":d", merged_again = ":d")
+bad(name = "bad", dep = ":d")
+"#,
+    );
+    let resolver = resolver_for(fs, root);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Result"] else {
+        panic!("expected Result");
+    };
+    assert_eq!(fields["same"], Value::Bool(true));
+    assert_eq!(fields["dict_size"].repr(), "2");
+    assert_eq!(fields["depset_size"].repr(), "2");
+    assert_eq!(
+        fields["reprs"].to_string_list(),
+        vec![
+            "<target //:d>",
+            "<alias target //:a of //:d>",
+            "<merged target //:d>"
+        ]
+    );
+    assert_eq!(
+        fields["secret"].as_str(),
+        Some("accessible through provider")
+    );
+    let error = resolver
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        error.contains("'Target' value has no field or method 'secret'"),
+        "{error}"
+    );
+}
+
+#[test]
 fn ctx_features_merges_package_rule_and_global_features() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
