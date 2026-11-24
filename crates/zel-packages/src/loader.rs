@@ -563,6 +563,29 @@ fn check_kwargs(func: &str, kw: &BTreeMap<String, Value>, allowed: &[&str]) -> R
     Ok(())
 }
 
+fn check_positional_args(
+    func: &str,
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+    names: &[&str],
+) -> Result<(), String> {
+    if pos.len() > names.len() {
+        return Err(format!(
+            "{func}() accepts no more than {} positional arguments but got {}",
+            names.len(),
+            pos.len()
+        ));
+    }
+    for name in names.iter().take(pos.len()) {
+        if kw.contains_key(*name) {
+            return Err(format!(
+                "{func}() got multiple values for parameter '{name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PackageLoader {
     pub fn new(mut cfg: LoaderConfig) -> Arc<Self> {
         let autoload_symbols = crate::autoload::AutoloadSymbols::parse(
