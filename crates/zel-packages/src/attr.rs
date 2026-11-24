@@ -129,6 +129,8 @@ pub struct Attribute {
     pub doc: String,
     /// `attr.label(executable = True)`.
     pub executable: bool,
+    /// Do not propagate validation outputs from this attribute's dependencies.
+    pub skip_validations: bool,
     /// `cfg = "exec"` / `"host"` on a label attribute.
     pub cfg_exec: bool,
     /// `cfg = config.exec(exec_group = "g")`: the exec group whose platform defines the
@@ -180,6 +182,7 @@ impl Attribute {
             allowed_values: None,
             doc: String::new(),
             executable: false,
+            skip_validations: false,
             cfg_exec: false,
             cfg_exec_group: None,
             late_bound: None,

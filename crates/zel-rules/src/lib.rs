@@ -178,6 +178,24 @@ pub fn analyze_target_with(
             );
             let mut groups = BTreeMap::new();
             groups.insert("default".to_string(), vec![art]);
+            if let Some(validations) = gen.output_groups.groups.get("_validation") {
+                groups.insert("_validation".to_string(), validations.clone());
+                ct.providers.insert(
+                    "OutputGroupInfo".into(),
+                    zel_analysis::starlark_rule::provider_instance(
+                        "OutputGroupInfo",
+                        vec![(
+                            "_validation",
+                            zel_analysis::starlark_rule::files_depset(validations),
+                        )],
+                    ),
+                );
+            }
+            ct.instrumented_files = gen.instrumented_files.clone();
+            if let Some(info) = gen.providers.get("InstrumentedFilesInfo") {
+                ct.providers
+                    .insert("InstrumentedFilesInfo".into(), info.clone());
+            }
             ct.output_groups = OutputGroupInfo { groups };
             ct.testonly = gen.testonly;
             ct.visibility = gen.visibility.clone();
@@ -843,6 +861,7 @@ fn analyze_rule_inner(
         cfg: config,
         resolver: &resolver,
         acfg,
+        validations: std::cell::RefCell::new(Vec::new()),
     };
     let mut ct = match rule.rule_class.as_str() {
         "filegroup" => native::filegroup(&n)?,
@@ -890,6 +909,34 @@ fn analyze_rule_inner(
             ))
         }
     };
+    let validations = n.validations.into_inner();
+    if !validations.is_empty() {
+        let group = ct
+            .output_groups
+            .groups
+            .entry("_validation".into())
+            .or_default();
+        let mut seen: std::collections::BTreeSet<_> =
+            group.iter().map(|a| a.exec_path.clone()).collect();
+        group.extend(
+            validations
+                .into_iter()
+                .filter(|a| seen.insert(a.exec_path.clone())),
+        );
+        let fields = match ct
+            .providers
+            .entry("OutputGroupInfo".into())
+            .or_insert_with(|| {
+                zel_analysis::starlark_rule::provider_instance("OutputGroupInfo", vec![])
+            }) {
+            Value::ProviderInstance { fields, .. } => fields,
+            _ => unreachable!("OutputGroupInfo must be a provider"),
+        };
+        fields.insert(
+            "_validation".into(),
+            zel_analysis::starlark_rule::files_depset(group),
+        );
+    }
     ct.visibility = rule.extra.effective_visibility.clone();
     ct.created_in_symbolic_macro = rule.extra.macro_instance.is_some();
     if rule.rule_class != "alias" && !(ct.is_late_bound_alias && ct.actual.is_some()) {

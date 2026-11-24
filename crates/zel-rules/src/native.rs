@@ -42,6 +42,7 @@ pub(crate) struct Nctx<'a> {
     pub cfg: &'a BuildConfigurationKey,
     pub resolver: &'a Arc<dyn DepResolver>,
     pub acfg: &'a crate::AnalysisConfig,
+    pub validations: std::cell::RefCell<Vec<Artifact>>,
 }
 
 impl Nctx<'_> {
@@ -96,14 +97,33 @@ impl Nctx<'_> {
         } else {
             self.cfg.clone()
         };
-        self.labels(name)?
+        let deps: Vec<_> = self
+            .labels(name)?
             .iter()
             .map(|l| {
                 let ct = self.resolver.configured_target(l, &cfg)?;
                 self.resolver.check_dependency(self.rule, name, &ct)?;
                 Ok(ct)
             })
-            .collect()
+            .collect::<Result<_, String>>()?;
+        let attr = self
+            .rule
+            .extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.attrs.get(name));
+        if !exec
+            && !name.starts_with(['_', '$', ':'])
+            && attr
+                .is_some_and(|a| !a.skip_validations && !a.cfg_exec && !a.tool_dep.unwrap_or(false))
+        {
+            for dep in &deps {
+                if let Some(files) = dep.output_groups.groups.get("_validation") {
+                    self.validations.borrow_mut().extend(files.iter().cloned());
+                }
+            }
+        }
+        Ok(deps)
     }
 
     pub fn sibling_layout(&self) -> bool {

@@ -151,6 +151,104 @@ greet = rule(implementation = _impl, attrs = {"who": attr.string(default = "worl
 }
 
 #[test]
+fn validation_groups_propagate_and_default_groups_are_unioned() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _leaf(ctx):
+    a = ctx.actions.declare_file(ctx.label.name + ".normal")
+    b = ctx.actions.declare_file(ctx.label.name + ".extra")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    for f in [a, b, v]:
+        ctx.actions.write(f, "")
+    return [DefaultInfo(files = depset([a])), OutputGroupInfo(default = depset([b, a]), _validation = depset([v]))]
+leaf = rule(implementation = _leaf)
+def _parent(ctx):
+    return []
+parent = rule(implementation = _parent, attrs = {
+    "deps": attr.label_list(),
+    "skipped": attr.label(skip_validations = True),
+    "tool": attr.label(cfg = "exec"),
+    "_implicit": attr.label(default = ":implicit"),
+})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "leaf", "parent")
+leaf(name = "leaf")
+leaf(name = "skip")
+leaf(name = "tool")
+leaf(name = "implicit")
+parent(name = "mid", deps = [":leaf"], skipped = ":skip", tool = ":tool")
+parent(name = "top", deps = [":mid"])
+filegroup(name = "native", srcs = [":top"])
+"#,
+        ),
+    ]);
+    let leaf = ws.analyze("//:leaf").unwrap();
+    let names = |ct: &ConfiguredTarget, group: &str| -> Vec<String> {
+        ct.output_groups.groups[group]
+            .iter()
+            .map(|a| a.root_relative_path.to_string())
+            .collect()
+    };
+    assert_eq!(names(&leaf, "default"), vec!["leaf.normal", "leaf.extra"]);
+    for label in ["//:mid", "//:top", "//:native"] {
+        let ct = ws.analyze(label).unwrap();
+        assert_eq!(
+            names(&ct, "_validation"),
+            vec!["leaf.validation"],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn generated_file_forwards_validation_and_instrumentation() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _gen(ctx):
+    ctx.actions.write(ctx.outputs.out, "generated")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    ctx.actions.write(v, "")
+    return [
+        OutputGroupInfo(_validation = depset([v])),
+        coverage_common.instrumented_files_info(ctx, source_attributes = ["srcs"]),
+    ]
+gen = rule(implementation = _gen, attrs = {
+    "out": attr.output(mandatory = True),
+    "srcs": attr.label_list(allow_files = True),
+})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "gen")
+gen(name = "gen", out = "generated.txt", srcs = ["source.c"])
+"#,
+        ),
+        ("source.c", ""),
+    ]);
+    let gen = ws.analyze("//:gen").unwrap();
+    let output = ws.analyze("//:generated.txt").unwrap();
+    assert_eq!(
+        output.output_groups.groups["_validation"],
+        gen.output_groups.groups["_validation"]
+    );
+    assert_eq!(output.instrumented_files, gen.instrumented_files);
+    assert_eq!(
+        output.providers.get("InstrumentedFilesInfo"),
+        gen.providers.get("InstrumentedFilesInfo")
+    );
+}
+
+#[test]
 fn run_shell_and_args_with_deps_and_providers() {
     let ws = Ws::new(&[
         (

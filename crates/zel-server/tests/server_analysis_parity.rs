@@ -83,6 +83,46 @@ impl Drop for Ws {
 }
 
 #[test]
+fn transitive_validation_and_explicit_default_outputs_are_built() {
+    let w = Ws::new("validation-output-groups");
+    w.write(
+        "defs.bzl",
+        r#"
+def _leaf(ctx):
+    normal = ctx.actions.declare_file("normal.txt")
+    extra = ctx.actions.declare_file("extra.txt")
+    validation = ctx.actions.declare_file("validation.txt")
+    for f in [normal, extra, validation]:
+        ctx.actions.write(f, f.basename)
+    return [DefaultInfo(files = depset([normal])),
+            OutputGroupInfo(default = depset([extra]), _validation = depset([validation]))]
+leaf = rule(implementation = _leaf)
+def _parent(ctx):
+    return []
+parent = rule(implementation = _parent, attrs = {"deps": attr.label_list()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "leaf", "parent")
+leaf(name = "leaf")
+parent(name = "parent", deps = [":leaf"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&["build", "--norun_validations", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:leaf"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("normal.txt").exists());
+    assert!(w.bin_dir().join("extra.txt").exists());
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(
