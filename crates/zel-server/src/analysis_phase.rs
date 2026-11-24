@@ -608,7 +608,13 @@ impl BlazeRuntime {
             },
         };
         key.keep_test = true;
-        let mut mapped = self.platform_mapping(parsed, loader)?.map(&key)?;
+        let mut acfg = AnalysisConfig::new();
+        acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
+        let resolver = TargetResolver::new(loader.clone(), acfg);
+        let mut mapped = zel_analysis::starlark_rule::DepResolver::map_platform_configuration(
+            resolver.as_ref(),
+            &key,
+        )?;
         mapped.keep_test = false;
         Ok(mapped)
     }

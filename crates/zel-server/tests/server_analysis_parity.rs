@@ -115,6 +115,9 @@ probe = rule(implementation = _probe, attrs = {
 def _transition(settings, attr):
     return {"//command_line_option:platforms": ["//:p"]}
 to_p = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _flags_transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p_flags"]}
+to_p_flags = transition(implementation = _flags_transition, inputs = [], outputs = ["//command_line_option:platforms"])
 def _parent(ctx):
     out = ctx.actions.declare_file(ctx.label.name + ".txt")
     ctx.actions.write(out, ctx.attr.dep[0][Info].value)
@@ -123,26 +126,33 @@ parent = rule(implementation = _parent, attrs = {
     "dep": attr.label(cfg = to_p),
     "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
 })
+parent_flags = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p_flags),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
 "#,
     );
     w.write(
         "BUILD",
         r#"
-load(":defs.bzl", "flag", "probe", "parent")
+load(":defs.bzl", "flag", "probe", "parent", "parent_flags")
 constraint_setting(name = "os")
 constraint_value(name = "special", constraint_setting = ":os")
 platform(name = "p", constraint_values = [":special"])
+platform(name = "p_flags", constraint_values = [":special"], flags = ["--cpu=platform", "--//:flag=from_platform"])
 config_setting(name = "on_p", constraint_values = [":special"])
 config_setting(name = "mapped_cpu", values = {"cpu": "mapped"})
 config_setting(name = "trigger_cpu", values = {"cpu": "trigger"})
+config_setting(name = "platform_cpu", values = {"cpu": "platform"})
 flag(name = "flag", build_setting_default = "default")
-probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
+probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", ":platform_cpu": "platform", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
 parent(name = "parent", dep = ":probe")
+parent_flags(name = "parent_flags", dep = ":probe")
 "#,
     );
     w.write(
         "platform_mappings",
-        "platforms:\n  //:p\n    --cpu=mapped\n    --//:flag=from_mapping\nflags:\n  --cpu=trigger\n  //:p\n",
+        "platforms:\n  //:p\n    --cpu=mapped\n    --//:flag=from_mapping\n  //:p_flags\n    --cpu=mapped\n    --//:flag=from_mapping\nflags:\n  --cpu=trigger\n  //:p\n",
     );
     let read = |cpu: &str, name: &str| {
         std::fs::read_to_string(w.root.join(format!(
@@ -167,6 +177,21 @@ parent(name = "parent", dep = ":probe")
     let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent"]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(read("other", "parent"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--cpu=command",
+        "--//:flag=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "probe"), "platform:yes:from_platform");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent_flags"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent_flags"), "platform:yes:from_platform");
 
     w.write(
         "alternate_mappings",

@@ -48,6 +48,8 @@ pub struct BuildConfigurationKey {
     pub compilation_mode: String,
     pub is_exec: bool,
     pub core_only: bool,
+    /// Whether platform flags or mappings have been applied at this configuration boundary.
+    pub platform_mapping_applied: bool,
     /// The target keeps the test fragment (`TestTrimmingTransitionFactory.create` returned
     /// `NoTransition`: test rules, test_suite, aliases): its options are the untrimmed ones.
     pub keep_test: bool,
@@ -173,6 +175,7 @@ impl BuildConfigurationKey {
             compilation_mode: compilation_mode.into(),
             is_exec: false,
             core_only: false,
+            platform_mapping_applied: false,
             keep_test: false,
             keep_test_exec: false,
             post_exec: BTreeMap::new(),
@@ -473,6 +476,7 @@ impl BuildConfigurationKey {
             .or_else(|| self.options.get("host_compilation_mode").cloned())
             .unwrap_or_else(|| "opt".to_string());
         out.is_exec = true;
+        out.platform_mapping_applied = false;
         out.keep_test = false;
         out.keep_test_exec = false;
         out.env.action_env = out.env.host_action_env.clone();
