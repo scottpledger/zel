@@ -1309,6 +1309,12 @@ fn watchfs_detects_file_edit_incrementally_without_full_stat_scan() {
         assert_eq!(counting.stat_count(), 0, "warm no-op diff must not stat");
         assert_eq!(watcher.fallback_count(), 0);
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        assert!(watcher.is_native_active());
+        assert_eq!(watcher.fallback_count(), 0);
+        assert!(watcher.incremental_diff_count() >= 1);
+    }
 
     // Edit only a.txt: only a.txt is invalidated, without statting tracked files.
     std::fs::write(dir.join("a.txt"), "updated-content-a").unwrap();
@@ -1339,6 +1345,39 @@ fn watchfs_detects_file_edit_incrementally_without_full_stat_scan() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn watchfs_detects_edits_even_when_size_and_mtime_are_restored() {
+    let dir = tmpdir("watchfs-restored-mtime");
+    let path = dir.join("input.txt");
+    std::fs::write(&path, "original").unwrap();
+    backdate(&path);
+    let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let root = PathFragment::create(dir.to_str().unwrap());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), root.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+    let key = SkyKey::FileState(rooted(&root, "input.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&key))
+        .has_error());
+    std::fs::write(&path, "modified").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![key]));
+    assert_eq!(watcher.fallback_count(), 0);
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1578,6 +1617,9 @@ fn watchfs_overflow_and_fallback_trigger_safe_full_stat_reconciliation() {
 
     let fallbacks_before = watcher.fallback_count();
     let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(diff, ModifiedFileSet::EverythingModified);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     assert_eq!(diff, ModifiedFileSet::Keys(vec![ka.clone()]));
     assert_eq!(
         watcher.fallback_count(),
@@ -1803,10 +1845,13 @@ fn watchfs_get_current_view_and_directory_rename_fallback() {
     assert!(keys.contains(&k_root), "{keys:?}");
     assert!(keys.contains(&k_old_item), "{keys:?}");
     assert!(keys.contains(&k_new_item), "{keys:?}");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     assert!(
         watcher.fallback_count() > fb_before,
         "directory move must reconcile via fallback"
     );
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _ = fb_before;
 
     crate::diff::apply_diff(&exec.evaluator, &diff);
     let r = exec.evaluator.evaluate(&roots);

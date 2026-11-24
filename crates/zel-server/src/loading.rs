@@ -1620,7 +1620,14 @@ mod tests {
         // 1. Cold build with --watchfs activates WatchFsDiffAwareness.
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a1",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
@@ -1630,7 +1637,14 @@ mod tests {
         // 2. Warm build with --watchfs and no edits -> zero package reloads.
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a1",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1);
@@ -1643,7 +1657,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a2", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a2",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 1);
@@ -1656,7 +1677,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--nowatchfs", "--nobuild", "//a:a2", "//b:b2"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--nowatchfs",
+                "--nobuild",
+                "//a:a2",
+                "//b:b2",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "stat");
@@ -1671,7 +1699,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b2"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a3",
+                "//b:b2",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
@@ -1685,7 +1720,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b3"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a3",
+                "//b:b3",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 4);
