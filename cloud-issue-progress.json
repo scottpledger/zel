@@ -7,16 +7,16 @@
   "ownership": {
     "local_owner_state": "Paused according to the handoff coordinator; existing work was pushed or preserved.",
     "remote_lease": "This coordinator owns the transferred claims while its finite task is active. This record is advisory, not an atomic distributed lock; recheck live GitHub ownership before dispatch and preserve checkpoints on interruption.",
-    "active_issues": [87, 74, 148],
+    "active_issues": [87, 74, 148, 85],
     "awaiting_external_checks": [86],
-    "remaining_owned_queue": [55, 56, 58, 59, 61, 62, 78, 79, 80, 85, 88, 149, 161],
+    "remaining_owned_queue": [55, 56, 58, 59, 61, 62, 78, 79, 80, 88, 149, 161],
     "dependency_constraints": {
       "79": "Integrate after PR 176.",
       "80": "Integrate execution-time changes from PR 177 before merge."
     },
     "closed_issue_excluded": 82
   },
-  "continuation": "Process transferred owned work first, rotating completed or genuinely blocked slots into the remaining owned queue. Then continue the open unclaimed backlog, checking competing ownership and PRs before claiming; exclude external issues 53, 54 and 77. Use native worker completion notifications and coordinator-serialized guarded merges, without requiring laptop-parent dispatch. This is a finite task, not a scheduler.",
+  "continuation": "STOP REQUESTED: checkpoint and stop all four workers, and do not dispatch replacements. The earlier finite continuation plan covered transferred owned work first, then open unclaimed backlog excluding external issues 53, 54 and 77. Await further direction after stopping.",
   "merge_policy": "Coordinator serializes merges after current main, current head, six successful gates, resolved review, and expected-head guard are verified.",
   "verified": {
     "pr_185": "merged at 0d846f2344ef03cf398868db7488127fe2087025; six PR gates passed",
@@ -59,8 +59,17 @@
       "worker_id": "2bf11b3e-45e2-4fb3-aa31-df7c3a67a74b",
       "worktree": "session files/issue-148",
       "status": "Corrected-main merge pushed. 268 library tests passed; one integration test failed resolving bcr.bazel.build; clippy stopped by ENOSPC, formatting unverified. Full acceptance and real fixtures incomplete; worker continuing."
+    },
+    {
+      "issue": 85,
+      "pr": 175,
+      "remote_branch": "scottpledger-starlark-loading-flags",
+      "checkpoint_head": "2806a2905bde3872e3ac309d2f60c0a9e56f585b",
+      "worker_id": "4194c5f5-ba8f-40d3-9fe0-9577cd7c45bb",
+      "worktree": "session files/issue-85",
+      "status": "Started after storage recovery; instructed to stop and checkpoint only. Actual stop and pushed state pending."
     }
   ],
-  "storage_blocker": "Filesystem filled during builds. Issue 85 worktree creation failed ENOSPC; worker 86 verified and cleaned only its disposable Cargo cache, restoring about 1.7 GiB. Worktrees and saved artifacts remain intact. Builds must be capacity-aware.",
+  "storage_blocker": "Filesystem filled during builds. Issue 85 worktree creation initially failed ENOSPC; worker 86 verified and cleaned only its disposable Cargo cache, restoring about 1.7 GiB; issue 85 worktree creation then succeeded. Worktrees and saved artifacts remain intact.",
   "limitations": "The parent reports that the session was created with execution_location=cloud. Worker IDs and session worktree paths are host-local, not portable. No numerical runtime lifetime is exposed; laptop-disconnect behavior and notification delivery remain unverified. If execution stops, resume from pushed branches, this advisory checkpoint and live GitHub state."
 }
