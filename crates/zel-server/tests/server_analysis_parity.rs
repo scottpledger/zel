@@ -166,7 +166,10 @@ gen = rule(implementation = _gen, attrs = {
 "#,
     );
     w.write("source.txt", "input");
-    w.write("processor.sh", "#!/bin/sh\ncp \"$1\" \"$2\"\n");
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
     w.write(
         "BUILD",
         r#"
@@ -176,7 +179,7 @@ gen(name = "root", deps = [":leaf"])
 extra_action(
     name = "inspect",
     tools = ["processor.sh"],
-    cmd = "bash $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
+    cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
     out_templates = ["$(ACTION_ID).pb"],
     requires_action_output = True,
 )
@@ -189,6 +192,7 @@ action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
     let (code, _, _, _) = w.run(&[
         "build",
         &shell,
+        "--action_env=PATH=",
         "--experimental_action_listener=//:bad",
         "//:root",
     ]);
@@ -196,6 +200,7 @@ action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
     let (code, _, err, _) = w.run(&[
         "build",
         &shell,
+        "--action_env=PATH=",
         "--experimental_action_listener=//:listener",
         "--experimental_extra_action_top_level_only",
         "//:root",
@@ -217,6 +222,7 @@ action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
     let (code, _, err, _) = w.run(&[
         "build",
         &shell,
+        "--action_env=PATH=",
         "--experimental_action_listener=//:listener",
         "//:root",
     ]);
@@ -260,6 +266,10 @@ action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
 fn action_listener_shadows_top_level_aspect_actions() {
     let w = Ws::new("extra-action-aspect");
     w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
         "defs.bzl",
         r#"
 def _aspect(target, ctx):
@@ -274,13 +284,14 @@ observe = aspect(implementation = _aspect)
         r#"
 exports_files(["defs.bzl"])
 filegroup(name = "root")
-extra_action(name = "aspect_inspect", cmd = "cp $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+extra_action(name = "aspect_inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
 action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actions = [":aspect_inspect"])
 "#,
     );
     let (code, _, err, _) = w.run(&[
         "build",
         &shell_flag(),
+        "--action_env=PATH=",
         "--aspects=//:defs.bzl%observe",
         "--experimental_action_listener=//:aspect_listener",
         "//:root",
