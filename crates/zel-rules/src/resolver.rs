@@ -324,6 +324,7 @@ pub struct TargetResolver {
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
+    project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
@@ -579,6 +580,7 @@ impl TargetResolver {
             config,
             packages: Mutex::new(HashMap::new()),
             project_inputs: Mutex::new(HashMap::new()),
+            project_directories: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
@@ -718,6 +720,16 @@ impl TargetResolver {
     }
 
     fn project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let mut cached = self.project_directories.lock().unwrap();
+        if let Some(directories) = cached.get(flag) {
+            return Ok(directories.clone());
+        }
+        let directories = self.load_project_directories(flag)?;
+        cached.insert(flag.clone(), directories.clone());
+        Ok(directories)
+    }
+
+    fn load_project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
         let package = flag.package_identifier();
         let root = self
             .loader
@@ -775,19 +787,8 @@ impl TargetResolver {
                 .get_relative_str(label.name());
             self.record_project_input(&path)?;
             let project = self.loader.load_bzl_export(&label, "project")?;
-            for dependency in self.loader.loaded_bzl_labels() {
-                if let Some(root) = self
-                    .loader
-                    .config()
-                    .lookup
-                    .resolver
-                    .repo_root(dependency.repository())
-                {
-                    let path = root
-                        .get_relative(dependency.package_identifier().package_fragment())
-                        .get_relative_str(dependency.name());
-                    self.record_project_input(&path)?;
-                }
+            for path in self.loader.bzl_observed_files(&label)? {
+                self.record_project_input(&path)?;
             }
             let entries = match project {
                 zel_starlark::Value::Dict(project) => project.lock().unwrap().items(),

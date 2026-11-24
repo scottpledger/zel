@@ -294,6 +294,7 @@ list_parent(name = "list_outside_parent", dep = "//outside:list_probe")
 probe(name = "inside")
 parent(name = "inside_parent", dep = ":inside")
 parent(name = "outside_parent", dep = "//outside:probe")
+parent(name = "prefix_parent", dep = "//project:probe")
 exec_parent(name = "exec_parent", dep = ":inside")
 "#,
     );
@@ -308,6 +309,12 @@ exec_parent(name = "exec_parent", dep = ":inside")
         &root,
         "outside/BUILD",
         "load('//:defs.bzl', 'probe', 'list_probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\nlist_probe(name = 'list_probe')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "project/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
     );
     let resolver = resolver_for(fs.clone(), root.clone());
     for (baseline, outside) in [(Some("baseline"), "baseline"), (None, "default")] {
@@ -342,7 +349,11 @@ exec_parent(name = "exec_parent", dep = ":inside")
             };
             assert_eq!(fields["value"].as_str(), Some(expected));
         }
-        for (name, expected) in [("inside_parent", "changed"), ("outside_parent", outside)] {
+        for (name, expected) in [
+            ("inside_parent", "changed"),
+            ("outside_parent", outside),
+            ("prefix_parent", "changed"),
+        ] {
             let label = Label::parse_canonical(&format!("//proj:{name}")).unwrap();
             let ct = resolver.analyze(&label, &cfg).unwrap();
             let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
@@ -351,6 +362,11 @@ exec_parent(name = "exec_parent", dep = ":inside")
             assert_eq!(fields["value"].as_str(), Some(expected));
         }
     }
+    let defs_path = root.get_relative_str("defs.bzl");
+    let mut defs = fs.read_file(&defs_path).unwrap();
+    defs.extend_from_slice(b"\n# unrelated edit\n");
+    fs.write_file(&defs_path, &defs).unwrap();
+    assert!(!resolver.project_inputs_changed().unwrap());
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
     cfg.flag_values
         .insert("//proj:flag".into(), "baseline".into());
