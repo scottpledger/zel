@@ -1017,7 +1017,8 @@ impl TargetResolver {
         params: BTreeMap<String, String>,
     ) {
         if !aspects.is_empty() {
-            self.has_cli_aspects.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.has_cli_aspects
+                .store(true, std::sync::atomic::Ordering::SeqCst);
         }
         *self.exec_aspects.lock().unwrap() = (aspects, params);
     }
@@ -1804,7 +1805,9 @@ impl DepResolver for TargetResolver {
     fn generating_rule(&self, label: &Label) -> Result<Option<Label>, String> {
         let pkg = self.package(label.package_identifier())?;
         Ok(match pkg.targets.get(label.name()) {
-            Some(Target::OutputFile { generating_rule, .. }) => Some(generating_rule.clone()),
+            Some(Target::OutputFile {
+                generating_rule, ..
+            }) => Some(generating_rule.clone()),
             _ => None,
         })
     }
@@ -1916,7 +1919,8 @@ impl DepResolver for TargetResolver {
                     )?;
                     out.exec_group_platforms
                         .insert(gname.clone(), gtc.exec_platform);
-                    out.exec_group_toolchain_targets.insert(gname.clone(), gtc.targets_by_type);
+                    out.exec_group_toolchain_targets
+                        .insert(gname.clone(), gtc.targets_by_type);
                     out.exec_group_toolchains.insert(gname, gtc.toolchains);
                 }
             }
@@ -1947,7 +1951,8 @@ impl DepResolver for TargetResolver {
                     crate::resolve_ctx_toolchains(owner, &gtypes, &gecw, cfg, &self.config, &me)?;
                 out.exec_group_platforms
                     .insert(name.clone(), tc.exec_platform);
-                out.exec_group_toolchain_targets.insert(name.clone(), tc.targets_by_type);
+                out.exec_group_toolchain_targets
+                    .insert(name.clone(), tc.targets_by_type);
                 out.exec_group_toolchains.insert(name, tc.toolchains);
             }
         }
@@ -1971,7 +1976,10 @@ impl DepResolver for TargetResolver {
         {
             let mut active = self.active_exec_aspects.lock().unwrap();
             if active.contains(&target_key) {
-                return Err(format!("cycle while applying execution aspects to {}", ct.label.canonical_form()));
+                return Err(format!(
+                    "cycle while applying execution aspects to {}",
+                    ct.label.canonical_form()
+                ));
             }
             active.push(target_key);
         }

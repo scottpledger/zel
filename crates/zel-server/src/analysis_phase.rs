@@ -262,19 +262,23 @@ impl BlazeRuntime {
         loader: &Arc<PackageLoader>,
     ) -> Result<Vec<zel_starlark::Value>, String> {
         let rel = self.command_relative_dir(parsed);
-        opt_list(parsed, "exec_aspects").into_iter().map(|spec| {
-            if spec == "ValidateTarget" {
-                return Ok(zel_starlark::Value::Host("native_aspect".into(), spec));
-            }
-            let (file, name) = spec.rsplit_once('%')
-                .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
-            let label = Self::canonical_option_label(loader, file, &rel)?;
-            let value = loader.load_bzl_export(&label, name)?;
-            if zel_packages::aspect::aspect_of(&value).is_none() {
-                return Err(format!("'{spec}' is not an aspect"));
-            }
-            Ok(value)
-        }).collect()
+        opt_list(parsed, "exec_aspects")
+            .into_iter()
+            .map(|spec| {
+                if spec == "ValidateTarget" {
+                    return Ok(zel_starlark::Value::Host("native_aspect".into(), spec));
+                }
+                let (file, name) = spec
+                    .rsplit_once('%')
+                    .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
+                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let value = loader.load_bzl_export(&label, name)?;
+                if zel_packages::aspect::aspect_of(&value).is_none() {
+                    return Err(format!("'{spec}' is not an aspect"));
+                }
+                Ok(value)
+            })
+            .collect()
     }
 
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical

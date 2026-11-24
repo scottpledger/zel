@@ -1230,7 +1230,9 @@ asp = aspect(
 #[test]
 fn aspect_parameters_use_starlark_integer_and_boolean_syntax() {
     let ws = Ws::new(&[
-        ("defs.bzl", r#"
+        (
+            "defs.bzl",
+            r#"
 def _a(target, ctx):
     out = ctx.actions.declare_file("result")
     ctx.actions.write(out, str(ctx.attr.n) + ":" + str(ctx.attr.b))
@@ -1242,22 +1244,41 @@ a = aspect(implementation = _a, attrs = {
 def _r(ctx):
     return []
 r = rule(implementation = _r)
-"#),
+"#,
+        ),
         ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
     ]);
     let r = ws.resolver();
-    let asp = r.loader().load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "a").unwrap();
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "a")
+        .unwrap();
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
     let label = Label::parse_canonical("//:r").unwrap();
-    for (number, expected) in [("0x10", "16"), ("0o10", "8"), ("0b10", "2"), ("9223372036854775808", "9223372036854775808")] {
-        let params = [("n".into(), number.into()), ("b".into(), "YeS".into())].into_iter().collect();
-        let ct = r.analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params).unwrap();
-        let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else { panic!() };
+    for (number, expected) in [
+        ("0x10", "16"),
+        ("0o10", "8"),
+        ("0b10", "2"),
+        ("9223372036854775808", "9223372036854775808"),
+    ] {
+        let params = [("n".into(), number.into()), ("b".into(), "YeS".into())]
+            .into_iter()
+            .collect();
+        let ct = r
+            .analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else {
+            panic!()
+        };
         assert_eq!(content.render(), format!("{expected}:True").as_bytes());
     }
     for number in ["010", "1_0", "0x"] {
         let params = [("n".into(), number.into())].into_iter().collect();
-        assert!(r.analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params).is_err(), "{number}");
+        assert!(
+            r.analyze_with_aspects(&label, &cfg, std::slice::from_ref(&asp), &params)
+                .is_err(),
+            "{number}"
+        );
     }
 }
 
@@ -1284,10 +1305,26 @@ ok = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [plain, b])}
     let r = ws.resolver();
     let file = Label::parse_canonical("//:defs.bzl").unwrap();
     let a = r.loader().load_bzl_export(&file, "a").unwrap();
-    let error = r.analyze_with_aspects(&Label::parse_canonical("//:bad").unwrap(), &cfg, &[a], &Default::default()).unwrap_err();
-    assert!(error.contains("is applied twice, both before and after aspect"), "{error}");
+    let error = r
+        .analyze_with_aspects(
+            &Label::parse_canonical("//:bad").unwrap(),
+            &cfg,
+            &[a],
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("is applied twice, both before and after aspect"),
+        "{error}"
+    );
     let plain = r.loader().load_bzl_export(&file, "plain").unwrap();
-    r.analyze_with_aspects(&Label::parse_canonical("//:good").unwrap(), &cfg, &[plain], &Default::default()).unwrap();
+    r.analyze_with_aspects(
+        &Label::parse_canonical("//:good").unwrap(),
+        &cfg,
+        &[plain],
+        &Default::default(),
+    )
+    .unwrap();
 }
 
 #[test]
@@ -1311,7 +1348,9 @@ consumer = rule(implementation = _consumer, attrs = {
         ("source.txt", ""),
     ]);
     let ct = ws.analyze("//:c").unwrap();
-    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else { panic!() };
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
     let result = String::from_utf8(content.render()).unwrap();
     assert!(result.contains("//:out.txt"), "{result}");
     assert!(result.contains("//:gen"), "{result}");
@@ -1321,35 +1360,51 @@ consumer = rule(implementation = _consumer, attrs = {
     let asp = r.loader().load_bzl_export(&file, "a").unwrap();
     let ordinary = r.loader().load_bzl_export(&file, "ordinary").unwrap();
     let output = Label::parse_canonical("//:out.txt").unwrap();
-    let decorated = r.analyze_with_aspects(&output, &cfg, &[asp.clone()], &Default::default()).unwrap();
+    let decorated = r
+        .analyze_with_aspects(&output, &cfg, &[asp.clone()], &Default::default())
+        .unwrap();
     assert_eq!(decorated.label, output);
     assert!(decorated.aspect_name.is_some());
-    let untouched = r.analyze_with_aspects(&output, &cfg, &[ordinary], &Default::default()).unwrap();
+    let untouched = r
+        .analyze_with_aspects(&output, &cfg, &[ordinary], &Default::default())
+        .unwrap();
     assert!(untouched.aspect_name.is_none());
-    let source = r.analyze_with_aspects(&Label::parse_canonical("//:source.txt").unwrap(), &cfg, &[asp], &Default::default()).unwrap();
+    let source = r
+        .analyze_with_aspects(
+            &Label::parse_canonical("//:source.txt").unwrap(),
+            &cfg,
+            &[asp],
+            &Default::default(),
+        )
+        .unwrap();
     assert!(source.aspect_name.is_none());
 }
 
 #[test]
 fn validate_target_promotes_validation_outputs() {
     let ws = Ws::new(&[
-        ("defs.bzl", r#"
+        (
+            "defs.bzl",
+            r#"
 def _r(ctx):
     out = ctx.actions.declare_file("validation")
     ctx.actions.write(out, "ok")
     return [OutputGroupInfo(_validation = depset([out]))]
 r = rule(implementation = _r)
-"#),
+"#,
+        ),
         ("BUILD", "load(':defs.bzl', 'r')\nr(name = 'r')\n"),
     ]);
     let r = ws.resolver();
     let native = Value::Host("native_aspect".into(), "ValidateTarget".into());
-    let ct = r.analyze_with_aspects(
-        &Label::parse_canonical("//:r").unwrap(),
-        &BuildConfigurationKey::target("k8", "fastbuild"),
-        &[native],
-        &Default::default(),
-    ).unwrap();
+    let ct = r
+        .analyze_with_aspects(
+            &Label::parse_canonical("//:r").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+            &[native],
+            &Default::default(),
+        )
+        .unwrap();
     assert_eq!(
         ct.output_groups.groups["_validation_top_level_INTERNAL_"],
         ct.output_groups.groups["_validation"]
@@ -1391,7 +1446,10 @@ p = rule(implementation = _p)
         ("BUILD", "load(':defs.bzl', 'bad')\n"),
     ]);
     let e = ws.analyze("//:nothing").unwrap_err();
-    assert!(e.contains("cannot simultaneously have required providers and apply to generating rules"), "{e}");
+    assert!(
+        e.contains("cannot simultaneously have required providers and apply to generating rules"),
+        "{e}"
+    );
 }
 
 #[test]
@@ -1483,17 +1541,45 @@ bad = aspect(implementation = _a, toolchains_aspects = _bad_types)
     let mut acfg = AnalysisConfig::new();
     acfg.registered_toolchains = vec![Label::parse_canonical("//:reg").unwrap()];
     for name in ["static", "dynamic", "wildcard"] {
-        let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg.clone());
-        let asp = r.loader().load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), name).unwrap();
-        let ct = r.analyze_with_aspects(&Label::parse_canonical("//:r").unwrap(), &cfg, &[asp], &Default::default()).unwrap();
-        let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else { panic!() };
+        let (r, cfg) = ws.resolver_with(
+            BuildConfigurationKey::target("k8", "fastbuild"),
+            acfg.clone(),
+        );
+        let asp = r
+            .loader()
+            .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), name)
+            .unwrap();
+        let ct = r
+            .analyze_with_aspects(
+                &Label::parse_canonical("//:r").unwrap(),
+                &cfg,
+                &[asp],
+                &Default::default(),
+            )
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions.last().unwrap().kind else {
+            panic!()
+        };
         let result = String::from_utf8(content.render()).unwrap();
         assert_eq!(result.matches("//:impl").count(), 2, "{result}");
     }
     let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
-    let asp = r.loader().load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "bad").unwrap();
-    let error = r.analyze_with_aspects(&Label::parse_canonical("//:r").unwrap(), &cfg, &[asp], &Default::default()).unwrap_err();
-    assert!(error.contains("got element of type string, want Label"), "{error}");
+    let asp = r
+        .loader()
+        .load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "bad")
+        .unwrap();
+    let error = r
+        .analyze_with_aspects(
+            &Label::parse_canonical("//:r").unwrap(),
+            &cfg,
+            &[asp],
+            &Default::default(),
+        )
+        .unwrap_err();
+    assert!(
+        error.contains("got element of type string, want Label"),
+        "{error}"
+    );
 }
 
 #[test]

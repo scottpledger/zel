@@ -258,7 +258,9 @@ impl BlazeRuntime {
             let rel = self.command_relative_dir(parsed);
             for spec in crate::loading::opt_list(parsed, "aspects") {
                 if spec == "ValidateTarget" {
-                    popts.top_aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
+                    popts
+                        .top_aspects
+                        .push(zel_starlark::Value::Host("native_aspect".into(), spec));
                     continue;
                 }
                 if let Some((file, name)) = spec.rsplit_once('%') {

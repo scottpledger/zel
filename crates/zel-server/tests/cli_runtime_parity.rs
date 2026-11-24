@@ -119,9 +119,18 @@ fn aspect_cli_rejects_duplicate_parameters_and_accepts_validate_target() {
     let w = make_ws("aspect-cli");
     w.write("BUILD", "filegroup(name = 'r')\n");
     for command in ["build", "cquery", "aquery"] {
-        let out = w.run(&[command, "//:r", "--aspects_parameters=x=1", "--aspects_parameters=x=2"]);
+        let out = w.run(&[
+            command,
+            "//:r",
+            "--aspects_parameters=x=1",
+            "--aspects_parameters=x=2",
+        ]);
         assert_ne!(out.code, 0, "{command}: {}", out.err);
-        assert!(out.err.contains("Multiple entries with same key"), "{command}: {}", out.err);
+        assert!(
+            out.err.contains("Multiple entries with same key"),
+            "{command}: {}",
+            out.err
+        );
     }
     let out = w.run(&["build", "//:r", "--aspects=ValidateTarget"]);
     assert_eq!(out.code, 0, "{}", out.err);
@@ -130,17 +139,27 @@ fn aspect_cli_rejects_duplicate_parameters_and_accepts_validate_target() {
 #[test]
 fn aspect_query_reports_errors_on_rules_and_generated_files() {
     let w = make_ws("aspect-query-errors");
-    w.write("defs.bzl", r#"
+    w.write(
+        "defs.bzl",
+        r#"
 def _aspect(target, ctx):
     fail("aspect reached " + str(target.label))
 a = aspect(implementation = _aspect, apply_to_generating_rules = True)
-"#);
-    w.write("BUILD", "exports_files(['defs.bzl'])\ngenrule(name = 'r', outs = ['out.txt'], cmd = 'touch $@')\n");
+"#,
+    );
+    w.write(
+        "BUILD",
+        "exports_files(['defs.bzl'])\ngenrule(name = 'r', outs = ['out.txt'], cmd = 'touch $@')\n",
+    );
     for command in ["cquery", "aquery"] {
         for target in ["//:r", "//:out.txt"] {
             let out = w.run(&[command, target, "--aspects=//:defs.bzl%a"]);
             assert_ne!(out.code, 0, "{command} {target}: {}", out.err);
-            assert!(out.err.contains("aspect reached"), "{command} {target}: {}", out.err);
+            assert!(
+                out.err.contains("aspect reached"),
+                "{command} {target}: {}",
+                out.err
+            );
         }
     }
 }
@@ -148,7 +167,9 @@ a = aspect(implementation = _aspect, apply_to_generating_rules = True)
 #[test]
 fn exec_aspect_is_visible_on_exec_dependency() {
     let w = make_ws("exec-aspect");
-    w.write("defs.bzl", r#"
+    w.write(
+        "defs.bzl",
+        r#"
 P = provider()
 def _aspect(target, ctx):
     return [P()]
@@ -161,11 +182,16 @@ def _consumer(ctx):
         fail("missing execution aspect")
     return []
 consumer = rule(implementation = _consumer, attrs = {"tool": attr.label(cfg = "exec")})
-"#);
+"#,
+    );
     w.write("BUILD", "load(':defs.bzl', 'leaf', 'consumer')\nexports_files(['defs.bzl'])\nleaf(name = 'tool')\nconsumer(name = 'c', tool = ':tool')\n");
     let without = w.run(&["build", "//:c"]);
     assert_ne!(without.code, 0);
-    assert!(without.err.contains("missing execution aspect"), "{}", without.err);
+    assert!(
+        without.err.contains("missing execution aspect"),
+        "{}",
+        without.err
+    );
     let with = w.run(&["build", "//:c", "--exec_aspects=//:defs.bzl%a"]);
     assert_eq!(with.code, 0, "{}", with.err);
     for command in ["cquery", "aquery"] {
