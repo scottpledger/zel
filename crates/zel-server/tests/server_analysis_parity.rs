@@ -189,11 +189,7 @@ wrap(name = "wrapped", dep = ":native_alias")
 "#,
     );
 
-    let (code, _, err, _) = w.run(&[
-        "build",
-        "--platforms=//:linux_platform",
-        "//:wrapped",
-    ]);
+    let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", "//:wrapped"]);
     assert_eq!(code, 0, "{err}");
 }
 
