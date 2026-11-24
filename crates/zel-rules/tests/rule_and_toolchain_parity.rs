@@ -133,6 +133,7 @@ tc_impl = rule(implementation = _tc)
 def _probe(ctx):
     return []
 probe = rule(implementation = _probe, toolchains = ["//:tt"])
+simple = rule(implementation = _probe)
 "#,
     );
     write(
@@ -140,7 +141,7 @@ probe = rule(implementation = _probe, toolchains = ["//:tt"])
         &root,
         "BUILD",
         r#"
-load(":defs.bzl", "tc_impl", "probe")
+load(":defs.bzl", "tc_impl", "probe", "simple")
 config_setting(name = "on_k8", values = {"cpu": "k8"})
 config_setting(name = "broken", values = {"not_an_option": "x"})
 toolchain_type(name = "tt")
@@ -152,6 +153,7 @@ platform(name = "preferred", required_settings = [":on_k8"], check_toolchain_typ
 platform(name = "bad", required_settings = [":broken"])
 platform(name = "fallback")
 probe(name = "use")
+simple(name = "simple")
 "#,
     );
     let loader = PackageLoader::new(LoaderConfig::new(
@@ -175,6 +177,16 @@ probe(name = "use")
         .analyze(&label, &BuildConfigurationKey::target("arm", "fastbuild"))
         .unwrap();
     assert_eq!(arm.exec_platform.as_deref(), Some("//:fallback"));
+    let mut simple_cfg = acfg.clone();
+    simple_cfg.extra_execution_platforms = vec![Label::parse_canonical("//:preferred").unwrap()];
+    let simple_resolver = TargetResolver::new(loader.clone(), simple_cfg);
+    let simple = simple_resolver
+        .analyze(
+            &Label::parse_canonical("//:simple").unwrap(),
+            &BuildConfigurationKey::target("arm", "fastbuild"),
+        )
+        .unwrap();
+    assert_eq!(simple.exec_platform.as_deref(), Some("//:fallback"));
     acfg.extra_execution_platforms = vec![Label::parse_canonical("//:bad").unwrap()];
     let resolver = TargetResolver::new(loader, acfg);
     let err = resolver

@@ -158,7 +158,17 @@ pub fn target_platform(
     match cfg.platforms.first() {
         Some(p) => {
             let l = Label::parse_canonical(p).map_err(|e| e.to_string())?;
-            let ct = resolver.configured_target(&l, &core_cfg)?;
+            let ct = match resolver.configured_target(&l, &core_cfg) {
+                Ok(ct) => ct,
+                Err(_)
+                    if cfg.is_exec
+                        && acfg.host_platform.is_none()
+                        && l == host_platform(&acfg.platforms_repo).label =>
+                {
+                    configured_host_platform(cfg, resolver, acfg)?
+                }
+                Err(e) => return Err(e),
+            };
             if !ct.providers.contains_key("PlatformInfo") {
                 return Err(format!(
                     "Target {} was referenced as a platform, but does not provide PlatformInfo",
@@ -287,7 +297,8 @@ fn platform_settings_match(
     cfg: &BuildConfigurationKey,
     resolver: &Arc<dyn DepResolver>,
 ) -> Result<bool, String> {
-    let Some(Value::ProviderInstance { fields, .. }) = platform.providers.get("PlatformInfo") else {
+    let Some(Value::ProviderInstance { fields, .. }) = platform.providers.get("PlatformInfo")
+    else {
         return Err(format!("{} does not provide PlatformInfo", platform.label));
     };
     for label in list_labels(fields.get("required_settings")) {

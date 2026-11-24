@@ -742,6 +742,16 @@ fn analyze_rule_inner(
                     inputs.exec_group_toolchains.insert(gname, gtc.toolchains);
                 }
             }
+        } else if !cfg.core_only
+            && !rule
+                .extra
+                .rule_class
+                .as_ref()
+                .is_some_and(|rc| rc.build_setting)
+        {
+            inputs.exec_platform = Some(
+                resolve_ctx_toolchains(&rule.label, &[], &[], &cfg, acfg, &resolver)?.exec_platform,
+            );
         }
         // Exec groups: each group resolves its own toolchains / execution platform
         // (`copy_from_rule` inherits the rule's).
