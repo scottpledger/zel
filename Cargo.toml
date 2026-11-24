@@ -56,7 +56,9 @@ zel-ffi-bridge = { path = "crates/zel-ffi-bridge" }
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 rustls-native-certs = "0.8"
 rustls-rustcrypto = "0.0.2-alpha"
+rsa = { version = "0.9", features = ["getrandom"] }
 ruzstd = "=0.8.1"
+sha2 = { version = "0.10", features = ["oid"] }
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
 

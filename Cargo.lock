@@ -1316,9 +1316,11 @@ dependencies = [
 name = "zel-remote"
 version = "0.0.1"
 dependencies = [
+ "rsa",
  "rustls",
  "rustls-native-certs",
  "rustls-rustcrypto",
+ "sha2",
  "webpki-roots",
  "zel-proto",
  "zel-sandbox",

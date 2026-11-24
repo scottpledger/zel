@@ -12,5 +12,7 @@ zel-vfs = { workspace = true }
 rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-rustcrypto = { workspace = true }
+rsa = { workspace = true }
+sha2 = { workspace = true }
 webpki-roots = { workspace = true }
 

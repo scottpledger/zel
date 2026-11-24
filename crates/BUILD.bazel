@@ -370,9 +370,11 @@ rust_library(
         ":zel_sandbox",
         ":zel_util",
         ":zel_vfs",
+        "@crates//:rsa",
         "@crates//:rustls",
         "@crates//:rustls-native-certs",
         "@crates//:rustls-rustcrypto",
+        "@crates//:sha2",
         "@crates//:webpki-roots",
     ],
 )
