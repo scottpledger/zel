@@ -60,8 +60,29 @@ ruzstd = "=0.8.1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
 
-# Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
-# builds while preserving debug assertions and overflow checks from `profile.dev`.
+# Optimize pure-Rust TLS, codecs, hashing, Starlark, Bzlmod, package loading, and analysis in
+# dev/test builds while preserving debug assertions and overflow checks from `profile.dev`.
+[profile.dev.package.aes]
+opt-level = 2
+
+[profile.dev.package.aes-gcm]
+opt-level = 2
+
+[profile.dev.package.cipher]
+opt-level = 2
+
+[profile.dev.package.ctr]
+opt-level = 2
+
+[profile.dev.package.ghash]
+opt-level = 2
+
+[profile.dev.package.polyval]
+opt-level = 2
+
+[profile.dev.package.rustls-rustcrypto]
+opt-level = 2
+
 [profile.dev.package.zel-util]
 opt-level = 2
 
