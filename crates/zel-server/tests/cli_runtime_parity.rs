@@ -247,6 +247,74 @@ genrule(name = "g", outs = ["g.out"], cmd = "echo hi > $@")
     assert!(r.err.contains("Unrecognized option"), "{}", r.err);
 }
 
+#[test]
+fn repeatable_starlark_flags_preserve_commas_and_empty_values() {
+    let w = make_ws("repeatable-starlark-elements");
+    w.write(
+        "p/defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, repr(ctx.build_setting_value))
+    return [DefaultInfo(files = depset([out]))]
+
+multi = rule(implementation = _impl, build_setting = config.string(flag = True, allow_multiple = True))
+rep_list = rule(implementation = _impl, build_setting = config.string_list(flag = True, repeatable = True))
+rep_set = rule(implementation = _impl, build_setting = config.string_set(flag = True, repeatable = True))
+"#,
+    );
+    w.write(
+        "p/BUILD",
+        r#"
+load(":defs.bzl", "multi", "rep_list", "rep_set")
+multi(name = "multi", build_setting_default = "default")
+rep_list(name = "list", build_setting_default = ["a", "b"])
+rep_set(name = "set", build_setting_default = ["a", "b"])
+"#,
+    );
+    let r = w.run(&[
+        "build",
+        "--//p:multi=a,b",
+        "--//p:multi=",
+        "--//p:list=a,b",
+        "--//p:list=",
+        "--//p:set=a,b",
+        "--//p:set=",
+        "//p:multi",
+        "//p:list",
+        "//p:set",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    for (name, expected) in [
+        ("multi", "[\"a,b\", \"\"]"),
+        ("list", "[\"a,b\", \"\"]"),
+        ("set", "set([\"a,b\", \"\"])"),
+    ] {
+        let content =
+            std::fs::read_to_string(w.ws.join(format!("bazel-bin/p/{name}.txt"))).unwrap();
+        assert_eq!(content, expected, "{name}");
+    }
+    let r = w.run(&[
+        "build",
+        "--//p:multi=",
+        "--//p:list=a,b",
+        "--//p:set=",
+        "//p:multi",
+        "//p:list",
+        "//p:set",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    for (name, expected) in [
+        ("multi", "[\"\"]"),
+        ("list", "[\"a,b\"]"),
+        ("set", "set([\"\"])"),
+    ] {
+        let content =
+            std::fs::read_to_string(w.ws.join(format!("bazel-bin/p/{name}.txt"))).unwrap();
+        assert_eq!(content, expected, "{name}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn client_env_omitted_does_not_leak_and_two_token_form_works() {
