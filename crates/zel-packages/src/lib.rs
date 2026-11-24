@@ -57,8 +57,8 @@ pub struct RuleExtra {
     /// Explicitly-set, type-converted attribute values (defaults are *not* stored; see
     /// [`RuleInstance::attr_or_default`]).
     pub attr_values: BTreeMap<String, AttrValue>,
-    /// Implicit output labels, keyed by their Starlark output name, expanded during loading.
-    pub implicit_outputs: BTreeMap<String, Vec<Label>>,
+    /// Implicit output names and labels, expanded during loading in declaration order.
+    pub implicit_outputs: Vec<(String, Vec<Label>)>,
     /// Precomputed values indexed by the input attribute values used for each computation.
     pub computed_defaults: BTreeMap<String, Vec<ComputedDefaultCase>>,
     /// `/path/BUILD:line:col` of the call that created the rule.

@@ -1942,7 +1942,8 @@ r(name = "dir/x", mode = select({"//:cond": "first", "//conditions:default": "se
         pkg.targets.get("second"),
         Some(Target::InputFile { .. })
     ));
-    assert_eq!(r.extra.implicit_outputs["generated"][0].name(), "dir/x.gen");
+    assert_eq!(r.extra.implicit_outputs[0].0, "generated");
+    assert_eq!(r.extra.implicit_outputs[0].1[0].name(), "dir/x.gen");
     assert_eq!(r.extra.computed_defaults["_implicit"].len(), 2);
 
     let bad = Ws::new(&[

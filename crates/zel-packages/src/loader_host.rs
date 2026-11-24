@@ -2377,7 +2377,7 @@ impl PackageLoader {
             rc.implicit_outputs.clone()
         };
         let mut seen_implicit: BTreeSet<String> = BTreeSet::new();
-        let mut implicit_outputs = BTreeMap::new();
+        let mut implicit_outputs = Vec::new();
         for (okey, tmpl) in &implicit_templates {
             let expanded = expand_implicit_outputs(tmpl, &name, &values, rc)
                 .map_err(|e| herr(ctx, format!("For attribute '{okey}' in outputs: {e}")))?;
@@ -2398,7 +2398,7 @@ impl PackageLoader {
                 }
                 labels.push(l);
             }
-            implicit_outputs.insert(okey.clone(), labels);
+            implicit_outputs.push((okey.clone(), labels));
         }
         for an in &rc.attr_order {
             match values.get(an) {

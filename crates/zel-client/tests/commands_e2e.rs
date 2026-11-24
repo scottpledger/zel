@@ -222,6 +222,77 @@ filegroup(name = "bb")
 }
 
 #[test]
+fn implicit_output_default_files_preserve_declaration_order() {
+    let e = Env::new("implicit-output-order");
+    let registry = format!("--registry=file://{}", local_registry().display());
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    ctx.actions.write(ctx.outputs.z_first, "first")
+    ctx.actions.write(ctx.outputs.a_second, "second")
+
+def _outputs(name):
+    return {"z_first": name + ".first", "a_second": name + ".second"}
+
+static = rule(implementation = _impl, outputs = {
+    "z_first": "%{name}.first",
+    "a_second": "%{name}.second",
+})
+callback = rule(implementation = _impl, outputs = _outputs)
+
+def _override_impl(ctx):
+    _impl(ctx)
+    return [DefaultInfo(files = depset([ctx.outputs.a_second, ctx.outputs.z_first]))]
+
+override = rule(implementation = _override_impl, outputs = _outputs)
+
+def _inspect_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, "\n".join([f.basename for f in ctx.attr.src[DefaultInfo].files.to_list()]))
+    return [DefaultInfo(files = depset([out]))]
+
+inspect = rule(implementation = _inspect_impl, attrs = {"src": attr.label()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
+load(":defs.bzl", "static", "callback", "override", "inspect")
+static(name = "static")
+callback(name = "callback")
+override(name = "override")
+inspect(name = "static_order", src = ":static")
+inspect(name = "callback_order", src = ":callback")
+inspect(name = "override_order", src = ":override")
+"#,
+    )
+    .unwrap();
+    let build = e.run(
+        &["--batch"],
+        &[
+            "build",
+            &registry,
+            "//:static_order",
+            "//:callback_order",
+            "//:override_order",
+        ],
+    );
+    assert!(build.status.success(), "{}", s(&build.stderr));
+    for name in ["static", "callback"] {
+        assert_eq!(
+            fs::read_to_string(e.ws.join(format!("bazel-bin/{name}_order.txt"))).unwrap(),
+            format!("{name}.first\n{name}.second")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(e.ws.join("bazel-bin/override_order.txt")).unwrap(),
+        "override.second\noverride.first"
+    );
+}
+
+#[test]
 fn version_prints_all_build_data_fields_and_gnu_format() {
     let e = Env::new("version");
     let o = e.run(&["--batch"], &["version"]);
