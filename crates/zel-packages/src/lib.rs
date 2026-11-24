@@ -46,6 +46,14 @@ pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};
 pub use rule_class::RuleClass;
 pub use zel_cmdline::{InvalidPackageNameError, RelativePackageNameResolver};
 
+/// Visibility context of one symbolic macro in an enclosing macro chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroVisibilityContext {
+    pub definition_package: PackageIdentifier,
+    pub delegated_labels: Vec<Label>,
+    pub is_finalizer: bool,
+}
+
 /// Extra per-rule information of the typed model (`Rule.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleExtra {
@@ -66,6 +74,8 @@ pub struct RuleExtra {
     pub instantiation_stack: Vec<(String, String)>,
     /// Name of the symbolic macro instance that declared this rule.
     pub macro_instance: Option<String>,
+    /// Symbolic macro contexts, outermost first.
+    pub macro_visibility_chain: Vec<MacroVisibilityContext>,
     /// Visibility after applying `package(default_visibility = ...)`.
     pub effective_visibility: Vec<Label>,
     /// `true` if the `visibility` attribute was set explicitly.
@@ -406,6 +416,8 @@ pub struct Package {
     /// Targets declared by a symbolic macro outside that macro's namespace
     /// (`target name → macro instance name`); enforced at analysis time.
     pub macro_namespace_violating_targets: BTreeMap<String, String>,
+    /// Source files originally declared by symbolic macros.
+    pub macro_created_sources: std::collections::BTreeSet<String>,
     /// Messages produced while loading (errors, warnings, `print()` output).
     pub events: Vec<PackageEvent>,
     /// `true` if loading reported errors (the package may be partial).

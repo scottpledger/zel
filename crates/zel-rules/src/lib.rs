@@ -181,6 +181,7 @@ pub fn analyze_target_with(
             ct.output_groups = OutputGroupInfo { groups };
             ct.testonly = gen.testonly;
             ct.visibility = gen.visibility.clone();
+            ct.created_in_symbolic_macro = gen.created_in_symbolic_macro;
             Ok(ct)
         }
         Target::PackageGroup { label, packages } => {

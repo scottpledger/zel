@@ -1400,6 +1400,12 @@ impl TargetResolver {
                 }
             }
         };
+        if let Some(macro_name) = pkg.macro_namespace_violating_targets.get(label.name()) {
+            return Err(format!(
+                "Target {} declared in symbolic macro '{}' violates macro naming rules and cannot be built. Name must be the same as the macro's name, or the macro's name followed by '_' (recommended), '-', or '.', and a non-empty string.",
+                label.canonical_form(), macro_name
+            ));
+        }
         let mut ct = analyze_target_with(
             &target,
             cfg,
@@ -1494,6 +1500,15 @@ impl TargetResolver {
             Target::OutputFile { .. } => ct.visibility.clone(),
             _ => Vec::new(),
         };
+        match &target {
+            Target::Rule(rule) => {
+                ct.created_in_symbolic_macro = rule.extra.macro_instance.is_some();
+            }
+            Target::InputFile { .. } => {
+                ct.created_in_symbolic_macro = pkg.macro_created_sources.contains(label.name());
+            }
+            _ => {}
+        }
         if std::env::var_os("ZEL_PHASE_TRACE").is_some() {
             eprintln!(
                 "ANALYZE_UNCACHED exit {} ({})",
@@ -2112,9 +2127,9 @@ impl DepResolver for TargetResolver {
                 None
             };
             let consumer_pkg = consumer.label.package_identifier();
-            let dep_pkg = dep.label.package_identifier();
+            let dep_pkg = dep.dependency_label().package_identifier();
             let check_from = |from: &PackageIdentifier| -> Result<bool, String> {
-                if dep_pkg == from {
+                if dep_pkg == from && !dep.created_in_symbolic_macro {
                     return Ok(true);
                 }
                 for spec in &dep.visibility {
@@ -2131,7 +2146,22 @@ impl DepResolver for TargetResolver {
                     None => false,
                 };
                 if !visible {
-                    visible = check_from(consumer_pkg)?;
+                    let mut chain = consumer.extra.macro_visibility_chain.as_slice();
+                    while let Some((inner, outer)) = chain.split_last() {
+                        if !inner.delegated_labels.contains(dep.dependency_label()) {
+                            break;
+                        }
+                        chain = outer;
+                    }
+                    let declaration = chain.last();
+                    if declaration.is_some_and(|m| m.is_finalizer) {
+                        visible = check_from(consumer_pkg)?;
+                    }
+                    if !visible {
+                        visible = check_from(
+                            declaration.map_or(consumer_pkg, |m| &m.definition_package),
+                        )?;
+                    }
                 }
                 if !visible {
                     let reported_from = def_label

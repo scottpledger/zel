@@ -1778,6 +1778,9 @@ impl PackageLoader {
                     s.any_target_declared = true;
                 }
             }
+            if !s.macro_stack.is_empty() {
+                s.macro_created_sources.insert(f.clone());
+            }
             s.exported_files.insert(f.clone(), visibility.clone());
             if let Some(lic) = &explicit_licenses {
                 s.exported_licenses.insert(f, lic.clone());
@@ -2591,6 +2594,7 @@ impl PackageLoader {
                 generator_location,
                 instantiation_stack,
                 macro_instance: symbolic_macro_instance,
+                macro_visibility_chain: s.macro_visibility_chain.clone(),
                 effective_visibility: effective_vis,
                 visibility_explicit,
                 pkg_default_attrs,
@@ -4355,12 +4359,12 @@ impl PackageLoader {
         };
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
-        let (mname, attrs, is_finalizer) = {
+        let (mname, attrs, is_finalizer, definition_package) = {
             let reg = self.registry.lock().unwrap();
             let Some(m) = reg.macros.get(idx) else {
                 return Err(herr(ctx, "unknown macro"));
             };
-            (m.name.clone(), m.attrs.clone(), m.finalizer)
+            (m.name.clone(), m.attrs.clone(), m.finalizer, m.def_pkg.clone())
         };
         let Some(mname) = mname else {
             return Err(herr(ctx, "Invalid macro hasn't been exported by a bzl file"));
@@ -4534,6 +4538,37 @@ impl PackageLoader {
                     }
                 }
             }
+            fn delegation_labels(value: &AttrValue) -> Vec<Label> {
+                match value {
+                    AttrValue::Select(parts) => parts
+                        .iter()
+                        .flat_map(|part| match part {
+                            crate::attr::SelectPart::Plain(value) => delegation_labels(value),
+                            crate::attr::SelectPart::Select { entries, .. } => entries
+                                .iter()
+                                .flat_map(|(_, value)| delegation_labels(value))
+                                .collect(),
+                        })
+                        .collect(),
+                    _ => value.labels(),
+                }
+            }
+            let delegated_labels = attrs
+                .iter()
+                .filter(|a| {
+                    !a.name.starts_with('_')
+                        && !matches!(a.name.as_str(), "visibility" | "compatible_with" | "restricted_to" | "package_metadata")
+                        && matches!(a.ty, AttrType::Label | AttrType::LabelList | AttrType::LabelListDict | AttrType::LabelKeyedStringDict | AttrType::StringKeyedLabelDict)
+                })
+                .filter_map(|a| values.get(&a.name))
+                .flat_map(delegation_labels)
+                .collect();
+            let mut visibility_chain = s.macro_visibility_chain.clone();
+            visibility_chain.push(crate::MacroVisibilityContext {
+                definition_package,
+                delegated_labels,
+                is_finalizer,
+            });
             // `MacroClass.instantiateAndAddMacro`: the macro's `visibility` is what was passed (else the
             // package default, or private inside another macro) concatenated with the instantiation
             // site's package (`RuleVisibility.concatWithPackage`).
@@ -4579,6 +4614,7 @@ impl PackageLoader {
                 name: inst_name,
                 values,
                 parent,
+                visibility_chain,
                 location: loc,
             };
             s.any_target_declared = true;
@@ -4625,7 +4661,7 @@ impl PackageLoader {
                 m.attrs.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
             )
         };
-        {
+        let previous_visibility_chain = {
             let mut s = st.lock().unwrap();
             let pkg_id = s.id.clone();
             s.macro_stack
@@ -4634,7 +4670,8 @@ impl PackageLoader {
                 .push((call.location.clone(), def_name.clone(), dloc, false));
             s.active_macro_ids
                 .push((call.macro_id, call.name.clone(), pkg_id, macro_type_str));
-        }
+            std::mem::replace(&mut s.macro_visibility_chain, call.visibility_chain.clone())
+        };
         let mut kwargs: BTreeMap<String, Value> = BTreeMap::new();
         for k in &attr_names {
             kwargs.insert(k.clone(), Value::None);
@@ -4650,6 +4687,7 @@ impl PackageLoader {
             s.macro_stack.pop();
             s.macro_frames.pop();
             s.active_macro_ids.pop();
+            s.macro_visibility_chain = previous_visibility_chain;
         }
         match res {
             Ok(Value::None) => Ok(()),
