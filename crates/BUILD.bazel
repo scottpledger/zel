@@ -46,6 +46,30 @@ rust_binary(
     deps = [":zel_proto"],
 )
 
+rust_binary(
+    name = "zel_workspace_log_parser",
+    srcs = ["zel-proto/src/bin/zel-workspace-log-parser.rs"],
+    crate_name = "zel_workspace_log_parser",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
+rust_binary(
+    name = "zel_execlog_parser",
+    srcs = ["zel-proto/src/bin/zel-execlog-parser.rs"],
+    crate_name = "zel_execlog_parser",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
+rust_binary(
+    name = "zel_execlog_converter",
+    srcs = ["zel-proto/src/bin/zel-execlog-converter.rs"],
+    crate_name = "zel_execlog_converter",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
 rust_library(
     name = "zel_util",
     srcs = glob(["zel-util/src/**/*.rs"]),

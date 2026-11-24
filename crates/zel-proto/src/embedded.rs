@@ -4,6 +4,7 @@ pub const SOURCES: &[(&str, &str)] = &[
     ("google/devtools/build/v1/bes.proto", include_str!("../protos/google/devtools/build/v1/bes.proto")),
     ("google/protobuf/wkt.proto", include_str!("../protos/google/protobuf/wkt.proto")),
     ("google/rpc/status.proto", include_str!("../protos/google/rpc/status.proto")),
+    ("src/main/java/com/google/devtools/build/lib/bazel/debug/workspace_log.proto", include_str!("../protos/src/main/java/com/google/devtools/build/lib/bazel/debug/workspace_log.proto")),
     ("src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto", include_str!("../protos/src/main/java/com/google/devtools/build/lib/packages/metrics/package_load_metrics.proto")),
     ("src/main/java/com/google/devtools/build/lib/packages/metrics/package_metrics.proto", include_str!("../protos/src/main/java/com/google/devtools/build/lib/packages/metrics/package_metrics.proto")),
     ("src/main/protobuf/action_cache.proto", include_str!("../protos/src/main/protobuf/action_cache.proto")),

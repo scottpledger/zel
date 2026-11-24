@@ -48,11 +48,14 @@ esac
 
 ZEL_BIN="${REL_DIR}/zel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 BAZEL_BIN="${REL_DIR}/bazel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+WORKSPACE_LOG_BIN="${REL_DIR}/zel-workspace-log-parser-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 
 [[ -x "${ZEL_BIN}" ]] || { echo "FAIL: Missing executable ${ZEL_BIN}" >&2; exit 1; }
 [[ -f "${ZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${ZEL_BIN}.sha256" >&2; exit 1; }
 [[ -x "${BAZEL_BIN}" ]] || { echo "FAIL: Missing executable ${BAZEL_BIN}" >&2; exit 1; }
 [[ -f "${BAZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${BAZEL_BIN}.sha256" >&2; exit 1; }
+[[ -x "${WORKSPACE_LOG_BIN}" && -f "${WORKSPACE_LOG_BIN}.sha256" ]] || { echo "FAIL: Missing workspace log parser or checksum" >&2; exit 1; }
+"${WORKSPACE_LOG_BIN}" --log_path="${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-workspace-os.log" | grep -q 'os_event {'
 
 # 2. Verify native `zel --version` and `bazel --version` output formats
 ZEL_VER_OUT="$("${ZEL_BIN}" --version)"

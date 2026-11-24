@@ -1,0 +1,21 @@
+·
+	/bin/bash
+-c
+wsource external/bazel_tools/tools/genrule/genrule-setup.sh; echo hello > bazel-out/darwin_arm64-fastbuild/bin/first.txt$
+PATH/bin:/usr/bin:/usr/local/bin"…
+3external/bazel_tools/tools/genrule/genrule-setup.shN
+@2138ccc4608e0a41291680587baced12bb80379b6924c3c4c2d9ef272f99139fâSHA-256*.bazel-out/darwin_arm64-fastbuild/bin/first.txt08RGenruleZ
+.bazel-out/darwin_arm64-fastbuild/bin/first.txtM
+@5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03SHA-256bdarwin-sandbox€’//:first¢"
+€þ¬B€þ¬¢‚ ˜Ø€Ö¹’¨€ðzæ
+	/bin/bash
+-c
+ source external/bazel_tools/tools/genrule/genrule-setup.sh; cat bazel-out/darwin_arm64-fastbuild/bin/first.txt > bazel-out/darwin_arm64-fastbuild/bin/second.txt$
+PATH/bin:/usr/bin:/usr/local/bin"
+.bazel-out/darwin_arm64-fastbuild/bin/first.txtM
+@5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03SHA-256"…
+3external/bazel_tools/tools/genrule/genrule-setup.shN
+@2138ccc4608e0a41291680587baced12bb80379b6924c3c4c2d9ef272f99139fâSHA-256*/bazel-out/darwin_arm64-fastbuild/bin/second.txt08RGenruleZ€
+/bazel-out/darwin_arm64-fastbuild/bin/second.txtM
+@5891b5b522d5df086d0ff0b110fbd9d21bb4fc7163af34d08286a2e846f6be03SHA-256bdarwin-sandbox€’	//:second¢"
+€ÆýB€Æý¢‚ ˜ØÀñ¾°¨€ðz

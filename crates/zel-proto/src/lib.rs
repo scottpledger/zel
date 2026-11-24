@@ -29,12 +29,14 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Low-level Protobuf binary wire-format primitives (proto3).
+pub mod delimited;
 pub mod dynamic;
 pub mod embedded;
+pub mod exec_log;
 pub mod reapi;
 pub mod schema;
 
+/// Low-level Protobuf binary wire-format primitives (proto3).
 pub mod wire {
     use super::DecodeError;
 

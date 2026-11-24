@@ -66,6 +66,14 @@ For local offline development and test fixtures relying on the vendored registry
 ```
 This automatically supplies `--registry=file://<repo>/third_party/bcr` when no explicit `--registry` option is passed, preserving Bazel's default `https://bcr.bazel.build` network behavior when running `zel` directly.
 
+### Workspace log parser
+
+Build `cargo build -p zel-proto --bin zel-workspace-log-parser` and run
+`zel-workspace-log-parser --log_path=workspace.log` to inspect a Bazel workspace
+rule event log. Use `--output_path` to write the protobuf text to a file and
+repeat `--exclude_rule` to omit matching event contexts. Release packages include
+the parser as a separate executable. Zel does not yet emit workspace rule logs.
+
 ## Version Enforcement & Bazelisk Compatibility
 
 `zel` includes a built-in Bazelisk-compatible version manager and launcher:

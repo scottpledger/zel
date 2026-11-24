@@ -38,42 +38,33 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ConverterOptions.java`
 - Bazel lines: 123
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-converter.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No execution-log converter option surface: `--input` and `--output` (default null, `type:path`) and `--sort` (boolean, default false, “sort the output in a deterministic order”).
-  - [P2] No `binary`, `json`, or `compact` format token. Accepted names are the enum names lowercased with `Locale.US`, and the token is matched case-sensitively against those keys.
-  - [P2] No `type:path` parse: split on the first `:` only; reject anything other than two parts with `Expected input to be in the form of <type>:<path>, where <type> is one of binary,json,compact.`; reject an unknown type with `Invalid type '<token>' specified; valid types: binary,json,compact`; reject an empty path with `Empty path specified, expected input to be in the form of <type>:<path>.`; otherwise keep the path as an NIO `Path` without requiring the file to exist.
-  - [P2] No converter type description `type:path, where type is one of binary json compact`.
+  - Zel accepts `--input`, `--output`, and `--sort` with `type:path` values; error text is not identical to Bazel.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ExecLogConverter.java`
 - Bazel lines: 98
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-converter.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No tool reads an existing execution log and writes it in another format. Bazel requires `--input` and `--output` as `<type>:<path>` (`binary`, `json`, or `compact`); a missing flag prints to stderr and exits 1, and an unreadable input path does the same.
-  - [P2] Input `binary` is a length-delimited `SpawnExec` stream, `json` is a JSON `SpawnExec` stream, and `compact` is expanded by `SpawnLogReconstructor`. Output accepts only `binary` and `json`; `compact` throws `AssertionError` (`unsupported output format`).
-  - [P2] Without `--sort` (default false), messages are copied in input order. With `--sort`, `StableSort.stableSort` reorders them so a producer precedes its consumers and otherwise by primary output path.
+  - Zel reads binary `SpawnExec` streams and writes binary or protobuf JSON; `--sort` orders producers before consumers and otherwise by Bazel's primary-output key.
+  - [P2] JSON and compact input are not yet supported. JSON output omits default-valued fields that Bazel prints, though it is semantically equivalent protobuf JSON.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ExecLogParser.java`
 - Bazel lines: 291
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No tool sniffs an execution log (zstd magic `28 b5 2f fd` then compact reconstruction, `{` plus newline then JSON `SpawnExec`, otherwise length-delimited binary) and streams `SpawnExec` messages.
-  - [P2] No `--restrict_to_runner` filter that keeps only entries whose runner string equals the flag.
-  - [P2] No text dump of each `SpawnExec` followed by the dashed delimiter, to stdout or `--output_path`.
-  - [P2] No two-file mode: the first log is emitted in order and becomes the golden keyed by the first listed output; the second log is reordered by that golden position, with unmatched actions appended in input order. Duplicate first outputs keep the later golden index.
-  - [P2] No CLI checks for leftover arguments, a missing `--log_path`, more than two `--log_path` values, more `--output_path` values than logs, or anything other than exactly two `--output_path` values when two logs are given.
+  - Zel parses binary logs, filters runners, emits protobuf text, and supports two-file ordering by first output.
+  - [P2] JSON and compact input are not yet supported, and error diagnostics differ from Bazel.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ParserOptions.java`
 - Bazel lines: 63
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No execution-log parser option set. `--log_path` is a repeatable list, default unset: one path is parsed as-is; a second path is accepted so its actions can be reordered to the first by matching the first output’s name, with unmatched actions appended.
-  - [P2] `--output_path` is a repeatable list, default unset (stdout). When two `--log_path` values are given, the option contract requires exactly two output paths.
-  - [P2] `--restrict_to_runner` is an optional string, default unset. When set, only executions whose runner equals that value are emitted.
+  - Zel accepts the repeatable `--log_path` and `--output_path` options and `--restrict_to_runner`; its parser is independent of Bazel's generic options library.
 
 ### `src/tools/execlog/test/main/java/com/google/devtools/build/execlog/ExecLogParserTest.java`
 - Bazel lines: 353
@@ -1055,29 +1046,22 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 
 ### `src/tools/workspacelog/src/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParser.java`
 - Bazel lines: 112
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-workspace-log-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] Zel has no CLI that parses a workspace-rules log. Bazel requires `--log_path`, rejects leftover arguments with `Unexpected options: …` and exit 1, and exits 1 with `--log_path needs to be specified.` when the path is null or empty.
-  - [P2] Bazel reads length-delimited `WorkspaceEvent` protos and drops every event whose `context` is in the repeated `--exclude_rule` set (a null list excludes nothing). Reading stops when `InputStream.available()` is 0.
-  - [P2] Each kept event is printed as protobuf text, then the fixed delimiter line of 57 dashes, to stdout or to `--output_path` (the file is truncated). The writer is UTF-8 and auto-flushed.
-  - [P2] The only related zel text is the unused flag help for `experimental_workspace_rules_log_file`. Nothing writes or parses those protos.
+  - Zel parses Bazel's delimited `WorkspaceEvent` stream and emits text with the same delimiter, including filtering by event context. Error diagnostics are not identical.
+  - [P2] Zel accepts `experimental_workspace_rules_log_file` but does not yet write workspace event logs.
 
 ### `src/tools/workspacelog/src/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParserOptions.java`
 - Bazel lines: 52
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-workspace-log-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] Zel has no workspace-log parser options. Bazel defines `--log_path` (string, default null: path of the workspace rules log to parse), `--output_path` (string, default null: output file, documented as stdout when left empty), and repeatable `--exclude_rule` (list of strings, default null, `allowMultiple`: rules to filter out).
-  - [P2] All three are logging-category options with effect tag UNKNOWN. Zel only has `--experimental_workspace_rules_log_file`, which writes delimited WorkspaceEvent protos and does not parse a log or filter rules.
+  - Zel accepts `--log_path`, `--output_path`, and repeatable `--exclude_rule`; its option parser is independent of Bazel's generic options library.
 
 ### `src/tools/workspacelog/test/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParserTest.java`
 - Bazel lines: 127
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/tests/workspace_log_cli.rs`
+- Verdict: partial
 - Differences:
-  - [P3] Zel has no `ExcludingLogParser` over a delimited `WorkspaceEvent` stream, so none of these `getNext` cases exist.
-  - [P3] An empty stream returns null both when the exclusion set is null and when it is non-empty.
-  - [P3] An event is skipped when its `context` is in the exclusion set (match anywhere in the set), and the next call is null if nothing remains.
-  - [P3] An event whose `context` is not excluded is returned once, equal to the original event (`context` and `location`), and the following call is null.
-  - [P3] A mixed sequence yields only non-excluded events in input order, then null.
+  - Zel tests filtering, malformed records, and a real Bazel 9.3.2 event with a `protoc`-verified text golden.

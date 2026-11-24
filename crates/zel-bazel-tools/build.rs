@@ -24,7 +24,7 @@ fn walk(dir: &Path, root: &Path, out: &mut Vec<String>) {
     }
 }
 
-fn table(out: &mut String, name: &str, root: &Path) {
+fn table(out: &mut String, name: &str, root: &Path, prebuilt: Option<&Path>) {
     let mut files = Vec::new();
     if root.exists() {
         walk(root, root, &mut files);
@@ -38,6 +38,17 @@ fn table(out: &mut String, name: &str, root: &Path) {
             abs.to_string_lossy()
         ));
     }
+    if let Some(prebuilt) = prebuilt {
+        println!("cargo:rerun-if-changed={}", prebuilt.display());
+        for name in ["launcher.exe", "launcher_maker.exe"] {
+            let path = prebuilt.join(name);
+            out.push_str(&format!(
+                "    ({:?}, include_bytes!({:?})),\n",
+                format!("tools/launcher/{name}"),
+                path.to_string_lossy()
+            ));
+        }
+    }
     out.push_str("];\n");
 }
 
@@ -46,8 +57,18 @@ fn main() {
     println!("cargo:rerun-if-changed=resources");
     println!("cargo:rerun-if-changed=builtins");
     let mut out = String::new();
-    table(&mut out, "FILES", &Path::new(&manifest).join("resources"));
-    table(&mut out, "BUILTINS", &Path::new(&manifest).join("builtins"));
+    table(
+        &mut out,
+        "FILES",
+        &Path::new(&manifest).join("resources"),
+        Some(&Path::new(&manifest).join("prebuilt/windows-x86_64")),
+    );
+    table(
+        &mut out,
+        "BUILTINS",
+        &Path::new(&manifest).join("builtins"),
+        None,
+    );
     let dest = Path::new(&std::env::var("OUT_DIR").unwrap()).join("files.rs");
     fs::File::create(dest)
         .unwrap()

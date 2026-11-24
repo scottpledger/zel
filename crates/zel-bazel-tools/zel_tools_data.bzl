@@ -19,6 +19,11 @@ def _zel_bazel_tools_data_impl(rctx):
     crate_dir = cargo_toml.dirname.get_child("crates").get_child("zel-bazel-tools")
     _walk_and_link(rctx, crate_dir.get_child("resources"), "zel_res")
     _walk_and_link(rctx, crate_dir.get_child("builtins"), "zel_blt")
+    for name in ["launcher.exe", "launcher_maker.exe"]:
+        rctx.symlink(
+            crate_dir.get_child("prebuilt").get_child("windows-x86_64").get_child(name),
+            "zel_res/tools/launcher/" + name + ".zel_data",
+        )
     rctx.file(
         "BUILD.bazel",
         'filegroup(name = "srcs", srcs = glob(["**"]), visibility = ["//visibility:public"])\n',

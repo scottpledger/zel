@@ -212,6 +212,42 @@ mod tests {
         assert!(read("third_party/grpc/bazel/generate_cc.bzl").is_some());
         assert!(read("third_party/grpc/bazel/cc_grpc_library.bzl").is_some());
         assert!(read("third_party/protobuf/BUILD").is_some());
+        assert!(read("tools/launcher/launcher.exe")
+            .unwrap()
+            .starts_with(b"MZ"));
+        assert!(read("tools/launcher/launcher_maker.exe")
+            .unwrap()
+            .starts_with(b"MZ"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prebuilt_launcher_maker_creates_a_runnable_launcher() {
+        let dir = std::env::temp_dir().join(format!("zel-launcher-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        materialize(&dir).unwrap();
+        let params = dir.join("launch.params");
+        let output = dir.join("generated.exe");
+        std::fs::write(&params, "binary_type=unknown\n").unwrap();
+        let result = std::process::Command::new(dir.join("tools/launcher/launcher_maker.exe"))
+            .arg(dir.join("tools/launcher/launcher.exe"))
+            .arg(&params)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = std::process::Command::new(&output).output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("Unknown binary type"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

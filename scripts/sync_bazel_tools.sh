@@ -54,6 +54,9 @@ copy_tree src/conditions src/conditions
 copy_tree src/main/cpp/util src/main/cpp/util \( -name '*.cc' -o -name '*.h' -o -name BUILD \) ! -path '*/testing/*' ! -name '*_test.cc'
 copy_tree src/main/native src/main/native -name BUILD -maxdepth 1
 copy_tree src/tools/launcher src/tools/launcher
+copy_tree src/tools/bzlmod src/tools/bzlmod -name '*.bzl'
+# The upstream package is private to Bazel's source tree; expose the helpers in @bazel_tools.
+printf 'package(default_visibility = ["//visibility:public"])\n\nexports_files(["blazel_utils.bzl", "utils.bzl"])\n' > "$ROOT/src/tools/bzlmod/BUILD"
 copy_tree third_party/def_parser third_party/def_parser
 copy_tree src/main/protobuf src/main/protobuf
 for f in BUILD common.h mapped_file.h mapped_file_unix.cc mapped_file_windows.cc platform_utils.cc platform_utils.h zip.cc zip.h zip_main.cc zlib_client.cc zlib_client.h; do
