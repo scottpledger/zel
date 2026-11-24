@@ -2009,6 +2009,23 @@ mod tests {
     }
 
     #[test]
+    fn rewind_limit_flag_accepts_nonnegative_values() {
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_max_repeated_lost_inputs=0".to_string()],
+        )
+        .unwrap();
+        assert!(parsed
+            .parsed_options
+            .contains_key("experimental_max_repeated_lost_inputs"));
+        assert!(ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_max_repeated_lost_inputs=-1".to_string()],
+        )
+        .is_err());
+    }
+
+    #[test]
     fn test_starlark_flag_parsing() {
         let args = vec![
             "--//tools:flag=custom".to_string(),

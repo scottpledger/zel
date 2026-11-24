@@ -5,6 +5,131 @@ use zel_bzlmod::resolve::{resolve, CheckMode, ResolveOptions};
 use zel_bzlmod::rt::{ExternalOptions, Rt};
 
 #[test]
+fn single_version_override_patches_registry_module_and_invalidates_warm_resolution() {
+    let root = std::env::temp_dir().join(format!("zel-svo-module-{}", std::process::id()));
+    let ws = root.join("ws");
+    let reg = root.join("reg");
+    let write = |path: &std::path::Path, content: &str| {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+    write(&reg.join("bazel_registry.json"), "{}");
+    let tools = zel_bzlmod::module_file::eval_module_file(
+        std::str::from_utf8(zel_bazel_tools::read("MODULE.bazel").unwrap()).unwrap(),
+        zel_bzlmod::module_file::ModuleFileOptions {
+            key: zel_bzlmod::model::ModuleKey::new(
+                "bazel_tools",
+                zel_bzlmod::version::Version::empty(),
+            ),
+            ignore_dev_deps: true,
+            isolated_extension_usages: false,
+            registry_url: None,
+            file_name: "<bazel_tools>/MODULE.bazel".into(),
+            include_reader: None,
+            builtin_modules: zel_bzlmod::resolve::builtin_modules(),
+        },
+    )
+    .unwrap();
+    for (_, key) in tools.module.deps {
+        let dir = reg.join(format!("modules/{}/{}", key.name, key.version));
+        write(
+            &dir.join("MODULE.bazel"),
+            &format!("module(name='{}', version='{}')\n", key.name, key.version),
+        );
+        write(
+            &dir.join("source.json"),
+            r#"{"type":"local_path","path":"/nonexistent"}"#,
+        );
+    }
+    for name in ["a", "b", "c"] {
+        let dir = reg.join(format!("modules/{name}/1.0"));
+        let body = if name == "a" {
+            "bazel_dep(name='missing', version='1.0')\n".to_string()
+        } else {
+            format!("register_toolchains('//:{name}_toolchain')\n")
+        };
+        write(
+            &dir.join("MODULE.bazel"),
+            &format!("module(name='{name}', version='1.0')\n{body}"),
+        );
+        write(
+            &dir.join("source.json"),
+            r#"{"type":"local_path","path":"/nonexistent"}"#,
+        );
+    }
+    write(
+        &ws.join("MODULE.bazel"),
+        "module(name='root')\nbazel_dep(name='a', version='1.0')\nsingle_version_override(module_name='a', patches=['//patches:first.patch', '//patches:second.patch'], patch_strip=1)\n",
+    );
+    write(&ws.join("patches/BUILD.bazel"), "");
+    write(
+        &ws.join("patches/first.patch"),
+        "--- a/MODULE.bazel\n+++ b/MODULE.bazel\n@@ -2 +2 @@\n-bazel_dep(name='missing', version='1.0')\n+bazel_dep(name='intermediate', version='1.0')\n--- a/src.cc\n+++ b/src.cc\n@@ -1 +1 @@\n-old source\n+new source\n",
+    );
+    let second = |dep: &str| {
+        format!("--- a/MODULE.bazel\n+++ b/MODULE.bazel\n@@ -2 +2 @@\n-bazel_dep(name='intermediate', version='1.0')\n+bazel_dep(name='{dep}', version='1.0')\n")
+    };
+    write(&ws.join("patches/second.patch"), &second("b"));
+    let mut opts = ResolveOptions::new(&ws);
+    opts.registries = vec![zel_bzlmod::file_url_for_path(&reg)];
+    let graph = resolve(&opts).unwrap();
+    assert!(graph.dep_graph.keys.iter().any(|k| k.name == "b"));
+    assert!(!graph.dep_graph.keys.iter().any(|k| k.name == "missing"));
+    assert!(graph
+        .root_module_file_paths
+        .contains(&ws.join("patches/second.patch")));
+    assert_eq!(
+        std::fs::read_to_string(reg.join("modules/a/1.0/MODULE.bazel")).unwrap(),
+        "module(name='a', version='1.0')\nbazel_dep(name='missing', version='1.0')\n"
+    );
+
+    let resolver = zel_bzlmod::resolver::CommandResolver::new();
+    let args = vec![
+        format!("--registry={}", zel_bzlmod::file_url_for_path(&reg)),
+        "--lockfile_mode=off".into(),
+    ];
+    let ob = root.join("ob");
+    resolver.install_for_command("build", &args, &ws, &ob);
+    assert!(resolver
+        .registrations()
+        .unwrap()
+        .toolchains
+        .contains(&"@@b+//:b_toolchain".into()));
+    resolver.finish();
+    resolver.install_for_command("build", &args, &ws, &ob);
+    assert!(!resolver.was_invalidated_this_command());
+    resolver.finish();
+    write(&ws.join("patches/second.patch"), &second("c"));
+    resolver.install_for_command("build", &args, &ws, &ob);
+    assert!(resolver.was_invalidated_this_command());
+    let toolchains = resolver.registrations().unwrap().toolchains;
+    assert!(toolchains.contains(&"@@c+//:c_toolchain".into()));
+    assert!(!toolchains.contains(&"@@b+//:b_toolchain".into()));
+    resolver.finish();
+
+    write(
+        &ws.join("patches/second.patch"),
+        "--- a/MODULE.bazel\n+++ b/MODULE.bazel\n@@ -2 +2 @@\n-this line does not exist\n+invalid\n",
+    );
+    let error = resolve(&opts).unwrap_err().message;
+    assert!(
+        error.contains("Error applying patch @@//patches:second.patch"),
+        "{error}"
+    );
+    assert!(
+        error.contains("error applying change near line 2"),
+        "{error}"
+    );
+    std::fs::remove_file(ws.join("patches/second.patch")).unwrap();
+    let error = resolve(&opts).unwrap_err().message;
+    assert!(
+        error.contains("Cannot read patch @@//patches:second.patch"),
+        "{error}"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn non_root_module_extension_labels_bind_to_own_repo_and_rule_allowed_at_load() {
     let root = std::env::temp_dir().join(format!("zel-bzlmod-ext-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);

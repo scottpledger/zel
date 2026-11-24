@@ -215,6 +215,7 @@ impl BlazeRuntime {
                 deleted.insert(id);
             }
         }
+        self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
         cfg.allow_empty_glob = !parsed
             .get_bool("incompatible_disallow_empty_glob")
@@ -222,6 +223,9 @@ impl BlazeRuntime {
         cfg.sibling_repository_layout = parsed
             .get_bool("experimental_sibling_repository_layout")
             .unwrap_or(false);
+        cfg.incompatible_enable_deprecated_label_apis = parsed
+            .get_bool("incompatible_enable_deprecated_label_apis")
+            .unwrap_or(true);
         cfg.experimental_dormant_deps = parsed
             .get_bool("experimental_dormant_deps")
             .unwrap_or(false);
@@ -248,6 +252,10 @@ impl BlazeRuntime {
         let mut sig_parts: Vec<String> = vec![
             format!("allow_empty_glob={}", cfg.allow_empty_glob),
             format!("sibling_repo={}", cfg.sibling_repository_layout),
+            format!(
+                "deprecated_label_apis={}",
+                cfg.incompatible_enable_deprecated_label_apis
+            ),
             format!("dormant_deps={}", cfg.experimental_dormant_deps),
             format!("no_attr_license={}", cfg.incompatible_no_attr_license),
             format!(

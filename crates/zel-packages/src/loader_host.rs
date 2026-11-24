@@ -503,7 +503,7 @@ impl PackageLoader {
             "macro" => return self.define_macro(ctx, owner, pos, kw),
             "aspect" => return self.define_aspect(ctx, owner, pos, kw),
             "subrule" => return self.define_subrule(ctx, owner, pos, kw),
-            "Label" => return self.label_fn(ctx, owner, &pos),
+            "Label" => return self.label_fn(ctx, &pos, &kw),
             n if n.starts_with("attr.") => return self.attr_fn(ctx, &n[5..], pos, kw),
             "call:rule" => return self.call_starlark_rule(ctx, state, pos, kw),
             "provider" => return crate::provider::define_provider(ctx, pos, kw),
@@ -1430,22 +1430,25 @@ impl PackageLoader {
         Ok(Value::None)
     }
 
-    fn label_fn(&self, ctx: &EvalContext, owner: &PackageIdentifier, pos: &[Value]) -> HostResult {
+    fn label_fn(&self, ctx: &EvalContext, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
+        check_kwargs("Label", kw, &["input"]).map_err(|e| herr(ctx, e))?;
+        if pos.len() > 1 || (!pos.is_empty() && kw.contains_key("input")) {
+            return Err(herr(ctx, "Label() accepts no more than 1 positional argument"));
+        }
         let v = pos
             .first()
+            .or_else(|| kw.get("input"))
             .ok_or_else(|| herr(ctx, "Label() missing 1 required positional argument: input"))?;
         match v {
             Value::Label(_) => Ok(v.clone()),
             Value::String(s) => {
                 // A function defined in a .bzl resolves labels against that .bzl's repository,
                 // even when it is called from a BUILD file of another repository.
-                let defining = ctx.current_label_ctx();
-                let (pkg, mapping) = match &defining {
-                    Some((p, m)) => (p, m.clone()),
-                    None => (owner, self.cfg.lookup.resolver.mapping(owner.repository())),
-                };
+                let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                    herr(ctx, "Label() requires a defining module or package context")
+                })?;
                 let cctx = ConvertCtx {
-                    pkg,
+                    pkg: &pkg,
                     mapping: &mapping,
                     rule_class: "Label",
                 };
@@ -1470,26 +1473,19 @@ impl PackageLoader {
         pos: &[Value],
         kw: &BTreeMap<String, Value>,
     ) -> HostResult {
-        if pos.len() > 1 {
-            return Err(herr(
-                ctx,
-                format!(
-                    "glob() accepts no more than 1 positional argument but got {}",
-                    pos.len()
-                ),
-            ));
-        }
+        check_positional_args("glob", pos, kw, &["include", "exclude", "exclude_directories", "allow_empty"])
+            .map_err(|e| herr(ctx, e))?;
         check_kwargs("glob", kw, &["include", "exclude", "exclude_directories", "allow_empty"])
             .map_err(|e| herr(ctx, e))?;
         let include = match arg(pos, kw, 0, "include") {
             Some(v) => str_list_arg(v, "'glob' argument").map_err(|e| herr(ctx, e))?,
             None => Vec::new(),
         };
-        let exclude = match kw.get("exclude") {
+        let exclude = match arg(pos, kw, 1, "exclude") {
             Some(v) => str_list_arg(v, "'glob' argument").map_err(|e| herr(ctx, e))?,
             None => Vec::new(),
         };
-        let op = match kw.get("exclude_directories") {
+        let op = match arg(pos, kw, 2, "exclude_directories") {
             None => GlobOp::Files,
             Some(Value::Int(i)) => {
                 if i.is_zero() {
@@ -1505,7 +1501,7 @@ impl PackageLoader {
                 ))
             }
         };
-        let allow_empty = match kw.get("allow_empty") {
+        let allow_empty = match arg(pos, kw, 3, "allow_empty") {
             None => self.cfg.allow_empty_glob,
             Some(Value::Bool(b)) => *b,
             Some(other) => {
@@ -1692,12 +1688,8 @@ impl PackageLoader {
         pos: &[Value],
         kw: &BTreeMap<String, Value>,
     ) -> HostResult {
-        if pos.len() > 1 {
-            return Err(herr(
-                ctx,
-                format!("exports_files() accepts no more than 1 positional argument but got {}", pos.len()),
-            ));
-        }
+        check_positional_args("exports_files", pos, kw, &["srcs", "visibility", "licenses"])
+            .map_err(|e| herr(ctx, e))?;
         check_kwargs("exports_files", kw, &["srcs", "visibility", "licenses"])
             .map_err(|e| herr(ctx, e))?;
         let srcs = arg(pos, kw, 0, "srcs")
@@ -1711,7 +1703,7 @@ impl PackageLoader {
             mapping: &mapping,
             rule_class: "exports_files",
         };
-        let explicit_vis = match kw.get("visibility") {
+        let explicit_vis = match arg(pos, kw, 1, "visibility") {
             None | Some(Value::None) => None,
             Some(v) => {
                 let a = Attribute::new("visibility", AttrType::LabelList);
@@ -1731,7 +1723,7 @@ impl PackageLoader {
         if let Some((_, def_pkg, _)) = s.macro_stack.last() {
             visibility = crate::pkg_spec::concat_visibility_with_package(&visibility, def_pkg);
         }
-        let explicit_licenses: Option<Vec<String>> = match kw.get("licenses") {
+        let explicit_licenses: Option<Vec<String>> = match arg(pos, kw, 2, "licenses") {
             None | Some(Value::None) => None,
             Some(v) => {
                 let raw = match convert_plain(v, AttrType::StringList, "licenses", &cctx)
@@ -2717,7 +2709,7 @@ impl PackageLoader {
         ctx: &EvalContext,
         kind: &str,
         pos: Vec<Value>,
-        kw: BTreeMap<String, Value>,
+        mut kw: BTreeMap<String, Value>,
     ) -> HostResult {
         if (kind == "dormant_label" || kind == "dormant_label_list")
             && !self.cfg.experimental_dormant_deps
@@ -2825,14 +2817,19 @@ impl PackageLoader {
         };
         let fname = format!("attr.{kind}");
         check_kwargs(&fname, &kw, allowed).map_err(|e| herr(ctx, e))?;
-        if !pos.is_empty() && (!allowed.contains(&"default") || pos.len() > 1) {
-            return Err(herr(
-                ctx,
-                format!("{fname}() got unexpected positional argument"),
-            ));
+        let positional: &[&str] = match kind {
+            "string_list" | "int_list" => &["mandatory", "allow_empty"],
+            "string_dict" | "string_list_dict" | "label_list"
+            | "label_keyed_string_dict" | "string_keyed_label_dict" | "label_list_dict"
+            | "dormant_label_list" | "output_list" => &["allow_empty"],
+            _ => &[],
+        };
+        check_positional_args(&fname, &pos, &kw, positional).map_err(|e| herr(ctx, e))?;
+        for (name, value) in positional.iter().zip(pos) {
+            kw.insert((*name).to_string(), value);
         }
         if !matches!(kind, "label" | "label_list")
-            && matches!(kw.get("default").or_else(|| pos.first()), Some(Value::UserFunction(_)))
+            && matches!(kw.get("default"), Some(Value::UserFunction(_)))
         {
             return Err(herr(ctx, format!("function defaults are not allowed for attr.{kind}")));
         }
@@ -2944,11 +2941,6 @@ impl PackageLoader {
         }
         let mut fields: BTreeMap<String, Value> = BTreeMap::new();
         fields.insert("_attr_type".into(), Value::String(kind.to_string()));
-        if let Some(d) = pos.first() {
-            if allowed.contains(&"default") {
-                fields.insert("default".into(), d.clone());
-            }
-        }
         for (k, v) in kw {
             fields.insert(k, v);
         }

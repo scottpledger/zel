@@ -1897,7 +1897,7 @@ def _impl(ctx):
 def _default(mode, dep):
     if mode == "bad":
         fail("bad unselected branch")
-    return [dep, Label(":" + mode)]
+    return [dep, Label(input = ":" + mode)]
 
 def _outs(suffix):
     return {"generated": "%{dirname}%{basename}." + suffix}
