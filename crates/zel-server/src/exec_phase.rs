@@ -1038,48 +1038,7 @@ pub(crate) fn run_build_actions(
         &opts,
         &requested_remote_outputs,
     );
-    // `--remote_download_outputs=toplevel`: the outputs of the requested targets are downloaded
-    // once the build is done (`RemoteOutputChecker` / `RemoteActionInputFetcher`).
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
-        if remote.opts.download_mode == DownloadMode::TopLevel && sched.cycle.is_none() {
-            let mut paths: Vec<String> = Vec::new();
-            for ct in targets
-                .iter()
-                .filter(|ct| top_level.contains(&ct.label.canonical_form()))
-            {
-                if !sched_ok(&sched, ct) {
-                    continue;
-                }
-                let exe = ct.default_info.executable.iter();
-                for a in ct
-                    .default_info
-                    .files
-                    .iter()
-                    .chain(exe)
-                    .chain(ct.default_info.default_runfiles.iter())
-                    .chain(ct.default_info.data_runfiles.iter())
-                {
-                    if !a.is_source {
-                        paths.push(a.exec_path.path_string().to_string());
-                    }
-                }
-                for files in ct.output_groups.groups.values() {
-                    paths.extend(
-                        files
-                            .iter()
-                            .filter(|a| !a.is_source)
-                            .map(|a| a.exec_path.path_string().to_string()),
-                    );
-                }
-            }
-            paths.sort();
-            paths.dedup();
-            if let Err(e) = remote.materialize(&paths, std::path::Path::new(execroot.path_string()))
-            {
-                writeln(stderr, &format!("ERROR: {e}"));
-                fatal = Some(34);
-            }
-        }
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
         }
@@ -1296,14 +1255,6 @@ pub(crate) fn run_build_actions(
         fatal,
         proc: ProcStats::default(),
     }
-}
-
-/// Every declared output of `ct`'s actions was produced successfully.
-fn sched_ok(sched: &ScheduleResult, ct: &ConfiguredTarget) -> bool {
-    ct.actions
-        .iter()
-        .flat_map(|a| a.outputs())
-        .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
 }
 
 /// Bazel's `SpawnStats`: `total` counts every action that completed in this invocation
