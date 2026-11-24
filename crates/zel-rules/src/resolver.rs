@@ -756,6 +756,15 @@ impl TargetResolver {
                     loaded_target
                         .map(|t| match t {
                             Target::Rule(r) => r.is_test_rule()
+                                || (cfg.keep_test && matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting"))
+                                || (r.rule_class == "config_setting"
+                                    && matches!(r.attr_or_default("values"), Some(AttrValue::StrDict(ref values))
+                                        if values.keys().any(|name| {
+                                            zel_analysis::build_options::find_option(name.trim_start_matches("--"))
+                                                .is_some_and(|(fragment, _)| fragment == zel_analysis::build_options::TEST_OPTIONS)
+                                        })))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::StrList(ref values))
+                                    if values.iter().any(|v| v == "//command_line_option/fragment:test"))
                                 || (r.testonly
                                     && cfg.bool_option(
                                         "experimental_retain_test_configuration_across_testonly",

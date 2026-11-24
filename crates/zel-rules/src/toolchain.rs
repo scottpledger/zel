@@ -272,6 +272,16 @@ fn list_labels(v: Option<&Value>) -> Vec<Label> {
     }
 }
 
+fn platform_label(platform: &ConfiguredTarget) -> &Label {
+    match platform.providers.get("PlatformInfo") {
+        Some(Value::ProviderInstance { fields, .. }) => match fields.get("label") {
+            Some(Value::Label(label)) => label,
+            _ => &platform.label,
+        },
+        _ => &platform.label,
+    }
+}
+
 /// Resolves a `toolchain_type` label through static `alias` chains to its canonical
 /// `ToolchainTypeInfo.type_label`, memoized on `acfg`.
 fn resolve_toolchain_type_label(
@@ -397,6 +407,26 @@ fn check_toolchain_candidate(
     }
     for s in list_labels(f.get("target_settings")) {
         let st = resolver.configured_target(&s, cfg)?;
+        if let Some(Value::ProviderInstance { fields, .. }) =
+            st.providers.get("ConfigMatchingProvider")
+        {
+            if let Some(Value::List(errors)) = fields.get("errors") {
+                let errors: Vec<String> = errors
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .filter_map(|v| v.as_str().map(str::to_string))
+                    .collect();
+                if !errors.is_empty() {
+                    return Err(format!(
+                        "config_setting {} is unresolvable because: {}",
+                        s.canonical_form(),
+                        errors.join(", ")
+                    ));
+                }
+            }
+        }
         let matched = st
             .providers
             .get("ConfigMatchingProvider")
@@ -438,7 +468,13 @@ pub(crate) fn resolve_toolchains_lazy(
         }
         exec_platforms.push(ep);
     }
-    exec_platforms.push(configured_host_platform(cfg, resolver, acfg)?);
+    let host = configured_host_platform(cfg, resolver, acfg)?;
+    if !exec_platforms
+        .iter()
+        .any(|ep| platform_label(ep) == platform_label(&host))
+    {
+        exec_platforms.push(host);
+    }
 
     let ecw: Vec<Arc<ConfiguredTarget>> = exec_compatible_with
         .iter()
@@ -580,13 +616,38 @@ pub(crate) fn resolve_toolchains_lazy(
         },
         _ => String::new(),
     };
+    let missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
-        missing_for_all.iter().map(|t| format!("  {}", t.canonical_form())).collect::<Vec<_>>().join("\n"),
+        missing_descriptions,
         missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
     ))
+}
+
+fn toolchain_type_errors(
+    missing: &[Label],
+    cfg: &BuildConfigurationKey,
+    resolver: &Arc<dyn DepResolver>,
+) -> Result<String, String> {
+    let mut messages = Vec::new();
+    for label in missing {
+        let target = resolver.configured_target(label, cfg)?;
+        let mut description = format!("  {}", label.canonical_form());
+        if let Some(Value::ProviderInstance { fields, .. }) =
+            target.providers.get("ToolchainTypeInfo")
+        {
+            if let Some(Value::String(message)) = fields.get("no_match_error") {
+                if !message.is_empty() {
+                    description.push_str(": ");
+                    description.push_str(message);
+                }
+            }
+        }
+        messages.push(description);
+    }
+    Ok(messages.join("\n"))
 }
 
 /// Resolves toolchains for a target: picks the first execution platform (extra execution
@@ -616,7 +677,13 @@ pub fn resolve_toolchains(
         }
         exec_platforms.push(ep);
     }
-    exec_platforms.push(configured_host_platform(cfg, resolver, acfg)?);
+    let host = configured_host_platform(cfg, resolver, acfg)?;
+    if !exec_platforms
+        .iter()
+        .any(|ep| platform_label(ep) == platform_label(&host))
+    {
+        exec_platforms.push(host);
+    }
 
     let core_cfg = cfg.to_core_only();
     let candidates: Vec<crate::RegisteredToolchain> = registered_toolchains
@@ -704,11 +771,12 @@ pub fn resolve_toolchains(
         },
         _ => String::new(),
     };
+    let missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
-        missing_for_all.iter().map(|t| format!("  {}", t.canonical_form())).collect::<Vec<_>>().join("\n"),
+        missing_descriptions,
         missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
     ))
 }

@@ -976,7 +976,10 @@ pub(crate) fn toolchain_type(n: &Nctx) -> Result<ConfiguredTarget, String> {
         "ToolchainTypeInfo".into(),
         provider_instance(
             "ToolchainTypeInfo",
-            vec![("type_label", lbl(&n.rule.label))],
+            vec![
+                ("type_label", lbl(&n.rule.label)),
+                ("no_match_error", Value::String(n.string("no_match_error")?)),
+            ],
         ),
     );
     Ok(ct)

@@ -692,6 +692,91 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 }
 
 #[test]
+fn toolchain_resolution_reports_type_message_and_broken_target_settings() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl)
+def _use(ctx):
+    return []
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the custom toolchain")
+tc_impl(name = "impl")
+config_setting(name = "bad", values = {"not_an_option": "x"})
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", target_settings = [":bad"])
+use(name = "u")
+"#,
+        ),
+    ]);
+    let label = Label::parse_canonical("//:u").unwrap();
+    let (r, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("install the custom toolchain"), "{err}");
+
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:tc").unwrap()];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("unknown option: 'not_an_option'"), "{err}");
+}
+
+#[test]
+fn test_fragment_is_retained_for_config_settings_that_reference_test_options() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+config_setting(name = "test_option", values = {"test_filter": "foo"})
+config_setting(name = "other_option", values = {"cpu": "k8"})
+filegroup(name = "ordinary")
+alias(name = "alias", actual = ":ordinary")
+label_flag(name = "flag", build_setting_default = ":ordinary")
+label_setting(name = "setting", build_setting_default = ":ordinary")
+"#,
+    )]);
+    let r = ws.resolver();
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert("test_filter".into(), "foo".into());
+    let has_test_options = |label: &str| {
+        r.analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap()
+            .configuration
+            .build_options()
+            .fragments
+            .contains_key(zel_analysis::build_options::TEST_OPTIONS)
+    };
+    assert!(has_test_options("//:test_option"));
+    assert!(!has_test_options("//:other_option"));
+    assert!(!has_test_options("//:ordinary"));
+    let ct = r
+        .analyze(&Label::parse_canonical("//:test_option").unwrap(), &cfg)
+        .unwrap();
+    assert!(
+        zel_analysis::select::matching_info(&ct.providers["ConfigMatchingProvider"])
+            .unwrap()
+            .0
+    );
+    cfg.keep_test = true;
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert!(ct.configuration.keep_test, "{label}");
+    }
+}
+
+#[test]
 fn build_setting_value_and_flag_values_config_setting() {
     let ws = Ws::new(&[
         (
