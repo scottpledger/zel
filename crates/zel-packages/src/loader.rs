@@ -2857,15 +2857,21 @@ fn parse_load_label(
 
 /// Parses `REPO.bazel` for `ignore_directories()`.
 pub fn parse_repo_file(fs: &dyn FileSystem, repo_root: &PathFragment) -> Option<RepoFile> {
+    parse_repo_file_checked(fs, repo_root).ok().flatten()
+}
+
+/// Parses `REPO.bazel`, reporting read and evaluation errors.
+pub fn parse_repo_file_checked(
+    fs: &dyn FileSystem,
+    repo_root: &PathFragment,
+) -> Result<Option<RepoFile>, String> {
     eval_repo_file_checked(
         fs,
         repo_root,
         &RepositoryName::main(),
         &RepositoryMapping::always_fallback(),
     )
-    .ok()
-    .flatten()
-    .map(|(file, _)| file)
+    .map(|result| result.map(|(file, _)| file))
 }
 
 fn eval_repo_file_checked(

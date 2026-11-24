@@ -248,6 +248,7 @@ impl BlazeRuntime {
                 deleted.insert(id);
             }
         }
+        self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
         cfg.semantics.experimental_starlark_type_syntax = parsed
             .get_bool("experimental_starlark_type_syntax")
