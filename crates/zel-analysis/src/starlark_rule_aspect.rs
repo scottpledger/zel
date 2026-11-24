@@ -202,6 +202,11 @@ fn propagation_eval_context(
     let mut ectx = EvalContext::default();
     ectx.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
     ectx.thread.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
+    let deprecated_label_apis = inputs.resolver.package_loader()
+        .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+        .unwrap_or(true);
+    ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     let owner = Label::parse_canonical(&def.defined_in.lock().unwrap())
         .map_err(|e| e.to_string())?.package_identifier().clone();
     let resolver = inputs.resolver.clone();
@@ -869,6 +874,11 @@ fn apply_aspect_path(
         ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
         ectx.thread.semantics.experimental_sibling_repository_layout =
             st.inputs.sibling_repository_layout;
+        let deprecated_label_apis = st.inputs.resolver.package_loader()
+            .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+            .unwrap_or(true);
+        ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+        ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
         let stop_build_file_path = st
             .cfg
             .bool_option("incompatible_stop_exporting_build_file_path", false);

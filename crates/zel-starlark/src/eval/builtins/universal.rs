@@ -95,10 +95,16 @@ pub const LABEL_FIELDS: &[&str] = &[
     "name",
     "package",
     "repo_name",
+    "repo_root",
     "workspace_name",
     "workspace_root",
 ];
-pub const LABEL_METHODS: &[&str] = &["package_relative", "relative", "same_package_label"];
+pub const LABEL_METHODS: &[&str] = &["relative", "same_package_label"];
+
+pub fn label_attr_enabled(name: &str, semantics: &StarlarkSemantics) -> bool {
+    semantics.incompatible_enable_deprecated_label_apis
+        || !matches!(name, "workspace_name" | "workspace_root" | "relative")
+}
 
 pub fn dir_attrs(x: &Value) -> Vec<String> {
     let mut attrs = Vec::new();
@@ -427,7 +433,10 @@ pub fn eval_universal_function_with_semantics(
         }
         "dir" => {
             let x = bind_1pos("dir", "x", pos_args, kw_args, false)?.unwrap();
-            let attrs = dir_attrs(x);
+            let mut attrs = dir_attrs(x);
+            if matches!(x, Value::Label(_)) {
+                attrs.retain(|name| label_attr_enabled(name, semantics));
+            }
             Ok(Some(Value::List(Arc::new(Mutex::new(
                 StarlarkList::new_in(
                     attrs.into_iter().map(Value::String).collect(),
@@ -593,7 +602,7 @@ pub fn eval_universal_function_with_semantics(
                         }
                     },
                 },
-                Value::Label(l) => match name {
+                Value::Label(l) if label_attr_enabled(name, semantics) => match name {
                     "name" => Ok(Some(Value::String(l.name().to_string()))),
                     "package" => Ok(Some(Value::String(l.package_name().to_string()))),
                     "repo_name" | "workspace_name" => {
@@ -604,10 +613,10 @@ pub fn eval_universal_function_with_semantics(
                         }
                         Ok(Some(Value::String(l.repository().name().to_string())))
                     }
-                    "workspace_root" => {
+                    "repo_root" | "workspace_root" => {
                         if !l.repository().is_visible() {
                             return Err(StarlarkError(format!(
-                                "'workspace_root' is not allowed on invalid Label {l}"
+                                "'{name}' is not allowed on invalid Label {l}"
                             )));
                         }
                         Ok(Some(Value::String(l.workspace_root(
@@ -682,7 +691,10 @@ pub fn eval_universal_function_with_semantics(
                 Value::Dict(_) => DICT_METHODS.contains(&name),
                 Value::ProviderInstance { fields, .. } => fields.contains_key(name),
                 Value::Depset(_) => name == "to_list",
-                Value::Label(_) => LABEL_FIELDS.contains(&name) || LABEL_METHODS.contains(&name),
+                Value::Label(_) => {
+                    label_attr_enabled(name, semantics)
+                        && (LABEL_FIELDS.contains(&name) || LABEL_METHODS.contains(&name))
+                }
                 Value::List(_) => LIST_METHODS.contains(&name),
                 Value::Set(_) => SET_METHODS.contains(&name),
                 Value::Tuple(_) => false,
@@ -1230,6 +1242,17 @@ pub fn compare_values(a: &Value, b: &Value) -> Result<Ordering, StarlarkError> {
             Ok(crate::bigint::compare_int_and_float(i, *f).reverse())
         }
         (Value::String(s1), Value::String(s2)) => Ok(s1.encode_utf16().cmp(s2.encode_utf16())),
+        (Value::Label(l1), Value::Label(l2)) => Ok(l1
+            .repository()
+            .name()
+            .encode_utf16()
+            .cmp(l2.repository().name().encode_utf16())
+            .then_with(|| {
+                l1.package_name()
+                    .encode_utf16()
+                    .cmp(l2.package_name().encode_utf16())
+            })
+            .then_with(|| l1.name().encode_utf16().cmp(l2.name().encode_utf16()))),
         (Value::Bool(b1), Value::Bool(b2)) => Ok(b1.cmp(b2)),
         // Apple `DottedVersion` host objects are comparable.
         (Value::Host(k1, v1), Value::Host(k2, v2))

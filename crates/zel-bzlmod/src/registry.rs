@@ -141,6 +141,8 @@ fn percent_decode(s: &str) -> String {
 struct RegistryAuthCtx {
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
+    // Reuse trust roots only within one resolution so later commands reload system trust.
+    tls_config: Option<std::sync::Arc<std::sync::OnceLock<ureq::tls::TlsConfig>>>,
 }
 
 thread_local! {
@@ -165,6 +167,7 @@ pub(crate) fn push_auth_context(
         *r = RegistryAuthCtx {
             helpers,
             client_env,
+            tls_config: Some(std::sync::Arc::new(std::sync::OnceLock::new())),
         };
         prev
     });
@@ -305,6 +308,7 @@ fn native_http_get_once(
             connect_timeout,
             io_timeout,
             Some(io_timeout),
+            ctx.tls_config.as_deref(),
         )
         .map_err(|e| (e.retryable, e.msg))?;
         let code = u32::from(resp.code);
@@ -1165,6 +1169,26 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    #[test]
+    fn registry_tls_cache_is_scoped_to_resolution() {
+        let outer = push_auth_context(Vec::new(), BTreeMap::new());
+        let first = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
+        let same = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&first, &same));
+        {
+            let _nested = push_auth_context(Vec::new(), BTreeMap::new());
+            let nested = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
+            assert!(!std::sync::Arc::ptr_eq(&first, &nested));
+        }
+        let restored = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
+        assert!(std::sync::Arc::ptr_eq(&first, &restored));
+        drop(outer);
+        let next = push_auth_context(Vec::new(), BTreeMap::new());
+        let fresh = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
+        assert!(!std::sync::Arc::ptr_eq(&first, &fresh));
+        drop(next);
+    }
 
     #[test]
     fn local_registry_module_and_source() {

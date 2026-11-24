@@ -16,8 +16,8 @@ use zel_exec::test_runner::{
     read_cache_status, run_test, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
-    execute_actions, CompactPersistentActionCache, DynamicOptions, ExecOptions, ExecRuntime,
-    ScheduleResult,
+    execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
+    ExecOptions, ExecRuntime, ScheduleResult,
 };
 use zel_options::ParsedCommandOptions;
 use zel_packages::{AttrValue, Target};
@@ -880,6 +880,7 @@ pub(crate) fn run_build_actions(
                 critical_path_ms: 0,
                 critical_path: Vec::new(),
                 cycle: None,
+                materialization_error: None,
             },
             elapsed: started.elapsed(),
             runtime,
@@ -1001,7 +1002,32 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
-    let sched = execute_actions(
+    let mut requested_remote_outputs = Vec::new();
+    if runtime
+        .as_ref()
+        .and_then(|rt| rt.remote.as_ref())
+        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
+    {
+        for ct in targets
+            .iter()
+            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
+        {
+            requested_remote_outputs.extend(
+                ct.default_info
+                    .files
+                    .iter()
+                    .chain(ct.default_info.executable.iter())
+                    .chain(ct.default_info.default_runfiles.iter())
+                    .chain(ct.default_info.data_runfiles.iter())
+                    .chain(ct.output_groups.groups.values().flatten())
+                    .filter(|a| !a.is_source)
+                    .map(|a| a.exec_path.path_string().to_string()),
+            );
+        }
+        requested_remote_outputs.sort();
+        requested_remote_outputs.dedup();
+    }
+    let sched = execute_actions_with_materialization(
         &actions,
         jobs,
         parsed.keep_going,
@@ -1010,49 +1036,9 @@ pub(crate) fn run_build_actions(
         cache,
         reporter,
         &opts,
+        &requested_remote_outputs,
     );
-    // `--remote_download_outputs=toplevel`: the outputs of the requested targets are downloaded
-    // once the build is done (`RemoteOutputChecker` / `RemoteActionInputFetcher`).
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
-        if remote.opts.download_mode == DownloadMode::TopLevel && sched.cycle.is_none() {
-            let mut paths: Vec<String> = Vec::new();
-            for ct in targets
-                .iter()
-                .filter(|ct| top_level.contains(&ct.label.canonical_form()))
-            {
-                if !sched_ok(&sched, ct) {
-                    continue;
-                }
-                let exe = ct.default_info.executable.iter();
-                for a in ct
-                    .default_info
-                    .files
-                    .iter()
-                    .chain(exe)
-                    .chain(ct.default_info.default_runfiles.iter())
-                    .chain(ct.default_info.data_runfiles.iter())
-                {
-                    if !a.is_source {
-                        paths.push(a.exec_path.path_string().to_string());
-                    }
-                }
-                for files in ct.output_groups.groups.values() {
-                    paths.extend(
-                        files
-                            .iter()
-                            .filter(|a| !a.is_source)
-                            .map(|a| a.exec_path.path_string().to_string()),
-                    );
-                }
-            }
-            paths.sort();
-            paths.dedup();
-            if let Err(e) = remote.materialize(&paths, std::path::Path::new(execroot.path_string()))
-            {
-                writeln(stderr, &format!("ERROR: {e}"));
-                fatal = Some(34);
-            }
-        }
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
         }
@@ -1153,6 +1139,10 @@ pub(crate) fn run_build_actions(
         for c in cycle {
             writeln(stderr, &format!("    {c}"));
         }
+    }
+    if let Some(error) = &sched.materialization_error {
+        writeln(stderr, &format!("ERROR: {error}"));
+        fatal = Some(34);
     }
     // Only requested (top-level) targets are reported as `failed to build`; a failed
     // dependency surfaces through the roots that needed it (including aliases and runfiles).
@@ -1265,14 +1255,6 @@ pub(crate) fn run_build_actions(
         fatal,
         proc: ProcStats::default(),
     }
-}
-
-/// Every declared output of `ct`'s actions was produced successfully.
-fn sched_ok(sched: &ScheduleResult, ct: &ConfiguredTarget) -> bool {
-    ct.actions
-        .iter()
-        .flat_map(|a| a.outputs())
-        .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
 }
 
 /// Bazel's `SpawnStats`: `total` counts every action that completed in this invocation
