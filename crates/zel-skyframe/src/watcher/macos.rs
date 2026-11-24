@@ -252,6 +252,8 @@ impl Backend {
 
     pub fn drain(&mut self) -> Result<WatchView, String> {
         let mut view = WatchView::default();
+        // FSEvents delivery can lag a completed write even after FlushSync. Vnode watches
+        // are installed before graph reads and surface completed changes without that delay.
         if let Some(queue) = &mut self.queue {
             queue.drain(&mut view)?;
         }

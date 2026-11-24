@@ -1380,6 +1380,53 @@ fn watchfs_detects_edits_even_when_size_and_mtime_are_restored() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn watchfs_detects_external_source_edits_inside_excluded_output_base() {
+    let dir = tmpdir("watchfs-external-source");
+    let workspace = dir.join("workspace");
+    let output = dir.join("output");
+    let external = output.join("external");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(external.join("repo")).unwrap();
+    std::fs::write(external.join("repo/input"), "original").unwrap();
+    std::fs::write(output.join("cache"), "original").unwrap();
+    let ws = PathFragment::create(workspace.to_str().unwrap());
+    let output = PathFragment::create(output.to_str().unwrap());
+    let external = PathFragment::create(external.to_str().unwrap());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::with_root_boundaries_and_exclusions(
+        &[ws, external.clone()],
+        std::slice::from_ref(&output),
+    ));
+    exec.set_diff_awareness(watcher.clone());
+    let source = SkyKey::FileState(rooted(&external, "repo/input"));
+    let cache = SkyKey::FileState(rooted(&output, "cache"));
+    assert!(!exec
+        .evaluator
+        .evaluate(&[source.clone(), cache.clone()])
+        .has_error());
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Nothing
+    );
+    std::fs::write(output.get_relative_str("cache").path_string(), "changed").unwrap();
+    std::fs::write(
+        external.get_relative_str("repo/input").path_string(),
+        "updated",
+    )
+    .unwrap();
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Keys(vec![source])
+    );
+    assert_eq!(watcher.fallback_count(), 0);
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn watchfs_file_creation_and_deletion_invalidate_parent_directory_listing() {
     let dir = tmpdir("watchfs-create-delete");
