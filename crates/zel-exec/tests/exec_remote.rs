@@ -130,6 +130,268 @@ fn read(root: &Path, rel: &str) -> String {
 }
 
 #[test]
+fn rewinds_remote_producer_when_cas_input_is_evicted() {
+    check_rewinds_remote_producer(false, true);
+    check_rewinds_remote_producer(true, true);
+    check_rewinds_remote_producer(false, false);
+    check_rewinds_remote_producer(true, false);
+}
+
+#[test]
+fn rewinds_evicted_remote_outputs_during_and_after_execution() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::{
+        execute_actions_with_materialization, CompactPersistentActionCache, ExecOptions,
+    };
+
+    struct EvictAfterSuccess {
+        server: FakeReapiServer,
+        evicted: AtomicBool,
+    }
+    impl zel_events::ActionListener for EvictAfterSuccess {
+        fn action_finished(
+            &self,
+            _: &zel_events::ActionInfo,
+            result: &zel_events::ActionResultInfo,
+        ) {
+            if result.success && !self.evicted.swap(true, Ordering::SeqCst) {
+                self.server
+                    .remove_blob(&zel_remote::digest::DigestFn::Sha256.digest(b"output"));
+            }
+        }
+    }
+    for top_level in [false, true] {
+        let root = tmp(if top_level {
+            "rewind-toplevel"
+        } else {
+            "rewind-output"
+        });
+        let server = FakeReapiServer::new();
+        let first = Arc::new(AtomicBool::new(true));
+        server.set_executor(move |ctx| {
+            let digest = ctx.server.put_blob(b"output");
+            if !top_level && first.swap(false, Ordering::SeqCst) {
+                ctx.server.evict_on_next_read(&digest.hash);
+            }
+            Ok(ActionResult {
+                output_files: vec![OutputFile {
+                    path: ctx.command.output_paths[0].clone(),
+                    digest: Some(digest),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            })
+        });
+        let strategy = StrategyOptions {
+            spawn_strategy: vec!["remote".into()],
+            ..Default::default()
+        };
+        let flags = if top_level {
+            vec![
+                "--remote_download_outputs=minimal",
+                "--noremote_local_fallback",
+            ]
+        } else {
+            vec!["--remote_download_outputs=all", "--noremote_local_fallback"]
+        };
+        let rt = runtime(
+            &root,
+            &server,
+            true,
+            &flags,
+            strategy,
+            DynamicOptions::default(),
+        );
+        let owner = Label::parse_canonical("//t:t").unwrap();
+        let output = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("output.txt"),
+            owner.clone(),
+        );
+        let action = ActionAnalysisMetadata::SpawnAction {
+            owner,
+            mnemonic: "Gen".into(),
+            progress_message: "Gen".into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+            env: BTreeMap::new(),
+            inherited_env: Default::default(),
+            unset_env: Default::default(),
+            inputs: vec![],
+            outputs: vec![output.clone()],
+            execution_info: BTreeMap::new(),
+            tools: Vec::new(),
+            java_compile: None,
+            unused_inputs_list: None,
+        };
+        let reporter = Reporter::new();
+        if top_level {
+            reporter.add_action_listener(Arc::new(EvictAfterSuccess {
+                server: server.clone(),
+                evicted: AtomicBool::new(false),
+            }));
+        }
+        let result = execute_actions_with_materialization(
+            &[&action],
+            1,
+            false,
+            &execroot(&root),
+            &LocalFileSystem::default(),
+            &CompactPersistentActionCache::new(),
+            &reporter,
+            &ExecOptions {
+                runtime: Some(rt),
+                rewind_lost_inputs: true,
+                experimental_max_repeated_lost_inputs: 2,
+                ..Default::default()
+            },
+            &[output.exec_path.path_string().to_string()],
+        );
+        assert_eq!(result.failed(), 0, "{:?}", result.actions);
+        assert_eq!(read(&root, output.exec_path.path_string()), "output");
+        assert_eq!(server.executions(), 2);
+    }
+}
+
+fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::{
+        execute_actions_with_materialization, CompactPersistentActionCache, ExecOptions,
+    };
+
+    struct EvictOnce {
+        server: FakeReapiServer,
+        evicted: AtomicBool,
+    }
+    impl zel_events::ActionListener for EvictOnce {
+        fn action_finished(
+            &self,
+            action: &zel_events::ActionInfo,
+            result: &zel_events::ActionResultInfo,
+        ) {
+            if result.success
+                && action.mnemonic == "RemoteProducer"
+                && !self.evicted.swap(true, Ordering::SeqCst)
+            {
+                let digest = zel_remote::digest::DigestFn::Sha256.digest(b"intermediate");
+                self.server.remove_blob(&digest);
+            }
+        }
+    }
+    let root = tmp(match (remote_consumer, rewind) {
+        (true, true) => "rewind-evicted-remote",
+        (true, false) => "no-rewind-evicted-remote",
+        (false, true) => "rewind-evicted-local",
+        (false, false) => "no-rewind-evicted-local",
+    });
+    let server = FakeReapiServer::new();
+    install_executor(&server, "intermediate", 0);
+    let strategy = StrategyOptions {
+        spawn_strategy: vec!["remote".into()],
+        strategy: if remote_consumer {
+            Vec::new()
+        } else {
+            vec![("LocalConsumer".into(), vec!["local".into()])]
+        },
+        ..Default::default()
+    };
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &["--remote_download_outputs=minimal"],
+        strategy,
+        DynamicOptions::default(),
+    );
+    let owner = Label::parse_canonical("//t:t").unwrap();
+    let intermediate = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("intermediate.txt"),
+        owner.clone(),
+    );
+    let output = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("result.txt"),
+        owner.clone(),
+    );
+    let action = |mnemonic: &str, script: String, inputs: Vec<Artifact>, outputs: Vec<Artifact>| {
+        ActionAnalysisMetadata::SpawnAction {
+            owner: owner.clone(),
+            mnemonic: mnemonic.into(),
+            progress_message: mnemonic.into(),
+            argv: vec!["/bin/sh".into(), "-c".into(), script],
+            env: BTreeMap::new(),
+            inherited_env: Default::default(),
+            unset_env: Default::default(),
+            inputs,
+            outputs,
+            execution_info: BTreeMap::new(),
+            tools: Vec::new(),
+            java_compile: None,
+            unused_inputs_list: None,
+        }
+    };
+    let producer = action(
+        "RemoteProducer",
+        "true".into(),
+        vec![],
+        vec![intermediate.clone()],
+    );
+    let consumer = action(
+        "LocalConsumer",
+        format!("cat {} > {}", intermediate.exec_path, output.exec_path),
+        vec![intermediate],
+        vec![output.clone()],
+    );
+    let reporter = Reporter::new();
+    reporter.add_action_listener(Arc::new(EvictOnce {
+        server: server.clone(),
+        evicted: AtomicBool::new(false),
+    }));
+    let result = execute_actions_with_materialization(
+        &[&producer, &consumer],
+        2,
+        false,
+        &execroot(&root),
+        &LocalFileSystem::default(),
+        &CompactPersistentActionCache::new(),
+        &reporter,
+        &ExecOptions {
+            runtime: Some(rt),
+            rewind_lost_inputs: rewind,
+            experimental_max_repeated_lost_inputs: 2,
+            ..Default::default()
+        },
+        &[output.exec_path.path_string().to_string()],
+    );
+    if rewind {
+        assert_eq!(result.failed(), 0, "{:?}", result.actions);
+        assert_eq!(read(&root, output.exec_path.path_string()), "intermediate");
+        assert_eq!(
+            server.executions(),
+            if remote_consumer { 3 } else { 2 },
+            "producer must execute again, not return a stale cache hit"
+        );
+    } else {
+        let failure = result.actions[1]
+            .outcome
+            .as_ref()
+            .unwrap()
+            .failure
+            .as_ref()
+            .unwrap();
+        assert!(failure
+            .messages
+            .iter()
+            .any(|message| message.contains("action rewinding is disabled")));
+        assert_eq!(server.executions(), 1);
+    }
+}
+
+#[test]
 fn remote_strategy_executes_remotely_then_hits_the_remote_cache() {
     let root = tmp("remote");
     let server = FakeReapiServer::new();

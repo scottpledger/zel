@@ -16,8 +16,8 @@ use zel_exec::test_runner::{
     read_cache_status, run_test, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
-    execute_actions, CompactPersistentActionCache, DynamicOptions, ExecOptions, ExecRuntime,
-    ScheduleResult,
+    execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
+    ExecOptions, ExecRuntime, ScheduleResult,
 };
 use zel_options::ParsedCommandOptions;
 use zel_packages::{AttrValue, Target};
@@ -1001,7 +1001,32 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
-    let sched = execute_actions(
+    let mut requested_remote_outputs = Vec::new();
+    if runtime
+        .as_ref()
+        .and_then(|rt| rt.remote.as_ref())
+        .is_some_and(|remote| remote.opts.download_mode == DownloadMode::TopLevel)
+    {
+        for ct in targets
+            .iter()
+            .filter(|ct| top_level.contains(&ct.label.canonical_form()))
+        {
+            requested_remote_outputs.extend(
+                ct.default_info
+                    .files
+                    .iter()
+                    .chain(ct.default_info.executable.iter())
+                    .chain(ct.default_info.default_runfiles.iter())
+                    .chain(ct.default_info.data_runfiles.iter())
+                    .chain(ct.output_groups.groups.values().flatten())
+                    .filter(|a| !a.is_source)
+                    .map(|a| a.exec_path.path_string().to_string()),
+            );
+        }
+        requested_remote_outputs.sort();
+        requested_remote_outputs.dedup();
+    }
+    let sched = execute_actions_with_materialization(
         &actions,
         jobs,
         parsed.keep_going,
@@ -1010,6 +1035,7 @@ pub(crate) fn run_build_actions(
         cache,
         reporter,
         &opts,
+        &requested_remote_outputs,
     );
     // `--remote_download_outputs=toplevel`: the outputs of the requested targets are downloaded
     // once the build is done (`RemoteOutputChecker` / `RemoteActionInputFetcher`).
