@@ -14,11 +14,11 @@
 
 //! Process-wide table of analysis objects that Starlark sees as opaque `Host(kind, id)` values:
 //! `File` (`Artifact`), `runfiles`, `Target` (a configured target as seen by a dependent rule),
-//! and `Args`. Files are interned by (exec path, kind) so equal files compare/hash equal and
+//! and `Args`. Files are interned by (exec path, kind, root) so equal files compare/hash equal and
 //! can live in depsets and dict keys; ids stay valid across configured targets.
 
 use crate::args::ArgsBuilder;
-use crate::{Action, Artifact, ConfiguredTarget, Runfiles};
+use crate::{Action, Artifact, ArtifactRoot, ConfiguredTarget, Runfiles};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use zel_cmdline::Label;
@@ -135,7 +135,12 @@ fn file_key(a: &Artifact) -> (String, u8) {
         a.exec_path.path_string().to_string(),
         (a.is_tree_artifact as u8)
             | ((a.is_unresolved_symlink as u8) << 1)
-            | ((a.is_constant_metadata as u8) << 2),
+            | ((a.is_constant_metadata as u8) << 2)
+            | ((match a.root {
+                ArtifactRoot::Source => 0,
+                ArtifactRoot::Bin => 1,
+                ArtifactRoot::Genfiles => 2,
+            }) << 3),
     )
 }
 
