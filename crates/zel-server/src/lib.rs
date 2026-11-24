@@ -19,6 +19,7 @@ mod analysis_phase;
 pub mod commands;
 pub mod daemon;
 mod exec_phase;
+mod extra_actions;
 mod failure;
 pub mod live;
 mod loading;

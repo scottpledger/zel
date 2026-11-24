@@ -123,6 +123,158 @@ parent(name = "parent", deps = [":leaf"])
 }
 
 #[test]
+fn action_listener_executes_extra_actions_and_writes_protobufs() {
+    let w = Ws::new("extra-action");
+    w.write(
+        "defs.bzl",
+        r#"
+def _gen(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.run_shell(
+        inputs = ctx.files.srcs,
+        outputs = [out],
+        command = "echo generated > " + out.path,
+        mnemonic = "MyGen",
+    )
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _gen, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "deps": attr.label_list(),
+})
+"#,
+    );
+    w.write("source.txt", "input");
+    w.write("processor.sh", "#!/bin/sh\ncp \"$1\" \"$2\"\n");
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "leaf", srcs = ["source.txt"])
+gen(name = "root", deps = [":leaf"])
+extra_action(
+    name = "inspect",
+    tools = ["processor.sh"],
+    cmd = "$(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
+    out_templates = ["$(ACTION_ID).pb"],
+    requires_action_output = True,
+)
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+extra_action(name = "fail", cmd = "false")
+action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
+"#,
+    );
+    let (code, _, _, _) = w.run(&["build", "--experimental_action_listener=//:bad", "//:root"]);
+    assert_ne!(code, 0, "a failing extra action must fail the build");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "--experimental_action_listener=//:listener",
+        "--experimental_extra_action_top_level_only",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let dir = w.bin_dir().join("extra_actions/inspect");
+    assert_eq!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "pb"))
+            .count(),
+        1
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "--experimental_action_listener=//:listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let protos: Vec<_> = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(protos.len(), 2);
+    let mut owners = Vec::new();
+    for path in protos {
+        let bytes = std::fs::read(path).unwrap();
+        let mut pos = 0;
+        let mut mnemonic = String::new();
+        let mut has_spawn = false;
+        while pos < bytes.len() {
+            let (field, wire_type) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+            assert_eq!(wire_type, zel_proto::wire::WIRE_TYPE_LENGTH_DELIMITED);
+            let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+            match field {
+                1 => owners.push(String::from_utf8(value.to_vec()).unwrap()),
+                5 => mnemonic = String::from_utf8(value.to_vec()).unwrap(),
+                1003 => has_spawn = !value.is_empty(),
+                _ => {}
+            }
+        }
+        assert_eq!(mnemonic, "MyGen");
+        assert!(has_spawn);
+    }
+    owners.sort();
+    assert_eq!(owners, ["//:leaf", "//:root"]);
+    assert!(w.bin_dir().join("leaf.txt").exists());
+    assert!(w.bin_dir().join("root.txt").exists());
+}
+
+#[test]
+fn action_listener_shadows_top_level_aspect_actions() {
+    let w = Ws::new("extra-action-aspect");
+    w.write(
+        "defs.bzl",
+        r#"
+def _aspect(target, ctx):
+    out = ctx.actions.declare_file(target.label.name + ".aspect.txt")
+    ctx.actions.run_shell(outputs = [out], command = "echo aspect > " + out.path, mnemonic = "AspectGen")
+    return [OutputGroupInfo(aspect_out = depset([out]))]
+observe = aspect(implementation = _aspect)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+exports_files(["defs.bzl"])
+filegroup(name = "root")
+extra_action(name = "aspect_inspect", cmd = "cp $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actions = [":aspect_inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "--aspects=//:defs.bzl%observe",
+        "--experimental_action_listener=//:aspect_listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(w.bin_dir().join("extra_actions/aspect_inspect"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(files.len(), 1, "top-level aspect action must be shadowed");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    let mut pos = 0;
+    let mut has_aspect = false;
+    while pos < bytes.len() {
+        let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+        let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+        if field == 6 {
+            has_aspect = !value.is_empty();
+        }
+    }
+    assert!(has_aspect);
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(

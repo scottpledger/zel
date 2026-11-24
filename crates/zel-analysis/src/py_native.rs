@@ -52,7 +52,25 @@ fn py_native(
             }
             _ => err("get_label_repo_runfiles_path: expected a Label"),
         },
-        "add_py_extra_pseudo_action" => Ok(Value::None),
+        "add_py_extra_pseudo_action" => (|| {
+            let deps = a(1, "dependency_transitive_python_sources")
+                .ok_or_else(|| StarlarkError("add_py_extra_pseudo_action: missing dependency_transitive_python_sources".into()))?;
+            if !matches!(deps, Value::Depset(_)) {
+                return err("add_py_extra_pseudo_action: dependency_transitive_python_sources must be a depset");
+            }
+            let deps = files_in(deps, "dependency_transitive_python_sources")?;
+            let sources: Vec<_> = st.deps.get("srcs").into_iter().flatten()
+                .flat_map(|ct| ct.default_info.files.iter().cloned()).collect();
+            let mut action = Action::new(
+                st.label.clone(), "Python",
+                ActionKind::Spawn { executable: String::new(), arguments: Vec::new(), shell_command: None },
+            );
+            action.is_pseudo = true;
+            action.inputs = sources.iter().chain(&deps).cloned().collect();
+            action.python_extra_action = Some((sources, deps));
+            st.register(action)?;
+            Ok(Value::None)
+        })(),
         "declare_constant_metadata_file" => {
             let fname = match a(1, "name") {
                 Some(Value::String(s)) => s.clone(),

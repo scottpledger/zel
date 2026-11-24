@@ -824,26 +824,109 @@ pub(crate) fn cc_libc_top_alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
     }
 }
 
-/// `ExtraAction`/`ActionListener`/`Environment`: analysed for their dependencies
-/// (`tools`, `extra_actions`) only; they provide no files.
+/// `ExtraAction` and `ActionListener` supply analysis metadata, not direct outputs.
 pub(crate) fn extra_action_like(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    match n.rule.rule_class.as_str() {
-        "extra_action" => {
-            n.deps("tools", true)?;
-        }
-        "action_listener" => {
-            n.deps("extra_actions", false)?;
-        }
-        _ => {}
-    }
-    finish(
+    let mut ct = finish(
         n,
         vec![],
         Runfiles::default(),
         Runfiles::default(),
         None,
         vec![],
-    )
+    )?;
+    match n.rule.rule_class.as_str() {
+        "extra_action" => {
+            let tools = n.deps("tools", true)?;
+            let data = n.deps("data", false)?;
+            let mut locations = BTreeMap::new();
+            let mut inputs = Vec::new();
+            for dep in tools.iter().chain(&data) {
+                let files = if let Some(exe) = &dep.default_info.executable {
+                    vec![exe.clone()]
+                } else {
+                    dep.default_info.files.clone()
+                };
+                locations.insert(dep.label.clone(), files.clone());
+                for alias in &dep.alias_targets {
+                    locations.insert(alias.clone(), files.clone());
+                }
+                inputs.extend(files);
+                let runfiles = target_runfiles(dep, false);
+                inputs.extend(runfiles.artifacts);
+                inputs.extend(runfiles.symlinks.into_values());
+                inputs.extend(runfiles.root_symlinks.into_values());
+                if let Some(support) = &dep.runfiles_support {
+                    inputs.push(support.manifest.clone());
+                    if let Some(rm) = &support.repo_mapping_manifest {
+                        inputs.push(rm.clone());
+                    }
+                }
+            }
+            let label = &n.rule.label;
+            let repo = label.repository().clone();
+            let entries = n
+                .resolver
+                .repo_mapping_entries(repo.name())
+                .into_iter()
+                .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
+                .collect();
+            let mapping = zel_cmdline::RepositoryMapping::new(entries, repo);
+            let command = zel_analysis::location::expand_locations_with_mapping(
+                &n.string("cmd")?,
+                &locations,
+                label,
+                LocationMode::Exec,
+                "_main",
+                Some(&mapping),
+            )
+            .map_err(|e| n.attr_err("cmd", &e))?;
+            let command = command
+                .replace("$(EXTRA_ACTION_FILE)", "$$(EXTRA_ACTION_FILE)")
+                .replace("$(ACTION_ID)", "$$(ACTION_ID)")
+                .replace("$(OWNER_LABEL_DIGEST)", "$$(OWNER_LABEL_DIGEST)")
+                .replace("$(output ", "$$(output ");
+            let command = expand_make_variables(&command, &|name| {
+                n.cfg
+                    .user_defines
+                    .get(name)
+                    .cloned()
+                    .or_else(|| match name {
+                        "BINDIR" | "GENDIR" => Some(format!("bazel-out/{}/bin", n.cfg.mnemonic())),
+                        "COMPILATION_MODE" => Some(n.cfg.compilation_mode.clone()),
+                        "TARGET_CPU" => Some(n.cfg.cpu.clone()),
+                        _ => None,
+                    })
+            })
+            .map_err(|e| n.attr_err("cmd", &e))?;
+            let mut execution_requirements = BTreeMap::new();
+            zel_analysis::action::propagate_rule_tags(n.rule, &mut execution_requirements);
+            ct.extra_action_spec = Some(zel_analysis::ExtraActionSpec {
+                label: label.clone(),
+                command,
+                output_templates: n.strings("out_templates")?,
+                inputs: dedup(inputs),
+                requires_action_output: n.boolean("requires_action_output")?,
+                execution_requirements,
+            });
+        }
+        "action_listener" => {
+            let mut specs = Vec::new();
+            for dep in n.deps("extra_actions", false)? {
+                let spec = dep.extra_action_spec.as_ref().ok_or_else(|| {
+                    n.attr_err(
+                        "extra_actions",
+                        &format!("target {} is not an extra_action rule", dep.label),
+                    )
+                })?;
+                specs.push(spec.clone());
+            }
+            for mnemonic in n.strings("mnemonics")? {
+                ct.extra_action_map.insert(mnemonic, specs.clone());
+            }
+        }
+        _ => {}
+    }
+    Ok(ct)
 }
 
 pub(crate) fn label_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {

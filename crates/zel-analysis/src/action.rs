@@ -345,6 +345,8 @@ pub struct Action {
     pub use_exec_root_for_source: bool,
     /// True for `actions.do_nothing` (`PseudoAction`): recorded in analysis, no-op on execution.
     pub is_pseudo: bool,
+    /// Python sources and transitive dependency sources exposed to extra actions.
+    pub python_extra_action: Option<(Vec<Artifact>, Vec<Artifact>)>,
     /// Runfiles-tree inputs (`input_manifests`): executable -> runfiles manifest artifact.
     pub input_manifests: Vec<Artifact>,
     /// File written by a Starlark `ctx.actions.run` action listing unused inputs (`StarlarkAction.unusedInputsList`).
@@ -557,6 +559,7 @@ impl Action {
             symlink_target_type: SymlinkTargetType::Unspecified,
             use_exec_root_for_source: false,
             is_pseudo: false,
+            python_extra_action: None,
             input_manifests: Vec::new(),
             unused_inputs_list: None,
             java_compile: None,
