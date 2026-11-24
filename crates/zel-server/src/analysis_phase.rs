@@ -2089,28 +2089,10 @@ impl BlazeRuntime {
             let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
             let mut direct_constraints: Vec<String> = Vec::new();
             let mut direct_config_settings: Vec<String> = Vec::new();
-            let mut plat_label = "unknown target platform".to_string();
 
             if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
                 if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
                     if let Some(tcw) = r.attr_or_default("target_compatible_with") {
-                        let target_plat = platform_cache
-                            .entry(ct.configuration.checksum())
-                            .or_insert_with(|| {
-                                zel_rules::toolchain::target_platform(
-                                    &ct.configuration,
-                                    &dep_resolver,
-                                    &resolver.config,
-                                )
-                            })
-                            .clone()
-                            .map_err(|error| {
-                                report_analysis_error(stderr, &error);
-                                ExitCode::BUILD_FAILURE
-                            })?;
-                        if let Some(platform) = &target_plat {
-                            plat_label = platform.label.canonical_form();
-                        }
                         let tcw = zel_analysis::select::resolve_select(
                             &tcw,
                             "target_compatible_with",
@@ -2143,10 +2125,28 @@ impl BlazeRuntime {
                             }
                             _ => Vec::new(),
                         };
+                        let mut plat_label = "unknown target platform".to_string();
 
                         for cv_lbl in labels {
                             if let Ok(cv_ct) = resolver.analyze(&cv_lbl, &ct.configuration) {
                                 if cv_ct.providers.contains_key("ConstraintValueInfo") {
+                                    let target_plat = platform_cache
+                                        .entry(ct.configuration.checksum())
+                                        .or_insert_with(|| {
+                                            zel_rules::toolchain::target_platform(
+                                                &ct.configuration,
+                                                &dep_resolver,
+                                                &resolver.config,
+                                            )
+                                        })
+                                        .clone()
+                                        .map_err(|error| {
+                                            report_analysis_error(stderr, &error);
+                                            ExitCode::BUILD_FAILURE
+                                        })?;
+                                    if let Some(platform) = &target_plat {
+                                        plat_label = platform.label.canonical_form();
+                                    }
                                     if !target_plat.as_ref().is_some_and(|platform| {
                                         zel_rules::toolchain::platform_has_value(platform, &cv_ct)
                                     }) {
