@@ -1328,7 +1328,7 @@ impl BlazeRuntime {
                             }
                         }
                         if !early_cts.is_empty() && !timing_only {
-                            let _ = crate::plant_symlink_forest(
+                            if let Err(e) = crate::plant_symlink_forest(
                                 self.fs.as_ref(),
                                 &self.dirs.workspace_dir,
                                 &execroot,
@@ -1336,7 +1336,14 @@ impl BlazeRuntime {
                                 &bin_dir,
                                 &testlogs_dir,
                                 &source_artifacts,
-                            );
+                                &loader.config().lookup.package_roots,
+                            ) {
+                                writeln_bytes(
+                                    stderr,
+                                    &format!("ERROR: Source forest creation failed: {e}"),
+                                );
+                                return Err(ExitCode::BUILD_FAILURE);
+                            }
                             let _ =
                                 self.write_workspace_status_files(parsed, &self.dirs.output_path());
                             let bt_dir = std::path::PathBuf::from(

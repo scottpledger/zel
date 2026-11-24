@@ -696,43 +696,50 @@ impl PatternResolver {
             }
             return Ok(());
         }
-        let start = root.get_relative(dir.package_fragment());
-        if !lookup
-            .fs
-            .stat(&start, true)
-            .map(|s| s.is_directory)
-            .unwrap_or(false)
-        {
-            return Err(ExpandError::msg(format!(
-                "no targets found beneath '{}'",
-                dir.package_fragment()
-            )));
-        }
+        let roots: &[PathFragment] =
+            if dir.repository().is_main() && !lookup.package_roots.is_empty() {
+                &lookup.package_roots
+            } else {
+                std::slice::from_ref(&root)
+            };
         let is_root = dir.package_fragment().is_empty();
-        let mut ancestors = Vec::new();
-        self.walk_dirs(
-            dir,
-            &root,
-            is_root && dir.repository().is_main(),
-            excluded_subdirs,
-            &mut ancestors,
-            out,
-            events,
-        );
-        if out.is_empty() {
+        let mut found = Vec::new();
+        for root in roots {
+            let start = root.get_relative(dir.package_fragment());
+            if lookup
+                .fs
+                .stat(&start, true)
+                .map(|s| s.is_directory)
+                .unwrap_or(false)
+            {
+                self.walk_dirs(
+                    dir,
+                    root,
+                    is_root && dir.repository().is_main(),
+                    excluded_subdirs,
+                    &mut Vec::new(),
+                    &mut found,
+                    events,
+                );
+            }
+        }
+        found.sort();
+        found.dedup();
+        if found.is_empty() {
             if !excluded_subdirs.is_empty() {
                 let mut unexcluded = Vec::new();
                 let mut dummy_events = Vec::new();
-                let mut dummy_anc = Vec::new();
-                self.walk_dirs(
-                    dir,
-                    &root,
-                    is_root && dir.repository().is_main(),
-                    &[],
-                    &mut dummy_anc,
-                    &mut unexcluded,
-                    &mut dummy_events,
-                );
+                for root in roots {
+                    self.walk_dirs(
+                        dir,
+                        root,
+                        is_root && dir.repository().is_main(),
+                        &[],
+                        &mut Vec::new(),
+                        &mut unexcluded,
+                        &mut dummy_events,
+                    );
+                }
                 if !unexcluded.is_empty() {
                     return Ok(());
                 }
@@ -742,6 +749,7 @@ impl PatternResolver {
                 dir.package_fragment()
             )));
         }
+        out.extend(found);
         Ok(())
     }
 

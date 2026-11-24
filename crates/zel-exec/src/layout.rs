@@ -145,6 +145,135 @@ pub fn plant_symlink_forest(
     Ok(conflicts)
 }
 
+/// Plants a merged forest, selecting each package from the first root containing its BUILD file.
+pub fn plant_multi_root_symlink_forest(
+    execroot: &Path,
+    roots: &[PathBuf],
+    prefix: &str,
+    ignored: &[String],
+) -> io::Result<()> {
+    std::fs::create_dir_all(execroot)?;
+    delete_trees_below_not_prefixed(execroot, prefix)?;
+    let candidates: Vec<(usize, PathBuf)> = roots
+        .iter()
+        .enumerate()
+        .filter(|(_, root)| root.is_dir())
+        .map(|(i, root)| (i, root.clone()))
+        .collect();
+    plant_merged_directory(
+        execroot,
+        &candidates,
+        None,
+        Some((prefix, ignored)),
+        &mut Vec::new(),
+    )
+}
+
+fn plant_merged_directory(
+    dest: &Path,
+    candidates: &[(usize, PathBuf)],
+    inherited: Option<usize>,
+    top_level: Option<(&str, &[String])>,
+    ancestors: &mut Vec<(usize, PathBuf)>,
+) -> io::Result<()> {
+    let ancestor_count = ancestors.len();
+    for (i, path) in candidates {
+        let canonical = std::fs::canonicalize(path)?;
+        if ancestors.contains(&(*i, canonical.clone())) {
+            return Err(io::Error::other(format!(
+                "symlink cycle while planting package path: {}",
+                path.display()
+            )));
+        }
+        ancestors.push((*i, canonical));
+    }
+    let owner = candidates
+        .iter()
+        .find(|(_, path)| path.join("BUILD.bazel").is_file() || path.join("BUILD").is_file())
+        .map(|(i, _)| *i)
+        .or(inherited);
+    let mut entries: BTreeMap<std::ffi::OsString, Vec<(usize, PathBuf)>> = BTreeMap::new();
+    for (i, dir) in candidates {
+        for entry in std::fs::read_dir(dir)? {
+            let entry = entry?;
+            if let Some((prefix, ignored)) = top_level {
+                if !symlink_should_be_planted(prefix, ignored, &entry.file_name().to_string_lossy())
+                {
+                    continue;
+                }
+            }
+            entries
+                .entry(entry.file_name())
+                .or_default()
+                .push((*i, entry.path()));
+        }
+    }
+    for (name, paths) in entries {
+        let mut directories = Vec::new();
+        for (i, path) in &paths {
+            if source_is_directory(path)? {
+                directories.push((*i, path.clone()));
+            }
+        }
+        let chosen = owner
+            .and_then(|owner| paths.iter().find(|(i, _)| *i == owner))
+            .or_else(|| if owner.is_none() { paths.first() } else { None });
+        if let Some((_, path)) = chosen {
+            if !source_is_directory(path)? {
+                plant_source_link(path, &dest.join(name))?;
+                continue;
+            }
+        }
+        if directories.is_empty() {
+            if let Some((_, path)) = chosen {
+                plant_source_link(path, &dest.join(name))?;
+            }
+        } else if directories.len() == 1
+            && (owner.is_none()
+                || chosen.is_some()
+                || directories[0].1.join("BUILD").is_file()
+                || directories[0].1.join("BUILD.bazel").is_file())
+        {
+            plant_source_link(&directories[0].1, &dest.join(name))?;
+        } else {
+            let child = dest.join(name);
+            std::fs::create_dir_all(&child)?;
+            plant_merged_directory(&child, &directories, owner, None, ancestors)?;
+        }
+    }
+    ancestors.truncate(ancestor_count);
+    Ok(())
+}
+
+fn source_is_directory(path: &Path) -> io::Result<bool> {
+    let metadata = std::fs::symlink_metadata(path)?;
+    if metadata.is_symlink() {
+        match std::fs::metadata(path) {
+            Ok(metadata) => Ok(metadata.is_dir()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(err) => Err(err),
+        }
+    } else {
+        Ok(metadata.is_dir())
+    }
+}
+
+fn plant_source_link(source: &Path, dest: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(source, dest)
+    }
+    #[cfg(not(unix))]
+    {
+        if source.is_dir() {
+            zel_vfs::create_directory_junction_or_symlink(source, dest)
+                .or_else(|_| copy_tree_fallback(source, dest))
+        } else {
+            copy_tree_fallback(source, dest)
+        }
+    }
+}
+
 /// `plantSingleSymlinkForExternalRepo`: `execroot/external/<repo>` → `<output_base>/external/<repo>`
 /// (or `execroot/../<repo>` → `<output_base>/external/<repo>` when
 /// `--experimental_sibling_repository_layout` is enabled) for every fetched repository directory.
@@ -516,6 +645,78 @@ mod tests {
             "a",
             "source directory behind execroot link/junction must survive cleanup"
         );
+    }
+
+    #[test]
+    fn multi_root_forest_uses_package_owner_and_nested_packages() {
+        let root = tmp("multi-root-forest");
+        let first = root.join("first");
+        let second = root.join("second");
+        let er = root.join("execroot");
+        for dir in [first.join("pkg"), second.join("pkg/child")] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        std::fs::write(first.join("pkg/BUILD"), "").unwrap();
+        std::fs::write(first.join("pkg/file"), "first").unwrap();
+        std::fs::write(second.join("pkg/file"), "wrong").unwrap();
+        std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
+        std::fs::write(second.join("pkg/child/file"), "second").unwrap();
+        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(er.join("pkg/file")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("pkg/child/file")).unwrap(),
+            "second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_forest_merges_symlinked_directories() {
+        let root = tmp("multi-root-symlink");
+        let first = root.join("first");
+        let second = root.join("second");
+        let actual = root.join("actual");
+        let er = root.join("execroot");
+        std::fs::create_dir_all(&first).unwrap();
+        std::fs::create_dir_all(&actual).unwrap();
+        std::fs::create_dir_all(second.join("pkg/child")).unwrap();
+        std::os::unix::fs::symlink(&actual, first.join("pkg")).unwrap();
+        std::fs::write(actual.join("BUILD"), "").unwrap();
+        std::fs::write(actual.join("file"), "first").unwrap();
+        std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
+        std::fs::write(second.join("pkg/child/file"), "second").unwrap();
+        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[]).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(er.join("pkg/file")).unwrap(),
+            "first"
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("pkg/child/file")).unwrap(),
+            "second"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn multi_root_forest_reports_overlapping_symlink_cycles() {
+        let root = tmp("multi-root-cycle");
+        let first = root.join("first");
+        let second = root.join("second");
+        std::fs::create_dir_all(first.join("pkg")).unwrap();
+        std::fs::create_dir_all(second.join("pkg/loop")).unwrap();
+        std::fs::write(first.join("pkg/BUILD"), "").unwrap();
+        std::os::unix::fs::symlink(".", first.join("pkg/loop")).unwrap();
+        let error = plant_multi_root_symlink_forest(
+            &root.join("execroot"),
+            &[first, second],
+            "bazel-",
+            &[],
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("symlink cycle"));
     }
 
     #[test]

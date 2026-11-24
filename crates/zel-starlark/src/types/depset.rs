@@ -70,6 +70,7 @@ pub struct Depset {
     pub direct: Vec<Value>,
     pub transitive: Vec<Arc<Depset>>,
     pub elem_type: Option<String>,
+    depth: u32,
 }
 
 impl PartialEq for Depset {
@@ -183,6 +184,7 @@ impl Depset {
                 direct: Vec::new(),
                 transitive: Vec::new(),
                 elem_type: None,
+                depth: 0,
             });
         }
         if stored_transitive.len() == 1
@@ -200,9 +202,23 @@ impl Depset {
                 direct: t0.direct.clone(),
                 transitive: t0.transitive.clone(),
                 elem_type: first_type,
+                depth: t0.depth,
             });
         }
         let id = DEPSET_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        #[allow(clippy::mutable_key_type)]
+        let mut leaves: HashSet<Value> = dedup_direct.iter().cloned().collect();
+        let mut nonleaves = 0;
+        let mut max_child_depth = u32::from(!leaves.is_empty());
+        for t in &stored_transitive {
+            max_child_depth = max_child_depth.max(t.depth);
+            if t.depth == 1 {
+                leaves.extend(t.direct.iter().cloned());
+            } else {
+                nonleaves += 1;
+            }
+        }
+        let depth = max_child_depth + u32::from(leaves.len() + nonleaves > 1);
         Ok(Self {
             id,
             order,
@@ -210,7 +226,12 @@ impl Depset {
             direct: dedup_direct,
             transitive: stored_transitive,
             elem_type: first_type,
+            depth,
         })
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 
     /// Whether the set has no elements at all (Depset.truth() is !isEmpty()).
@@ -297,6 +318,28 @@ impl fmt::Display for Depset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_counts_distinct_hoisted_singletons() {
+        let a = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("x".into())],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let b = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("x".into())],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let result = Depset::new(DepsetOrder::Default, vec![], vec![a, b]).unwrap();
+        assert_eq!(result.depth(), 1);
+    }
 
     #[test]
     fn depset_parity_repr_identity_and_transitive_types() {

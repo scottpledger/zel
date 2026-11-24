@@ -4808,7 +4808,12 @@ impl PackageLoader {
                 l.name().to_string(),
                 Target::InputFile { label: l.clone() },
             );
-            if let Some(dv) = &default_vis {
+            if self.cfg.semantics.incompatible_no_implicit_file_export {
+                s.exported_files.insert(
+                    l.name().to_string(),
+                    vec![Label::parse_canonical("//visibility:private").unwrap()],
+                );
+            } else if let Some(dv) = &default_vis {
                 s.exported_files
                     .entry(l.name().to_string())
                     .or_insert_with(|| dv.clone());

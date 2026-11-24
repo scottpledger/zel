@@ -1033,6 +1033,7 @@ impl TargetResolver {
         <TargetResolver as DepResolver>::push_aspect_owner(self, &ct.label, &ct.configuration);
         let _root_owner_guard = RootAspectOwnerGuard(self);
         let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(me);
+        inputs.nested_set_depth_limit = self.loader.config().semantics.nested_set_depth_limit;
         inputs.sibling_repository_layout =
             self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
         inputs.exec_platform = Some(self.config.default_exec_platform());

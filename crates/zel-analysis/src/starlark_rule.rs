@@ -185,6 +185,7 @@ pub struct AnalysisInputs {
     pub allow_tags_propagation: bool,
     /// `--experimental_sibling_repository_layout` (default false).
     pub sibling_repository_layout: bool,
+    pub nested_set_depth_limit: i32,
 }
 
 impl AnalysisInputs {
@@ -202,6 +203,7 @@ impl AnalysisInputs {
             has_exec_groups_context: false,
             allow_tags_propagation: true,
             sibling_repository_layout: false,
+            nested_set_depth_limit: 3500,
         }
     }
 }

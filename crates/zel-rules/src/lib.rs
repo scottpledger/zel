@@ -671,6 +671,9 @@ fn analyze_rule_inner(
             }
         }
         let mut inputs = AnalysisInputs::new(resolver.clone());
+        if let Some(loader) = resolver.package_loader() {
+            inputs.nested_set_depth_limit = loader.config().semantics.nested_set_depth_limit;
+        }
         inputs.allow_unresolved_symlinks = acfg.allow_unresolved_symlinks;
         inputs.compact_repo_mapping = !acfg.no_compact_repo_mapping;
         inputs.sibling_repository_layout = acfg.sibling_repository_layout
