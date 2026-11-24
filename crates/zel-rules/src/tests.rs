@@ -1794,6 +1794,15 @@ use(name = "u")
     acfg.toolchain_patterns = vec!["//:all".to_string()];
     acfg.execution_platform_patterns = vec!["//:gizmo_exec".to_string()];
     assert_eq!(analyze(acfg).unwrap(), "bazel-out/k8-fastbuild/bin/o");
+    // Negative platform patterns remove preceding matches, but a later positive restores them.
+    let mut acfg = AnalysisConfig::new();
+    acfg.toolchain_patterns = vec!["//:all".to_string()];
+    acfg.execution_platform_patterns =
+        vec!["//:gizmo_exec".to_string(), "-//:gizmo_exec".to_string()];
+    assert!(analyze(acfg.clone()).is_err());
+    acfg.execution_platform_patterns
+        .push("//:gizmo_exec".to_string());
+    assert!(analyze(acfg).is_ok());
     // A pattern naming a non-toolchain target is an error (and only when toolchains are needed).
     let mut acfg = AnalysisConfig::new();
     acfg.toolchain_patterns = vec!["//:impl".to_string()];

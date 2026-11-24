@@ -508,8 +508,18 @@ impl PatternExpander for LoaderExpander {
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
         let mut out = Vec::new();
         for p in patterns {
-            for (l, _) in self.expand_one(p, rule_class)? {
-                if !out.contains(&l) {
+            let (negative, pattern) = if rule_class == "platform" {
+                match p.strip_prefix('-') {
+                    Some(pattern) => (true, pattern),
+                    None => (false, p.as_str()),
+                }
+            } else {
+                (false, p.as_str())
+            };
+            for (l, _) in self.expand_one(pattern, rule_class)? {
+                if negative {
+                    out.retain(|existing| existing != &l);
+                } else if !out.contains(&l) {
                     out.push(l);
                 }
             }
