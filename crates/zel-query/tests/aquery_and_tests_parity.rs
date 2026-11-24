@@ -248,7 +248,9 @@ dual_rule(
         Arc::new(SimpleRepoResolver::new(root)),
     ));
     let resolver = PatternResolver::new(Arc::clone(&loader), PathFragment::empty());
-    let tr = TargetResolver::new(loader, AnalysisConfig::default());
+    let mut config = AnalysisConfig::default();
+    config.platforms_repo = "platforms".into();
+    let tr = TargetResolver::new(loader, config);
 
     let cq_deps = run_post_analysis(
         &resolver,

@@ -3326,6 +3326,11 @@ impl PackageLoader {
                 ))
             }
         };
+        if toolchains_aspects.len() > 1
+            && toolchains_aspects.iter().any(|v| matches!(v, Value::String(s) if s == "*"))
+        {
+            return Err(herr(ctx, "'*' must be the only item in 'toolchains_aspects' list"));
+        }
         let propagation_predicate = match kw.get("propagation_predicate") {
             None | Some(Value::None) => None,
             Some(f @ (Value::UserFunction(_) | Value::BuiltinFunction(_))) => Some(f.clone()),
@@ -3509,6 +3514,7 @@ impl PackageLoader {
             }
         }
         let toolchains: Vec<Value> = seq("toolchains").iter().map(&conv_aspect_tc).collect();
+        let toolchains_aspects: Vec<Value> = toolchains_aspects.iter().map(&conv_aspect_tc).collect();
         let exec_groups = match kw.get("exec_groups") {
             None | Some(Value::None) => None,
             Some(Value::Dict(d)) => {

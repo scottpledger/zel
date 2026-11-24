@@ -66,6 +66,7 @@ impl AttrType {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttrValue {
     Int(i64),
+    BigInt(zel_starlark::BigInt),
     Str(String),
     Bool(bool),
     Tristate(i32),
@@ -796,6 +797,7 @@ impl AttrValue {
         }
         match self {
             Self::Int(i) => Value::Int(zel_starlark::BigInt::from_i64(*i)),
+            Self::BigInt(i) => Value::Int(i.clone()),
             Self::Str(s) => Value::String(s.clone()),
             Self::Bool(b) => Value::Bool(*b),
             Self::Tristate(t) => Value::Int(zel_starlark::BigInt::from_i64(i64::from(*t))),
