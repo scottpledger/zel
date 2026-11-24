@@ -431,7 +431,11 @@ pub fn is_valid_var_reference(word: &str) -> bool {
     let Some(rest) = word.strip_prefix('$') else {
         return false;
     };
-    let mut bytes = rest.bytes();
+    is_valid_var_name(rest)
+}
+
+pub fn is_valid_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
     let Some(first) = bytes.next() else {
         return false;
     };
@@ -786,10 +790,24 @@ mod tests {
             p("let x = //a in deps($x)").unwrap().to_string(),
             "let x = //a in deps($x)"
         );
+        assert_eq!(
+            p("let 'name_1' = set() in $name_1").unwrap().to_string(),
+            "let name_1 = set() in $name_1"
+        );
         assert_eq!(p("set(//a //b)").unwrap().to_string(), "set(//a //b)");
         assert_eq!(p("set()").unwrap().to_string(), "set()");
         assert_eq!(p("some(//a)").unwrap().to_string(), "some(//a)");
         assert_eq!(p("rdeps(//a, //b)").unwrap().to_string(), "rdeps(//a, //b)");
+    }
+
+    #[test]
+    fn validates_variable_names_as_ascii_identifiers() {
+        for name in ["x", "_", "name_1", "ABC"] {
+            assert!(is_valid_var_name(name), "{name}");
+        }
+        for name in ["", "12", "foo-bar", "café", "$x"] {
+            assert!(!is_valid_var_name(name), "{name}");
+        }
     }
 
     #[test]

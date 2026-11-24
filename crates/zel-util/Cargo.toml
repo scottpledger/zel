@@ -6,4 +6,6 @@ license.workspace = true
 
 [dependencies]
 zel-proto = { workspace = true }
+unicode-bidi-mirroring = "0.4"
+unicode-script = "0.5"
 

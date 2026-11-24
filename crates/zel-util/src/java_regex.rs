@@ -23,6 +23,7 @@
 //! `\t \n \r \f \a \e \cX` escapes.
 
 use std::fmt;
+use unicode_script::{Script, UnicodeScript};
 
 /// `PatternSyntaxException`-style error.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,13 +95,14 @@ enum Pred {
     UniSpace,
     UniPunct,
     UniAlnum,
-    Any,
     JavaWhitespace,
     JavaLetter,
     JavaLetterOrDigit,
     JavaDigit,
     JavaUpper,
     JavaLower,
+    JavaMirrored,
+    Latin,
 }
 
 fn pred_matches(p: Pred, c: char) -> bool {
@@ -149,24 +151,35 @@ fn pred_matches(p: Pred, c: char) -> bool {
                 || (!c.is_ascii() && !c.is_alphanumeric() && !c.is_whitespace() && !c.is_control())
         }
         UniAlnum => c.is_alphanumeric(),
-        Any => true,
         JavaWhitespace => c.is_whitespace() && !matches!(c, '\u{A0}' | '\u{2007}' | '\u{202F}'),
         JavaLetter => c.is_alphabetic(),
         JavaLetterOrDigit => c.is_alphanumeric(),
         JavaDigit => c.is_numeric(),
         JavaUpper => c.is_uppercase(),
         JavaLower => c.is_lowercase(),
+        JavaMirrored => unicode_bidi_mirroring::is_mirroring(c),
+        Latin => c.script() == Script::Latin,
     }
 }
 
-fn class_matches(n: &ClassNode, c: char, ci: bool) -> bool {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaseMode {
+    Sensitive,
+    Ascii,
+    Unicode,
+}
+
+fn class_matches(n: &ClassNode, c: char, ci: CaseMode) -> bool {
     match n {
         ClassNode::Range(a, b) => {
             if *a <= c && c <= *b {
                 return true;
             }
-            if ci {
-                for alt in case_variants(c) {
+            if a == b {
+                return eq_ci(*a, c, ci);
+            }
+            if ci != CaseMode::Sensitive {
+                for alt in case_variants(c, ci) {
                     if *a <= alt && alt <= *b {
                         return true;
                     }
@@ -178,7 +191,7 @@ fn class_matches(n: &ClassNode, c: char, ci: bool) -> bool {
             if pred_matches(*p, c) {
                 return true;
             }
-            if ci
+            if ci != CaseMode::Sensitive
                 && matches!(
                     p,
                     Pred::Lower
@@ -189,7 +202,9 @@ fn class_matches(n: &ClassNode, c: char, ci: bool) -> bool {
                         | Pred::JavaUpper
                 )
             {
-                return case_variants(c).into_iter().any(|x| pred_matches(*p, x));
+                return case_variants(c, ci)
+                    .into_iter()
+                    .any(|x| pred_matches(*p, x));
             }
             false
         }
@@ -199,30 +214,46 @@ fn class_matches(n: &ClassNode, c: char, ci: bool) -> bool {
     }
 }
 
-fn case_variants(c: char) -> Vec<char> {
-    let mut v = Vec::new();
-    for x in c.to_lowercase() {
-        if x != c {
-            v.push(x);
-        }
+fn case_variants(c: char, mode: CaseMode) -> Vec<char> {
+    if mode == CaseMode::Ascii {
+        return vec![c.to_ascii_lowercase(), c.to_ascii_uppercase()];
     }
-    for x in c.to_uppercase() {
-        if x != c {
-            v.push(x);
-        }
+    let upper = simple_upper(c);
+    vec![simple_lower(c), upper, simple_lower(upper)]
+}
+
+fn simple_upper(c: char) -> char {
+    let mut chars = c.to_uppercase();
+    let first = chars.next().unwrap_or(c);
+    if chars.next().is_some() {
+        c
+    } else {
+        first
     }
-    v
+}
+
+fn simple_lower(c: char) -> char {
+    if c == '\u{130}' {
+        return 'i';
+    }
+    let mut chars = c.to_lowercase();
+    let first = chars.next().unwrap_or(c);
+    if chars.next().is_some() {
+        c
+    } else {
+        first
+    }
 }
 
 #[derive(Debug, Clone)]
 enum Node {
     Empty,
-    Char(char, bool),
+    Char(char, CaseMode),
     Any {
         dotall: bool,
         unix_lines: bool,
     },
-    Class(ClassNode, bool),
+    Class(ClassNode, CaseMode),
     LineStart {
         multiline: bool,
     },
@@ -245,7 +276,7 @@ enum Node {
         max: usize,
         kind: RepKind,
     },
-    Backref(usize, bool),
+    Backref(usize, CaseMode),
     Look {
         node: Box<Node>,
         ahead: bool,
@@ -271,12 +302,25 @@ pub struct Regex {
 #[derive(Clone, Copy)]
 struct Flags {
     ci: bool,
+    unicode_case: bool,
     dotall: bool,
     multiline: bool,
     comments: bool,
     unix_lines: bool,
     literal: bool,
     unicode_char_class: bool,
+}
+
+impl Flags {
+    fn case_mode(self) -> CaseMode {
+        if !self.ci {
+            CaseMode::Sensitive
+        } else if self.unicode_case {
+            CaseMode::Unicode
+        } else {
+            CaseMode::Ascii
+        }
+    }
 }
 
 struct Parser<'a> {
@@ -463,7 +507,7 @@ impl Parser<'_> {
         let c = self.src[self.pos];
         self.pos += 1;
         if self.flags.literal {
-            return Ok(Some(Node::Char(c, self.flags.ci)));
+            return Ok(Some(Node::Char(c, self.flags.case_mode())));
         }
         Ok(Some(match c {
             '.' => Node::Any {
@@ -484,11 +528,11 @@ impl Parser<'_> {
             }
             '[' => {
                 let cls = self.parse_class(start)?;
-                Node::Class(cls, self.flags.ci)
+                Node::Class(cls, self.flags.case_mode())
             }
             '(' => return self.parse_group(start),
             '\\' => return self.parse_escape(start),
-            _ => Node::Char(c, self.flags.ci),
+            _ => Node::Char(c, self.flags.case_mode()),
         }))
     }
 
@@ -566,8 +610,11 @@ impl Parser<'_> {
                             'm' => f.multiline = on,
                             'x' => f.comments = on,
                             'd' => f.unix_lines = on,
-                            'u' => {}
-                            'U' => f.unicode_char_class = on,
+                            'u' => f.unicode_case = on,
+                            'U' => {
+                                f.unicode_char_class = on;
+                                f.unicode_case = on;
+                            }
                             ')' => {
                                 // Applies to the rest of the enclosing group.
                                 self.flags = f;
@@ -729,7 +776,7 @@ impl Parser<'_> {
         if self.pos >= self.src.len() {
             return self.err("Unexpected internal error", self.pos);
         }
-        let ci = self.flags.ci;
+        let ci = self.flags.case_mode();
         let c = self.src[self.pos];
         // Back-references and quoting are outside-class only.
         if c.is_ascii_digit() && c != '0' {
@@ -805,8 +852,11 @@ impl Parser<'_> {
                 'b' => Node::WordB(self.flags.unicode_char_class),
                 'B' => Node::NotWordB(self.flags.unicode_char_class),
                 'R' => Node::Alt(vec![
-                    Node::Concat(vec![Node::Char('\r', false), Node::Char('\n', false)]),
-                    Node::Class(ClassNode::Pred(Pred::VSpace), false),
+                    Node::Concat(vec![
+                        Node::Char('\r', CaseMode::Sensitive),
+                        Node::Char('\n', CaseMode::Sensitive),
+                    ]),
+                    Node::Class(ClassNode::Pred(Pred::VSpace), CaseMode::Sensitive),
                 ]),
                 _ => return self.err("Illegal/unsupported escape sequence", self.pos - 1),
             })),
@@ -960,7 +1010,7 @@ fn property(name: &str) -> Option<Pred> {
         "javaLowerCase" => JavaLower,
         "javaUpperCase" => JavaUpper,
         "javaWhitespace" => JavaWhitespace,
-        "javaMirrored" => Any,
+        "javaMirrored" => JavaMirrored,
         "javaLetter" => JavaLetter,
         "javaDigit" => JavaDigit,
         "javaLetterOrDigit" => JavaLetterOrDigit,
@@ -979,7 +1029,7 @@ fn property(name: &str) -> Option<Pred> {
         "Z" | "Zs" | "IsWhite_Space" | "IsWhiteSpace" => UniSpace,
         "IsAlphabetic" | "Alphabetic" => JavaLetter,
         "IsAlnum" => UniAlnum,
-        "IsLatin" => UniLetter,
+        "IsLatin" => Latin,
         _ => match n {
             "Alphabetic" => JavaLetter,
             _ => return None,
@@ -998,6 +1048,7 @@ impl Regex {
             pattern,
             flags: Flags {
                 ci: false,
+                unicode_case: false,
                 dotall: false,
                 multiline: false,
                 comments: false,
@@ -1152,8 +1203,17 @@ struct Matcher<'a> {
     chars: &'a [char],
 }
 
-fn eq_ci(a: char, b: char) -> bool {
-    a == b || a.to_lowercase().eq(b.to_lowercase()) || a.to_uppercase().eq(b.to_uppercase())
+fn eq_ci(a: char, b: char, mode: CaseMode) -> bool {
+    a == b
+        || match mode {
+            CaseMode::Sensitive => false,
+            CaseMode::Ascii => a.eq_ignore_ascii_case(&b),
+            CaseMode::Unicode => {
+                let a = simple_upper(a);
+                let b = simple_upper(b);
+                a == b || simple_lower(a) == simple_lower(b)
+            }
+        }
 }
 
 fn is_word(c: char) -> bool {
@@ -1172,7 +1232,7 @@ impl Matcher<'_> {
         match n {
             Node::Empty => k(pos, caps),
             Node::Char(c, ci) => {
-                if pos < cs.len() && (cs[pos] == *c || (*ci && eq_ci(cs[pos], *c))) {
+                if pos < cs.len() && eq_ci(cs[pos], *c, *ci) {
                     k(pos + 1, caps)
                 } else {
                     false
@@ -1348,7 +1408,7 @@ impl Matcher<'_> {
                 }
                 for i in 0..len {
                     let (a, b) = (cs[s + i], cs[pos + i]);
-                    if !(a == b || (*ci && eq_ci(a, b))) {
+                    if !eq_ci(a, b, *ci) {
                         return false;
                     }
                 }
@@ -1572,5 +1632,34 @@ mod tests {
         assert!(!Regex::new("(?U)(?-U)\\w+").unwrap().full_match("café_1"));
         assert!(!Regex::new("\\d+").unwrap().full_match("٤٢"));
         assert!(Regex::new("(?U)\\d+").unwrap().full_match("٤٢"));
+    }
+
+    #[test]
+    fn case_insensitivity_requires_unicode_flag_for_non_ascii() {
+        assert!(f("(?i)abc", "ABC"));
+        assert!(!f("(?i)é", "É"));
+        assert!(f("(?iu)é", "É"));
+        assert!(f("(?iU)é", "É"));
+        assert!(!f("(?i)[é]", "É"));
+        assert!(f("(?iu)[é]", "É"));
+        assert!(!f("(?i)(é)\\1", "éÉ"));
+        assert!(f("(?iu)(é)\\1", "éÉ"));
+        assert!(!f("(?iu:é)(?-u:é)", "ÉÉ"));
+        assert!(f("(?iu)i", "ı"));
+        assert!(f("(?iu)[i]", "ı"));
+        assert!(f("(?iu)[ı]", "i"));
+        assert!(f("(?iu)[ſ]", "s"));
+        assert!(!f("(?iu)ß", "s"));
+    }
+
+    #[test]
+    fn java_mirrored_and_latin_script_properties() {
+        assert!(f("^\\p{javaMirrored}$", "("));
+        assert!(f("^\\p{javaMirrored}$", "∑"));
+        assert!(!f("^\\p{javaMirrored}$", "A"));
+        assert!(f("^\\p{IsLatin}$", "é"));
+        assert!(!f("^\\p{IsLatin}$", "α"));
+        assert!(!f("^\\p{IsLatin}$", "1"));
+        assert!(f("^\\P{IsLatin}$", "α"));
     }
 }
