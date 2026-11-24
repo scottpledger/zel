@@ -41,6 +41,9 @@ pub use action::*;
 pub use args::{expand_tree_artifact_args, TREE_MARKER};
 pub use runfiles::*;
 
+/// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
+pub type StarlarkTransitionBaseline = Option<(String, String, Option<Vec<String>>)>;
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -72,7 +75,7 @@ pub struct BuildConfigurationKey {
     /// Resolved scopes for explicitly set Starlark build settings.
     pub flag_scopes: BTreeMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
-    pub flag_transition_baseline: BTreeMap<String, Option<(String, String, Option<Vec<String>>)>>,
+    pub flag_transition_baseline: BTreeMap<String, StarlarkTransitionBaseline>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: BTreeMap<String, String>,
