@@ -5362,10 +5362,11 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     // - `//exc:lib`, `//inc:alias_to_exc_lib`, and `//exc:fg` are excluded by actual label -> False!
     // - `//inc:plain` lacks InstrumentedFilesInfo -> False.
     // - `//inc:my_test` and `//exc:chain_to_inc_test` (chained alias of a test) are excluded with --noinstrument_test_targets -> False.
-    // - `//inc:src.c` (source file) and `//inc:gen` (rule without InstrumentedFilesInfo) -> False.
+    // - `//inc:src.c` (source file) is False; `//inc:gen_out.c` forwards its
+    //   genrule's InstrumentedFilesInfo and is True.
     assert_eq!(
         run_with(true, Some("^//inc"), false),
-        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=True|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=False"
+        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=True|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=True"
     );
 
     // Coverage enabled with negative filter exclusion `-//inc:excluded_fg` and `--instrument_test_targets`:
@@ -5373,7 +5374,17 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     // - `//inc:excluded_fg` becomes False despite carrying InstrumentedFilesInfo.
     assert_eq!(
         run_with(true, Some("^//inc,-^//inc:excluded_fg$"), true),
-        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=True|alias_test=True|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=False"
+        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=True|alias_test=True|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=True"
+    );
+
+    // Generated-file filtering uses the output label, not its generating rule's label.
+    assert_eq!(
+        run_with(true, Some("^//inc:gen_out[.]c$"), false),
+        "self=False|inc_cov=False|exc_cov=False|inc_fg=False|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=False|alias_exc_cov=False|src_file=False|gen_file=True"
+    );
+    assert_eq!(
+        run_with(true, Some("^//inc:gen$"), false),
+        "self=False|inc_cov=False|exc_cov=False|inc_fg=False|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=False|alias_exc_cov=False|src_file=False|gen_file=False"
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
