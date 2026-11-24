@@ -152,6 +152,7 @@ fn file_key(a: &Artifact) -> (String, u8) {
                 ArtifactRoot::Source => 0,
                 ArtifactRoot::Bin => 1,
                 ArtifactRoot::Genfiles => 2,
+                ArtifactRoot::SeparateGenfiles => 3,
             }) << 3),
     )
 }
