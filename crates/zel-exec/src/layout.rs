@@ -151,6 +151,7 @@ pub fn plant_multi_root_symlink_forest(
     roots: &[PathBuf],
     prefix: &str,
     ignored: &[String],
+    required_sources: &[PathBuf],
 ) -> io::Result<()> {
     std::fs::create_dir_all(execroot)?;
     delete_trees_below_not_prefixed(execroot, prefix)?;
@@ -166,6 +167,10 @@ pub fn plant_multi_root_symlink_forest(
         None,
         Some((prefix, ignored)),
         &mut Vec::new(),
+        &required_sources
+            .iter()
+            .map(|path| execroot.join(path))
+            .collect::<Vec<_>>(),
     )
 }
 
@@ -175,6 +180,7 @@ fn plant_merged_directory(
     inherited: Option<usize>,
     top_level: Option<(&str, &[String])>,
     ancestors: &mut Vec<(usize, PathBuf)>,
+    required_sources: &[PathBuf],
 ) -> io::Result<()> {
     let ancestor_count = ancestors.len();
     for (i, path) in candidates {
@@ -215,13 +221,28 @@ fn plant_merged_directory(
                 directories.push((*i, path.clone()));
             }
         }
-        let chosen = owner
+        let mut chosen = owner
             .and_then(|owner| paths.iter().find(|(i, _)| *i == owner))
             .or_else(|| if owner.is_none() { paths.first() } else { None });
         if let Some((_, path)) = chosen {
             if !source_is_directory(path)? {
-                plant_source_link(path, &dest.join(name))?;
-                continue;
+                let target = dest.join(&name);
+                let needs_directory = !directories.is_empty()
+                    && required_sources
+                        .iter()
+                        .any(|source| source != &target && source.starts_with(&target));
+                if needs_directory {
+                    if required_sources.contains(&target) {
+                        return Err(io::Error::other(format!(
+                            "source file and nested package conflict at {}",
+                            target.display()
+                        )));
+                    }
+                    chosen = None;
+                } else {
+                    plant_source_link(path, &target)?;
+                    continue;
+                }
             }
         }
         if directories.is_empty() {
@@ -238,7 +259,14 @@ fn plant_merged_directory(
         } else {
             let child = dest.join(name);
             std::fs::create_dir_all(&child)?;
-            plant_merged_directory(&child, &directories, owner, None, ancestors)?;
+            plant_merged_directory(
+                &child,
+                &directories,
+                owner,
+                None,
+                ancestors,
+                required_sources,
+            )?;
         }
     }
     ancestors.truncate(ancestor_count);
@@ -661,7 +689,7 @@ mod tests {
         std::fs::write(second.join("pkg/file"), "wrong").unwrap();
         std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
         std::fs::write(second.join("pkg/child/file"), "second").unwrap();
-        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[]).unwrap();
+        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[], &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(er.join("pkg/file")).unwrap(),
             "first"
@@ -688,7 +716,7 @@ mod tests {
         std::fs::write(actual.join("file"), "first").unwrap();
         std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
         std::fs::write(second.join("pkg/child/file"), "second").unwrap();
-        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[]).unwrap();
+        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[], &[]).unwrap();
         assert_eq!(
             std::fs::read_to_string(er.join("pkg/file")).unwrap(),
             "first"
@@ -714,9 +742,38 @@ mod tests {
             &[first, second],
             "bazel-",
             &[],
+            &[],
         )
         .unwrap_err();
         assert!(error.to_string().contains("symlink cycle"));
+    }
+
+    #[test]
+    fn multi_root_forest_selects_required_nested_package_over_owner_file() {
+        let root = tmp("multi-root-collision");
+        let first = root.join("first");
+        let second = root.join("second");
+        let er = root.join("execroot");
+        std::fs::create_dir_all(first.join("pkg")).unwrap();
+        std::fs::create_dir_all(second.join("pkg/child")).unwrap();
+        std::fs::write(first.join("pkg/BUILD"), "").unwrap();
+        std::fs::write(first.join("pkg/child"), "owner").unwrap();
+        std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
+        std::fs::write(second.join("pkg/child/input"), "nested").unwrap();
+        let roots = [first, second];
+        let nested = PathBuf::from("pkg/child/input");
+        plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], std::slice::from_ref(&nested))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(er.join(&nested)).unwrap(), "nested");
+        let owner = PathBuf::from("pkg/child");
+        plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], std::slice::from_ref(&owner))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(er.join(&owner)).unwrap(), "owner");
+        let err = plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], &[owner, nested])
+            .unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("source file and nested package conflict"));
     }
 
     #[test]

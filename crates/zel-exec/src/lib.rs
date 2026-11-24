@@ -80,7 +80,18 @@ pub fn plant_symlink_forest(
                     .iter()
                     .map(|root| std::path::PathBuf::from(root.path_string()))
                     .collect();
-                layout::plant_multi_root_symlink_forest(er, &roots, "bazel-", &ignored)?;
+                let required_sources: Vec<_> = source_artifacts
+                    .iter()
+                    .filter(|artifact| artifact.is_source)
+                    .map(|artifact| std::path::PathBuf::from(artifact.exec_path.path_string()))
+                    .collect();
+                layout::plant_multi_root_symlink_forest(
+                    er,
+                    &roots,
+                    "bazel-",
+                    &ignored,
+                    &required_sources,
+                )?;
             } else {
                 layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
             }
