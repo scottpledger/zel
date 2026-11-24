@@ -271,4 +271,66 @@ mod py_native_tests {
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
         assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
     }
+
+    #[test]
+    fn constant_metadata_output_requires_a_generating_action() {
+        use zel_packages::rule_class::RuleClass;
+
+        let mut ctx = EvalContext::new(PathFragment::empty(), None);
+        ctx.globals.insert(
+            "declare_metadata".into(),
+            Value::BuiltinFunction("host:builtins.py_builtins.declare_constant_metadata_file".into()),
+        );
+        ctx.eval_str(r#"
+def generated(ctx):
+    out = declare_metadata(ctx = ctx, name = "metadata.txt", root = ctx.bin_dir)
+    ctx.actions.write(out, "build data")
+    return []
+
+def orphan(ctx):
+    declare_metadata(ctx = ctx, name = "metadata.txt", root = ctx.bin_dir)
+    return []
+
+def ordinary_orphan(ctx):
+    ctx.actions.declare_file("ordinary.txt")
+    return []
+"#).unwrap();
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let state = test_ctx_state(&label);
+        let make_rule = |name: &str| {
+            let mut rule = state.rule.clone();
+            rule.extra.rule_class = Some(Arc::new(RuleClass {
+                name: "probe".into(),
+                attrs: BTreeMap::new(),
+                attr_order: vec!["name".into()],
+                implicit: BTreeMap::new(),
+                is_test: false,
+                is_executable: false,
+                open: false,
+                implicit_outputs: Vec::new(),
+                outputs_fn: None,
+                is_starlark: true,
+                build_setting: false,
+                build_setting_is_flag: false,
+                starlark: Some(Arc::new(StarlarkRuleSpec {
+                    implementation: ctx.globals.get(name).unwrap().clone(),
+                    kwargs: BTreeMap::new(),
+                    defined_in: "//:defs.bzl".into(),
+                    definition_digest: String::new(),
+                    definition_stack: Vec::new(),
+                    initializers: Vec::new(),
+                    build_setting_flag: false,
+                })),
+            }));
+            rule
+        };
+        let analyze = |name| analyze_starlark_rule(&make_rule(name), &state.cfg, state.inputs.clone());
+        let result = analyze("generated").unwrap();
+        assert_eq!(result.typed_actions.len(), 1);
+        assert!(result.typed_actions[0].outputs[0].is_constant_metadata);
+        for (name, filename) in [("orphan", "pkg/metadata.txt"), ("ordinary_orphan", "pkg/ordinary.txt")] {
+            let error = analyze(name).unwrap_err();
+            assert!(error.contains("have no generating action") && error.contains(filename), "{error}");
+        }
+    }
 }
