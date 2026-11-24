@@ -71,6 +71,8 @@ pub struct Depset {
     pub transitive: Vec<Arc<Depset>>,
     pub elem_type: Option<String>,
     depth: u32,
+    // A compacted depth-1 node may retain its sole leaf in transitive children.
+    singleton: Option<Value>,
 }
 
 impl PartialEq for Depset {
@@ -185,6 +187,7 @@ impl Depset {
                 transitive: Vec::new(),
                 elem_type: None,
                 depth: 0,
+                singleton: None,
             });
         }
         if stored_transitive.len() == 1
@@ -203,6 +206,7 @@ impl Depset {
                 transitive: t0.transitive.clone(),
                 elem_type: first_type,
                 depth: t0.depth,
+                singleton: t0.singleton.clone(),
             });
         }
         let id = DEPSET_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -213,12 +217,22 @@ impl Depset {
         for t in &stored_transitive {
             max_child_depth = max_child_depth.max(t.depth);
             if t.depth == 1 {
-                leaves.extend(t.direct.iter().cloned());
+                leaves.insert(
+                    t.singleton
+                        .as_ref()
+                        .expect("depth-1 depset has one leaf")
+                        .clone(),
+                );
             } else {
                 nonleaves += 1;
             }
         }
         let depth = max_child_depth + u32::from(leaves.len() + nonleaves > 1);
+        let singleton = if depth == 1 {
+            leaves.into_iter().next()
+        } else {
+            None
+        };
         Ok(Self {
             id,
             order,
@@ -227,6 +241,7 @@ impl Depset {
             transitive: stored_transitive,
             elem_type: first_type,
             depth,
+            singleton,
         })
     }
 
@@ -339,6 +354,30 @@ mod tests {
         );
         let result = Depset::new(DepsetOrder::Default, vec![], vec![a, b]).unwrap();
         assert_eq!(result.depth(), 1);
+        let compacted = Arc::new(result);
+        let duplicate = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("x".into())],
+            vec![Arc::clone(&compacted)],
+        )
+        .unwrap();
+        assert_eq!(duplicate.depth(), 1);
+        let parent = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("y".into())],
+                vec![compacted],
+            )
+            .unwrap(),
+        );
+        assert_eq!(parent.depth(), 2);
+        let grandchild = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("z".into())],
+            vec![parent],
+        )
+        .unwrap();
+        assert_eq!(grandchild.depth(), 3);
     }
 
     #[test]
