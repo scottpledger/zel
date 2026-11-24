@@ -2089,6 +2089,7 @@ impl BlazeRuntime {
             let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
             let mut direct_constraints: Vec<String> = Vec::new();
             let mut direct_config_settings: Vec<String> = Vec::new();
+            let mut plat_label = "unknown target platform".to_string();
 
             if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
                 if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
@@ -2125,7 +2126,6 @@ impl BlazeRuntime {
                             }
                             _ => Vec::new(),
                         };
-                        let mut plat_label = "unknown target platform".to_string();
 
                         for cv_lbl in labels {
                             if let Ok(cv_ct) = resolver.analyze(&cv_lbl, &ct.configuration) {
