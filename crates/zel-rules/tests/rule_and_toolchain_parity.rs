@@ -23,6 +23,42 @@ fn resolver_for(fs: Arc<InMemoryFileSystem>, root: PathFragment) -> Arc<TargetRe
 }
 
 #[test]
+fn execution_platform_exclusions_match_before_alias_resolution() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "platform(name = 'p')\nalias(name = 'a', actual = ':p')\nfilegroup(name = 'other')\n",
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    for (patterns, expected) in [
+        (vec!["//:p", "-//:a"], vec!["//:p"]),
+        (vec!["//:a", "-//:p"], vec!["//:p"]),
+        (vec!["//:p", "//:a", "-//:p"], vec!["//:p"]),
+        (vec!["//:p", "-//:p"], vec![]),
+        (vec!["//:p", "-//:other"], vec!["//:p"]),
+        (vec!["-//:p", "//:p"], vec!["//:p"]),
+    ] {
+        let mut config = AnalysisConfig::new();
+        config.execution_platform_patterns = patterns.into_iter().map(str::to_string).collect();
+        let resolver = TargetResolver::new(loader.clone(), config);
+        let actual: Vec<_> = resolver
+            .config
+            .all_execution_platforms()
+            .unwrap()
+            .iter()
+            .map(Label::canonical_form)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
 fn target_execution_properties_reach_actions_by_group() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

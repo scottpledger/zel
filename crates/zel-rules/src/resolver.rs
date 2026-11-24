@@ -391,7 +391,12 @@ impl std::fmt::Debug for LoaderExpander {
 }
 
 impl LoaderExpander {
-    fn expand_one(&self, p: &str, rule_class: &str) -> Result<Vec<(Label, Option<Label>)>, String> {
+    fn expand_one(
+        &self,
+        p: &str,
+        rule_class: &str,
+        negative: bool,
+    ) -> Result<Vec<(Label, Label, Option<Label>)>, String> {
         let pr =
             zel_packages::PatternResolver::new(self.loader.clone(), zel_vfs::PathFragment::empty());
         let explicit = !(p.ends_with(":all")
@@ -444,6 +449,11 @@ impl LoaderExpander {
         }
         let mut out = Vec::new();
         for t in outcome.targets {
+            let original = t.label().clone();
+            if negative {
+                out.push((original.clone(), original, None));
+                continue;
+            }
             let mut resolved_rule: Option<RuleInstance> = match &t {
                 Target::Rule(r) => Some(r.clone()),
                 _ => None,
@@ -480,7 +490,7 @@ impl LoaderExpander {
             }
             match resolved_rule {
                 Some(r) if r.rule_class == rule_class => {
-                    if !out.iter().any(|(l, _)| *l == r.label) {
+                    if !out.iter().any(|(l, _, _)| *l == original) {
                         let raw_ty = if rule_class == "toolchain" {
                             match r.attr_or_default("toolchain_type") {
                                 Some(AttrValue::Label(Some(tl))) => Some(tl),
@@ -489,7 +499,7 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((r.label.clone(), raw_ty));
+                        out.push((original, r.label.clone(), raw_ty));
                     }
                 }
                 _ if explicit => {
@@ -514,7 +524,7 @@ impl LoaderExpander {
 
 impl PatternExpander for LoaderExpander {
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
-        let mut out = Vec::new();
+        let mut out: Vec<(Label, Label)> = Vec::new();
         for p in patterns {
             let (negative, pattern) = if rule_class == "platform" {
                 match p.strip_prefix('-') {
@@ -524,22 +534,28 @@ impl PatternExpander for LoaderExpander {
             } else {
                 (false, p.as_str())
             };
-            for (l, _) in self.expand_one(pattern, rule_class)? {
+            for (original, resolved, _) in self.expand_one(pattern, rule_class, negative)? {
                 if negative {
-                    out.retain(|existing| existing != &l);
-                } else if !out.contains(&l) {
-                    out.push(l);
+                    out.retain(|(existing, _)| existing != &original);
+                } else if !out.iter().any(|(existing, _)| existing == &original) {
+                    out.push((original, resolved));
                 }
             }
         }
-        Ok(out)
+        let mut resolved = Vec::new();
+        for (_, label) in out {
+            if !resolved.contains(&label) {
+                resolved.push(label);
+            }
+        }
+        Ok(resolved)
     }
 
     fn expand_toolchain_pattern(&self, pattern: &str) -> Result<Vec<RegisteredToolchain>, String> {
         Ok(self
-            .expand_one(pattern, "toolchain")?
+            .expand_one(pattern, "toolchain", false)?
             .into_iter()
-            .map(|(label, raw_toolchain_type)| RegisteredToolchain {
+            .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
                 label,
                 raw_toolchain_type,
             })
