@@ -2578,6 +2578,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn invocation_id_unified_across_bes_console_reapi_and_commands() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(invocation_id_unified_across_bes_console_reapi_and_commands_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn invocation_id_unified_across_bes_console_reapi_and_commands_body() {
         let reapi_listener = match std::net::TcpListener::bind("127.0.0.1:0") {
             Ok(l) => l,
             Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
