@@ -2071,7 +2071,9 @@ impl DepResolver for TargetResolver {
                 | "$genrule_setup"
                 | "[toolchain dependency: test]"
         );
-        if self.config.check_visibility && !skip_vis {
+        let skip_config_setting_visibility = dep.rule_class == "config_setting"
+            && !self.loader.config().incompatible_enforce_config_setting_visibility;
+        if self.config.check_visibility && !skip_vis && !skip_config_setting_visibility {
             // Visibility of a private (underscore) attribute's default is checked from the
             // package of the rule's definition (--incompatible_visibility_private_attributes_at_definition),
             // with fallback to the consuming target's package.

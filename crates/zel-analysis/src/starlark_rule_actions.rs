@@ -1815,8 +1815,8 @@ fn fingerprint_starlark_value(
                         fp.add_str("Native");
                         min_anc = merge_min_anc(min_anc, fingerprint_starlark_value(fp, v, state));
                     }
-                    zel_starlark::SelectorElement::Select(entries) => {
-                        fp.add_str("Select").add_u64(entries.len() as u64);
+                    zel_starlark::SelectorElement::Select { entries, no_match_error } => {
+                        fp.add_str("Select").add_str(no_match_error).add_u64(entries.len() as u64);
                         for (k, v) in entries {
                             fp.add_str(k);
                             min_anc =

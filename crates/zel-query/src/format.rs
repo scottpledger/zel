@@ -569,6 +569,7 @@ fn repr_list<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
 /// Printer.repr of an attribute value as `BuildOutputFormatter.outputRawAttrValue` prints it.
 pub fn repr_value(v: &AttrValue) -> String {
     match v {
+        AttrValue::Unset => "None".to_string(),
         AttrValue::Int(i) => i.to_string(),
         AttrValue::Str(s) => starlark_quote(s),
         AttrValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
@@ -1751,7 +1752,7 @@ fn write_value(m: &mut Msg, nums: &ValNums, v: &AttrValue) {
                 m.rmsg(nums.string_list_dict_value, "string_list_dict_value", e);
             }
         }
-        AttrValue::Select(_) => {}
+        AttrValue::Select(_) | AttrValue::Unset => {}
     }
     let _ = license_msg;
 }
@@ -2087,7 +2088,7 @@ pub fn attribute_proto_with_aspect(
                         let is_cond_default = k.to_string() == "//conditions:default";
                         has_default |= is_cond_default;
                         let is_unset =
-                            matches!(v, AttrValue::Label(None) | AttrValue::Output(None));
+                            matches!(v, AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None));
                         entry.str(1, "label", lp(k));
                         entry.bool(16, "is_default_value", is_unset);
                         if !is_unset {

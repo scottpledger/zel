@@ -288,6 +288,7 @@ fn disc_for(_name: &str, ty: AttrType) -> i32 {
 
 fn type_of_value(v: &AttrValue) -> AttrType {
     match v {
+        AttrValue::Unset => AttrType::StringList,
         AttrValue::Int(_) => AttrType::Int,
         AttrValue::Str(_) => AttrType::String,
         AttrValue::Bool(_) => AttrType::Bool,
@@ -308,7 +309,7 @@ fn type_of_value(v: &AttrValue) -> AttrType {
             .find_map(|p| match p {
                 SelectPart::Plain(v) => Some(type_of_value(v)),
                 SelectPart::Select { entries, .. } => {
-                    entries.first().map(|(_, v)| type_of_value(v))
+                    entries.iter().find(|(_, v)| !matches!(v, AttrValue::Unset)).map(|(_, v)| type_of_value(v))
                 }
             })
             .unwrap_or(AttrType::StringList),
@@ -588,7 +589,7 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        AttrValue::Select(_) => return None,
+        AttrValue::Select(_) | AttrValue::Unset => return None,
     })
 }
 
@@ -597,7 +598,7 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
 /// according to attribute type.
 pub fn visit_attribute_values(v: &AttrValue) -> Vec<AttrValue> {
     fn is_null_branch(v: &AttrValue) -> bool {
-        matches!(v, AttrValue::Label(None) | AttrValue::Output(None))
+        matches!(v, AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None))
     }
     let AttrValue::Select(parts) = v else {
         return vec![v.clone()];

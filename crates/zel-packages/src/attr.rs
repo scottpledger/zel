@@ -65,6 +65,8 @@ impl AttrType {
 /// A converted attribute value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttrValue {
+    /// An explicitly unset select branch, resolved only after choosing the branch.
+    Unset,
     Int(i64),
     Str(String),
     Bool(bool),
@@ -714,14 +716,12 @@ pub fn convert_value_opt(
                     uncond_vals.push(converted.clone());
                     parts.push(SelectPart::Plain(converted));
                 }
-                SelectorElement::Select(map) => {
+                SelectorElement::Select { entries: map, no_match_error } => {
                     if map.is_empty() {
                         return Err("select({}) with an empty dictionary can never resolve because it includes no conditions to match".to_string());
                     }
                     let mut entries = Vec::with_capacity(map.len());
                     let mut seen_keys = std::collections::HashSet::new();
-                    let no_match_error = String::new();
-                    let mut branch_was_none = false;
                     for (k, val) in map {
                         let key = convert_label(k, ctx).map_err(|e| {
                             format!(
@@ -737,8 +737,7 @@ pub fn convert_value_opt(
                         }
                         // `None` in a select branch means the type/attribute default value.
                         let converted = if matches!(val, Value::None) {
-                            branch_was_none = true;
-                            attr.default_value()
+                            AttrValue::Unset
                         } else {
                             convert_plain(val, attr.ty, &attr.name, ctx)?
                         };
@@ -746,19 +745,21 @@ pub fn convert_value_opt(
                     }
                     if entries.len() == 1 && entries[0].0.canonical_form() == "//conditions:default"
                     {
-                        if sl.elements.len() == 1
-                            && branch_was_none
-                            && matches!(attr.ty, AttrType::Label | AttrType::Output)
-                        {
-                            single_uncond_none = true;
+                        if matches!(entries[0].1, AttrValue::Unset) {
+                            if sl.elements.len() == 1
+                                && matches!(attr.ty, AttrType::Label | AttrType::Output) {
+                                single_uncond_none = true;
+                            }
+                            uncond_vals.push(Attribute::new(&attr.name, attr.ty).default_value());
+                        } else {
+                            uncond_vals.push(entries[0].1.clone());
                         }
-                        uncond_vals.push(entries[0].1.clone());
                     } else {
                         all_unconditional = false;
                     }
                     parts.push(SelectPart::Select {
                         entries,
-                        no_match_error,
+                        no_match_error: no_match_error.clone(),
                     });
                 }
             }
@@ -795,6 +796,7 @@ impl AttrValue {
             )))
         }
         match self {
+            Self::Unset => Value::None,
             Self::Int(i) => Value::Int(zel_starlark::BigInt::from_i64(*i)),
             Self::Str(s) => Value::String(s.clone()),
             Self::Bool(b) => Value::Bool(*b),
@@ -859,12 +861,12 @@ impl AttrValue {
                 for p in parts {
                     match p {
                         SelectPart::Plain(v) => elems.push(SelectorElement::Native(v.to_value())),
-                        SelectPart::Select { entries, .. } => {
+                        SelectPart::Select { entries, no_match_error } => {
                             let mut map = Vec::new();
                             for (k, v) in entries {
                                 map.push((k.canonical_form(), v.to_value()));
                             }
-                            elems.push(SelectorElement::Select(map));
+                            elems.push(SelectorElement::Select { entries: map, no_match_error: no_match_error.clone() });
                         }
                     }
                 }

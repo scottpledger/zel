@@ -49,6 +49,9 @@ pub struct LoaderConfig {
     pub experimental_dormant_deps: bool,
     /// Whether `--incompatible_no_attr_license` is enabled (default true).
     pub incompatible_no_attr_license: bool,
+    /// Config-setting visibility compatibility flags.
+    pub incompatible_enforce_config_setting_visibility: bool,
+    pub incompatible_config_setting_private_default_visibility: bool,
     /// `--experimental_bzl_visibility` (default `true`): enables `visibility()` in `.bzl` files.
     pub experimental_bzl_visibility: bool,
     /// `--check_bzl_visibility` (default `true`): when `false`, demotes `.bzl` load visibility
@@ -116,6 +119,8 @@ impl LoaderConfig {
             incompatible_use_cc_configure_from_rules_cc: false,
             experimental_dormant_deps: false,
             incompatible_no_attr_license: true,
+            incompatible_enforce_config_setting_visibility: true,
+            incompatible_config_setting_private_default_visibility: false,
             experimental_bzl_visibility: true,
             check_bzl_visibility: true,
             incompatible_disable_transitions_on: Vec::new(),
