@@ -59,6 +59,91 @@ fn execution_platform_exclusions_match_before_alias_resolution() {
 }
 
 #[test]
+fn toolchain_exclusions_are_ordered_and_preserve_registration_priority() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _impl(ctx):
+    return [platform_common.ToolchainInfo(value = ctx.attr.value)]
+tc_impl = rule(implementation = _impl, attrs = {"value": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.toolchains["//:tt"].value)]
+probe = rule(implementation = _probe, toolchains = ["//:tt"])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "probe")
+toolchain_type(name = "tt")
+tc_impl(name = "bad_impl", value = "bad")
+tc_impl(name = "good_impl", value = "good")
+toolchain(name = "bad", toolchain_type = ":tt", toolchain = ":bad_impl")
+toolchain(name = "good", toolchain_type = ":tt", toolchain = ":good_impl")
+alias(name = "good_alias", actual = ":good")
+filegroup(name = "other")
+probe(name = "use")
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    for (patterns, expected) in [
+        (vec!["//:all", "-//:bad", "-//:good_alias"], Some("good")),
+        (vec!["-//:bad", "//:bad"], Some("bad")),
+        (vec!["//:bad", "-//:bad"], None),
+        (vec!["//:good", "//:bad", "-//:bad"], Some("good")),
+        (vec!["//:all", "-//:other"], Some("bad")),
+        (vec!["//:good", "-//:good_alias"], Some("good")),
+        (vec!["//:good_alias", "-//:good"], Some("good")),
+        (vec!["//:good_alias", "-//:good_alias"], None),
+        (vec!["//:bad", "-//:bad", "//:bad"], Some("bad")),
+    ] {
+        let mut config = AnalysisConfig::new();
+        config.extra_toolchain_pattern_count = patterns.len();
+        config.toolchain_patterns = patterns.iter().rev().map(|p| p.to_string()).collect();
+        let resolver = TargetResolver::new(loader.clone(), config);
+        let result = resolver.analyze(
+            &Label::parse_canonical("//:use").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        );
+        if let Some(expected) = expected {
+            let target = result.unwrap_or_else(|error| panic!("{patterns:?}: {error}"));
+            let Value::ProviderInstance { fields, .. } = &target.providers["//:defs.bzl%Info"]
+            else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected), "{patterns:?}");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("No matching toolchains"),
+                "{patterns:?}: {error}"
+            );
+        }
+    }
+    let mut config = AnalysisConfig::new();
+    config.extra_toolchain_pattern_count = 2;
+    config.toolchain_patterns = vec!["-//:missing".into(), "//:good".into()];
+    let resolver = TargetResolver::new(loader, config);
+    let error = resolver
+        .analyze(
+            &Label::parse_canonical("//:use").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        )
+        .unwrap_err();
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
 fn target_execution_properties_reach_actions_by_group() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

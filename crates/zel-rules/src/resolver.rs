@@ -97,6 +97,26 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
             })
     }
 
+    /// Applies exclusions in registration order, retaining positive-pattern groups for priority.
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<RegisteredToolchain>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_toolchain_pattern(exclusion)?;
+                for group in &mut groups {
+                    group.retain(|tc| !excluded.iter().any(|other| other.label == tc.label));
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_toolchain_pattern(pattern)?);
+            }
+        }
+        Ok(groups)
+    }
+
     /// True only for the default [`LoaderExpander`] installed automatically by
     /// [`TargetResolver::new`] when `AnalysisConfig::expander` is `None`.
     fn is_default_loader_expander(&self) -> bool {
@@ -185,9 +205,24 @@ impl AnalysisConfig {
             }
         }
         let mut out = self.registered_toolchains.clone();
-        if self.expander.is_some() && !self.toolchain_patterns.is_empty() {
-            for p in &self.toolchain_patterns {
-                for tc in self.expand_toolchain_pattern(p)? {
+        if let (Some(expander), false) = (&self.expander, self.toolchain_patterns.is_empty()) {
+            let groups = if self.toolchain_patterns.iter().any(|p| p.starts_with('-')) {
+                let count = self
+                    .extra_toolchain_pattern_count
+                    .min(self.toolchain_patterns.len());
+                let mut ordered = self.toolchain_patterns.clone();
+                ordered[..count].reverse();
+                let mut groups = expander.expand_toolchain_patterns(&ordered)?;
+                groups[..count].reverse();
+                groups
+            } else {
+                self.toolchain_patterns
+                    .iter()
+                    .map(|p| self.expand_toolchain_pattern(p))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for group in groups {
+                for tc in group {
                     if !out.contains(&tc.label) {
                         out.push(tc.label);
                     }
@@ -541,6 +576,19 @@ impl LoaderExpander {
 
 impl PatternExpander for LoaderExpander {
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
+        if rule_class == "toolchain" && patterns.iter().any(|p| p.starts_with('-')) {
+            let mut labels = Vec::new();
+            for tc in self
+                .expand_toolchain_patterns(patterns)?
+                .into_iter()
+                .flatten()
+            {
+                if !labels.contains(&tc.label) {
+                    labels.push(tc.label);
+                }
+            }
+            return Ok(labels);
+        }
         let mut out: Vec<(Label, Label)> = Vec::new();
         for p in patterns {
             let (negative, pattern) = if rule_class == "platform" {
@@ -575,6 +623,38 @@ impl PatternExpander for LoaderExpander {
             .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
                 label,
                 raw_toolchain_type,
+            })
+            .collect())
+    }
+
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<(Label, Label, Option<Label>)>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_one(exclusion, "toolchain", true)?;
+                for group in &mut groups {
+                    group.retain(|(original, _, _)| {
+                        !excluded.iter().any(|(other, _, _)| other == original)
+                    });
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_one(pattern, "toolchain", false)?);
+            }
+        }
+        Ok(groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
+                        label,
+                        raw_toolchain_type,
+                    })
+                    .collect()
             })
             .collect())
     }

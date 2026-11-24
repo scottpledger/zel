@@ -629,15 +629,20 @@ pub(crate) fn resolve_toolchains_lazy(
 
     // Validate CLI `--extra_toolchains` and main-repository `register_toolchains` patterns
     // upfront so malformed registrations fail immediately regardless of match order.
+    let has_exclusions = acfg.toolchain_patterns.iter().any(|p| p.starts_with('-'));
     for (idx, pat) in acfg.toolchain_patterns.iter().enumerate() {
-        if acfg.is_eager_toolchain_pattern(idx, pat) {
+        if !pat.starts_with('-') && acfg.is_eager_toolchain_pattern(idx, pat) {
             acfg.expand_toolchain_pattern(pat)?;
         }
     }
 
     let core_cfg = cfg.to_core_only();
-    let explicit_candidates: Vec<crate::RegisteredToolchain> = acfg
-        .registered_toolchains
+    let registrations = if has_exclusions {
+        acfg.all_registered_toolchains()?
+    } else {
+        acfg.registered_toolchains.clone()
+    };
+    let explicit_candidates: Vec<crate::RegisteredToolchain> = registrations
         .iter()
         .map(|l| crate::RegisteredToolchain {
             label: l.clone(),
@@ -682,7 +687,7 @@ pub(crate) fn resolve_toolchains_lazy(
                     break;
                 }
             }
-            if found.is_none() {
+            if found.is_none() && !has_exclusions {
                 for pat in &acfg.toolchain_patterns {
                     let expanded = acfg.expand_toolchain_pattern(pat)?;
                     for tc in &expanded {

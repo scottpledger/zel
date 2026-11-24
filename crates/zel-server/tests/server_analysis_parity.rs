@@ -96,6 +96,52 @@ impl Drop for Ws {
 }
 
 #[test]
+fn extra_toolchains_subtract_in_command_line_order() {
+    let w = Ws::new("toolchain-subtraction");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo(value = ctx.attr.value)]
+tc_impl = rule(implementation = _impl, attrs = {"value": attr.string()})
+def _use(ctx):
+    out = ctx.actions.declare_file("selected.txt")
+    ctx.actions.write(out, ctx.toolchains["//:tt"].value)
+    return [DefaultInfo(files = depset([out]))]
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the test toolchain")
+tc_impl(name = "bad_impl", value = "bad")
+tc_impl(name = "good_impl", value = "good")
+toolchain(name = "bad", toolchain_type = ":tt", toolchain = ":bad_impl")
+toolchain(name = "good", toolchain_type = ":tt", toolchain = ":good_impl")
+alias(name = "good_alias", actual = ":good")
+use(name = "use")
+"#,
+    );
+    for (patterns, expected) in [
+        ("//:all,-//:bad,-//:good_alias", "good"),
+        ("-//:bad,//:bad", "bad"),
+    ] {
+        let (code, _, error, _) =
+            w.run(&["build", &format!("--extra_toolchains={patterns}"), "//:use"]);
+        assert_eq!(code, 0, "{patterns}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(w.bin_dir().join("selected.txt")).unwrap(),
+            expected
+        );
+    }
+    let (code, _, error, _) = w.run(&["build", "--extra_toolchains=//:bad,-//:bad", "//:use"]);
+    assert_ne!(code, 0);
+    assert!(error.contains("install the test toolchain"), "{error}");
+}
+
+#[test]
 fn platform_mappings_apply_to_initial_and_transitioned_configurations() {
     let w = Ws::new("platform-mapping");
     let registry = w.root.join("registry");
