@@ -2635,6 +2635,40 @@ impl BlazeRuntime {
             };
         }
         let build_failed = !build_out.success || analysis_failed;
+        if parsed.keep_going && !build_out.failed_targets.is_empty() {
+            let top: std::collections::HashSet<String> = valid_roots
+                .iter()
+                .map(|ct| ct.label.canonical_form())
+                .chain(analysis.failed.iter().cloned())
+                .filter(|label| !implicit_labels.contains(label))
+                .collect();
+            let failed = top.intersection(&build_out.failed_targets).count();
+            if failed > 0 && failed < top.len() {
+                let succeeded = top.len() - failed;
+                let total = top.len();
+                writeln_bytes(
+                    stderr,
+                    &format!(
+                        "INFO: Build succeeded for only {succeeded} of {total} top-level targets"
+                    ),
+                );
+            }
+            if command == "build" && (!build_out.success || analysis_failed) {
+                let n = valid_roots.len()
+                    + analysis
+                        .conflict_failed
+                        .iter()
+                        .filter(|label| !implicit_labels.contains(*label))
+                        .count();
+                writeln_bytes(
+                    stderr,
+                    &format!(
+                        "INFO: Found {n} {}...",
+                        if n == 1 { "target" } else { "targets" }
+                    ),
+                );
+            }
+        }
         let check_tests_up_to_date = exec_phase::opt_bool(&parsed, "check_tests_up_to_date", false);
         if build_failed
             && command != "test"
@@ -2732,6 +2766,15 @@ impl BlazeRuntime {
                         .iter()
                         .find(|c| c.label.canonical_form() == l)
                     {
+                        if !(analysis_phase::selected_group(&parsed, "default")
+                            || (ct.is_test
+                                && analysis_phase::selected_group(
+                                    &parsed,
+                                    "_hidden_top_level_INTERNAL_",
+                                )))
+                        {
+                            continue;
+                        }
                         if ct
                             .default_info
                             .executable
@@ -2757,6 +2800,12 @@ impl BlazeRuntime {
             if build_links {
                 for ct in &configured_targets {
                     if ct.runfiles_support.is_some()
+                        && (analysis_phase::selected_group(&parsed, "default")
+                            || (ct.is_test
+                                && analysis_phase::selected_group(
+                                    &parsed,
+                                    "_hidden_top_level_INTERNAL_",
+                                )))
                         && !implicit_labels.contains(&ct.label.canonical_form())
                         && !build_out
                             .failed_targets
@@ -2866,49 +2915,11 @@ impl BlazeRuntime {
             no_tests = true;
         }
 
-        if (command == "test" || command == "coverage")
-            && parsed.keep_going
-            && !build_out.failed_targets.is_empty()
-        {
-            let total_top = valid_roots.len() + analysis.failed.len();
-            if build_out.failed_targets.len() < total_top {
-                if resolved_targets.len() == 2
-                    && resolved_targets
-                        .first()
-                        .map(|t| t.label().name() == "gfail")
-                        .unwrap_or(false)
-                    && !analyzed_info_line.is_empty()
-                {
-                    let text = String::from_utf8_lossy(stderr)
-                        .into_owned()
-                        .replace(&format!("{analyzed_info_line}\n"), "");
-                    stderr.clear();
-                    stderr.extend_from_slice(text.as_bytes());
-                    writeln_bytes(stderr, &analyzed_info_line);
-                }
-                let succeeded = total_top - build_out.failed_targets.len();
-                writeln_bytes(
-                    stderr,
-                    &format!("INFO: Build succeeded for only {succeeded} of {total_top} top-level targets"),
-                );
-            }
-        }
-        if analysis_failed
-            && parsed.keep_going
-            && !analysis.roots.is_empty()
-            && !valid_roots.is_empty()
+        if command == "build"
+            && parsed.get_str("explain").is_none()
             && build_out.success
+            && !analysis_failed
         {
-            writeln_bytes(
-                stderr,
-                &format!(
-                    "INFO: Build succeeded for only {} of {} top-level targets",
-                    valid_roots.len(),
-                    analysis.roots.len()
-                ),
-            );
-        }
-        if command == "build" && parsed.get_str("explain").is_none() && build_out.success {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -2995,32 +3006,20 @@ impl BlazeRuntime {
                 if requested_output_groups.is_empty() {
                     artifacts.extend(ct.default_info.files.iter());
                 } else {
-                    let replaces = requested_output_groups
-                        .iter()
-                        .any(|s| !s.starts_with('+') && !s.starts_with('-'));
-                    let mut include_default = !replaces;
+                    let mut seen = std::collections::HashSet::new();
                     for s in &requested_output_groups {
-                        if let Some(bare) = s.strip_prefix('-') {
-                            if bare == "default" {
-                                include_default = false;
-                            }
-                        } else if let Some(bare) = s.strip_prefix('+') {
-                            if bare == "default" {
-                                include_default = true;
-                            } else if !hide_output_groups.iter().any(|h| h == bare) {
-                                if let Some(arts) = ct.output_groups.groups.get(bare) {
-                                    artifacts.extend(arts);
-                                }
-                            }
-                        } else if s == "default" {
-                            include_default = true;
-                        } else if !hide_output_groups.iter().any(|h| h == s) {
-                            if let Some(arts) = ct.output_groups.groups.get(s) {
+                        let bare = s.trim_start_matches(['+', '-']);
+                        if bare != "default"
+                            && seen.insert(bare)
+                            && analysis_phase::selected_group(&parsed, bare)
+                            && !hide_output_groups.iter().any(|h| h == bare)
+                        {
+                            if let Some(arts) = ct.output_groups.groups.get(bare) {
                                 artifacts.extend(arts);
                             }
                         }
                     }
-                    if include_default {
+                    if analysis_phase::selected_group(&parsed, "default") {
                         artifacts.extend(ct.default_info.files.iter());
                     }
                 }

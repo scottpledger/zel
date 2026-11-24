@@ -221,6 +221,8 @@ pub(crate) struct AnalysisOutcome {
     pub configured: Vec<ConfiguredTarget>,
     /// Labels whose analysis failed (`--keep_going` only).
     pub failed: Vec<String>,
+    /// Roots analyzed successfully but excluded due to action conflicts.
+    pub conflict_failed: HashSet<String>,
     /// Top-level targets skipped due to target-platform incompatibility (`target_compatible_with`).
     pub skipped_targets: HashSet<String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
@@ -947,6 +949,7 @@ impl BlazeRuntime {
         }
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
+        let mut conflict_failed = HashSet::new();
         let mut skipped_incompatible = Vec::new();
         let build_tests_only = crate::exec_phase::opt_bool(parsed, "build_tests_only", false);
         let tag_filters = opt_list(parsed, "test_tag_filters");
@@ -1550,9 +1553,16 @@ impl BlazeRuntime {
         let decorated: Vec<Arc<ConfiguredTarget>> = out_roots.iter().flatten().cloned().collect();
         let reachable = resolver.reachable_targets(&decorated);
         Self::report_deprecated_deps(&reachable, loader, stderr);
-        // Action conflicts (`ActionConflictException`): two actions generating the same file.
-        if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &decorated) {
-            report_analysis_error(stderr, &c.message);
+        let conflicts = zel_analysis::collect_action_conflicts(
+            reachable
+                .iter()
+                .chain(decorated.iter())
+                .flat_map(|ct| ct.typed_actions.iter()),
+        );
+        for c in &conflicts {
+            report_analysis_error(stderr, &c.conflict.message);
+        }
+        if !conflicts.is_empty() && !parsed.keep_going {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -1564,6 +1574,29 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        if !conflicts.is_empty() {
+            for root in &mut out_roots {
+                let Some(ct) = root.as_ref() else { continue };
+                let root_reachable = resolver.reachable_targets(std::slice::from_ref(ct));
+                let affected = root_reachable
+                    .iter()
+                    .chain(std::iter::once(ct))
+                    .flat_map(|target| target.typed_actions.iter())
+                    .any(|action| {
+                        conflicts
+                            .iter()
+                            .any(|c| c.actions.iter().any(|other| other.same_instance(action)))
+                    });
+                if affected {
+                    let label = ct.label.canonical_form();
+                    conflict_failed.insert(label.clone());
+                    failed.push(label);
+                    *root = None;
+                }
+            }
+        }
+        let healthy: Vec<_> = out_roots.iter().flatten().cloned().collect();
+        let reachable = resolver.reachable_targets(&healthy);
         let skipped_targets = self.check_platform_incompatibility(
             parsed,
             loader,
@@ -1581,6 +1614,7 @@ impl BlazeRuntime {
             roots: out_roots,
             configured,
             failed,
+            conflict_failed,
             skipped_targets,
             skipped_incompatible,
         })
@@ -2518,17 +2552,22 @@ fn select_actions(
             continue;
         }
         let default_on = selected_group(parsed, "default");
+        let test_command = TEST_COMMAND.with(|c| c.get());
+        let require_test_files =
+            ct.is_test && (test_command || selected_group(parsed, "_hidden_top_level_INTERNAL_"));
         let explicit_non_modifying_groups = opt_list(parsed, "output_groups")
             .iter()
             .any(|s| !s.starts_with('+') && !s.starts_with('-'));
-        if default_on || ct.is_test {
+        if default_on {
             for a in &ct.default_info.files {
                 push_art(&mut work, a.exec_path.path_string());
             }
+        }
+        if default_on || require_test_files {
             if let Some(e) = &ct.default_info.executable {
                 push_art(&mut work, e.exec_path.path_string());
             }
-            if !explicit_non_modifying_groups || ct.is_test {
+            if (default_on && !explicit_non_modifying_groups) || require_test_files {
                 for a in ct
                     .default_info
                     .default_runfiles
@@ -2552,10 +2591,7 @@ fn select_actions(
         }
         let run_validations = crate::exec_phase::opt_bool(parsed, "run_validations", true);
         for (g, files) in &ct.output_groups.groups {
-            if (g == "_validation" && run_validations)
-                || (g.starts_with("_hidden") && (!explicit_non_modifying_groups || ct.is_test))
-                || selected_group(parsed, g)
-            {
+            if (g == "_validation" && run_validations) || selected_group(parsed, g) {
                 for a in files {
                     push_art(&mut work, a.exec_path.path_string());
                 }
@@ -2563,7 +2599,7 @@ fn select_actions(
         }
         // Actions owned by the root that produce nothing consumed elsewhere (FileWrite of the
         // runfiles manifest etc.) are cheap and part of `bazel build`'s runfiles tree.
-        if !explicit_non_modifying_groups || ct.is_test {
+        if (default_on && !explicit_non_modifying_groups) || require_test_files {
             for (ai, a) in ct.actions.iter().enumerate() {
                 if a.outputs()
                     .iter()
@@ -2642,13 +2678,14 @@ fn select_actions(
 
 /// `--output_groups` selection (`BuildRequestOptions.outputGroups`): values without a `+`/`-`
 /// prefix replace the default group; `+g` adds `g`, `-g` removes it.
-fn selected_group(parsed: &ParsedCommandOptions, group: &str) -> bool {
+pub(crate) fn selected_group(parsed: &ParsedCommandOptions, group: &str) -> bool {
     let sel = opt_list(parsed, "output_groups");
     let extra_default = opt_list(parsed, "extra_default_output_groups");
     let replaces = sel
         .iter()
         .any(|s| !s.starts_with('+') && !s.starts_with('-'));
-    let mut on = (group == "default" && !replaces) || extra_default.iter().any(|g| g == group);
+    let mut on = (matches!(group, "default" | "_hidden_top_level_INTERNAL_") && !replaces)
+        || extra_default.iter().any(|g| g == group);
     for s in &sel {
         if let Some(g) = s.strip_prefix('-') {
             if g == group {
