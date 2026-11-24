@@ -877,10 +877,6 @@ const ALIAS_CLASS_OVERRIDES: &[&str] = &[
     "BuildSettingProvider",
 ];
 
-fn starlark_visible_providers(ct: &ConfiguredTarget) -> &BTreeMap<String, Value> {
-    &ct.get_actual().providers
-}
-
 fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
@@ -1014,25 +1010,7 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
                 provider_name: "OutputGroupInfo".to_string(),
                 fields: BTreeMap::new(),
             })),
-        other => {
-            // Legacy access to provider fields by name, excluding class-level alias overrides
-            // (`AliasConfiguredTarget.get`).
-            for (pk, p) in starlark_visible_providers(ct) {
-                if is_alias_override_provider(ct, pk) {
-                    continue;
-                }
-                if let Value::ProviderInstance { fields, .. } = p {
-                    if let Some(v) = fields.get(other) {
-                        return Ok(v.clone());
-                    }
-                }
-            }
-            err(format!(
-                "<target {}> (rule '{}') doesn't have provider '{other}'",
-                actual.label.canonical_form(),
-                actual.rule_class
-            ))
-        }
+        other => err(format!("'Target' value has no field or method '{other}'")),
     }
 }
 
