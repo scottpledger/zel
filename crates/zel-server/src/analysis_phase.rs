@@ -1606,119 +1606,21 @@ impl BlazeRuntime {
             key,
             stderr,
         )?;
-        let mut extra_outputs = Vec::new();
-        if !listeners.is_empty() {
-            let filter = crate::exec_phase::opt_last(parsed, "experimental_extra_action_filter")
-                .filter(|s| !s.is_empty())
-                .map(|s| zel_exec::strategy::RegexFilter::convert(&s))
-                .transpose()
-                .map_err(|e| {
-                    report_analysis_error(stderr, &e);
-                    ExitCode::BUILD_FAILURE
-                })?;
-            let top_only = crate::exec_phase::opt_bool(
+        let extra_outputs = if listeners.is_empty() {
+            Vec::new()
+        } else {
+            collect_extra_actions(
                 parsed,
-                "experimental_extra_action_top_level_only",
-                false,
-            );
-            let roots: HashSet<_> = out_roots
-                .iter()
-                .flatten()
-                .filter(|ct| !skipped_targets.contains(&ct.label.canonical_form()))
-                .map(|ct| (ct.label.clone(), ct.configuration.clone()))
-                .collect();
-            let mut shadows = Vec::new();
-            let mut seen_actions = std::collections::BTreeSet::new();
-            let active_roots: Vec<_> = out_roots
-                .iter()
-                .flatten()
-                .filter(|ct| !skipped_targets.contains(&ct.label.canonical_form()))
-                .cloned()
-                .collect();
-            let mut active = resolver.reachable_targets(&active_roots);
-            // CLI aspects decorate the roots rather than the cached targets returned above.
-            active.extend(active_roots.iter().cloned());
-            let mut direct =
-                HashMap::<(Label, BuildConfigurationKey), Vec<zel_analysis::Artifact>>::new();
-            for ct in &active {
-                if ct.configuration.is_exec
-                    || skipped_targets.contains(&ct.label.canonical_form())
-                    || (top_only && !roots.contains(&(ct.label.clone(), ct.configuration.clone())))
-                    || filter
-                        .as_ref()
-                        .is_some_and(|f| !f.is_included(&ct.label.to_string()))
-                {
-                    continue;
-                }
-                let (shadow, outputs) = crate::extra_actions::create(
-                    ct,
-                    &listeners,
-                    loader.config().sibling_repository_layout
-                        || parsed
-                            .get_bool("experimental_sibling_repository_layout")
-                            .unwrap_or(false),
-                    parsed
-                        .get_str("shell_executable")
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("/bin/bash"),
-                    &mut seen_actions,
-                )
-                .map_err(|e| {
-                    report_analysis_error(stderr, &e);
-                    ExitCode::BUILD_FAILURE
-                })?;
-                if !outputs.is_empty() {
-                    shadows.push(Arc::new(shadow));
-                    direct
-                        .entry((ct.label.clone(), ct.configuration.clone()))
-                        .or_default()
-                        .extend(outputs.iter().cloned());
-                    extra_outputs.extend(outputs);
-                }
-            }
-            let with_artifacts = |ct: &Arc<ConfiguredTarget>| {
-                let mut copy = (**ct).clone();
-                let key = (ct.label.clone(), ct.configuration.clone());
-                let own = direct.get(&key).cloned().unwrap_or_default();
-                let mut pending = vec![key];
-                let mut visited = HashSet::new();
-                let mut paths = HashSet::new();
-                let mut transitive = Vec::new();
-                while let Some((label, cfg)) = pending.pop() {
-                    if !visited.insert((label.clone(), cfg.clone())) {
-                        continue;
-                    }
-                    if let Some(files) = direct.get(&(label.clone(), cfg.clone())) {
-                        transitive.extend(
-                            files
-                                .iter()
-                                .filter(|a| paths.insert(a.exec_path.clone()))
-                                .cloned(),
-                        );
-                    }
-                    pending.extend(resolver.direct_deps(&label, &cfg));
-                }
-                copy.extra_action_artifacts = Some(zel_analysis::ExtraActionArtifactsProvider {
-                    direct: own,
-                    transitive,
-                });
-                Arc::new(copy)
-            };
-            reachable = reachable.iter().map(&with_artifacts).collect();
-            out_roots = out_roots
-                .iter()
-                .map(|ct| ct.as_ref().map(with_artifacts))
-                .collect();
-            let listener_deps = resolver.reachable_targets(&listener_targets);
-            for ct in listener_deps {
-                if !reachable.iter().any(|existing| {
-                    existing.label == ct.label && existing.configuration == ct.configuration
-                }) {
-                    reachable.push(ct);
-                }
-            }
-            reachable.extend(shadows);
-        }
+                loader,
+                &resolver,
+                &listeners,
+                &listener_targets,
+                &skipped_targets,
+                &mut reachable,
+                &mut out_roots,
+                stderr,
+            )?
+        };
         if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &decorated) {
             report_analysis_error(stderr, &c.message);
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
@@ -1741,6 +1643,131 @@ impl BlazeRuntime {
             skipped_incompatible,
         })
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_extra_actions(
+    parsed: &ParsedCommandOptions,
+    loader: &Arc<PackageLoader>,
+    resolver: &TargetResolver,
+    listeners: &BTreeMap<String, Vec<zel_analysis::ExtraActionSpec>>,
+    listener_targets: &[Arc<ConfiguredTarget>],
+    skipped_targets: &HashSet<String>,
+    reachable: &mut Vec<Arc<ConfiguredTarget>>,
+    out_roots: &mut Vec<Option<Arc<ConfiguredTarget>>>,
+    stderr: &mut Vec<u8>,
+) -> Result<Vec<zel_analysis::Artifact>, ExitCode> {
+    let mut extra_outputs = Vec::new();
+    if !listeners.is_empty() {
+        let filter = crate::exec_phase::opt_last(parsed, "experimental_extra_action_filter")
+            .filter(|s| !s.is_empty())
+            .map(|s| zel_exec::strategy::RegexFilter::convert(&s))
+            .transpose()
+            .map_err(|e| {
+                report_analysis_error(stderr, &e);
+                ExitCode::BUILD_FAILURE
+            })?;
+        let top_only =
+            crate::exec_phase::opt_bool(parsed, "experimental_extra_action_top_level_only", false);
+        let roots: HashSet<_> = out_roots
+            .iter()
+            .flatten()
+            .filter(|ct| !skipped_targets.contains(&ct.label.canonical_form()))
+            .map(|ct| (ct.label.clone(), ct.configuration.clone()))
+            .collect();
+        let mut shadows = Vec::new();
+        let mut seen_actions = std::collections::BTreeSet::new();
+        let active_roots: Vec<_> = out_roots
+            .iter()
+            .flatten()
+            .filter(|ct| !skipped_targets.contains(&ct.label.canonical_form()))
+            .cloned()
+            .collect();
+        let mut active = resolver.reachable_targets(&active_roots);
+        // CLI aspects decorate the roots rather than the cached targets returned above.
+        active.extend(active_roots.iter().cloned());
+        let mut direct =
+            HashMap::<(Label, BuildConfigurationKey), Vec<zel_analysis::Artifact>>::new();
+        for ct in &active {
+            if ct.configuration.is_exec
+                || skipped_targets.contains(&ct.label.canonical_form())
+                || (top_only && !roots.contains(&(ct.label.clone(), ct.configuration.clone())))
+                || filter
+                    .as_ref()
+                    .is_some_and(|f| !f.is_included(&ct.label.to_string()))
+            {
+                continue;
+            }
+            let (shadow, outputs) = crate::extra_actions::create(
+                ct,
+                listeners,
+                loader.config().sibling_repository_layout
+                    || parsed
+                        .get_bool("experimental_sibling_repository_layout")
+                        .unwrap_or(false),
+                parsed
+                    .get_str("shell_executable")
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("/bin/bash"),
+                &mut seen_actions,
+            )
+            .map_err(|e| {
+                report_analysis_error(stderr, &e);
+                ExitCode::BUILD_FAILURE
+            })?;
+            if !outputs.is_empty() {
+                shadows.push(Arc::new(shadow));
+                direct
+                    .entry((ct.label.clone(), ct.configuration.clone()))
+                    .or_default()
+                    .extend(outputs.iter().cloned());
+                extra_outputs.extend(outputs);
+            }
+        }
+        let with_artifacts = |ct: &Arc<ConfiguredTarget>| {
+            let mut copy = (**ct).clone();
+            let key = (ct.label.clone(), ct.configuration.clone());
+            let own = direct.get(&key).cloned().unwrap_or_default();
+            let mut pending = vec![key];
+            let mut visited = HashSet::new();
+            let mut paths = HashSet::new();
+            let mut transitive = Vec::new();
+            while let Some((label, cfg)) = pending.pop() {
+                if !visited.insert((label.clone(), cfg.clone())) {
+                    continue;
+                }
+                if let Some(files) = direct.get(&(label.clone(), cfg.clone())) {
+                    transitive.extend(
+                        files
+                            .iter()
+                            .filter(|a| paths.insert(a.exec_path.clone()))
+                            .cloned(),
+                    );
+                }
+                pending.extend(resolver.direct_deps(&label, &cfg));
+            }
+            copy.extra_action_artifacts = Some(zel_analysis::ExtraActionArtifactsProvider {
+                direct: own,
+                transitive,
+            });
+            Arc::new(copy)
+        };
+        *reachable = reachable.iter().map(&with_artifacts).collect();
+        *out_roots = out_roots
+            .iter()
+            .map(|ct| ct.as_ref().map(with_artifacts))
+            .collect();
+        let listener_deps = resolver.reachable_targets(listener_targets);
+        for ct in listener_deps {
+            if !reachable.iter().any(|existing| {
+                existing.label == ct.label && existing.configuration == ct.configuration
+            }) {
+                reachable.push(ct);
+            }
+        }
+        reachable.extend(shadows);
+    }
+    Ok(extra_outputs)
 }
 
 pub(crate) struct ValidatedStarlarkOptions {

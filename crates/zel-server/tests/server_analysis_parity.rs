@@ -82,6 +82,15 @@ impl Drop for Ws {
     }
 }
 
+fn shell_flag() -> String {
+    let shell = if cfg!(windows) {
+        zel_exec::windows_env::resolve_bazel_sh(None, &Default::default())
+    } else {
+        "/bin/bash".to_string()
+    };
+    format!("--shell_executable={shell}")
+}
+
 #[test]
 fn transitive_validation_and_explicit_default_outputs_are_built() {
     let w = Ws::new("validation-output-groups");
@@ -154,7 +163,7 @@ gen(name = "root", deps = [":leaf"])
 extra_action(
     name = "inspect",
     tools = ["processor.sh"],
-    cmd = "$(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
+    cmd = "bash $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
     out_templates = ["$(ACTION_ID).pb"],
     requires_action_output = True,
 )
@@ -163,10 +172,17 @@ extra_action(name = "fail", cmd = "false")
 action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
 "#,
     );
-    let (code, _, _, _) = w.run(&["build", "--experimental_action_listener=//:bad", "//:root"]);
+    let shell = shell_flag();
+    let (code, _, _, _) = w.run(&[
+        "build",
+        &shell,
+        "--experimental_action_listener=//:bad",
+        "//:root",
+    ]);
     assert_ne!(code, 0, "a failing extra action must fail the build");
     let (code, _, err, _) = w.run(&[
         "build",
+        &shell,
         "--experimental_action_listener=//:listener",
         "--experimental_extra_action_top_level_only",
         "//:root",
@@ -187,6 +203,7 @@ action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
     );
     let (code, _, err, _) = w.run(&[
         "build",
+        &shell,
         "--experimental_action_listener=//:listener",
         "//:root",
     ]);
@@ -250,6 +267,7 @@ action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actio
     );
     let (code, _, err, _) = w.run(&[
         "build",
+        &shell_flag(),
         "--aspects=//:defs.bzl%observe",
         "--experimental_action_listener=//:aspect_listener",
         "//:root",
