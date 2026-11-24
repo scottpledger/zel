@@ -217,6 +217,51 @@ pub fn parse_label_with_mapping(
     Label::parse_with_package_context(arg, pkg, rm).map_err(|e| e.to_string())
 }
 
+/// Expands label-like tokens with the same conservative scanning as Bazel's LabelExpander.
+pub fn expand_labels_heuristically(
+    input: &str,
+    label_map: &BTreeMap<Label, Vec<Artifact>>,
+    root: &Label,
+) -> Result<String, String> {
+    let mut result = String::new();
+    let mut start = 0;
+    while start < input.len() {
+        let rest = &input[start..];
+        let len = rest
+            .bytes()
+            .take_while(|c| c.is_ascii_alphanumeric() || b":/_.-+".contains(c))
+            .count();
+        if len == 0 {
+            let ch = rest.chars().next().unwrap();
+            result.push(ch);
+            start += ch.len_utf8();
+            continue;
+        }
+        let text = &rest[..len];
+        let artifacts = parse_label(text, root.package_identifier())
+            .ok()
+            .and_then(|label| label_map.get(&label));
+        if let Some(artifacts) = artifacts {
+            if artifacts.len() != 1 {
+                let suffix = if artifacts.len() > 1 {
+                    format!(", please use $(locations {text}) instead")
+                } else {
+                    String::new()
+                };
+                return Err(format!(
+                    "heuristic label expansion found '{text}', which expands to {} files{suffix}",
+                    artifacts.len()
+                ));
+            }
+            result.push_str(artifacts[0].exec_path.path_string());
+        } else {
+            result.push_str(text);
+        }
+        start += len;
+    }
+    Ok(result)
+}
+
 /// Result of [`expand_template`] (`TemplateExpander.Expansion`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expansion {
