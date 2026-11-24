@@ -83,6 +83,116 @@ impl Drop for Ws {
 }
 
 #[test]
+fn platform_mappings_apply_to_initial_and_transitioned_configurations() {
+    let w = Ws::new("platform-mapping");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True))
+def _probe(ctx):
+    value = ctx.attr.cpu + ":" + ctx.attr.status + ":" + ctx.attr._flag[Info].value
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, value)
+    return [Info(value = value), DefaultInfo(files = depset([out]))]
+probe = rule(implementation = _probe, attrs = {
+    "status": attr.string(),
+    "cpu": attr.string(),
+    "_flag": attr.label(default = "//:flag"),
+})
+def _transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p"]}
+to_p = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _parent(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "flag", "probe", "parent")
+constraint_setting(name = "os")
+constraint_value(name = "special", constraint_setting = ":os")
+platform(name = "p", constraint_values = [":special"])
+config_setting(name = "on_p", constraint_values = [":special"])
+config_setting(name = "mapped_cpu", values = {"cpu": "mapped"})
+config_setting(name = "trigger_cpu", values = {"cpu": "trigger"})
+flag(name = "flag", build_setting_default = "default")
+probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
+parent(name = "parent", dep = ":probe")
+"#,
+    );
+    w.write(
+        "platform_mappings",
+        "platforms:\n  //:p\n    --cpu=mapped\n    --//:flag=from_mapping\nflags:\n  --cpu=trigger\n  //:p\n",
+    );
+    let read = |cpu: &str, name: &str| {
+        std::fs::read_to_string(w.root.join(format!(
+            "ob/execroot/_main/bazel-out/{cpu}-fastbuild/bin/{name}.txt"
+        )))
+        .unwrap()
+    };
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p",
+        "--cpu=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=trigger", "//:probe"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent"), "mapped:yes:from_mapping");
+
+    w.write(
+        "alternate_mappings",
+        "flags:\n  --//:flag=default\n  //:p\n",
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=alternate_mappings",
+        "--cpu=other",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "probe"), "other:yes:default");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=missing_mappings",
+        "//:probe",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("missing_mappings"), "{err}");
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(

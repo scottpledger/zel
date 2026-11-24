@@ -240,6 +240,89 @@ thread_local! {
 }
 
 impl BlazeRuntime {
+    fn platform_mapping(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<zel_rules::platform_mapping::PlatformMapping, String> {
+        use zel_rules::platform_mapping::{MappedStarlarkFlag, MappingFlags, PlatformMapping};
+
+        let explicit = parsed.parsed_options.contains_key("platform_mappings");
+        let path = parsed
+            .get_str("platform_mappings")
+            .unwrap_or("platform_mappings");
+        let fragment = zel_vfs::PathFragment::create(path);
+        if fragment.is_absolute() || path.split('/').any(|part| part == "..") {
+            return Err(format!(
+                "--platform_mappings must be relative to the workspace root: {path}"
+            ));
+        }
+        let root = loader
+            .config()
+            .lookup
+            .resolver
+            .repo_root(&RepositoryName::main())
+            .ok_or_else(|| "Unable to locate the main workspace".to_string())?;
+        let file = root.get_relative_str(path);
+        let bytes = match loader.config().lookup.fs.read_file(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
+                return Ok(PlatformMapping::default())
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read --platform_mappings file '{path}': {e}"
+                ))
+            }
+        };
+        let contents = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("Invalid UTF-8 in --platform_mappings file '{path}': {e}"))?;
+        let root_relative = zel_vfs::PathFragment::empty();
+        let canonical = |raw: &str| {
+            Self::canonical_option_label(loader, raw, &root_relative).map(|l| l.canonical_form())
+        };
+        let parse_flags = |raw: &[String]| -> Result<MappingFlags, String> {
+            let parsed =
+                ParsedCommandOptions::parse_for_command("build", raw).map_err(|e| e.to_string())?;
+            if !parsed.targets.is_empty() || !parsed.passthrough_args.is_empty() {
+                return Err("Unexpected non-option argument in platform mapping".to_string());
+            }
+            let mut flags = MappingFlags::default();
+            for (name, description) in &parsed.parsed_options {
+                let Some((_, option)) = zel_analysis::build_options::find_option(name) else {
+                    return Err(format!("Option --{name} is not a configuration option"));
+                };
+                let value = zel_analysis::build_options::convert_raws(
+                    option,
+                    &description.raw_values,
+                    &canonical,
+                    zel_analysis::build_options::auto_host_cpu(),
+                )?;
+                let raw = zel_analysis::build_options::encode_unsplit_list(&description.raw_values);
+                flags
+                    .native
+                    .insert(name.clone(), zel_analysis::NativeSetting { raw, value });
+            }
+            let all =
+                self.parse_and_validate_starlark_options(&parsed, loader, &root_relative, true)?;
+            let nondefaults =
+                self.parse_and_validate_starlark_options(&parsed, loader, &root_relative, false)?;
+            for (label, (ty, value)) in all.values {
+                flags.starlark.insert(
+                    label.clone(),
+                    MappedStarlarkFlag {
+                        ty,
+                        value,
+                        is_default: !nondefaults.values.contains_key(&label),
+                    },
+                );
+            }
+            Ok(flags)
+        };
+        PlatformMapping::parse(contents, &canonical, &parse_flags)
+            .map_err(|e| format!("Error parsing platform mappings file '{path}': {e}"))
+    }
+
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
     pub(crate) fn canonical_option_label(
@@ -560,7 +643,10 @@ impl BlazeRuntime {
                 Some(_) => true,
             },
         };
-        Ok(key)
+        key.keep_test = true;
+        let mut mapped = self.platform_mapping(parsed, loader)?.map(&key)?;
+        mapped.keep_test = false;
+        Ok(mapped)
     }
 
     /// Analysis-wide configuration: registered toolchains / execution platforms from the command
@@ -571,6 +657,7 @@ impl BlazeRuntime {
         loader: &Arc<PackageLoader>,
     ) -> Result<AnalysisConfig, String> {
         let mut acfg = AnalysisConfig::new();
+        acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
         // `RegisteredToolchainsFunction`), then the module graph's `register_toolchains`.

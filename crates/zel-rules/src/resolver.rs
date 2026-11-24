@@ -57,6 +57,8 @@ pub struct AnalysisConfig {
     /// Execution platform patterns (`--extra_execution_platforms`, then
     /// `register_execution_platforms`), expanded lazily like `toolchain_patterns`.
     pub execution_platform_patterns: Vec<String>,
+    /// Workspace platform mappings, applied after configuration transitions.
+    pub platform_mapping: crate::platform_mapping::PlatformMapping,
     pub expander: Option<Arc<dyn PatternExpander>>,
     pub allow_unresolved_symlinks: bool,
     /// `--noincompatible_compact_repo_mapping_manifest`.
@@ -262,6 +264,7 @@ impl AnalysisConfig {
             toolchain_patterns,
             extra_toolchain_pattern_count,
             execution_platform_patterns,
+            platform_mapping,
             expander,
             allow_unresolved_symlinks,
             no_compact_repo_mapping,
@@ -279,6 +282,7 @@ impl AnalysisConfig {
             toolchain_patterns: o_toolchain_patterns,
             extra_toolchain_pattern_count: o_extra_toolchain_pattern_count,
             execution_platform_patterns: o_execution_platform_patterns,
+            platform_mapping: o_platform_mapping,
             expander: o_expander,
             allow_unresolved_symlinks: o_allow_unresolved_symlinks,
             no_compact_repo_mapping: o_no_compact_repo_mapping,
@@ -303,6 +307,7 @@ impl AnalysisConfig {
             && toolchain_patterns == o_toolchain_patterns
             && extra_toolchain_pattern_count == o_extra_toolchain_pattern_count
             && execution_platform_patterns == o_execution_platform_patterns
+            && platform_mapping == o_platform_mapping
             && expander_matches
             && allow_unresolved_symlinks == o_allow_unresolved_symlinks
             && no_compact_repo_mapping == o_no_compact_repo_mapping
@@ -737,10 +742,13 @@ impl TargetResolver {
         });
         let mut adj_cfg;
         let plat_adj;
+        let mapped_cfg;
         let cfg = if is_noconfig {
             adj_cfg = cfg.to_core_only();
             &adj_cfg
         } else {
+            mapped_cfg = self.config.platform_mapping.map(cfg)?;
+            let cfg = &mapped_cfg;
             let cfg = if !cfg.core_only && !cfg.platforms.is_empty() {
                 if let Some(c) = self.apply_platform_flags(cfg) {
                     plat_adj = c;
@@ -1758,6 +1766,13 @@ fn package_spec_matches(
 }
 
 impl DepResolver for TargetResolver {
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        self.config.platform_mapping.map(cfg)
+    }
+
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
         Some(self.loader.clone())
     }

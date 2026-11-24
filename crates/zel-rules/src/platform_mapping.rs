@@ -1,0 +1,305 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Platform mapping file parsing and application.
+
+use std::collections::BTreeMap;
+use zel_analysis::{BuildConfigurationKey, NativeSetting};
+use zel_starlark::Value;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedStarlarkFlag {
+    pub ty: String,
+    pub value: String,
+    pub is_default: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MappingFlags {
+    pub native: BTreeMap<String, NativeSetting>,
+    pub starlark: BTreeMap<String, MappedStarlarkFlag>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlatformMapping {
+    platforms: BTreeMap<String, MappingFlags>,
+    flags: Vec<(MappingFlags, String)>,
+}
+
+impl PlatformMapping {
+    pub fn parse(
+        contents: &str,
+        parse_label: &dyn Fn(&str) -> Result<String, String>,
+        parse_flags: &dyn Fn(&[String]) -> Result<MappingFlags, String>,
+    ) -> Result<Self, String> {
+        let lines: Vec<&str> = contents
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('#'))
+            .collect();
+        let mut result = Self::default();
+        let mut i = 0;
+        if lines.is_empty() {
+            return Ok(result);
+        }
+        if !lines[0].eq_ignore_ascii_case("platforms:") && !lines[0].eq_ignore_ascii_case("flags:")
+        {
+            return Err(format!(
+                "Expected 'platforms:' or 'flags:' but got {}",
+                lines[0]
+            ));
+        }
+        if lines[i].eq_ignore_ascii_case("platforms:") {
+            i += 1;
+            while i < lines.len() && !lines[i].eq_ignore_ascii_case("flags:") {
+                let label = parse_label(lines[i])?;
+                i += 1;
+                let start = i;
+                while i < lines.len() && lines[i].starts_with("--") {
+                    i += 1;
+                }
+                if i == start {
+                    return Err("Expected a flag after platform label".to_string());
+                }
+                let raw: Vec<String> = lines[start..i].iter().map(|s| s.to_string()).collect();
+                if result.platforms.insert(label, parse_flags(&raw)?).is_some() {
+                    return Err(
+                        "Got duplicate platform entries but each platform key must be unique"
+                            .to_string(),
+                    );
+                }
+            }
+        }
+        if i < lines.len() {
+            if !lines[i].eq_ignore_ascii_case("flags:") {
+                return Err(format!("Expected 'flags:' but got {}", lines[i]));
+            }
+            i += 1;
+            while i < lines.len() && lines[i].starts_with("--") {
+                let start = i;
+                while i < lines.len() && lines[i].starts_with("--") {
+                    i += 1;
+                }
+                if i == lines.len() {
+                    return Err("Expected platform label but got end of file".to_string());
+                }
+                let raw: Vec<String> = lines[start..i].iter().map(|s| s.to_string()).collect();
+                let flags = parse_flags(&raw)?;
+                let label = parse_label(lines[i])?;
+                i += 1;
+                if result.flags.iter().any(|(existing, _)| *existing == flags) {
+                    return Err(
+                        "Got duplicate flags entries but each flags key must be unique".to_string(),
+                    );
+                }
+                result.flags.push((flags, label));
+            }
+        }
+        if i < lines.len() {
+            return Err(format!("Expected end of file but got {}", lines[i]));
+        }
+        Ok(result)
+    }
+
+    pub fn map(&self, cfg: &BuildConfigurationKey) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let mut out = cfg.clone();
+        if let Some(platform) = cfg.platforms.first() {
+            if let Some(flags) = self.platforms.get(platform) {
+                flags.apply(&mut out)?;
+            }
+        } else {
+            for (flags, platform) in &self.flags {
+                if flags.matches(cfg) {
+                    out.platforms = vec![platform.clone()];
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl MappingFlags {
+    fn matches(&self, cfg: &BuildConfigurationKey) -> bool {
+        let options = cfg.build_options();
+        self.native.iter().all(|(name, expected)| {
+            options
+                .get(name)
+                .is_some_and(|actual| *actual == expected.value)
+        }) && self
+            .starlark
+            .iter()
+            .all(|(label, expected)| match cfg.flag_values.get(label) {
+                Some(actual) => actual == &expected.value,
+                None => expected.is_default,
+            })
+    }
+
+    fn apply(&self, cfg: &mut BuildConfigurationKey) -> Result<(), String> {
+        let mut saved_changes = cfg.transition_changes.clone();
+        let saved_baseline = cfg.transition_baseline.clone();
+        let saved_post_exec = cfg.post_exec.clone();
+        for (name, setting) in &self.native {
+            let Some((fragment, option)) = zel_analysis::build_options::find_option(name) else {
+                return Err(format!("Unknown configuration option --{name}"));
+            };
+            if !cfg.build_options().fragments.contains_key(fragment) {
+                continue;
+            }
+            let value = if zel_analysis::build_options::is_list_option(option) {
+                let items = zel_analysis::build_options::decode_unsplit_list(&setting.raw);
+                zel_analysis::starlark_rule::mk_list(items.into_iter().map(Value::String).collect())
+            } else if option.java_type == "boolean" {
+                Value::Bool(setting.value.display() == "true")
+            } else {
+                Value::String(setting.raw.clone())
+            };
+            zel_analysis::transition::set_setting(
+                cfg,
+                &format!("//command_line_option:{name}"),
+                &value,
+            )?;
+            if name == "platforms" {
+                if let zel_analysis::build_options::ConfigValue::List(platforms) = &setting.value {
+                    cfg.platforms = platforms.clone();
+                }
+            }
+            let key = format!("//command_line_option:{name}");
+            if let Some(changed) = saved_changes.get_mut(&key) {
+                *changed = setting.value.display();
+            }
+            let raw = cfg
+                .options
+                .get(name)
+                .cloned()
+                .unwrap_or_else(|| setting.raw.clone());
+            cfg.native.insert(
+                name.clone(),
+                NativeSetting {
+                    raw,
+                    value: setting.value.clone(),
+                },
+            );
+        }
+        for (label, flag) in &self.starlark {
+            if flag.is_default {
+                cfg.flag_values.remove(label);
+                cfg.flag_types.remove(label);
+            } else {
+                cfg.flag_values.insert(label.clone(), flag.value.clone());
+                cfg.flag_types.insert(label.clone(), flag.ty.clone());
+            }
+            if let Some(changed) = saved_changes.get_mut(label) {
+                *changed = zel_analysis::starlark_rule::render_flag_value(&flag.ty, &flag.value);
+            }
+        }
+        cfg.transition_changes = saved_changes;
+        cfg.transition_baseline = saved_baseline;
+        cfg.post_exec = saved_post_exec;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zel_analysis::build_options::ConfigValue;
+
+    fn parse_flags(raw: &[String]) -> Result<MappingFlags, String> {
+        let mut flags = MappingFlags::default();
+        for flag in raw {
+            let (name, value) = flag
+                .strip_prefix("--")
+                .and_then(|s| s.split_once('='))
+                .ok_or_else(|| format!("invalid flag {flag}"))?;
+            flags.native.insert(
+                name.to_string(),
+                NativeSetting {
+                    raw: value.to_string(),
+                    value: ConfigValue::Scalar(value.to_string()),
+                },
+            );
+        }
+        Ok(flags)
+    }
+
+    #[test]
+    fn parses_mapping_sections_and_rejects_malformed_entries() {
+        let label = |s: &str| {
+            if s.starts_with("//") {
+                Ok(s.to_string())
+            } else {
+                Err(format!("invalid label {s}"))
+            }
+        };
+        let parsed = PlatformMapping::parse(
+            "# comment\nplatforms:\n//:a\n--cpu=one\nflags:\n--cpu=two\n//:b\n",
+            &label,
+            &parse_flags,
+        )
+        .unwrap();
+        let mut cfg = BuildConfigurationKey::target("one", "fastbuild");
+        cfg.platforms.push("//:a".into());
+        assert_eq!(parsed.map(&cfg).unwrap().cpu, "one");
+        cfg.platforms.clear();
+        cfg.cpu = "two".into();
+        assert_eq!(parsed.map(&cfg).unwrap().platforms, ["//:b"]);
+        for invalid in [
+            "unknown:\n",
+            "platforms:\n//:a\n",
+            "flags:\n--cpu=one\n",
+            "platforms:\n//:a\n--cpu=one\n//:a\n--cpu=two\n",
+            "flags:\n--cpu=one\n//:a\n--cpu=one\n//:b\n",
+        ] {
+            assert!(
+                PlatformMapping::parse(invalid, &label, &parse_flags).is_err(),
+                "{invalid}"
+            );
+        }
+    }
+
+    #[test]
+    fn mapped_flags_override_transitioned_native_values() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.platforms.push("//:a".into());
+        let list = zel_analysis::starlark_rule::mk_list(vec![Value::String("-old".into())]);
+        zel_analysis::transition::set_setting(&mut cfg, "//command_line_option:copt", &list)
+            .unwrap();
+        let mapping = PlatformMapping {
+            platforms: BTreeMap::from([(
+                "//:a".into(),
+                MappingFlags {
+                    native: BTreeMap::from([(
+                        "copt".into(),
+                        NativeSetting {
+                            raw: "-new".into(),
+                            value: ConfigValue::List(vec!["-new".into()]),
+                        },
+                    )]),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mapped = mapping.map(&cfg).unwrap();
+        assert_eq!(
+            mapped.build_options().get("copt"),
+            Some(&ConfigValue::List(vec!["-new".into()]))
+        );
+        assert_eq!(mapping.map(&mapped).unwrap(), mapped);
+    }
+}

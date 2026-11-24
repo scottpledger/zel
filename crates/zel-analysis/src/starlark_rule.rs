@@ -48,6 +48,14 @@ use zel_vfs::PathFragment;
 
 /// Resolves dependencies (and `config_setting`s) to analysed configured targets.
 pub trait DepResolver: Send + Sync {
+    /// Applies platform mappings to a newly created configuration.
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None

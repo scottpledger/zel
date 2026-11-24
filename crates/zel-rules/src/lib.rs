@@ -24,6 +24,7 @@ mod config;
 pub mod failure;
 mod legacy;
 mod native;
+pub mod platform_mapping;
 pub mod resolver;
 pub mod toolchain;
 
@@ -668,6 +669,7 @@ fn analyze_rule_inner(
                         rule.label.canonical_form()
                     )
                 })?;
+                cfg = resolver.map_platform_configuration(&cfg)?;
             }
         }
         let mut inputs = AnalysisInputs::new(resolver.clone());
