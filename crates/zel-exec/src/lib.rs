@@ -2919,10 +2919,15 @@ pub fn execute_action_with(
                         missing_sources.push(format!(
                             "ERROR: {loc}: {progress} failed: missing input file '{lbl}'"
                         ));
-                    } else if !opts.rewind_lost_inputs {
+                    } else {
+                        let detail = if opts.rewind_lost_inputs {
+                            "action rewinding is not yet available"
+                        } else {
+                            "action rewinding is disabled"
+                        };
                         return Ok(fail(
                             vec![format!(
-                                "ERROR: {loc}: {progress}: Unexpected lost inputs (pass --rewind_lost_inputs to enable recovery): {}",
+                                "ERROR: {loc}: {progress}: Unexpected lost inputs ({detail}): {}",
                                 input.exec_path.path_string()
                             )],
                             1,

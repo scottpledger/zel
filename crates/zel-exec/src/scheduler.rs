@@ -614,6 +614,68 @@ mod tests {
     }
 
     #[test]
+    fn missing_generated_input_never_runs_consumer() {
+        struct DeleteOutput {
+            path: std::path::PathBuf,
+        }
+        impl zel_events::ActionListener for DeleteOutput {
+            fn action_finished(
+                &self,
+                action: &zel_events::ActionInfo,
+                result: &zel_events::ActionResultInfo,
+            ) {
+                if result.success && action.outputs.iter().any(|o| o.ends_with("/producer")) {
+                    std::fs::remove_file(&self.path).unwrap();
+                }
+            }
+        }
+
+        for rewind in [false, true] {
+            let r = root(if rewind { "lost-on" } else { "lost-off" });
+            let intermediate = out("bazel-out/k8-fastbuild/bin/pkg/producer");
+            let producer = sh(
+                "echo input > bazel-out/k8-fastbuild/bin/pkg/producer",
+                vec![],
+                vec![intermediate.clone()],
+            );
+            let consumer = sh(
+                "echo ran > bazel-out/k8-fastbuild/bin/pkg/consumer",
+                vec![intermediate],
+                vec![out("bazel-out/k8-fastbuild/bin/pkg/consumer")],
+            );
+            let reporter = Reporter::new();
+            reporter.add_action_listener(std::sync::Arc::new(DeleteOutput {
+                path: std::path::Path::new(r.path_string())
+                    .join("bazel-out/k8-fastbuild/bin/pkg/producer"),
+            }));
+            let result = execute_actions(
+                &[&producer, &consumer],
+                1,
+                false,
+                &r,
+                &LocalFileSystem::default(),
+                &CompactPersistentActionCache::new(),
+                &reporter,
+                &ExecOptions {
+                    rewind_lost_inputs: rewind,
+                    ..Default::default()
+                },
+            );
+            let failure = result.actions[1]
+                .outcome
+                .as_ref()
+                .unwrap()
+                .failure
+                .as_ref()
+                .unwrap();
+            assert!(failure.messages[0].contains("Unexpected lost inputs"));
+            assert!(!std::path::Path::new(r.path_string())
+                .join("bazel-out/k8-fastbuild/bin/pkg/consumer")
+                .exists());
+        }
+    }
+
+    #[test]
     fn keep_going_transitive_failure_not_reported_as_cycle() {
         let r = root("kg-trans-fail");
         let a_out = out("bazel-out/k8-fastbuild/bin/smoke_bundle.tar");
