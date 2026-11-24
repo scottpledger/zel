@@ -571,6 +571,7 @@ impl BlazeRuntime {
         loader: &Arc<PackageLoader>,
     ) -> Result<AnalysisConfig, String> {
         let mut acfg = AnalysisConfig::new();
+        acfg.workspace_name = self.dirs.execroot_workspace_name();
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
         // `RegisteredToolchainsFunction`), then the module graph's `register_toolchains`.
@@ -2699,6 +2700,10 @@ pub(crate) fn skyframe_configured_target_function(
                 });
             let loader = PackageLoader::new(zel_packages::LoaderConfig::new(Arc::clone(&fs), repo));
             let mut acfg = AnalysisConfig::new();
+            acfg.workspace_name = zel_exec::layout::execroot_workspace_name(
+                std::path::Path::new(workspace_dir.path_string()),
+                zel_exec::layout::bzlmod_enabled(),
+            );
             if let Some(regs) = command_resolver.registrations() {
                 acfg.toolchain_patterns = regs.toolchains;
                 acfg.execution_platform_patterns = regs.execution_platforms;

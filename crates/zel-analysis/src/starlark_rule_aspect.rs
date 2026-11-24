@@ -551,16 +551,16 @@ fn apply_aspect_path(
         let mut make_vars = BTreeMap::new();
         make_vars.insert("COMPILATION_MODE".to_string(), cfg.compilation_mode.clone());
         make_vars.insert("BINDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-        make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-        make_vars.insert("TARGET_CPU".to_string(), cfg.cpu.clone());
+        make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/{}", cfg.mnemonic(), if cfg.has_separate_genfiles_directory() { "genfiles" } else { "bin" }));
+        make_vars.insert("TARGET_CPU".to_string(), ainputs.target_cpu.clone().unwrap_or_else(|| cfg.cpu.clone()));
         for (k, v) in &ainputs.extra_make_variables {
             make_vars.insert(k.clone(), v.clone());
         }
         let mut rule_make_vars = BTreeMap::new();
         rule_make_vars.insert("COMPILATION_MODE".to_string(), cfg.compilation_mode.clone());
         rule_make_vars.insert("BINDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-        rule_make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-        rule_make_vars.insert("TARGET_CPU".to_string(), cfg.cpu.clone());
+        rule_make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/{}", cfg.mnemonic(), if cfg.has_separate_genfiles_directory() { "genfiles" } else { "bin" }));
+        rule_make_vars.insert("TARGET_CPU".to_string(), base_inputs.target_cpu.clone().unwrap_or_else(|| cfg.cpu.clone()));
         for (k, v) in &base_inputs.extra_make_variables {
             rule_make_vars.insert(k.clone(), v.clone());
         }

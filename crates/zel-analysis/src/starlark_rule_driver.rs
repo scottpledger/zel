@@ -752,7 +752,7 @@ pub fn analyze_starlark_rule(
     };
     let pkg_dir = label.package_identifier().package_fragment().clone();
     let output_to_genfiles = spec.kwargs.get("output_to_genfiles").map(|v| v.is_truthy()).unwrap_or(false);
-    let out_root = if output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin };
+    let out_root = if output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin };
     let mut exec_groups: BTreeSet<String> = match spec.kwargs.get("exec_groups") {
         Some(Value::Dict(d)) => d.lock().unwrap().items().into_iter().filter_map(|(k, _)| k.as_str().map(str::to_string)).collect(),
         _ => BTreeSet::new(),
@@ -877,8 +877,8 @@ pub fn analyze_starlark_rule(
     let mut make_vars = BTreeMap::new();
     make_vars.insert("COMPILATION_MODE".to_string(), cfg.compilation_mode.clone());
     make_vars.insert("BINDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-    make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-    make_vars.insert("TARGET_CPU".to_string(), cfg.cpu.clone());
+    make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/{}", cfg.mnemonic(), if cfg.has_separate_genfiles_directory() { "genfiles" } else { "bin" }));
+    make_vars.insert("TARGET_CPU".to_string(), inputs.target_cpu.clone().unwrap_or_else(|| cfg.cpu.clone()));
     for (k, v) in &inputs.extra_make_variables {
         make_vars.insert(k.clone(), v.clone());
     }
@@ -1466,7 +1466,7 @@ fn finish_target(
         let exe = executable.clone().ok_or("executable must not be null")?;
         let manifest = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
-            if st.output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin },
+            if st.output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin },
             PathFragment::create(&format!("{}.runfiles_manifest", exe.root_relative_path)),
             label.clone(),
             st.inputs.sibling_repository_layout,
@@ -1496,7 +1496,7 @@ fn finish_target(
         let repo_mapping = st.repo_mapping_for(&default_runfiles);
         let rm_artifact = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
-            if st.output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin },
+            if st.output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin },
             PathFragment::create(&format!("{}.repo_mapping", exe.root_relative_path)),
             label.clone(),
             st.inputs.sibling_repository_layout,

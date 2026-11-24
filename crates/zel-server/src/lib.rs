@@ -2579,7 +2579,15 @@ impl BlazeRuntime {
             &test_units,
         );
         {
-            let genfiles = self.dirs.bazel_genfiles(cpu, &parsed.compilation_mode);
+            let genfiles = execroot.get_relative_str(&format!(
+                "bazel-out/{}/{}",
+                config.mnemonic(),
+                if config.has_separate_genfiles_directory() {
+                    "genfiles"
+                } else {
+                    "bin"
+                }
+            ));
             let prefix = parsed.get_str("symlink_prefix");
             let mode = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks")
                 .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
