@@ -754,6 +754,44 @@ fn delete_functions_rebuilds_dependents() {
 }
 
 #[test]
+fn delete_functions_dirties_transitive_dependents() {
+    const LEAF: SkyFunctionName = SkyFunctionName("DELETE_LEAF");
+    struct Chain(Arc<AtomicUsize>);
+    impl SkyFunction for Chain {
+        fn compute(
+            &self,
+            k: &SkyKey,
+            env: &mut Environment<'_>,
+        ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError> {
+            if k.function_name() == LEAF {
+                return Ok(Some(Arc::new(Num(self.0.load(Ordering::SeqCst) as i64))));
+            }
+            let dep = if name_of(k) == "top" {
+                key("middle")
+            } else {
+                SkyKey::Custom {
+                    function_name: LEAF,
+                    argument: "leaf".into(),
+                }
+            };
+            Ok(env
+                .get_value(&dep)
+                .map(|v| Arc::new(Num(num(Some(v)) + 1)) as Arc<dyn SkyValue>))
+        }
+    }
+    let value = Arc::new(AtomicUsize::new(1));
+    let mut e = InMemoryMemoizingEvaluator::new();
+    e.register_function(T, Arc::new(Chain(Arc::clone(&value))));
+    e.register_function(LEAF, Arc::new(Chain(Arc::clone(&value))));
+    assert_eq!(val(&e.evaluate(&[key("top")]), "top"), 3);
+    value.store(7, Ordering::SeqCst);
+    assert_eq!(e.delete_functions(&[LEAF]), 1);
+    assert!(!e.is_clean(&key("middle")));
+    assert!(!e.is_clean(&key("top")));
+    assert_eq!(val(&e.evaluate(&[key("top")]), "top"), 9);
+}
+
+#[test]
 fn cancellation_stops_evaluation() {
     struct Slow;
     impl SkyFunction for Slow {

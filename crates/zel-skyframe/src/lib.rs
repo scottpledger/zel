@@ -272,11 +272,13 @@ pub enum FileStateValue {
         size: u64,
         mtime_ms: u64,
         node_id: u64,
+        observed_ms: u64,
     },
     /// Special file (FIFO, socket, device) with size 0 and no digest (`SpecialFileStateValue`).
     SpecialFile {
         mtime_ms: u64,
         node_id: u64,
+        observed_ms: u64,
     },
     Directory,
     Symlink {
@@ -320,12 +322,15 @@ impl FileStateValue {
                 size,
                 mtime_ms,
                 node_id,
+                ..
             } => {
                 fp.add_u64(*size);
                 fp.add_u64(*mtime_ms);
                 fp.add_u64(*node_id);
             }
-            Self::SpecialFile { mtime_ms, node_id } => {
+            Self::SpecialFile {
+                mtime_ms, node_id, ..
+            } => {
                 fp.add_u64(0);
                 fp.add_u64(*mtime_ms);
                 fp.add_u64(*node_id);
@@ -375,11 +380,13 @@ impl FileStateValue {
                     size: s1,
                     mtime_ms: m1,
                     node_id: n1,
+                    ..
                 },
                 Self::RegularFileProxy {
                     size: s2,
                     mtime_ms: m2,
                     node_id: n2,
+                    ..
                 },
             ) => {
                 if s1 == s2 && m1 == m2 && n1 == n2 {
@@ -392,10 +399,12 @@ impl FileStateValue {
                 Self::SpecialFile {
                     mtime_ms: m1,
                     node_id: n1,
+                    ..
                 },
                 Self::SpecialFile {
                     mtime_ms: m2,
                     node_id: n2,
+                    ..
                 },
             ) => {
                 if m1 == m2 && n1 == n2 {
@@ -428,6 +437,10 @@ impl SkyValue for FileStateValue {
                     ..
                 }),
             ) => s1 == s2 && d1 == d2,
+            (a @ Self::RegularFileProxy { .. }, Some(b @ Self::RegularFileProxy { .. }))
+            | (a @ Self::SpecialFile { .. }, Some(b @ Self::SpecialFile { .. })) => {
+                a.compare_contents(b) == FileContentsComparison::Same
+            }
             (a, Some(b)) => a == b,
             _ => false,
         }
@@ -748,25 +761,33 @@ impl FileStateFunction {
                     Ok(FileStateValue::SpecialFile {
                         mtime_ms: st.last_modified_time_ms,
                         node_id: st.node_id,
+                        observed_ms,
                     })
                 } else {
                     // A cached digest is trusted only if the file's mtime is meaningful (non-zero)
                     // and was not racy when the digest was computed.
+                    let racy = st.last_modified_time_ms == 0
+                        || observed_ms.saturating_sub(st.last_modified_time_ms)
+                            < diff::RACY_WINDOW_MS;
+                    if racy {
+                        self.digests.lock().unwrap().remove(full_path);
+                    }
                     let cached = self
                         .digests
                         .lock()
                         .unwrap()
                         .get(full_path)
                         .filter(|(sz, mt, _)| {
-                            *sz == st.size && *mt == st.last_modified_time_ms && *mt != 0
+                            *sz == st.size
+                                && *mt == st.last_modified_time_ms
+                                && *mt != 0
+                                && observed_ms.saturating_sub(*mt) >= diff::RACY_WINDOW_MS
                         })
                         .map(|(_, _, d)| d.clone());
                     let digest = match cached {
                         Some(d) => d,
                         None => match self.fs.get_digest(full_path) {
                             Ok(d) => {
-                                let racy = observed_ms.saturating_sub(st.last_modified_time_ms)
-                                    < diff::RACY_WINDOW_MS;
                                 if !racy {
                                     self.digests.lock().unwrap().insert(
                                         full_path.clone(),
@@ -780,6 +801,7 @@ impl FileStateFunction {
                                     size: st.size,
                                     mtime_ms: st.last_modified_time_ms,
                                     node_id: st.node_id,
+                                    observed_ms,
                                 });
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -1085,6 +1107,8 @@ pub struct PackageLookupFunction {
     pub workspace_root: PathFragment,
     /// Resolver of external repositories (per runtime; see [`zel_packages::lookup::RepoResolverSlot`]).
     pub repo_resolver: zel_packages::lookup::RepoResolverSlot,
+    pub fs: Arc<dyn FileSystem>,
+    pub deleted_packages: Arc<std::sync::RwLock<std::collections::BTreeSet<PackageIdentifier>>>,
 }
 
 impl SkyFunction for PackageLookupFunction {
@@ -1156,6 +1180,43 @@ impl SkyFunction for PackageLookupFunction {
                 }
             }
         };
+
+        if self.deleted_packages.read().unwrap().contains(pkg_id) {
+            return Ok(Some(Arc::new(PackageLookupValue::deleted(Some(
+                "Package is considered deleted due to --deleted_packages".to_string(),
+            )))));
+        }
+
+        for name in [".bazelignore", "REPO.bazel"] {
+            let path = RootedPath::to_rooted_path(repo_root.clone(), PathFragment::create(name))
+                .map_err(SkyFunctionError::persistent)?;
+            if resolve_file_state(env, &path)?.is_none() {
+                return Ok(None);
+            }
+        }
+        let ignore_path = repo_root.get_relative_str(".bazelignore");
+        let prefixes = match self.fs.read_file(&ignore_path) {
+            Ok(bytes) => zel_packages::lookup::parse_bazelignore(&String::from_utf8_lossy(&bytes))
+                .map_err(|e| {
+                    SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
+                })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(SkyFunctionError::transient(format!(
+                    "Error reading .bazelignore: {e}"
+                )))
+            }
+        };
+        let ignored = zel_packages::lookup::IgnoredSubdirectories {
+            prefixes,
+            patterns: zel_packages::loader::parse_repo_file_checked(self.fs.as_ref(), &repo_root)
+                .map_err(SkyFunctionError::persistent)?
+                .map(|r| r.ignored_directories)
+                .unwrap_or_default(),
+        };
+        if let Some(reason) = ignored.ignored_reason(pkg_frag) {
+            return Ok(Some(Arc::new(PackageLookupValue::deleted(Some(reason)))));
+        }
 
         // Probe BUILD.bazel first, then BUILD only if BUILD.bazel is not a file (so changes
         // to BUILD do not invalidate lookup when BUILD.bazel already exists).
@@ -1279,9 +1340,9 @@ impl SkyFunction for PackageFunction {
                         }),
                     ));
                 }
-                PackageLookupReason::Deleted => {
+                PackageLookupReason::Deleted => lookup.error_message.clone().unwrap_or_else(|| {
                     "Package is considered deleted due to --deleted_packages".to_string()
-                }
+                }),
                 _ => lookup
                     .error_message
                     .clone()
