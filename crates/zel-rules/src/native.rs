@@ -843,7 +843,25 @@ fn singleton(arts: &[Artifact], var: &str, what: &str) -> Result<String, String>
 pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let label = &n.rule.label;
     let out_labels = n.labels("outs")?;
-    let outs: Vec<Artifact> = out_labels.iter().map(|l| n.out_artifact(l)).collect();
+    let out_root = if n.boolean("output_to_bindir")? {
+        ArtifactRoot::Bin
+    } else {
+        n.cfg.genfiles_root()
+    };
+    let outs: Vec<Artifact> = out_labels
+        .iter()
+        .map(|l| {
+            Artifact::derived_in_root_with_layout(
+                &n.cfg.mnemonic(),
+                out_root,
+                l.package_identifier()
+                    .package_fragment()
+                    .get_relative_str(l.name()),
+                label.clone(),
+                n.sibling_layout(),
+            )
+        })
+        .collect();
     if outs.is_empty() {
         return Err(n.attr_err("outs", "Genrules without outputs don't make sense"));
     }
@@ -1077,7 +1095,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         &label_map,
         label,
         LocationMode::Exec,
-        "_main",
+        n.acfg.workspace_name(),
         Some(&repo_mapping),
     )
     .map_err(|e| n.attr_err(cmd_attr, &e))?;
@@ -1085,20 +1103,36 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     // 2. Make variables.
     let sibling_layout = n.sibling_layout();
     let bin_dir = format!("bazel-out/{}/bin", n.cfg.mnemonic());
+    let genfiles_dir = format!(
+        "bazel-out/{}/{}",
+        n.cfg.mnemonic(),
+        if n.cfg.has_separate_genfiles_directory() {
+            "genfiles"
+        } else {
+            "bin"
+        }
+    );
+    let target_cpu = crate::toolchain::target_cpu(n.cfg, n.resolver, n.acfg)?;
+    let output_dir = if n.boolean("output_to_bindir")? {
+        &bin_dir
+    } else {
+        &genfiles_dir
+    };
     let pkg = label.package_identifier().package_fragment().clone();
     // Targets of external repositories output below `<bin>/external/<repo>/` unless
     // `--experimental_sibling_repository_layout` places them under `bazel-out/<repo>/<cfg>/bin/`.
     let repo_bin_dir = if sibling_layout {
-        Artifact::bin_dir_for_repo(
+        Artifact::output_dir_for_repo(
             &n.cfg.mnemonic(),
             label.package_identifier().repository(),
             true,
+            out_root,
         )
     } else if label.package_identifier().repository().is_main() {
-        bin_dir.clone()
+        output_dir.clone()
     } else {
         format!(
-            "{bin_dir}/external/{}",
+            "{output_dir}/external/{}",
             label.package_identifier().repository().name()
         )
     };
@@ -1166,15 +1200,22 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 .cloned()
                 .or_else(|| tc_make_vars.get(other).cloned())
                 .or_else(|| match other {
-                    "BINDIR" | "GENDIR" => Some(norm_make_path(bin_dir.clone())),
+                    "BINDIR" => Some(norm_make_path(bin_dir.clone())),
+                    "GENDIR" => Some(norm_make_path(genfiles_dir.clone())),
                     "COMPILATION_MODE" => Some(n.cfg.compilation_mode.clone()),
-                    "TARGET_CPU" => Some(n.cfg.cpu.clone()),
+                    "TARGET_CPU" => Some(target_cpu.clone()),
                     _ => None,
                 }),
         }
     };
     let expanded_cmd =
         expand_make_variables(&located, &lookup).map_err(|e| n.attr_err(cmd_attr, &e))?;
+    let expanded_cmd = if n.boolean("heuristic_label_expansion")? {
+        zel_analysis::location::expand_labels_heuristically(&expanded_cmd, &label_map, label)
+            .map_err(|e| n.attr_err(cmd_attr, &e))?
+    } else {
+        expanded_cmd
+    };
     if let Some(e) = singleton_err.into_inner() {
         return Err(n.attr_err(cmd_attr, &e));
     }
@@ -1421,14 +1462,49 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         artifacts: outs.clone(),
         ..Default::default()
     };
-    finish(
+    let mut ct = finish(
         n,
         outs,
         Runfiles::default(),
         data_rf,
         executable,
         extra_actions,
-    )
+    )?;
+    let include = n.cfg.bool_option("collect_code_coverage", false)
+        && zel_analysis::starlark_rule::should_include_local_sources(n.cfg, label, false);
+    let include_generated = n.cfg.bool_option(
+        "experimental_collect_code_coverage_for_generated_files",
+        false,
+    );
+    let files = if include {
+        resolved_srcs
+            .into_iter()
+            .filter(|f| f.is_source || include_generated)
+            .collect()
+    } else {
+        Vec::new()
+    };
+    ct.instrumented_files = Some(zel_analysis::InstrumentedFiles {
+        instrumented_files: files,
+        ..Default::default()
+    });
+    let info = ct.instrumented_files.as_ref().unwrap();
+    ct.providers.insert(
+        "InstrumentedFilesInfo".into(),
+        provider_instance(
+            "InstrumentedFilesInfo",
+            vec![
+                ("instrumented_files", files_depset(&info.instrumented_files)),
+                ("metadata_files", files_depset(&info.metadata_files)),
+                ("coverage_support_files", files_depset(&info.support_files)),
+                (
+                    "coverage_environment",
+                    zel_analysis::starlark_rule::mk_dict(vec![]),
+                ),
+            ],
+        ),
+    );
+    Ok(ct)
 }
 
 // ---------------------------------------------------------------------------------- starlark_doc_extract

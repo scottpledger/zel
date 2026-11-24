@@ -134,6 +134,284 @@ impl Ws {
 }
 
 #[test]
+fn issue84_action_conflicts_keep_going_only_builds_unaffected_roots() {
+    for keep in [true, false] {
+        let w = make_ws(if keep {
+            "conflict-keep"
+        } else {
+            "conflict-stop"
+        });
+        w.write(
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.path)
+    ctx.actions.write(out, ctx.label.name)
+    return [DefaultInfo(files = depset([out]))]
+conflict = rule(implementation = _impl, attrs = {"path": attr.string(), "dep": attr.label()})
+"#,
+        );
+        w.write(
+            "BUILD",
+            r#"
+load(":defs.bzl", "conflict")
+conflict(name = "a", path = "shared")
+conflict(name = "b", path = "shared")
+conflict(name = "c", path = "tree")
+conflict(name = "d", path = "tree/child")
+conflict(name = "dependent", path = "dependent.txt", dep = ":a")
+conflict(name = "healthy", path = "healthy.txt")
+"#,
+        );
+        let flag = if keep {
+            "--keep_going"
+        } else {
+            "--nokeep_going"
+        };
+        let res = w.run(&["build", flag, "//:all"]);
+        assert_eq!(res.code, 1, "{}", res.err);
+        assert!(res.err.contains("conflicting actions"), "{}", res.err);
+        assert!(res.err.contains("is a prefix of the other"), "{}", res.err);
+        if keep {
+            assert!(w.ws.join("bazel-bin/healthy.txt").exists());
+            let winner = std::fs::read_to_string(w.ws.join("bazel-bin/shared")).unwrap();
+            let dependent = w.ws.join("bazel-bin/dependent.txt").exists();
+            assert_eq!(dependent, winner == "a");
+            let succeeded = if dependent { 3 } else { 2 };
+            assert!(
+                res.err.contains(&format!(
+                    "Build succeeded for only {succeeded} of 6 top-level targets"
+                )),
+                "{}",
+                res.err
+            );
+            assert!(res.err.contains("INFO: Found 6 targets..."), "{}", res.err);
+            assert!(!w.ws.join("bazel-bin/tree").exists());
+        } else {
+            assert!(!w.ws.join("bazel-bin/healthy.txt").exists());
+        }
+    }
+}
+
+#[test]
+fn issue84_found_count_excludes_roots_that_failed_analysis() {
+    let w = make_ws("analysis-failure-count");
+    w.write(
+        "defs.bzl",
+        r#"
+def _bad(ctx):
+    fail("intentional analysis failure")
+def _good(ctx):
+    out = ctx.actions.declare_file("healthy.txt")
+    ctx.actions.write(out, "ok")
+    return [DefaultInfo(files = depset([out]))]
+bad = rule(implementation = _bad)
+good = rule(implementation = _good)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'bad', 'good')\nbad(name = 'broken')\ngood(name = 'healthy')\n",
+    );
+    let res = w.run(&["build", "--keep_going", "//:broken", "//:healthy"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 1 of 2 top-level targets"),
+        "{}",
+        res.err
+    );
+    assert!(res.err.contains("INFO: Found 1 target..."), "{}", res.err);
+    assert!(w.ws.join("bazel-bin/healthy.txt").exists());
+}
+
+#[test]
+fn issue84_aspect_conflicts_skip_only_affected_roots() {
+    let w = make_ws("aspect-conflicts");
+    w.write(
+        "defs.bzl",
+        r#"
+def _rule_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.label.name)
+    return [DefaultInfo(files = depset([out]))]
+item = rule(implementation = _rule_impl)
+
+def _aspect_impl(target, ctx):
+    if target.label.name == "healthy":
+        return []
+    out = ctx.actions.declare_file("aspect-shared")
+    ctx.actions.write(out, target.label.name)
+    return [OutputGroupInfo(aspect_out = depset([out]))]
+my_aspect = aspect(implementation = _aspect_impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'item')\nexports_files(['defs.bzl'])\nitem(name = 'a')\nitem(name = 'b')\nitem(name = 'healthy')\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--keep_going",
+        "--aspects=//:defs.bzl%my_aspect",
+        "--output_groups=+aspect_out",
+        "//:a",
+        "//:b",
+        "//:healthy",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(res.err.contains("conflicting actions"), "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 2 of 3 top-level targets"),
+        "{}",
+        res.err
+    );
+    assert!(w.ws.join("bazel-bin/healthy.txt").exists());
+    assert_ne!(
+        w.ws.join("bazel-bin/a.txt").exists(),
+        w.ws.join("bazel-bin/b.txt").exists()
+    );
+}
+
+#[test]
+fn issue84_counts_analysis_and_execution_failures_together() {
+    let w = make_ws("conflict-and-exec-failure");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("shared")
+    ctx.actions.write(out, ctx.label.name)
+    return [DefaultInfo(files = depset([out]))]
+item = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "item")
+item(name = "a")
+item(name = "b")
+genrule(name = "bad", outs = ["bad.txt"], cmd = "exit 1")
+genrule(name = "good", outs = ["good.txt"], cmd = "echo good > $@")
+"#,
+    );
+    let res = w.run(&["build", "--keep_going", "//..."]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 2 of 4 top-level targets"),
+        "{}",
+        res.err
+    );
+    assert!(w.ws.join("bazel-bin/good.txt").exists());
+    assert!(w.ws.join("bazel-bin/shared").exists());
+    assert!(!w.ws.join("bazel-bin/bad.txt").exists());
+}
+
+#[test]
+fn issue84_output_groups_select_only_requested_hidden_and_test_outputs() {
+    let cases: &[(&str, &[&str], &[&str])] = &[
+        ("implicit", &[], &["default", "hidden"]),
+        (
+            "remove-hidden",
+            &["--output_groups=-_hidden_top_level_INTERNAL_"],
+            &["default"],
+        ),
+        (
+            "add-custom",
+            &["--output_groups=+_hidden_custom"],
+            &["default", "hidden", "custom"],
+        ),
+        (
+            "remove-custom",
+            &["--output_groups=+_hidden_custom,-_hidden_custom"],
+            &["default", "hidden"],
+        ),
+        ("remove-replacement", &["--output_groups=other,-other"], &[]),
+        ("replace", &["--output_groups=other"], &["other"]),
+        ("remove-default", &["--output_groups=-default"], &["hidden"]),
+        (
+            "explicit-hidden",
+            &["--output_groups=_hidden_custom"],
+            &["custom"],
+        ),
+    ];
+    for (name, flags, expected) in cases {
+        let w = make_ws(name);
+        w.write(
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    default = ctx.actions.declare_file("default")
+    hidden = ctx.actions.declare_file("hidden")
+    custom = ctx.actions.declare_file("custom")
+    other = ctx.actions.declare_file("other")
+    for f in [default, hidden, custom, other]:
+        ctx.actions.write(f, f.basename)
+    return [DefaultInfo(files = depset([default])), OutputGroupInfo(
+        _hidden_top_level_INTERNAL_ = depset([hidden]),
+        _hidden_custom = depset([custom]),
+        other = depset([other]),
+    )]
+outputs = rule(implementation = _impl)
+"#,
+        );
+        w.write(
+            "BUILD",
+            "load(':defs.bzl', 'outputs')\noutputs(name = 't')\n",
+        );
+        let mut args = vec!["build"];
+        args.extend_from_slice(flags);
+        args.push("//:t");
+        let res = w.run(&args);
+        assert_eq!(res.code, 0, "{}: {}", name, res.err);
+        for file in ["default", "hidden", "custom", "other"] {
+            assert_eq!(
+                w.ws.join("bazel-bin").join(file).exists(),
+                expected.contains(&file),
+                "{name}: {file}: {}",
+                res.err
+            );
+        }
+    }
+    for (command, groups, built) in [
+        ("build", "-default", true),
+        ("build", "-default,-_hidden_top_level_INTERNAL_", false),
+        ("build", "other", false),
+        ("test", "-default,-_hidden_top_level_INTERNAL_", true),
+        ("coverage", "-default,-_hidden_top_level_INTERNAL_", true),
+    ] {
+        let w = make_ws(&format!("test-group-{command}-{groups}"));
+        w.write(
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    executable = ctx.actions.declare_file(ctx.label.name + ".sh")
+    data = ctx.actions.declare_file(ctx.label.name + ".data")
+    extra = ctx.actions.declare_file(ctx.label.name + ".extra")
+    ctx.actions.write(data, "runfiles")
+    ctx.actions.write(extra, "default")
+    ctx.actions.write(executable, "#!/bin/sh\ntest -f \"$TEST_SRCDIR/$TEST_WORKSPACE/t.data\"\n", is_executable = True)
+    return [DefaultInfo(executable = executable, files = depset([extra]), runfiles = ctx.runfiles(files = [data]))]
+my_test = rule(implementation = _impl, test = True)
+"##,
+        );
+        w.write(
+            "BUILD",
+            "load(':defs.bzl', 'my_test')\nmy_test(name = 't')\n",
+        );
+        let flag = format!("--output_groups={groups}");
+        let res = w.run(&[command, &flag, "//:t"]);
+        assert_eq!(res.code, 0, "{}", res.err);
+        assert_eq!(w.ws.join("bazel-bin/t.sh").exists(), built, "{}", res.err);
+        assert_eq!(w.ws.join("bazel-bin/t.data").exists(), built, "{}", res.err);
+        assert!(!w.ws.join("bazel-bin/t.extra").exists(), "{}", res.err);
+    }
+}
+
+#[test]
 fn test_build_empty_target_warning() {
     let w = make_ws("empty-target");
     let res = w.run(&["build"]);

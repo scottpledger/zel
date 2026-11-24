@@ -421,7 +421,7 @@ fn instrumentation_filter_includes(cfg: &BuildConfigurationKey, label: &Label) -
 }
 
 /// `InstrumentedFilesCollector.shouldIncludeLocalSources`.
-fn should_include_local_sources(cfg: &BuildConfigurationKey, label: &Label, is_test: bool) -> bool {
+pub fn should_include_local_sources(cfg: &BuildConfigurationKey, label: &Label, is_test: bool) -> bool {
     (cfg.bool_option("instrument_test_targets", false) || !is_test)
         && instrumentation_filter_includes(cfg, label)
 }

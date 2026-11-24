@@ -430,6 +430,7 @@ pub fn native_rule_classes() -> BTreeMap<String, Arc<RuleClass>> {
             .attr(a("message", AttrType::String).nonconfigurable())
             .attr(a("output_licenses", sl()).nonconfigurable())
             .attr(a("output_to_bindir", AttrType::Bool).nonconfigurable())
+            .attr(a("heuristic_label_expansion", AttrType::Bool))
             .attr(a("stamp", AttrType::Bool).nonconfigurable())
             .attr({
                 let mut tc = Attribute::new("toolchains", ll()).nonconfigurable();
