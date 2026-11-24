@@ -900,14 +900,14 @@ pub(crate) fn extra_action_like(n: &Nctx) -> Result<ConfiguredTarget, String> {
             .map_err(|e| n.attr_err("cmd", &e))?;
             let mut execution_requirements = BTreeMap::new();
             zel_analysis::action::propagate_rule_tags(n.rule, &mut execution_requirements);
-            ct.extra_action_spec = Some(zel_analysis::ExtraActionSpec {
+            ct.extra_action_spec = Some(Box::new(zel_analysis::ExtraActionSpec {
                 label: label.clone(),
                 command,
                 output_templates: n.strings("out_templates")?,
                 inputs: dedup(inputs),
                 requires_action_output: n.boolean("requires_action_output")?,
                 execution_requirements,
-            });
+            }));
         }
         "action_listener" => {
             let mut specs = Vec::new();
@@ -918,7 +918,7 @@ pub(crate) fn extra_action_like(n: &Nctx) -> Result<ConfiguredTarget, String> {
                         &format!("target {} is not an extra_action rule", dep.label),
                     )
                 })?;
-                specs.push(spec.clone());
+                specs.push((**spec).clone());
             }
             for mnemonic in n.strings("mnemonics")? {
                 ct.extra_action_map.insert(mnemonic, specs.clone());

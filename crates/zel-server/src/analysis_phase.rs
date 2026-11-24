@@ -1746,10 +1746,11 @@ fn collect_extra_actions(
                 }
                 pending.extend(resolver.direct_deps(&label, &cfg));
             }
-            copy.extra_action_artifacts = Some(zel_analysis::ExtraActionArtifactsProvider {
-                direct: own,
-                transitive,
-            });
+            copy.extra_action_artifacts =
+                Some(Box::new(zel_analysis::ExtraActionArtifactsProvider {
+                    direct: own,
+                    transitive,
+                }));
             Arc::new(copy)
         };
         *reachable = reachable.iter().map(&with_artifacts).collect();

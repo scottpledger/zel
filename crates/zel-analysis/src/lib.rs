@@ -2053,9 +2053,9 @@ pub struct ConfiguredTarget {
     pub rule_class: String,
     pub default_info: DefaultInfo,
     pub output_groups: OutputGroupInfo,
-    pub extra_action_spec: Option<ExtraActionSpec>,
+    pub extra_action_spec: Option<Box<ExtraActionSpec>>,
     pub extra_action_map: BTreeMap<String, Vec<ExtraActionSpec>>,
-    pub extra_action_artifacts: Option<ExtraActionArtifactsProvider>,
+    pub extra_action_artifacts: Option<Box<ExtraActionArtifactsProvider>>,
     /// Flat actions for the current executor (see [`Action::lower`]).
     pub actions: Vec<ActionAnalysisMetadata>,
     pub is_test: bool,
