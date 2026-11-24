@@ -12,6 +12,7 @@ fn validate_aspect_allowed_value(attr: &Attribute, v: &AttrValue) -> Result<(), 
     let rendered = match v {
         AttrValue::Str(s) => s.clone(),
         AttrValue::Int(n) => n.to_string(),
+        AttrValue::BigInt(n) => n.to_string(),
         AttrValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
         _ => return Ok(()),
     };
@@ -40,12 +41,24 @@ fn aspect_param_value(attr: &Attribute, raw: &str) -> Result<AttrValue, String> 
     };
     let v = match attr.ty {
         AttrType::String => AttrValue::Str(raw.to_string()),
-        AttrType::Int => AttrValue::Int(raw.parse::<i64>().map_err(|_| bad())?),
-        AttrType::Bool => AttrValue::Bool(match raw {
-            "true" | "True" | "1" => true,
-            "false" | "False" | "0" => false,
-            _ => return Err(bad()),
-        }),
+        AttrType::Int => {
+            let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+            if digits.len() > 1
+                && digits.starts_with('0')
+                && !matches!(digits.as_bytes()[1], b'x' | b'X' | b'o' | b'O' | b'b' | b'B')
+            {
+                return Err(bad());
+            }
+            if raw.trim() != raw || raw.contains('_') {
+                return Err(bad());
+            }
+            let n = BigInt::from_str_auto(raw).map_err(|_| bad())?;
+            match n.to_i64() {
+                Some(i) => AttrValue::Int(i),
+                None => AttrValue::BigInt(n),
+            }
+        }
+        AttrType::Bool => AttrValue::Bool(parse_bazel_bool(raw).ok_or_else(bad)?),
         _ => return Err(bad()),
     };
     validate_aspect_allowed_value(attr, &v)?;
@@ -198,6 +211,39 @@ fn eval_dynamic_attr_aspects(
     Ok(Some(out))
 }
 
+fn aspect_toolchain_types(
+    def: &zel_packages::aspect::AspectDef,
+    prop_ctx: &Value,
+    inputs: &AnalysisInputs,
+) -> Result<Vec<String>, String> {
+    let values = if let Some(func) = &def.toolchains_aspects_fn {
+        let mut ctx = EvalContext::default();
+        ctx.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
+        ctx.thread.semantics.experimental_sibling_repository_layout = inputs.sibling_repository_layout;
+        let result = ctx.call_value(func.clone(), vec![prop_ctx.clone()], BTreeMap::new())
+            .map_err(|e| e.0)?;
+        sequence(&result).ok_or_else(|| format!(
+            "toolchains_aspects function must return a list of labels, got {}",
+            type_name(&result)
+        ))?
+    } else {
+        def.toolchains_aspects.clone()
+    };
+    let owner = Label::parse_canonical(&def.defined_in.lock().unwrap()).map_err(|e| e.to_string())?;
+    let loader = inputs.resolver.package_loader();
+    let mapping = loader.as_ref()
+        .map(|loader| loader.config().lookup.resolver.mapping(owner.package_identifier().repository()))
+        .unwrap_or_else(zel_cmdline::RepositoryMapping::always_fallback);
+    values.iter().map(|value| {
+        match value {
+            Value::Label(label) => Ok(label.canonical_form()),
+            Value::String(raw) => Label::parse_with_package_context(raw, owner.package_identifier(), &mapping)
+                .map(|label| label.canonical_form()).map_err(|e| e.to_string()),
+            other => Err(format!("toolchains_aspects elements must be labels or strings, got {}", type_name(other))),
+        }
+    }).collect()
+}
+
 /// `AspectResolutionHelpers.collectPropagatingAspects`: walks `aspects_path` backwards
 /// (top-down), skipping aspects that own `attr_name`, keeping aspects whose `attr_aspects` match
 /// OR that are required by an already-selected aspect, then reverses back to path order.
@@ -213,13 +259,21 @@ fn collect_propagating_aspects(
             continue;
         }
         let attrs_list = dynamic_attrs.get(&def.id).unwrap_or(&def.attr_aspects);
-        let matches_attr = attrs_list.iter().any(|a| a == "*" || a == attr_name);
+        let matches_attr = attrs_list.iter().any(|a| aspect_attr_matches(a, attr_name));
         if matches_attr || is_aspect_required_by_any(def.id, &selected) {
             selected.push((v.clone(), def.clone()));
         }
     }
     selected.reverse();
     selected
+}
+
+fn aspect_attr_matches(aspect_attr: &str, attr_name: &str) -> bool {
+    aspect_attr == "*"
+        || aspect_attr == attr_name
+        || aspect_attr.strip_prefix('_').is_some_and(|suffix| {
+            attr_name.strip_prefix(['$', ':']) == Some(suffix)
+        })
 }
 
 /// Applies the aspect `aspect_v` (and, recursively along `attr_aspects`, to the dependencies of
@@ -255,7 +309,46 @@ fn apply_aspect_path(
     }
     let resolver = inputs.resolver.clone();
     let Some(rule) = resolver.rule_instance(base_ct.actual_target_label())? else {
-        // Files / package groups: aspects only apply to rule targets.
+        if let Some(label) = resolver.generating_rule(base_ct.actual_target_label())? {
+            let mut selected = Vec::new();
+            for (v, def) in path.iter().rev() {
+                if def.apply_to_generating_rules || is_aspect_required_by_any(def.id, &selected) {
+                    selected.push((v.clone(), def.clone()));
+                }
+            }
+            selected.reverse();
+            if !selected.is_empty() {
+                let gen = resolver.configured_target(&label, &base_ct.configuration)?;
+                let decorated = apply_aspect_path(inputs, gen.clone(), &selected, params)?;
+                let mut out = (*base_ct).clone();
+                for (key, value) in &decorated.providers {
+                    if gen.providers.get(key) == Some(value) {
+                        continue;
+                    }
+                    if key == "OutputGroupInfo" {
+                        let fields = decorated.output_groups.groups.iter().filter_map(|(name, files)| {
+                            let original = gen.output_groups.groups.get(name);
+                            let added: Vec<_> = files.iter().filter(|file| {
+                                !original.is_some_and(|existing| existing.contains(file))
+                            }).cloned().collect();
+                            (!added.is_empty()).then(|| (name.clone(), files_depset(&added)))
+                        }).collect();
+                        merge_output_groups(&mut out, &Value::ProviderInstance {
+                            provider_name: "OutputGroupInfo".into(),
+                            fields,
+                        })?;
+                    } else if key == "InstrumentedFilesInfo" {
+                        merge_instrumented_files(&mut out, value)?;
+                    } else if out.providers.insert(key.clone(), value.clone()).is_some() {
+                        return Err(format!("Provider '{key}' provided by the aspect is already provided by the output file"));
+                    }
+                }
+                out.actions.extend_from_slice(&decorated.actions[gen.actions.len()..]);
+                out.typed_actions.extend_from_slice(&decorated.typed_actions[gen.typed_actions.len()..]);
+                out.aspect_name = decorated.aspect_name.clone();
+                return Ok(Arc::new(out));
+            }
+        }
         return Ok(base_ct);
     };
     let Some(rc) = rule.extra.rule_class.clone() else {
@@ -390,15 +483,17 @@ fn apply_aspect_path(
             !a.name.starts_with('_')
                 || applied_so_far.iter().any(|(_, d)| {
                     let list = dynamic_attrs_map.get(&d.id).unwrap_or(&d.attr_aspects);
-                    list.iter().any(|x| x == "*" || x == &a.name)
+                    list.iter().any(|x| aspect_attr_matches(x, &a.name))
                 })
         };
         let build_aspect_exec_inputs =
             |asp_def: &zel_packages::aspect::AspectDef| -> Result<(AnalysisInputs, BTreeSet<String>), String> {
                 let mut ai = inputs.clone();
                 ai.toolchains = BTreeMap::new();
+                ai.toolchain_targets = BTreeMap::new();
                 ai.extra_make_variables = BTreeMap::new();
                 ai.exec_group_toolchains = BTreeMap::new();
+                ai.exec_group_toolchain_targets = BTreeMap::new();
                 ai.exec_group_platforms = BTreeMap::new();
                 let mut groups: BTreeSet<String> = match &asp_def.exec_groups {
                     Some(Value::Dict(d)) => d
@@ -416,9 +511,11 @@ fn apply_aspect_path(
                 {
                     ai.exec_platform = res.exec_platform;
                     ai.toolchains = res.toolchains;
+                    ai.toolchain_targets = res.toolchain_targets;
                     ai.extra_make_variables = res.extra_make_variables;
                     ai.exec_group_platforms = res.exec_group_platforms;
                     ai.exec_group_toolchains = res.exec_group_toolchains;
+                    ai.exec_group_toolchain_targets = res.exec_group_toolchain_targets;
                     ai.has_exec_groups_context = true;
                     groups.extend(ai.exec_group_platforms.keys().cloned());
                     groups.extend(ai.exec_group_toolchains.keys().cloned());
@@ -430,14 +527,45 @@ fn apply_aspect_path(
 
         let mut base_inputs = inputs.clone();
         base_inputs.toolchains = current_ct.toolchains.clone();
+        base_inputs.toolchain_targets = current_ct.toolchain_targets.clone();
         base_inputs.extra_make_variables = current_ct.extra_make_variables.clone();
         base_inputs.exec_group_toolchains = current_ct.exec_group_toolchains.clone();
+        base_inputs.exec_group_toolchain_targets = current_ct.exec_group_toolchain_targets.clone();
         base_inputs.exec_group_platforms = current_ct.exec_group_platforms.clone();
         if current_ct.exec_platform.is_some() {
             base_inputs.exec_platform = current_ct.exec_platform.clone();
             base_inputs.has_exec_groups_context = true;
         } else {
             base_inputs.has_exec_groups_context = false;
+        }
+
+        let mut toolchain_types = std::collections::HashMap::new();
+        for (_, aspect_def) in applied_so_far {
+            let ctx = build_propagation_ctx(aspect_def, &rule, &rc, current_ct.actual_target_label(), params);
+            toolchain_types.insert(aspect_def.id, aspect_toolchain_types(aspect_def, &ctx, inputs).map_err(wrap)?);
+        }
+        let propagate_toolchains = |targets: &BTreeMap<String, Arc<ConfiguredTarget>>|
+            -> Result<BTreeMap<String, Value>, String> {
+            let mut out = BTreeMap::new();
+            for (ty, target) in targets {
+                let mut selected = Vec::new();
+                for (value, aspect_def) in applied_so_far.iter().rev() {
+                    if toolchain_types[&aspect_def.id].contains(ty)
+                        || is_aspect_required_by_any(aspect_def.id, &selected)
+                    {
+                        selected.push((value.clone(), aspect_def.clone()));
+                    }
+                }
+                selected.reverse();
+                let decorated = apply_aspect_path(inputs, target.clone(), &selected, params)?;
+                out.insert(ty.clone(), target_value(decorated));
+            }
+            Ok(out)
+        };
+        let base_aspect_toolchains = propagate_toolchains(&base_inputs.toolchain_targets).map_err(wrap)?;
+        let mut base_aspect_group_toolchains = BTreeMap::new();
+        for (group, targets) in &base_inputs.exec_group_toolchain_targets {
+            base_aspect_group_toolchains.insert(group.clone(), propagate_toolchains(targets).map_err(wrap)?);
         }
 
         let mut seen_rule_attrs: BTreeSet<String> = rc.attrs.keys().cloned().collect();
@@ -637,9 +765,9 @@ fn apply_aspect_path(
             aspect_ids,
             aspect_fragments: def.fragments.clone(),
             aspect_toolchains_declared: def.toolchains.clone(),
-            base_toolchains: base_inputs.toolchains.clone(),
+            base_toolchains: base_aspect_toolchains,
             base_exec_groups,
-            base_exec_group_toolchains: base_inputs.exec_group_toolchains.clone(),
+            base_exec_group_toolchains: base_aspect_group_toolchains,
             base_exec_group_platforms: base_inputs.exec_group_platforms.clone(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
@@ -859,6 +987,19 @@ pub fn apply_aspect_cli(
     aspect_v: &Value,
     raw_params: &BTreeMap<String, String>,
 ) -> Result<Arc<ConfiguredTarget>, String> {
+    if matches!(aspect_v, Value::Host(kind, name) if kind == "native_aspect" && name == "ValidateTarget") {
+        let Some(files) = ct.output_groups.groups.get("_validation").filter(|files| !files.is_empty()) else {
+            return Ok(ct);
+        };
+        let provider = provider_instance(
+            "OutputGroupInfo",
+            vec![("_validation_top_level_INTERNAL_", files_depset(files))],
+        );
+        let mut out = (*ct).clone();
+        merge_output_groups(&mut out, &provider)?;
+        out.aspect_name = Some("ValidateTarget".into());
+        return Ok(Arc::new(out));
+    }
     let def = zel_packages::aspect::aspect_of(aspect_v)
         .ok_or_else(|| format!("expected an aspect, got value of type '{}'", aspect_v.type_name()))?;
     let mut params = BTreeMap::new();

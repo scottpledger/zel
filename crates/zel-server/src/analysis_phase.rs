@@ -28,6 +28,22 @@ use zel_cmdline::{Label, RepositoryName};
 use zel_packages::{PackageLoader, Target as PkgTarget};
 use zel_rules::{AnalysisConfig, TargetResolver};
 
+pub(crate) fn aspect_parameters(
+    parsed: &ParsedCommandOptions,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for kv in crate::exec_phase::opt_all(parsed, "aspects_parameters") {
+        if let Some((key, value)) = kv.split_once('=') {
+            if let Some(previous) = params.insert(key.to_string(), value.to_string()) {
+                return Err(format!(
+                    "Error in top-level aspects parameters: Multiple entries with same key: {key}={value} and {key}={previous}"
+                ));
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// What the daemon remembers of the previous analysis (`SkyframeBuildView`).
 #[derive(Debug, Clone)]
 pub struct AnalysisCacheState {
@@ -840,6 +856,10 @@ impl BlazeRuntime {
         let rel = self.command_relative_dir(parsed);
         let mut aspects = Vec::new();
         for spec in opt_list(parsed, "aspects") {
+            if spec == "ValidateTarget" {
+                aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
+                continue;
+            }
             let loaded = (|| -> Result<zel_starlark::Value, String> {
                 let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
                     format!(
@@ -934,12 +954,11 @@ impl BlazeRuntime {
                 }
             }
         }
-        let mut aspect_params: BTreeMap<String, String> = BTreeMap::new();
-        for kv in crate::exec_phase::opt_all(parsed, "aspects_parameters") {
-            if let Some((k, v)) = kv.split_once('=') {
-                aspect_params.insert(k.to_string(), v.to_string());
-            }
-        }
+        let aspect_params = aspect_parameters(parsed).map_err(|e| {
+            writeln_bytes(stderr, &format!("ERROR: {e}"));
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            ExitCode::BUILD_FAILURE
+        })?;
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
         let mut skipped_incompatible = Vec::new();

@@ -88,6 +88,11 @@ pub trait DepResolver: Send + Sync {
         Ok(None)
     }
 
+    /// The generating rule of an output file, if `label` names one.
+    fn generating_rule(&self, _label: &Label) -> Result<Option<Label>, String> {
+        Ok(None)
+    }
+
     /// `ctx.target_platform_has_constraint(constraint_value)`: whether the target platform of
     /// `cfg` has the constraint value `value`.
     fn target_platform_has_constraint(
@@ -152,9 +157,11 @@ pub trait DepResolver: Send + Sync {
 pub struct AspectExecResolution {
     pub exec_platform: Option<String>,
     pub toolchains: BTreeMap<String, Value>,
+    pub toolchain_targets: BTreeMap<String, Arc<ConfiguredTarget>>,
     pub extra_make_variables: BTreeMap<String, String>,
     pub exec_group_platforms: BTreeMap<String, String>,
     pub exec_group_toolchains: BTreeMap<String, BTreeMap<String, Value>>,
+    pub exec_group_toolchain_targets: BTreeMap<String, BTreeMap<String, Arc<ConfiguredTarget>>>,
 }
 
 /// Inputs of rule analysis beyond the rule itself.
@@ -164,6 +171,7 @@ pub struct AnalysisInputs {
     /// Resolved toolchains: toolchain-type label → `ToolchainInfo` instance (or `None` for
     /// optional toolchains that did not resolve). Keyed by canonical label string.
     pub toolchains: BTreeMap<String, Value>,
+    pub toolchain_targets: BTreeMap<String, Arc<ConfiguredTarget>>,
     /// Extra Make variables (from toolchains' `TemplateVariableInfo`).
     pub extra_make_variables: BTreeMap<String, String>,
     pub workspace_name: String,
@@ -176,6 +184,7 @@ pub struct AnalysisInputs {
     pub exec_platform: Option<String>,
     /// Exec group name → (toolchain type → `ToolchainInfo`).
     pub exec_group_toolchains: BTreeMap<String, BTreeMap<String, Value>>,
+    pub exec_group_toolchain_targets: BTreeMap<String, BTreeMap<String, Arc<ConfiguredTarget>>>,
     /// Exec group name → execution platform label.
     pub exec_group_platforms: BTreeMap<String, String>,
     /// Whether `exec_group_platforms` represents the authoritative set of exec groups declared on
@@ -192,12 +201,14 @@ impl AnalysisInputs {
         Self {
             resolver,
             toolchains: BTreeMap::new(),
+            toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
             workspace_name: "_main".to_string(),
             allow_unresolved_symlinks: true,
             compact_repo_mapping: true,
             exec_platform: None,
             exec_group_toolchains: BTreeMap::new(),
+            exec_group_toolchain_targets: BTreeMap::new(),
             exec_group_platforms: BTreeMap::new(),
             has_exec_groups_context: false,
             allow_tags_propagation: true,

@@ -3517,6 +3517,7 @@ impl PackageLoader {
             }
         }
         let toolchains: Vec<Value> = seq("toolchains").iter().map(&conv_aspect_tc).collect();
+        let toolchains_aspects: Vec<Value> = toolchains_aspects.iter().map(&conv_aspect_tc).collect();
         let exec_groups = match kw.get("exec_groups") {
             None | Some(Value::None) => None,
             Some(Value::Dict(d)) => {

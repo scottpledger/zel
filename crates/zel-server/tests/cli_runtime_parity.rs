@@ -115,6 +115,19 @@ impl Ws {
 }
 
 #[test]
+fn aspect_cli_rejects_duplicate_parameters_and_accepts_validate_target() {
+    let w = make_ws("aspect-cli");
+    w.write("BUILD", "filegroup(name = 'r')\n");
+    for command in ["build", "cquery", "aquery"] {
+        let out = w.run(&[command, "//:r", "--aspects_parameters=x=1", "--aspects_parameters=x=2"]);
+        assert_ne!(out.code, 0, "{command}: {}", out.err);
+        assert!(out.err.contains("Multiple entries with same key"), "{command}: {}", out.err);
+    }
+    let out = w.run(&["build", "//:r", "--aspects=ValidateTarget"]);
+    assert_eq!(out.code, 0, "{}", out.err);
+}
+
+#[test]
 fn starlark_options_validation_aliases_and_types() {
     let w = make_ws("starlark-opts");
     w.write(

@@ -80,6 +80,14 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
+        let aspect_params = match crate::analysis_phase::aspect_parameters(parsed) {
+            Ok(params) => params,
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
+        };
         if let Err(code) = self.validate_top_level_aspects(parsed, resolver.loader(), expr, stderr)
         {
             return code;
@@ -239,6 +247,10 @@ impl BlazeRuntime {
             // `--aspects`: validated above; loaded again here to be applied to the top-level targets.
             let rel = self.command_relative_dir(parsed);
             for spec in crate::loading::opt_list(parsed, "aspects") {
+                if spec == "ValidateTarget" {
+                    popts.top_aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
+                    continue;
+                }
                 if let Some((file, name)) = spec.rsplit_once('%') {
                     if let Ok(label) = Self::canonical_option_label(resolver.loader(), file, &rel) {
                         if let Ok(v) = resolver.loader().load_bzl_export(&label, name) {
@@ -247,11 +259,7 @@ impl BlazeRuntime {
                     }
                 }
             }
-            for kv in crate::exec_phase::opt_all(parsed, "aspects_parameters") {
-                if let Some((k, v)) = kv.split_once('=') {
-                    popts.aspect_params.insert(k.to_string(), v.to_string());
-                }
-            }
+            popts.aspect_params = aspect_params;
             if aquery && !popts.include_pruned_inputs {
                 if let Ok(cache) = self.action_cache.lock() {
                     popts.cached_used_inputs = cache
@@ -314,6 +322,9 @@ impl BlazeRuntime {
             ExitCode::BUILD_FAILURE
         };
         for spec in &specs {
+            if spec == "ValidateTarget" {
+                continue;
+            }
             let Some((file, name)) = spec.rsplit_once('%') else {
                 return Err(fail(
                     stderr,
