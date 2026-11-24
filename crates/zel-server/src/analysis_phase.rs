@@ -2089,13 +2089,12 @@ impl BlazeRuntime {
             let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
             let mut direct_constraints: Vec<String> = Vec::new();
             let mut direct_config_settings: Vec<String> = Vec::new();
-            let mut target_plat = None;
             let mut plat_label = "unknown target platform".to_string();
 
             if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
                 if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
                     if let Some(tcw) = r.attr_or_default("target_compatible_with") {
-                        target_plat = platform_cache
+                        let target_plat = platform_cache
                             .entry(ct.configuration.checksum())
                             .or_insert_with(|| {
                                 zel_rules::toolchain::target_platform(
