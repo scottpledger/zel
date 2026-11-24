@@ -895,7 +895,13 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
         let mapping = n
             .resolver
             .package_loader()
-            .map(|loader| loader.config().lookup.resolver.mapping(package.repository()))
+            .map(|loader| {
+                loader
+                    .config()
+                    .lookup
+                    .resolver
+                    .mapping(package.repository())
+            })
             .unwrap_or_default();
         match n.value("allowed_toolchain_types")? {
             Some(AttrValue::LabelList(labels)) => {
