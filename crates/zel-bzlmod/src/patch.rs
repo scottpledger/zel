@@ -651,15 +651,16 @@ fn apply_to_file(
         write_lines(out, &content)?;
         if perm != -1 {
             #[cfg(unix)]
-            if let Ok(m) = std::fs::metadata(out) {
+            {
+                let m = std::fs::metadata(out).map_err(|e| io_msg(out, &e))?;
                 let mut mode = m.permissions().mode();
-                // `PatchUtil.setFilePermission`: `Path.setReadable/Writable/Executable` modify only 0400 / 0200 / 0111.
                 let p = perm as u32;
                 let upd = |m: u32, bits: u32, on: bool| if on { m | bits } else { m & !bits };
                 mode = upd(mode, 0o400, p & 4 != 0);
                 mode = upd(mode, 0o200, p & 2 != 0);
-                mode = upd(mode, 0o111, p & 1 != 0);
-                let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode));
+                mode = upd(mode, 0o100, p & 1 != 0);
+                std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode))
+                    .map_err(|e| io_msg(out, &e))?;
             }
         }
     }
@@ -1032,6 +1033,24 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_executable_mode_only_changes_owner_execute() {
+        let d = tmp("owner-executable");
+        std::fs::write(d.join("file"), "old\n").unwrap();
+        std::fs::write(
+            d.join("p.diff"),
+            "diff --git a/file b/file\nold mode 100644\nnew mode 100755\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        apply(&d.join("p.diff"), 1, &d).unwrap();
+        let mode = std::fs::metadata(d.join("file"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o100);
     }
 
     #[test]

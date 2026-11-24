@@ -758,7 +758,7 @@ fn corruption_fuzz() {
 
 fn opts() -> zel_bzlmod::archive::ExtractOptions {
     zel_bzlmod::archive::ExtractOptions {
-        strip_prefix: String::new(),
+        strip_prefix: None,
         strip_components: 0,
         add_prefix: String::new(),
         rename_files: Default::default(),

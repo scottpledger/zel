@@ -10,6 +10,7 @@
 //! is written as a regular file (symlink entries become regular files holding the link target).
 
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::lzma::{lzma2_decode_into, lzma_decompress, parse_props_byte};
 use super::xz::{bcj_decode, delta_decode, Bcj};
@@ -35,6 +36,7 @@ const K_EMPTY_STREAM: u8 = 0x0E;
 const K_EMPTY_FILE: u8 = 0x0F;
 const K_ANTI: u8 = 0x10;
 const K_NAME: u8 = 0x11;
+const K_MTIME: u8 = 0x14;
 const K_WIN_ATTRIBUTES: u8 = 0x15;
 const K_ENCODED_HEADER: u8 = 0x17;
 
@@ -411,6 +413,7 @@ struct FileRec {
     anti: bool,
     #[allow(dead_code)]
     attrs: Option<u32>,
+    mtime: Option<SystemTime>,
 }
 
 fn read_files_info(r: &mut Rd) -> Result<Vec<FileRec>, String> {
@@ -420,6 +423,7 @@ fn read_files_info(r: &mut Rd) -> Result<Vec<FileRec>, String> {
     let mut anti: Vec<bool> = Vec::new();
     let mut names: Vec<String> = vec![String::new(); n];
     let mut attrs: Vec<Option<u32>> = vec![None; n];
+    let mut mtimes: Vec<Option<SystemTime>> = vec![None; n];
     let mut n_empty = 0usize;
     loop {
         let id = r.u8()?;
@@ -476,7 +480,26 @@ fn read_files_info(r: &mut Rd) -> Result<Vec<FileRec>, String> {
                     }
                 }
             }
-            _ => {} // times, start pos, dummy, ...
+            K_MTIME => {
+                let defined = p.optional_bit_vector(n)?;
+                if p.u8()? != 0 {
+                    return Err("7z external timestamps are not supported".into());
+                }
+                for (i, d) in defined.iter().enumerate() {
+                    if *d {
+                        let ticks = u64::from_le_bytes(p.bytes(8)?.try_into().unwrap());
+                        let millis = ticks / 10_000;
+                        let epoch_millis = 11_644_473_600_000u64;
+                        let time = if millis >= epoch_millis {
+                            UNIX_EPOCH.checked_add(Duration::from_millis(millis - epoch_millis))
+                        } else {
+                            UNIX_EPOCH.checked_sub(Duration::from_millis(epoch_millis - millis))
+                        };
+                        mtimes[i] = Some(time.ok_or("7z timestamp out of range")?);
+                    }
+                }
+            }
+            _ => {} // other times, start pos, dummy, ...
         }
     }
     let mut recs = Vec::with_capacity(n);
@@ -486,6 +509,7 @@ fn read_files_info(r: &mut Rd) -> Result<Vec<FileRec>, String> {
             name: names[i].clone(),
             has_stream: !empty_stream[i],
             attrs: attrs[i],
+            mtime: mtimes[i],
             ..Default::default()
         };
         if empty_stream[i] {
@@ -831,6 +855,7 @@ pub fn extract_7z(
             name: rec.name.clone(),
             is_dir: rec.is_dir,
             mode: None,
+            mtime: rec.mtime,
             start: 0,
             len: 0,
         };

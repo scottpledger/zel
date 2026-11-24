@@ -1197,6 +1197,7 @@ dependencies = [
 name = "zel-bzlmod"
 version = "0.0.1"
 dependencies = [
+ "libc",
  "rustls",
  "rustls-native-certs",
  "rustls-rustcrypto",

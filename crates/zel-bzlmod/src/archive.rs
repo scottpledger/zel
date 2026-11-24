@@ -10,6 +10,7 @@ use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 // ===========================================================================
 // CRC32
@@ -405,12 +406,16 @@ pub fn gunzip(data: &[u8]) -> Result<Vec<u8>, String> {
 
 /// Decompress a gzip file, also returning the original filename if present in FNAME header.
 pub fn gunzip_with_header(data: &[u8]) -> Result<(Vec<u8>, Option<String>), String> {
+    gunzip_with_metadata(data).map(|(data, name, _)| (data, name))
+}
+
+fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), String> {
     let mut out = Vec::new();
     if data.is_empty() {
         return Err("Not in gzip format".to_string());
     }
     match gunzip_into(data, &mut out) {
-        Ok(f) => Ok((out, f)),
+        Ok((f, mtime)) => Ok((out, f, mtime)),
         Err(e) => {
             crate::codecs::stash_partial(out);
             Err(e)
@@ -418,10 +423,11 @@ pub fn gunzip_with_header(data: &[u8]) -> Result<(Vec<u8>, Option<String>), Stri
     }
 }
 
-fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<Option<String>, String> {
+fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), String> {
     let mut pos = 0;
     let mut first = true;
     let mut first_fname = None;
+    let mut mtime = 0;
     while pos < data.len() {
         if data.len() - pos < 2 || data[pos] != 0x1f || data[pos + 1] != 0x8b {
             if first {
@@ -449,6 +455,7 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<Option<String>, String>
         if data.len() - pos < 10 {
             return Err("Unexpected end of gzip header".to_string());
         }
+        mtime = u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap());
         let mut p = pos + 10;
         let trunc = || "Unexpected end of gzip header".to_string();
         if flg & 4 != 0 {
@@ -504,7 +511,7 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<Option<String>, String>
         }
         pos = p + 8;
     }
-    Ok(first_fname)
+    Ok((first_fname, mtime))
 }
 
 // ===========================================================================
@@ -515,7 +522,7 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<Option<String>, String>
 #[derive(Clone, Debug)]
 pub struct ExtractOptions {
     /// `strip_prefix`: leading directory to remove; entries outside it are skipped.
-    pub strip_prefix: String,
+    pub strip_prefix: Option<String>,
     /// `strip_components`: number of leading path segments to remove (exclusive with strip_prefix).
     pub strip_components: usize,
     /// `add_prefix`: directory under `dest` that receives the contents.
@@ -531,7 +538,7 @@ pub struct ExtractOptions {
 impl Default for ExtractOptions {
     fn default() -> Self {
         ExtractOptions {
-            strip_prefix: String::new(),
+            strip_prefix: None,
             strip_components: 0,
             add_prefix: String::new(),
             rename_files: BTreeMap::new(),
@@ -802,7 +809,81 @@ struct Entry {
     kind: Kind,
     #[allow(dead_code)]
     mode: u32,
+    mtime: Option<SystemTime>,
     data: Data,
+}
+
+fn unix_time(seconds: i64) -> Result<SystemTime, String> {
+    let duration = Duration::from_secs(seconds.unsigned_abs());
+    if seconds < 0 {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
+    .ok_or_else(|| "Archive timestamp is out of range".to_string())
+}
+
+fn pax_time(value: &str) -> Result<SystemTime, String> {
+    let (negative, value) = match value.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, value),
+    };
+    let (whole, fraction) = value.split_once('.').unwrap_or((value, ""));
+    let seconds: u64 = whole.parse().map_err(|_| "Invalid PAX timestamp")?;
+    if !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid PAX timestamp".into());
+    }
+    let mut millis = 0u32;
+    for digit in fraction.bytes().take(3) {
+        millis = millis * 10 + u32::from(digit - b'0');
+    }
+    for _ in fraction.len().min(3)..3 {
+        millis *= 10;
+    }
+    let duration = Duration::new(seconds, millis * 1_000_000);
+    if negative {
+        UNIX_EPOCH.checked_sub(duration)
+    } else {
+        UNIX_EPOCH.checked_add(duration)
+    }
+    .ok_or_else(|| "Archive timestamp is out of range".to_string())
+}
+
+fn set_mtime(path: &Path, time: SystemTime) -> Result<(), String> {
+    let file = fs::File::open(path).map_err(|e| io_err("Failed to open", path, e))?;
+    file.set_times(fs::FileTimes::new().set_modified(time))
+        .map_err(|e| io_err("Failed to set modification time", path, e))
+}
+
+#[cfg(any(unix, windows))]
+fn zip_time(date: u16, time: u16) -> Result<SystemTime, String> {
+    // mktime interprets DOS fields in the local timezone, as Bazel's Calendar does.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_sec = i32::from(time & 31) * 2;
+    tm.tm_min = i32::from((time >> 5) & 63);
+    tm.tm_hour = i32::from((time >> 11) & 31);
+    tm.tm_mday = i32::from(date & 31);
+    tm.tm_mon = i32::from((date >> 5) & 15) - 1;
+    tm.tm_year = i32::from((date >> 9) & 127) + 80;
+    tm.tm_isdst = -1;
+    #[cfg(unix)]
+    let seconds = unsafe { libc::mktime(&mut tm) };
+    #[cfg(windows)]
+    let seconds = {
+        extern "C" {
+            fn _mktime64(tm: *mut libc::tm) -> i64;
+        }
+        unsafe { _mktime64(&mut tm) }
+    };
+    if seconds == -1 {
+        return Err("Invalid ZIP timestamp".into());
+    }
+    unix_time(seconds as i64)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn zip_time(_date: u16, _time: u16) -> Result<SystemTime, String> {
+    Err("ZIP timestamps are unsupported on this platform".into())
 }
 
 fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8>, String> {
@@ -825,10 +906,23 @@ fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8
                         name
                     )
                 })?;
-            let mut out = vec![0u8; *realsize];
+            let mut out = Vec::new();
+            out.try_reserve_exact(*realsize).map_err(|_| {
+                format!("{}: sparse entry {} is too large", archive.display(), name)
+            })?;
+            out.resize(*realsize, 0);
             let mut src_pos = 0usize;
+            let mut previous_end = 0usize;
             for &(offset, numbytes) in chunks {
+                if offset < previous_end || offset > *realsize {
+                    return Err(format!(
+                        "{}: Corrupted GNU sparse tar entry {}",
+                        archive.display(),
+                        name
+                    ));
+                }
                 if numbytes == 0 {
+                    previous_end = offset;
                     continue;
                 }
                 let src_end = src_pos.checked_add(numbytes).filter(|&e| e <= packed.len());
@@ -837,6 +931,7 @@ fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8
                     (Some(se), Some(de)) => {
                         out[offset..de].copy_from_slice(&packed[src_pos..se]);
                         src_pos = se;
+                        previous_end = de;
                     }
                     _ => {
                         return Err(format!(
@@ -914,6 +1009,7 @@ pub(crate) struct SevenZEntry {
     pub is_dir: bool,
     #[allow(dead_code)]
     pub mode: Option<u32>,
+    pub mtime: Option<SystemTime>,
     pub start: usize,
     pub len: usize,
 }
@@ -931,6 +1027,7 @@ pub(crate) fn extract_entries_7z(
             name: e.name,
             kind: if e.is_dir { Kind::Dir } else { Kind::File },
             mode: 0o644, // Bazel (commons-compress) ignores 7z unix modes: every file is 0644
+            mtime: e.mtime,
             data: if e.is_dir {
                 Data::None
             } else {
@@ -949,7 +1046,7 @@ fn extract_entries(
     opts: &ExtractOptions,
     noun: &str, // "tar" / "zip"
 ) -> Result<(), String> {
-    let prefix_segs = normalize(&opts.strip_prefix);
+    let prefix_segs = normalize(opts.strip_prefix.as_deref().unwrap_or(""));
     let mut found_prefix = false;
     let mut available: BTreeSet<String> = BTreeSet::new();
     fs::create_dir_all(root).map_err(|e| io_err("Failed to create directory", root, e))?;
@@ -998,9 +1095,12 @@ fn extract_entries(
                 fs::write(&out_path, &data).map_err(|e| io_err("Failed to write", &out_path, e))?;
                 #[cfg(unix)]
                 {
-                    let mode = (entry.mode & 0o777) | 0o400;
+                    let mode = (entry.mode & 0o7777) | 0o400;
                     fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
                         .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+                }
+                if let Some(time) = entry.mtime {
+                    set_mtime(&out_path, time)?;
                 }
             }
             Kind::Symlink(target) => {
@@ -1062,11 +1162,16 @@ fn extract_entries(
     }
 
     if !prefix_segs.is_empty() && !found_prefix {
-        return Err(prefix_not_found(&opts.strip_prefix, &available));
+        return Err(prefix_not_found(
+            opts.strip_prefix.as_deref().unwrap_or(""),
+            &available,
+        ));
     }
-    // Bazel always passes a (possibly empty) prefix and fails when the archive has no entries.
-    if prefix_segs.is_empty() && opts.strip_components == 0 && entries.is_empty() {
-        return Err(prefix_not_found(&opts.strip_prefix, &available));
+    if opts.strip_prefix.is_some() && prefix_segs.is_empty() && entries.is_empty() {
+        return Err(prefix_not_found(
+            opts.strip_prefix.as_deref().unwrap_or(""),
+            &available,
+        ));
     }
 
     for (link, target, raw) in hardlinks {
@@ -1134,8 +1239,8 @@ fn parse_octal(b: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(&s, 8).map_err(|_| format!("Invalid number in tar header: '{}'", s))
 }
 
-fn parse_pax(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
-    let mut m = BTreeMap::new();
+fn parse_pax(data: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut m = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
         let sp = data[pos..]
@@ -1152,14 +1257,61 @@ fn parse_pax(data: &[u8]) -> Result<BTreeMap<String, String>, String> {
         let rec = &data[pos + sp + 1..pos + len];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(eq) = rec.iter().position(|&c| c == b'=') {
-            m.insert(
+            m.push((
                 String::from_utf8_lossy(&rec[..eq]).to_string(),
                 String::from_utf8_lossy(&rec[eq + 1..]).to_string(),
-            );
+            ));
         }
         pos += len;
     }
     Ok(m)
+}
+
+fn sparse_number(s: &str) -> Result<usize, String> {
+    s.parse()
+        .map_err(|_| "Invalid GNU sparse number".to_string())
+}
+
+fn pax_sparse_map(value: &str) -> Result<Vec<(usize, usize)>, String> {
+    if value.is_empty() {
+        return Ok(Vec::new());
+    }
+    let numbers: Vec<usize> = value
+        .split(',')
+        .map(sparse_number)
+        .collect::<Result<_, _>>()?;
+    if numbers.len() % 2 != 0 {
+        return Err("Invalid GNU sparse map".into());
+    }
+    Ok(numbers.chunks_exact(2).map(|p| (p[0], p[1])).collect())
+}
+
+fn pax_sparse_data_map(data: &[u8]) -> Result<(usize, Vec<(usize, usize)>), String> {
+    let mut pos = 0usize;
+    let mut number = || -> Result<usize, String> {
+        let end = data[pos..]
+            .iter()
+            .position(|b| *b == b'\n')
+            .and_then(|n| pos.checked_add(n))
+            .ok_or("Invalid GNU sparse data map")?;
+        let value =
+            std::str::from_utf8(&data[pos..end]).map_err(|_| "Invalid GNU sparse data map")?;
+        pos = end + 1;
+        sparse_number(value)
+    };
+    let count = number()?;
+    if count > data.len() / 4 {
+        return Err("Invalid GNU sparse data map".into());
+    }
+    let mut chunks = Vec::with_capacity(count);
+    for _ in 0..count {
+        chunks.push((number()?, number()?));
+    }
+    let padded = pos.checked_add(511).ok_or("Invalid GNU sparse data map")? / 512 * 512;
+    if padded > data.len() {
+        return Err("Invalid GNU sparse data map".into());
+    }
+    Ok((padded, chunks))
 }
 
 fn parse_tar(buf: &[u8]) -> Result<Vec<Entry>, String> {
@@ -1174,6 +1326,8 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
     let mut pos = 0usize;
     let mut global_pax: BTreeMap<String, String> = BTreeMap::new();
     let mut pax: BTreeMap<String, String> = BTreeMap::new();
+    let mut pax_sparse = Vec::new();
+    let mut sparse_offset = None;
     let mut long_name: Option<String> = None;
     let mut long_link: Option<String> = None;
     while pos + 512 <= buf.len() {
@@ -1196,6 +1350,8 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
         let _ = (sum, stored);
         let mut name = cstr(&hdr[0..100]);
         let mode = parse_octal(&hdr[100..108])? as u32;
+        let mtime = i64::try_from(parse_octal(&hdr[136..148])?)
+            .map_err(|_| "Tar timestamp is out of range")?;
         let mut size = parse_octal(&hdr[124..136])? as usize;
         let typeflag = hdr[156];
         let mut link = cstr(&hdr[157..257]);
@@ -1255,6 +1411,16 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
         match typeflag {
             b'x' | b'X' => {
                 for (k, v) in parse_pax(&buf[data_start..data_end])? {
+                    if k == "GNU.sparse.offset" {
+                        if let Some(offset) = sparse_offset.replace(sparse_number(&v)?) {
+                            pax_sparse.push((offset, 0));
+                        }
+                    } else if k == "GNU.sparse.numbytes" {
+                        let offset = sparse_offset
+                            .take()
+                            .ok_or("GNU sparse numbytes without offset")?;
+                        pax_sparse.push((offset, sparse_number(&v)?));
+                    }
                     pax.insert(k, v);
                 }
                 pending_x = true;
@@ -1307,7 +1473,40 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
         if let Some(l) = effective_link {
             link = l.clone();
         }
+        let mut sparse_start = data_start;
+        let mut sparse_size = size;
+        let get_pax = |key| {
+            pax.get(key)
+                .or_else(|| global_pax.get(key))
+                .filter(|v| !v.is_empty())
+        };
+        if let Some(sparse_name) = get_pax("GNU.sparse.name") {
+            name = sparse_name.clone();
+        }
+        if let Some(real) = get_pax("GNU.sparse.realsize").or_else(|| get_pax("GNU.sparse.size")) {
+            let realsize = sparse_number(real)?;
+            let chunks = if get_pax("GNU.sparse.major").is_some_and(|s| s == "1") {
+                let (map_size, chunks) = pax_sparse_data_map(&buf[data_start..data_end])?;
+                sparse_start += map_size;
+                sparse_size -= map_size;
+                chunks
+            } else if let Some(map) = get_pax("GNU.sparse.map") {
+                pax_sparse_map(map)?
+            } else {
+                if let Some(offset) = sparse_offset.take() {
+                    pax_sparse.push((offset, 0));
+                }
+                std::mem::take(&mut pax_sparse)
+            };
+            sparse_meta = Some((realsize, chunks));
+        }
+        let mtime = match pax.get("mtime").or_else(|| global_pax.get("mtime")) {
+            Some(value) if !value.is_empty() => pax_time(value)?,
+            _ => unix_time(mtime)?,
+        };
         pax.clear();
+        pax_sparse.clear();
+        sparse_offset = None;
         let kind = match typeflag {
             0 | b'0' | b'7' => {
                 if name_is_pax && name.ends_with('/') {
@@ -1328,8 +1527,8 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
                 Data::None
             } else if let Some((realsize, chunks)) = sparse_meta {
                 Data::Sparse {
-                    data_start,
-                    stored_size: size,
+                    data_start: sparse_start,
+                    stored_size: sparse_size,
                     realsize,
                     chunks,
                 }
@@ -1343,6 +1542,7 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
             name,
             kind,
             mode,
+            mtime: Some(mtime),
             data,
         });
     }
@@ -1527,6 +1727,7 @@ fn parse_zip(buf: &[u8], archive: &Path) -> Result<Vec<Entry>, String> {
         let made_by = u16le(buf, pos + 4)?;
         let flags = u16le(buf, pos + 8)?;
         let method = u16le(buf, pos + 10)?;
+        let mtime = zip_time(u16le(buf, pos + 14)?, u16le(buf, pos + 12)?)?;
         let mut csize = u32le(buf, pos + 20)? as u64;
         let mut usize_ = u32le(buf, pos + 24)? as u64;
         let nlen = u16le(buf, pos + 28)? as usize;
@@ -1591,19 +1792,33 @@ fn parse_zip(buf: &[u8], archive: &Path) -> Result<Vec<Entry>, String> {
             }
         }
         let data = Data::Zip(lho as usize, usize_ as usize, method, base.clone());
-        if let Kind::Symlink(_) = kind {
-            let target = entry_data(buf, &data, archive, &name)?;
-            if target.len() > 4096 {
-                return Err(format!("Symlink target of zip entry {} is too long", name));
-            }
-            kind = Kind::Symlink(String::from_utf8_lossy(&target).to_string());
-        }
         entries.push(Entry {
             name,
             kind,
             mode: perm,
+            mtime: Some(mtime),
             data,
         });
+    }
+    let mut seen = BTreeSet::new();
+    entries.reverse();
+    entries.retain(|entry| seen.insert(entry.name.clone()));
+    entries.reverse();
+    for entry in &mut entries {
+        if matches!(entry.kind, Kind::Symlink(_)) {
+            let target = entry_data(buf, &entry.data, archive, &entry.name)?;
+            if target.len() > 4096 {
+                return Err(format!(
+                    "Symlink target of zip entry {} is too long",
+                    entry.name
+                ));
+            }
+            entry.kind = Kind::Symlink(if target.is_empty() {
+                ".".to_string()
+            } else {
+                String::from_utf8_lossy(&target).to_string()
+            });
+        }
     }
     Ok(entries)
 }
@@ -1756,7 +1971,7 @@ fn extract_ar(
             i64::from_str_radix(t, radix)
                 .map_err(|_| format!("Unable to parse {ty} from string value: {t}"))
         };
-        ar_num(16, 28, 10, "long")?;
+        let mtime = ar_num(16, 28, 10, "long")?;
         ar_num(28, 34, 10, "int")?;
         ar_num(34, 40, 10, "int")?;
         let mode = ar_num(40, 48, 8, "int")? as u32;
@@ -1816,10 +2031,11 @@ fn extract_ar(
         fs::write(&out, &buf[dstart..dstart + size])
             .map_err(|e| io_err("Failed to write", &out, e))?;
         #[cfg(unix)]
-        fs::set_permissions(&out, fs::Permissions::from_mode((mode & 0o777) | 0o400))
+        fs::set_permissions(&out, fs::Permissions::from_mode((mode & 0o7777) | 0o400))
             .map_err(|e| io_err("Failed to chmod", &out, e))?;
         #[cfg(not(unix))]
         let _ = mode;
+        set_mtime(&out, unix_time(mtime)?)?;
     }
     Ok(())
 }
@@ -1830,7 +2046,7 @@ fn extract_ar(
 
 /// Extract `archive` into `dest` following Bazel's decompressor semantics.
 pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(), String> {
-    if !opts.strip_prefix.is_empty() && opts.strip_components != 0 {
+    if opts.strip_prefix.as_ref().is_some_and(|p| !p.is_empty()) && opts.strip_components != 0 {
         return Err("Only one of 'strip_prefix' or 'strip_components' can be set".to_string());
     }
     let kind = match &opts.archive_type {
@@ -1856,9 +2072,17 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
             extract_tar(&tar, archive, &root, opts)
         }
         ArchiveKind::Gz => {
-            let (data, fname) =
-                gunzip_with_header(&raw).map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, fname, ".gz", archive, &root, opts)
+            let (data, fname, mtime) =
+                gunzip_with_metadata(&raw).map_err(|e| format!("{}: {}", archive.display(), e))?;
+            extract_single_file(
+                data,
+                fname,
+                ArchiveKind::Gz,
+                archive,
+                &root,
+                opts,
+                Some(unix_time(i64::from(mtime))?),
+            )
         }
         ArchiveKind::TarXz => {
             let tar = tar_stream_or_error(crate::codecs::xz_decompress_concatenated(&raw))
@@ -1869,7 +2093,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Xz => {
             let data = crate::codecs::xz_decompress(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ".xz", archive, &root, opts)
+            extract_single_file(data, None, ArchiveKind::Xz, archive, &root, opts, None)
         }
         ArchiveKind::TarZst => {
             let tar = tar_stream_or_error(crate::codecs::zstd_decompress(&raw))
@@ -1880,7 +2104,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Zst => {
             let data = crate::codecs::zstd_decompress(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ".zst", archive, &root, opts)
+            extract_single_file(data, None, ArchiveKind::Zst, archive, &root, opts, None)
         }
         ArchiveKind::TarBz2 => {
             let tar = tar_stream_or_error(crate::codecs::bunzip2(&raw))
@@ -1891,7 +2115,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Bz2 => {
             let data = crate::codecs::bunzip2(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ".bz2", archive, &root, opts)
+            extract_single_file(data, None, ArchiveKind::Bz2, archive, &root, opts, None)
         }
         ArchiveKind::SevenZ => crate::codecs::extract_7z(&raw, archive, &root, opts),
         ArchiveKind::Ar => extract_ar(&raw, archive, &root, opts),
@@ -1902,16 +2126,53 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
 fn extract_single_file(
     data: Vec<u8>,
     header_name: Option<String>,
-    suffix: &str,
+    kind: ArchiveKind,
     archive: &Path,
     root: &Path,
     opts: &ExtractOptions,
+    mtime: Option<SystemTime>,
 ) -> Result<(), String> {
-    let name = if let Some(n) = header_name {
+    let name = if let Some(n) = header_name.filter(|n| !n.trim().is_empty()) {
         n
     } else {
-        let base = archive.file_name().unwrap().to_string_lossy().to_string();
-        base.strip_suffix(suffix).unwrap_or(&base).to_string()
+        let base = archive
+            .file_name()
+            .ok_or("Archive has no filename")?
+            .to_string_lossy();
+        let lower = base.to_ascii_lowercase();
+        let suffixes: &[(&str, &str)] = match kind {
+            ArchiveKind::Gz => &[
+                (".svgz", ".svg"),
+                (".cpgz", ".cpio"),
+                (".tgz", ".tar"),
+                (".taz", ".tar"),
+                (".wmz", ".wmf"),
+                (".emz", ".emf"),
+                (".gz", ""),
+                (".z", ""),
+                ("-gz", ""),
+                ("-z", ""),
+                ("_z", ""),
+            ],
+            ArchiveKind::Bz2 => &[
+                (".tar.bz2", ".tar"),
+                (".tbz2", ".tar"),
+                (".tbz", ".tar"),
+                (".bz2", ""),
+                (".bz", ""),
+            ],
+            ArchiveKind::Xz => &[(".txz", ".tar"), (".xz", ""), ("-xz", "")],
+            ArchiveKind::Zst => &[(".zst", "")],
+            _ => unreachable!("not a single-file compression format"),
+        };
+        if let Some((suffix, replacement)) = suffixes.iter().find(|(s, _)| lower.ends_with(s)) {
+            if base.len() == suffix.len() {
+                return Err(format!("Failed to extract {base}, empty file path"));
+            }
+            format!("{}{}", &base[..base.len() - suffix.len()], replacement)
+        } else {
+            base.into_owned()
+        }
     };
     let name = opts.rename_files.get(&name).cloned().unwrap_or(name);
     let segs = normalize(&name);
@@ -1923,9 +2184,9 @@ fn extract_single_file(
         fs::create_dir_all(p).map_err(|e| io_err("Failed to create directory", p, e))?;
     }
     fs::write(&out, data).map_err(|e| io_err("Failed to write", &out, e))?;
-    #[cfg(unix)]
-    fs::set_permissions(&out, fs::Permissions::from_mode(0o644))
-        .map_err(|e| io_err("Failed to chmod", &out, e))?;
+    if let Some(time) = mtime {
+        set_mtime(&out, time)?;
+    }
     Ok(())
 }
 
@@ -2044,6 +2305,267 @@ mod tests {
         out.extend_from_slice(&cd_off.to_le_bytes());
         out.extend_from_slice(&[0, 0]);
         out
+    }
+
+    #[test]
+    fn empty_archives_only_require_a_present_prefix() {
+        let d = tmpdir("empty-prefix");
+        let mut tar = Vec::new();
+        tar_end(&mut tar);
+        fs::write(d.join("empty.tar"), tar).unwrap();
+        fs::write(d.join("empty.zip"), build_zip(&[])).unwrap();
+        for archive in ["empty.tar", "empty.zip"] {
+            extract(&d.join(archive), &d.join("out"), &ExtractOptions::default()).unwrap();
+            let opts = ExtractOptions {
+                strip_prefix: Some("missing".into()),
+                ..ExtractOptions::default()
+            };
+            assert!(extract(&d.join(archive), &d.join("out"), &opts)
+                .unwrap_err()
+                .contains("Prefix"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tar_preserves_file_mtime_and_special_mode_bits() {
+        let d = tmpdir("tar-metadata");
+        let mut tar = Vec::new();
+        let mut header = tar_header("file", b'0', 4, 0o6751, "");
+        header[136..148].copy_from_slice(b"00000000173\0");
+        tar.extend(header);
+        tar.extend(b"data");
+        tar.extend(vec![0; 508]);
+        tar_end(&mut tar);
+        fs::write(d.join("x.tar"), tar).unwrap();
+        extract(&d.join("x.tar"), &d.join("out"), &ExtractOptions::default()).unwrap();
+        let metadata = fs::metadata(d.join("out/file")).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o7777, 0o6751);
+        assert_eq!(
+            metadata.modified().unwrap(),
+            UNIX_EPOCH + Duration::from_secs(123)
+        );
+    }
+
+    #[test]
+    fn pax_sparse_formats_expand_and_reject_invalid_maps() {
+        let d = tmpdir("pax-sparse");
+        let record = |key: &str, value: &str| {
+            let body = format!(" {key}={value}\n");
+            let mut len = body.len() + 1;
+            while len != body.len() + len.to_string().len() {
+                len = body.len() + len.to_string().len();
+            }
+            format!("{len}{body}").into_bytes()
+        };
+        for version in ["0.0", "0.1", "1.0", "bad"] {
+            let mut pax = Vec::new();
+            if version == "1.0" {
+                pax.extend(record("GNU.sparse.major", "1"));
+                pax.extend(record("GNU.sparse.minor", "0"));
+                pax.extend(record("GNU.sparse.realsize", "12"));
+            } else {
+                pax.extend(record("GNU.sparse.size", "12"));
+            }
+            pax.extend(record("GNU.sparse.name", "file"));
+            if version == "0.0" {
+                for (key, value) in [
+                    ("GNU.sparse.offset", "2"),
+                    ("GNU.sparse.numbytes", "3"),
+                    ("GNU.sparse.offset", "9"),
+                    ("GNU.sparse.numbytes", "2"),
+                ] {
+                    pax.extend(record(key, value));
+                }
+            } else if version != "1.0" {
+                pax.extend(record(
+                    "GNU.sparse.map",
+                    if version == "bad" {
+                        "9,3,2,2"
+                    } else {
+                        "2,3,9,2"
+                    },
+                ));
+            }
+            let mut payload = Vec::new();
+            if version == "1.0" {
+                payload.extend(b"2\n2\n3\n9\n2\n");
+                payload.resize(512, 0);
+            }
+            payload.extend(b"abcXY");
+            let mut tar = Vec::new();
+            tar_add(&mut tar, "PaxHeader", b'x', &pax, 0o644, "");
+            tar_add(&mut tar, "placeholder", b'0', &payload, 0o644, "");
+            tar_end(&mut tar);
+            let archive = d.join(format!("{version}.tar"));
+            let out = d.join(version);
+            fs::write(&archive, tar).unwrap();
+            let result = extract(&archive, &out, &ExtractOptions::default());
+            if version == "bad" {
+                assert!(result.unwrap_err().contains("Corrupted GNU sparse"));
+            } else {
+                result.unwrap();
+                assert_eq!(fs::read(out.join("file")).unwrap(), b"\0\0abc\0\0\0\0XY\0");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gnu_tar_pax_sparse_roundtrip() {
+        use std::io::{Seek, SeekFrom, Write};
+        if Command::new("gtar").arg("--version").output().is_err()
+            || Command::new("truncate").arg("--version").output().is_err()
+        {
+            return;
+        }
+        let d = tmpdir("gnu-pax-sparse");
+        let payload = d.join("payload");
+        assert!(Command::new("truncate")
+            .args(["-s", "32768"])
+            .arg(&payload)
+            .status()
+            .unwrap()
+            .success());
+        let mut file = fs::OpenOptions::new().write(true).open(&payload).unwrap();
+        file.seek(SeekFrom::Start(8192)).unwrap();
+        file.write_all(b"payload").unwrap();
+        drop(file);
+        assert!(Command::new("truncate")
+            .args(["-s", "8388608"])
+            .arg(&payload)
+            .status()
+            .unwrap()
+            .success());
+        for version in ["0.0", "0.1", "1.0"] {
+            let archive = d.join(format!("{version}.tar"));
+            let status = Command::new("gtar")
+                .current_dir(&d)
+                .args(["--format=pax", "--sparse", "--hole-detection=raw"])
+                .arg(format!("--sparse-version={version}"))
+                .arg("-cf")
+                .arg(&archive)
+                .arg("payload")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(fs::read(&archive)
+                .unwrap()
+                .windows(11)
+                .any(|s| s == b"GNU.sparse."));
+            let out = d.join(format!("out-{version}"));
+            extract(&archive, &out, &ExtractOptions::default()).unwrap();
+            assert_eq!(
+                fs::read(out.join("payload")).unwrap(),
+                fs::read(d.join("payload")).unwrap()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_duplicate_entries_and_empty_symlink() {
+        let d = tmpdir("zip-duplicates");
+        let z = build_zip(&[
+            ZE {
+                name: "same",
+                data: b"old",
+                attr: 0o100644 << 16,
+                deflate: false,
+            },
+            ZE {
+                name: "same",
+                data: b"new",
+                attr: 0o100644 << 16,
+                deflate: false,
+            },
+            ZE {
+                name: "link",
+                data: b"",
+                attr: 0o120777 << 16,
+                deflate: false,
+            },
+        ]);
+        fs::write(d.join("x.zip"), z).unwrap();
+        extract(&d.join("x.zip"), &d.join("out"), &ExtractOptions::default()).unwrap();
+        assert_eq!(fs::read(d.join("out/same")).unwrap(), b"new");
+        assert_eq!(fs::read_link(d.join("out/link")).unwrap(), Path::new("."));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zip_mtime_uses_local_timezone() {
+        if let Ok(case) = std::env::var("ZEL_ZIP_TIME_CASE") {
+            let d = tmpdir(&format!("zip-time-{case}"));
+            let mut z = build_zip(&[ZE {
+                name: "file",
+                data: b"content",
+                attr: 0o100644 << 16,
+                deflate: false,
+            }]);
+            let cd = z.windows(4).position(|s| s == [0x50, 0x4b, 1, 2]).unwrap();
+            let date: u16 = ((2023 - 1980) << 9) | (8 << 5) | 15;
+            let time: u16 = (12 << 11) | (34 << 5) | 28;
+            z[cd + 12..cd + 14].copy_from_slice(&time.to_le_bytes());
+            z[cd + 14..cd + 16].copy_from_slice(&date.to_le_bytes());
+            fs::write(d.join("x.zip"), z).unwrap();
+            extract(&d.join("x.zip"), &d.join("out"), &ExtractOptions::default()).unwrap();
+            let expected = 1_692_102_896 + if case == "pacific" { 7 * 3600 } else { 0 };
+            assert_eq!(
+                fs::metadata(d.join("out/file"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                UNIX_EPOCH + Duration::from_secs(expected)
+            );
+        } else {
+            for (case, zone) in [("utc", "UTC0"), ("pacific", "PST8PDT")] {
+                let status = Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", "archive::tests::zip_mtime_uses_local_timezone"])
+                    .env("ZEL_ZIP_TIME_CASE", case)
+                    .env("TZ", zone)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "timezone case {case} failed");
+            }
+        }
+    }
+
+    #[test]
+    fn single_file_names_follow_compressor_suffixes() {
+        let d = tmpdir("single-suffixes");
+        let opts = ExtractOptions::default();
+        for (archive, kind, expected) in [
+            ("test.SVGZ", ArchiveKind::Gz, "test.svg"),
+            ("test.CPGZ", ArchiveKind::Gz, "test.cpio"),
+            ("test.TGZ", ArchiveKind::Gz, "test.tar"),
+            ("test.TBZ2", ArchiveKind::Bz2, "test.tar"),
+            ("test.TXZ", ArchiveKind::Xz, "test.tar"),
+            ("test.ZST", ArchiveKind::Zst, "test"),
+        ] {
+            let root = d.join(archive);
+            extract_single_file(
+                b"data".to_vec(),
+                None,
+                kind,
+                Path::new(archive),
+                &root,
+                &opts,
+                None,
+            )
+            .unwrap();
+            assert_eq!(fs::read(root.join(expected)).unwrap(), b"data");
+        }
+        assert!(extract_single_file(
+            vec![],
+            None,
+            ArchiveKind::Gz,
+            Path::new(".gz"),
+            &d,
+            &opts,
+            None
+        )
+        .is_err());
     }
 
     // --- known vectors (generated with gzip(1) / zlib) ---
@@ -2171,7 +2693,7 @@ mod tests {
         tar_end(&mut t);
         fs::write(d.join("x.tar.gz"), gzip_stored(&t)).unwrap();
         let o = ExtractOptions {
-            strip_prefix: "top-1.0".into(),
+            strip_prefix: Some("top-1.0".into()),
             add_prefix: "sub".into(),
             ..Default::default()
         };
@@ -2208,7 +2730,7 @@ mod tests {
         extract(&d.join("x.tar"), &d.join("out"), &o).unwrap();
         assert_eq!(fs::read(d.join("out/b/c.txt")).unwrap(), b"c");
         assert_eq!(fs::read(d.join("out/top.txt")).unwrap(), b"t");
-        o.strip_prefix = "a".into();
+        o.strip_prefix = Some("a".into());
         assert!(extract(&d.join("x.tar"), &d.join("out3"), &o)
             .unwrap_err()
             .contains("Only one"));
@@ -2224,7 +2746,7 @@ mod tests {
         tar_end(&mut t);
         fs::write(d.join("x.tar"), &t).unwrap();
         let o = ExtractOptions {
-            strip_prefix: "nope".into(),
+            strip_prefix: Some("nope".into()),
             ..Default::default()
         };
         let e = extract(&d.join("x.tar"), &d.join("out"), &o).unwrap_err();
@@ -2489,7 +3011,7 @@ mod tests {
         ]);
         fs::write(d.join("x.zip"), &z).unwrap();
         let o = ExtractOptions {
-            strip_prefix: "root".into(),
+            strip_prefix: Some("root".into()),
             ..Default::default()
         };
         extract(&d.join("x.zip"), &d.join("out"), &o).unwrap();
@@ -2520,7 +3042,7 @@ mod tests {
         assert!(d.join("out2/other/z").exists());
         // prefix error lists all
         let o = ExtractOptions {
-            strip_prefix: "x".into(),
+            strip_prefix: Some("x".into()),
             ..Default::default()
         };
         let e = extract(&d.join("x.zip"), &d.join("out3"), &o).unwrap_err();
@@ -2627,7 +3149,7 @@ mod tests {
             .unwrap();
         assert!(st.success());
         let o = ExtractOptions {
-            strip_prefix: "pkg".into(),
+            strip_prefix: Some("pkg".into()),
             ..Default::default()
         };
         extract(&d.join("a.zip"), &d.join("out"), &o).unwrap();
@@ -2667,7 +3189,7 @@ mod tests {
             return;
         }
         let o = ExtractOptions {
-            strip_prefix: "proj".into(),
+            strip_prefix: Some("proj".into()),
             ..Default::default()
         };
         extract(&d.join("a.tar.gz"), &d.join("out"), &o).unwrap();
@@ -3020,7 +3542,7 @@ mod tests {
 
         fs::write(d.join("pax.tar"), &t).unwrap();
         let opts = ExtractOptions {
-            strip_prefix: "pkg".to_string(),
+            strip_prefix: Some("pkg".to_string()),
             ..Default::default()
         };
         extract(&d.join("pax.tar"), &d.join("out_pax"), &opts).unwrap();
