@@ -814,6 +814,30 @@ fn package_lookup_tracks_ignores_and_deleted_options() {
     assert!(lookup().package_exists);
 }
 
+#[test]
+fn package_lookup_ignores_non_file_bazelignore() {
+    let (fs, ws) = mem_world(&[("a/BUILD", "")]);
+    let ignore = ws.get_relative_str(".bazelignore");
+    fs.create_directory_and_parents(&ignore).unwrap();
+    let exec = SkyframeExecutor::new(fs.clone() as Arc<dyn FileSystem>, ws);
+    let key = SkyKey::PackageLookup(pkg("a"));
+    let result = exec.evaluator.evaluate(std::slice::from_ref(&key));
+    assert!(
+        result
+            .get::<PackageLookupValue>(&key)
+            .unwrap()
+            .package_exists
+    );
+    fs.delete(&ignore).unwrap();
+    fs.write_file(&ignore, b"a\n").unwrap();
+    exec.sync("same");
+    let result = exec.evaluator.evaluate(std::slice::from_ref(&key));
+    assert_eq!(
+        result.get::<PackageLookupValue>(&key).unwrap().reason,
+        PackageLookupReason::Deleted
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn stat_diff_checks_racy_and_future_mtimes_for_all_file_types() {

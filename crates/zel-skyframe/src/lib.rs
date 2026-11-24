@@ -1187,25 +1187,38 @@ impl SkyFunction for PackageLookupFunction {
             )))));
         }
 
-        for name in [".bazelignore", "REPO.bazel"] {
-            let path = RootedPath::to_rooted_path(repo_root.clone(), PathFragment::create(name))
+        let ignore_rp =
+            RootedPath::to_rooted_path(repo_root.clone(), PathFragment::create(".bazelignore"))
                 .map_err(SkyFunctionError::persistent)?;
-            if resolve_file_state(env, &path)?.is_none() {
-                return Ok(None);
-            }
+        let Some((_, ignore_state, _)) = resolve_file_state(env, &ignore_rp)? else {
+            return Ok(None);
+        };
+        let repo_rp =
+            RootedPath::to_rooted_path(repo_root.clone(), PathFragment::create("REPO.bazel"))
+                .map_err(SkyFunctionError::persistent)?;
+        if resolve_file_state(env, &repo_rp)?.is_none() {
+            return Ok(None);
         }
         let ignore_path = repo_root.get_relative_str(".bazelignore");
-        let prefixes = match self.fs.read_file(&ignore_path) {
-            Ok(bytes) => zel_packages::lookup::parse_bazelignore(&String::from_utf8_lossy(&bytes))
-                .map_err(|e| {
-                    SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
-                })?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => {
-                return Err(SkyFunctionError::transient(format!(
-                    "Error reading .bazelignore: {e}"
-                )))
+        let prefixes = if matches!(
+            ignore_state,
+            FileStateValue::RegularFile { .. } | FileStateValue::RegularFileProxy { .. }
+        ) {
+            match self.fs.read_file(&ignore_path) {
+                Ok(bytes) => {
+                    zel_packages::lookup::parse_bazelignore(&String::from_utf8_lossy(&bytes))
+                        .map_err(|e| {
+                            SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
+                        })?
+                }
+                Err(e) => {
+                    return Err(SkyFunctionError::transient(format!(
+                        "Error reading .bazelignore: {e}"
+                    )))
+                }
             }
+        } else {
+            Vec::new()
         };
         let ignored = zel_packages::lookup::IgnoredSubdirectories {
             prefixes,
