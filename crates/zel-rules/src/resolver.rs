@@ -1724,6 +1724,61 @@ impl TargetResolver {
     }
 }
 
+fn merge_execution_properties(
+    platform: &BTreeMap<String, String>,
+    target: &BTreeMap<String, String>,
+    group: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (properties, scope) in [
+        (platform, None),
+        (platform, group),
+        (target, None),
+        (target, group),
+    ] {
+        for (key, value) in properties {
+            let (entry_group, name) = match key.split_once('.') {
+                Some((prefix, name)) => (Some(prefix), name),
+                None => (None, key.as_str()),
+            };
+            if entry_group == scope {
+                if value.is_empty() {
+                    result.remove(name);
+                } else {
+                    result.insert(name.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn validate_execution_property_groups(
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+    groups: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let groups: std::collections::BTreeSet<String> = groups.into_iter().collect();
+    if let Some(value) = rule.attr_or_default("exec_properties") {
+        if let AttrValue::StrDict(properties) =
+            zel_analysis::select::resolve_select(&value, "exec_properties", rule, cfg, resolver)?
+        {
+            for (key, _) in properties {
+                if let Some((group, _)) = key.split_once('.') {
+                    if !groups.contains(group) {
+                        return Err(format!(
+                            "in exec_properties attribute of {}: unknown execution group '{group}'",
+                            rule.label.canonical_form()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `from` matches a package_group `packages` entry; unqualified specs name packages of
 /// the package_group's own repository (`group_repo`), and `@repo//...` uses `mapping`.
 fn package_spec_matches(
@@ -1771,6 +1826,62 @@ impl DepResolver for TargetResolver {
         cfg: &BuildConfigurationKey,
     ) -> Result<BuildConfigurationKey, String> {
         self.config.platform_mapping.map(cfg)
+    }
+
+    fn execution_properties(
+        &self,
+        rule: &RuleInstance,
+        cfg: &BuildConfigurationKey,
+        platform: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let resolver: Arc<dyn DepResolver> = self.me();
+        let platform = platform
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.default_exec_platform());
+        let default_host = format!(
+            "@@{}//host:host",
+            self.config.platforms_repo.trim_start_matches('@')
+        );
+        let ct = if platform == default_host {
+            crate::toolchain::configured_host_platform(cfg, &resolver, &self.config)?
+        } else {
+            let label = Label::parse_canonical(&platform).map_err(|e| e.to_string())?;
+            resolver.configured_target(&label, &cfg.to_core_only())?
+        };
+        let mut platform_properties = BTreeMap::new();
+        let Some(zel_starlark::Value::ProviderInstance { fields, .. }) =
+            ct.providers.get("PlatformInfo")
+        else {
+            return Err(format!("{platform} does not provide PlatformInfo"));
+        };
+        if let Some(zel_starlark::Value::Dict(properties)) = fields.get("exec_properties") {
+            for (key, value) in properties.lock().unwrap().items() {
+                if let (zel_starlark::Value::String(key), zel_starlark::Value::String(value)) =
+                    (key, value)
+                {
+                    platform_properties.insert(key, value);
+                }
+            }
+        }
+        let target_properties = match rule.attr_or_default("exec_properties") {
+            Some(value) => match zel_analysis::select::resolve_select(
+                &value,
+                "exec_properties",
+                rule,
+                cfg,
+                self,
+            )? {
+                AttrValue::StrDict(properties) => properties.into_iter().collect(),
+                _ => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
+        Ok(merge_execution_properties(
+            &platform_properties,
+            &target_properties,
+            group,
+        ))
     }
 
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
@@ -2234,6 +2345,32 @@ pub(crate) fn source_file_target_with_layout(
 #[cfg(test)]
 mod reuse_tests {
     use super::*;
+
+    #[test]
+    fn execution_properties_merge_platform_and_group_overrides() {
+        let platform = BTreeMap::from([
+            ("shared".into(), "platform".into()),
+            ("remove".into(), "platform".into()),
+            ("worker.shared".into(), "platform-group".into()),
+            ("worker.only".into(), "group-only".into()),
+        ]);
+        let target = BTreeMap::from([
+            ("shared".into(), "target".into()),
+            ("remove".into(), "".into()),
+            ("worker.shared".into(), "target-group".into()),
+        ]);
+        assert_eq!(
+            merge_execution_properties(&platform, &target, None),
+            BTreeMap::from([("shared".into(), "target".into())])
+        );
+        assert_eq!(
+            merge_execution_properties(&platform, &target, Some("worker")),
+            BTreeMap::from([
+                ("shared".into(), "target-group".into()),
+                ("only".into(), "group-only".into()),
+            ])
+        );
+    }
 
     #[derive(Debug)]
     struct CustomExpander;

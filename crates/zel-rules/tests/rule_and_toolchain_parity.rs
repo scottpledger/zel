@@ -23,6 +23,102 @@ fn resolver_for(fs: Arc<InMemoryFileSystem>, root: PathFragment) -> Arc<TargetRe
 }
 
 #[test]
+fn target_execution_properties_reach_actions_by_group() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    a = ctx.actions.declare_file(ctx.label.name + ".a")
+    b = ctx.actions.declare_file(ctx.label.name + ".b")
+    ctx.actions.run_shell(outputs = [a], command = "touch $1", arguments = [a.path], mnemonic = "Main")
+    ctx.actions.run_shell(outputs = [b], command = "touch $1", arguments = [b.path], mnemonic = "Worker", exec_group = "worker")
+    return [DefaultInfo(files = depset([a, b]))]
+probe = rule(implementation = _impl, exec_groups = {"worker": exec_group()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "probe")
+platform(name = "exec", exec_properties = {"shared": "platform", "remove": "yes", "worker.group": "platform-group"})
+probe(name = "good", exec_properties = {"shared": "target", "remove": "", "worker.group": "target-group"})
+probe(name = "bad", exec_properties = {"missing.key": "value"})
+genrule(name = "native", outs = ["native.out"], cmd = "touch $@", exec_properties = {"shared": "native", "remove": ""})
+"#,
+    );
+    let lc = LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    let mut acfg = AnalysisConfig::new();
+    acfg.extra_execution_platforms = vec![Label::parse_canonical("//:exec").unwrap()];
+    let resolver = TargetResolver::new(PackageLoader::new(lc), acfg);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:good").unwrap(), &cfg)
+        .unwrap();
+    let main = ct
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Main")
+        .unwrap();
+    let worker = ct
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Worker")
+        .unwrap();
+    assert_eq!(
+        main.exec_properties.get("shared").map(String::as_str),
+        Some("target")
+    );
+    assert!(!main.exec_properties.contains_key("remove"));
+    assert_eq!(
+        worker.exec_properties.get("group").map(String::as_str),
+        Some("target-group")
+    );
+    assert_eq!(
+        worker.exec_properties.get("shared").map(String::as_str),
+        Some("target")
+    );
+    assert!(!worker.exec_properties.contains_key("remove"));
+    let Some(zel_analysis::ActionAnalysisMetadata::SpawnAction { execution_info, .. }) =
+        worker.lower().into_iter().next()
+    else {
+        panic!("expected spawn action");
+    };
+    assert_eq!(
+        execution_info
+            .get("exec-property:group")
+            .map(String::as_str),
+        Some("target-group")
+    );
+    assert!(!execution_info.contains_key("exec-property:remove"));
+    let native = resolver
+        .analyze(&Label::parse_canonical("//:native").unwrap(), &cfg)
+        .unwrap();
+    let action = native
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Genrule")
+        .unwrap();
+    assert_eq!(
+        action.exec_properties.get("shared").map(String::as_str),
+        Some("native")
+    );
+    assert!(!action.exec_properties.contains_key("remove"));
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("unknown execution group 'missing'"), "{err}");
+}
+
+#[test]
 fn ctx_features_merges_package_rule_and_global_features() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

@@ -809,6 +809,12 @@ fn analyze_rule_inner(
                 .exec_group_toolchains
                 .insert("test".to_string(), tc.toolchains);
         }
+        resolver::validate_execution_property_groups(
+            rule,
+            &cfg,
+            resolver.as_ref(),
+            inputs.exec_group_platforms.keys().cloned(),
+        )?;
         let mut ct = analyze_starlark_rule(rule, &cfg, inputs)?;
         ct.visibility = rule.extra.effective_visibility.clone();
         if ct.incompatible.is_none() {
@@ -846,6 +852,14 @@ fn analyze_rule_inner(
         resolver: &resolver,
         acfg,
     };
+    if !is_plat {
+        resolver::validate_execution_property_groups(
+            rule,
+            config,
+            resolver.as_ref(),
+            rule.is_test_rule().then(|| "test".to_string()),
+        )?;
+    }
     let mut ct = match rule.rule_class.as_str() {
         "filegroup" => native::filegroup(&n)?,
         "alias" => native::alias(&n)?,

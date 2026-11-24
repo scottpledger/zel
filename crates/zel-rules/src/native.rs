@@ -207,6 +207,12 @@ fn finish(
         .bool_option("incompatible_allow_tags_propagation", true);
     let mut actions = actions;
     for a in &mut actions {
+        a.exec_properties = n.resolver.execution_properties(
+            n.rule,
+            n.cfg,
+            a.exec_platform.as_deref(),
+            a.exec_group.as_deref(),
+        )?;
         if allow_tags && matches!(a.kind, ActionKind::Spawn { .. }) {
             zel_analysis::action::propagate_rule_tags(n.rule, &mut a.execution_requirements);
         }
