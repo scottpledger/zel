@@ -1091,6 +1091,85 @@ fn test_bep_undeclared_outputs_zip_and_nozip_names() {
     );
 }
 
+#[test]
+fn deprecated_label_apis_flag_reloads_starlark() {
+    let w = make_ws("label-api-flag");
+    w.write(
+        "defs.bzl",
+        r#"
+def check():
+    label = Label("//:x")
+    if hasattr(label, "relative"):
+        fail("deprecated Label API is enabled")
+    if label.repo_root != "":
+        fail("incorrect repo_root")
+"#,
+    );
+    w.write("BUILD", "load('//:defs.bzl', 'check')\ncheck()\n");
+    let enabled = w.run(&["query", "//:all"]);
+    assert_ne!(enabled.code, 0, "{}", enabled.err);
+    assert!(
+        enabled.err.contains("deprecated Label API is enabled"),
+        "{}",
+        enabled.err
+    );
+    let disabled = w.run(&[
+        "query",
+        "--noincompatible_enable_deprecated_label_apis",
+        "//:all",
+    ]);
+    assert_eq!(disabled.code, 0, "{}", disabled.err);
+    let enabled_again = w.run(&["query", "//:all"]);
+    assert_ne!(enabled_again.code, 0, "{}", enabled_again.err);
+    assert!(
+        enabled_again
+            .err
+            .contains("deprecated Label API is enabled"),
+        "{}",
+        enabled_again.err
+    );
+}
+
+#[test]
+fn deprecated_label_apis_flag_applies_during_analysis() {
+    let w = make_ws("label-api-analysis");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    if hasattr(Label("//:x"), "relative"):
+        fail("deprecated Label API is enabled in analysis")
+    return []
+probe = rule(implementation = _impl)
+"#,
+    );
+    w.write("BUILD", "load('//:defs.bzl', 'probe')\nprobe(name='p')\n");
+    let enabled = w.run(&["build", "//:p"]);
+    assert_ne!(enabled.code, 0, "{}", enabled.err);
+    assert!(
+        enabled
+            .err
+            .contains("deprecated Label API is enabled in analysis"),
+        "{}",
+        enabled.err
+    );
+    let disabled = w.run(&[
+        "build",
+        "--noincompatible_enable_deprecated_label_apis",
+        "//:p",
+    ]);
+    assert_eq!(disabled.code, 0, "{}", disabled.err);
+    let enabled_again = w.run(&["build", "//:p"]);
+    assert_ne!(enabled_again.code, 0, "{}", enabled_again.err);
+    assert!(
+        enabled_again
+            .err
+            .contains("deprecated Label API is enabled in analysis"),
+        "{}",
+        enabled_again.err
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn blazel_utils_workspace_root_sibling_layout_and_unmapped_repos_e2e() {

@@ -503,7 +503,7 @@ impl PackageLoader {
             "macro" => return self.define_macro(ctx, owner, pos, kw),
             "aspect" => return self.define_aspect(ctx, owner, pos, kw),
             "subrule" => return self.define_subrule(ctx, owner, pos, kw),
-            "Label" => return self.label_fn(ctx, owner, &pos),
+            "Label" => return self.label_fn(ctx, &pos, &kw),
             n if n.starts_with("attr.") => return self.attr_fn(ctx, &n[5..], pos, kw),
             "call:rule" => return self.call_starlark_rule(ctx, state, pos, kw),
             "provider" => return crate::provider::define_provider(ctx, pos, kw),
@@ -1430,22 +1430,25 @@ impl PackageLoader {
         Ok(Value::None)
     }
 
-    fn label_fn(&self, ctx: &EvalContext, owner: &PackageIdentifier, pos: &[Value]) -> HostResult {
+    fn label_fn(&self, ctx: &EvalContext, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
+        check_kwargs("Label", kw, &["input"]).map_err(|e| herr(ctx, e))?;
+        if pos.len() > 1 || (!pos.is_empty() && kw.contains_key("input")) {
+            return Err(herr(ctx, "Label() accepts no more than 1 positional argument"));
+        }
         let v = pos
             .first()
+            .or_else(|| kw.get("input"))
             .ok_or_else(|| herr(ctx, "Label() missing 1 required positional argument: input"))?;
         match v {
             Value::Label(_) => Ok(v.clone()),
             Value::String(s) => {
                 // A function defined in a .bzl resolves labels against that .bzl's repository,
                 // even when it is called from a BUILD file of another repository.
-                let defining = ctx.current_label_ctx();
-                let (pkg, mapping) = match &defining {
-                    Some((p, m)) => (p, m.clone()),
-                    None => (owner, self.cfg.lookup.resolver.mapping(owner.repository())),
-                };
+                let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                    herr(ctx, "Label() requires a defining module or package context")
+                })?;
                 let cctx = ConvertCtx {
-                    pkg,
+                    pkg: &pkg,
                     mapping: &mapping,
                     rule_class: "Label",
                 };

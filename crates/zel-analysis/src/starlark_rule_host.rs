@@ -278,26 +278,9 @@ fn dispatch(
         return match v {
             Value::Label(_) => Ok(v.clone()),
             Value::String(s) => {
-                let (pkg, mapping) = match ctx.current_label_ctx() {
-                    Some((p, m)) => (p, m),
-                    None => {
-                        let owner = st.label.package_identifier();
-                        let ordered: Vec<(String, zel_cmdline::RepositoryName)> = st
-                            .inputs
-                            .resolver
-                            .repo_mapping_entries(owner.repository().name())
-                            .into_iter()
-                            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-                            .collect();
-                        (
-                            owner.clone(),
-                            zel_cmdline::RepositoryMapping::new_ordered(
-                                ordered,
-                                owner.repository().clone(),
-                            ),
-                        )
-                    }
-                };
+                let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                    StarlarkError("Label() requires a defining module or package context".into())
+                })?;
                 zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
                     .map(Value::Label)
                     .map_err(|e| StarlarkError(e.to_string()))

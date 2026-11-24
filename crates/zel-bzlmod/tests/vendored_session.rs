@@ -60,6 +60,7 @@ fn fetch_all_repos_from_vendored_registry() {
         repo_contents_cache: None,
         experimental_repository_ctx_execute_wasm: false,
         experimental_sibling_repository_layout: false,
+        incompatible_enable_deprecated_label_apis: true,
         incompatible_no_implicit_watch_label: true,
         incompatible_use_cc_configure_from_rules_cc: false,
         isolated_extension_usages: false,
