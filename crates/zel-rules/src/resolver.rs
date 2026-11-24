@@ -946,6 +946,8 @@ impl TargetResolver {
                                         })))
                                 || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::StrList(ref values))
                                     if values.iter().any(|v| v == "//command_line_option/fragment:test"))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::LabelList(ref values))
+                                    if values.iter().any(|v| v.canonical_form() == "//command_line_option/fragment:test"))
                                 || (r.testonly
                                     && cfg.bool_option(
                                         "experimental_retain_test_configuration_across_testonly",

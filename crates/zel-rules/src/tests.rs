@@ -740,6 +740,7 @@ fn test_fragment_is_retained_for_config_settings_that_reference_test_options() {
 config_setting(name = "test_option", values = {"test_filter": "foo"})
 config_setting(name = "other_option", values = {"cpu": "k8"})
 filegroup(name = "ordinary")
+filegroup(name = "test_fragment", transitive_configs = ["//command_line_option/fragment:test"])
 alias(name = "alias", actual = ":ordinary")
 label_flag(name = "flag", build_setting_default = ":ordinary")
 label_setting(name = "setting", build_setting_default = ":ordinary")
@@ -759,6 +760,7 @@ label_setting(name = "setting", build_setting_default = ":ordinary")
     assert!(has_test_options("//:test_option"));
     assert!(!has_test_options("//:other_option"));
     assert!(!has_test_options("//:ordinary"));
+    assert!(has_test_options("//:test_fragment"));
     let ct = r
         .analyze(&Label::parse_canonical("//:test_option").unwrap(), &cfg)
         .unwrap();
