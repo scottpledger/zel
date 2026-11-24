@@ -342,6 +342,45 @@ mod tests {
     }
 
     #[test]
+    fn depth_matches_bazel_for_flat_and_nested_sets() {
+        let empty = Depset::new(DepsetOrder::Default, vec![], vec![]).unwrap();
+        assert_eq!(empty.depth(), 0);
+
+        let singleton = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("a".into())],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(singleton.depth(), 1);
+
+        let flat = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![
+                    Value::String("a".into()),
+                    Value::String("b".into()),
+                    Value::String("c".into()),
+                ],
+                vec![],
+            )
+            .unwrap(),
+        );
+        assert_eq!(flat.depth(), 2);
+
+        let compacted = Depset::new(DepsetOrder::Default, vec![], vec![Arc::clone(&flat)]).unwrap();
+        assert_eq!(compacted.depth(), 2);
+
+        let nested = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("d".into())],
+            vec![flat],
+        )
+        .unwrap();
+        assert_eq!(nested.depth(), 3);
+    }
+
+    #[test]
     fn depset_parity_repr_identity_and_transitive_types() {
         assert!(DepsetOrder::parse("stable").is_err());
         assert_eq!(

@@ -71,6 +71,8 @@ pub struct AnalysisConfig {
     pub shell_executable: Option<String>,
     /// `--experimental_sibling_repository_layout`.
     pub sibling_repository_layout: bool,
+    /// Main repository name used for runfiles location expansion.
+    pub workspace_name: String,
     expansion_cache: Arc<Mutex<ExpansionCache>>,
 }
 
@@ -101,6 +103,14 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
 }
 
 impl AnalysisConfig {
+    pub fn workspace_name(&self) -> &str {
+        if self.workspace_name.is_empty() {
+            "_main"
+        } else {
+            &self.workspace_name
+        }
+    }
+
     /// Expands one registered toolchain target pattern (memoized per pattern string).
     pub fn expand_toolchain_pattern(
         &self,
@@ -245,6 +255,7 @@ impl AnalysisConfig {
             allow_unresolved_symlinks: true,
             check_visibility: true,
             platforms_repo: "platforms".to_string(),
+            workspace_name: "_main".to_string(),
             ..Default::default()
         }
     }
@@ -270,6 +281,7 @@ impl AnalysisConfig {
             platforms_repo,
             shell_executable,
             sibling_repository_layout,
+            workspace_name,
             // Derived memoization cache invalidated via `state_generation` whenever inputs change.
             expansion_cache: _,
         } = self;
@@ -287,6 +299,7 @@ impl AnalysisConfig {
             platforms_repo: o_platforms_repo,
             shell_executable: o_shell_executable,
             sibling_repository_layout: o_sibling_repository_layout,
+            workspace_name: o_workspace_name,
             expansion_cache: _,
         } = other;
         let expander_matches = match (expander, o_expander) {
@@ -311,6 +324,7 @@ impl AnalysisConfig {
             && platforms_repo == o_platforms_repo
             && shell_executable == o_shell_executable
             && sibling_repository_layout == o_sibling_repository_layout
+            && workspace_name == o_workspace_name
     }
 }
 
@@ -1034,6 +1048,12 @@ impl TargetResolver {
         let _root_owner_guard = RootAspectOwnerGuard(self);
         let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(me);
         inputs.nested_set_depth_limit = self.loader.config().semantics.nested_set_depth_limit;
+        inputs.workspace_name = self.config.workspace_name().to_string();
+        inputs.target_cpu = Some(crate::toolchain::target_cpu(
+            cfg,
+            &inputs.resolver,
+            &self.config,
+        )?);
         inputs.sibling_repository_layout =
             self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
         inputs.exec_platform = Some(self.config.default_exec_platform());

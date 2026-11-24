@@ -167,6 +167,8 @@ pub struct AnalysisInputs {
     /// Extra Make variables (from toolchains' `TemplateVariableInfo`).
     pub extra_make_variables: BTreeMap<String, String>,
     pub workspace_name: String,
+    /// TARGET_CPU computed from the target platform.
+    pub target_cpu: Option<String>,
     /// `--allow_unresolved_symlinks`.
     pub allow_unresolved_symlinks: bool,
     /// `--incompatible_compact_repo_mapping_manifest` (default true).
@@ -195,6 +197,7 @@ impl AnalysisInputs {
             toolchains: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
             workspace_name: "_main".to_string(),
+            target_cpu: None,
             allow_unresolved_symlinks: true,
             compact_repo_mapping: true,
             exec_platform: None,
@@ -409,15 +412,16 @@ impl CtxState {
         )
     }
     fn genfiles_dir(&self) -> String {
-        Artifact::bin_dir_for_repo(
+        Artifact::output_dir_for_repo(
             &self.cfg.mnemonic(),
             self.label.package_identifier().repository(),
             self.inputs.sibling_repository_layout,
+            self.cfg.genfiles_root(),
         )
     }
     fn root(&self) -> ArtifactRoot {
         if self.output_to_genfiles && !self.in_subrule.load(std::sync::atomic::Ordering::Relaxed) {
-            ArtifactRoot::Genfiles
+            self.cfg.genfiles_root()
         } else {
             ArtifactRoot::Bin
         }

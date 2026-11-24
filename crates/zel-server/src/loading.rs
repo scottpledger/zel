@@ -1266,6 +1266,23 @@ mod tests {
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
 
+        let rt = runtime(&[("BUILD", "flat = depset([1, 2, 3])\nfilegroup(name = 'ok')")]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=1", "//:ok"],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        assert!(
+            o.stderr.contains("depset depth 2 exceeds limit (1)"),
+            "{}",
+            o.stderr
+        );
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=2", "//:ok"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
         let rt = runtime(&[
             ("BUILD", "load(':rule.bzl', 'my_rule')\nmy_rule(name = 'ok')"),
             ("rule.bzl", "def _impl(ctx):\n    a = depset([1])\n    b = depset([2], transitive = [a])\n    return []\nmy_rule = rule(implementation = _impl)\n"),

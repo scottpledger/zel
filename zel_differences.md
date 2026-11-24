@@ -2,6 +2,12 @@
 
 Audit in progress (started 2026-11-04). Zel: `~/Development/zel` (~13.7k lines of Rust across 19 crates). Bazel reference: `~/Development/bazel`.
 
+## Action-conflict recovery observation (Bazel 9.3.2)
+
+With `--keep_going`, Bazel can retain one of two non-shareable actions for the same output. For a prefix-conflict fixture with two owners and one healthy target, it reported `1 of 3` successful targets but also built and displayed one conflicting owner as up-to-date. Zel treats both prefix-conflict owners as failed and does not execute either; its count reflects the targets actually selected for execution. Conflict winner ordering for identical outputs may differ.
+
+For a test rule, Bazel 9.3.2 still builds the executable and runfiles with `build --output_groups=-default`: the default `_hidden_top_level_INTERNAL_` group requires them. Subtracting that group as well, or replacing the groups with a bare name, suppresses them. Thus removing `default` alone does not necessarily mean no test artifacts are built.
+
 ## Smoke-test observations (manual run of `target/debug/zel --batch` in a tiny temp workspace)
 
 - **[DIFFERENT]** `zel build //:nonexistent` prints `INFO: Analyzed 1 target.` / `Build completed successfully, 1 total actions` and exits 0. Bazel fails with `ERROR: no such target '//:nonexistent'` (exit 1).

@@ -674,6 +674,8 @@ fn analyze_rule_inner(
         if let Some(loader) = resolver.package_loader() {
             inputs.nested_set_depth_limit = loader.config().semantics.nested_set_depth_limit;
         }
+        inputs.workspace_name = acfg.workspace_name().to_string();
+        inputs.target_cpu = Some(toolchain::target_cpu(&cfg, &resolver, acfg)?);
         inputs.allow_unresolved_symlinks = acfg.allow_unresolved_symlinks;
         inputs.compact_repo_mapping = !acfg.no_compact_repo_mapping;
         inputs.sibling_repository_layout = acfg.sibling_repository_layout
