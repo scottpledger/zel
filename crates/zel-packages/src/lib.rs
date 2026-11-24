@@ -46,6 +46,9 @@ pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};
 pub use rule_class::RuleClass;
 pub use zel_cmdline::{InvalidPackageNameError, RelativePackageNameResolver};
 
+/// Input attribute values and the corresponding result of a computed default.
+pub type ComputedDefaultCase = (Vec<(String, AttrValue)>, AttrValue);
+
 /// Extra per-rule information of the typed model (`Rule.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleExtra {
@@ -57,7 +60,7 @@ pub struct RuleExtra {
     /// Implicit output labels, keyed by their Starlark output name, expanded during loading.
     pub implicit_outputs: BTreeMap<String, Vec<Label>>,
     /// Precomputed values indexed by the input attribute values used for each computation.
-    pub computed_defaults: BTreeMap<String, Vec<(Vec<(String, AttrValue)>, AttrValue)>>,
+    pub computed_defaults: BTreeMap<String, Vec<ComputedDefaultCase>>,
     /// `/path/BUILD:line:col` of the call that created the rule.
     pub location: Option<String>,
     /// `generator_name` (the enclosing macro's `name`), if created by a macro.
