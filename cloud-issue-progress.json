@@ -1,0 +1,52 @@
+{
+  "repository": "scottpledger/zel",
+  "purpose": "Finite remote coordination checkpoint; do not merge this artifact into main.",
+  "recorded_on": "2026-11-24",
+  "handoff_source_commit": "1bcd7935",
+  "max_active_issue_workers": 4,
+  "merge_policy": "Coordinator serializes merges after current main, current head, six successful gates, resolved review, and expected-head guard are verified.",
+  "verified": {
+    "pr_185": "merged at 0d846f2344ef03cf398868db7488127fe2087025; six PR gates passed",
+    "issue_82": "closed; in progress label removed",
+    "main_ci": "run 45503829895 was in progress at last inspection"
+  },
+  "workers": [
+    {
+      "issue": 86,
+      "pr": 176,
+      "remote_branch": "scottpledger-fix-rule-outputs-and-defaults",
+      "checkpoint_head": "705bc2a46c9c8373cb4e3a28312032b5ea9c7647",
+      "worker_id": "bc4c1b35-898a-4aa8-abf2-b6b55bd3b550",
+      "worktree": "session files/issue-86",
+      "status": "started; reconcile corrected main and prepare existing PR"
+    },
+    {
+      "issue": 87,
+      "pr": 181,
+      "remote_branch": "scottpledger-platform-configuration-parity",
+      "checkpoint_head": "d13e34803a713ed5d5c18471ad786cab43c3a242",
+      "worker_id": "6a99c817-6c62-468f-aa5b-94769046912f",
+      "worktree": "session files/issue-87",
+      "status": "started; reconcile corrected main and prepare existing PR"
+    },
+    {
+      "issue": 74,
+      "pr": null,
+      "remote_branch": "scottpledger-bazel-auxiliary-tools",
+      "checkpoint_head": "f5cd936345e76d23ffaf4fa3c6673e8c6b1a0904",
+      "worker_id": "d6550b2f-d1fb-47d1-b047-be6b3c8102b4",
+      "worktree": "session files/issue-74",
+      "status": "started; complete full auxiliary-tool scope from partial checkpoint"
+    },
+    {
+      "issue": 148,
+      "pr": null,
+      "remote_branch": "scottpledger-archive-extraction-parity",
+      "checkpoint_head": "5d9bf096b5c6bd8d8b4e7da43a3790d3a0426846",
+      "worker_id": "2bf11b3e-45e2-4fb3-aa31-df7c3a67a74b",
+      "worktree": "session files/issue-148",
+      "status": "started; complete extraction parity from partial checkpoint"
+    }
+  ],
+  "limitations": "Worker IDs and session worktree paths are host-local, not portable. Remote host lifetime, laptop-disconnect behavior and coordination notification delivery remain unverified. If execution stops, resume from pushed branches and live GitHub state."
+}
