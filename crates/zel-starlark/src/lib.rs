@@ -3804,40 +3804,38 @@ impl EvalContext {
                 kw_args,
                 &self.mutability,
             ),
-            Value::Label(l) => {
-                match method {
-                    "same_package_label" => {
-                        let n = pos_args.first().and_then(|v| v.as_str()).ok_or_else(|| {
-                            StarlarkError(format!("{loc}: same_package_label() takes a string"))
-                        })?;
-                        zel_cmdline::Label::create(l.package_identifier().clone(), n)
-                            .map(Value::Label)
-                            .map_err(|e| StarlarkError(format!("{loc}: {e}")))
-                    }
-                    "relative" if self.semantics.incompatible_enable_deprecated_label_apis => {
-                        let raw = pos_args.first().and_then(|v| v.as_str()).ok_or_else(|| {
-                            StarlarkError(format!("{loc}: {method}() takes a string"))
-                        })?;
-                        let (_, mapping) = self.current_label_ctx().ok_or_else(|| {
-                            StarlarkError(format!(
-                                "{loc}: Label.relative() requires a defining module or package context"
-                            ))
-                        })?;
-                        let parsed = zel_cmdline::Label::parse_with_package_context(
-                            raw,
-                            l.package_identifier(),
-                            &mapping,
-                        );
-                        parsed
-                            .map(zel_cmdline::Label::with_unambiguous_display)
-                            .map(Value::Label)
-                            .map_err(|e| StarlarkError(format!("{loc}: {e}")))
-                    }
-                    other => Err(StarlarkError(format!(
-                        "{loc}: type 'Label' has no method '{other}'"
-                    ))),
+            Value::Label(l) => match method {
+                "same_package_label" => {
+                    let n = pos_args.first().and_then(|v| v.as_str()).ok_or_else(|| {
+                        StarlarkError(format!("{loc}: same_package_label() takes a string"))
+                    })?;
+                    zel_cmdline::Label::create(l.package_identifier().clone(), n)
+                        .map(Value::Label)
+                        .map_err(|e| StarlarkError(format!("{loc}: {e}")))
                 }
-            }
+                "relative" if self.semantics.incompatible_enable_deprecated_label_apis => {
+                    let raw = pos_args.first().and_then(|v| v.as_str()).ok_or_else(|| {
+                        StarlarkError(format!("{loc}: {method}() takes a string"))
+                    })?;
+                    let (_, mapping) = self.current_label_ctx().ok_or_else(|| {
+                        StarlarkError(format!(
+                            "{loc}: Label.relative() requires a defining module or package context"
+                        ))
+                    })?;
+                    let parsed = zel_cmdline::Label::parse_with_package_context(
+                        raw,
+                        l.package_identifier(),
+                        &mapping,
+                    );
+                    parsed
+                        .map(zel_cmdline::Label::with_unambiguous_display)
+                        .map(Value::Label)
+                        .map_err(|e| StarlarkError(format!("{loc}: {e}")))
+                }
+                other => Err(StarlarkError(format!(
+                    "{loc}: type 'Label' has no method '{other}'"
+                ))),
+            },
             Value::List(l) => {
                 if !kw_args.is_empty() {
                     let k = kw_args.keys().next().unwrap();
