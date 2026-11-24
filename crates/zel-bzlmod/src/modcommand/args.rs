@@ -398,14 +398,15 @@ impl ExtensionArg {
         }
         let key = &ref_modules[0];
         let repo = insp.canonical_name(key).unwrap_or("");
-        let label = parse_repo_relative_label(&self.repo_relative_bzl_label).map_err(|e| {
-            invalid(format!(
-                "bad label format in {}: {e}",
-                self.repo_relative_bzl_label
-            ))
-        })?;
+        let label =
+            parse_repo_relative_label(&self.repo_relative_bzl_label, repo).map_err(|e| {
+                invalid(format!(
+                    "bad label format in {}: {e}",
+                    self.repo_relative_bzl_label
+                ))
+            })?;
         Ok(ExtensionId {
-            bzl_file: format!("@@{repo}{label}"),
+            bzl_file: label,
             name: self.extension_name.clone(),
             isolation_key: None,
         })
@@ -413,20 +414,17 @@ impl ExtensionArg {
 }
 
 /// Parses `//pkg:name` (or `//pkg`) into its normalized `//pkg:name` form.
-fn parse_repo_relative_label(label: &str) -> Result<String, String> {
-    let Some(rest) = label.strip_prefix("//") else {
+fn parse_repo_relative_label(label: &str, repo: &str) -> Result<String, String> {
+    if !label.starts_with("//") {
         return Err(format!(
             "invalid label '{label}': absolute label must begin with '@' or '//'"
         ));
-    };
-    let (pkg, name) = match rest.split_once(':') {
-        Some((p, n)) => (p, n.to_string()),
-        None => (rest, rest.rsplit('/').next().unwrap_or("").to_string()),
-    };
-    if name.is_empty() {
-        return Err(format!("invalid label '{label}': empty target name"));
     }
-    Ok(format!("//{pkg}:{name}"))
+    let owner = zel_cmdline::RepositoryName::create(repo).map_err(|e| e.to_string())?;
+    let mapping = zel_cmdline::RepositoryMapping::new(Default::default(), owner);
+    zel_cmdline::Label::parse_with_repo_mapping(label, &mapping)
+        .map(|l| l.unambiguous_canonical_form())
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -526,10 +524,26 @@ mod tests {
     #[test]
     fn repo_relative_label() {
         assert_eq!(
-            parse_repo_relative_label("//a/b:c.bzl").unwrap(),
-            "//a/b:c.bzl"
+            parse_repo_relative_label("//a/b:c.bzl", "repo+").unwrap(),
+            "@@repo+//a/b:c.bzl"
         );
-        assert_eq!(parse_repo_relative_label("//a/b").unwrap(), "//a/b:b");
-        assert!(parse_repo_relative_label("/a").is_err());
+        assert_eq!(
+            parse_repo_relative_label("//a/b", "repo+").unwrap(),
+            "@@repo+//a/b:b"
+        );
+        assert_eq!(
+            parse_repo_relative_label("//conditions:default", "repo+").unwrap(),
+            "@@//conditions:default"
+        );
+        assert_eq!(
+            parse_repo_relative_label("//visibility:public", "repo+").unwrap(),
+            "@@//visibility:public"
+        );
+        for label in ["/a", "//foo/...", "//foo//bar", "//pkg:a:b"] {
+            assert!(
+                parse_repo_relative_label(label, "repo+").is_err(),
+                "{label}"
+            );
+        }
     }
 }

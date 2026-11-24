@@ -28,7 +28,7 @@ pub enum ExtensionShow {
     All,
 }
 
-/// Character set used to draw the tree (`--charset`).
+/// Character set used for text output (`--charset`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Charset {
     Utf8,
@@ -614,7 +614,20 @@ pub fn run_mod(
     ext_info: &dyn ExtensionInfoProvider,
 ) -> Result<String, ModError> {
     run_mod_inner(resolution, subcommand, args, opts, repo_provider, ext_info)
+        .map(|out| {
+            if opts.charset == Charset::Ascii && opts.output != OutputFormat::StreamedProto {
+                ascii_output(&out)
+            } else {
+                out
+            }
+        })
         .map_err(ModError::finalize)
+}
+
+pub(crate) fn ascii_output(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect()
 }
 
 /// The checks `ModCommand` does before it evaluates anything: option values, subcommand, `validateArgs`.

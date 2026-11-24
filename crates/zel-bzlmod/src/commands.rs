@@ -220,7 +220,13 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
     }
     let mut inspector_errors: Vec<String> = Vec::new();
     let out = if lower == "dump_repo_mapping" {
-        dump_repo_mapping(&session, &rest, &mod_opts)
+        dump_repo_mapping(&session, &rest, &mod_opts).map(|s| {
+            if mod_opts.charset == crate::modcommand::Charset::Ascii {
+                crate::modcommand::ascii_output(&s)
+            } else {
+                s
+            }
+        })
     } else if lower == "tidy" {
         if !rest.is_empty() {
             Err((2, "the 'tidy' command doesn't take extra arguments. Type 'bazel help mod' for syntax and help.".to_string()))

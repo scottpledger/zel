@@ -637,7 +637,7 @@ fn version_ok(v: &str) -> Result<(), String> {
         .flat_map(|p| p.split('.')),
     ) {
         let numeric = !ident.is_empty() && ident.chars().all(|c| c.is_ascii_digit());
-        if ident.is_empty() || (numeric && ident.parse::<i64>().is_err()) {
+        if ident.is_empty() || (numeric && ident.parse::<u64>().is_err()) {
             return Err(format!("error parsing version: {v}"));
         }
     }
@@ -1309,6 +1309,15 @@ pub(crate) fn convert_custom_ext(def: &OptionDefinition, name: &str, raw: &str) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_version_accepts_unsigned_64_bit_segments() {
+        for value in ["foo@9223372036854775808", "foo@18446744073709551615"] {
+            assert!(module_arg(value).is_ok(), "{value}");
+            assert!(module_arg_list(value).is_ok(), "{value}");
+        }
+        assert!(module_arg("foo@18446744073709551616").is_err());
+    }
 
     fn m(r: R) -> String {
         r.unwrap_err().message

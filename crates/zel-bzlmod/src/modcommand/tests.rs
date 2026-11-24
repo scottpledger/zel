@@ -1190,6 +1190,22 @@ fn run(res: &Resolution, sub: &str, args: &[&str], opts: &ModOptions) -> Result<
 }
 
 #[test]
+fn extension_sort_compares_entire_package_names() {
+    let make = |pkg: &str| ExtensionId {
+        bzl_file: format!("@@repo//{pkg}:defs.bzl"),
+        name: "ext".into(),
+        isolation_key: None,
+    };
+    let sorted = super::inspector::sorted_unique_ext_ids(vec![make("foo/bar"), make("foo-bar")]);
+    assert_eq!(sorted, vec![make("foo-bar"), make("foo/bar")]);
+}
+
+#[test]
+fn ascii_output_replaces_non_ascii_scalars() {
+    assert_eq!(super::ascii_output("hello ä🌱"), "hello ??");
+}
+
+#[test]
 fn e2e_graph_and_deps() {
     let res = mvs_resolution("graph");
     let opts = ModOptions::default();
