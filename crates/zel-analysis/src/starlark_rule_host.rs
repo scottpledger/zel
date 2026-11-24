@@ -1493,6 +1493,26 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
     };
     let key = st.label.canonical_form();
     if let Some(raw) = st.cfg.flag_values.get(&key) {
+        if let Some(items) = st.cfg.flag_list_values.get(&key) {
+            let values = items
+                .iter()
+                .map(|part| {
+                    if allow_multiple {
+                        convert_flag_value(&ty, part)
+                    } else {
+                        Ok(Value::String(part.clone()))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StarlarkError)?;
+            if ty == "string_set" && !allow_multiple {
+                let set = zel_starlark::StarlarkSet::from_elements(values)?;
+                let value = Value::Set(Arc::new(Mutex::new(set)));
+                value.freeze();
+                return Ok(value);
+            }
+            return Ok(mk_list(values));
+        }
         if allow_multiple {
             let mut items = Vec::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
