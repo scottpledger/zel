@@ -50,7 +50,7 @@ jobs:
   test:
     name: Test & Self-Host (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os == 'macos-latest' && 90 || 45 }}
+    timeout-minutes: ${{ matrix.os != 'ubuntu-latest' && 90 || 45 }}
     strategy:
       fail-fast: false
       matrix:
@@ -103,7 +103,7 @@ jobs:
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
 
-      - name: Verify zel CLI smoke tests (Windows)
+      - name: Verify daemon and Bazelisk self-hosting (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
@@ -111,25 +111,53 @@ jobs:
           cargo build --locked --bin zel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $zel = (Resolve-Path ".\target\debug\zel.exe").Path
-          $ws = Join-Path $env:RUNNER_TEMP "zel-ci-smoke-ws"
-          $ob = Join-Path $env:RUNNER_TEMP "zel-ci-smoke-ob"
-          Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $ws, $ob
+          $root = Join-Path $env:RUNNER_TEMP ("zel-ci-" + [guid]::NewGuid())
+          $ws = Join-Path $root "ws"
+          $ob = Join-Path $root "ob"
+          $selfOb = Join-Path $root "self-ob"
+          $install = Join-Path $root "install"
+          $selfInstall = Join-Path $root "self-install"
           New-Item -ItemType Directory -Force -Path $ws | Out-Null
           Set-Content -Path (Join-Path $ws "WORKSPACE") -Value 'workspace(name = "smoke")'
           Set-Content -Path (Join-Path $ws "hello.txt") -Value 'hello'
           Set-Content -Path (Join-Path $ws "BUILD") -Value 'filegroup(name = "hello", srcs = ["hello.txt"])'
-          Push-Location $ws
           try {
-            & $zel --batch --output_base=$ob version
+            Push-Location $ws
+            try {
+              & $zel --output_base=$ob --install_base=$install version
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $pidFile = Join-Path $ob "server\server.pid.txt"
+              $serverPid = Get-Content $pidFile
+              & $zel --output_base=$ob --install_base=$install info release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $zel --output_base=$ob --install_base=$install query --noenable_bzlmod //:all
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $zel --output_base=$ob --install_base=$install build --noenable_bzlmod //:hello
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              if ((Get-Content $pidFile) -ne $serverPid) { throw "Daemon was not reused" }
+            } finally {
+              & $zel --output_base=$ob --install_base=$install shutdown
+              Pop-Location
+            }
+
+            go install github.com/bazelbuild/bazelisk@v1.27.0
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $zel --batch --output_base=$ob info release
+            $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
+            $env:USE_BAZEL_VERSION = $zel
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $zel --batch --output_base=$ob query --noenable_bzlmod //:all
+            $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            & $zel --batch --output_base=$ob build --noenable_bzlmod //:hello
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ((Get-Content (Join-Path $selfOb "server\server.pid.txt")) -ne $selfPid) {
+              throw "Self-host daemon was not reused"
+            }
           } finally {
-            Pop-Location
+            if (Test-Path (Join-Path $selfOb "server\server.pid.txt")) {
+              & $zel --output_base=$selfOb --install_base=$selfInstall shutdown
+            }
+            Remove-Item Env:USE_BAZEL_VERSION -ErrorAction SilentlyContinue
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root
           }
 
   bazel-rules-rs:

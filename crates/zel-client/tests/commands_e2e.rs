@@ -613,14 +613,14 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let o = e.run(&[], &["clean", "--async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let err = s(&o.stderr);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         err.contains("INFO: Starting clean.\n")
             && err.contains("INFO: Output tree moved to ")
             && err.contains("for deletion"),
         "{err}"
     );
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     assert!(
         err.contains("INFO: --async cannot be used on non-Linux platforms"),
         "{err}"
@@ -641,14 +641,14 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let pid2 = e2.pid().unwrap();
     let o = e2.run(&[], &["clean", "--expunge_async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         s(&o.stderr).contains("INFO: Output base moved to "),
         "{}",
         s(&o.stderr)
     );
     assert!(wait_dead(pid2, 10));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(!e2.ob.exists());
 
     let bad = e2.run(&["--batch"], &["clean", "foo"]);
