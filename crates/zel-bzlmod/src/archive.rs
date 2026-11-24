@@ -2,8 +2,11 @@
 //! GNU long names) and ar/deb, following the semantics of Bazel's `DecompressorValue`,
 //! `StripPrefixedPath`, `ZipDecompressor` and `CompressedTarFunction`.
 //!
-//! Formats that need an external codec (xz, zstd, bzip2, brotli, 7z) return an error whose
-//! message begins with "Unsupported archive format".
+//! Regular files retain archive mtimes and Unix mode bits where the format exposes them,
+//! including Bazel 9.3.2's gzip timestamp scaling and Unix negative-fractional-time errors.
+//! Single-stream compressors and 7z use file-creation permissions (including umask); 7z
+//! Unix attributes are ignored, matching Bazel. Compressor filename aliases are
+//! case-insensitive, but archive autodetection still requires a lowercase suffix or an explicit type.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -426,7 +429,7 @@ fn gunzip_with_metadata(data: &[u8]) -> Result<(Vec<u8>, Option<String>, u32), S
 fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), String> {
     let mut pos = 0;
     let mut first = true;
-    let mut first_fname = None;
+    let mut fname = None;
     let mut mtime = 0;
     while pos < data.len() {
         if data.len() - pos < 2 || data[pos] != 0x1f || data[pos + 1] != 0x8b {
@@ -473,12 +476,11 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), 
             while p < data.len() && data[p] != 0 {
                 p += 1;
             }
-            if first_fname.is_none() {
-                if let Ok(s) = std::str::from_utf8(&data[start..p]) {
-                    let base = s.rsplit(['/', '\\']).next().unwrap_or(s);
-                    if !base.is_empty() {
-                        first_fname = Some(base.to_string());
-                    }
+            if pos == 0 {
+                let s: String = data[start..p].iter().map(|&b| char::from(b)).collect();
+                let base = s.rsplit(['/', '\\']).next().unwrap_or(&s);
+                if !base.is_empty() {
+                    fname = Some(base.to_string());
                 }
             }
             p += 1;
@@ -511,7 +513,7 @@ fn gunzip_into(data: &[u8], out: &mut Vec<u8>) -> Result<(Option<String>, u32), 
         }
         pos = p + 8;
     }
-    Ok((first_fname, mtime))
+    Ok((fname, mtime))
 }
 
 // ===========================================================================
@@ -787,7 +789,7 @@ enum Data {
     Zip(usize, usize, u16, String),
     /// Uncompressed bytes at buf[start..start+len].
     Raw(usize, usize),
-    /// GNU oldgnu sparse tar payload: packed bytes at `buf[data_start..data_start+stored_size]`,
+    /// GNU sparse tar payload: packed bytes at `buf[data_start..data_start+stored_size]`,
     /// expanded length `realsize`, and `(offset, numbytes)` chunks.
     Sparse {
         data_start: usize,
@@ -850,7 +852,25 @@ fn pax_time(value: &str) -> Result<SystemTime, String> {
 }
 
 fn set_mtime(path: &Path, time: SystemTime) -> Result<(), String> {
+    #[cfg(unix)]
+    if time
+        .duration_since(UNIX_EPOCH)
+        .is_err_and(|e| e.duration().subsec_millis() != 0)
+    {
+        // Bazel 9.3.2 passes negative fractional microseconds to utimes, which rejects them.
+        return Err(io_err(
+            "Failed to set modification time",
+            path,
+            std::io::Error::from_raw_os_error(libc::EINVAL),
+        ));
+    }
+    #[cfg(not(windows))]
     let file = fs::File::open(path).map_err(|e| io_err("Failed to open", path, e))?;
+    #[cfg(windows)]
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .open(path)
+        .map_err(|e| io_err("Failed to open", path, e))?;
     file.set_times(fs::FileTimes::new().set_modified(time))
         .map_err(|e| io_err("Failed to set modification time", path, e))
 }
@@ -877,6 +897,10 @@ fn zip_time(date: u16, time: u16) -> Result<SystemTime, String> {
     };
     if seconds == -1 {
         return Err("Invalid ZIP timestamp".into());
+    }
+    if !(80..=207).contains(&tm.tm_year) {
+        // CentralDirectoryFileHeader substitutes DOS_EPOCH for dates outside the DOS range.
+        return zip_time(0x21, 0);
     }
     unix_time(seconds as i64)
 }
@@ -906,11 +930,6 @@ fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8
                         name
                     )
                 })?;
-            let mut out = Vec::new();
-            out.try_reserve_exact(*realsize).map_err(|_| {
-                format!("{}: sparse entry {} is too large", archive.display(), name)
-            })?;
-            out.resize(*realsize, 0);
             let mut src_pos = 0usize;
             let mut previous_end = 0usize;
             for &(offset, numbytes) in chunks {
@@ -926,10 +945,9 @@ fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8
                     continue;
                 }
                 let src_end = src_pos.checked_add(numbytes).filter(|&e| e <= packed.len());
-                let dst_end = offset.checked_add(numbytes).filter(|&e| e <= out.len());
+                let dst_end = offset.checked_add(numbytes).filter(|&e| e <= *realsize);
                 match (src_end, dst_end) {
                     (Some(se), Some(de)) => {
-                        out[offset..de].copy_from_slice(&packed[src_pos..se]);
                         src_pos = se;
                         previous_end = de;
                     }
@@ -941,6 +959,24 @@ fn entry_data(buf: &[u8], d: &Data, archive: &Path, name: &str) -> Result<Vec<u8
                         ));
                     }
                 }
+            }
+            if src_pos != packed.len() {
+                return Err(format!(
+                    "{}: Corrupted GNU sparse tar entry {}",
+                    archive.display(),
+                    name
+                ));
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(*realsize).map_err(|_| {
+                format!("{}: sparse entry {} is too large", archive.display(), name)
+            })?;
+            out.resize(*realsize, 0);
+            let mut src_pos = 0;
+            for &(offset, numbytes) in chunks {
+                out[offset..offset + numbytes]
+                    .copy_from_slice(&packed[src_pos..src_pos + numbytes]);
+                src_pos += numbytes;
             }
             Ok(out)
         }
@@ -1026,7 +1062,7 @@ pub(crate) fn extract_entries_7z(
         .map(|e| Entry {
             name: e.name,
             kind: if e.is_dir { Kind::Dir } else { Kind::File },
-            mode: 0o644, // Bazel (commons-compress) ignores 7z unix modes: every file is 0644
+            mode: 0,
             mtime: e.mtime,
             data: if e.is_dir {
                 Data::None
@@ -1095,9 +1131,12 @@ fn extract_entries(
                 fs::write(&out_path, &data).map_err(|e| io_err("Failed to write", &out_path, e))?;
                 #[cfg(unix)]
                 {
-                    let mode = (entry.mode & 0o7777) | 0o400;
-                    fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
-                        .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+                    // Bazel does not chmod 7z entries; their mode follows file creation and umask.
+                    if noun != "7z" {
+                        let mode = (entry.mode & 0o7777) | 0o400;
+                        fs::set_permissions(&out_path, fs::Permissions::from_mode(mode))
+                            .map_err(|e| io_err("Failed to chmod", &out_path, e))?;
+                    }
                 }
                 if let Some(time) = entry.mtime {
                     set_mtime(&out_path, time)?;
@@ -1239,6 +1278,22 @@ fn parse_octal(b: &[u8]) -> Result<u64, String> {
     u64::from_str_radix(&s, 8).map_err(|_| format!("Invalid number in tar header: '{}'", s))
 }
 
+fn tar_time(b: &[u8]) -> Result<SystemTime, String> {
+    let seconds = if b.first() == Some(&0xff) {
+        let mut value = -1i128;
+        for &byte in &b[1..] {
+            value = value
+                .checked_mul(256)
+                .and_then(|n| n.checked_add(i128::from(byte)))
+                .ok_or("Tar timestamp is out of range")?;
+        }
+        i64::try_from(value).map_err(|_| "Tar timestamp is out of range")?
+    } else {
+        i64::try_from(parse_octal(b)?).map_err(|_| "Tar timestamp is out of range")?
+    };
+    unix_time(seconds)
+}
+
 fn parse_pax(data: &[u8]) -> Result<Vec<(String, String)>, String> {
     let mut m = Vec::new();
     let mut pos = 0;
@@ -1251,10 +1306,14 @@ fn parse_pax(data: &[u8]) -> Result<Vec<(String, String)>, String> {
             .ok()
             .and_then(|s| s.parse().ok())
             .ok_or("Invalid pax header record length")?;
-        if len <= sp + 1 || pos + len > data.len() {
+        let end = pos
+            .checked_add(len)
+            .filter(|&end| end <= data.len())
+            .ok_or("Invalid pax header record length")?;
+        if len <= sp + 1 {
             return Err("Invalid pax header record length".to_string());
         }
-        let rec = &data[pos + sp + 1..pos + len];
+        let rec = &data[pos + sp + 1..end];
         let rec = rec.strip_suffix(b"\n").unwrap_or(rec);
         if let Some(eq) = rec.iter().position(|&c| c == b'=') {
             m.push((
@@ -1262,7 +1321,7 @@ fn parse_pax(data: &[u8]) -> Result<Vec<(String, String)>, String> {
                 String::from_utf8_lossy(&rec[eq + 1..]).to_string(),
             ));
         }
-        pos += len;
+        pos = end;
     }
     Ok(m)
 }
@@ -1350,9 +1409,9 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
         let _ = (sum, stored);
         let mut name = cstr(&hdr[0..100]);
         let mode = parse_octal(&hdr[100..108])? as u32;
-        let mtime = i64::try_from(parse_octal(&hdr[136..148])?)
-            .map_err(|_| "Tar timestamp is out of range")?;
-        let mut size = parse_octal(&hdr[124..136])? as usize;
+        let mtime = tar_time(&hdr[136..148])?;
+        let mut size = usize::try_from(parse_octal(&hdr[124..136])?)
+            .map_err(|_| "Tar entry size is out of range")?;
         let typeflag = hdr[156];
         let mut link = cstr(&hdr[157..257]);
         if &hdr[257..263] == b"ustar\0" {
@@ -1376,14 +1435,17 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
             let mut chunks = Vec::new();
             for i in 0..4 {
                 let base = 386 + i * 24;
-                let off = parse_octal(&hdr[base..base + 12])? as usize;
-                let num = parse_octal(&hdr[base + 12..base + 24])? as usize;
+                let off = usize::try_from(parse_octal(&hdr[base..base + 12])?)
+                    .map_err(|_| "GNU sparse offset is out of range")?;
+                let num = usize::try_from(parse_octal(&hdr[base + 12..base + 24])?)
+                    .map_err(|_| "GNU sparse length is out of range")?;
                 if off > 0 || num > 0 {
                     chunks.push((off, num));
                 }
             }
             let mut is_extended = hdr[482] != 0 && hdr[482] != b'0';
-            let realsize = parse_octal(&hdr[483..495])? as usize;
+            let realsize = usize::try_from(parse_octal(&hdr[483..495])?)
+                .map_err(|_| "GNU sparse size is out of range")?;
             while is_extended {
                 if cur + 512 > buf.len() {
                     return Err("Unexpected end of tar archive".to_string());
@@ -1392,8 +1454,10 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
                 cur += 512;
                 for i in 0..21 {
                     let base = i * 24;
-                    let off = parse_octal(&ext[base..base + 12])? as usize;
-                    let num = parse_octal(&ext[base + 12..base + 24])? as usize;
+                    let off = usize::try_from(parse_octal(&ext[base..base + 12])?)
+                        .map_err(|_| "GNU sparse offset is out of range")?;
+                    let num = usize::try_from(parse_octal(&ext[base + 12..base + 24])?)
+                        .map_err(|_| "GNU sparse length is out of range")?;
                     if off > 0 || num > 0 {
                         chunks.push((off, num));
                     }
@@ -1407,13 +1471,17 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
             .checked_add(size)
             .filter(|&e| e <= buf.len())
             .ok_or("Unexpected end of tar archive")?;
-        pos = data_start + size.div_ceil(512) * 512;
+        pos = size
+            .checked_add(511)
+            .map(|n| n / 512 * 512)
+            .and_then(|n| data_start.checked_add(n))
+            .ok_or("Tar entry size is out of range")?;
         match typeflag {
             b'x' | b'X' => {
                 for (k, v) in parse_pax(&buf[data_start..data_end])? {
                     if k == "GNU.sparse.offset" {
-                        if let Some(offset) = sparse_offset.replace(sparse_number(&v)?) {
-                            pax_sparse.push((offset, 0));
+                        if sparse_offset.replace(sparse_number(&v)?).is_some() {
+                            return Err("GNU sparse offset without numbytes".into());
                         }
                     } else if k == "GNU.sparse.numbytes" {
                         let offset = sparse_offset
@@ -1483,8 +1551,25 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
         if let Some(sparse_name) = get_pax("GNU.sparse.name") {
             name = sparse_name.clone();
         }
-        if let Some(real) = get_pax("GNU.sparse.realsize").or_else(|| get_pax("GNU.sparse.size")) {
+        let sparse_realsize = get_pax("GNU.sparse.realsize").or_else(|| get_pax("GNU.sparse.size"));
+        if sparse_realsize.is_none()
+            && pax
+                .keys()
+                .chain(global_pax.keys())
+                .any(|key| key.starts_with("GNU.sparse."))
+        {
+            return Err("GNU sparse entry has no expanded size".into());
+        }
+        if let Some(real) = sparse_realsize {
             let realsize = sparse_number(real)?;
+            if let Some(major) = get_pax("GNU.sparse.major") {
+                let minor = get_pax("GNU.sparse.minor")
+                    .map(String::as_str)
+                    .unwrap_or("0");
+                if !matches!((major.as_str(), minor), ("0", "0" | "1") | ("1", "0")) {
+                    return Err(format!("Unsupported GNU sparse version {major}.{minor}"));
+                }
+            }
             let chunks = if get_pax("GNU.sparse.major").is_some_and(|s| s == "1") {
                 let (map_size, chunks) = pax_sparse_data_map(&buf[data_start..data_end])?;
                 sparse_start += map_size;
@@ -1493,16 +1578,21 @@ fn parse_tar_ex(buf: &[u8]) -> Result<(Vec<Entry>, Option<usize>), String> {
             } else if let Some(map) = get_pax("GNU.sparse.map") {
                 pax_sparse_map(map)?
             } else {
-                if let Some(offset) = sparse_offset.take() {
-                    pax_sparse.push((offset, 0));
+                if sparse_offset.is_some() {
+                    return Err("GNU sparse offset without numbytes".into());
                 }
                 std::mem::take(&mut pax_sparse)
             };
+            if let Some(count) = get_pax("GNU.sparse.numblocks") {
+                if sparse_number(count)? != chunks.len() {
+                    return Err("Invalid GNU sparse block count".into());
+                }
+            }
             sparse_meta = Some((realsize, chunks));
         }
         let mtime = match pax.get("mtime").or_else(|| global_pax.get("mtime")) {
             Some(value) if !value.is_empty() => pax_time(value)?,
-            _ => unix_time(mtime)?,
+            _ => mtime,
         };
         pax.clear();
         pax_sparse.clear();
@@ -1707,7 +1797,8 @@ fn parse_zip(buf: &[u8], archive: &Path) -> Result<Vec<Entry>, String> {
     let start_pos = pos;
     let eof_err =
         || "Unexpected end of file while reading Central Directory File Header.".to_string();
-    let mut entries = Vec::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut entry_positions = BTreeMap::new();
     let mut n = 0u64;
     loop {
         if by_size {
@@ -1792,18 +1883,20 @@ fn parse_zip(buf: &[u8], archive: &Path) -> Result<Vec<Entry>, String> {
             }
         }
         let data = Data::Zip(lho as usize, usize_ as usize, method, base.clone());
-        entries.push(Entry {
+        let entry = Entry {
             name,
             kind,
             mode: perm,
             mtime: Some(mtime),
             data,
-        });
+        };
+        if let Some(&index) = entry_positions.get(&entry.name) {
+            entries[index] = entry;
+        } else {
+            entry_positions.insert(entry.name.clone(), entries.len());
+            entries.push(entry);
+        }
     }
-    let mut seen = BTreeSet::new();
-    entries.reverse();
-    entries.retain(|entry| seen.insert(entry.name.clone()));
-    entries.reverse();
     for entry in &mut entries {
         if matches!(entry.kind, Kind::Symlink(_)) {
             let target = entry_data(buf, &entry.data, archive, &entry.name)?;
@@ -2081,7 +2174,8 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
                 archive,
                 &root,
                 opts,
-                Some(unix_time(i64::from(mtime))?),
+                // GzFunction multiplies Commons Compress's millisecond metadata by 1000.
+                Some(unix_time(i64::from(mtime) * 1000)?),
             )
         }
         ArchiveKind::TarXz => {
@@ -2165,11 +2259,17 @@ fn extract_single_file(
             ArchiveKind::Zst => &[(".zst", "")],
             _ => unreachable!("not a single-file compression format"),
         };
-        if let Some((suffix, replacement)) = suffixes.iter().find(|(s, _)| lower.ends_with(s)) {
-            if base.len() == suffix.len() {
-                return Err(format!("Failed to extract {base}, empty file path"));
-            }
+        if let Some((suffix, replacement)) = suffixes
+            .iter()
+            .filter(|(suffix, _)| base.len() > suffix.len() && lower.ends_with(suffix))
+            .min_by_key(|(suffix, _)| suffix.len())
+        {
             format!("{}{}", &base[..base.len() - suffix.len()], replacement)
+        } else if suffixes
+            .iter()
+            .any(|(suffix, replacement)| lower == *suffix && replacement.is_empty())
+        {
+            return Err(format!("Failed to extract {base}, empty file path"));
         } else {
             base.into_owned()
         }
@@ -2323,10 +2423,16 @@ mod tests {
             assert!(extract(&d.join(archive), &d.join("out"), &opts)
                 .unwrap_err()
                 .contains("Prefix"));
+            let opts = ExtractOptions {
+                strip_prefix: Some(String::new()),
+                ..ExtractOptions::default()
+            };
+            assert!(extract(&d.join(archive), &d.join("out"), &opts)
+                .unwrap_err()
+                .contains("Prefix"));
         }
     }
 
-    #[cfg(unix)]
     #[test]
     fn tar_preserves_file_mtime_and_special_mode_bits() {
         let d = tmpdir("tar-metadata");
@@ -2340,6 +2446,7 @@ mod tests {
         fs::write(d.join("x.tar"), tar).unwrap();
         extract(&d.join("x.tar"), &d.join("out"), &ExtractOptions::default()).unwrap();
         let metadata = fs::metadata(d.join("out/file")).unwrap();
+        #[cfg(unix)]
         assert_eq!(metadata.permissions().mode() & 0o7777, 0o6751);
         assert_eq!(
             metadata.modified().unwrap(),
@@ -2348,16 +2455,136 @@ mod tests {
     }
 
     #[test]
+    fn archive_metadata_is_preserved_for_gzip_ar_pax_and_sevenz() {
+        let d = tmpdir("format-metadata");
+        let opts = ExtractOptions::default();
+        let mut gzip = gzip_stored(b"payload");
+        gzip[4..8].copy_from_slice(&123u32.to_le_bytes());
+        fs::write(d.join("file.GZ"), gzip).unwrap();
+        extract(
+            &d.join("file.GZ"),
+            &d.join("gzip"),
+            &ExtractOptions {
+                archive_type: Some("gz".into()),
+                ..opts.clone()
+            },
+        )
+        .unwrap();
+
+        let mut ar = b"!<arch>\n".to_vec();
+        ar.extend(
+            format!(
+                "{:<16}{:<12}{:<6}{:<6}{:<8}{:<10}`\n",
+                "file/", 123, 0, 0, "107751", 4
+            )
+            .as_bytes(),
+        );
+        ar.extend(b"data");
+        fs::write(d.join("file.ar"), ar).unwrap();
+        extract(&d.join("file.ar"), &d.join("ar"), &opts).unwrap();
+
+        for (name, value, expected) in [
+            (
+                "positive",
+                "123.456789",
+                UNIX_EPOCH + Duration::from_millis(123456),
+            ),
+            (
+                "negative",
+                "-123.456789",
+                UNIX_EPOCH - Duration::from_millis(123456),
+            ),
+        ] {
+            let mut tar = Vec::new();
+            tar_add(
+                &mut tar,
+                "PaxHeader",
+                b'x',
+                &pax_record("mtime", value),
+                0o644,
+                "",
+            );
+            tar_add(&mut tar, "file", b'0', b"data", 0o644, "");
+            tar_end(&mut tar);
+            let archive = d.join(format!("{name}.tar"));
+            fs::write(&archive, tar).unwrap();
+            let result = extract(&archive, &d.join(name), &opts);
+            #[cfg(unix)]
+            if name == "negative" {
+                assert!(result
+                    .unwrap_err()
+                    .contains("Failed to set modification time"));
+                assert_eq!(fs::read(d.join(name).join("file")).unwrap(), b"data");
+                continue;
+            }
+            result.unwrap();
+            assert_eq!(
+                fs::metadata(d.join(name).join("file"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                expected
+            );
+        }
+        let mut tar = Vec::new();
+        let mut header = tar_header("file", b'0', 0, 0o644, "");
+        header[136..148].fill(0xff);
+        header[140..148].copy_from_slice(&(-123i64).to_be_bytes());
+        tar.extend(header);
+        tar_end(&mut tar);
+        fs::write(d.join("gnu-negative.tar"), tar).unwrap();
+        extract(&d.join("gnu-negative.tar"), &d.join("gnu-negative"), &opts).unwrap();
+        assert_eq!(
+            fs::metadata(d.join("gnu-negative/file"))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            UNIX_EPOCH - Duration::from_secs(123)
+        );
+
+        // Unencoded 7z header containing one empty regular file with an NTFS mtime.
+        let mut header = vec![1, 5, 1, 14, 1, 0x80, 15, 1, 0x80, 17, 11, 0];
+        for ch in "file\0".encode_utf16() {
+            header.extend(ch.to_le_bytes());
+        }
+        header.extend([20, 10, 1, 0]);
+        let ticks = (11_644_473_600_000u64 + 123456) * 10_000 + 7890;
+        header.extend(ticks.to_le_bytes());
+        header.extend([0, 0]);
+        let mut sevenz = vec![0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c, 0, 4, 0, 0, 0, 0];
+        sevenz.extend(0u64.to_le_bytes());
+        sevenz.extend((header.len() as u64).to_le_bytes());
+        sevenz.extend(crc32(&header).to_le_bytes());
+        let start_crc = crc32(&sevenz[12..32]);
+        sevenz[8..12].copy_from_slice(&start_crc.to_le_bytes());
+        sevenz.extend(header);
+        fs::write(d.join("file.7z"), sevenz).unwrap();
+        extract(&d.join("file.7z"), &d.join("sevenz"), &opts).unwrap();
+        for (format, millis) in [("gzip", 123000000), ("ar", 123000), ("sevenz", 123456)] {
+            assert_eq!(
+                fs::metadata(d.join(format).join("file"))
+                    .unwrap()
+                    .modified()
+                    .unwrap(),
+                UNIX_EPOCH + Duration::from_millis(millis),
+                "{format}"
+            );
+        }
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(d.join("ar/file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o7751
+        );
+    }
+
+    #[test]
     fn pax_sparse_formats_expand_and_reject_invalid_maps() {
         let d = tmpdir("pax-sparse");
-        let record = |key: &str, value: &str| {
-            let body = format!(" {key}={value}\n");
-            let mut len = body.len() + 1;
-            while len != body.len() + len.to_string().len() {
-                len = body.len() + len.to_string().len();
-            }
-            format!("{len}{body}").into_bytes()
-        };
+        let record = pax_record;
         for version in ["0.0", "0.1", "1.0", "bad"] {
             let mut pax = Vec::new();
             if version == "1.0" {
@@ -2410,36 +2637,114 @@ mod tests {
         }
     }
 
+    fn pax_record(key: &str, value: &str) -> Vec<u8> {
+        let body = format!(" {key}={value}\n");
+        let mut len = body.len() + 1;
+        while len != body.len() + len.to_string().len() {
+            len = body.len() + len.to_string().len();
+        }
+        format!("{len}{body}").into_bytes()
+    }
+
+    #[test]
+    fn sparse_maps_validate_bounds_before_allocating() {
+        for (size, chunks, packed) in [
+            (12, vec![(10, 3)], b"abc".as_slice()),
+            (12, vec![(2, 3), (4, 2)], b"abcXY"),
+            (12, vec![(2, 3)], b"ab"),
+            (12, vec![(2, 2)], b"abc"),
+            (12, vec![(13, 0)], b""),
+            (usize::MAX, vec![(usize::MAX, 1)], b"a"),
+            (usize::MAX, vec![(0, usize::MAX)], b"a"),
+        ] {
+            let data = Data::Sparse {
+                data_start: 0,
+                stored_size: packed.len(),
+                realsize: size,
+                chunks,
+            };
+            assert!(entry_data(packed, &data, Path::new("bad.tar"), "file")
+                .unwrap_err()
+                .contains("Corrupted GNU sparse"));
+        }
+        let data = Data::Sparse {
+            data_start: 0,
+            stored_size: 0,
+            realsize: 12,
+            chunks: vec![(12, 0)],
+        };
+        assert_eq!(
+            entry_data(b"", &data, Path::new("hole.tar"), "file").unwrap(),
+            vec![0; 12]
+        );
+        for map in ["1", "1,2,3", "-1,2", "18446744073709551616,2"] {
+            assert!(pax_sparse_map(map).is_err(), "{map}");
+        }
+        for map in [
+            b"1\n2\n".as_slice(),
+            b"18446744073709551615\n",
+            b"1\n2\n3\n",
+            b"1\n-1\n2\n",
+        ] {
+            assert!(pax_sparse_data_map(map).is_err());
+        }
+        assert!(parse_pax(b"18446744073709551615 GNU.sparse.size=1\n").is_err());
+    }
+
+    #[test]
+    fn pax_sparse_rejects_incomplete_or_unknown_metadata() {
+        for records in [
+            vec![("GNU.sparse.map", "2,3")],
+            vec![("GNU.sparse.size", "12"), ("GNU.sparse.offset", "2")],
+            vec![
+                ("GNU.sparse.size", "12"),
+                ("GNU.sparse.offset", "2"),
+                ("GNU.sparse.offset", "4"),
+            ],
+            vec![("GNU.sparse.size", "12"), ("GNU.sparse.numbytes", "2")],
+            vec![
+                ("GNU.sparse.size", "12"),
+                ("GNU.sparse.map", "2,3"),
+                ("GNU.sparse.numblocks", "2"),
+            ],
+            vec![
+                ("GNU.sparse.realsize", "12"),
+                ("GNU.sparse.major", "2"),
+                ("GNU.sparse.minor", "0"),
+            ],
+        ] {
+            let pax: Vec<u8> = records.iter().flat_map(|(k, v)| pax_record(k, v)).collect();
+            let mut tar = Vec::new();
+            tar_add(&mut tar, "PaxHeader", b'x', &pax, 0o644, "");
+            tar_add(&mut tar, "file", b'0', b"abc", 0o644, "");
+            tar_end(&mut tar);
+            assert!(parse_tar(&tar).is_err(), "{records:?}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn gnu_tar_pax_sparse_roundtrip() {
         use std::io::{Seek, SeekFrom, Write};
-        if Command::new("gtar").arg("--version").output().is_err()
-            || Command::new("truncate").arg("--version").output().is_err()
-        {
+        let Some(tar) = ["gtar", "tar"].into_iter().find(|bin| {
+            Command::new(bin).arg("--version").output().is_ok_and(|o| {
+                o.status.success() && String::from_utf8_lossy(&o.stdout).contains("GNU tar")
+            })
+        }) else {
+            eprintln!("SKIP gnu_tar_pax_sparse_roundtrip: GNU tar unavailable");
             return;
-        }
+        };
         let d = tmpdir("gnu-pax-sparse");
         let payload = d.join("payload");
-        assert!(Command::new("truncate")
-            .args(["-s", "32768"])
-            .arg(&payload)
-            .status()
-            .unwrap()
-            .success());
-        let mut file = fs::OpenOptions::new().write(true).open(&payload).unwrap();
+        let mut file = fs::File::create(&payload).unwrap();
+        file.set_len(32768).unwrap();
         file.seek(SeekFrom::Start(8192)).unwrap();
         file.write_all(b"payload").unwrap();
+        file.set_len(8388608).unwrap();
         drop(file);
-        assert!(Command::new("truncate")
-            .args(["-s", "8388608"])
-            .arg(&payload)
-            .status()
-            .unwrap()
-            .success());
         for version in ["0.0", "0.1", "1.0"] {
             let archive = d.join(format!("{version}.tar"));
-            let status = Command::new("gtar")
+            let status = Command::new(tar)
                 .current_dir(&d)
                 .args(["--format=pax", "--sparse", "--hole-detection=raw"])
                 .arg(format!("--sparse-version={version}"))
@@ -2492,7 +2797,49 @@ mod tests {
         assert_eq!(fs::read_link(d.join("out/link")).unwrap(), Path::new("."));
     }
 
-    #[cfg(unix)]
+    #[test]
+    fn zip_duplicates_keep_first_position_with_last_entry_data() {
+        let d = tmpdir("zip-duplicate-order");
+        let z = build_zip(&[
+            ZE {
+                name: "same",
+                data: b"/invalid",
+                attr: 0o120777 << 16,
+                deflate: false,
+            },
+            ZE {
+                name: "other",
+                data: b"other",
+                attr: 0o100644 << 16,
+                deflate: false,
+            },
+            ZE {
+                name: "same",
+                data: b"new",
+                attr: 0o107751 << 16,
+                deflate: false,
+            },
+        ]);
+        fs::write(d.join("x.zip"), &z).unwrap();
+        extract(&d.join("x.zip"), &d.join("out"), &ExtractOptions::default()).unwrap();
+        assert_eq!(fs::read(d.join("out/same")).unwrap(), b"new");
+        #[cfg(unix)]
+        assert_eq!(
+            fs::metadata(d.join("out/same"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o7751
+        );
+        let opts = ExtractOptions {
+            rename_files: BTreeMap::from([("other".into(), "same".into())]),
+            ..ExtractOptions::default()
+        };
+        extract(&d.join("x.zip"), &d.join("renamed"), &opts).unwrap();
+        assert_eq!(fs::read(d.join("renamed/same")).unwrap(), b"other");
+    }
+
     #[test]
     fn zip_mtime_uses_local_timezone() {
         if let Ok(case) = std::env::var("ZEL_ZIP_TIME_CASE") {
@@ -2508,7 +2855,7 @@ mod tests {
             let time: u16 = (12 << 11) | (34 << 5) | 28;
             z[cd + 12..cd + 14].copy_from_slice(&time.to_le_bytes());
             z[cd + 14..cd + 16].copy_from_slice(&date.to_le_bytes());
-            fs::write(d.join("x.zip"), z).unwrap();
+            fs::write(d.join("x.zip"), &z).unwrap();
             extract(&d.join("x.zip"), &d.join("out"), &ExtractOptions::default()).unwrap();
             let expected = 1_692_102_896 + if case == "pacific" { 7 * 3600 } else { 0 };
             assert_eq!(
@@ -2518,6 +2865,25 @@ mod tests {
                     .unwrap(),
                 UNIX_EPOCH + Duration::from_secs(expected)
             );
+            for (date, time) in [(0u16, 0u16), (u16::MAX, u16::MAX)] {
+                z[cd + 12..cd + 14].copy_from_slice(&time.to_le_bytes());
+                z[cd + 14..cd + 16].copy_from_slice(&date.to_le_bytes());
+                fs::write(d.join("invalid.zip"), &z).unwrap();
+                extract(
+                    &d.join("invalid.zip"),
+                    &d.join("invalid"),
+                    &ExtractOptions::default(),
+                )
+                .unwrap();
+                let expected = 315_532_800 + if case == "pacific" { 8 * 3600 } else { 0 };
+                assert_eq!(
+                    fs::metadata(d.join("invalid/file"))
+                        .unwrap()
+                        .modified()
+                        .unwrap(),
+                    UNIX_EPOCH + Duration::from_secs(expected)
+                );
+            }
         } else {
             for (case, zone) in [("utc", "UTC0"), ("pacific", "PST8PDT")] {
                 let status = Command::new(std::env::current_exe().unwrap())
@@ -2536,6 +2902,12 @@ mod tests {
         let d = tmpdir("single-suffixes");
         let opts = ExtractOptions::default();
         for (archive, kind, expected) in [
+            ("test.GZ", ArchiveKind::Gz, "test"),
+            ("test.BZ2", ArchiveKind::Bz2, "test"),
+            ("test.TAR.BZ2", ArchiveKind::Bz2, "test.TAR"),
+            (".tar.bz2", ArchiveKind::Bz2, ".tar"),
+            (".TGZ", ArchiveKind::Gz, ".TGZ"),
+            ("test.XZ", ArchiveKind::Xz, "test"),
             ("test.SVGZ", ArchiveKind::Gz, "test.svg"),
             ("test.CPGZ", ArchiveKind::Gz, "test.cpio"),
             ("test.TGZ", ArchiveKind::Gz, "test.tar"),
@@ -2566,6 +2938,62 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn single_file_and_sevenz_extraction_respect_umask() {
+        if std::env::var_os("ZEL_ARCHIVE_UMASK_CASE").is_some() {
+            unsafe {
+                libc::umask(0o027);
+            }
+            let d = tmpdir("umask");
+            extract_single_file(
+                b"data".to_vec(),
+                None,
+                ArchiveKind::Gz,
+                Path::new("file.GZ"),
+                &d.join("gzip"),
+                &ExtractOptions::default(),
+                None,
+            )
+            .unwrap();
+            extract_entries_7z(
+                b"data",
+                vec![SevenZEntry {
+                    name: "file".into(),
+                    is_dir: false,
+                    mode: Some(0o7777),
+                    mtime: None,
+                    start: 0,
+                    len: 4,
+                }],
+                Path::new("file.7z"),
+                &d.join("sevenz"),
+                &ExtractOptions::default(),
+            )
+            .unwrap();
+            for format in ["gzip", "sevenz"] {
+                assert_eq!(
+                    fs::metadata(d.join(format).join("file"))
+                        .unwrap()
+                        .permissions()
+                        .mode()
+                        & 0o7777,
+                    0o640,
+                );
+            }
+        } else {
+            assert!(Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "archive::tests::single_file_and_sevenz_extraction_respect_umask"
+                ])
+                .env("ZEL_ARCHIVE_UMASK_CASE", "1")
+                .status()
+                .unwrap()
+                .success());
+        }
     }
 
     // --- known vectors (generated with gzip(1) / zlib) ---
@@ -2651,6 +3079,41 @@ mod tests {
         assert_eq!(gunzip(&g).unwrap(), b"xyz123");
         assert!(gunzip(b"not gzip at all, really not").is_err());
         assert!(gunzip(&g[..12]).is_err());
+    }
+
+    #[test]
+    fn gzip_uses_first_member_filename_and_last_timestamp() {
+        let d = tmpdir("gzip-last-metadata");
+        let member = |name: Option<&str>, mtime: u32, data: &[u8]| {
+            let mut gzip = gzip_stored(data);
+            gzip[4..8].copy_from_slice(&mtime.to_le_bytes());
+            if let Some(name) = name {
+                gzip[3] |= 8;
+                gzip.splice(10..10, name.bytes().chain([0]));
+            }
+            gzip
+        };
+        for (case, first_name, last_name, expected_name) in [
+            ("named", Some("first.txt"), Some("last.txt"), "first.txt"),
+            ("unnamed", Some("first.txt"), None, "first.txt"),
+            ("initially-unnamed", None, Some("last.txt"), "file"),
+        ] {
+            let mut gzip = member(first_name, 123, b"first");
+            gzip.extend(member(last_name, 456, b"last"));
+            let archive = d.join(format!("{case}.gz"));
+            fs::write(&archive, gzip).unwrap();
+            let opts = ExtractOptions {
+                rename_files: BTreeMap::from([(case.into(), "file".into())]),
+                ..ExtractOptions::default()
+            };
+            extract(&archive, &d.join(case), &opts).unwrap();
+            let file = d.join(case).join(expected_name);
+            assert_eq!(fs::read(&file).unwrap(), b"firstlast");
+            assert_eq!(
+                fs::metadata(file).unwrap().modified().unwrap(),
+                UNIX_EPOCH + Duration::from_secs(456000)
+            );
+        }
     }
 
     #[test]
