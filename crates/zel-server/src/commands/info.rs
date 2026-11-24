@@ -340,6 +340,16 @@ impl BlazeRuntime {
         let main_output_path = main_execroot.get_relative_str("bazel-out");
         let cfg_out_dir = main_output_path.get_relative_str(&cfg_mnemonic);
         let bin_dir = cfg_out_dir.get_relative_str("bin");
+        let genfiles_dir = cfg_out_dir.get_relative_str(
+            if parsed
+                .get_bool("incompatible_merge_genfiles_directory")
+                .unwrap_or(true)
+            {
+                "bin"
+            } else {
+                "genfiles"
+            },
+        );
         let testlogs_dir = cfg_out_dir.get_relative_str("testlogs");
 
         // `JavaRuntimeInfoItem` / `JavaVirtualMachineInfoItem` print `java.runtime.*` / `java.vm.*` properties.
@@ -438,7 +448,7 @@ impl BlazeRuntime {
                 &format!("{p}-genfiles"),
                 false,
                 true,
-                text(logical_path(&bin_dir)),
+                text(logical_path(&genfiles_dir)),
             ),
             mk(
                 &format!("{p}-testlogs"),
@@ -526,22 +536,18 @@ impl BlazeRuntime {
 
     /// Variables of the default configuration's `getMakeEnvironment()` that do not depend on a
     /// C++ toolchain (the toolchain-derived `CC`, `AR`, ... are not modelled).
-    fn make_environment(&self, parsed: &ParsedCommandOptions) -> Vec<(String, String)> {
-        let cpu = parsed
-            .get_str("cpu")
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| Self::host_cpu().to_string());
+    fn make_environment(
+        &self,
+        parsed: &ParsedCommandOptions,
+    ) -> Result<Vec<(String, String)>, String> {
         let mode = &parsed.compilation_mode;
-        let cfg_mnemonic = self
-            .build_config_key(parsed, &self.make_loader(parsed))
-            .map(|k| k.mnemonic())
-            .unwrap_or_else(|_| format!("{cpu}-{mode}"));
-        let target_cpu = match cpu.as_str() {
-            "darwin_arm64" => "aarch64",
-            "darwin_x86_64" => "x86_64",
-            other => other,
-        };
+        let loader = self.make_loader(parsed);
+        let cfg = self.build_config_key(parsed, &loader)?;
+        let acfg = self.analysis_config(parsed, &loader)?;
+        let resolver: std::sync::Arc<dyn zel_analysis::starlark_rule::DepResolver> =
+            zel_rules::TargetResolver::new(loader, acfg.clone());
+        let target_cpu = zel_rules::toolchain::target_cpu(&cfg, &resolver, &acfg)?;
+        let cfg_mnemonic = cfg.mnemonic();
         let mut map = BTreeMap::from([
             (
                 "BINDIR".to_string(),
@@ -550,9 +556,19 @@ impl BlazeRuntime {
             ("COMPILATION_MODE".to_string(), mode.clone()),
             (
                 "GENDIR".to_string(),
-                format!("bazel-out/{cfg_mnemonic}/bin"),
+                format!(
+                    "bazel-out/{cfg_mnemonic}/{}",
+                    if parsed
+                        .get_bool("incompatible_merge_genfiles_directory")
+                        .unwrap_or(true)
+                    {
+                        "bin"
+                    } else {
+                        "genfiles"
+                    }
+                ),
             ),
-            ("TARGET_CPU".to_string(), target_cpu.to_string()),
+            ("TARGET_CPU".to_string(), target_cpu),
         ]);
         if let Some(d) = parsed.parsed_options.get("define") {
             for raw in &d.raw_values {
@@ -562,7 +578,7 @@ impl BlazeRuntime {
                 }
             }
         }
-        map.into_iter().collect()
+        Ok(map.into_iter().collect())
     }
 
     /// `InfoCommand.exec`.
@@ -589,7 +605,14 @@ impl BlazeRuntime {
                 writeln_bytes(stderr, &format!("ERROR: {msg}"));
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-            for (k, v) in self.make_environment(&parsed) {
+            let make_environment = match self.make_environment(&parsed) {
+                Ok(vars) => vars,
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::ANALYSIS_FAILURE;
+                }
+            };
+            for (k, v) in make_environment {
                 items.insert(
                     k.clone(),
                     InfoItem {

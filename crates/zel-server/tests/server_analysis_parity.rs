@@ -317,6 +317,66 @@ action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actio
 }
 
 #[test]
+fn action_listener_keeps_healthy_roots_after_action_conflicts() {
+    let w = Ws::new("extra-action-conflicts");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.path)
+    ctx.actions.run_shell(outputs = [out], command = "echo " + ctx.label.name + " > " + out.path, mnemonic = "MyGen")
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _impl, attrs = {"path": attr.string()})
+"#,
+    );
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "a", path = "shared.txt")
+gen(name = "b", path = "shared.txt")
+gen(name = "healthy", path = "healthy.txt")
+extra_action(name = "inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--action_env=PATH=",
+        "--keep_going",
+        "--experimental_action_listener=//:listener",
+        "//:a",
+        "//:b",
+        "//:healthy",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("conflicting actions"), "{err}");
+    assert!(w.bin_dir().join("healthy.txt").exists(), "{err}");
+    let has_healthy_proto = std::fs::read_dir(w.bin_dir().join("extra_actions/inspect"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pb"))
+        .any(|path| {
+            let bytes = std::fs::read(path).unwrap();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+                let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+                if field == 1 && value == b"//:healthy" {
+                    return true;
+                }
+            }
+            false
+        });
+    assert!(has_healthy_proto, "healthy root's listener did not run");
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(
