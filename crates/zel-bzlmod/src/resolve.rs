@@ -279,7 +279,7 @@ pub struct Resolution {
     pub extension_unique_names: BTreeMap<ExtensionId, String>,
     /// extension -> (overridden repo name -> canonical overriding repo name)
     pub repo_overrides: BTreeMap<ExtensionId, BTreeMap<String, String>>,
-    /// Paths of all MODULE.bazel files of the root module (for watching/lockfile hashes).
+    /// Root module files and override patches (for watching/lockfile hashes).
     pub root_module_file_paths: Vec<PathBuf>,
 }
 
@@ -568,7 +568,7 @@ impl Ctx<'_> {
         for (k, v) in hashes {
             self.hashes.insert(k, v);
         }
-        let Some((reg_url, content)) = found else {
+        let Some((reg_url, mut content)) = found else {
             if key.version.is_empty() {
                 return Err(format!(
                     "bad bazel_dep on module '{}' with no version. Did you forget to specify a version, or a non-registry override?",
@@ -580,6 +580,46 @@ impl Ctx<'_> {
                 not_found_trace.join("\n* ")
             ));
         };
+        if let Some(ModuleOverride::SingleVersion {
+            patches,
+            patch_strip,
+            ..
+        }) = &ov
+        {
+            for label in patches {
+                let rest = label.strip_prefix("@@").unwrap_or(label);
+                let (repo, target) = rest.split_once("//").ok_or_else(|| {
+                    format!("Cannot resolve patch label {label} for module {key}")
+                })?;
+                let (pkg, name) = target.split_once(':').ok_or_else(|| {
+                    format!("Cannot resolve patch label {label} for module {key}")
+                })?;
+                let rel = Path::new(pkg).join(name);
+                let patch = if repo.is_empty() {
+                    let path = self.opts.workspace_root.join(&rel);
+                    let bytes = std::fs::read(&path).map_err(|e| {
+                        format!(
+                            "Cannot read patch {label} for module {key} at {}: {e}",
+                            path.display()
+                        )
+                    })?;
+                    self.root_module_file_paths.push(path);
+                    bytes
+                } else if repo == "bazel_tools" {
+                    zel_bazel_tools::read(&rel.to_string_lossy())
+                        .ok_or_else(|| {
+                            format!("Cannot resolve patch label {label} for module {key}")
+                        })?
+                        .to_vec()
+                } else {
+                    return Err(format!("Cannot resolve patch label {label} for module {key}: only main repository and bazel_tools patches are available during module resolution"));
+                };
+                content =
+                    crate::patch::apply_module(&patch, *patch_strip, &content).map_err(|e| {
+                        format!("Error applying patch {label} to MODULE.bazel of {key}: {e}")
+                    })?;
+            }
+        }
         let opts = ModuleFileOptions {
             key: key.clone(),
             ignore_dev_deps: true,
@@ -2472,6 +2512,11 @@ mod tests {
             &ws2,
             "MODULE.bazel",
             "module(name='root')\nbazel_dep(name='a', version='1.0')\nsingle_version_override(module_name='a', version='1.1', patches=['//:fix.patch'], patch_strip=1)\n",
+        );
+        write(
+            &ws2,
+            "fix.patch",
+            "--- a/BUILD.bazel\n+++ b/BUILD.bazel\n@@ -1 +1 @@\n-old\n+new\n",
         );
         let res = resolve(&opts(&ws2, &url2)).unwrap();
         let a_mod = res
