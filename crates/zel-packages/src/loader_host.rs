@@ -3334,6 +3334,11 @@ impl PackageLoader {
                 ))
             }
         };
+        if toolchains_aspects.len() > 1
+            && toolchains_aspects.iter().any(|v| matches!(v, Value::String(s) if s == "*"))
+        {
+            return Err(herr(ctx, "'*' must be the only item in 'toolchains_aspects' list"));
+        }
         let propagation_predicate = match kw.get("propagation_predicate") {
             None | Some(Value::None) => None,
             Some(f @ (Value::UserFunction(_) | Value::BuiltinFunction(_))) => Some(f.clone()),

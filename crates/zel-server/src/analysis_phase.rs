@@ -256,6 +256,27 @@ thread_local! {
 }
 
 impl BlazeRuntime {
+    pub(crate) fn load_exec_aspects(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<Vec<zel_starlark::Value>, String> {
+        let rel = self.command_relative_dir(parsed);
+        opt_list(parsed, "exec_aspects").into_iter().map(|spec| {
+            if spec == "ValidateTarget" {
+                return Ok(zel_starlark::Value::Host("native_aspect".into(), spec));
+            }
+            let (file, name) = spec.rsplit_once('%')
+                .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
+            let label = Self::canonical_option_label(loader, file, &rel)?;
+            let value = loader.load_bzl_export(&label, name)?;
+            if zel_packages::aspect::aspect_of(&value).is_none() {
+                return Err(format!("'{spec}' is not an aspect"));
+            }
+            Ok(value)
+        }).collect()
+    }
+
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
     pub(crate) fn canonical_option_label(
@@ -791,6 +812,7 @@ impl BlazeRuntime {
         let can_reuse_resolver = self.skyframe.is_tracking_incremental_state()
             && !parsed.get_bool("discard_analysis_cache").unwrap_or(false)
             && opt_list(parsed, "aspects").is_empty()
+            && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
         let resolver = if can_reuse_resolver {
@@ -959,6 +981,12 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             ExitCode::BUILD_FAILURE
         })?;
+        let exec_aspects = self.load_exec_aspects(parsed, loader).map_err(|e| {
+            writeln_bytes(stderr, &format!("ERROR: {e}"));
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            ExitCode::BUILD_FAILURE
+        })?;
+        resolver.set_exec_aspects(exec_aspects, aspect_params.clone());
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
         let mut skipped_incompatible = Vec::new();

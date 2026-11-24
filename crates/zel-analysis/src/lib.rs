@@ -2058,6 +2058,8 @@ pub struct ConfiguredTarget {
     pub instrumented_files: Option<InstrumentedFiles>,
     /// Name of the aspect that decorated this configured target (e.g. `//pkg:defs.bzl%asp`).
     pub aspect_name: Option<String>,
+    /// Ordered aspect descriptors already encountered on this dependency edge.
+    pub aspect_path: Vec<(usize, BTreeMap<String, zel_packages::AttrValue>)>,
     /// `AliasProvider`: chain of alias labels from head (outermost alias) to tail (alias
     /// pointing to the real non-alias target). Empty for non-alias targets.
     pub alias_chain: Vec<Label>,
@@ -2148,6 +2150,7 @@ impl ConfiguredTarget {
             run_environment: None,
             instrumented_files: None,
             aspect_name: None,
+            aspect_path: Vec::new(),
             alias_chain: Vec::new(),
             actual_label: None,
             actual_rule_class: None,

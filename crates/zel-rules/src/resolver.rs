@@ -332,6 +332,8 @@ pub struct TargetResolver {
     order: Mutex<Vec<Arc<ConfiguredTarget>>>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
+    exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
+    active_exec_aspects: Mutex<Vec<(String, String)>>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -547,6 +549,8 @@ impl TargetResolver {
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             aspects: Mutex::new(HashMap::new()),
+            exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
+            active_exec_aspects: Mutex::new(Vec::new()),
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
@@ -1007,6 +1011,17 @@ impl TargetResolver {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn set_exec_aspects(
+        &self,
+        aspects: Vec<zel_starlark::Value>,
+        params: BTreeMap<String, String>,
+    ) {
+        if !aspects.is_empty() {
+            self.has_cli_aspects.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        *self.exec_aspects.lock().unwrap() = (aspects, params);
+    }
+
     /// Analyses `label` in `cfg` and applies the top-level `aspects` (`--aspects`, values as
     /// returned by [`PackageLoader::load_bzl_export`]) in order; `params` are the raw
     /// `--aspects_parameters` values.
@@ -1017,7 +1032,7 @@ impl TargetResolver {
         aspects: &[zel_starlark::Value],
         params: &BTreeMap<String, String>,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        let mut ct = self.analyze(label, cfg)?;
+        let mut ct = <Self as DepResolver>::configured_target(self, label, cfg)?;
         if aspects.is_empty() {
             return Ok(ct);
         }
@@ -1944,7 +1959,37 @@ impl DepResolver for TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        self.analyze(label, cfg)
+        let mut ct = self.analyze(label, cfg)?;
+        if !ct.configuration.is_exec {
+            return Ok(ct);
+        }
+        let (aspects, params) = self.exec_aspects.lock().unwrap().clone();
+        if aspects.is_empty() {
+            return Ok(ct);
+        }
+        let target_key = key(&ct.label, &ct.configuration);
+        {
+            let mut active = self.active_exec_aspects.lock().unwrap();
+            if active.contains(&target_key) {
+                return Err(format!("cycle while applying execution aspects to {}", ct.label.canonical_form()));
+            }
+            active.push(target_key);
+        }
+        struct ExecAspectGuard<'a>(&'a TargetResolver);
+        impl Drop for ExecAspectGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active_exec_aspects.lock().unwrap().pop();
+            }
+        }
+        let _guard = ExecAspectGuard(self);
+        let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(self.me());
+        inputs.sibling_repository_layout =
+            self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
+        inputs.exec_platform = Some(self.config.default_exec_platform());
+        for aspect in &aspects {
+            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, aspect, &params)?;
+        }
+        Ok(ct)
     }
 
     fn check_dependency(

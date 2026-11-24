@@ -1262,6 +1262,35 @@ r = rule(implementation = _r)
 }
 
 #[test]
+fn repeated_aspects_reject_inconsistent_intervening_order() {
+    let ws = Ws::new(&[
+        ("defs.bzl", r#"
+Q = provider()
+def _b(target, ctx):
+    return [Q()]
+b = aspect(implementation = _b, provides = [Q])
+def _a(target, ctx):
+    return []
+a = aspect(implementation = _a, attr_aspects = ["dep"], required_aspect_providers = [Q])
+plain = aspect(implementation = _a, attr_aspects = ["dep"])
+def _r(ctx):
+    return []
+r = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [a, b])})
+ok = rule(implementation = _r, attrs = {"dep": attr.label(aspects = [plain, b])})
+"#),
+        ("BUILD", "load(':defs.bzl', 'r', 'ok')\nfilegroup(name = 'leaf')\nr(name = 'bad', dep = ':leaf')\nok(name = 'good', dep = ':leaf')\n"),
+    ]);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let r = ws.resolver();
+    let file = Label::parse_canonical("//:defs.bzl").unwrap();
+    let a = r.loader().load_bzl_export(&file, "a").unwrap();
+    let error = r.analyze_with_aspects(&Label::parse_canonical("//:bad").unwrap(), &cfg, &[a], &Default::default()).unwrap_err();
+    assert!(error.contains("is applied twice, both before and after aspect"), "{error}");
+    let plain = r.loader().load_bzl_export(&file, "plain").unwrap();
+    r.analyze_with_aspects(&Label::parse_canonical("//:good").unwrap(), &cfg, &[plain], &Default::default()).unwrap();
+}
+
+#[test]
 fn aspect_applies_to_generating_rule_but_preserves_output_file() {
     let ws = Ws::new(&[
         ("defs.bzl", r#"
@@ -1269,6 +1298,7 @@ P = provider(fields = ["label"])
 def _a(target, ctx):
     return [P(label = str(target.label))]
 a = aspect(implementation = _a, apply_to_generating_rules = True)
+ordinary = aspect(implementation = _a)
 def _consumer(ctx):
     out = ctx.actions.declare_file("result")
     ctx.actions.write(out, str(ctx.attr.dep.label) + ":" + ctx.attr.dep[P].label)
@@ -1278,12 +1308,26 @@ consumer = rule(implementation = _consumer, attrs = {
 })
 "#),
         ("BUILD", "load(':defs.bzl', 'consumer')\ngenrule(name = 'gen', outs = ['out.txt'], cmd = 'touch $@')\nconsumer(name = 'c', dep = ':out.txt')\n"),
+        ("source.txt", ""),
     ]);
     let ct = ws.analyze("//:c").unwrap();
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else { panic!() };
     let result = String::from_utf8(content.render()).unwrap();
     assert!(result.contains("//:out.txt"), "{result}");
     assert!(result.contains("//:gen"), "{result}");
+    let r = ws.resolver();
+    let file = Label::parse_canonical("//:defs.bzl").unwrap();
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let asp = r.loader().load_bzl_export(&file, "a").unwrap();
+    let ordinary = r.loader().load_bzl_export(&file, "ordinary").unwrap();
+    let output = Label::parse_canonical("//:out.txt").unwrap();
+    let decorated = r.analyze_with_aspects(&output, &cfg, &[asp.clone()], &Default::default()).unwrap();
+    assert_eq!(decorated.label, output);
+    assert!(decorated.aspect_name.is_some());
+    let untouched = r.analyze_with_aspects(&output, &cfg, &[ordinary], &Default::default()).unwrap();
+    assert!(untouched.aspect_name.is_none());
+    let source = r.analyze_with_aspects(&Label::parse_canonical("//:source.txt").unwrap(), &cfg, &[asp], &Default::default()).unwrap();
+    assert!(source.aspect_name.is_none());
 }
 
 #[test]
@@ -1342,6 +1386,12 @@ p = rule(implementation = _p)
     ]);
     let e = ws.analyze("//:nothing").unwrap_err();
     assert!(e.contains("Aspect parameter attribute 'x' must have type 'bool', 'int' or 'string' and use the 'values' restriction."), "{e}");
+    let ws = Ws::new(&[
+        ("defs.bzl", "P = provider()\ndef _a(target, ctx):\n    return []\nbad = aspect(implementation = _a, apply_to_generating_rules = True, required_providers = [P])\n"),
+        ("BUILD", "load(':defs.bzl', 'bad')\n"),
+    ]);
+    let e = ws.analyze("//:nothing").unwrap_err();
+    assert!(e.contains("cannot simultaneously have required providers and apply to generating rules"), "{e}");
 }
 
 #[test]
@@ -1420,15 +1470,19 @@ def _a(target, ctx):
         return [P(label = str(target.label)), OutputGroupInfo(report = depset([out]))]
     return [P(label = str(target.label))]
 def _types(ctx):
-    return ["//:tt"]
+    return [Label("//:tt")]
 static = aspect(implementation = _a, toolchains_aspects = ["//:tt"])
 dynamic = aspect(implementation = _a, toolchains_aspects = _types)
+wildcard = aspect(implementation = _a, toolchains_aspects = ["*"])
+def _bad_types(ctx):
+    return ["//:tt"]
+bad = aspect(implementation = _a, toolchains_aspects = _bad_types)
 "#),
         ("BUILD", "load(':defs.bzl', 'r', 'tc')\ntoolchain_type(name = 'tt')\ntc(name = 'impl')\ntoolchain(name = 'reg', toolchain_type = ':tt', toolchain = ':impl')\nr(name = 'r')\n"),
     ]);
     let mut acfg = AnalysisConfig::new();
     acfg.registered_toolchains = vec![Label::parse_canonical("//:reg").unwrap()];
-    for name in ["static", "dynamic"] {
+    for name in ["static", "dynamic", "wildcard"] {
         let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg.clone());
         let asp = r.loader().load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), name).unwrap();
         let ct = r.analyze_with_aspects(&Label::parse_canonical("//:r").unwrap(), &cfg, &[asp], &Default::default()).unwrap();
@@ -1436,6 +1490,10 @@ dynamic = aspect(implementation = _a, toolchains_aspects = _types)
         let result = String::from_utf8(content.render()).unwrap();
         assert_eq!(result.matches("//:impl").count(), 2, "{result}");
     }
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let asp = r.loader().load_bzl_export(&Label::parse_canonical("//:defs.bzl").unwrap(), "bad").unwrap();
+    let error = r.analyze_with_aspects(&Label::parse_canonical("//:r").unwrap(), &cfg, &[asp], &Default::default()).unwrap_err();
+    assert!(error.contains("got element of type string, want Label"), "{error}");
 }
 
 #[test]

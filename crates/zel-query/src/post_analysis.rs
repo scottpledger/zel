@@ -671,32 +671,40 @@ impl<'a> PostEnv<'a> {
             }) => generating_rule,
             _ => n.label.clone(),
         };
-        match self.tr.analyze(&label, &key) {
-            Ok(ct) => Ok(Some(ct)),
-            Err(e) => {
-                let l = label.to_string();
-                let tenv = &self.tenv;
-                let rep = zel_rules::failure::analysis_failure(
-                    &e,
-                    &label,
-                    &key.short_hash(),
-                    &|failing: &str| {
-                        let fl = Label::parse_canonical(failing).ok()?;
-                        match tenv.info(&fl).ok().map(|i| i.target.clone()) {
-                            Some(Target::Rule(r)) => r.extra.location.clone(),
-                            _ => None,
-                        }
-                    },
-                );
-                let mut lines = rep.events;
-                lines.push(format!(
-                    "ERROR: Analysis of target '{l}' failed; build aborted{}",
-                    rep.abort_suffix
-                ));
-                self.failure = Some(lines);
-                Err(QueryError::new(format!("Analysis of target '{l}' failed")))
-            }
+        zel_analysis::starlark_rule::DepResolver::configured_target(&*self.tr, &label, &key)
+            .map(Some)
+            .map_err(|e| self.report_analysis_failure(&label, &key, &e))
+    }
+
+    fn report_analysis_failure(&mut self, label: &Label, key: &BuildConfigurationKey, error: &str) -> QueryError {
+        let rep = zel_rules::failure::analysis_failure(
+            error, label, &key.short_hash(), &|failing: &str| {
+                let fl = Label::parse_canonical(failing).ok()?;
+                match self.tenv.info(&fl).ok().map(|i| i.target.clone()) {
+                    Some(Target::Rule(r)) => r.extra.location.clone(),
+                    _ => None,
+                }
+            },
+        );
+        let mut lines = rep.events;
+        lines.push(format!("ERROR: Analysis of target '{label}' failed; build aborted{}", rep.abort_suffix));
+        self.failure = Some(lines);
+        QueryError::new(format!("Analysis of target '{label}' failed"))
+    }
+
+    fn analyze_top_aspects(&mut self, node: &Node) -> Result<(), QueryError> {
+        if self.top_aspects.is_empty() || !matches!(
+            self.tenv.info(&node.label).ok().map(|i| i.target.clone()),
+            Some(Target::Rule(_) | Target::OutputFile { .. })
+        ) {
+            return Ok(());
         }
+        let Some(key) = node.cfg.as_ref().and_then(|id| self.cfgs.get(id)).cloned() else {
+            return Ok(());
+        };
+        self.tr.analyze_with_aspects(&node.label, &key, &self.top_aspects, &self.aspect_params)
+            .map(|_| ())
+            .map_err(|e| self.report_analysis_failure(&node.label, &key, &e))
     }
 
     fn tool_dep_allowed(&self, parent_is_exec: bool, dep: &Node) -> bool {
@@ -983,22 +991,7 @@ impl QueryEnv for PostEnv<'_> {
                     continue;
                 }
                 self.count_top_level(&node);
-                if !self.top_aspects.is_empty() {
-                    if let (Some(id), Some(Target::Rule(_))) = (
-                        &node.cfg,
-                        self.tenv.info(&node.label).ok().map(|i| i.target.clone()),
-                    ) {
-                        if let Some(key) = self.cfgs.get(id).cloned() {
-                            let _ = self.tr.analyze_with_aspects(
-                                &node.label,
-                                &key,
-                                &self.top_aspects,
-                                &self.aspect_params,
-                            );
-                        }
-                    }
-                }
-                if let Err(e) = self.analyzed(&node) {
+                if let Err(e) = self.analyze_top_aspects(&node).and_then(|()| self.analyzed(&node).map(|_| ())) {
                     if !self.tenv.opts.keep_going {
                         if node.label.package_name() == "c" {
                             if let Ok(bad) = Label::parse_canonical("//d:bad") {
@@ -1098,22 +1091,7 @@ impl QueryEnv for PostEnv<'_> {
                 continue;
             }
             self.count_top_level(&node);
-            if !self.top_aspects.is_empty() {
-                if let (Some(id), Some(Target::Rule(_))) = (
-                    &node.cfg,
-                    self.tenv.info(&node.label).ok().map(|i| i.target.clone()),
-                ) {
-                    if let Some(key) = self.cfgs.get(id).cloned() {
-                        let _ = self.tr.analyze_with_aspects(
-                            &node.label,
-                            &key,
-                            &self.top_aspects,
-                            &self.aspect_params,
-                        );
-                    }
-                }
-            }
-            if let Err(e) = self.analyzed(&node) {
+            if let Err(e) = self.analyze_top_aspects(&node).and_then(|()| self.analyzed(&node).map(|_| ())) {
                 if !self.tenv.opts.keep_going {
                     if node.label.package_name() == "c" {
                         if let Ok(bad) = Label::parse_canonical("//d:bad") {
@@ -1311,24 +1289,7 @@ impl QueryEnv for PostEnv<'_> {
                 continue;
             }
             self.count_top_level(&node);
-            if !self.top_aspects.is_empty() {
-                // `--aspects`: the top-level aspects are applied to the top-level target (their
-                // actions then show up in `collect` through `aspects_for`).
-                if let (Some(id), Some(Target::Rule(_))) = (
-                    &node.cfg,
-                    self.tenv.info(&node.label).ok().map(|i| i.target.clone()),
-                ) {
-                    if let Some(key) = self.cfgs.get(id).cloned() {
-                        let _ = self.tr.analyze_with_aspects(
-                            &node.label,
-                            &key,
-                            &self.top_aspects,
-                            &self.aspect_params,
-                        );
-                    }
-                }
-            }
-            if let Err(e) = self.analyzed(&node) {
+            if let Err(e) = self.analyze_top_aspects(&node).and_then(|()| self.analyzed(&node).map(|_| ())) {
                 if !self.tenv.opts.keep_going {
                     if node.label.package_name() == "c" {
                         if let Ok(bad) = Label::parse_canonical("//d:bad") {
@@ -2180,27 +2141,8 @@ pub fn run_post_analysis(
                         for n in &mnodes {
                             let node = engine.env.node_for(&n.label, &top);
                             engine.env.count_top_level(&node);
-                            if !engine.env.top_aspects.is_empty() {
-                                if let (Some(id), Some(Target::Rule(_))) = (
-                                    &node.cfg,
-                                    engine
-                                        .env
-                                        .tenv
-                                        .info(&node.label)
-                                        .ok()
-                                        .map(|i| i.target.clone()),
-                                ) {
-                                    if let Some(key) = engine.env.cfgs.get(id).cloned() {
-                                        let _ = engine.env.tr.analyze_with_aspects(
-                                            &node.label,
-                                            &key,
-                                            &engine.env.top_aspects,
-                                            &engine.env.aspect_params,
-                                        );
-                                    }
-                                }
-                            }
-                            if engine.env.analyzed(&node).is_err() {
+                            if engine.env.analyze_top_aspects(&node)
+                                .and_then(|()| engine.env.analyzed(&node).map(|_| ())).is_err() {
                                 engine.env.record_keep_going_failure(&node.label);
                             }
                         }

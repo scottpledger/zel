@@ -137,7 +137,8 @@ impl BlazeRuntime {
             sibling_repository_layout: flag("experimental_sibling_repository_layout", false),
             ..Default::default()
         };
-        let has_cli_aspects = !crate::loading::opt_list(parsed, "aspects").is_empty();
+        let has_cli_aspects = !crate::loading::opt_list(parsed, "aspects").is_empty()
+            || !crate::loading::opt_list(parsed, "exec_aspects").is_empty();
         let tr = {
             let mut lr = self.last_resolver.lock().unwrap();
             if let Some(r) = lr.clone() {
@@ -175,6 +176,15 @@ impl BlazeRuntime {
                 r
             }
         };
+        let exec_aspects = match self.load_exec_aspects(parsed, resolver.loader()) {
+            Ok(aspects) => aspects,
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
+        };
+        tr.set_exec_aspects(exec_aspects, aspect_params.clone());
         if !aquery && parsed.get_str("output").is_none() && popts.transitions != "none" {
             popts.output = "transitions".into();
         }
