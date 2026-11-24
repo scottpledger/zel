@@ -56,6 +56,8 @@ fn old_style_evaluator(
             Arc::new(PackageLookupFunction {
                 workspace_root: ws.clone(),
                 repo_resolver: Default::default(),
+                fs: Arc::clone(&dynfs),
+                deleted_packages: Default::default(),
             }),
         )
         .register_function(
@@ -768,6 +770,133 @@ fn notrack_incremental_state_clears_graph_on_sync() {
         !exec.evaluator.contains(&k),
         "sync with tracking off clears evaluator"
     );
+}
+
+#[test]
+fn package_lookup_tracks_ignores_and_deleted_options() {
+    let (fs, ws) = mem_world(&[("a/BUILD", ""), ("a/sub/BUILD", "")]);
+    let exec = SkyframeExecutor::new(fs.clone() as Arc<dyn FileSystem>, ws.clone());
+    let k = SkyKey::PackageLookup(pkg("a/sub"));
+    let lookup = || {
+        exec.evaluator
+            .evaluate(std::slice::from_ref(&k))
+            .get::<PackageLookupValue>(&k)
+            .unwrap()
+            .clone()
+    };
+    assert!(lookup().package_exists);
+
+    fs.write_file(&ws.get_relative_str(".bazelignore"), b"a\n")
+        .unwrap();
+    exec.sync("same");
+    assert_eq!(lookup().reason, PackageLookupReason::Deleted);
+    assert!(lookup().error_message.unwrap().contains(".bazelignore"));
+    fs.write_file(&ws.get_relative_str(".bazelignore"), b"")
+        .unwrap();
+    fs.write_file(
+        &ws.get_relative_str("REPO.bazel"),
+        b"ignore_directories(['a/**'])\n",
+    )
+    .unwrap();
+    exec.sync("same");
+    assert!(lookup().error_message.unwrap().contains("REPO.bazel"));
+    fs.write_file(&ws.get_relative_str("REPO.bazel"), b"")
+        .unwrap();
+    exec.sync("same");
+    assert!(lookup().package_exists);
+
+    exec.set_deleted_packages([pkg("a/sub")].into_iter().collect());
+    assert!(lookup()
+        .error_message
+        .unwrap()
+        .contains("--deleted_packages"));
+    exec.set_deleted_packages(Default::default());
+    assert!(lookup().package_exists);
+}
+
+#[test]
+fn package_lookup_ignores_non_file_bazelignore() {
+    let (fs, ws) = mem_world(&[("a/BUILD", "")]);
+    let ignore = ws.get_relative_str(".bazelignore");
+    fs.create_directory_and_parents(&ignore).unwrap();
+    let exec = SkyframeExecutor::new(fs.clone() as Arc<dyn FileSystem>, ws);
+    let key = SkyKey::PackageLookup(pkg("a"));
+    let result = exec.evaluator.evaluate(std::slice::from_ref(&key));
+    assert!(
+        result
+            .get::<PackageLookupValue>(&key)
+            .unwrap()
+            .package_exists
+    );
+    fs.delete(&ignore).unwrap();
+    fs.write_file(&ignore, b"a\n").unwrap();
+    exec.sync("same");
+    let result = exec.evaluator.evaluate(std::slice::from_ref(&key));
+    assert_eq!(
+        result.get::<PackageLookupValue>(&key).unwrap().reason,
+        PackageLookupReason::Deleted
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn stat_diff_checks_racy_and_future_mtimes_for_all_file_types() {
+    let dir = tmpdir("racy-file-states");
+    let regular = dir.join("regular");
+    let special = dir.join("fifo");
+    std::fs::write(&regular, b"abc").unwrap();
+    assert!(std::process::Command::new("mkfifo")
+        .arg(&special)
+        .status()
+        .unwrap()
+        .success());
+    let fs = LocalFileSystem::default();
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    for (name, kind) in [("regular", 0), ("regular", 1), ("fifo", 2)] {
+        let rp = rooted(&ws, name);
+        let st = fs.stat(&rp.as_path(), false).unwrap();
+        let mtime = st.last_modified_time_ms;
+        let make_value = |observed_ms| match kind {
+            0 => FileStateValue::RegularFile {
+                size: st.size,
+                digest: vec![],
+                mtime_ms: mtime,
+                observed_ms,
+            },
+            1 => FileStateValue::RegularFileProxy {
+                size: st.size,
+                mtime_ms: mtime,
+                node_id: st.node_id,
+                observed_ms,
+            },
+            _ => FileStateValue::SpecialFile {
+                mtime_ms: mtime,
+                node_id: st.node_id,
+                observed_ms,
+            },
+        };
+        let key = SkyKey::FileState(rp);
+        assert!(
+            crate::diff::is_dirty(&key, &make_value(mtime - 1), &fs),
+            "future {kind}"
+        );
+        assert!(
+            crate::diff::is_dirty(
+                &key,
+                &make_value(mtime + crate::diff::RACY_WINDOW_MS - 1),
+                &fs
+            ),
+            "racy {kind}"
+        );
+        assert!(
+            !crate::diff::is_dirty(&key, &make_value(mtime + crate::diff::RACY_WINDOW_MS), &fs),
+            "safe {kind}"
+        );
+        assert!(make_value(mtime).eq_value(&make_value(mtime + 1)));
+    }
+    std::fs::remove_file(regular).unwrap();
+    std::fs::remove_file(special).unwrap();
+    std::fs::remove_dir(dir).unwrap();
 }
 
 #[test]

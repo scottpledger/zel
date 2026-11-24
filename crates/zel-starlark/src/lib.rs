@@ -2030,34 +2030,36 @@ impl EvalContext {
                 .get(attr)
                 .cloned()
                 .ok_or_else(|| StarlarkError(format!("{loc}: field '{attr}' not found"))),
-            Value::Label(l) => match attr {
-                "name" => Ok(Value::String(l.name().to_string())),
-                "package" => Ok(Value::String(l.package_name().to_string())),
-                "repo_name" | "workspace_name" => {
-                    if !l.repository().is_visible() {
-                        return Err(StarlarkError(format!(
-                            "{loc}: '{attr}' is not allowed on invalid Label {l}"
-                        )));
+            Value::Label(l) if eval::builtins::label_attr_enabled(attr, &self.semantics) => {
+                match attr {
+                    "name" => Ok(Value::String(l.name().to_string())),
+                    "package" => Ok(Value::String(l.package_name().to_string())),
+                    "repo_name" | "workspace_name" => {
+                        if !l.repository().is_visible() {
+                            return Err(StarlarkError(format!(
+                                "{loc}: '{attr}' is not allowed on invalid Label {l}"
+                            )));
+                        }
+                        Ok(Value::String(l.repository().name().to_string()))
                     }
-                    Ok(Value::String(l.repository().name().to_string()))
-                }
-                "workspace_root" => {
-                    if !l.repository().is_visible() {
-                        return Err(StarlarkError(format!(
-                            "{loc}: 'workspace_root' is not allowed on invalid Label {l}"
-                        )));
+                    "repo_root" | "workspace_root" => {
+                        if !l.repository().is_visible() {
+                            return Err(StarlarkError(format!(
+                                "{loc}: '{attr}' is not allowed on invalid Label {l}"
+                            )));
+                        }
+                        Ok(Value::String(l.workspace_root(
+                            self.semantics.experimental_sibling_repository_layout,
+                        )))
                     }
-                    Ok(Value::String(l.workspace_root(
-                        self.semantics.experimental_sibling_repository_layout,
-                    )))
+                    "same_package_label" | "relative" => {
+                        Ok(self.bound_method(Value::Label(l.clone()), attr, loc))
+                    }
+                    _ => Err(StarlarkError(format!(
+                        "{loc}: Label has no attribute '{attr}'"
+                    ))),
                 }
-                "same_package_label" | "relative" | "package_relative" => {
-                    Ok(self.bound_method(Value::Label(l.clone()), attr, loc))
-                }
-                _ => Err(StarlarkError(format!(
-                    "{loc}: Label has no attribute '{attr}'"
-                ))),
-            },
+            }
             Value::Dict(d) => {
                 let found = d
                     .lock()
@@ -3019,13 +3021,13 @@ impl EvalContext {
                         arg.type_name()
                     )));
                 };
-                let lctx = self.current_module_env().label_ctx.lock().unwrap().clone();
-                let label = match lctx {
-                    Some((pkg, mapping)) => Label::parse_with_package_context(s, &pkg, &mapping)
-                        .map_err(|e| StarlarkError(format!("{loc}: {e}")))?,
-                    None => Label::parse_canonical(s)
-                        .map_err(|e| StarlarkError(format!("{loc}: {e}")))?,
-                };
+                let (pkg, mapping) = self.current_label_ctx().ok_or_else(|| {
+                    StarlarkError(format!(
+                        "{loc}: Label() requires a defining module or package context"
+                    ))
+                })?;
+                let label = Label::parse_with_package_context(s, &pkg, &mapping)
+                    .map_err(|e| StarlarkError(format!("{loc}: {e}")))?;
                 return Ok(Ok(Value::Label(label)));
             }
             "exports_files" => {
@@ -3281,7 +3283,10 @@ impl EvalContext {
                         Value::Set(_) => eval::builtins::SET_METHODS.contains(&name.as_str()),
                         Value::String(_) => eval::builtins::STRING_METHODS.contains(&name.as_str()),
                         Value::Depset(_) => name == "to_list",
-                        Value::Label(_) => eval::builtins::LABEL_METHODS.contains(&name.as_str()),
+                        Value::Label(_) => {
+                            eval::builtins::label_attr_enabled(&name, &self.semantics)
+                                && eval::builtins::LABEL_METHODS.contains(&name.as_str())
+                        }
                         _ => false,
                     };
                     if is_method {
@@ -3808,14 +3813,15 @@ impl EvalContext {
                         .map(Value::Label)
                         .map_err(|e| StarlarkError(format!("{loc}: {e}")))
                 }
-                "relative" | "package_relative" => {
+                "relative" if self.semantics.incompatible_enable_deprecated_label_apis => {
                     let raw = pos_args.first().and_then(|v| v.as_str()).ok_or_else(|| {
                         StarlarkError(format!("{loc}: {method}() takes a string"))
                     })?;
-                    let lctx = self.current_module_env().label_ctx.lock().unwrap().clone();
-                    let mapping = lctx
-                        .map(|(_, m)| m)
-                        .unwrap_or_else(zel_cmdline::RepositoryMapping::always_fallback);
+                    let (_, mapping) = self.current_label_ctx().ok_or_else(|| {
+                        StarlarkError(format!(
+                            "{loc}: Label.relative() requires a defining module or package context"
+                        ))
+                    })?;
                     let parsed = zel_cmdline::Label::parse_with_package_context(
                         raw,
                         l.package_identifier(),

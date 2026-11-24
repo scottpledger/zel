@@ -955,6 +955,11 @@ pub fn analyze_starlark_rule(
     ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
     ectx.thread.semantics.experimental_sibling_repository_layout =
         st.inputs.sibling_repository_layout;
+    let deprecated_label_apis = st.inputs.resolver.package_loader()
+        .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+        .unwrap_or(true);
+    ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     let stop_build_file_path = st
         .cfg
         .bool_option("incompatible_stop_exporting_build_file_path", false);
@@ -1036,8 +1041,11 @@ fn computed_default_value(
     let mut ctx = EvalContext::default();
     ctx.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
     ctx.thread.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
-    let owner = rule.label.package_identifier().clone();
-    let resolver_arc = Arc::clone(resolver);
+    let deprecated_label_apis = resolver.package_loader()
+        .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+        .unwrap_or(true);
+    ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ctx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     ctx.host = Some(Arc::new(move |ctx, host_name, pos, _kw| {
         if host_name == "Label" {
             let v = pos.first().ok_or_else(|| {
@@ -1046,23 +1054,9 @@ fn computed_default_value(
             match v {
                 Value::Label(_) => Ok(v.clone()),
                 Value::String(s) => {
-                    let (pkg, mapping) = match ctx.current_label_ctx() {
-                        Some((p, m)) => (p, m),
-                        None => {
-                            let ordered: Vec<(String, zel_cmdline::RepositoryName)> = resolver_arc
-                                .repo_mapping_entries(owner.repository().name())
-                                .into_iter()
-                                .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-                                .collect();
-                            (
-                                owner.clone(),
-                                zel_cmdline::RepositoryMapping::new_ordered(
-                                    ordered,
-                                    owner.repository().clone(),
-                                ),
-                            )
-                        }
-                    };
+                    let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                        zel_starlark::StarlarkError("Label() requires a defining module or package context".into())
+                    })?;
                     Label::parse_with_package_context(s, &pkg, &mapping)
                         .map(Value::Label)
                         .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
