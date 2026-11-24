@@ -323,6 +323,7 @@ pub struct TargetResolver {
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
+    project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
@@ -356,6 +357,13 @@ pub struct TargetResolver {
     /// Analysis-time rule warnings (`ruleContext.ruleWarning`), in the order they were reported.
     warnings: Mutex<Vec<String>>,
     me: Weak<TargetResolver>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ProjectInput {
+    Missing,
+    File(Vec<u8>),
+    Other,
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
@@ -554,6 +562,7 @@ impl TargetResolver {
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
+            project_inputs: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
@@ -662,6 +671,36 @@ impl TargetResolver {
         Ok(Some(out))
     }
 
+    fn project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        let fs = &self.loader.config().lookup.fs;
+        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
+            None => Ok(ProjectInput::Missing),
+            Some(status) if status.is_file => fs
+                .read_file(path)
+                .map(ProjectInput::File)
+                .map_err(|e| e.to_string()),
+            Some(_) => Ok(ProjectInput::Other),
+        }
+    }
+
+    fn record_project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        let input = self.project_input(path)?;
+        self.project_inputs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), input.clone());
+        Ok(input)
+    }
+
+    pub fn project_inputs_changed(&self) -> Result<bool, String> {
+        for (path, previous) in self.project_inputs.lock().unwrap().iter() {
+            if self.project_input(path)? != *previous {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     fn project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
         let package = flag.package_identifier();
         let root = self
@@ -671,7 +710,6 @@ impl TargetResolver {
             .resolver
             .repo_root(package.repository())
             .ok_or_else(|| format!("Cannot find repository for {}", flag.canonical_form()))?;
-        let fs = &self.loader.config().lookup.fs;
         let mut dir = Some(package.package_fragment().clone());
         let mut project = None;
         while let Some(path) = dir {
@@ -679,22 +717,22 @@ impl TargetResolver {
             let has_build = ["BUILD.bazel", "BUILD"]
                 .iter()
                 .try_fold(false, |found, name| {
-                    let status = fs
-                        .stat_if_found(&package_dir.get_relative_str(name), true)
-                        .map_err(|e| e.to_string())?;
-                    Ok::<_, String>(found || status.is_some_and(|s| s.is_file))
+                    let is_file = matches!(
+                        self.record_project_input(&package_dir.get_relative_str(name))?,
+                        ProjectInput::File(_)
+                    );
+                    Ok::<_, String>(found || is_file)
                 })?;
-            if has_build {
-                let file = package_dir.get_relative_str("PROJECT.scl");
-                if let Some(status) = fs.stat_if_found(&file, true).map_err(|e| e.to_string())? {
-                    if !status.is_file {
-                        return Err(format!("{file} is not a file"));
-                    }
-                    let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
-                        .map_err(|e| e.to_string())?;
-                    project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
-                    break;
-                }
+            let file = package_dir.get_relative_str("PROJECT.scl");
+            let project_file = self.record_project_input(&file)?;
+            if has_build && project_file == ProjectInput::Other {
+                return Err(format!("{file} is not a file"));
+            }
+            if has_build && matches!(project_file, ProjectInput::File(_)) {
+                let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                    .map_err(|e| e.to_string())?;
+                project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
+                break;
             }
             dir = path.parent_directory();
         }
@@ -709,7 +747,32 @@ impl TargetResolver {
                     label.canonical_form()
                 ));
             }
+            let root = self
+                .loader
+                .config()
+                .lookup
+                .resolver
+                .repo_root(label.repository())
+                .ok_or_else(|| format!("Cannot find repository for {}", label.canonical_form()))?;
+            let path = root
+                .get_relative(label.package_identifier().package_fragment())
+                .get_relative_str(label.name());
+            self.record_project_input(&path)?;
             let project = self.loader.load_bzl_export(&label, "project")?;
+            for dependency in self.loader.loaded_bzl_labels() {
+                if let Some(root) = self
+                    .loader
+                    .config()
+                    .lookup
+                    .resolver
+                    .repo_root(dependency.repository())
+                {
+                    let path = root
+                        .get_relative(dependency.package_identifier().package_fragment())
+                        .get_relative_str(dependency.name());
+                    self.record_project_input(&path)?;
+                }
+            }
             let entries = match project {
                 zel_starlark::Value::Dict(project) => project.lock().unwrap().items(),
                 zel_starlark::Value::Struct(project) => {
@@ -960,12 +1023,18 @@ impl TargetResolver {
                 if !in_scope {
                     if let Some(baseline) = cfg.flag_transition_baseline.get(&key) {
                         match baseline {
-                            Some((value, ty)) => {
+                            Some((value, ty, items)) => {
                                 out.flag_values.insert(key.clone(), value.clone());
                                 out.flag_types.insert(key.clone(), ty.clone());
+                                if let Some(items) = items {
+                                    out.flag_list_values.insert(key.clone(), items.clone());
+                                } else {
+                                    out.flag_list_values.remove(&key);
+                                }
                             }
                             None => {
                                 out.flag_values.remove(&key);
+                                out.flag_list_values.remove(&key);
                                 out.flag_types.remove(&key);
                             }
                         }

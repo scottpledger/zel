@@ -65,12 +65,14 @@ pub struct BuildConfigurationKey {
     pub user_defines: BTreeMap<String, String>,
     /// Starlark build-setting values (`--//pkg:flag=v`), keyed by canonical label string.
     pub flag_values: BTreeMap<String, String>,
+    /// Exact elements of list-valued Starlark settings in `flag_values`.
+    pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
     /// Resolved scopes for explicitly set Starlark build settings.
     pub flag_scopes: BTreeMap<String, String>,
     /// Original encoded values and types of Starlark settings touched by transitions.
-    pub flag_transition_baseline: BTreeMap<String, Option<(String, String)>>,
+    pub flag_transition_baseline: BTreeMap<String, Option<(String, String, Option<Vec<String>>)>>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: BTreeMap<String, String>,
@@ -184,6 +186,7 @@ impl BuildConfigurationKey {
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
+            flag_list_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
             flag_scopes: BTreeMap::new(),
             flag_transition_baseline: BTreeMap::new(),
@@ -451,9 +454,11 @@ impl BuildConfigurationKey {
             _ => !exclude_starlark_flags,
         };
         out.flag_values.retain(|name, _| keep_starlark(name));
+        out.flag_list_values.retain(|name, _| keep_starlark(name));
         out.flag_types.retain(|name, _| keep_starlark(name));
         out.flag_scopes.retain(|name, _| keep_starlark(name));
-        out.flag_transition_baseline.retain(|name, _| keep_starlark(name));
+        out.flag_transition_baseline
+            .retain(|name, _| keep_starlark(name));
         let overridden_non_preserved: Vec<String> = out
             .options
             .keys()
@@ -847,9 +852,14 @@ impl BuildConfigurationKey {
                 .strip_prefix("@@")
                 .filter(|r| r.starts_with("//"))
                 .unwrap_or(k);
-            let rendered = match self.flag_types.get(k) {
-                Some(ty) => starlark_rule::render_flag_value(ty, v),
-                None => v.clone(),
+            let rendered = if let Some(items) = self.flag_list_values.get(k) {
+                o.starlark_lists.insert(label.to_string(), items.clone());
+                format!("[{}]", items.join(", "))
+            } else {
+                match self.flag_types.get(k) {
+                    Some(ty) => starlark_rule::render_flag_value(ty, v),
+                    None => v.clone(),
+                }
             };
             o.starlark.insert(label.to_string(), rendered);
             if let Some(scope) = self.flag_scopes.get(k) {

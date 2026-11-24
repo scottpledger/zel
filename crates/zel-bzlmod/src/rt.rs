@@ -34,6 +34,7 @@ pub struct ExternalOptions {
     pub verbose: bool,
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
+    pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     pub credential_helpers: Vec<(String, PathBuf)>,
@@ -59,6 +60,7 @@ impl Default for ExternalOptions {
             verbose: false,
             experimental_repository_ctx_execute_wasm: false,
             experimental_sibling_repository_layout: false,
+            incompatible_enable_deprecated_label_apis: true,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             credential_helpers: Vec::new(),
@@ -821,6 +823,12 @@ impl Rt {
             self.opts.experimental_sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.opts.experimental_sibling_repository_layout;
+        ctx.semantics.incompatible_enable_deprecated_label_apis =
+            self.opts.incompatible_enable_deprecated_label_apis;
+        ctx.thread
+            .semantics
+            .incompatible_enable_deprecated_label_apis =
+            self.opts.incompatible_enable_deprecated_label_apis;
         let owner = zel_cmdline::RepositoryName::create_unvalidated(ctx_repo);
         if let Ok(pkg_id) = zel_cmdline::PackageIdentifier::create(
             owner.clone(),
@@ -1142,6 +1150,8 @@ impl Rt {
             Arc::new(crate::resolver::BzlmodRepoResolver::new(self.clone())),
         );
         cfg.sibling_repository_layout = self.opts.experimental_sibling_repository_layout;
+        cfg.incompatible_enable_deprecated_label_apis =
+            self.opts.incompatible_enable_deprecated_label_apis;
         // Helper .bzl files evaluated by the loader call repository rules and `repository_ctx` /
         // `module_ctx` methods; those belong to this runtime.
         let rt_o = Arc::downgrade(self);
@@ -1559,20 +1569,9 @@ impl Rt {
                     Some(Value::Label(l)) => return Ok(Value::Label(l.clone())),
                     _ => return err("Label() takes a string argument"),
                 };
-                let (pkg_id, mapping) = match ctx.current_label_ctx() {
-                    Some((p, m)) => (p, m),
-                    None => {
-                        let (repo, pkg) = self.current_label_context(ctx);
-                        let owner = zel_cmdline::RepositoryName::create_unvalidated(&repo);
-                        let p = zel_cmdline::PackageIdentifier::create(
-                            owner.clone(),
-                            zel_vfs::PathFragment::create(&pkg),
-                        )
-                        .map_err(|e| StarlarkError(e.to_string()))?;
-                        let m = self.repo_mapping_for_owner(&owner);
-                        (p, m)
-                    }
-                };
+                let (pkg_id, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                    StarlarkError("Label() requires a defining module or package context".into())
+                })?;
                 let repo = pkg_id.repository().name().to_string();
                 let parsed =
                     zel_cmdline::Label::parse_with_package_context(&raw, &pkg_id, &mapping);
@@ -1618,33 +1617,6 @@ impl Rt {
             }
             other => err(format!("unknown host function '{other}'")),
         }
-    }
-
-    fn current_label_context(&self, ctx: &EvalContext) -> (String, String) {
-        // The file name of the evaluating context is the absolute path of the bzl file; map back
-        // to (canonical repo, package).
-        let ext = self.external_dir();
-        let p = Path::new(&ctx.file_name);
-        if let Ok(rel) = p.strip_prefix(&ext) {
-            let mut comps = rel.components();
-            if let Some(first) = comps.next() {
-                let repo = first.as_os_str().to_string_lossy().into_owned();
-                let rest: PathBuf = comps.collect();
-                let pkg = rest
-                    .parent()
-                    .map(|x| x.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                return (repo, pkg);
-            }
-        }
-        if let Ok(rel) = p.strip_prefix(&self.opts.workspace_root) {
-            let pkg = rel
-                .parent()
-                .map(|x| x.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            return (String::new(), pkg);
-        }
-        (String::new(), String::new())
     }
 
     fn attrs_from_dict(

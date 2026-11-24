@@ -25,6 +25,7 @@ use zel_starlark::Value;
 pub struct MappedStarlarkFlag {
     pub ty: String,
     pub value: String,
+    pub list_values: Option<Vec<String>>,
     pub is_default: bool,
 }
 
@@ -176,12 +177,13 @@ impl MappingFlags {
             relative_dir,
             false,
         )?;
-        for (label, (ty, value)) in all.values {
+        for (label, (ty, value, list_values)) in all.values {
             flags.starlark.insert(
                 label.clone(),
                 MappedStarlarkFlag {
                     ty,
                     value,
+                    list_values,
                     is_default: !nondefaults.values.contains_key(&label),
                 },
             );
@@ -199,7 +201,10 @@ impl MappingFlags {
             .starlark
             .iter()
             .all(|(label, expected)| match cfg.flag_values.get(label) {
-                Some(actual) => actual == &expected.value,
+                Some(actual) => match &expected.list_values {
+                    Some(items) => cfg.flag_list_values.get(label) == Some(items),
+                    None => actual == &expected.value,
+                },
                 None => expected.is_default,
             })
     }
@@ -253,9 +258,15 @@ impl MappingFlags {
         for (label, flag) in &self.starlark {
             if flag.is_default {
                 cfg.flag_values.remove(label);
+                cfg.flag_list_values.remove(label);
                 cfg.flag_types.remove(label);
             } else {
                 cfg.flag_values.insert(label.clone(), flag.value.clone());
+                if let Some(items) = &flag.list_values {
+                    cfg.flag_list_values.insert(label.clone(), items.clone());
+                } else {
+                    cfg.flag_list_values.remove(label);
+                }
                 cfg.flag_types.insert(label.clone(), flag.ty.clone());
             }
             if let Some(changed) = saved_changes.get_mut(label) {

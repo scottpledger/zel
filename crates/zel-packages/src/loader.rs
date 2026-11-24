@@ -66,6 +66,8 @@ pub struct LoaderConfig {
     pub use_prelude: bool,
     /// `--experimental_sibling_repository_layout`: when `false`, `//...` skips top-level `external/`.
     pub sibling_repository_layout: bool,
+    /// Whether deprecated Label APIs are available.
+    pub incompatible_enable_deprecated_label_apis: bool,
     /// `--experimental_enable_scl_dialect` (default `true` in Bazel 9).
     pub experimental_enable_scl_dialect: bool,
     /// Value exposed as `native.bazel_version` in `.bzl` files.
@@ -122,6 +124,7 @@ impl LoaderConfig {
             repositories_without_autoloads: Vec::new(),
             use_prelude: true,
             sibling_repository_layout: false,
+            incompatible_enable_deprecated_label_apis: true,
             experimental_enable_scl_dialect: true,
             bazel_version: zel_util::default_bazel_version(),
             external_host: None,
@@ -560,6 +563,29 @@ fn check_kwargs(func: &str, kw: &BTreeMap<String, Value>, allowed: &[&str]) -> R
     Ok(())
 }
 
+fn check_positional_args(
+    func: &str,
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+    names: &[&str],
+) -> Result<(), String> {
+    if pos.len() > names.len() {
+        return Err(format!(
+            "{func}() accepts no more than {} positional arguments but got {}",
+            names.len(),
+            pos.len()
+        ));
+    }
+    for name in names.iter().take(pos.len()) {
+        if kw.contains_key(*name) {
+            return Err(format!(
+                "{func}() got multiple values for parameter '{name}'"
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl PackageLoader {
     pub fn new(mut cfg: LoaderConfig) -> Arc<Self> {
         let autoload_symbols = crate::autoload::AutoloadSymbols::parse(
@@ -628,6 +654,16 @@ impl PackageLoader {
 
     pub fn invalidate_bzl_cache(&self) {
         self.bzl_cache.lock().unwrap().clear();
+    }
+
+    /// Canonical labels of loaded Starlark modules.
+    pub fn loaded_bzl_labels(&self) -> Vec<Label> {
+        self.bzl_cache
+            .lock()
+            .unwrap()
+            .keys()
+            .filter_map(|key| Label::parse_canonical(key).ok())
+            .collect()
     }
 
     /// Canonical repository names of all `.bzl` modules loaded so far (excluding `@_builtins`).
@@ -886,6 +922,16 @@ impl PackageLoader {
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
+        ctx.semantics.incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        ctx.thread
+            .semantics
+            .incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        *ctx.module_env.label_ctx.lock().unwrap() = Some((
+            id.clone(),
+            self.cfg.lookup.resolver.mapping(id.repository()),
+        ));
         ctx.file_name = build_file.path_string().to_string();
         ctx.strict_names = true;
         ctx.captured_prints = Some(Vec::new());
@@ -1785,7 +1831,8 @@ impl PackageLoader {
                 BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
             }
         }
-        let can_use_cached = self.cfg.bzl_override.is_none()
+        let can_use_cached = self.cfg.incompatible_enable_deprecated_label_apis
+            && self.cfg.bzl_override.is_none()
             && self
                 .cfg
                 .lookup
@@ -2234,6 +2281,12 @@ impl PackageLoader {
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
+        ctx.semantics.incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        ctx.thread
+            .semantics
+            .incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
         ctx.file_name = path.path_string().to_string();
         ctx.strict_names = true;
         let is_scl = !is_prelude && label.name().ends_with(".scl");
@@ -2789,15 +2842,21 @@ fn parse_load_label(
 
 /// Parses `REPO.bazel` for `ignore_directories()`.
 pub fn parse_repo_file(fs: &dyn FileSystem, repo_root: &PathFragment) -> Option<RepoFile> {
+    parse_repo_file_checked(fs, repo_root).ok().flatten()
+}
+
+/// Parses `REPO.bazel`, reporting read and evaluation errors.
+pub fn parse_repo_file_checked(
+    fs: &dyn FileSystem,
+    repo_root: &PathFragment,
+) -> Result<Option<RepoFile>, String> {
     eval_repo_file_checked(
         fs,
         repo_root,
         &RepositoryName::main(),
         &RepositoryMapping::always_fallback(),
     )
-    .ok()
-    .flatten()
-    .map(|(file, _)| file)
+    .map(|result| result.map(|(file, _)| file))
 }
 
 fn eval_repo_file_checked(

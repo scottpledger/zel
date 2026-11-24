@@ -4,6 +4,8 @@ use zel_proto::command_server::{ExecRequest, RunRequest};
 use zel_server::{BlazeDirectories, BlazeRuntime};
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
+mod common;
+
 struct Ws {
     ws: PathBuf,
     rt: BlazeRuntime,
@@ -52,7 +54,18 @@ impl Ws {
     }
 
     fn run(&self, argv: &[&str]) -> (i32, String, String, Option<ExecRequest>) {
-        let arg: Vec<Vec<u8>> = argv.iter().map(|a| a.as_bytes().to_vec()).collect();
+        let mut args = vec![argv[0].to_string()];
+        if matches!(
+            argv[0],
+            "build" | "query" | "aquery" | "run" | "test" | "coverage"
+        ) {
+            args.push(format!(
+                "--registry={}",
+                zel_bzlmod::file_url_for_path(common::local_registry())
+            ));
+        }
+        args.extend(argv[1..].iter().map(|s| s.to_string()));
+        let arg: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let req = RunRequest {
             cookie: "c".into(),
             arg,
@@ -102,6 +115,13 @@ Info = provider(fields = ["value"])
 def _flag(ctx):
     return [Info(value = ctx.build_setting_value)]
 flag = rule(implementation = _flag, build_setting = config.string(flag = True))
+multi = rule(implementation = _flag, build_setting = config.string(flag = True, allow_multiple = True))
+def _typed_probe(ctx):
+    values = ctx.attr._multi[Info].value
+    out = ctx.actions.declare_file("typed.txt")
+    ctx.actions.write(out, values[0] + ":" + values[1])
+    return [DefaultInfo(files = depset([out]))]
+typed_probe = rule(implementation = _typed_probe, attrs = {"_multi": attr.label(default = "//:multi")})
 def _probe(ctx):
     value = ctx.attr.cpu + ":" + ctx.attr.status + ":" + ctx.attr._flag[Info].value
     out = ctx.actions.declare_file(ctx.label.name + ".txt")
@@ -135,16 +155,18 @@ parent_flags = rule(implementation = _parent, attrs = {
     w.write(
         "BUILD",
         r#"
-load(":defs.bzl", "flag", "probe", "parent", "parent_flags")
+load(":defs.bzl", "flag", "multi", "typed_probe", "probe", "parent", "parent_flags")
 constraint_setting(name = "os")
 constraint_value(name = "special", constraint_setting = ":os")
 platform(name = "p", constraint_values = [":special"])
-platform(name = "p_flags", constraint_values = [":special"], flags = ["--cpu=platform", "--//:flag=from_platform"])
+platform(name = "p_flags", constraint_values = [":special"], flags = ["--cpu=platform", "--//:flag=from_platform", "--//:multi=one,two", "--//:multi=three"])
 config_setting(name = "on_p", constraint_values = [":special"])
 config_setting(name = "mapped_cpu", values = {"cpu": "mapped"})
 config_setting(name = "trigger_cpu", values = {"cpu": "trigger"})
 config_setting(name = "platform_cpu", values = {"cpu": "platform"})
 flag(name = "flag", build_setting_default = "default")
+multi(name = "multi", build_setting_default = "")
+typed_probe(name = "typed")
 probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", ":platform_cpu": "platform", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
 parent(name = "parent", dep = ":probe")
 parent_flags(name = "parent_flags", dep = ":probe")
@@ -188,6 +210,15 @@ parent_flags(name = "parent_flags", dep = ":probe")
     ]);
     assert_eq!(code, 0, "{err}");
     assert_eq!(read("platform", "probe"), "platform:yes:from_platform");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--//:multi=command",
+        "//:typed",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "typed"), "one,two:three");
 
     let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent_flags"]);
     assert_eq!(code, 0, "{err}");
@@ -265,7 +296,12 @@ parent = rule(implementation = _parent, attrs = {
         "proj/PROJECT.scl",
         "project = {'active_directories': ['//proj']}\n",
     );
-    let args = ["build", &registry, "--//proj:flag=baseline", "//proj:parent"];
+    let args = [
+        "build",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
     let (code, _, err, _) = w.run(&args);
     assert_eq!(code, 0, "{err}");
     let output = w.bin_dir().join("proj/result.txt");
@@ -278,6 +314,60 @@ parent = rule(implementation = _parent, attrs = {
     let (code, _, err, _) = w.run(&args);
     assert_eq!(code, 0, "{err}");
     assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    std::fs::remove_file(w.ws.join("proj/PROJECT.scl")).unwrap();
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'actual': '//:PROJECT.scl'}\n",
+    );
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    w.write(
+        "PROJECT.scl",
+        "load('//:project_data.scl', 'dirs')\nproject = {'active_directories': dirs}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+    w.write("project_data.scl", "dirs = ['//proj']\n");
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    let query_args = [
+        "aquery",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
+    let (code, before, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    let (code, after, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(
+        before, after,
+        "aquery reused stale project scopes: {before}"
+    );
 }
 
 #[test]

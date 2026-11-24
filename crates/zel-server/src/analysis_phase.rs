@@ -479,8 +479,11 @@ impl BlazeRuntime {
         // User-defined build settings: `--//pkg:flag=value`, `--@repo//pkg:flag=value`, etc.
         let validated_starlark =
             self.parse_and_validate_starlark_options(parsed, loader, &rel, false)?;
-        for (canon, (ty, val)) in validated_starlark.values {
+        for (canon, (ty, val, items)) in validated_starlark.values {
             key.flag_values.insert(canon.clone(), val);
+            if let Some(items) = items {
+                key.flag_list_values.insert(canon.clone(), items);
+            }
             key.flag_types.insert(canon, ty);
         }
         // `--platforms`: canonical labels (bzlmod apparent names resolved).
@@ -565,7 +568,9 @@ impl BlazeRuntime {
                             .unwrap_or_else(|| d.value.as_str().unwrap_or("").to_string())
                     });
                     if let Ok(l) = Self::canonical_option_label(loader, target_label, &rel) {
-                        key.flag_values.insert(l.canonical_form(), val);
+                        let label = l.canonical_form();
+                        key.flag_list_values.remove(&label);
+                        key.flag_values.insert(label, val);
                     }
                     native.remove(alias.as_str());
                     key.options.remove(alias.as_str());
@@ -836,12 +841,22 @@ impl BlazeRuntime {
                 == self.state_generation.load(Ordering::SeqCst);
         let resolver = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            match prev {
-                Some(r) if !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg) => {
-                    r.prepare_for_reuse();
-                    r
+            if let Some(r) =
+                prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg))
+            {
+                match r.project_inputs_changed() {
+                    Ok(false) => {
+                        r.prepare_for_reuse();
+                        r
+                    }
+                    Ok(true) => TargetResolver::new(loader.clone(), acfg),
+                    Err(e) => {
+                        writeln_bytes(stderr, &format!("ERROR: {e}"));
+                        return Err(ExitCode::BUILD_FAILURE);
+                    }
                 }
-                _ => TargetResolver::new(loader.clone(), acfg),
+            } else {
+                TargetResolver::new(loader.clone(), acfg)
             }
         } else {
             TargetResolver::new(loader.clone(), acfg)

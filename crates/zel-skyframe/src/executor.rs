@@ -54,6 +54,7 @@ pub struct SkyframeExecutor {
     raw_fs: Arc<dyn FileSystem>,
     recording_fs: Arc<dyn FileSystem>,
     pkg_ctx: Arc<PackageLoadContext>,
+    deleted_packages: Arc<RwLock<std::collections::BTreeSet<PackageIdentifier>>>,
     diff: Arc<RwLock<Arc<dyn DiffAwareness>>>,
     last_loading_options: Mutex<Option<String>>,
     track_incremental_state: std::sync::atomic::AtomicBool,
@@ -86,6 +87,7 @@ impl SkyframeExecutor {
     ) -> Arc<Self> {
         let mut evaluator = InMemoryMemoizingEvaluator::new();
         let pkg_ctx = Arc::new(PackageLoadContext::default());
+        let deleted_packages = Arc::new(RwLock::new(std::collections::BTreeSet::new()));
         let diff = Arc::new(RwLock::new(default_awareness()));
         let watch_hook: crate::WatchHook = {
             let diff_slot = Arc::clone(&diff);
@@ -115,6 +117,8 @@ impl SkyframeExecutor {
                 Arc::new(PackageLookupFunction {
                     workspace_root,
                     repo_resolver: repo_resolver.clone(),
+                    fs: Arc::clone(&raw_fs),
+                    deleted_packages: Arc::clone(&deleted_packages),
                 }),
             )
             .register_function(
@@ -148,6 +152,7 @@ impl SkyframeExecutor {
             recording_fs: RecordingFileSystem::new(Arc::clone(&raw_fs)),
             raw_fs,
             pkg_ctx,
+            deleted_packages,
             diff,
             last_loading_options: Mutex::new(None),
             track_incremental_state: std::sync::atomic::AtomicBool::new(true),
@@ -212,6 +217,19 @@ impl SkyframeExecutor {
             .store(keep_going, Ordering::SeqCst);
         self.package_load_threads
             .store(threads.max(1), Ordering::SeqCst);
+    }
+
+    /// Updates the deleted-package option and invalidates cached package lookups.
+    pub fn set_deleted_packages(&self, deleted: std::collections::BTreeSet<PackageIdentifier>) {
+        let mut current = self.deleted_packages.write().unwrap();
+        if *current != deleted {
+            *current = deleted;
+            drop(current);
+            let keys = self
+                .evaluator
+                .keys_by_function(&[SkyFunctionName::PACKAGE_LOOKUP]);
+            self.evaluator.invalidate(&keys);
+        }
     }
 
     /// Per-command synchronization: injects the loading options and invalidates whatever changed

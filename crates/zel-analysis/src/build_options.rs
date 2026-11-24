@@ -671,6 +671,8 @@ pub struct BuildOptions {
     pub fragments: BTreeMap<&'static str, BTreeMap<&'static str, ConfigValue>>,
     /// Starlark build settings (`--//pkg:flag=v`), label string -> `toString()` of the value.
     pub starlark: BTreeMap<String, String>,
+    /// Exact elements for list-valued Starlark options.
+    pub starlark_lists: BTreeMap<String, Vec<String>>,
     /// Scope of Starlark flags (`BuildOptions.scopes`), label string -> `toString()` of the scope.
     pub scopes: BTreeMap<String, String>,
 }
@@ -709,6 +711,7 @@ impl BuildOptions {
         let mut b = BuildOptions {
             fragments,
             starlark: BTreeMap::new(),
+            starlark_lists: BTreeMap::new(),
             scopes: BTreeMap::new(),
         };
         // PlatformOptions: an empty `--platforms` means the host platform.
@@ -912,6 +915,9 @@ impl BuildOptions {
             };
             if keep {
                 o.starlark.insert(label.clone(), value.clone());
+                if let Some(items) = src.starlark_lists.get(label) {
+                    o.starlark_lists.insert(label.clone(), items.clone());
+                }
                 if let Some(scope) = src.scopes.get(label) {
                     o.scopes.insert(label.clone(), scope.clone());
                 }
@@ -1048,10 +1054,10 @@ impl BuildOptions {
                 return false;
             }
         }
-        other
-            .starlark
-            .iter()
-            .all(|(k, v)| self.starlark.get(k) == Some(v))
+        other.starlark.iter().all(|(k, v)| {
+            self.starlark.get(k) == Some(v)
+                && self.starlark_lists.get(k) == other.starlark_lists.get(k)
+        })
     }
 
     /// `FragmentOptions.cacheKey()` of one class.
@@ -1080,7 +1086,9 @@ impl BuildOptions {
             &mut buf,
             &map_to_cache_key(starlark_sorted.into_iter().map(|(k, v)| {
                 // A list-typed flag renders as `[a, b]`; `mapToCacheKey` prints an empty list as `EMPTY`.
-                let value = if v == "[]" {
+                let value = if let Some(items) = self.starlark_lists.get(k) {
+                    ConfigValue::List(items.clone())
+                } else if v == "[]" {
                     ConfigValue::List(vec![])
                 } else {
                     ConfigValue::Scalar(v.clone())
@@ -1181,7 +1189,10 @@ mod tests {
         assert!(exec.starlark.contains_key("//:universal"));
         assert!(!exec.starlark.contains_key("//:target"));
         assert!(!exec.starlark.contains_key("//:default"));
-        assert_eq!(exec.scopes.get("//:project").map(String::as_str), Some("PROJECT"));
+        assert_eq!(
+            exec.scopes.get("//:project").map(String::as_str),
+            Some("PROJECT")
+        );
     }
 
     #[test]
@@ -1198,6 +1209,7 @@ mod tests {
         let b = BuildOptions {
             fragments: BTreeMap::new(),
             starlark: BTreeMap::new(),
+            starlark_lists: BTreeMap::new(),
             scopes: BTreeMap::new(),
         };
         assert_eq!(b.checksum(), "0".repeat(64));

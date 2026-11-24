@@ -214,6 +214,7 @@ Info = provider(fields = ["value"])
 def _flag(ctx):
     return [Info(value = ctx.build_setting_value)]
 flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+list_flag = rule(implementation = _flag, build_setting = config.string_list(flag = True), attrs = {"scope": attr.string()})
 def _probe(ctx):
     return [Info(value = ctx.attr._flag[Info].value)]
 probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
@@ -226,6 +227,17 @@ parent = rule(implementation = _parent, attrs = {
     "dep": attr.label(cfg = trans),
     "_allowlist_function_transition": attr.label(default = "//:allow"),
 })
+def _list_probe(ctx):
+    value = ctx.attr._flag[Info].value
+    return [Info(value = value[0] + ":" + value[1])]
+list_probe = rule(implementation = _list_probe, attrs = {"_flag": attr.label(default = "//proj:list_flag")})
+def _list_transition(settings, attr):
+    return {"//proj:list_flag": ["changed", "list"]}
+list_trans = transition(implementation = _list_transition, inputs = [], outputs = ["//proj:list_flag"])
+list_parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = list_trans),
+    "_allowlist_function_transition": attr.label(default = "//:allow"),
+})
 def _exec_parent(ctx):
     return [Info(value = ctx.attr.dep[Info].value)]
 exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg = "exec")})
@@ -236,9 +248,13 @@ exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg
         &root,
         "proj/BUILD",
         r#"
-load("//:defs.bzl", "flag", "probe", "parent", "exec_parent")
+load("//:defs.bzl", "flag", "list_flag", "probe", "parent", "list_parent", "list_probe", "exec_parent")
 package(default_visibility = ["//visibility:public"])
 flag(name = "flag", scope = "project", build_setting_default = "default")
+list_flag(name = "list_flag", scope = "project", build_setting_default = [])
+list_probe(name = "list_inside")
+list_parent(name = "list_inside_parent", dep = ":list_inside")
+list_parent(name = "list_outside_parent", dep = "//outside:list_probe")
 probe(name = "inside")
 parent(name = "inside_parent", dep = ":inside")
 parent(name = "outside_parent", dep = "//outside:probe")
@@ -255,7 +271,7 @@ exec_parent(name = "exec_parent", dep = ":inside")
         &fs,
         &root,
         "outside/BUILD",
-        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+        "load('//:defs.bzl', 'probe', 'list_probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\nlist_probe(name = 'list_probe')\n",
     );
     let resolver = resolver_for(fs.clone(), root.clone());
     for (baseline, outside) in [(Some("baseline"), "baseline"), (None, "default")] {
@@ -263,6 +279,32 @@ exec_parent(name = "exec_parent", dep = ":inside")
         if let Some(value) = baseline {
             cfg.flag_values.insert("//proj:flag".into(), value.into());
             cfg.flag_types.insert("//proj:flag".into(), "string".into());
+        }
+        let mut list_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        list_cfg
+            .flag_values
+            .insert("//proj:list_flag".into(), "one,two,three".into());
+        list_cfg.flag_list_values.insert(
+            "//proj:list_flag".into(),
+            vec!["one,two".into(), "three".into()],
+        );
+        list_cfg
+            .flag_types
+            .insert("//proj:list_flag".into(), "string_list".into());
+        for (name, expected) in [
+            ("list_inside_parent", "changed:list"),
+            ("list_outside_parent", "one,two:three"),
+        ] {
+            let ct = resolver
+                .analyze(
+                    &Label::parse_canonical(&format!("//proj:{name}")).unwrap(),
+                    &list_cfg,
+                )
+                .unwrap();
+            let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected));
         }
         for (name, expected) in [("inside_parent", "changed"), ("outside_parent", outside)] {
             let label = Label::parse_canonical(&format!("//proj:{name}")).unwrap();
@@ -363,6 +405,95 @@ exec_parent(name = "exec_parent", dep = ":inside")
         )
         .unwrap_err();
     assert!(err.contains("must contain 'default'"), "{err}");
+}
+
+#[test]
+fn target_identity_repr_and_provider_field_isolation() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["secret"])
+Result = provider(fields = ["same", "dict_size", "depset_size", "reprs", "secret"])
+def _dep_impl(ctx):
+    return [Info(secret = "accessible through provider")]
+dep = rule(implementation = _dep_impl)
+def _aspect_impl(target, ctx):
+    return []
+asp = aspect(implementation = _aspect_impl)
+def _check_impl(ctx):
+    a = ctx.attr.first
+    b = ctx.attr.second
+    m = ctx.attr.merged
+    n = ctx.attr.merged_again
+    d = {a: 1, m: 3}
+    d[b] = 2
+    d[n] = 4
+    return [Result(
+        same = a == b and m == n and a != m and a != ctx.attr.alias,
+        dict_size = len(d),
+        depset_size = len(depset([a, b, m, n]).to_list()),
+        reprs = [repr(a), repr(ctx.attr.alias), repr(ctx.attr.alias_chain), repr(m), repr(ctx.attr.merged_alias)],
+        secret = a[Info].secret,
+    )]
+check = rule(implementation = _check_impl, attrs = {
+    "first": attr.label(), "second": attr.label(), "alias": attr.label(), "alias_chain": attr.label(),
+    "merged": attr.label(aspects = [asp]), "merged_again": attr.label(aspects = [asp]),
+    "merged_alias": attr.label(aspects = [asp]),
+})
+def _bad_impl(ctx):
+    return [Info(secret = ctx.attr.dep.secret)]
+bad = rule(implementation = _bad_impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "dep", "check", "bad")
+dep(name = "d")
+alias(name = "a", actual = ":d")
+alias(name = "outer", actual = ":a")
+check(name = "ok", first = ":d", second = ":d", alias = ":a", alias_chain = ":outer", merged = ":d", merged_again = ":d", merged_alias = ":a")
+bad(name = "bad", dep = ":d")
+"#,
+    );
+    let resolver = resolver_for(fs, root);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Result"] else {
+        panic!("expected Result");
+    };
+    assert_eq!(fields["same"], Value::Bool(true));
+    assert_eq!(fields["dict_size"].repr(), "2");
+    assert_eq!(fields["depset_size"].repr(), "2");
+    assert_eq!(
+        fields["reprs"].to_string_list(),
+        vec![
+            "<target //:d>",
+            "<alias target //:a of //:d>",
+            "<alias target //:outer of //:d>",
+            "<merged target //:d>",
+            "<merged target //:d>",
+        ]
+    );
+    assert_eq!(
+        fields["secret"].as_str(),
+        Some("accessible through provider")
+    );
+    let error = resolver
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        error.contains("'Target' value has no field or method 'secret'"),
+        "{error}"
+    );
 }
 
 #[test]

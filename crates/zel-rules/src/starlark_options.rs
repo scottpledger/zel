@@ -21,8 +21,8 @@ use zel_options::ParsedCommandOptions;
 use zel_packages::{PackageLoader, Target as PkgTarget};
 
 pub struct ValidatedStarlarkOptions {
-    /// Canonical flag label -> `(build_setting_type, encoded_value)` (excluding defaults unless requested).
-    pub values: BTreeMap<String, (String, String)>,
+    /// Canonical label -> (build setting type, raw value, exact list elements).
+    pub values: BTreeMap<String, (String, String, Option<Vec<String>>)>,
     /// Canonicalized `--<label>=<value>` lines in sorted label order (for `canonicalize-flags`).
     pub canonical_flags: Vec<String>,
 }
@@ -433,16 +433,30 @@ pub fn parse_and_validate_starlark_options(
                     continue;
                 }
                 out.canonical_flags.push(format!("--{canon}={v}"));
-                out.values.insert(canon, (ty, v));
+                out.values.insert(canon, (ty, v, None));
             }
             StarlarkAcc::List(items) => {
-                let rendered = if items.is_empty() {
-                    "[]".to_string()
-                } else {
-                    format!("[{}]", items.join(", "))
+                let default_items = match rule.attr_or_default("build_setting_default") {
+                    Some(AttrValue::Str(d)) if is_multi => Some(vec![if ty == "label" {
+                        resolve_rule_label(&d).unwrap_or(d)
+                    } else {
+                        d
+                    }]),
+                    Some(AttrValue::Int(d)) if is_multi => Some(vec![d.to_string()]),
+                    Some(AttrValue::Bool(d)) if is_multi => Some(vec![d.to_string()]),
+                    Some(AttrValue::StrList(d)) if ty == "label_list" => Some(
+                        d.into_iter()
+                            .map(|s| resolve_rule_label(&s).unwrap_or(s))
+                            .collect(),
+                    ),
+                    Some(AttrValue::StrList(d)) => Some(d),
+                    Some(AttrValue::Label(Some(l))) if is_multi => Some(vec![l.canonical_form()]),
+                    Some(AttrValue::LabelList(ls)) => {
+                        Some(ls.iter().map(|l| l.canonical_form()).collect())
+                    }
+                    _ => None,
                 };
-                if !include_default_values && default_rendered.as_deref() == Some(rendered.as_str())
-                {
+                if !include_default_values && default_items.as_ref() == Some(&items) {
                     continue;
                 }
                 if is_multi {
@@ -453,7 +467,7 @@ pub fn parse_and_validate_starlark_options(
                     out.canonical_flags
                         .push(format!("--{canon}={}", items.join(",")));
                 }
-                out.values.insert(canon, (ty, items.join(",")));
+                out.values.insert(canon, (ty, items.join(","), Some(items)));
             }
         }
     }
