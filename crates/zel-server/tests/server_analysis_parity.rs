@@ -114,6 +114,90 @@ filegroup(name = "bad", srcs = [], target_compatible_with = [":cv"])
 }
 
 #[test]
+fn target_compatible_with_select_constraint_value_and_alias() {
+    let w = Ws::new("tcw-select-cv");
+    w.write(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":windows"],
+    }),
+)
+alias(name = "native_alias", actual = ":native")
+"#,
+    );
+
+    for target in ["//:native", "//:native_alias"] {
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", target]);
+        assert_eq!(code, 0, "{target}: {err}");
+    }
+}
+
+#[test]
+fn target_compatible_with_uses_transitioned_target_platform() {
+    let w = Ws::new("tcw-transitioned-platform");
+    w.write(
+        "defs.bzl",
+        r#"
+def _to_windows_impl(settings, attr):
+    return {"//command_line_option:platforms": ["//:windows_platform"]}
+
+_to_windows = transition(
+    implementation = _to_windows_impl,
+    inputs = [],
+    outputs = ["//command_line_option:platforms"],
+)
+
+def _wrap_impl(ctx):
+    return [DefaultInfo(files = depset(ctx.files.dep))]
+
+wrap = rule(
+    implementation = _wrap_impl,
+    attrs = {"dep": attr.label(cfg = _to_windows)},
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "wrap")
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":windows"],
+    }),
+)
+alias(name = "native_alias", actual = ":native")
+wrap(name = "wrapped", dep = ":native_alias")
+"#,
+    );
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "--platforms=//:linux_platform",
+        "//:wrapped",
+    ]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
 fn starlark_flag_alias_chain_and_compile_one_dependency() {
     let w = Ws::new("star-alias");
     w.write(
