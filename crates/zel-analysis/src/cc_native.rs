@@ -301,7 +301,11 @@ fn cc_native(
         "create_cc_compile_action_template" => cc_create_compile_action_template(st, pos, kw),
         "create_lto_backend_action" => cc_create_lto_backend_action(st, pos, kw),
         "create_lto_backend_action_template" => cc_create_lto_backend_action_template(st, pos, kw),
-        "get_link_args" => cc_get_link_args(pos, kw),
+        "get_link_args" => cc_get_link_args(pos, kw).inspect(|value| {
+            if let Some(args) = args_of(value) {
+                args.lock().unwrap().context_factory = Some(args_context_factory(st));
+            }
+        }),
         "compute_output_name_prefix_dir" => cc_compute_output_name_prefix_dir(st, pos, kw),
         "dynamic_library_symlink" => cc_dynamic_library_symlink(st, pos, kw),
         "dynamic_library_symlink2" => cc_dynamic_library_symlink2(st, pos, kw),
@@ -1057,6 +1061,7 @@ fn cc_get_link_args(pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
         argv.retain(|s| !s.contains(&linker_param_file));
     }
     builder.args = argv;
+    builder.groups = (0..builder.args.len()).map(|i| (i, i + 1)).collect();
     Ok(args_value(builder))
 }
 

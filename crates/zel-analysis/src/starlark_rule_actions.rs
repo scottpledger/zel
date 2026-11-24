@@ -958,14 +958,8 @@ fn actions_method(
         }
         "args" => {
             check_kwargs("args", pos, kw, &[])?;
-            let state = Arc::downgrade(st);
             Ok(args_value(ArgsBuilder {
-                context_factory: Some(Arc::new(move |ctx| {
-                    let state = state.upgrade().ok_or_else(|| {
-                        StarlarkError("Args analysis context is no longer available".into())
-                    })?;
-                    Ok(Arc::new(ArgsExecutionContext::snapshot(&state, ctx)))
-                })),
+                context_factory: Some(args_context_factory(st)),
                 ..ArgsBuilder::default()
             }))
         }
@@ -2308,6 +2302,16 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
 pub(crate) type ArgsContextFactory = Arc<
     dyn Fn(&EvalContext) -> Result<Arc<ArgsExecutionContext>, StarlarkError> + Send + Sync,
 >;
+
+fn args_context_factory(st: &Arc<CtxState>) -> ArgsContextFactory {
+    let state = Arc::downgrade(st);
+    Arc::new(move |ctx| {
+        let state = state
+            .upgrade()
+            .ok_or_else(|| StarlarkError("Args analysis context is no longer available".into()))?;
+        Ok(Arc::new(ArgsExecutionContext::snapshot(&state, ctx)))
+    })
+}
 
 pub(crate) fn fingerprint_args_values(pos: &[Value], kw: &BTreeMap<String, Value>) -> String {
     let mut fp = zel_util::Fingerprint::new();

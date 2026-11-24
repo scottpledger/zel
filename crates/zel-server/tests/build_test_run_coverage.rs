@@ -551,6 +551,66 @@ tree_spill = rule(implementation = _impl)
 }
 
 #[test]
+fn args_flag_per_line_spills_deferred_groups() {
+    let w = make_ws("args_flag_per_line");
+    w.write(
+        "defs.bzl",
+        r#"
+def _child(f):
+    return f.tree_relative_path
+
+def _identity(v):
+    return v
+
+def _impl(ctx):
+    tree = ctx.actions.declare_directory("tree")
+    ctx.actions.run_shell(
+        outputs = [tree],
+        command = "mkdir -p {0}; touch {0}/a {0}/b".format(tree.path),
+    )
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.add("--mode", "fast")
+    args.add_all("--items", [tree], map_each = _child, format_each = "child=%s")
+    args.add_all(["loose"], map_each = _identity)
+    args.set_param_file_format("flag_per_line")
+    args.use_param_file("@%s", use_always = True)
+    ctx.actions.run_shell(
+        inputs = [tree],
+        outputs = [out],
+        arguments = [out.path, args],
+        command = """out="$1"; shift
+for arg in "$@"; do
+  case "$arg" in
+    @*) printf 'param\\n'; cat "${arg#@}" ;;
+    *) printf '%s\\n' "$arg" ;;
+  esac
+done > "$out"
+""",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+check = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"check\")\ncheck(name = \"s\")\n",
+    );
+    let result = w.run(&["build", "//:s"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let root = format!(
+        "bazel-out/{}-fastbuild/bin",
+        zel_analysis::build_options::auto_host_cpu()
+    );
+    let result_path = w.ob.join("execroot/_main").join(root).join("result");
+    assert_eq!(
+        std::fs::read_to_string(result_path).unwrap(),
+        "param\n--mode=fast\n--items=child=a child=b\nloose\n"
+    );
+}
+
+#[test]
 fn directory_expander_rejects_non_input_trees_but_accepts_files() {
     let w = make_ws("args_non_input");
     w.write(
