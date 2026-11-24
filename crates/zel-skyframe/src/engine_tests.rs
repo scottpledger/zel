@@ -784,10 +784,15 @@ fn delete_functions_dirties_transitive_dependents() {
     e.register_function(T, Arc::new(Chain(Arc::clone(&value))));
     e.register_function(LEAF, Arc::new(Chain(Arc::clone(&value))));
     assert_eq!(val(&e.evaluate(&[key("top")]), "top"), 3);
-    value.store(7, Ordering::SeqCst);
     assert_eq!(e.delete_functions(&[LEAF]), 1);
     assert!(!e.is_clean(&key("middle")));
     assert!(!e.is_clean(&key("top")));
+    let unchanged = e.evaluate(&[key("top")]);
+    assert_eq!(val(&unchanged, "top"), 3);
+    assert!(unchanged.stats.evaluated.contains(&key("middle")));
+    assert!(unchanged.stats.cleaned.contains(&key("top")));
+    value.store(7, Ordering::SeqCst);
+    assert_eq!(e.delete_functions(&[LEAF]), 1);
     assert_eq!(val(&e.evaluate(&[key("top")]), "top"), 9);
 }
 
