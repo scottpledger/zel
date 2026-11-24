@@ -970,7 +970,8 @@ pub fn rule_deps_ext(
             for (_, value) in cases {
                 for label in value.labels() {
                     if !out.iter().any(|(existing, _)| *existing == label) {
-                        let shown_name = name.strip_prefix('_')
+                        let shown_name = name
+                            .strip_prefix('_')
                             .map(|rest| format!("${rest}"))
                             .unwrap_or_else(|| name.clone());
                         out.push((label, shown_name));
@@ -1775,7 +1776,9 @@ impl<'a> TargetEnv<'a> {
                     continue;
                 }
                 if r.extra.computed_defaults.values().any(|cases| {
-                    cases.iter().any(|(_, value)| value.labels().contains(label))
+                    cases
+                        .iter()
+                        .any(|(_, value)| value.labels().contains(label))
                 }) {
                     return true;
                 }

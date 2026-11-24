@@ -134,7 +134,9 @@ fn wait_dead(pid: i32, secs: u64) -> bool {
 fn computed_default_dependencies_and_implicit_outputs() {
     let e = Env::new("computed-outputs");
     let registry = format!("--registry=file://{}", local_registry().display());
-    fs::write(e.ws.join("defs.bzl"), r#"
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
 def _impl(ctx):
     ctx.actions.write(ctx.outputs.out, ctx.attr._computed[0].label.name)
 
@@ -156,15 +158,21 @@ def _static_impl(ctx):
 static = rule(implementation = _static_impl, attrs = {
     "src": attr.label(default = Label(":thing.cc"), allow_single_file = True),
 }, outputs = {"out": "%{dirname}%{basename}_%{src}.txt"})
-"#).unwrap();
-    fs::write(e.ws.join("BUILD"), r#"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
 load(":defs.bzl", "r", "static")
 r(name = "sub/x", mode = select({"//:opt": "a", "//conditions:default": "b"}))
 static(name = "sub/y")
 config_setting(name = "opt", values = {"compilation_mode": "opt"})
 filegroup(name = "a")
 filegroup(name = "b")
-"#).unwrap();
+"#,
+    )
+    .unwrap();
     fs::write(e.ws.join("thing.cc"), "").unwrap();
     let query = e.run(&["--batch"], &["query", &registry, "deps(//:sub/x)"]);
     assert!(query.status.success(), "{}", s(&query.stderr));
@@ -172,12 +180,18 @@ filegroup(name = "b")
     for label in ["//:a", "//:b", "//:opt", "//:sub/x"] {
         assert!(labels.contains(&label.to_owned()), "{labels:?}");
     }
-    let query = e.run(&["--batch"], &["query", &registry, "labels('$computed', //:sub/x)"]);
+    let query = e.run(
+        &["--batch"],
+        &["query", &registry, "labels('$computed', //:sub/x)"],
+    );
     assert!(query.status.success(), "{}", s(&query.stderr));
     let labels: Vec<_> = s(&query.stdout).lines().map(str::to_owned).collect();
     assert!(labels.contains(&"//:a".to_owned()), "{labels:?}");
     assert!(labels.contains(&"//:b".to_owned()), "{labels:?}");
-    let filtered = e.run(&["--batch"], &["query", &registry, "--noimplicit_deps", "deps(//:sub/x)"]);
+    let filtered = e.run(
+        &["--batch"],
+        &["query", &registry, "--noimplicit_deps", "deps(//:sub/x)"],
+    );
     assert!(filtered.status.success(), "{}", s(&filtered.stderr));
     assert!(!s(&filtered.stdout).contains("//:a"));
     assert!(!s(&filtered.stdout).contains("//:b"));
@@ -187,8 +201,14 @@ filegroup(name = "b")
         args.extend(options);
         let build = e.run(&["--batch"], &args);
         assert!(build.status.success(), "{}", s(&build.stderr));
-        assert_eq!(fs::read_to_string(e.ws.join("bazel-bin/sub/x.gen")).unwrap(), expected);
-        assert_eq!(fs::read_to_string(e.ws.join("bazel-bin/sub/y_thing.txt")).unwrap(), "static");
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/x.gen")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/y_thing.txt")).unwrap(),
+            "static"
+        );
     }
 }
 

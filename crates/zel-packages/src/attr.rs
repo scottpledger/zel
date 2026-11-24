@@ -707,7 +707,10 @@ pub(crate) fn possible_values(value: &AttrValue, ty: AttrType) -> Result<Vec<Att
         }
         combinations = next;
     }
-    combinations.into_iter().map(|v| concat_attr_values(ty, v)).collect()
+    combinations
+        .into_iter()
+        .map(|v| concat_attr_values(ty, v))
+        .collect()
 }
 
 /// Converts any Starlark value (including `select()` chains) to `ty`, simplifying unconditional
@@ -826,15 +829,26 @@ impl AttrValue {
             Self::LabelList(ls) | Self::OutputList(ls) => {
                 list(ls.iter().cloned().map(Value::Label).collect())
             }
-            Self::LabelListDict(d) => dict(d.iter().map(|(k, vs)| {
-                (Value::String(k.clone()), list(vs.iter().cloned().map(Value::Label).collect()))
-            }).collect()),
-            Self::LabelKeyedStrDict(d) => dict(d.iter().map(|(k, v)| {
-                (Value::Label(k.clone()), Value::String(v.clone()))
-            }).collect()),
-            Self::StrKeyedLabelDict(d) => dict(d.iter().map(|(k, v)| {
-                (Value::String(k.clone()), Value::Label(v.clone()))
-            }).collect()),
+            Self::LabelListDict(d) => dict(
+                d.iter()
+                    .map(|(k, vs)| {
+                        (
+                            Value::String(k.clone()),
+                            list(vs.iter().cloned().map(Value::Label).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+            Self::LabelKeyedStrDict(d) => dict(
+                d.iter()
+                    .map(|(k, v)| (Value::Label(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            ),
+            Self::StrKeyedLabelDict(d) => dict(
+                d.iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::Label(v.clone())))
+                    .collect(),
+            ),
             _ => self.to_value(),
         }
     }
