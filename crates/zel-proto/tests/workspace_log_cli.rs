@@ -81,3 +81,23 @@ fn cli_outputs_events_and_excludes_rules() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("truncated message"));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn empty_output_path_writes_to_stdout() {
+    let dir = std::env::temp_dir().join(format!("zel-workspace-log-stdout-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("workspace.log");
+    std::fs::write(&log, event("//external:one", "a.txt")).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zel-workspace-log-parser"))
+        .arg(format!("--log_path={}", log.display()))
+        .arg("--output_path=")
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("path: \"a.txt\""));
+    std::fs::remove_dir_all(dir).unwrap();
+}

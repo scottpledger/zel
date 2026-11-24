@@ -55,13 +55,13 @@ fn run() -> Result<(), String> {
         .ok_or("--log_path needs to be specified")?;
     let input = File::open(&log_path).map_err(|e| format!("{log_path}: {e}"))?;
     match output_path {
-        Some(path) => {
+        Some(path) if !path.is_empty() => {
             let output = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
             let mut writer = BufWriter::new(output);
             parse(BufReader::new(input), &mut writer, &excluded)?;
             writer.flush().map_err(|e| format!("{path}: {e}"))
         }
-        None => {
+        _ => {
             let stdout = std::io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
             parse(BufReader::new(input), &mut writer, &excluded)?;

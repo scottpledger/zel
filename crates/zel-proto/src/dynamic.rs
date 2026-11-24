@@ -545,7 +545,7 @@ impl Msg {
                     continue;
                 }
                 let mut s = String::new();
-                if f.map.is_some() {
+                if let Some((_, vt)) = &f.map {
                     s.push('{');
                     let mut first = true;
                     for v in vals {
@@ -555,7 +555,6 @@ impl Msg {
                         }
                         first = false;
                         nl(&mut s, indent, depth + 2);
-                        let (_, vt) = f.map.as_ref().unwrap();
                         let mut ks = String::new();
                         json_key(k, &mut ks);
                         json_str(&ks, &mut s);

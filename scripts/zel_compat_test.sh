@@ -17,8 +17,7 @@ unset ZEL_VERIFY_SHA256 BAZELISK_VERIFY_SHA256 ZEL_WRAPPER BAZEL_WRAPPER ZEL_PRO
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
-TEST_TMP="${WORKSPACE_ROOT}/.zel-pkg-test.$$"
-mkdir -m 700 "${TEST_TMP}"
+TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/zel-pkg-test.XXXXXX")"
 trap 'if [[ -n "${ZEL_BIN:-}" && -x "${ZEL_BIN:-}" ]]; then "${ZEL_BIN}" --output_base="${OB_DIR}" shutdown >/dev/null 2>&1 || true; fi; rm -rf "${TEST_TMP}"' EXIT
 
 READ_VERSION="$(cat "${WORKSPACE_ROOT}/.bazelversion" 2>/dev/null | tr -d '[:space:]' || echo "9.3.2")"

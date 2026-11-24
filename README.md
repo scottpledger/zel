@@ -72,7 +72,13 @@ Build `cargo build -p zel-proto --bin zel-workspace-log-parser` and run
 `zel-workspace-log-parser --log_path=workspace.log` to inspect a Bazel workspace
 rule event log. Use `--output_path` to write the protobuf text to a file and
 repeat `--exclude_rule` to omit matching event contexts. Release packages include
-the parser as a separate executable. Zel does not yet emit workspace rule logs.
+the parser as a separate executable. An empty `--output_path` writes to standard
+output. Zel does not yet emit workspace rule logs.
+
+The `zel-proto` package also provides `zel-execlog-parser` for reading binary,
+JSON, and compact Bazel execution logs, and `zel-execlog-converter` for converting
+binary, JSON, or compact input to binary or JSON output. Release packages include
+both tools with SHA-256 sidecars.
 
 ## Version Enforcement & Bazelisk Compatibility
 
@@ -101,6 +107,10 @@ Or package Zel locally into Bazelisk-compatible release binaries (`zel-<version>
 ./scripts/package_zel.sh --version 0.0.1 --output-dir dist/release
 USE_BAZEL_VERSION=$PWD/dist/release/bazel-0.0.1-$(uname -s | tr '[:upper:]' '[:lower:]')-$(uname -m) bazel info release
 ```
+
+On Windows, the embedded launcher executables materialized by Zel require the
+matching Microsoft Visual C++ Redistributable on the execution machine. Zel does
+not bundle the Visual C++ runtime DLLs.
 
 ## Deviations from Bazel (native implementation)
 

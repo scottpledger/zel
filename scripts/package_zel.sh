@@ -8,6 +8,8 @@
 #   <output_dir>/bazel-<version>-<os>-<arch>[.exe][.sha256]
 #   <output_dir>/bazel_nojdk-<version>-<os>-<arch>[.exe][.sha256]
 #   <output_dir>/zel-workspace-log-parser-<version>-<os>-<arch>[.exe][.sha256]
+#   <output_dir>/zel-execlog-parser-<version>-<os>-<arch>[.exe][.sha256]
+#   <output_dir>/zel-execlog-converter-<version>-<os>-<arch>[.exe][.sha256]
 
 set -euo pipefail
 
@@ -126,6 +128,11 @@ if [[ -n "${TARGET_TRIPLE}" ]]; then
   CARGO_ARGS+=(--target "${TARGET_TRIPLE}")
 fi
 
+TARGET_ROOT="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
+if [[ "${TARGET_ROOT}" != /* ]]; then
+  TARGET_ROOT="${WORKSPACE_ROOT}/${TARGET_ROOT}"
+fi
+
 echo "+++ Building zel (version=${VERSION}, os=${BAZELISK_OS}, arch=${BAZELISK_ARCH}, profile=${PROFILE})"
 (
   cd "${WORKSPACE_ROOT}"
@@ -138,9 +145,9 @@ if [[ "${PROFILE}" == "dev" ]]; then
 fi
 
 if [[ -n "${TARGET_TRIPLE}" ]]; then
-  BUILT_BIN="${WORKSPACE_ROOT}/target/${TARGET_TRIPLE}/${TARGET_DIR_NAME}/zel${EXE_EXT}"
+  BUILT_BIN="${TARGET_ROOT}/${TARGET_TRIPLE}/${TARGET_DIR_NAME}/zel${EXE_EXT}"
 else
-  BUILT_BIN="${WORKSPACE_ROOT}/target/${TARGET_DIR_NAME}/zel${EXE_EXT}"
+  BUILT_BIN="${TARGET_ROOT}/${TARGET_DIR_NAME}/zel${EXE_EXT}"
 fi
 
 if [[ ! -f "${BUILT_BIN}" ]]; then
@@ -213,3 +220,6 @@ echo "  - ${OUTPUT_DIR}/${ZEL_ARTIFACT}"
 echo "  - ${OUTPUT_DIR}/${BAZEL_ARTIFACT}"
 echo "  - ${OUTPUT_DIR}/${NOJDK_ARTIFACT}"
 echo "  - ${OUTPUT_DIR}/${WORKSPACE_LOG_ARTIFACT}"
+for tool in zel-execlog-parser zel-execlog-converter; do
+  echo "  - ${OUTPUT_DIR}/${tool}-${VERSION}-${BAZELISK_OS}-${BAZELISK_ARCH}${EXE_EXT}"
+done

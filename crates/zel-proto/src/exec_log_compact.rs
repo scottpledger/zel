@@ -114,30 +114,25 @@ impl Reconstructor {
             .strip_prefix("bazel-out/")
             .or_else(|| path.strip_prefix("blaze-out/"))
         {
-            let parts: Vec<_> = rest.splitn(4, '/').collect();
-            let external = self.sibling
-                && parts
-                    .get(1)
-                    .is_some_and(|p| p.contains('-') && *p != "coverage-metadata");
-            path = if external {
-                let repo = parts.first().ok_or("missing generated repository")?;
-                let relative = parts.get(3).ok_or("invalid generated runfiles path")?;
+            path = rest
+                .splitn(3, '/')
+                .nth(2)
+                .ok_or("invalid generated runfiles path")?;
+            if self.sibling {
+                if let Some(external) = path.strip_prefix("external/") {
+                    return Ok((false, external.to_owned()));
+                }
+            }
+        }
+        if self.sibling {
+            if let Some(path) = path.strip_prefix("../") {
+                let (repo, relative) = path
+                    .split_once('/')
+                    .ok_or("invalid external runfiles path")?;
                 return Ok((false, format!("{repo}/{relative}")));
-            } else {
-                rest.splitn(3, '/')
-                    .nth(2)
-                    .ok_or("invalid generated runfiles path")?
-            };
+            }
         }
-        let external = if self.sibling { "../" } else { "external/" };
-        if let Some(path) = path.strip_prefix(external) {
-            let (repo, relative) = path
-                .split_once('/')
-                .ok_or("invalid external runfiles path")?;
-            Ok((false, format!("{repo}/{relative}")))
-        } else {
-            Ok((true, format!("{}/{path}", self.workspace)))
-        }
+        Ok((true, format!("{}/{path}", self.workspace)))
     }
 
     fn symlink_files(&self, path: &str, target: i64) -> Result<Vec<Msg>, String> {
@@ -233,6 +228,7 @@ impl Reconstructor {
                 .strip_prefix("../")
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}/{path}", self.workspace));
+            has_workspace |= relative.starts_with(&format!("{}/", self.workspace));
             let mut file = Msg::new("tools.protos.File");
             file.set_str("path", format!("{}/{relative}", tree.get_str("path")));
             files.insert(file);
@@ -459,4 +455,49 @@ pub(crate) fn read<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
         first = false;
     }
     Ok(spawns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_runfiles_paths_respect_repository_layout() {
+        let sibling = Reconstructor {
+            workspace: "_main".into(),
+            sibling: true,
+            ..Reconstructor::default()
+        };
+        assert_eq!(
+            sibling
+                .runfiles_path("bazel-out/k8-fastbuild/bin/app/generated.txt")
+                .unwrap(),
+            (true, "_main/app/generated.txt".into())
+        );
+        assert_eq!(
+            sibling
+                .runfiles_path("bazel-out/k8-fastbuild/bin/external/repo+/generated.txt")
+                .unwrap(),
+            (false, "repo+/generated.txt".into())
+        );
+        assert_eq!(
+            sibling.runfiles_path("../repo+/source.txt").unwrap(),
+            (false, "repo+/source.txt".into())
+        );
+
+        let legacy = Reconstructor {
+            workspace: "workspace".into(),
+            ..Reconstructor::default()
+        };
+        assert_eq!(
+            legacy
+                .runfiles_path("bazel-out/k8-fastbuild/bin/external/repo+/generated.txt")
+                .unwrap(),
+            (true, "workspace/external/repo+/generated.txt".into())
+        );
+        assert_eq!(
+            legacy.runfiles_path("external/repo+/source.txt").unwrap(),
+            (true, "workspace/external/repo+/source.txt".into())
+        );
+    }
 }
