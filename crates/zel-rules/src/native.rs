@@ -1314,6 +1314,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         wa.outputs.push(art.clone());
         wa.owner_kind = "genrule".to_string();
         wa.owner_config = n.cfg.short_hash();
+        wa.exec_platform = Some(selected_exec_platform.clone());
         extra_actions.push(wa);
         art
     };

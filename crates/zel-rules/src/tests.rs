@@ -2222,6 +2222,63 @@ r(name = "wants_blue", cv = ":blue")
 }
 
 #[test]
+fn genrule_script_actions_use_selected_execution_platform() {
+    let ws = Ws::new(&[(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+my_toolchain = rule(implementation = _impl)
+"#,
+    )]);
+    let long_command = format!("echo {} > $@", "x".repeat(70_000));
+    ws.write(
+        "BUILD",
+        &format!(
+            r#"
+load(":defs.bzl", "my_toolchain")
+constraint_setting(name = "kind")
+constraint_value(name = "special", constraint_setting = ":kind")
+platform(name = "default_exec", exec_properties = {{"platform": "default"}})
+platform(name = "special_exec", constraint_values = [":special"], exec_properties = {{"platform": "special", "removed": "platform"}})
+toolchain_type(name = "tt")
+my_toolchain(name = "impl")
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", exec_compatible_with = [":special"])
+genrule(name = "constraint", outs = ["constraint.txt"], cmd = "{long_command}", exec_compatible_with = [":special"], exec_properties = {{"removed": "", "target": "value"}})
+genrule(name = "toolchain", outs = ["toolchain.txt"], cmd = "{long_command}", toolchains = [":tt"], exec_properties = {{"removed": "", "target": "value"}})
+"#
+        ),
+    );
+    let mut acfg = AnalysisConfig::new();
+    acfg.execution_platform_patterns = vec!["//:default_exec".into(), "//:special_exec".into()];
+    acfg.toolchain_patterns = vec!["//:tc".into()];
+    let (resolver, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    for label in ["//:constraint", "//:toolchain"] {
+        let ct = resolver
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert_eq!(ct.typed_actions.len(), 2);
+        for action in &ct.typed_actions {
+            assert_eq!(
+                action.exec_platform.as_deref(),
+                Some("//:special_exec"),
+                "{label}: {}",
+                action.mnemonic
+            );
+            assert_eq!(
+                action.exec_properties.get("platform").map(String::as_str),
+                Some("special")
+            );
+            assert_eq!(
+                action.exec_properties.get("target").map(String::as_str),
+                Some("value")
+            );
+            assert!(!action.exec_properties.contains_key("removed"));
+        }
+    }
+}
+
+#[test]
 fn registered_execution_platforms_and_toolchain_patterns_expand_lazily() {
     let files: &[(&str, &str)] = &[
         (
