@@ -51,12 +51,13 @@ def _check_impl(ctx):
         same = a == b and m == n and a != m and a != ctx.attr.alias,
         dict_size = len(d),
         depset_size = len(depset([a, b, m, n]).to_list()),
-        reprs = [repr(a), repr(ctx.attr.alias), repr(m)],
+        reprs = [repr(a), repr(ctx.attr.alias), repr(ctx.attr.alias_chain), repr(m), repr(ctx.attr.merged_alias)],
         secret = a[Info].secret,
     )]
 check = rule(implementation = _check_impl, attrs = {
-    "first": attr.label(), "second": attr.label(), "alias": attr.label(),
+    "first": attr.label(), "second": attr.label(), "alias": attr.label(), "alias_chain": attr.label(),
     "merged": attr.label(aspects = [asp]), "merged_again": attr.label(aspects = [asp]),
+    "merged_alias": attr.label(aspects = [asp]),
 })
 def _bad_impl(ctx):
     return [Info(secret = ctx.attr.dep.secret)]
@@ -71,7 +72,8 @@ bad = rule(implementation = _bad_impl, attrs = {"dep": attr.label()})
 load(":defs.bzl", "dep", "check", "bad")
 dep(name = "d")
 alias(name = "a", actual = ":d")
-check(name = "ok", first = ":d", second = ":d", alias = ":a", merged = ":d", merged_again = ":d")
+alias(name = "outer", actual = ":a")
+check(name = "ok", first = ":d", second = ":d", alias = ":a", alias_chain = ":outer", merged = ":d", merged_again = ":d", merged_alias = ":a")
 bad(name = "bad", dep = ":d")
 "#,
     );
@@ -91,7 +93,9 @@ bad(name = "bad", dep = ":d")
         vec![
             "<target //:d>",
             "<alias target //:a of //:d>",
-            "<merged target //:d>"
+            "<alias target //:outer of //:d>",
+            "<merged target //:d>",
+            "<merged target //:d>",
         ]
     );
     assert_eq!(

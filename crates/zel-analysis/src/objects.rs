@@ -14,8 +14,8 @@
 
 //! Process-wide table of analysis objects that Starlark sees as opaque `Host(kind, id)` values:
 //! `File` (`Artifact`), `runfiles`, `Target` (a configured target as seen by a dependent rule),
-//! and `Args`. Files are interned by (exec path, kind) so equal files compare/hash equal and
-//! can live in depsets and dict keys; ids stay valid across configured targets.
+//! and `Args`. Files are interned by (exec path, kind) and targets by configured-target identity,
+//! so equal values compare/hash equal in depsets and dicts.
 
 use crate::args::ArgsBuilder;
 use crate::{Action, Artifact, ConfiguredTarget, Runfiles};
@@ -205,6 +205,7 @@ pub fn runfiles_of(v: &Value) -> Option<Arc<Runfiles>> {
 
 pub fn target_value(ct: Arc<ConfiguredTarget>) -> Value {
     let mut t = table().lock().unwrap();
+    // The table retains each Arc, so its address cannot be reused for another target.
     let key = Arc::as_ptr(&ct) as usize;
     if let Some(&i) = t.targets.get(&key) {
         return Value::Host("target".into(), i.to_string());
