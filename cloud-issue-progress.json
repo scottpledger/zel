@@ -6,17 +6,17 @@
   "max_active_issue_workers": 4,
   "ownership": {
     "local_owner_state": "Paused according to the handoff coordinator; existing work was pushed or preserved.",
-    "remote_lease": "This coordinator owns the transferred claims while its finite task is active. This record is advisory, not an atomic distributed lock; recheck live GitHub ownership before dispatch and preserve checkpoints on interruption.",
-    "active_issues": [87, 74, 148, 85],
+    "remote_lease": "Worker pool paused at coordinator direction. This record is advisory, not an atomic distributed lock; recheck live GitHub ownership before redispatch.",
+    "active_issues": [],
     "awaiting_external_checks": [86],
-    "remaining_owned_queue": [55, 56, 58, 59, 61, 62, 78, 79, 80, 88, 149, 161],
+    "remaining_owned_queue": [55, 56, 58, 59, 61, 62, 74, 78, 79, 80, 85, 87, 88, 148, 149, 161],
     "dependency_constraints": {
       "79": "Integrate after PR 176.",
       "80": "Integrate execution-time changes from PR 177 before merge."
     },
     "closed_issue_excluded": 82
   },
-  "continuation": "STOP REQUESTED: checkpoint and stop all four workers, and do not dispatch replacements. The earlier finite continuation plan covered transferred owned work first, then open unclaimed backlog excluding external issues 53, 54 and 77. Await further direction after stopping.",
+  "continuation": "POOL PAUSED: all four workers reported idle and no owned commands or watchers; no termination API is exposed. Do not dispatch replacements. The earlier finite continuation plan covered transferred owned work first, then open unclaimed backlog excluding external issues 53, 54 and 77. Await further direction.",
   "merge_policy": "Coordinator serializes merges after current main, current head, six successful gates, resolved review, and expected-head guard are verified.",
   "verified": {
     "pr_185": "merged at 0d846f2344ef03cf398868db7488127fe2087025; six PR gates passed",
@@ -37,10 +37,10 @@
       "issue": 87,
       "pr": 181,
       "remote_branch": "scottpledger-platform-configuration-parity",
-      "checkpoint_head": "d13e34803a713ed5d5c18471ad786cab43c3a242",
+      "checkpoint_head": "aef1c0b78aea6deab5eea66079d9bb6ff82b3cd0",
       "worker_id": "6a99c817-6c62-468f-aa5b-94769046912f",
       "worktree": "session files/issue-87",
-      "status": "ENOSPC blocked merge commit. Staged conflict resolution retained locally; worker resuming commit and push after capacity recovery."
+      "status": "Corrected-main merge pushed; worker idle and reports no commands running or issue changes unpushed. Platform-mappings retry interrupted; not a pass. Two unrelated JSON changes left untouched."
     },
     {
       "issue": 74,
@@ -49,7 +49,7 @@
       "checkpoint_head": "72e4b598b2c6918b20ef436af5d18ff88f3bc6b3",
       "worker_id": "d6550b2f-d1fb-47d1-b047-be6b3c8102b4",
       "worktree": "session files/issue-74",
-      "status": "Partial checkpoint pushed; four execlog CLI tests passed. Real reconstruction, Windows and integration acceptance incomplete; worker continuing."
+      "status": "Partial checkpoint pushed; four execlog CLI tests passed. Real reconstruction, Windows and integration acceptance incomplete. Worker idle, no commands running or source changes unpushed; untracked reference artifacts retained."
     },
     {
       "issue": 148,
@@ -58,7 +58,7 @@
       "checkpoint_head": "f9b4076e6a9aef5ca1d4c30b3e786635403388fe",
       "worker_id": "2bf11b3e-45e2-4fb3-aa31-df7c3a67a74b",
       "worktree": "session files/issue-148",
-      "status": "Corrected-main merge pushed. 268 library tests passed; one integration test failed resolving bcr.bazel.build; clippy stopped by ENOSPC, formatting unverified. Full acceptance and real fixtures incomplete; worker continuing."
+      "status": "Corrected-main merge pushed. 268 library tests passed; one integration test failed resolving bcr.bazel.build; clippy stopped by ENOSPC, formatting unverified. Full acceptance and real fixtures incomplete. Worker idle with no owned commands; unrelated JSON changes left untouched."
     },
     {
       "issue": 85,
@@ -67,7 +67,7 @@
       "checkpoint_head": "2806a2905bde3872e3ac309d2f60c0a9e56f585b",
       "worker_id": "4194c5f5-ba8f-40d3-9fe0-9577cd7c45bb",
       "worktree": "session files/issue-85",
-      "status": "Started after storage recovery; instructed to stop and checkpoint only. Actual stop and pushed state pending."
+      "status": "Worker idle with no commands running; no changes or commits. Clean worktree remains at pushed checkpoint; no tests run."
     }
   ],
   "storage_blocker": "Filesystem filled during builds. Issue 85 worktree creation initially failed ENOSPC; worker 86 verified and cleaned only its disposable Cargo cache, restoring about 1.7 GiB; issue 85 worktree creation then succeeded. Worktrees and saved artifacts remain intact.",
