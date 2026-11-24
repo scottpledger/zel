@@ -66,6 +66,8 @@ pub struct LoaderConfig {
     pub use_prelude: bool,
     /// `--experimental_sibling_repository_layout`: when `false`, `//...` skips top-level `external/`.
     pub sibling_repository_layout: bool,
+    /// Whether deprecated Label APIs are available.
+    pub incompatible_enable_deprecated_label_apis: bool,
     /// `--experimental_enable_scl_dialect` (default `true` in Bazel 9).
     pub experimental_enable_scl_dialect: bool,
     /// Value exposed as `native.bazel_version` in `.bzl` files.
@@ -122,6 +124,7 @@ impl LoaderConfig {
             repositories_without_autoloads: Vec::new(),
             use_prelude: true,
             sibling_repository_layout: false,
+            incompatible_enable_deprecated_label_apis: true,
             experimental_enable_scl_dialect: true,
             bazel_version: zel_util::default_bazel_version(),
             external_host: None,
@@ -886,6 +889,16 @@ impl PackageLoader {
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
+        ctx.semantics.incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        ctx.thread
+            .semantics
+            .incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        *ctx.module_env.label_ctx.lock().unwrap() = Some((
+            id.clone(),
+            self.cfg.lookup.resolver.mapping(id.repository()),
+        ));
         ctx.file_name = build_file.path_string().to_string();
         ctx.strict_names = true;
         ctx.captured_prints = Some(Vec::new());
@@ -1785,7 +1798,8 @@ impl PackageLoader {
                 BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
             }
         }
-        let can_use_cached = self.cfg.bzl_override.is_none()
+        let can_use_cached = self.cfg.incompatible_enable_deprecated_label_apis
+            && self.cfg.bzl_override.is_none()
             && self
                 .cfg
                 .lookup
@@ -2234,6 +2248,12 @@ impl PackageLoader {
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
+        ctx.semantics.incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
+        ctx.thread
+            .semantics
+            .incompatible_enable_deprecated_label_apis =
+            self.cfg.incompatible_enable_deprecated_label_apis;
         ctx.file_name = path.path_string().to_string();
         ctx.strict_names = true;
         let is_scl = !is_prelude && label.name().ends_with(".scl");

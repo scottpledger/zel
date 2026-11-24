@@ -1155,7 +1155,14 @@ pub fn apply_transition_split_with_exec_ctx(
         .unwrap_or(false);
     ctx.semantics.experimental_sibling_repository_layout = sibling_layout;
     ctx.thread.semantics.experimental_sibling_repository_layout = sibling_layout;
-    let tctx_for_label = tctx.clone();
+    let deprecated_label_apis = resolver
+        .and_then(|r| r.package_loader())
+        .map(|l| l.config().incompatible_enable_deprecated_label_apis)
+        .unwrap_or(true);
+    ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ctx.thread
+        .semantics
+        .incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     ctx.host = Some(std::sync::Arc::new(move |ctx, host_name, pos, _kw| {
         if host_name == "Label" {
             let v = pos.first().ok_or_else(|| {
@@ -1166,17 +1173,14 @@ pub fn apply_transition_split_with_exec_ctx(
             return match v {
                 Value::Label(_) => Ok(v.clone()),
                 Value::String(s) => {
-                    if let Some((pkg, mapping)) =
-                        ctx.current_label_ctx().or_else(|| tctx_for_label.clone())
-                    {
-                        zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
-                            .map(Value::Label)
-                            .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                    } else {
-                        zel_cmdline::Label::parse_canonical(s)
-                            .map(Value::Label)
-                            .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                    }
+                    let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                        zel_starlark::StarlarkError(
+                            "Label() requires a defining module or package context".into(),
+                        )
+                    })?;
+                    zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
+                        .map(Value::Label)
+                        .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
                 }
                 other => Err(zel_starlark::StarlarkError(format!(
                     "Label() got {} for 'input', want string or Label",
