@@ -766,7 +766,7 @@ impl<'a> PostEnv<'a> {
                 out.push(base);
             }
             for asp in self.tr.aspects_for(&n.label) {
-                if asp.configuration != key {
+                if asp.configuration.checksum() != key.checksum() {
                     continue;
                 }
                 let name = asp
@@ -827,7 +827,7 @@ impl<'a> PostEnv<'a> {
                     if !self.aquery && self.explicit_aspects {
                         if self.tenv.opts.implicit_deps {
                             for asp in self.tr.aspects_for(&n.label) {
-                                if asp.configuration != key {
+                                if asp.configuration.checksum() != key.checksum() {
                                     continue;
                                 }
                                 let asp_name = asp
@@ -847,7 +847,7 @@ impl<'a> PostEnv<'a> {
                         }
                     } else {
                         for asp in self.tr.aspects_for(&n.label) {
-                            if asp.configuration != key {
+                            if asp.configuration.checksum() != key.checksum() {
                                 continue;
                             }
                             for (l, ck) in self.tr.direct_deps(&asp.label, &asp.configuration) {
@@ -1838,8 +1838,8 @@ impl PostEnv<'_> {
                     _ => label,
                 };
                 for ct in self.tr.analyzed_targets() {
-                    if &ct.label == lookup_label && &ct.configuration == key {
-                        return Some(self.raw_node_for(label, Some(key)));
+                    if &ct.label == lookup_label && ct.configuration.checksum() == key.checksum() {
+                        return Some(self.raw_node_for(label, Some(&ct.configuration)));
                     }
                 }
                 None

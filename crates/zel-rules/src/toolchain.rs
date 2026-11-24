@@ -48,6 +48,7 @@ fn lab(s: &str) -> Label {
 /// The auto-detected host platform (`@platforms//host`): the host OS and CPU constraints.
 pub fn host_platform(platforms_repo: &str) -> Arc<ConfiguredTarget> {
     let r = platforms_repo.trim_start_matches('@');
+    let r = if r.is_empty() { "platforms" } else { r };
     let label = lab(&format!("@{r}//host:host"));
     let mut ct = ConfiguredTarget::new(
         label.clone(),
@@ -216,6 +217,62 @@ fn platform_constraints(p: &ConfiguredTarget) -> BTreeMap<String, Label> {
         }
     }
     m
+}
+
+pub fn target_cpu(
+    cfg: &BuildConfigurationKey,
+    resolver: &Arc<dyn DepResolver>,
+    acfg: &crate::AnalysisConfig,
+) -> Result<String, String> {
+    if !cfg.bool_option("incompatible_target_cpu_from_platform", true) {
+        return Ok(cfg.cpu.clone());
+    }
+    if cfg.core_only {
+        return Ok(String::new());
+    }
+    let default_host = cfg.platforms.first().is_some_and(|p| {
+        p == "@@platforms//host:host"
+            || p == "@platforms//host:host"
+            || p == &format!(
+                "@@{}//host:host",
+                acfg.platforms_repo.trim_start_matches('@')
+            )
+    });
+    let platform = if default_host {
+        Some(host_platform(&acfg.platforms_repo))
+    } else {
+        target_platform(cfg, resolver, acfg)?
+    };
+    let Some(platform) = platform else {
+        return Ok(String::new());
+    };
+    let platform_label = cfg
+        .platforms
+        .first()
+        .and_then(|p| Label::parse_canonical(p).ok())
+        .or_else(|| acfg.host_platform.clone())
+        .unwrap_or_else(|| lab("@bazel_tools//tools:host_platform"));
+    if let Some(name) = cfg.platform_cpu_name_override(&platform_label) {
+        return Ok(name);
+    }
+    Ok(platform_constraints(&platform)
+        .into_iter()
+        .find_map(|(setting, value)| {
+            let setting = Label::parse_canonical(&setting).ok()?;
+            let package = setting.package_identifier();
+            let repo = package.repository().name();
+            if (repo == "platforms"
+                || repo.starts_with("platforms+")
+                || repo.starts_with("platforms~"))
+                && package.package_fragment().path_string() == "cpu"
+                && setting.name() == "cpu"
+            {
+                Some(value.name().to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default())
 }
 
 /// Whether platform `p` has constraint value `cv` (`PlatformInfo.constraints.has`):
