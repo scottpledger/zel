@@ -1961,6 +1961,58 @@ r(name = "x", mode = select({"//:cond": "bad", "//conditions:default": "good"}))
 }
 
 #[test]
+fn computed_defaults_correlate_identical_selector_keys() {
+    let defs = r#"
+def _impl(ctx): pass
+def _default(value):
+    if value not in ["aA", "bB"]:
+        fail("unreachable combination")
+    return Label(":dep")
+r = rule(implementation = _impl, attrs = {
+    "value": attr.string(),
+    "_dep": attr.label(default = _default),
+})
+"#;
+    let ws = Ws::new(&[
+        ("defs.bzl", defs),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "x", value = select({"//:cond": "a", "//conditions:default": "b"}) + select({"//conditions:default": "B", "//:cond": "A"}))
+"#,
+        ),
+    ]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    assert_eq!(rule(&pkg, "x").extra.computed_defaults["_dep"].len(), 2);
+
+    let defs = r#"
+def _impl(ctx): pass
+def _default(value): return Label(":dep")
+r = rule(implementation = _impl, attrs = {
+    "value": attr.string(),
+    "_dep": attr.label(default = _default),
+})
+"#;
+    let choices = |prefix: &str| {
+        (0..9)
+            .map(|i| format!("'//:c{i}': '{prefix}{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let build = format!(
+        "load(':defs.bzl', 'r')\nr(name='x', value=select({{{}}}) + select({{{}}}))",
+        choices("a"),
+        choices("b")
+    );
+    let ws = Ws::new(&[("defs.bzl", defs), ("BUILD", &build)]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    assert_eq!(rule(&pkg, "x").extra.computed_defaults["_dep"].len(), 9);
+}
+
+#[test]
 fn computed_defaults_reject_excess_combinations_and_invalid_outputs() {
     let defs = r#"
 def _impl(ctx): pass
@@ -2017,10 +2069,19 @@ r = rule(implementation = _impl, attrs = {"names": attr.string_list()},
             "bad = rule(implementation = _impl, attrs = {'dep': attr.label(default = _default)})",
             "must be private",
         ),
+        (
+            "bad = aspect(implementation = _impl, attrs = {'_dep': attr.label(default = _default)})",
+            "with computed default value is unsupported",
+        ),
+        (
+            "bad = rule(implementation = _impl, attrs = {'late': attr.label(default = configuration_field(fragment = 'cpp', name = 'custom_malloc'))})",
+            "must be private",
+        ),
     ] {
         let bzl = format!("def _impl(ctx): pass\ndef _default(): return None\n{definition}\n");
         let ws = Ws::new(&[("defs.bzl", &bzl), ("BUILD", "load(':defs.bzl', 'bad')")]);
-        assert!(load_errors(&ws, "").iter().any(|e| e.contains(expected)));
+        let errors = load_errors(&ws, "");
+        assert!(errors.iter().any(|e| e.contains(expected)), "{definition}: {errors:?}");
     }
 
     let ws = Ws::new(&[

@@ -2225,7 +2225,7 @@ impl PackageLoader {
                     let Some(dep) = rc.attr(&param.name).filter(|_| !param.name.starts_with('_')) else {
                         return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such attribute {} in rule", label.canonical_form(), param.name)));
                     };
-                    if dep.computed_default.is_some() || (rc.is_test && param.name == "timeout") {
+                    if dep.computed_default.is_some() || dep.late_bound.is_some() || (rc.is_test && param.name == "timeout") {
                         return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such regular (non computed) attribute '{}'", label.canonical_form(), param.name)));
                     }
                     values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
@@ -3455,6 +3455,9 @@ impl PackageLoader {
                     return Err(herr(ctx, "attrs keys must be strings"));
                 };
                 let attr = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if attr.computed_default.is_some() {
+                    return Err(herr(ctx, format!("Aspect attribute '{k}' ({}) with computed default value is unsupported.", attr.ty.name())));
+                }
                 if !k.starts_with('_') {
                     let simple = matches!(attr.ty, AttrType::Bool | AttrType::Int | AttrType::String);
                     if !simple {
@@ -4009,6 +4012,9 @@ impl PackageLoader {
                     if !k.starts_with('_') {
                         return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
                     }
+                }
+                if parsed.late_bound.is_some() && !k.starts_with('_') {
+                    return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
                 }
                 if let Some(pos) = attrs.iter().position(|existing| existing.name == k) {
                     attrs[pos] = parsed;

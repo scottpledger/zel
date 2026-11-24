@@ -141,6 +141,8 @@ def _impl(ctx):
     ctx.actions.write(ctx.outputs.out, ctx.attr._computed[0].label.name)
 
 def _computed(mode):
+    if mode in ["ab", "ba"]:
+        fail("unreachable selector pairing")
     return [Label(":" + mode)]
 
 def _outputs(suffix):
@@ -166,10 +168,13 @@ static = rule(implementation = _static_impl, attrs = {
         r#"
 load(":defs.bzl", "r", "static")
 r(name = "sub/x", mode = select({"//:opt": "a", "//conditions:default": "b"}))
+r(name = "sub/z", mode = select({"//:opt": "a", "//conditions:default": "b"}) + select({"//conditions:default": "b", "//:opt": "a"}))
 static(name = "sub/y")
 config_setting(name = "opt", values = {"compilation_mode": "opt"})
 filegroup(name = "a")
 filegroup(name = "b")
+filegroup(name = "aa")
+filegroup(name = "bb")
 "#,
     )
     .unwrap();
@@ -197,7 +202,7 @@ filegroup(name = "b")
     assert!(!s(&filtered.stdout).contains("//:b"));
 
     for (options, expected) in [(vec![], "b"), (vec!["-c", "opt"], "a")] {
-        let mut args = vec!["build", &registry, "//:sub/x", "//:sub/y"];
+        let mut args = vec!["build", &registry, "//:sub/x", "//:sub/y", "//:sub/z"];
         args.extend(options);
         let build = e.run(&["--batch"], &args);
         assert!(build.status.success(), "{}", s(&build.stderr));
@@ -208,6 +213,10 @@ filegroup(name = "b")
         assert_eq!(
             fs::read_to_string(e.ws.join("bazel-bin/sub/y_thing.txt")).unwrap(),
             "static"
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/z.gen")).unwrap(),
+            expected.repeat(2)
         );
     }
 }

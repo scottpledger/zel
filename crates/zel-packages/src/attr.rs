@@ -688,28 +688,51 @@ pub(crate) fn possible_values(value: &AttrValue, ty: AttrType) -> Result<Vec<Att
     let AttrValue::Select(parts) = value else {
         return Ok(vec![value.clone()]);
     };
-    let mut combinations: Vec<Vec<AttrValue>> = vec![Vec::new()];
-    for part in parts {
-        let choices: Vec<&AttrValue> = match part {
-            SelectPart::Plain(value) => vec![value],
-            SelectPart::Select { entries, .. } => entries.iter().map(|(_, value)| value).collect(),
+    let key_sets: Vec<Option<Vec<Label>>> = parts
+        .iter()
+        .map(|part| match part {
+            SelectPart::Plain(_) => None,
+            SelectPart::Select { entries, .. } => {
+                let mut keys: Vec<Label> = entries.iter().map(|(label, _)| label.clone()).collect();
+                keys.sort();
+                Some(keys)
+            }
+        })
+        .collect();
+    let mut combinations = vec![Vec::<(Option<Label>, AttrValue)>::new()];
+    for (index, part) in parts.iter().enumerate() {
+        let choices: Vec<(Option<&Label>, &AttrValue)> = match part {
+            SelectPart::Plain(value) => vec![(None, value)],
+            SelectPart::Select { entries, .. } => entries
+                .iter()
+                .map(|(label, value)| (Some(label), value))
+                .collect(),
         };
-        if combinations.len().saturating_mul(choices.len()) > 64 {
-            return Err("computed default exceeds the maximum of 64 combinations".into());
-        }
+        // Selectors with identical key sets choose the same condition, regardless of key order.
+        let previous = key_sets[index].as_ref().and_then(|keys| {
+            key_sets[..index]
+                .iter()
+                .position(|other| other.as_ref() == Some(keys))
+        });
         let mut next = Vec::new();
         for combination in &combinations {
-            for value in &choices {
+            for (label, value) in &choices {
+                if previous.is_some_and(|p| combination[p].0.as_ref() != *label) {
+                    continue;
+                }
                 let mut combination = combination.clone();
-                combination.push((*value).clone());
+                combination.push((label.cloned(), (*value).clone()));
                 next.push(combination);
+                if next.len() > 64 {
+                    return Err("computed default exceeds the maximum of 64 combinations".into());
+                }
             }
         }
         combinations = next;
     }
     combinations
         .into_iter()
-        .map(|v| concat_attr_values(ty, v))
+        .map(|v| concat_attr_values(ty, v.into_iter().map(|(_, value)| value).collect()))
         .collect()
 }
 
