@@ -3728,7 +3728,11 @@ impl EvalContext {
                 }
                 let fields = construct_native_provider(&name, eval_pos, eval_kw)?;
                 Ok(Value::ProviderInstance {
-                    provider_name: name,
+                    provider_name: if name == "TestEnvironment" {
+                        "RunEnvironmentInfo".to_string()
+                    } else {
+                        name
+                    },
                     fields,
                 })
             }
@@ -5484,6 +5488,9 @@ fn construct_native_provider(
                         )));
                     }
                 }
+            }
+            for k in ["files", "files_to_run", "data_runfiles", "default_runfiles"] {
+                out.entry(k.to_string()).or_insert(Value::None);
             }
             Ok(out)
         }

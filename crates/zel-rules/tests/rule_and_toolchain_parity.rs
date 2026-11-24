@@ -1660,10 +1660,11 @@ def _tok_impl(ctx):
     exe = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(exe, "#!/bin/sh\nexit 0\n", is_executable = True)
     rf = ctx.runfiles(files = [exe])
+    env = testing.TestEnvironment({"MY_VAR": "1"}, inherited_environment = ["HOME"])
     return [
         DefaultInfo(executable = exe, runfiles = rf),
         testing.ExecutionInfo({"requires-network": ""}, exec_group = "custom_grp"),
-        testing.TestEnvironment({"MY_VAR": "1"}, inherited_environment = ["HOME"]),
+        env,
     ]
 
 custom_exec_test = rule(
@@ -1671,6 +1672,15 @@ custom_exec_test = rule(
     test = True,
     exec_groups = {"custom_grp": exec_group()},
 )
+
+def _consumer_impl(ctx):
+    if RunEnvironmentInfo not in ctx.attr.dep:
+        fail("missing RunEnvironmentInfo")
+    if ctx.attr.dep[RunEnvironmentInfo].environment["MY_VAR"] != "1":
+        fail("wrong environment")
+    return []
+
+consumer = rule(implementation = _consumer_impl, attrs = {"dep": attr.label()})
 "##,
     );
     write(
@@ -1679,7 +1689,7 @@ custom_exec_test = rule(
         "BUILD",
         r#"
 package(default_testonly = False)
-load(":defs.bzl", "check_impl", "custom_exec_test")
+load(":defs.bzl", "check_impl", "custom_exec_test", "consumer")
 
 testing.analysis_test(
     name = "inline_check",
@@ -1695,6 +1705,8 @@ custom_exec_test(
     name = "t_slow",
     tags = ["slow"],
 )
+
+consumer(name = "consumer", dep = ":t_fast", testonly = True)
 
 alias(
     name = "alias_fast",
@@ -1734,6 +1746,8 @@ test_suite(
             .map(String::as_str),
         Some("1")
     );
+    r.analyze(&Label::parse_canonical("//:consumer").unwrap(), &cfg)
+        .unwrap();
 
     let suite = r
         .analyze(&Label::parse_canonical("//:fast_suite").unwrap(), &cfg)

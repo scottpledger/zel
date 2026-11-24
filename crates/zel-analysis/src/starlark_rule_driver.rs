@@ -1160,18 +1160,6 @@ fn finish_target(
         }
         other => return Err(format!("Rule should return a struct or a list, but got {}", type_name(other))),
     }
-    let mut from_test_environment = false;
-    if let Some(Value::ProviderInstance { fields, .. }) = declared.remove("TestEnvironment") {
-        from_test_environment = true;
-        let as_run_env = Value::ProviderInstance {
-            provider_name: "RunEnvironmentInfo".to_string(),
-            fields,
-        };
-        if declared.insert("RunEnvironmentInfo".to_string(), as_run_env).is_some() {
-            return Err("Multiple conflicting returned providers with key RunEnvironmentInfo".to_string());
-        }
-    }
-
     let analysis_test = rc
         .starlark
         .as_ref()
@@ -1336,23 +1324,14 @@ fn finish_target(
         _ => BTreeMap::new(),
     };
     let is_exec_rule = rc.is_executable || rc.is_test;
-    let mut rule_warnings: Vec<String> = Vec::new();
+    let rule_warnings: Vec<String> = Vec::new();
     if run_environment.is_some() && !is_exec_rule {
         let msg = format!(
             "in {} rule {}: Returning RunEnvironmentInfo from a non-executable, non-test target has no effect",
             rule.rule_class,
             label.canonical_form().trim_start_matches("@@")
         );
-        if from_test_environment {
-            let loc = rule.extra.location.as_deref().unwrap_or("");
-            if loc.is_empty() {
-                rule_warnings.push(format!("WARNING: {msg}"));
-            } else {
-                rule_warnings.push(format!("WARNING: {loc}: {msg}"));
-            }
-        } else {
-            return Err(msg);
-        }
+        return Err(msg);
     }
     let mut executable = match get_field(&fields, "executable") {
         Some(v) => Some(artifact_of(v).ok_or_else(|| {
