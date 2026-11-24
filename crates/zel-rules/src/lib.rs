@@ -26,6 +26,7 @@ mod legacy;
 mod native;
 pub mod platform_mapping;
 pub mod resolver;
+pub mod starlark_options;
 pub mod toolchain;
 
 pub use resolver::{AnalysisConfig, PatternExpander, RegisteredToolchain, TargetResolver};

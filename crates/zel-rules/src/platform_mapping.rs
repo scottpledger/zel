@@ -15,7 +15,10 @@
 //! Platform mapping file parsing and application.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use zel_analysis::{BuildConfigurationKey, NativeSetting};
+use zel_options::ParsedCommandOptions;
+use zel_packages::PackageLoader;
 use zel_starlark::Value;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +137,58 @@ impl PlatformMapping {
 }
 
 impl MappingFlags {
+    pub fn parse(
+        raw: &[String],
+        loader: &Arc<PackageLoader>,
+        relative_dir: &zel_vfs::PathFragment,
+        canonical: &dyn Fn(&str) -> Result<String, String>,
+    ) -> Result<Self, String> {
+        let parsed =
+            ParsedCommandOptions::parse_for_command("build", raw).map_err(|e| e.to_string())?;
+        if !parsed.targets.is_empty() || !parsed.passthrough_args.is_empty() {
+            return Err("Unexpected non-option argument in platform mapping".to_string());
+        }
+        let mut flags = Self::default();
+        for (name, description) in &parsed.parsed_options {
+            let Some((_, option)) = zel_analysis::build_options::find_option(name) else {
+                return Err(format!("Option --{name} is not a configuration option"));
+            };
+            let value = zel_analysis::build_options::convert_raws(
+                option,
+                &description.raw_values,
+                canonical,
+                zel_analysis::build_options::auto_host_cpu(),
+            )?;
+            let raw = zel_analysis::build_options::encode_unsplit_list(&description.raw_values);
+            flags
+                .native
+                .insert(name.clone(), NativeSetting { raw, value });
+        }
+        let all = crate::starlark_options::parse_and_validate_starlark_options(
+            &parsed,
+            loader,
+            relative_dir,
+            true,
+        )?;
+        let nondefaults = crate::starlark_options::parse_and_validate_starlark_options(
+            &parsed,
+            loader,
+            relative_dir,
+            false,
+        )?;
+        for (label, (ty, value)) in all.values {
+            flags.starlark.insert(
+                label.clone(),
+                MappedStarlarkFlag {
+                    ty,
+                    value,
+                    is_default: !nondefaults.values.contains_key(&label),
+                },
+            );
+        }
+        Ok(flags)
+    }
+
     fn matches(&self, cfg: &BuildConfigurationKey) -> bool {
         let options = cfg.build_options();
         self.native.iter().all(|(name, expected)| {
@@ -149,7 +204,7 @@ impl MappingFlags {
             })
     }
 
-    fn apply(&self, cfg: &mut BuildConfigurationKey) -> Result<(), String> {
+    pub(crate) fn apply(&self, cfg: &mut BuildConfigurationKey) -> Result<(), String> {
         let mut saved_changes = cfg.transition_changes.clone();
         let saved_baseline = cfg.transition_baseline.clone();
         let saved_post_exec = cfg.post_exec.clone();
