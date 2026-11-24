@@ -2654,7 +2654,12 @@ impl BlazeRuntime {
                 );
             }
             if command == "build" && (!build_out.success || analysis_failed) {
-                let n = top.len();
+                let n = valid_roots.len()
+                    + analysis
+                        .conflict_failed
+                        .iter()
+                        .filter(|label| !implicit_labels.contains(*label))
+                        .count();
                 writeln_bytes(
                     stderr,
                     &format!(

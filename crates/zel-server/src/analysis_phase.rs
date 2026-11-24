@@ -221,6 +221,8 @@ pub(crate) struct AnalysisOutcome {
     pub configured: Vec<ConfiguredTarget>,
     /// Labels whose analysis failed (`--keep_going` only).
     pub failed: Vec<String>,
+    /// Roots analyzed successfully but excluded due to action conflicts.
+    pub conflict_failed: HashSet<String>,
     /// Top-level targets skipped due to target-platform incompatibility (`target_compatible_with`).
     pub skipped_targets: HashSet<String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
@@ -942,6 +944,7 @@ impl BlazeRuntime {
         }
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
+        let mut conflict_failed = HashSet::new();
         let mut skipped_incompatible = Vec::new();
         let build_tests_only = crate::exec_phase::opt_bool(parsed, "build_tests_only", false);
         let tag_filters = opt_list(parsed, "test_tag_filters");
@@ -1580,7 +1583,9 @@ impl BlazeRuntime {
                             .any(|c| c.actions.iter().any(|other| other.same_instance(action)))
                     });
                 if affected {
-                    failed.push(ct.label.canonical_form());
+                    let label = ct.label.canonical_form();
+                    conflict_failed.insert(label.clone());
+                    failed.push(label);
                     *root = None;
                 }
             }
@@ -1604,6 +1609,7 @@ impl BlazeRuntime {
             roots: out_roots,
             configured,
             failed,
+            conflict_failed,
             skipped_targets,
             skipped_incompatible,
         })

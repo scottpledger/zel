@@ -185,11 +185,44 @@ conflict(name = "healthy", path = "healthy.txt")
                 "{}",
                 res.err
             );
+            assert!(res.err.contains("INFO: Found 6 targets..."), "{}", res.err);
             assert!(!w.ws.join("bazel-bin/tree").exists());
         } else {
             assert!(!w.ws.join("bazel-bin/healthy.txt").exists());
         }
     }
+}
+
+#[test]
+fn issue84_found_count_excludes_roots_that_failed_analysis() {
+    let w = make_ws("analysis-failure-count");
+    w.write(
+        "defs.bzl",
+        r#"
+def _bad(ctx):
+    fail("intentional analysis failure")
+def _good(ctx):
+    out = ctx.actions.declare_file("healthy.txt")
+    ctx.actions.write(out, "ok")
+    return [DefaultInfo(files = depset([out]))]
+bad = rule(implementation = _bad)
+good = rule(implementation = _good)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'bad', 'good')\nbad(name = 'broken')\ngood(name = 'healthy')\n",
+    );
+    let res = w.run(&["build", "--keep_going", "//:broken", "//:healthy"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 1 of 2 top-level targets"),
+        "{}",
+        res.err
+    );
+    assert!(res.err.contains("INFO: Found 1 target..."), "{}", res.err);
+    assert!(w.ws.join("bazel-bin/healthy.txt").exists());
 }
 
 #[test]
