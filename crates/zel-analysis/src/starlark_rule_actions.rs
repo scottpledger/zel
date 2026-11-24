@@ -2583,6 +2583,7 @@ fn map_directory_action(
     let mut fp_state = StarlarkFingerprintState::default();
     fingerprint_starlark_value(&mut fp, &imp, &mut fp_state);
     fp.add_bool(semantics.experimental_sibling_repository_layout);
+    fp.add_bool(semantics.incompatible_enable_deprecated_label_apis);
     fp.add_str(&expanded_mnemonic);
     fp.add_u64(input_directories.len() as u64);
     for (k, a) in &input_directories {

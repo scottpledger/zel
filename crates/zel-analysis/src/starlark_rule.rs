@@ -864,6 +864,13 @@ mod java_native_tests {
         use zel_starlark::EvalContext;
 
         let mut ectx = EvalContext::new(PathFragment::empty(), None);
+        *ectx.module_env.label_ctx.lock().unwrap() = Some((
+            zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap(),
+            zel_cmdline::RepositoryMapping::new_ordered(
+                vec![],
+                zel_cmdline::RepositoryName::main(),
+            ),
+        ));
         ectx.globals
             .insert("Label".into(), Value::BuiltinFunction("host:Label".into()));
         ectx.eval_str(
@@ -1221,6 +1228,13 @@ def _cross_sib(ctx):
         use zel_starlark::EvalContext;
 
         let mut ectx = EvalContext::new(PathFragment::empty(), None);
+        *ectx.module_env.label_ctx.lock().unwrap() = Some((
+            zel_cmdline::PackageIdentifier::create_in_main_repo("").unwrap(),
+            zel_cmdline::RepositoryMapping::new_ordered(
+                vec![],
+                zel_cmdline::RepositoryName::main(),
+            ),
+        ));
         ectx.globals
             .insert("Label".into(), Value::BuiltinFunction("host:Label".into()));
         ectx.eval_str(

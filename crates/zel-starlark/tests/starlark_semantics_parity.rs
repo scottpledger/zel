@@ -740,6 +740,147 @@ ga_root = getattr(Label("@rules_foo//:t"), "workspace_root")
 }
 
 #[test]
+fn label_api_ordering_gating_and_context() {
+    use zel_cmdline::{Label, PackageIdentifier, RepositoryMapping, RepositoryName};
+
+    let mut ctx = EvalContext::default();
+    let pkg = PackageIdentifier::create_in_main_repo("defs").unwrap();
+    let mapping = RepositoryMapping::new_ordered(
+        vec![(
+            "dep".into(),
+            RepositoryName::create_unvalidated("canonical+"),
+        )],
+        RepositoryName::main(),
+    );
+    *ctx.module_env.label_ctx.lock().unwrap() = Some((pkg, mapping));
+    for (name, raw) in [
+        ("supplementary", "//p:\u{10000}"),
+        ("private_use", "//p:\u{e000}"),
+    ] {
+        ctx.globals.insert(
+            name.into(),
+            Value::Label(Label::parse_canonical(raw).unwrap()),
+        );
+    }
+    ctx.eval_str(
+        r#"
+a = Label("//a:b/c")
+b = Label("//a/b:a")
+checks = [
+    a < b, a <= b, b > a, b >= a, a <= a, a >= a,
+    supplementary < private_use,
+    sorted([b, a]) == [a, b],
+    min(b, a) == a, max(b, a) == b,
+    Label("//:x").repo_root == "",
+    Label("@dep//:x").repo_root == "external/canonical+",
+    getattr(Label("@dep//:x"), "repo_root") == "external/canonical+",
+    not hasattr(a, "package_relative"),
+    "package_relative" not in dir(a),
+    hasattr(a, "relative"),
+]
+def defining():
+    return Label("@dep//:x"), Label("//:x").relative("@dep//:y")
+"#,
+    )
+    .unwrap();
+    let checks = ctx.globals.get("checks").unwrap();
+    if let Value::List(items) = checks {
+        assert!(items
+            .lock()
+            .unwrap()
+            .elements
+            .iter()
+            .all(|v| *v == Value::Bool(true)));
+    } else {
+        panic!("expected list");
+    }
+    let function = ctx.globals.get("defining").unwrap().clone();
+    let mut caller = EvalContext::default();
+    *caller.module_env.label_ctx.lock().unwrap() = Some((
+        PackageIdentifier::create_in_main_repo("caller").unwrap(),
+        RepositoryMapping::new_ordered(
+            vec![("dep".into(), RepositoryName::create_unvalidated("other"))],
+            RepositoryName::main(),
+        ),
+    ));
+    let result = caller
+        .call_value(function, vec![], BTreeMap::new())
+        .unwrap();
+    if let Value::Tuple(items) = result {
+        for item in items.iter() {
+            if let Value::Label(label) = item {
+                assert_eq!(label.repository().name(), "canonical+");
+            } else {
+                panic!("expected label");
+            }
+        }
+    } else {
+        panic!("expected tuple");
+    }
+
+    ctx.semantics.experimental_sibling_repository_layout = true;
+    ctx.eval_str("sibling = Label('@dep//:x').repo_root")
+        .unwrap();
+    assert_eq!(
+        ctx.globals.get("sibling"),
+        Some(&Value::String("../canonical+".into()))
+    );
+    for expr in [
+        "Label('@missing//:x').repo_root",
+        "getattr(Label('@missing//:x'), 'repo_root')",
+    ] {
+        assert!(ctx
+            .eval_str(expr)
+            .unwrap_err()
+            .0
+            .contains("'repo_root' is not allowed on invalid Label"));
+    }
+    ctx.semantics.incompatible_enable_deprecated_label_apis = false;
+    ctx.eval_str(
+        r#"
+hidden = [not hasattr(a, "workspace_name"), not hasattr(a, "workspace_root"),
+          not hasattr(a, "relative"), "relative" not in dir(a),
+          getattr(a, "workspace_name", "fallback") == "fallback",
+          getattr(a, "relative", "fallback") == "fallback",
+          hasattr(a, "repo_root"), hasattr(a, "same_package_label")]
+"#,
+    )
+    .unwrap();
+    if let Value::List(items) = ctx.globals.get("hidden").unwrap() {
+        assert!(items
+            .lock()
+            .unwrap()
+            .elements
+            .iter()
+            .all(|v| *v == Value::Bool(true)));
+    } else {
+        panic!("expected list");
+    }
+    for expr in [
+        "a.workspace_name",
+        "a.workspace_root",
+        "a.relative(':x')",
+        "a.package_relative(':x')",
+    ] {
+        assert!(ctx.eval_str(expr).is_err(), "{expr}");
+    }
+    let mut missing = EvalContext::default();
+    assert!(missing
+        .eval_str("Label('//:x')")
+        .unwrap_err()
+        .0
+        .contains("requires a defining"));
+    missing.globals.insert(
+        "label".into(),
+        Value::Label(Label::parse_canonical("//:x").unwrap()),
+    );
+    assert!(missing
+        .eval_str("label.relative(':x')")
+        .unwrap_err()
+        .0
+        .contains("requires a defining"));
+}
+#[test]
 fn depset_str_dict_fifo_float_format_and_unpacking_subscripts() {
     let ctx = eval(
         r#"

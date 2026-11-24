@@ -566,6 +566,12 @@ struct RemoteOutput {
     expires_at: Instant,
 }
 
+#[derive(Debug)]
+pub struct MaterializeError {
+    pub message: String,
+    pub lost_path: Option<String>,
+}
+
 struct RemoteAction {
     command_bytes: Vec<u8>,
     action_bytes: Vec<u8>,
@@ -1111,6 +1117,9 @@ impl RemoteSpawnRunner {
     // ------------------------------------------------------------------- cache reads
 
     fn read_policy(&self, spawn: &Spawn) -> (bool, bool) {
+        if has(spawn, "zel-rewind") {
+            return (false, false);
+        }
         let remote =
             self.has_remote_cache() && self.opts.accept_cached && may_be_cached_remotely(spawn);
         let disk = self.disk.is_some() && may_be_cached(spawn);
@@ -1600,6 +1609,15 @@ impl RemoteSpawnRunner {
     /// `--remote_download_outputs=toplevel` mode), iteratively following symlink chains up to
     /// 32 hops within `execroot`.
     pub fn materialize(&self, paths: &[String], execroot: &Path) -> Result<usize, String> {
+        self.materialize_with_lost(paths, execroot)
+            .map_err(|error| error.message)
+    }
+
+    pub fn materialize_with_lost(
+        &self,
+        paths: &[String],
+        execroot: &Path,
+    ) -> Result<usize, MaterializeError> {
         let mut n = 0;
         let meta = ActionMeta::default();
         for p in paths {
@@ -1614,11 +1632,14 @@ impl RemoteSpawnRunner {
         execroot: &Path,
         meta: &ActionMeta,
         hops: usize,
-    ) -> Result<usize, String> {
+    ) -> Result<usize, MaterializeError> {
         if hops > MAX_SYMLINK_HOPS {
-            return Err(format!(
-                "Too many levels of symbolic links while materializing {p} (> {MAX_SYMLINK_HOPS})"
-            ));
+            return Err(MaterializeError {
+                message: format!(
+                    "Too many levels of symbolic links while materializing {p} (> {MAX_SYMLINK_HOPS})"
+                ),
+                lost_path: None,
+            });
         }
         let mut n = 0;
         let pre = format!("{p}/");
@@ -1633,9 +1654,16 @@ impl RemoteSpawnRunner {
         for (k, v) in items {
             let b = self
                 .fetch_blob(&v.digest, meta)
-                .map_err(|e| format!("Failed to download {k}: {e}"))?;
-            write_atomic_output(&execroot.join(&k), &b, v.executable)
-                .map_err(|e| format!("Failed to write {k}: {e}"))?;
+                .map_err(|e| MaterializeError {
+                    message: format!("Failed to download {k}: {e}"),
+                    lost_path: e.is_cache_not_found().then(|| k.clone()),
+                })?;
+            write_atomic_output(&execroot.join(&k), &b, v.executable).map_err(|e| {
+                MaterializeError {
+                    message: format!("Failed to write {k}: {e}"),
+                    lost_path: None,
+                }
+            })?;
             self.lazy.lock().unwrap().remove(&k);
             n += 1;
         }
@@ -1651,13 +1679,23 @@ impl RemoteSpawnRunner {
         Ok(n)
     }
 
-    fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), String> {
+    fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {
         let paths: Vec<String> = spawn
             .inputs
             .iter()
             .map(|p| p.path_string().to_string())
             .collect();
-        self.materialize(&paths, execroot).map(|_| ())
+        self.materialize_with_lost(&paths, execroot).map(|_| ())
+    }
+
+    /// Forget stale remote metadata before a producer is rerun.
+    pub fn invalidate_outputs(&self, outputs: &[String]) {
+        let mut lazy = self.lazy.lock().unwrap();
+        for path in outputs {
+            lazy.remove(path);
+            let prefix = format!("{path}/");
+            lazy.retain(|key, _| !key.starts_with(&prefix));
+        }
     }
 
     // ------------------------------------------------------------------- cache writes
@@ -1950,12 +1988,18 @@ impl RemoteSpawnRunner {
         mode: &ExecMode,
     ) -> io::Result<SpawnResult> {
         if let Err(e) = self.materialize_inputs(spawn, Path::new(execroot.path_string())) {
-            return Ok(self.failed_with_code(
-                e,
+            let mut result = self.failed_with_code(
+                e.message,
                 Instant::now(),
-                SpawnStatus::ExecutionFailed,
+                if e.lost_path.is_some() {
+                    SpawnStatus::RemoteCacheEvicted
+                } else {
+                    SpawnStatus::ExecutionFailed
+                },
                 REMOTE_ERROR_EXIT_CODE,
-            ));
+            );
+            result.missing.extend(e.lost_path);
+            return Ok(result);
         }
         self.stats.local_executions.fetch_add(1, Ordering::SeqCst);
         let res = match mode.fallback {
@@ -2195,7 +2239,9 @@ impl RemoteSpawnRunner {
 
         // 2. Remote execution (if enabled and permitted for this spawn).
         if will_exec_remotely {
-            let mut skip_cache = force_skip_cache_lookup || !may_be_cached_remotely(spawn);
+            let mut skip_cache = force_skip_cache_lookup
+                || !may_be_cached_remotely(spawn)
+                || has(spawn, "zel-rewind");
             let mut retried_stale_exec_cache = false;
             loop {
                 match self.execute_remotely(&ra, skip_cache) {
@@ -2341,11 +2387,54 @@ impl RemoteSpawnRunner {
                                     exit_code,
                                 );
                                 sr.catastrophic = evicted;
+                                if evicted {
+                                    sr.missing.extend(
+                                        spawn.outputs.iter().map(|p| p.path_string().to_string()),
+                                    );
+                                }
                                 return Ok(sr);
                             }
                         }
                     }
                     Err(e) => {
+                        if let RemoteError::Exec(status) = &e {
+                            if is_missing_blobs_failure(status) {
+                                let grpc = crate::grpc::GrpcStatus::from_rpc_status(status.clone());
+                                if let Some(failure) = grpc.precondition_failure() {
+                                    let lazy = self.lazy.lock().unwrap();
+                                    let missing: Vec<String> = lazy
+                                        .iter()
+                                        .filter(|(path, output)| {
+                                            spawn.inputs.iter().any(|input| {
+                                                path.as_str() == input.path_string()
+                                                    || path.starts_with(&format!(
+                                                        "{}/",
+                                                        input.path_string()
+                                                    ))
+                                            }) && failure.violations.iter().any(|violation| {
+                                                violation.subject
+                                                    == format!(
+                                                        "blobs/{}/{}",
+                                                        output.digest.hash,
+                                                        output.digest.size_bytes
+                                                    )
+                                            })
+                                        })
+                                        .map(|(path, _)| path.clone())
+                                        .collect();
+                                    if !missing.is_empty() {
+                                        let mut result = self.failed_with_code(
+                                            format!("Remote execution lost inputs: {e}"),
+                                            start,
+                                            SpawnStatus::RemoteCacheEvicted,
+                                            39,
+                                        );
+                                        result.missing = missing;
+                                        return Ok(result);
+                                    }
+                                }
+                            }
+                        }
                         let timeout = e.is_action_timeout();
                         if self.opts.local_fallback
                             && !timeout

@@ -278,26 +278,9 @@ fn dispatch(
         return match v {
             Value::Label(_) => Ok(v.clone()),
             Value::String(s) => {
-                let (pkg, mapping) = match ctx.current_label_ctx() {
-                    Some((p, m)) => (p, m),
-                    None => {
-                        let owner = st.label.package_identifier();
-                        let ordered: Vec<(String, zel_cmdline::RepositoryName)> = st
-                            .inputs
-                            .resolver
-                            .repo_mapping_entries(owner.repository().name())
-                            .into_iter()
-                            .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-                            .collect();
-                        (
-                            owner.clone(),
-                            zel_cmdline::RepositoryMapping::new_ordered(
-                                ordered,
-                                owner.repository().clone(),
-                            ),
-                        )
-                    }
-                };
+                let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                    StarlarkError("Label() requires a defining module or package context".into())
+                })?;
                 zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
                     .map(Value::Label)
                     .map_err(|e| StarlarkError(e.to_string()))
@@ -877,10 +860,6 @@ const ALIAS_CLASS_OVERRIDES: &[&str] = &[
     "BuildSettingProvider",
 ];
 
-fn starlark_visible_providers(ct: &ConfiguredTarget) -> &BTreeMap<String, Value> {
-    &ct.get_actual().providers
-}
-
 fn is_alias_override_provider(ct: &ConfiguredTarget, pk: &str) -> bool {
     (ct.is_alias() || ct.is_late_bound_alias) && ALIAS_CLASS_OVERRIDES.contains(&pk)
 }
@@ -1014,25 +993,7 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
                 provider_name: "OutputGroupInfo".to_string(),
                 fields: BTreeMap::new(),
             })),
-        other => {
-            // Legacy access to provider fields by name, excluding class-level alias overrides
-            // (`AliasConfiguredTarget.get`).
-            for (pk, p) in starlark_visible_providers(ct) {
-                if is_alias_override_provider(ct, pk) {
-                    continue;
-                }
-                if let Value::ProviderInstance { fields, .. } = p {
-                    if let Some(v) = fields.get(other) {
-                        return Ok(v.clone());
-                    }
-                }
-            }
-            err(format!(
-                "<target {}> (rule '{}') doesn't have provider '{other}'",
-                actual.label.canonical_form(),
-                actual.rule_class
-            ))
-        }
+        other => err(format!("'Target' value has no field or method '{other}'")),
     }
 }
 
@@ -1493,6 +1454,26 @@ fn build_setting_value(st: &Arc<CtxState>) -> HostResult {
     };
     let key = st.label.canonical_form();
     if let Some(raw) = st.cfg.flag_values.get(&key) {
+        if let Some(items) = st.cfg.flag_list_values.get(&key) {
+            let values = items
+                .iter()
+                .map(|part| {
+                    if allow_multiple {
+                        convert_flag_value(&ty, part)
+                    } else {
+                        Ok(Value::String(part.clone()))
+                    }
+                })
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(StarlarkError)?;
+            if ty == "string_set" && !allow_multiple {
+                let set = zel_starlark::StarlarkSet::from_elements(values)?;
+                let value = Value::Set(Arc::new(Mutex::new(set)));
+                value.freeze();
+                return Ok(value);
+            }
+            return Ok(mk_list(values));
+        }
         if allow_multiple {
             let mut items = Vec::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {

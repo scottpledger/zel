@@ -45,6 +45,7 @@ pub struct BzlmodConfig {
     pub bazel_version: String,
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
+    pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     pub credential_helpers: Vec<(String, PathBuf)>,
@@ -511,6 +512,9 @@ impl BzlmodConfig {
             experimental_sibling_repository_layout: parsed
                 .get_bool("experimental_sibling_repository_layout")
                 .unwrap_or(false),
+            incompatible_enable_deprecated_label_apis: parsed
+                .get_bool("incompatible_enable_deprecated_label_apis")
+                .unwrap_or(true),
             incompatible_no_implicit_watch_label: parsed
                 .get_bool("incompatible_no_implicit_watch_label")
                 .unwrap_or(true),
@@ -558,6 +562,7 @@ impl BzlmodConfig {
             bazel_version,
             experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout,
+            incompatible_enable_deprecated_label_apis,
             incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc,
             credential_helpers,
@@ -592,6 +597,7 @@ impl BzlmodConfig {
             bazel_version: o_bazel_version,
             experimental_repository_ctx_execute_wasm: o_experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: o_experimental_sibling_repository_layout,
+            incompatible_enable_deprecated_label_apis: o_incompatible_enable_deprecated_label_apis,
             incompatible_no_implicit_watch_label: o_incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc:
                 o_incompatible_use_cc_configure_from_rules_cc,
@@ -627,6 +633,8 @@ impl BzlmodConfig {
             && experimental_repository_ctx_execute_wasm
                 == o_experimental_repository_ctx_execute_wasm
             && experimental_sibling_repository_layout == o_experimental_sibling_repository_layout
+            && incompatible_enable_deprecated_label_apis
+                == o_incompatible_enable_deprecated_label_apis
             && incompatible_no_implicit_watch_label == o_incompatible_no_implicit_watch_label
             && incompatible_use_cc_configure_from_rules_cc
                 == o_incompatible_use_cc_configure_from_rules_cc
@@ -652,6 +660,8 @@ impl BzlmodConfig {
             verbose: false,
             experimental_repository_ctx_execute_wasm: self.experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
+            incompatible_enable_deprecated_label_apis: self
+                .incompatible_enable_deprecated_label_apis,
             incompatible_no_implicit_watch_label: self.incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc: self
                 .incompatible_use_cc_configure_from_rules_cc,
