@@ -282,6 +282,58 @@ fn platform_label(platform: &ConfiguredTarget) -> &Label {
     }
 }
 
+fn platform_settings_match(
+    platform: &ConfiguredTarget,
+    cfg: &BuildConfigurationKey,
+    resolver: &Arc<dyn DepResolver>,
+) -> Result<bool, String> {
+    let Some(Value::ProviderInstance { fields, .. }) = platform.providers.get("PlatformInfo") else {
+        return Err(format!("{} does not provide PlatformInfo", platform.label));
+    };
+    for label in list_labels(fields.get("required_settings")) {
+        let setting = resolver.configured_target(&label, cfg)?;
+        let Some(info @ Value::ProviderInstance { fields, .. }) =
+            setting.providers.get("ConfigMatchingProvider")
+        else {
+            return Err(format!(
+                "{}: required_settings entry {} does not provide ConfigMatchingProvider",
+                platform.label, label
+            ));
+        };
+        if let Some(Value::List(errors)) = fields.get("errors") {
+            let errors: Vec<String> = errors
+                .lock()
+                .unwrap()
+                .elements
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect();
+            if !errors.is_empty() {
+                return Err(format!(
+                    "config_setting {} is unresolvable because: {}",
+                    label.canonical_form(),
+                    errors.join(", ")
+                ));
+            }
+        }
+        if !zel_analysis::select::matching_info(info).is_some_and(|(matched, _)| matched) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn platform_allows_toolchain(platform: &ConfiguredTarget, toolchain_type: &Label) -> bool {
+    match platform.providers.get("PlatformInfo") {
+        Some(Value::ProviderInstance { fields, .. })
+            if matches!(fields.get("check_toolchain_types"), Some(Value::Bool(true))) =>
+        {
+            list_labels(fields.get("allowed_toolchain_types")).contains(toolchain_type)
+        }
+        _ => true,
+    }
+}
+
 /// Resolves a `toolchain_type` label through static `alias` chains to its canonical
 /// `ToolchainTypeInfo.type_label`, memoized on `acfg`.
 fn resolve_toolchain_type_label(
@@ -466,7 +518,9 @@ pub(crate) fn resolve_toolchains_lazy(
                 l.canonical_form()
             ));
         }
-        exec_platforms.push(ep);
+        if platform_settings_match(&ep, cfg, resolver)? {
+            exec_platforms.push(ep);
+        }
     }
     let host = configured_host_platform(cfg, resolver, acfg)?;
     if !exec_platforms
@@ -533,6 +587,13 @@ pub(crate) fn resolve_toolchains_lazy(
         let mut chosen: BTreeMap<String, Option<Label>> = BTreeMap::new();
         let mut missing: Vec<Label> = Vec::new();
         for t in types {
+            if !platform_allows_toolchain(ep, &t.toolchain_type) {
+                if t.mandatory {
+                    missing.push(t.toolchain_type.clone());
+                }
+                chosen.insert(t.toolchain_type.canonical_form(), None);
+                continue;
+            }
             let mut found: Option<Label> = None;
             let mut seen = std::collections::HashSet::new();
             for tc in &explicit_candidates {
@@ -675,7 +736,9 @@ pub fn resolve_toolchains(
                 l.canonical_form()
             ));
         }
-        exec_platforms.push(ep);
+        if platform_settings_match(&ep, cfg, resolver)? {
+            exec_platforms.push(ep);
+        }
     }
     let host = configured_host_platform(cfg, resolver, acfg)?;
     if !exec_platforms
@@ -717,6 +780,13 @@ pub fn resolve_toolchains(
         let mut chosen: BTreeMap<String, Option<Label>> = BTreeMap::new();
         let mut missing: Vec<Label> = Vec::new();
         for t in types {
+            if !platform_allows_toolchain(ep, &t.toolchain_type) {
+                if t.mandatory {
+                    missing.push(t.toolchain_type.clone());
+                }
+                chosen.insert(t.toolchain_type.canonical_form(), None);
+                continue;
+            }
             let mut found: Option<Label> = None;
             for tc in &candidates {
                 if let Some(imp) = check_toolchain_candidate(

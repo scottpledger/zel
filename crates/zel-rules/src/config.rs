@@ -887,6 +887,30 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
             }
         }
     }
+    let required_settings = n.labels("required_settings")?;
+    let check_toolchain_types = n.boolean("check_toolchain_types")?;
+    let mut allowed_toolchain_types = Vec::new();
+    if check_toolchain_types {
+        let package = n.rule.label.package_identifier();
+        let mapping = n
+            .resolver
+            .package_loader()
+            .map(|loader| loader.config().lookup.resolver.mapping(package.repository()))
+            .unwrap_or_default();
+        match n.value("allowed_toolchain_types")? {
+            Some(AttrValue::LabelList(labels)) => {
+                allowed_toolchain_types.extend(labels.into_iter().map(Value::Label));
+            }
+            Some(AttrValue::StrList(labels)) => {
+                for raw in labels {
+                    let label = Label::parse_with_package_context(&raw, package, &mapping)
+                        .map_err(|e| format!("invalid allowed_toolchain_types label {raw}: {e}"))?;
+                    allowed_toolchain_types.push(Value::Label(label));
+                }
+            }
+            _ => {}
+        }
+    }
     let constraints_val =
         zel_analysis::register_constraint_collection(own_entries, parent_constraints_val.as_ref());
     let mut ct = base(n);
@@ -912,6 +936,12 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     ),
                 ),
                 ("remote_execution_properties", Value::String(remote_props)),
+                (
+                    "required_settings",
+                    mk_list(required_settings.into_iter().map(Value::Label).collect()),
+                ),
+                ("check_toolchain_types", Value::Bool(check_toolchain_types)),
+                ("allowed_toolchain_types", mk_list(allowed_toolchain_types)),
             ],
         ),
     );

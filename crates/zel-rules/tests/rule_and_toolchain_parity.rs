@@ -119,6 +119,71 @@ genrule(name = "native", outs = ["native.out"], cmd = "touch $@", exec_propertie
 }
 
 #[test]
+fn execution_platforms_enforce_required_settings_and_allowed_toolchains() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _tc)
+def _probe(ctx):
+    return []
+probe = rule(implementation = _probe, toolchains = ["//:tt"])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "probe")
+config_setting(name = "on_k8", values = {"cpu": "k8"})
+config_setting(name = "broken", values = {"not_an_option": "x"})
+toolchain_type(name = "tt")
+toolchain_type(name = "other")
+tc_impl(name = "impl")
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl")
+platform(name = "disallowed", check_toolchain_types = True, allowed_toolchain_types = [":other"])
+platform(name = "preferred", required_settings = [":on_k8"], check_toolchain_types = True, allowed_toolchain_types = [":tt"])
+platform(name = "bad", required_settings = [":broken"])
+platform(name = "fallback")
+probe(name = "use")
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:tc").unwrap()];
+    acfg.extra_execution_platforms = ["//:disallowed", "//:preferred"]
+        .iter()
+        .map(|s| Label::parse_canonical(s).unwrap())
+        .collect();
+    acfg.host_platform = Some(Label::parse_canonical("//:fallback").unwrap());
+    let resolver = TargetResolver::new(loader.clone(), acfg.clone());
+    let label = Label::parse_canonical("//:use").unwrap();
+    let k8 = resolver
+        .analyze(&label, &BuildConfigurationKey::target("k8", "fastbuild"))
+        .unwrap();
+    assert_eq!(k8.exec_platform.as_deref(), Some("//:preferred"));
+    let arm = resolver
+        .analyze(&label, &BuildConfigurationKey::target("arm", "fastbuild"))
+        .unwrap();
+    assert_eq!(arm.exec_platform.as_deref(), Some("//:fallback"));
+    acfg.extra_execution_platforms = vec![Label::parse_canonical("//:bad").unwrap()];
+    let resolver = TargetResolver::new(loader, acfg);
+    let err = resolver
+        .analyze(&label, &BuildConfigurationKey::target("k8", "fastbuild"))
+        .unwrap_err();
+    assert!(err.contains("not_an_option"), "{err}");
+}
+
+#[test]
 fn ctx_features_merges_package_rule_and_global_features() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
