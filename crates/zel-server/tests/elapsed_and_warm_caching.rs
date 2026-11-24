@@ -363,6 +363,62 @@ ext = module_extension(implementation = _ext_impl)
 }
 
 #[test]
+fn first_warm_build_after_lockfile_write_reuses_extensions() {
+    let w = Ws::new("post-lockfile-write");
+    let ext_log = w.root.join("ext_count.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    rctx.file("BUILD.bazel", 'filegroup(name = "data", visibility = ["//visibility:public"])\n')
+
+_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    {append_ext}
+    _repo(name = "data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_ext = starlark_append_line_exec("mctx", &ext_log, "ext"),
+        ),
+    );
+    w.write("BUILD", "filegroup(name = 'app', srcs = ['@data//:data'])\n");
+    let lockfile = w.ws.join("MODULE.bazel.lock");
+    assert!(!lockfile.exists());
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(lockfile.exists(), "cold build must write a lockfile");
+    let cold_count = std::fs::read_to_string(&ext_log).unwrap().lines().count();
+    assert_eq!(cold_count, 1);
+    let cold_resolver = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        std::fs::read_to_string(&ext_log).unwrap().lines().count(),
+        cold_count,
+        "the FIRST warm build must execute zero module extensions"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &cold_resolver,
+            w.rt.last_resolver.lock().unwrap().as_ref().unwrap()
+        ),
+        "the FIRST warm build must preserve analysis"
+    );
+}
+
+#[test]
 fn warm_build_reuses_bzlmod_and_analysis_and_invalidates_on_changes() {
     let w = Ws::new("warm-cache");
     let fetch_log = w.root.join("fetch_count.log");
