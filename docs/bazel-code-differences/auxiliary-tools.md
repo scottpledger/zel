@@ -11,13 +11,11 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 
 ### `src/tools/bzlmod/blazel_utils.bzl`
 - Bazel lines: 29
-- Zel counterpart: `/workspace/zel-cursor/crates/zel-starlark/src/lib.rs`
+- Zel counterpart: `crates/zel-bazel-tools/resources/src/tools/bzlmod/blazel_utils.bzl`, `crates/zel-starlark/src/lib.rs`
 - Verdict: partial
 - Differences:
-  - [P1] `get_canonical_repo_name` and `get_repo_root` both resolve through `Label` in the defining `.bzl` repo mapping. For an apparent name that mapping does not contain, Bazel builds a non-visible repo and `.workspace_name` / `.workspace_root` fail (`'…' is not allowed on invalid Label`, including the “did you mean” suffix). Zel rewrites that name to a visible repo whose name is `[unknown repo '…' requested from @@…]` and returns that string (and `external/` plus that string) instead of failing.
-  - [P1] Zel skips that unknown-repo check for apparent names `bazel_tools` and `platforms`. If they are absent from the mapping, the helpers return those names and `external/bazel_tools` or `external/platforms`. Bazel still treats them as non-visible and the attribute access fails.
-  - [P1] `get_repo_root` follows `Label.workspace_root`: empty for the main repo, `external/<canonical>` otherwise, and `../<canonical>` when `--experimental_sibling_repository_layout` is set. Zel always returns `external/<name>` for a non-main repo and ignores that flag.
-  - [P2] Both attributes exist only when `--incompatible_enable_deprecated_label_apis` is true (Bazel default). Zel exposes `.workspace_name` and `.workspace_root` even when that flag is false, so the helpers still return values instead of failing.
+  - Zel embeds the upstream helpers. Its `Label` implementation rejects non-visible repositories, uses the sibling-layout flag for repository roots, and gates deprecated `workspace_name` and `workspace_root` attributes on `--incompatible_enable_deprecated_label_apis`.
+  - Existing Starlark parity tests cover non-visible labels, sibling roots, and disabled deprecated attributes. The helpers themselves have not been differentially tested against Bazel for all repository mappings.
 
 ### `src/tools/bzlmod/utils.bzl`
 - Bazel lines: 178
@@ -25,7 +23,7 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 - Verdict: implemented
 - Differences:
   - Zel embeds the upstream helper in `@bazel_tools`; it scans registry source files and generated repository specs, collects patch/overlay artifacts, and re-exports `get_canonical_repo_name` and `get_repo_root` from `blazel_utils.bzl`.
-  - Regression coverage evaluates the embedded Starlark helper against lockfile data, including root and external extension names, per-platform specs, URLs, patch/overlay hashes, and missing required repos. The separate `blazel_utils.bzl` section above documents remaining `Label` semantic differences.
+  - Regression coverage evaluates the embedded Starlark helper against lockfile data, including root and external extension names, per-platform specs, URLs, patch/overlay hashes, and missing required repos. The separate `blazel_utils.bzl` section above describes its `Label` dependencies.
 
 ### `src/tools/diskcache/Gc.java`
 - Bazel lines: 125
