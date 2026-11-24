@@ -216,7 +216,7 @@ impl BlazeRuntime {
             .filter(|s| !s.is_empty())
             .unwrap_or("%workspace%");
         cfg.lookup.package_roots = package_path
-            .split(':')
+            .split(if cfg!(windows) { ';' } else { ':' })
             .filter(|root| !root.is_empty())
             .map(|root| {
                 if let Some(suffix) = root.strip_prefix("%workspace%") {
@@ -1187,21 +1187,22 @@ mod tests {
             ),
             ("two/other/defs.bzl", "name = 'target'"),
         ]);
-        let flag = "--package_path=%workspace%/one:%workspace%/two";
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let flag = format!("--package_path=%workspace%/one{separator}%workspace%/two");
         let o = run(
             &rt,
             &[
                 "build",
                 "--nobuild",
-                flag,
+                &flag,
                 "//shared:first",
                 "//other:target",
             ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
-        let o = run(&rt, &["build", "--nobuild", flag, "//shared:second"]);
+        let o = run(&rt, &["build", "--nobuild", &flag, "//shared:second"]);
         assert_ne!(o.code, 0, "{}", o.stderr);
-        let o = run(&rt, &["query", flag, "//..."]);
+        let o = run(&rt, &["query", &flag, "//..."]);
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert!(o.stdout.contains("//shared:first"), "{}", o.stdout);
         assert!(o.stdout.contains("//other:target"), "{}", o.stdout);
