@@ -497,6 +497,193 @@ genrule(
 }
 
 #[test]
+fn genrule_genfiles_heuristics_and_instrumentation() {
+    let ws = Ws::new(&[
+        ("p/in.txt", "input"),
+        (
+            "p/BUILD",
+            r#"
+genrule(name = "gen", srcs = ["in.txt"], outs = ["out.txt"],
+        cmd = "echo :in.txt $(rlocationpath :in.txt) $(BINDIR) $(GENDIR) $(RULEDIR) $@",
+        heuristic_label_expansion = True)
+genrule(name = "bin", outs = ["bin.txt"], cmd = "echo $(RULEDIR) $@", output_to_bindir = True)
+genrule(name = "plain", srcs = ["in.txt"], outs = ["plain.txt"], cmd = "echo :in.txt > $@")
+filegroup(name = "empty")
+genrule(name = "invalid", srcs = [":empty"], outs = ["invalid.txt"],
+        cmd = "echo :empty > $@", heuristic_label_expansion = True)
+"#,
+        ),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert(
+        "incompatible_merge_genfiles_directory".into(),
+        "false".into(),
+    );
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let mut acfg = AnalysisConfig::new();
+    acfg.workspace_name = "real_workspace".into();
+    let (resolver, cfg) = ws.resolver_with(cfg, acfg);
+    let gen = resolver
+        .analyze(&Label::parse_canonical("//p:gen").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, outputs) = spawn_of(&gen, 0);
+    assert_eq!(outputs, ["bazel-out/k8-fastbuild/genfiles/p/out.txt"]);
+    assert!(argv[2].contains("echo p/in.txt real_workspace/p/in.txt bazel-out/k8-fastbuild/bin bazel-out/k8-fastbuild/genfiles bazel-out/k8-fastbuild/genfiles/p bazel-out/k8-fastbuild/genfiles/p/out.txt"), "{}", argv[2]);
+    assert_eq!(
+        gen.instrumented_files.as_ref().unwrap().instrumented_files[0]
+            .exec_path
+            .to_string(),
+        "p/in.txt"
+    );
+    assert!(gen.providers.contains_key("InstrumentedFilesInfo"));
+    let bin = resolver
+        .analyze(&Label::parse_canonical("//p:bin").unwrap(), &cfg)
+        .unwrap();
+    let (_, argv, _, outputs) = spawn_of(&bin, 0);
+    assert_eq!(outputs, ["bazel-out/k8-fastbuild/bin/p/bin.txt"]);
+    assert!(
+        argv[2].contains("echo bazel-out/k8-fastbuild/bin/p bazel-out/k8-fastbuild/bin/p/bin.txt")
+    );
+    let plain = resolver
+        .analyze(&Label::parse_canonical("//p:plain").unwrap(), &cfg)
+        .unwrap();
+    assert!(spawn_of(&plain, 0).1[2].contains("echo :in.txt >"));
+    let error = resolver
+        .analyze(&Label::parse_canonical("//p:invalid").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        error.contains("heuristic label expansion found ':empty', which expands to 0 files"),
+        "{error}"
+    );
+}
+
+#[test]
+fn starlark_genfiles_configuration_and_target_cpu() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("generated")
+    ctx.actions.write(out, "%s|%s|%s|%s|%s" % (
+        ctx.configuration.has_separate_genfiles_directory(), ctx.genfiles_dir.path,
+        ctx.var["GENDIR"], ctx.var["TARGET_CPU"], out.path))
+    return [DefaultInfo(files = depset([out]))]
+r = rule(implementation = _impl, output_to_genfiles = True)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r')\nplatform(name = 'target')\nr(name = 'probe')\n",
+        ),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.platforms = vec!["//:target".into()];
+    cfg.options.insert(
+        "incompatible_merge_genfiles_directory".into(),
+        "false".into(),
+    );
+    cfg.options.insert(
+        "experimental_override_platform_cpu_name".into(),
+        "//:target=custom".into(),
+    );
+    let (resolver, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:probe").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!("expected FileWrite")
+    };
+    assert_eq!(String::from_utf8(content.render()).unwrap(), "True|bazel-out/k8-fastbuild/genfiles|bazel-out/k8-fastbuild/genfiles|custom|bazel-out/k8-fastbuild/genfiles/generated");
+    let mut legacy_cpu = cfg.clone();
+    legacy_cpu.options.insert(
+        "incompatible_target_cpu_from_platform".into(),
+        "false".into(),
+    );
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:probe").unwrap(), &legacy_cpu)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!("expected FileWrite")
+    };
+    assert!(String::from_utf8(content.render())
+        .unwrap()
+        .contains("|k8|"));
+    let mut no_override = cfg.clone();
+    no_override
+        .options
+        .remove("experimental_override_platform_cpu_name");
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:probe").unwrap(), &no_override)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!("expected FileWrite")
+    };
+    assert!(String::from_utf8(content.render())
+        .unwrap()
+        .contains("/genfiles||"));
+    let mut named = cfg.clone();
+    named
+        .options
+        .insert("experimental_platform_in_output_dir".into(), "yes".into());
+    named.native.insert(
+        "experimental_platform_in_output_dir".into(),
+        zel_analysis::NativeSetting {
+            raw: "yes".into(),
+            value: zel_analysis::build_options::ConfigValue::Scalar("yes".into()),
+        },
+    );
+    assert_eq!(named.mnemonic(), "custom-fastbuild");
+    named.platforms.clear();
+    named.options.insert(
+        "experimental_override_platform_cpu_name".into(),
+        "@bazel_tools//tools:host_platform=host_override".into(),
+    );
+    assert_eq!(named.mnemonic(), "host_override-fastbuild");
+}
+
+#[test]
+fn genrule_target_cpu_uses_platform_constraint_or_legacy_cpu() {
+    let ws = Ws::new(&[
+        (
+            "platforms/cpu/BUILD",
+            r#"package(default_visibility = ["//visibility:public"])
+constraint_setting(name = "cpu")
+constraint_value(name = "aarch64", constraint_setting = ":cpu")
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+platform(name = "target", constraint_values = ["@platforms//cpu:aarch64"])
+genrule(name = "g", outs = ["out"], cmd = "echo $(TARGET_CPU) > $@")
+"#,
+        ),
+    ]);
+    let mut repo = SimpleRepoResolver::new(ws.root.clone());
+    repo.external
+        .insert("platforms".into(), ws.root.get_relative_str("platforms"));
+    repo.apparent.insert(
+        "platforms".into(),
+        RepositoryName::create_unvalidated("platforms"),
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+    let mut cfg = BuildConfigurationKey::target("legacy", "fastbuild");
+    cfg.platforms.push("//:target".into());
+    let label = Label::parse_canonical("//:g").unwrap();
+    let ct = resolver.analyze(&label, &cfg).unwrap();
+    assert!(spawn_of(&ct, 0).1[2].contains("echo aarch64 >"));
+    cfg.options.insert(
+        "incompatible_target_cpu_from_platform".into(),
+        "false".into(),
+    );
+    let ct = resolver.analyze(&label, &cfg).unwrap();
+    assert!(spawn_of(&ct, 0).1[2].contains("echo legacy >"));
+}
+
+#[test]
 fn genrule_errors() {
     let ws = Ws::new(&[
         (

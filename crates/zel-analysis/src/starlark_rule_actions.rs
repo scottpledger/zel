@@ -168,8 +168,7 @@ fn host_method(
                     && !st.cfg.is_exec,
             )),
             "runfiles_enabled" => Ok(Value::Bool(st.cfg.env.runfiles_enabled)),
-            // Genfiles are merged into bin in this implementation.
-            "has_separate_genfiles_directory" => Ok(Value::Bool(false)),
+            "has_separate_genfiles_directory" => Ok(Value::Bool(st.cfg.has_separate_genfiles_directory())),
             "disabled_features" => {
                 check_kwargs("disabled_features", pos, kw, &[])?;
                 let fs = FeatureSet::parse(&st.cfg.global_features());
