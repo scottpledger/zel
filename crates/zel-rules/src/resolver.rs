@@ -756,6 +756,23 @@ impl TargetResolver {
             let Some(directories) = find("active_directories") else {
                 return Ok(None);
             };
+            if let zel_starlark::Value::List(directories) = directories {
+                let mut result = Vec::new();
+                for value in &directories.lock().unwrap().elements {
+                    result.push(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                format!(
+                                    "{}: active_directories must contain strings",
+                                    label.canonical_form()
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                return Ok((!result.is_empty()).then_some(result));
+            }
             let zel_starlark::Value::Dict(directories) = directories else {
                 return Err(format!(
                     "{}: active_directories must be a dictionary",
