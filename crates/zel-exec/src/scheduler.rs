@@ -38,6 +38,8 @@ pub struct ScheduleResult {
     pub critical_path: Vec<CriticalPathEntry>,
     /// Set when the action graph contains a dependency cycle.
     pub cycle: Option<Vec<String>>,
+    /// A remote output materialization failure not attributable to a scheduled action.
+    pub materialization_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -151,6 +153,7 @@ pub fn execute_actions_with_materialization(
             &forced,
             &retained_failures,
         );
+        forced.clear();
         if result.cycle.is_none() && !materialize_paths.is_empty() {
             if let Some(remote) = opts.runtime.as_ref().and_then(|r| r.remote.as_ref()) {
                 let ready_paths: Vec<String> = materialize_paths
@@ -203,23 +206,30 @@ pub fn execute_actions_with_materialization(
                                     Vec::new()
                                 },
                             });
+                        } else {
+                            result.materialization_error = Some(error.message);
                         }
-                    }
-                    for (index, action) in result.actions.iter_mut().enumerate() {
-                        if action.state == ActionState::Succeeded {
-                            if let Some(outcome) = &mut action.outcome {
-                                if outcome.cache_hit {
-                                    if let Some(previous) = previous_executions.get(&index) {
-                                        *outcome = previous.clone();
-                                    }
-                                } else {
-                                    previous_executions.insert(index, outcome.clone());
-                                }
-                            }
-                        }
+                    } else {
+                        result.materialization_error = Some(error.message);
                     }
                 }
             }
+        }
+        for (index, action) in result.actions.iter_mut().enumerate() {
+            if action.state == ActionState::Succeeded {
+                if let Some(outcome) = &mut action.outcome {
+                    if outcome.cache_hit {
+                        if let Some(previous) = previous_executions.get(&index) {
+                            *outcome = previous.clone();
+                        }
+                    } else {
+                        previous_executions.insert(index, outcome.clone());
+                    }
+                }
+            }
+        }
+        if result.materialization_error.is_some() {
+            return result;
         }
         let mut losses = Vec::new();
         let mut ordinary_failure = false;
@@ -673,6 +683,7 @@ fn execute_actions_once(
         critical_path_ms: critical,
         critical_path,
         cycle,
+        materialization_error: None,
     }
 }
 
@@ -885,6 +896,86 @@ mod tests {
             std::fs::read_to_string(format!("{}/bazel-out/k8-fastbuild/bin/pkg/z", r)).unwrap(),
             "hi\n"
         );
+    }
+
+    #[test]
+    fn successive_losses_only_force_current_producers_and_preserve_executed_counts() {
+        struct DeleteOnceEach(
+            std::path::PathBuf,
+            std::sync::Mutex<HashSet<String>>,
+            std::sync::atomic::AtomicUsize,
+        );
+        impl zel_events::ActionListener for DeleteOnceEach {
+            fn action_finished(
+                &self,
+                action: &zel_events::ActionInfo,
+                result: &zel_events::ActionResultInfo,
+            ) {
+                if result.success {
+                    for output in &action.outputs {
+                        if output.ends_with("/first") && !result.cache_hit {
+                            self.2.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                        if (output.ends_with("/first") || output.ends_with("/second"))
+                            && self.1.lock().unwrap().insert(output.clone())
+                        {
+                            std::fs::remove_file(self.0.join(output)).unwrap();
+                        }
+                    }
+                }
+            }
+        }
+        let r = root("successive-losses");
+        let first = out("bazel-out/k8-fastbuild/bin/pkg/first");
+        let middle = out("bazel-out/k8-fastbuild/bin/pkg/middle");
+        let second = out("bazel-out/k8-fastbuild/bin/pkg/second");
+        let actions = [
+            sh(
+                "echo first > bazel-out/k8-fastbuild/bin/pkg/first",
+                vec![],
+                vec![first.clone()],
+            ),
+            sh(
+                "cat bazel-out/k8-fastbuild/bin/pkg/first > bazel-out/k8-fastbuild/bin/pkg/middle",
+                vec![first],
+                vec![middle.clone()],
+            ),
+            sh(
+                "cat bazel-out/k8-fastbuild/bin/pkg/middle > bazel-out/k8-fastbuild/bin/pkg/second",
+                vec![middle],
+                vec![second.clone()],
+            ),
+            sh(
+                "cat bazel-out/k8-fastbuild/bin/pkg/second > bazel-out/k8-fastbuild/bin/pkg/final",
+                vec![second],
+                vec![out("bazel-out/k8-fastbuild/bin/pkg/final")],
+            ),
+        ];
+        let reporter = Reporter::new();
+        let listener = std::sync::Arc::new(DeleteOnceEach(
+            std::path::PathBuf::from(r.path_string()),
+            std::sync::Mutex::new(HashSet::new()),
+            std::sync::atomic::AtomicUsize::new(0),
+        ));
+        reporter.add_action_listener(listener.clone());
+        let result = execute_actions(
+            &actions.iter().collect::<Vec<_>>(),
+            1,
+            false,
+            &r,
+            &LocalFileSystem::default(),
+            &CompactPersistentActionCache::new(),
+            &reporter,
+            &ExecOptions {
+                rewind_lost_inputs: true,
+                experimental_max_repeated_lost_inputs: 2,
+                ..Default::default()
+            },
+        );
+        assert_eq!(result.failed(), 0, "{:?}", result.actions);
+        assert_eq!(result.executed(), 4);
+        assert_eq!(result.cache_hits(), 0);
+        assert_eq!(listener.2.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]

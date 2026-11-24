@@ -2115,6 +2115,7 @@ pub fn execute_action_with(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_action_with_rewind(
     action: &ActionAnalysisMetadata,
     execroot: &PathFragment,
@@ -2506,30 +2507,30 @@ fn execute_action_with_rewind(
                 if let Some(path) = error.lost_path {
                     return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
                 }
-                if matches!(
-                    action,
-                    ActionAnalysisMetadata::SymlinkAction {
-                        is_executable: true,
-                        ..
-                    }
-                ) {
-                    if let (Some(remote), Some(input)) = (remote_runner, implicit_generated_input) {
-                        if let Err(error) = remote.materialize_with_lost(
-                            &[input.path_string().to_string()],
-                            std::path::Path::new(execroot.path_string()),
-                        ) {
-                            if let Some(path) = error.lost_path {
-                                return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
-                            }
-                            return Ok(fail(
-                                vec![format!("ERROR: {loc}: {}", error.message)],
-                                1,
-                                Vec::new(),
-                                Vec::new(),
-                                None,
-                            ));
-                        }
-                    }
+                return Ok(fail(
+                    vec![format!("ERROR: {loc}: {}", error.message)],
+                    1,
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                ));
+            }
+        }
+    }
+    if matches!(
+        action,
+        ActionAnalysisMetadata::SymlinkAction {
+            is_executable: true,
+            ..
+        }
+    ) {
+        if let (Some(remote), Some(input)) = (remote_runner, implicit_generated_input) {
+            if let Err(error) = remote.materialize_with_lost(
+                &[input.path_string().to_string()],
+                std::path::Path::new(execroot.path_string()),
+            ) {
+                if let Some(path) = error.lost_path {
+                    return Ok(lost(vec![path], Vec::new(), Vec::new(), None));
                 }
                 return Ok(fail(
                     vec![format!("ERROR: {loc}: {}", error.message)],
@@ -3322,15 +3323,15 @@ fn execute_action_with_rewind(
                         let missing: Vec<String> = inputs
                             .iter()
                             .filter(|input| {
-                                !input.is_source
-                                    && !(builtin_ijar && input.exec_path.path_string() == exe_first)
-                                    && !exists_in_action_fs(
+                                !(input.is_source
+                                    || (builtin_ijar && input.exec_path.path_string() == exe_first)
+                                    || exists_in_action_fs(
                                         fs,
                                         execroot,
                                         input.exec_path.path_string(),
                                         !input.is_unresolved_symlink,
                                         remote_runner,
-                                    )
+                                    ))
                             })
                             .map(|input| input.exec_path.path_string().to_string())
                             .collect();
@@ -3344,15 +3345,15 @@ fn execute_action_with_rewind(
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
-                        !input.is_source
-                            && !(builtin_ijar && input.exec_path.path_string() == exe_first)
-                            && !exists_in_action_fs(
+                        !(input.is_source
+                            || (builtin_ijar && input.exec_path.path_string() == exe_first)
+                            || exists_in_action_fs(
                                 fs,
                                 execroot,
                                 input.exec_path.path_string(),
                                 !input.is_unresolved_symlink,
                                 remote_runner,
-                            )
+                            ))
                     })
                     .map(|input| input.exec_path.path_string().to_string())
                     .collect();

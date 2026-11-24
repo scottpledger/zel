@@ -880,6 +880,7 @@ pub(crate) fn run_build_actions(
                 critical_path_ms: 0,
                 critical_path: Vec::new(),
                 cycle: None,
+                materialization_error: None,
             },
             elapsed: started.elapsed(),
             runtime,
@@ -1179,6 +1180,10 @@ pub(crate) fn run_build_actions(
         for c in cycle {
             writeln(stderr, &format!("    {c}"));
         }
+    }
+    if let Some(error) = &sched.materialization_error {
+        writeln(stderr, &format!("ERROR: {error}"));
+        fatal = Some(34);
     }
     // Only requested (top-level) targets are reported as `failed to build`; a failed
     // dependency surfaces through the roots that needed it (including aliases and runfiles).

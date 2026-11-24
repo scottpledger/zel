@@ -138,6 +138,186 @@ fn rewinds_remote_producer_when_cas_input_is_evicted() {
 }
 
 #[test]
+fn rewinds_evicted_remote_executable_symlink_target() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::{execute_actions, CompactPersistentActionCache, ExecOptions};
+
+    struct EvictOnce(FakeReapiServer, AtomicBool);
+    impl zel_events::ActionListener for EvictOnce {
+        fn action_finished(
+            &self,
+            _: &zel_events::ActionInfo,
+            result: &zel_events::ActionResultInfo,
+        ) {
+            if result.success && !self.1.swap(true, Ordering::SeqCst) {
+                self.0
+                    .remove_blob(&zel_remote::digest::DigestFn::Sha256.digest(b"executable"));
+            }
+        }
+    }
+
+    let root = tmp("rewind-remote-symlink");
+    let server = FakeReapiServer::new();
+    server.set_executor(|ctx| {
+        let digest = ctx.server.put_blob(b"executable");
+        Ok(ActionResult {
+            output_files: vec![OutputFile {
+                path: ctx.command.output_paths[0].clone(),
+                digest: Some(digest),
+                is_executable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &[
+            "--remote_download_outputs=minimal",
+            "--noremote_local_fallback",
+        ],
+        StrategyOptions {
+            spawn_strategy: vec!["remote".into()],
+            ..Default::default()
+        },
+        DynamicOptions::default(),
+    );
+    let owner = Label::parse_canonical("//t:t").unwrap();
+    let target = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("target"),
+        owner.clone(),
+    );
+    let link = Artifact::derived("k8-fastbuild", PathFragment::create("link"), owner.clone());
+    let producer = ActionAnalysisMetadata::SpawnAction {
+        owner: owner.clone(),
+        mnemonic: "Gen".into(),
+        progress_message: "Gen".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        env: BTreeMap::new(),
+        inherited_env: Default::default(),
+        unset_env: Default::default(),
+        inputs: vec![],
+        outputs: vec![target.clone()],
+        execution_info: BTreeMap::new(),
+        tools: Vec::new(),
+        java_compile: None,
+        unused_inputs_list: None,
+    };
+    let symlink = ActionAnalysisMetadata::SymlinkAction {
+        owner,
+        input_path: target.exec_path,
+        output: link.clone(),
+        is_executable: true,
+    };
+    let reporter = Reporter::new();
+    reporter.add_action_listener(Arc::new(EvictOnce(server.clone(), AtomicBool::new(false))));
+    let result = execute_actions(
+        &[&producer, &symlink],
+        1,
+        false,
+        &execroot(&root),
+        &LocalFileSystem::default(),
+        &CompactPersistentActionCache::new(),
+        &reporter,
+        &ExecOptions {
+            runtime: Some(rt),
+            rewind_lost_inputs: true,
+            experimental_max_repeated_lost_inputs: 2,
+            ..Default::default()
+        },
+    );
+    assert_eq!(result.failed(), 0, "{:?}", result.actions);
+    assert_eq!(read(&root, link.exec_path.path_string()), "executable");
+    assert_eq!(server.executions(), 2);
+}
+
+#[test]
+fn reports_lost_top_level_output_without_a_scheduled_producer() {
+    use zel_analysis::{ActionAnalysisMetadata, Artifact};
+    use zel_cmdline::Label;
+    use zel_exec::{
+        execute_actions_with_materialization, CompactPersistentActionCache, ExecOptions,
+    };
+
+    let root = tmp("orphan-remote-output");
+    let server = FakeReapiServer::new();
+    install_executor(&server, "orphan", 0);
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &[
+            "--remote_download_outputs=minimal",
+            "--noremote_local_fallback",
+        ],
+        StrategyOptions {
+            spawn_strategy: vec!["remote".into()],
+            ..Default::default()
+        },
+        DynamicOptions::default(),
+    );
+    let owner = Label::parse_canonical("//t:t").unwrap();
+    let output = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("orphan"),
+        owner.clone(),
+    );
+    let action = ActionAnalysisMetadata::SpawnAction {
+        owner,
+        mnemonic: "Gen".into(),
+        progress_message: "Gen".into(),
+        argv: vec!["/bin/sh".into(), "-c".into(), "true".into()],
+        env: BTreeMap::new(),
+        inherited_env: Default::default(),
+        unset_env: Default::default(),
+        inputs: vec![],
+        outputs: vec![output.clone()],
+        execution_info: BTreeMap::new(),
+        tools: Vec::new(),
+        java_compile: None,
+        unused_inputs_list: None,
+    };
+    let opts = ExecOptions {
+        runtime: Some(rt),
+        rewind_lost_inputs: true,
+        ..Default::default()
+    };
+    let cache = CompactPersistentActionCache::new();
+    let fs = LocalFileSystem::default();
+    let reporter = Reporter::new();
+    let first = execute_actions_with_materialization(
+        &[&action],
+        1,
+        false,
+        &execroot(&root),
+        &fs,
+        &cache,
+        &reporter,
+        &opts,
+        &[],
+    );
+    assert_eq!(first.failed(), 0);
+    server.remove_blob(&zel_remote::digest::DigestFn::Sha256.digest(b"orphan"));
+    let result = execute_actions_with_materialization(
+        &[],
+        1,
+        false,
+        &execroot(&root),
+        &fs,
+        &cache,
+        &reporter,
+        &opts,
+        &[output.exec_path.path_string().to_string()],
+    );
+    assert!(result.materialization_error.is_some(), "{result:?}");
+}
+
+#[test]
 fn rewinds_evicted_remote_outputs_during_and_after_execution() {
     use std::sync::atomic::{AtomicBool, Ordering};
     use zel_analysis::{ActionAnalysisMetadata, Artifact};
