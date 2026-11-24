@@ -218,6 +218,69 @@ parent_flags(name = "parent_flags", dep = ":probe")
 }
 
 #[test]
+fn project_scope_changes_invalidate_analysis() {
+    let w = Ws::new("project-scope-invalidation");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.attr._flag[Info].value)]
+probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
+def _transition(settings, attr):
+    return {"//proj:flag": "changed"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//proj:flag"])
+def _parent(ctx):
+    out = ctx.actions.declare_file("result.txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "proj/BUILD",
+        "load('//:defs.bzl', 'flag', 'parent')\npackage(default_visibility = ['//visibility:public'])\nflag(name = 'flag', scope = 'project', build_setting_default = 'default')\nparent(name = 'parent', dep = '//outside:probe')\n",
+    );
+    w.write(
+        "outside/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+    );
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let args = ["build", &registry, "--//proj:flag=baseline", "//proj:parent"];
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    let output = w.bin_dir().join("proj/result.txt");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(

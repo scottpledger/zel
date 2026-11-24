@@ -835,6 +835,9 @@ impl TargetResolver {
             let Some(directories) = find("active_directories") else {
                 return Ok(None);
             };
+            if matches!(directories, zel_starlark::Value::None) {
+                return Ok(None);
+            }
             if let zel_starlark::Value::List(directories) = directories {
                 let mut result = Vec::new();
                 for value in &directories.lock().unwrap().elements {
