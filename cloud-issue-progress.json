@@ -17,6 +17,7 @@
     "closed_issue_excluded": 82
   },
   "continuation": "POOL PAUSED: all four workers reported idle and no owned commands or watchers; no termination API is exposed. Do not dispatch replacements. The earlier finite continuation plan covered transferred owned work first, then open unclaimed backlog excluding external issues 53, 54 and 77. Await further direction.",
+  "future_build_policy": "Upon explicit resumption, allow only one Cargo/Bazel build at a time; set CARGO_BUILD_JOBS=2 and a session-owned explicit CARGO_TARGET_DIR. Recheck free space before builds and clean only verified disposable build outputs after use. This policy is recorded for future dispatch; it is not applied to stopped workers.",
   "merge_policy": "Coordinator serializes merges after current main, current head, six successful gates, resolved review, and expected-head guard are verified.",
   "verified": {
     "pr_185": "merged at 0d846f2344ef03cf398868db7488127fe2087025; six PR gates passed",
@@ -31,7 +32,7 @@
       "checkpoint_head": "493623c93ac967f17bff3006bc68baa39e9634bf",
       "worker_id": "bc4c1b35-898a-4aa8-abf2-b6b55bd3b550",
       "worktree": "session files/issue-86",
-      "status": "Corrected-main integration pushed; five review threads resolved. Focused tests passed; workspace/compatibility not rerun. Current-head CI run 45505666281 completed action_required with zero jobs; Bugbot in progress. Not merge-ready."
+      "status": "Corrected-main integration pushed; five review threads resolved. Focused tests passed; workspace/compatibility not rerun. Current-head CI run 45505666281 requires maintainer approval, with zero jobs; Bugbot was in progress. No approval granted; not merge-ready."
     },
     {
       "issue": 87,
@@ -70,6 +71,6 @@
       "status": "Worker idle with no commands running; no changes or commits. Clean worktree remains at pushed checkpoint; no tests run."
     }
   ],
-  "storage_blocker": "Filesystem filled during builds. Issue 85 worktree creation initially failed ENOSPC; worker 86 verified and cleaned only its disposable Cargo cache, restoring about 1.7 GiB; issue 85 worktree creation then succeeded. Worktrees and saved artifacts remain intact.",
+  "storage_blocker": "Filesystem filled during builds. After workers stopped, disposable Cargo target output for issues 87 and 148 was cleaned, reclaiming 2.4 GiB and 3.5 GiB respectively; / had 7.0 GiB free afterward. Worktrees, commits and deliberately saved reference artifacts remain intact. Session SQLite write/read succeeded; session event-log persistence has not been independently verified.",
   "limitations": "The parent reports that the session was created with execution_location=cloud. Worker IDs and session worktree paths are host-local, not portable. No numerical runtime lifetime is exposed; laptop-disconnect behavior and notification delivery remain unverified. If execution stops, resume from pushed branches, this advisory checkpoint and live GitHub state."
 }
