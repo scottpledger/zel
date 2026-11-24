@@ -931,6 +931,8 @@ filegroup(name = "test_fragment", transitive_configs = ["//command_line_option/f
 alias(name = "alias", actual = ":ordinary")
 label_flag(name = "flag", build_setting_default = ":ordinary")
 label_setting(name = "setting", build_setting_default = ":ordinary")
+label_flag(name = "selected_flag", build_setting_default = select({":test_option": ":test_fragment", "//conditions:default": ":ordinary"}))
+label_setting(name = "selected_setting", build_setting_default = select({":test_option": ":test_fragment", "//conditions:default": ":ordinary"}))
 "#,
     )]);
     let r = ws.resolver();
@@ -959,6 +961,16 @@ label_setting(name = "setting", build_setting_default = ":ordinary")
             .unwrap()
             .0
     );
+    for label in ["//:selected_flag", "//:selected_setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert_eq!(
+            ct.actual_target_label().canonical_form(),
+            "//:test_fragment",
+            "{label}"
+        );
+    }
     let trimmed = r
         .analyze(&Label::parse_canonical("//:ordinary").unwrap(), &cfg)
         .unwrap()

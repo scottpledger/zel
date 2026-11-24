@@ -232,6 +232,43 @@ simple(name = "simple")
 }
 
 #[test]
+fn scoped_build_settings_reject_unsupported_scope_values() {
+    for scope in ["exec:--//:host_flag", "default", "unknown"] {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        write(
+            &fs,
+            &root,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return []
+flag = rule(implementation = _impl, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+"#,
+        );
+        write(
+            &fs,
+            &root,
+            "BUILD",
+            &format!(
+                "load(':defs.bzl', 'flag')\nflag(name = 'flag', scope = '{scope}', build_setting_default = 'default')\nfilegroup(name = 'target')\n"
+            ),
+        );
+        let resolver = resolver_for(fs, root);
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.flag_values.insert("//:flag".into(), "value".into());
+        cfg.flag_types.insert("//:flag".into(), "string".into());
+        let error = resolver
+            .analyze(&Label::parse_canonical("//:target").unwrap(), &cfg)
+            .unwrap_err();
+        assert!(
+            error.contains(&format!("invalid scope '{scope}'")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn project_scoped_flag_transitions_reset_outside_active_directories() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
