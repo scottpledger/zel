@@ -645,6 +645,9 @@ fn apply_aspect_path(
                     }
                 }
                 selected.reverse();
+                if selected.is_empty() {
+                    continue;
+                }
                 let decorated = apply_aspect_path(inputs, target.clone(), &selected, params)?;
                 out.insert(ty.clone(), target_value(decorated));
             }
