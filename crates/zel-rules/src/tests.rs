@@ -761,6 +761,9 @@ label_setting(name = "setting", build_setting_default = ":ordinary")
     assert!(!has_test_options("//:other_option"));
     assert!(!has_test_options("//:ordinary"));
     assert!(has_test_options("//:test_fragment"));
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        assert!(has_test_options(label), "{label}");
+    }
     let ct = r
         .analyze(&Label::parse_canonical("//:test_option").unwrap(), &cfg)
         .unwrap();
@@ -769,6 +772,23 @@ label_setting(name = "setting", build_setting_default = ":ordinary")
             .unwrap()
             .0
     );
+    let trimmed = r
+        .analyze(&Label::parse_canonical("//:ordinary").unwrap(), &cfg)
+        .unwrap()
+        .configuration
+        .clone();
+    for label in ["//:test_option", "//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &trimmed)
+            .unwrap();
+        assert!(
+            !ct.configuration
+                .build_options()
+                .fragments
+                .contains_key(zel_analysis::build_options::TEST_OPTIONS),
+            "{label}"
+        );
+    }
     cfg.keep_test = true;
     for label in ["//:alias", "//:flag", "//:setting"] {
         let ct = r

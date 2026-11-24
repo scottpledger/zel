@@ -53,6 +53,8 @@ pub struct BuildConfigurationKey {
     /// The target keeps the test fragment (`TestTrimmingTransitionFactory.create` returned
     /// `NoTransition`: test rules, test_suite, aliases): its options are the untrimmed ones.
     pub keep_test: bool,
+    /// The test fragment was removed by an earlier rule transition.
+    pub test_options_trimmed: bool,
     /// Exec configuration that keeps the test fragment (the exec transition applied directly to a test
     /// target's attribute, e.g. its coverage tools, before any test trimming).
     pub keep_test_exec: bool,
@@ -177,6 +179,7 @@ impl BuildConfigurationKey {
             core_only: false,
             platform_mapping_applied: false,
             keep_test: false,
+            test_options_trimmed: false,
             keep_test_exec: false,
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),

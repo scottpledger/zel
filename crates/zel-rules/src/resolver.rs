@@ -954,7 +954,7 @@ impl TargetResolver {
                     loaded_target
                         .map(|t| match t {
                             Target::Rule(r) => r.is_test_rule()
-                                || (cfg.keep_test && matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting"))
+                                || matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting")
                                 || (r.rule_class == "config_setting"
                                     && matches!(r.attr_or_default("values"), Some(AttrValue::StrDict(ref values))
                                         if values.keys().any(|name| {
@@ -973,7 +973,11 @@ impl TargetResolver {
                             _ => false,
                         })
                         .unwrap_or(false);
-                adj_cfg.keep_test = keep;
+                let already_trimmed = cfg.test_options_trimmed;
+                let trimmed = already_trimmed
+                    || (!keep && cfg.bool_option("trim_test_configuration", true));
+                adj_cfg.keep_test = keep && !already_trimmed;
+                adj_cfg.test_options_trimmed = trimmed;
                 &adj_cfg
             } else {
                 cfg
