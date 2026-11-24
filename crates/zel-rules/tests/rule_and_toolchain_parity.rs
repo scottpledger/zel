@@ -317,6 +317,24 @@ exec_parent(name = "exec_parent", dep = ":inside")
         &fs,
         &root,
         "PROJECT.scl",
+        r#"project = struct(buildable_units = [], project_directories = ["//proj", "//outside"])"#,
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let ct = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("changed"));
+
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
         r#"project = {"active_directories": ["//proj", "//outside"]}"#,
     );
     let resolver = resolver_for(fs.clone(), root.clone());

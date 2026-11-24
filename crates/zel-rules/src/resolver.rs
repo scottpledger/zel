@@ -710,13 +710,92 @@ impl TargetResolver {
                 ));
             }
             let project = self.loader.load_bzl_export(&label, "project")?;
-            let zel_starlark::Value::Dict(project) = project else {
-                return Err(format!(
-                    "{}: project must be a dictionary",
-                    label.canonical_form()
-                ));
+            let entries = match project {
+                zel_starlark::Value::Dict(project) => project.lock().unwrap().items(),
+                zel_starlark::Value::Struct(project) => {
+                    let Some(zel_starlark::Value::List(units)) =
+                        project.fields.get("buildable_units")
+                    else {
+                        return Err(format!(
+                            "{}: buildable_units must be a list",
+                            label.canonical_form()
+                        ));
+                    };
+                    let mut names = std::collections::BTreeSet::new();
+                    for unit in &units.lock().unwrap().elements {
+                        let zel_starlark::Value::Struct(unit) = unit else {
+                            return Err(format!(
+                                "{}: buildable_units entries must be structured objects",
+                                label.canonical_form()
+                            ));
+                        };
+                        let Some(name) = unit.fields.get("name").and_then(|v| v.as_str()) else {
+                            return Err(format!(
+                                "{}: buildable_unit names must be strings",
+                                label.canonical_form()
+                            ));
+                        };
+                        if !names.insert(name.to_string()) {
+                            return Err(format!(
+                                "{}: duplicate buildable_unit name '{name}'",
+                                label.canonical_form()
+                            ));
+                        }
+                        if unit
+                            .fields
+                            .get("description")
+                            .is_some_and(|v| v.as_str().is_none())
+                            || unit
+                                .fields
+                                .get("is_default")
+                                .is_some_and(|v| !matches!(v, zel_starlark::Value::Bool(_)))
+                        {
+                            return Err(format!(
+                                "{}: invalid buildable_unit metadata",
+                                label.canonical_form()
+                            ));
+                        }
+                        for key in ["target_patterns", "flags"] {
+                            if let Some(value) = unit.fields.get(key) {
+                                let zel_starlark::Value::List(items) = value else {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                };
+                                if items
+                                    .lock()
+                                    .unwrap()
+                                    .elements
+                                    .iter()
+                                    .any(|v| v.as_str().is_none())
+                                {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    project
+                        .fields
+                        .get("project_directories")
+                        .map(|value| {
+                            vec![(
+                                zel_starlark::Value::String("active_directories".to_string()),
+                                value.clone(),
+                            )]
+                        })
+                        .unwrap_or_default()
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: project must be a dictionary or structured object",
+                        label.canonical_form()
+                    ));
+                }
             };
-            let entries = project.lock().unwrap().items();
             let find = |name: &str| {
                 entries
                     .iter()
@@ -974,8 +1053,8 @@ impl TargetResolver {
                         })
                         .unwrap_or(false);
                 let already_trimmed = cfg.test_options_trimmed;
-                let trimmed = already_trimmed
-                    || (!keep && cfg.bool_option("trim_test_configuration", true));
+                let trimmed =
+                    already_trimmed || (!keep && cfg.bool_option("trim_test_configuration", true));
                 adj_cfg.keep_test = keep && !already_trimmed;
                 adj_cfg.test_options_trimmed = trimmed;
                 &adj_cfg
