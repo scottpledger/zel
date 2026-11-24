@@ -308,9 +308,10 @@ fn type_of_value(v: &AttrValue) -> AttrType {
             .iter()
             .find_map(|p| match p {
                 SelectPart::Plain(v) => Some(type_of_value(v)),
-                SelectPart::Select { entries, .. } => {
-                    entries.iter().find(|(_, v)| !matches!(v, AttrValue::Unset)).map(|(_, v)| type_of_value(v))
-                }
+                SelectPart::Select { entries, .. } => entries
+                    .iter()
+                    .find(|(_, v)| !matches!(v, AttrValue::Unset))
+                    .map(|(_, v)| type_of_value(v)),
             })
             .unwrap_or(AttrType::StringList),
     }
@@ -598,7 +599,10 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
 /// according to attribute type.
 pub fn visit_attribute_values(v: &AttrValue) -> Vec<AttrValue> {
     fn is_null_branch(v: &AttrValue) -> bool {
-        matches!(v, AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None))
+        matches!(
+            v,
+            AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None)
+        )
     }
     let AttrValue::Select(parts) = v else {
         return vec![v.clone()];

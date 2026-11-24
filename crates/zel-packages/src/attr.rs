@@ -716,7 +716,10 @@ pub fn convert_value_opt(
                     uncond_vals.push(converted.clone());
                     parts.push(SelectPart::Plain(converted));
                 }
-                SelectorElement::Select { entries: map, no_match_error } => {
+                SelectorElement::Select {
+                    entries: map,
+                    no_match_error,
+                } => {
                     if map.is_empty() {
                         return Err("select({}) with an empty dictionary can never resolve because it includes no conditions to match".to_string());
                     }
@@ -747,7 +750,8 @@ pub fn convert_value_opt(
                     {
                         if matches!(entries[0].1, AttrValue::Unset) {
                             if sl.elements.len() == 1
-                                && matches!(attr.ty, AttrType::Label | AttrType::Output) {
+                                && matches!(attr.ty, AttrType::Label | AttrType::Output)
+                            {
                                 single_uncond_none = true;
                             }
                             uncond_vals.push(Attribute::new(&attr.name, attr.ty).default_value());
@@ -861,12 +865,18 @@ impl AttrValue {
                 for p in parts {
                     match p {
                         SelectPart::Plain(v) => elems.push(SelectorElement::Native(v.to_value())),
-                        SelectPart::Select { entries, no_match_error } => {
+                        SelectPart::Select {
+                            entries,
+                            no_match_error,
+                        } => {
                             let mut map = Vec::new();
                             for (k, v) in entries {
                                 map.push((k.canonical_form(), v.to_value()));
                             }
-                            elems.push(SelectorElement::Select { entries: map, no_match_error: no_match_error.clone() });
+                            elems.push(SelectorElement::Select {
+                                entries: map,
+                                no_match_error: no_match_error.clone(),
+                            });
                         }
                     }
                 }

@@ -98,7 +98,9 @@ impl Drop for Ws {
 #[test]
 fn select_unset_error_refinement_debug_and_visibility() {
     let w = Ws::new("select-parity");
-    w.write("defs.bzl", r#"
+    w.write(
+        "defs.bzl",
+        r#"
 def _impl(ctx):
     if ctx.attr.expected != ctx.attr.x:
         fail("expected " + ctx.attr.expected + " got " + ctx.attr.x)
@@ -119,7 +121,8 @@ computed = rule(implementation = _computed_impl, attrs = {
     "_x": attr.label(default = _computed),
     "mode": attr.string(default = "a"),
 })
-"#);
+"#,
+    );
     w.write("BUILD", r#"
 load(":defs.bzl", "r", "required", "computed")
 config_setting(name = "on", values = {"define": "a=b"})
@@ -136,18 +139,31 @@ r(name = "refine", x = select({":on": "wrong", ":refined": "right"}), expected =
 r(name = "missing", x = select({":on": "wrong"}, no_match_error = "custom select failure"))
 r(name = "debug", x = select({":on": "wrong"}), expected = "")
 "#);
-    w.write("other/BUILD", r#"
+    w.write(
+        "other/BUILD",
+        r#"
 load("//:defs.bzl", "r")
 r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), expected = "yes")
-"#);
+"#,
+    );
     for (target, flags) in [
         ("//:unset", vec!["--define=a=b"]),
         ("//:concat_unset", vec!["--define=a=b"]),
         ("//:input_unset", vec!["--define=a=b"]),
         ("//:refine", vec!["--define=a=b", "--define=c=d"]),
-        ("//:debug", vec!["--experimental_debug_selects_always_succeed"]),
+        (
+            "//:debug",
+            vec!["--experimental_debug_selects_always_succeed"],
+        ),
         ("//other:uses", vec!["--define=a=b"]),
-        ("//other:uses", vec!["--define=a=b", "--incompatible_config_setting_private_default_visibility", "--noincompatible_enforce_config_setting_visibility"]),
+        (
+            "//other:uses",
+            vec![
+                "--define=a=b",
+                "--incompatible_config_setting_private_default_visibility",
+                "--noincompatible_enforce_config_setting_visibility",
+            ],
+        ),
     ] {
         let mut args = vec!["build", target];
         args.extend(flags);
@@ -160,7 +176,12 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
     let (code, _, err, _) = w.run(&["build", "//:required", "--define=a=b"]);
     assert_ne!(code, 0, "{err}");
     assert!(err.contains("mandatory"), "{err}");
-    let (code, _, err, _) = w.run(&["build", "//other:uses", "--define=a=b", "--incompatible_config_setting_private_default_visibility"]);
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "//other:uses",
+        "--define=a=b",
+        "--incompatible_config_setting_private_default_visibility",
+    ]);
     assert_ne!(code, 0, "{err}");
     assert!(err.contains("visibility"), "{err}");
 }

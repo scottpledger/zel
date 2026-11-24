@@ -264,9 +264,11 @@ impl BlazeRuntime {
             ),
             format!("dormant_deps={}", cfg.experimental_dormant_deps),
             format!("no_attr_license={}", cfg.incompatible_no_attr_license),
-            format!("config_setting_visibility={}/{}",
+            format!(
+                "config_setting_visibility={}/{}",
                 cfg.incompatible_enforce_config_setting_visibility,
-                cfg.incompatible_config_setting_private_default_visibility),
+                cfg.incompatible_config_setting_private_default_visibility
+            ),
             format!(
                 "bzl_vis={}/{}",
                 cfg.experimental_bzl_visibility, cfg.check_bzl_visibility

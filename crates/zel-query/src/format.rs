@@ -2087,8 +2087,10 @@ pub fn attribute_proto_with_aspect(
                         let mut entry = Msg::new();
                         let is_cond_default = k.to_string() == "//conditions:default";
                         has_default |= is_cond_default;
-                        let is_unset =
-                            matches!(v, AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None));
+                        let is_unset = matches!(
+                            v,
+                            AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None)
+                        );
                         entry.str(1, "label", lp(k));
                         entry.bool(16, "is_default_value", is_unset);
                         if !is_unset {
