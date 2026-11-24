@@ -221,6 +221,7 @@ filegroup(name = "bb")
     }
 }
 
+#[cfg(unix)]
 #[test]
 fn implicit_output_default_files_preserve_declaration_order() {
     let e = Env::new("implicit-output-order");

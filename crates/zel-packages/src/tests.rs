@@ -1841,6 +1841,13 @@ r_types = rule(
         rule(&p, "sub/b").outs,
         vec!["sub/b_foo_ok.o", "sub/fixed.txt"]
     );
+    let implicit_names: Vec<_> = rule(&p, "sub/b")
+        .extra
+        .implicit_outputs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(implicit_names, ["gen", "dir_only"]);
     let t1 = rule(&p, "t1");
     // Unconditional select simplification + 32-bit wrap on int addition.
     assert_eq!(t1.extra.attr_values["sum_i"], AttrValue::Int(-2147483648));
