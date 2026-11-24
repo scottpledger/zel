@@ -2037,6 +2037,24 @@ r = rule(implementation = _impl, attrs = {"_dep": attr.label_list(default = _def
     assert!(errors(&ws.load(""))
         .iter()
         .any(|e| e.contains("expected a list of labels")));
+
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r_test')\nr_test(name='x', size='small')",
+        ),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+def _default(timeout): return Label(":dep")
+r_test = rule(implementation = _impl, test = True, attrs = {"_dep": attr.label(default = _default)})
+"#,
+        ),
+    ]);
+    assert!(errors(&ws.load(""))
+        .iter()
+        .any(|e| e.contains("No such regular (non computed) attribute 'timeout'")));
 }
 
 #[test]

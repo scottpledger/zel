@@ -2233,6 +2233,9 @@ impl PackageLoader {
                     let Some(dep) = rc.attr(&param.name).filter(|_| !param.name.starts_with('_')) else {
                         return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such attribute {} in rule", label.canonical_form(), param.name)));
                     };
+                    if dep.computed_default.is_some() || (rc.is_test && param.name == "timeout") {
+                        return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such regular (non computed) attribute '{}'", label.canonical_form(), param.name)));
+                    }
                     values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
                 };
                 let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
