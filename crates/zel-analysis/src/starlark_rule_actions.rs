@@ -332,18 +332,6 @@ pub fn target_runfiles(t: &ConfiguredTarget, data: bool) -> Runfiles {
     rf
 }
 
-fn repo_mapping_for_target(st: &CtxState) -> zel_cmdline::RepositoryMapping {
-    let owner = st.label.repository().clone();
-    let entries = st
-        .inputs
-        .resolver
-        .repo_mapping_entries(owner.name())
-        .into_iter()
-        .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-        .collect();
-    zel_cmdline::RepositoryMapping::new(entries, owner)
-}
-
 fn insert_target_location_keys(map: &mut BTreeMap<Label, Vec<Artifact>>, t: &ConfiguredTarget, files: Vec<Artifact>) {
     map.entry(t.label.clone()).or_default().extend(files.iter().cloned());
     for al in &t.alias_targets {
