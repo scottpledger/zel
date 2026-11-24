@@ -215,6 +215,7 @@ impl BlazeRuntime {
                 deleted.insert(id);
             }
         }
+        self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
         cfg.allow_empty_glob = !parsed
             .get_bool("incompatible_disallow_empty_glob")

@@ -206,6 +206,7 @@ pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileS
                         size,
                         mtime_ms,
                         node_id,
+                        observed_ms,
                     },
                     Ok(s),
                 ) => {
@@ -215,11 +216,22 @@ pub(crate) fn is_dirty(key: &SkyKey, value: &dyn crate::SkyValue, fs: &dyn FileS
                         || s.size != *size
                         || s.last_modified_time_ms != *mtime_ms
                         || s.node_id != *node_id
+                        || *mtime_ms == 0
+                        || observed_ms.saturating_sub(*mtime_ms) < RACY_WINDOW_MS
                 }
-                (FileStateValue::SpecialFile { mtime_ms, node_id }, Ok(s)) => {
+                (
+                    FileStateValue::SpecialFile {
+                        mtime_ms,
+                        node_id,
+                        observed_ms,
+                    },
+                    Ok(s),
+                ) => {
                     !s.is_special_file
                         || s.last_modified_time_ms != *mtime_ms
                         || s.node_id != *node_id
+                        || *mtime_ms == 0
+                        || observed_ms.saturating_sub(*mtime_ms) < RACY_WINDOW_MS
                 }
             }
         }

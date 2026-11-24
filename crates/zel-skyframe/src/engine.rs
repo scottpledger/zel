@@ -703,11 +703,6 @@ impl InMemoryMemoizingEvaluator {
             core.transient_errors.remove(k);
         }
         // Rdeps lost a dependency: they must re-run to recompute it.
-        for s in &survivors_dirty {
-            if let Some(n) = core.graph.nodes.get_mut(s) {
-                n.dirty = Dirty::NeedsRebuild;
-            }
-        }
         core.graph.mark_dirty(&survivors_dirty, true);
         victims.len()
     }
