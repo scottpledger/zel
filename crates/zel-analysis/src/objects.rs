@@ -189,7 +189,7 @@ pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value 
     let kind = match root {
         crate::ArtifactRoot::Source => "source",
         crate::ArtifactRoot::Bin => "bin",
-        crate::ArtifactRoot::Genfiles => "genfiles",
+        crate::ArtifactRoot::Genfiles | crate::ArtifactRoot::SeparateGenfiles => "genfiles",
     };
     Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
         ("path".to_string(), Value::String(path)),
