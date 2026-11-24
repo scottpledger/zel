@@ -2761,12 +2761,12 @@ impl BlazeRuntime {
                         .iter()
                         .find(|c| c.label.canonical_form() == l)
                     {
-                        if !analysis_phase::selected_group(&parsed, "default")
-                            && !(ct.is_test
+                        if !(analysis_phase::selected_group(&parsed, "default")
+                            || (ct.is_test
                                 && analysis_phase::selected_group(
                                     &parsed,
                                     "_hidden_top_level_INTERNAL_",
-                                ))
+                                )))
                         {
                             continue;
                         }
