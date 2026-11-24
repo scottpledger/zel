@@ -165,25 +165,37 @@ impl PackageGroupContents {
         }
     }
 
-    fn own_contains(&self, pkg: &PackageIdentifier) -> bool {
-        let mut positive = false;
-        for s in &self.specs {
-            match s {
-                PackageSpec::Negative(inner) => {
-                    if inner.matches_positive(pkg) {
-                        return false;
-                    }
-                }
-                other => positive |= other.matches_positive(pkg),
-            }
-        }
-        positive
+    /// `true` iff `pkg` matches a positive spec across this group and its includes, and no
+    /// matching negative spec appears anywhere in that group tree.
+    pub fn contains(&self, pkg: &PackageIdentifier) -> bool {
+        Self::contains_groups(std::slice::from_ref(self), pkg)
     }
 
-    /// `true` iff `pkg` matches this group's own specs (positive and not negative) OR any
-    /// transitive `includes` group.
-    pub fn contains(&self, pkg: &PackageIdentifier) -> bool {
-        self.own_contains(pkg) || self.includes.iter().any(|inc| inc.contains(pkg))
+    /// Evaluates several direct and included groups as one package-group specification.
+    pub fn contains_groups(groups: &[Self], pkg: &PackageIdentifier) -> bool {
+        fn collect_matches(
+            group: &PackageGroupContents,
+            pkg: &PackageIdentifier,
+            positive: &mut bool,
+            negative: &mut bool,
+        ) {
+            for spec in &group.specs {
+                match spec {
+                    PackageSpec::Negative(inner) => *negative |= inner.matches_positive(pkg),
+                    other => *positive |= other.matches_positive(pkg),
+                }
+            }
+            for inc in &group.includes {
+                collect_matches(inc, pkg, positive, negative);
+            }
+        }
+
+        let mut positive = false;
+        let mut negative = false;
+        for group in groups {
+            collect_matches(group, pkg, &mut positive, &mut negative);
+        }
+        positive && !negative
     }
 
     /// Serializes canonicalized specs so `PackageSpecificationInfo.contains` can evaluate them.
@@ -291,7 +303,7 @@ pub fn package_spec_groups_contain(id: &str, pkg: &PackageIdentifier) -> bool {
     };
     let reg = PACKAGE_SPEC_GROUPS.lock().unwrap();
     reg.get(idx)
-        .is_some_and(|groups| groups.iter().any(|g| g.contains(pkg)))
+        .is_some_and(|groups| PackageGroupContents::contains_groups(groups, pkg))
 }
 
 /// Parses the argument of `.bzl` `visibility(...)` (`"public"`, `"private"`, `"//pkg/..."`, or a
@@ -576,18 +588,35 @@ mod tests {
         assert!(
             !PackageGroupContents::from_specs(vec![spec("private").unwrap()]).contains(&pkg("q"))
         );
-        // Negation in one included group does not veto another included group.
+        let reversed = PackageGroupContents::from_specs(vec![
+            spec("-//a/secret").unwrap(),
+            spec("//...").unwrap(),
+        ]);
+        assert!(reversed.contains(&pkg("a/public")));
+        assert!(!reversed.contains(&pkg("a/secret")));
         let parent = PackageGroupContents {
-            specs: Vec::new(),
+            specs: vec![spec("//...").unwrap()],
             includes: vec![
-                PackageGroupContents::from_specs(vec![
-                    spec("//a/...").unwrap(),
-                    spec("-//a/secret").unwrap(),
-                ]),
                 PackageGroupContents::from_specs(vec![spec("//a/secret").unwrap()]),
+                PackageGroupContents {
+                    specs: vec![spec("-//a/secret").unwrap()],
+                    includes: vec![PackageGroupContents::from_specs(vec![
+                        spec("//a/secret").unwrap(),
+                    ])],
+                },
             ],
         };
-        assert!(parent.contains(&pkg("a/secret")));
+        assert!(parent.contains(&pkg("a/public")));
+        assert!(!parent.contains(&pkg("a/secret")));
+        let included_blocks = [
+            PackageGroupContents::from_specs(vec![spec("//...").unwrap()]),
+            PackageGroupContents::from_specs(vec![spec("-//a/secret").unwrap()]),
+            PackageGroupContents::from_specs(vec![spec("//a/secret").unwrap()]),
+        ];
+        assert!(!PackageGroupContents::contains_groups(
+            &included_blocks,
+            &pkg("a/secret")
+        ));
     }
 
     #[test]
