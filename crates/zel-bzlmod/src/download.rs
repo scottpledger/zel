@@ -4057,7 +4057,7 @@ mod tests {
             return;
         }
         let (ca_der, server_config) = make_test_https_cert_and_server_cfg();
-        let (port, _) = serve_https(4, server_config, |_, _| ok(b"cached"));
+        let (port, _) = serve_https(5, server_config, |_, _| ok(b"cached"));
         let url = Url::parse(&format!("https://127.0.0.1:{port}/")).unwrap();
         let cache = OnceLock::new();
         let response = native_ureq_single_hop(
@@ -4089,18 +4089,22 @@ mod tests {
             .unwrap();
             assert_eq!(response.body, b"cached");
         }
-        let Err(error) = native_http_get_single_hop(
-            &url,
-            &[],
-            &BTreeMap::new(),
-            Duration::from_secs(5),
-            Duration::from_secs(5),
-            Some(Duration::from_secs(5)),
-            None,
-        ) else {
-            panic!("an untrusted certificate was accepted");
-        };
-        assert!(error.msg.contains("TLS error"), "{}", error.msg);
+        let fresh_cache = OnceLock::new();
+        for tls_cache in [Some(&fresh_cache), None] {
+            let Err(error) = native_http_get_single_hop(
+                &url,
+                &[],
+                &BTreeMap::new(),
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+                Some(Duration::from_secs(5)),
+                tls_cache,
+            ) else {
+                panic!("an untrusted certificate was accepted");
+            };
+            assert!(error.msg.contains("TLS error"), "{}", error.msg);
+        }
+        assert!(fresh_cache.get().is_some());
     }
 
     #[test]
