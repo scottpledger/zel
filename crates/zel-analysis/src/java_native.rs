@@ -765,10 +765,10 @@ fn java_register_ext(
     let (exe, rest) = exe_line.split_first().ok_or_else(|| StarlarkError("empty java tool command line".into()))?;
     let mut arguments: Vec<CommandLineArgs> = Vec::new();
     if !rest.is_empty() {
-        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None });
+        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
     for l in param_lines {
-        arguments.push(CommandLineArgs { args: l, param_file: Some(param_info()) });
+        arguments.push(CommandLineArgs { args: l, param_file: Some(param_info()), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
@@ -846,9 +846,9 @@ fn java_register_compile(
     let dep_artifacts = if mode == "OFF" { Vec::new() } else { dep_artifacts };
     let mut arguments: Vec<CommandLineArgs> = Vec::new();
     if !rest.is_empty() {
-        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None });
+        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
-    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(param_info()) });
+    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(param_info()), deferred: None });
     let classpath_arg_index = arguments.len();
     if !classpath.is_empty() || mode != "OFF" {
         let mut cpl = JCmd::default();
@@ -858,7 +858,7 @@ fn java_register_compile(
             cpl.0.push("JAVABUILDER_REDUCED".into());
             cpl.exec_paths("--deps_artifacts", &dep_artifacts);
         }
-        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(param_info()) });
+        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(param_info()), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
@@ -1005,7 +1005,7 @@ fn java_create_jvm_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeM
     if mode == "OFF" {
         dep_artifacts = Vec::new();
     }
-    let flag_line = if arg_lines.is_empty() { CommandLineArgs { args: vec![], param_file: None } } else { arg_lines.remove(0) };
+    let flag_line = if arg_lines.is_empty() { CommandLineArgs { args: vec![], param_file: None, deferred: None } } else { arg_lines.remove(0) };
     java_register_compile(
         st,
         &mnemonic,
@@ -1444,6 +1444,7 @@ fn java_resource_jar_action(
                     flag_groups: Vec::new(),
                     explicit_path: None,
                 }),
+                deferred: None,
             }],
             shell_command: None,
         },
@@ -1499,7 +1500,7 @@ fn java_gen_jar_action(
         "JavaSourceJar",
         ActionKind::Spawn {
             executable: java,
-            arguments: vec![CommandLineArgs { args, param_file: None }],
+            arguments: vec![CommandLineArgs { args, param_file: None, deferred: None }],
             shell_command: None,
         },
     );

@@ -1358,6 +1358,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         ActionKind::Spawn {
             executable: spawn_exe,
             arguments: vec![CommandLineArgs {
+                deferred: None,
                 args: spawn_args,
                 param_file: None,
             }],

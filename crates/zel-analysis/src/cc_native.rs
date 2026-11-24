@@ -686,7 +686,7 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         &mnemonic,
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file }],
+            arguments: vec![CommandLineArgs { args: argv, param_file, deferred: None }],
             shell_command: None,
         },
     );
@@ -784,7 +784,7 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         cc_default_compile_mnemonic(&action_name),
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file }],
+            arguments: vec![CommandLineArgs { args: argv, param_file, deferred: None }],
             shell_command: None,
         },
     );
@@ -897,7 +897,7 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
         "CcLtoBackendCompile",
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file: None }],
+            arguments: vec![CommandLineArgs { args: argv, param_file: None, deferred: None }],
             shell_command: None,
         },
     );
@@ -977,7 +977,7 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
         "CcLtoBackendCompile",
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file: None }],
+            arguments: vec![CommandLineArgs { args: argv, param_file: None, deferred: None }],
             shell_command: None,
         },
     );

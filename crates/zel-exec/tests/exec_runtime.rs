@@ -5,7 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use zel_analysis::{ActionAnalysisMetadata, Artifact};
+use zel_analysis::{Action, ActionAnalysisMetadata, ActionKind, Artifact, CommandLineArgs};
 use zel_cmdline::Label;
 use zel_events::Reporter;
 use zel_exec::resources::ResourceManager;
@@ -71,6 +71,7 @@ fn spawn(
         tools: Vec::new(),
         unused_inputs_list: None,
         java_compile: None,
+        deferred_command_line: None,
     }
 }
 
@@ -120,6 +121,50 @@ fn run(
         opts,
     )
     .unwrap()
+}
+
+#[test]
+fn deferred_spawn_reports_missing_tree_for_rewinding() {
+    let w = ws("args-missing-tree");
+    let mut tree = out("bazel-out/k8-fastbuild/bin/pkg/tree");
+    tree.is_tree_artifact = true;
+    let mut action = Action::new(
+        Label::parse_canonical("//pkg:t").unwrap(),
+        "TreeConsumer",
+        ActionKind::Spawn {
+            executable: "/bin/echo".into(),
+            arguments: vec![CommandLineArgs {
+                args: vec![format!(
+                    "{}\u{1}\u{1}{}",
+                    zel_analysis::args::TREE_MARKER,
+                    tree.exec_path
+                )],
+                param_file: None,
+                deferred: None,
+            }],
+            shell_command: None,
+        },
+    );
+    action.inputs.push(tree.clone());
+    action
+        .outputs
+        .push(out("bazel-out/k8-fastbuild/bin/pkg/out"));
+    let action = action.lower().remove(0);
+    let cache = CompactPersistentActionCache::new();
+    for rewind in [false, true] {
+        let opts = ExecOptions {
+            rewind_lost_inputs: rewind,
+            ..Default::default()
+        };
+        let result = run(&action, &w, &cache, &opts);
+        let failure = result.failure.expect("missing tree must fail");
+        assert!(failure.messages.iter().any(|m| m.contains("lost inputs")));
+        if rewind {
+            assert_eq!(failure.lost_inputs, [tree.exec_path.path_string()]);
+        } else {
+            assert!(failure.lost_inputs.is_empty());
+        }
+    }
 }
 
 #[test]
@@ -1337,6 +1382,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             tools: Vec::new(),
             unused_inputs_list: None,
             java_compile: None,
+            deferred_command_line: None,
         }
     };
 

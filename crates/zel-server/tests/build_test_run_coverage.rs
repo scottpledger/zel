@@ -134,6 +134,356 @@ impl Ws {
 }
 
 #[test]
+fn args_stringify_file_roots_and_main_labels() {
+    let w = make_ws("args_roots");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.add(ctx.bin_dir)
+    args.add(out.root)
+    args.add(ctx.label)
+    args.set_param_file_format("multiline")
+    ctx.actions.write(out, args)
+    return [DefaultInfo(files = depset([out]))]
+
+root_args = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"root_args\")\nroot_args(name = \"r\")\n",
+    );
+    let result = w.run(&["build", "//:r"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let root = format!(
+        "bazel-out/{}-fastbuild/bin",
+        zel_analysis::build_options::auto_host_cpu()
+    );
+    let content =
+        std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
+    assert_eq!(content, format!("{root}\n{root}\n//:r\n"));
+}
+
+#[test]
+fn args_spill_respects_min_param_file_size() {
+    let w = make_ws("args_spill");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.add("payload")
+    args.use_param_file("@%s")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "printf '%s\\n' \"$@\" > \"$1\"",
+        arguments = [out.path, args],
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+spill = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"spill\")\nspill(name = \"s\")\n",
+    );
+    let root = format!(
+        "bazel-out/{}-fastbuild/bin",
+        zel_analysis::build_options::auto_host_cpu()
+    );
+    let result_path = w.ob.join("execroot/_main").join(root).join("result");
+    let result = w.run(&["build", "--min_param_file_size=100000", "//:s"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let lines = std::fs::read_to_string(&result_path).unwrap();
+    assert_eq!(lines.lines().nth(1), Some("payload"));
+
+    let result = w.run(&["build", "--min_param_file_size=0", "//:s"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let lines = std::fs::read_to_string(&result_path).unwrap();
+    assert!(
+        lines.lines().nth(1).is_some_and(|s| s.starts_with('@')),
+        "{lines}"
+    );
+}
+
+#[test]
+fn args_spill_expanded_tree_at_execution() {
+    let w = make_ws("args_tree_spill");
+    w.write(
+        "defs.bzl",
+        r#"
+def _child(f):
+    return f.tree_relative_path
+
+def _impl(ctx):
+    tree = ctx.actions.declare_directory("tree")
+    ctx.actions.run_shell(
+        outputs = [tree],
+        command = "mkdir -p {0}; touch {0}/a {0}/b".format(tree.path),
+    )
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.add_all([tree], map_each = _child, format_each = "child=%s")
+    args.set_param_file_format("multiline")
+    args.use_param_file("@%s")
+    ctx.actions.run_shell(
+        inputs = [tree],
+        outputs = [out],
+        arguments = [out.path, "prefix", args],
+        command = """out="$1"; shift
+for arg in "$@"; do
+  case "$arg" in
+    @*) printf 'param\\n'; cat "${arg#@}" ;;
+    *) printf '%s\\n' "$arg" ;;
+  esac
+done > "$out"
+""",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+tree_spill = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"tree_spill\")\ntree_spill(name = \"s\")\n",
+    );
+    let root = format!(
+        "bazel-out/{}-fastbuild/bin",
+        zel_analysis::build_options::auto_host_cpu()
+    );
+    let result_path = w.ob.join("execroot/_main").join(root).join("result");
+    let result = w.run(&["build", "--min_param_file_size=100000", "//:s"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    assert_eq!(
+        std::fs::read_to_string(&result_path).unwrap(),
+        "prefix\nchild=a\nchild=b\n"
+    );
+    let result = w.run(&["build", "--min_param_file_size=0", "//:s"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    assert_eq!(
+        std::fs::read_to_string(&result_path).unwrap(),
+        "prefix\nparam\nchild=a\nchild=b\n"
+    );
+}
+
+#[test]
+fn directory_expander_rejects_non_input_trees_but_accepts_files() {
+    let w = make_ws("args_non_input");
+    w.write(
+        "defs.bzl",
+        r#"
+def _expand_file(f, expander):
+    return [v.path for v in expander.expand(f)]
+
+def _expand_nested(v, expander):
+    return [f.path for f in expander.expand(v.tree)]
+
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    args = ctx.actions.args()
+    if ctx.attr.tree or ctx.attr.direct or ctx.attr.write_tree:
+        tree = ctx.actions.declare_directory("hidden_tree")
+        ctx.actions.run_shell(outputs = [tree], command = "mkdir -p {0}; touch {0}/a".format(tree.path))
+        if ctx.attr.tree:
+            args.add_all([struct(tree = tree)], map_each = _expand_nested)
+        else:
+            args.add_all([tree], map_each = _expand_file, expand_directories = not ctx.attr.write_tree)
+    else:
+        args.add_all([ctx.file.src], map_each = _expand_file, expand_directories = False)
+    if ctx.attr.write_tree:
+        ctx.actions.write(out, args)
+    else:
+        ctx.actions.run_shell(outputs = [out], arguments = [args], command = "touch " + out.path)
+    return [DefaultInfo(files = depset([out]))]
+
+check = rule(implementation = _impl, attrs = {
+    "src": attr.label(allow_single_file = True),
+    "tree": attr.bool(),
+    "direct": attr.bool(),
+    "write_tree": attr.bool(),
+})
+"#,
+    );
+    w.write("source.txt", "source\n");
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"check\")\ncheck(name = \"file\", src = \"source.txt\")\ncheck(name = \"tree\", tree = True)\ncheck(name = \"direct\", direct = True)\ncheck(name = \"write_tree\", write_tree = True)\n",
+    );
+    let file = w.run(&["build", "//:file"]);
+    assert_eq!(file.code, 0, "{}", file.err);
+    let tree = w.run(&["build", "//:tree"]);
+    assert_ne!(tree.code, 0);
+    assert!(
+        tree.err
+            .contains("Only directories that are action inputs can be expanded"),
+        "{}",
+        tree.err
+    );
+    let direct = w.run(&["build", "//:direct"]);
+    assert_ne!(direct.code, 0);
+    assert!(
+        direct.err.contains("Either add the directory as an input"),
+        "{}",
+        direct.err
+    );
+    let write = w.run(&["build", "//:write_tree"]);
+    assert_ne!(write.code, 0);
+    assert!(
+        write
+            .err
+            .contains("Only directories that are action inputs can be expanded"),
+        "{}",
+        write.err
+    );
+}
+
+#[test]
+fn args_mapper_errors_are_reported_during_execution() {
+    let w = make_ws("args_mapper_error");
+    w.write(
+        "defs.bzl",
+        r#"
+def _map(value):
+    fail("mapper failed: " + value)
+
+def _impl(ctx):
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.add_all(["value"], map_each = _map)
+    ctx.actions.write(out, args)
+    return [DefaultInfo(files = depset([out]))]
+
+check = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"check\")\ncheck(name = \"t\")\n",
+    );
+    let result = w.run(&["build", "//:t"]);
+    assert_ne!(result.code, 0);
+    assert!(
+        result.err.contains("mapper failed: value"),
+        "{}",
+        result.err
+    );
+    assert!(!result.err.contains("Analysis of target"), "{}", result.err);
+}
+
+#[test]
+fn args_expand_produced_tree_for_joined_and_map_each() {
+    if std::env::var_os("ZEL_ARGS_TREE_CHILD").is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "args_expand_produced_tree_for_joined_and_map_each",
+                "--nocapture",
+            ])
+            .env("ZEL_ARGS_TREE_CHILD", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{stdout}\n{stderr}");
+        assert!(
+            !stdout.contains("map_each print must be suppressed")
+                && !stderr.contains("map_each print must be suppressed"),
+            "{stdout}\n{stderr}"
+        );
+        return;
+    }
+    let w = make_ws("args_tree");
+    w.write(
+        "defs.bzl",
+        r#"
+def _map_child(f):
+    print("map_each print must be suppressed")
+    return f.tree_relative_path
+
+def _map_tree(f, expander):
+    return [child.tree_relative_path for child in expander.expand(f)]
+
+def _impl(ctx):
+    tree = ctx.actions.declare_directory("tree")
+    ctx.actions.run_shell(
+        outputs = [tree],
+        command = "rm -rf {0}; mkdir -p {0}/sub; touch {0}/a {0}/sub/b".format(tree.path),
+    )
+    out = ctx.actions.declare_file("result")
+    args = ctx.actions.args()
+    args.set_param_file_format("multiline")
+    args.add_joined([tree], join_with = ",", format_each = "[%s]")
+    args.add_all([tree], map_each = _map_child, format_each = "child=%s")
+    args.add_all([tree, tree], map_each = _map_child, format_each = "unique=%s", uniquify = True)
+    args.add_all([tree], map_each = _map_tree, expand_directories = False)
+    ctx.actions.write(out, args)
+    return [DefaultInfo(files = depset([out]))]
+
+tree_args = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(\":defs.bzl\", \"tree_args\")\ntree_args(name = \"t\")\n",
+    );
+    let result = w.run(&["build", "--experimental_writable_outputs", "//:t"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    assert!(
+        !result.err.contains("map_each print must be suppressed"),
+        "{}",
+        result.err
+    );
+    let root = format!(
+        "bazel-out/{}-fastbuild/bin",
+        zel_analysis::build_options::auto_host_cpu()
+    );
+    let content =
+        std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
+    let tree = format!("{root}/tree");
+    assert_eq!(
+        content,
+        format!(
+            "[{tree}/a],[{tree}/sub/b]\nchild=a\nchild=sub/b\nunique=a\nunique=sub/b\na\nsub/b\n"
+        )
+    );
+    let bzl = std::fs::read_to_string(w.ws.join("defs.bzl")).unwrap();
+    w.write(
+        "defs.bzl",
+        &bzl.replace(
+            "return f.tree_relative_path",
+            "return \"new=\" + f.tree_relative_path",
+        ),
+    );
+    let result = w.run(&["build", "--experimental_writable_outputs", "//:t"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let content =
+        std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
+    assert_eq!(
+        content,
+        format!("[{tree}/a],[{tree}/sub/b]\nchild=new=a\nchild=new=sub/b\nunique=new=a\nunique=new=sub/b\na\nsub/b\n")
+    );
+    let bzl = std::fs::read_to_string(w.ws.join("defs.bzl")).unwrap();
+    w.write(
+        "defs.bzl",
+        &bzl.replace("touch {0}/a {0}/sub/b", "touch {0}/a {0}/sub/c"),
+    );
+    let result = w.run(&["build", "--experimental_writable_outputs", "//:t"]);
+    assert_eq!(result.code, 0, "{}", result.err);
+    let content =
+        std::fs::read_to_string(w.ob.join("execroot/_main").join(&root).join("result")).unwrap();
+    assert_eq!(
+        content,
+        format!("[{tree}/a],[{tree}/sub/c]\nchild=new=a\nchild=new=sub/c\nunique=new=a\nunique=new=sub/c\na\nsub/c\n")
+    );
+}
+
+#[test]
 fn test_build_empty_target_warning() {
     let w = make_ws("empty-target");
     let res = w.run(&["build"]);

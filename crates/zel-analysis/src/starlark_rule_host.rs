@@ -813,8 +813,8 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             )),
             "host_path_separator" => Ok(Value::String(if cfg!(windows) { ";" } else { ":" }.into())),
             "short_id" => Ok(Value::String(st.cfg.short_hash())),
-            "bin_dir" => Ok(mk_struct(vec![("path", Value::String(st.bin_dir()))])),
-            "genfiles_dir" => Ok(mk_struct(vec![("path", Value::String(st.genfiles_dir()))])),
+            "bin_dir" => Ok(file_root_value(st.bin_dir(), ArtifactRoot::Bin)),
+            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir(), ArtifactRoot::Genfiles)),
             // Methods are first-class values in Starlark: `ctx.configuration.stamp_binaries`
             // (rules_python reads it without calling it) is a (truthy) bound builtin.
             "stamp_binaries"
@@ -911,8 +911,8 @@ fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
         },
         "content" => match &act.kind {
             ActionKind::FileWrite { content, .. } => {
-                if let FileContent::Args { args, .. } = content {
-                    if args.iter().any(|s| s.starts_with(crate::args::TREE_MARKER)) {
+                if let FileContent::Args { args, deferred, .. } = content {
+                    if deferred.is_some() || args.iter().any(|s| s.starts_with(crate::args::TREE_MARKER)) {
                         return Ok(Value::None);
                     }
                 }
@@ -1256,8 +1256,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             };
             Value::String(ws)
         }
-        "bin_dir" => mk_struct(vec![("path", Value::String(st.bin_dir()))]),
-        "genfiles_dir" => mk_struct(vec![("path", Value::String(st.genfiles_dir()))]),
+        "bin_dir" => file_root_value(st.bin_dir(), ArtifactRoot::Bin),
+        "genfiles_dir" => file_root_value(st.genfiles_dir(), ArtifactRoot::Genfiles),
         "info_file" => file_value(&Artifact {
             is_source: false,
             is_tree_artifact: false,

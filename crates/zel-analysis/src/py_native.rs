@@ -72,7 +72,7 @@ fn py_native(
                 "PyCopyWithoutCaching",
                 ActionKind::Spawn {
                     executable: "/bin/cp".to_string(),
-                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None }],
+                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None, deferred: None }],
                     shell_command: None,
                 },
             );
