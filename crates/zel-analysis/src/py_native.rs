@@ -63,7 +63,7 @@ fn py_native(
             let root = match a(2, "root") {
                 Some(Value::Struct(s)) => match (s.fields.get("_artifact_root"), s.fields.get("path")) {
                     (Some(Value::String(kind)), Some(Value::String(path))) if kind == "bin" && *path == st.bin_dir() => ArtifactRoot::Bin,
-                    (Some(Value::String(kind)), Some(Value::String(path))) if kind == "genfiles" && *path == st.genfiles_dir() => ArtifactRoot::Genfiles,
+                    (Some(Value::String(kind)), Some(Value::String(path))) if kind == "genfiles" && *path == st.genfiles_dir() => st.cfg.genfiles_root(),
                     _ => return Some(err("declare_constant_metadata_file: root must be an output root")),
                 },
                 _ => return Some(err("declare_constant_metadata_file: root must be an output root")),
@@ -204,7 +204,7 @@ fn py_native(
 fn artifact_root_value(path: String, root: ArtifactRoot) -> Value {
     let kind = match root {
         ArtifactRoot::Bin => "bin",
-        ArtifactRoot::Genfiles => "genfiles",
+        ArtifactRoot::Genfiles | ArtifactRoot::SeparateGenfiles => "genfiles",
         ArtifactRoot::Source => unreachable!("source is not an output root"),
     };
     mk_struct(vec![("path", Value::String(path)), ("_artifact_root", Value::String(kind.into()))])
@@ -270,6 +270,38 @@ mod py_native_tests {
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("x".into()), Value::None]).is_err());
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
         assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
+    }
+
+    #[test]
+    fn metadata_respects_configured_genfiles_root_and_file_identity() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        for separate in [false, true] {
+            let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+            state.cfg.options.insert("incompatible_merge_genfiles_directory".into(), (!separate).to_string());
+            let st = Arc::new(state);
+            let root = st.cfg.genfiles_root();
+            let ctx_root = ctx_attr(&st, "genfiles_dir").unwrap();
+            let configuration_root = host_attr(&st, "configuration", "genfiles_dir", &[Value::Host("configuration".into(), "0".into())]).unwrap();
+            assert_eq!(ctx_root, configuration_root);
+            let make_file = |name: &str, root: Value| {
+                call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String(name.into()), root]).unwrap()
+            };
+            let gen = make_file("metadata.txt", ctx_root);
+            let bin = make_file("metadata.txt", ctx_attr(&st, "bin_dir").unwrap());
+            let gen_artifact = artifact_of(&gen).unwrap();
+            let bin_artifact = artifact_of(&bin).unwrap();
+            assert_eq!(gen_artifact.root, root);
+            assert!(gen_artifact.is_constant_metadata && bin_artifact.is_constant_metadata);
+            assert_eq!(gen_artifact.exec_path.path_string(), format!("{}/pkg/metadata.txt", st.genfiles_dir()));
+            assert_eq!(bin_artifact.exec_path.path_string(), format!("{}/pkg/metadata.txt", st.bin_dir()));
+            assert_eq!(gen_artifact.exec_path == bin_artifact.exec_path, !separate);
+            assert_ne!(gen, bin);
+            let mut same_path = bin_artifact.clone();
+            same_path.root = ArtifactRoot::SeparateGenfiles;
+            assert_ne!(file_value(&same_path), bin);
+            assert_eq!(artifact_of(&file_value(&same_path)).unwrap().root, ArtifactRoot::SeparateGenfiles);
+            assert_eq!(artifact_of(&make_file("metadata.txt", configuration_root)).unwrap().root, root);
+        }
     }
 
     #[test]
