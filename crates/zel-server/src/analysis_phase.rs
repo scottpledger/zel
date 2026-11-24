@@ -1707,7 +1707,7 @@ impl BlazeRuntime {
             reachable = reachable.iter().map(&with_artifacts).collect();
             out_roots = out_roots
                 .iter()
-                .map(|ct| ct.as_ref().map(&with_artifacts))
+                .map(|ct| ct.as_ref().map(with_artifacts))
                 .collect();
             let listener_deps = resolver.reachable_targets(&listener_targets);
             for ct in listener_deps {
