@@ -167,6 +167,7 @@ fn eval_dynamic_attr_aspects(
     def: &zel_packages::aspect::AspectDef,
     prop_ctx: &Value,
     sibling_repository_layout: bool,
+    deprecated_label_apis: bool,
 ) -> Result<Option<Vec<String>>, String> {
     let Some(func) = &def.attr_aspects_fn else {
         return Ok(None);
@@ -174,6 +175,8 @@ fn eval_dynamic_attr_aspects(
     let mut ectx = EvalContext::default();
     ectx.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
     ectx.thread.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
+    ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     let ret = ectx
         .call_value(func.clone(), vec![prop_ctx.clone()], BTreeMap::new())
         .map_err(|e| e.0)?;
@@ -299,6 +302,11 @@ fn apply_aspect_path(
                 inputs.sibling_repository_layout;
             pctx.thread.semantics.experimental_sibling_repository_layout =
                 inputs.sibling_repository_layout;
+            let deprecated_label_apis = inputs.resolver.package_loader()
+                .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+                .unwrap_or(true);
+            pctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+            pctx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
             let keep = pctx
                 .call_value(pred.clone(), vec![prop_ctx.clone()], BTreeMap::new())
                 .map_err(|e| e.0)?;
@@ -370,7 +378,8 @@ fn apply_aspect_path(
                 params,
             );
             if let Some(dyn_list) =
-                eval_dynamic_attr_aspects(d_item, &item_pctx, inputs.sibling_repository_layout)
+                eval_dynamic_attr_aspects(d_item, &item_pctx, inputs.sibling_repository_layout,
+                    inputs.resolver.package_loader().map(|loader| loader.config().incompatible_enable_deprecated_label_apis).unwrap_or(true))
                     .map_err(wrap)?
             {
                 dynamic_attrs_map.insert(d_item.id, dyn_list);
@@ -655,6 +664,11 @@ fn apply_aspect_path(
         ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
         ectx.thread.semantics.experimental_sibling_repository_layout =
             st.inputs.sibling_repository_layout;
+        let deprecated_label_apis = st.inputs.resolver.package_loader()
+            .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
+            .unwrap_or(true);
+        ectx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+        ectx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
         let stop_build_file_path = st
             .cfg
             .bool_option("incompatible_stop_exporting_build_file_path", false);

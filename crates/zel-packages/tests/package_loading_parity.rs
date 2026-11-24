@@ -16,6 +16,138 @@ fn write(fs: &InMemoryFileSystem, root: &PathFragment, rel: &str, content: &str)
 }
 
 #[test]
+fn attr_positional_binding_matches_signatures() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+s = attr.string_list(True, False, default = ["x"])
+i = attr.int_list(False, False)
+l = attr.label_list(False)
+d = attr.label_keyed_string_dict(False)
+sd = attr.string_dict(False)
+sld = attr.string_list_dict(False)
+sk = attr.string_keyed_label_dict(False)
+ld = attr.label_list_dict(False)
+out = attr.output_list(False)
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    ));
+    let label = Label::parse_canonical("//pkg:defs.bzl").unwrap();
+    for (name, field, value) in [
+        ("s", "mandatory", true),
+        ("s", "allow_empty", false),
+        ("i", "allow_empty", false),
+        ("l", "allow_empty", false),
+        ("d", "allow_empty", false),
+        ("sd", "allow_empty", false),
+        ("sld", "allow_empty", false),
+        ("sk", "allow_empty", false),
+        ("ld", "allow_empty", false),
+        ("out", "allow_empty", false),
+    ] {
+        let attr = loader.load_bzl_export(&label, name).unwrap();
+        let descriptor = zel_packages::lookup_attr_descriptor(&attr).unwrap();
+        assert_eq!(
+            descriptor.fields.get(field),
+            Some(&Value::Bool(value)),
+            "{name}.{field}"
+        );
+    }
+
+    for (index, call) in [
+        "attr.int(1)",
+        "attr.string('x')",
+        "attr.bool(True)",
+        "attr.label(':x')",
+        "attr.license([])",
+        "attr.output_list(False, allow_empty = True)",
+        "attr.string_list(True, False, True)",
+        "attr.label_list(False, allow_empty = True)",
+        "attr.string_list(True, mandatory = False)",
+        "attr.int_list(False, False, allow_empty = True)",
+        "attr.string_list('not a bool')",
+        "attr.int(1, default = 2)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = format!("pkg/bad{index}.bzl");
+        write(&fs, &root, &path, &format!("x = {call}\n"));
+        let label = Label::parse_canonical(&format!("//pkg:bad{index}.bzl")).unwrap();
+        assert!(
+            loader.load_bzl_export(&label, "x").is_err(),
+            "accepted {call}"
+        );
+    }
+}
+
+#[test]
+fn native_positional_binding_and_duplicates() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "pkg/a.txt", "");
+    write(&fs, &root, "pkg/b.txt", "");
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        r#"
+exports_files(glob(["*.txt"], ["b.txt"], 1, False), ["//visibility:private"], ["notice"])
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    ));
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+    assert!(pkg.targets.contains_key("a.txt"));
+    assert!(!pkg.targets.contains_key("b.txt"));
+    assert_eq!(
+        pkg.exported_files["a.txt"][0].canonical_form(),
+        "//visibility:private"
+    );
+
+    for (i, call) in [
+        "glob([], include = [])",
+        "glob([], [], exclude = [])",
+        "glob([], [], 1, exclude_directories = 1)",
+        "glob([], [], 1, True, allow_empty = True)",
+        "glob([], [], 1, True, 1)",
+        "exports_files([], srcs = [])",
+        "exports_files([], None, visibility = None)",
+        "exports_files([], None, None, licenses = None)",
+        "exports_files([], None, None, None)",
+        "exports_files(['x'], None, ['notice']); exports_files(['x'], None, ['notice'])",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let dir = format!("bad{i}");
+        write(
+            &fs,
+            &root,
+            &format!("{dir}/BUILD"),
+            &format!("x = {call}\n"),
+        );
+        let pkg = loader
+            .load_package(&PackageIdentifier::create_in_main_repo(&dir).unwrap())
+            .unwrap();
+        assert!(pkg.contains_errors, "accepted {call}");
+    }
+}
+
+#[test]
 fn label_list_dict_conversion_and_validation() {
     let pkg = PackageIdentifier::create_in_main_repo("quux").unwrap();
     let mapping = RepositoryMapping::always_fallback();

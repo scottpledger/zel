@@ -138,7 +138,7 @@ impl Default for StarlarkSemantics {
             experimental_builtins_dummy: false,
             experimental_google_legacy_api: false,
             experimental_platforms_api: false,
-            incompatible_enable_deprecated_label_apis: false,
+            incompatible_enable_deprecated_label_apis: true,
             incompatible_disable_target_default_provider_fields: true,
             incompatible_run_shell_command_string: false,
             incompatible_require_mnemonic_for_run_actions: false,

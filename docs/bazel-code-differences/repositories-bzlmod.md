@@ -529,7 +529,7 @@ Category rule: Bzlmod, repository rules, external dependency resolution, fetchin
 - Verdict: partial
 - Differences:
   - [P2] A missing root `MODULE.bazel` writes the Bzlmod migration comment file and warns. Zel evaluates an empty file with no warning and no created file.
-  - [P1] Single-version override patches are applied to the registry module-file bytes before evaluation, so they change the resolved deps. Only main-repo patch labels are applied. Zel never patches that text. It only copies patches onto the repo spec, so resolution still sees the unpatched file and a bad patch fails later.
+  - Single-version override patches are applied to registry `MODULE.bazel` before evaluation, in order with `patch_strip`; other files are patched during repository fetch. Main-repo patch files are watched to invalidate warm resolution, and unreadable or inapplicable module patches fail during discovery.
   - [P2] A registry `include()` fails before evaluation. Zel fails at the call with a different message. Dev includes are skipped in both cases.
   - [P1] Include paths are parsed as labels, require a real package, and read that label's file. Zel's root reader only checks a `BUILD` file when the string contains `:`, and a colon-less label is read as a path instead of the package's file. Non-registry includes skip the package check, and `Path::join` drops the repo directory. Nested includes join onto the parent path, so error locations differ.
   - [P2] Empty `bazel_dep` versions fail before any registry access. Zel searches registries first, so a registry I/O error wins, and a module found at an empty version is accepted.
