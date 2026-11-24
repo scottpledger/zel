@@ -1,0 +1,10 @@
+[package]
+name = "tls-provider-bench"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+rustls = { version = "=0.23.46", default-features = false, features = ["std", "tls12", "ring", "aws_lc_rs"] }
+rustls-rustcrypto = "=0.0.2-alpha"
