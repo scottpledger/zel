@@ -7,7 +7,6 @@
 
 fn py_native(
     st: &Arc<CtxState>,
-    ctx: &mut EvalContext,
     name: &str,
     pos: &[Value],
     kw: &BTreeMap<String, Value>,
@@ -54,15 +53,37 @@ fn py_native(
         },
         "add_py_extra_pseudo_action" => Ok(Value::None),
         "declare_constant_metadata_file" => {
+            if let Err(e) = st.check_mutable("declare_constant_metadata_file") {
+                return Some(Err(e));
+            }
             let fname = match a(1, "name") {
                 Some(Value::String(s)) => s.clone(),
                 _ => return Some(err("declare_constant_metadata_file: name must be a string")),
             };
-            Ok(file_value(&st.derived(PathFragment::create(&format!(
-                "{}{}{fname}",
-                st.label.package_identifier().package_fragment().path_string(),
-                if st.label.package_identifier().package_fragment().path_string().is_empty() { "" } else { "/" },
-            )))))
+            let root = match a(2, "root") {
+                Some(Value::Struct(s)) => match (s.fields.get("_artifact_root"), s.fields.get("path")) {
+                    (Some(Value::String(kind)), Some(Value::String(path))) if kind == "bin" && *path == st.bin_dir() => ArtifactRoot::Bin,
+                    (Some(Value::String(kind)), Some(Value::String(path))) if kind == "genfiles" && *path == st.genfiles_dir() => ArtifactRoot::Genfiles,
+                    _ => return Some(err("declare_constant_metadata_file: root must be an output root")),
+                },
+                _ => return Some(err("declare_constant_metadata_file: root must be an output root")),
+            };
+            let frag = st.package_directory().get_relative_str(&fname);
+            let pkg = st.package_directory();
+            let path = frag.path_string();
+            if frag.is_absolute() || path == ".." || path.starts_with("../") || path.contains("/../") || !starts_with_dir(path, pkg.path_string()) {
+                return Some(err("declare_constant_metadata_file: name must be under the package directory"));
+            }
+            let mut artifact = Artifact::derived_in_root_with_layout(
+                &st.cfg.mnemonic(), root, frag, st.label.clone(), st.inputs.sibling_repository_layout,
+            );
+            artifact.is_constant_metadata = true;
+            if st.declared_trees.lock().unwrap().contains(artifact.exec_path.path_string()) {
+                return Some(err(format!("'{fname}' has already been declared as a directory, not a regular file.")));
+            }
+            st.declared_files.lock().unwrap().insert(artifact.exec_path.path_string().to_string());
+            st.declared_artifacts.lock().unwrap().push(artifact.clone());
+            Ok(file_value(&artifact))
         }
         "copy_without_caching" => (|| {
             let from = a(1, "read_from").and_then(artifact_of).ok_or_else(|| StarlarkError("copy_without_caching: read_from must be a File".into()))?;
@@ -111,19 +132,50 @@ fn py_native(
             let expr = a(2, "expression").and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
             let mut map: BTreeMap<Label, Vec<Artifact>> = BTreeMap::new();
             if let Some(ts) = a(3, "targets") {
-                for t in items(ts) {
-                    if let Some(ct) = target_of(&t) {
-                        insert_target_location_keys(&mut map, &ct, target_files(&ct));
+                let targets = sequence(ts).ok_or_else(|| StarlarkError("expand_location_and_make_variables: targets must be a sequence".into()))?;
+                for t in targets {
+                    let ct = target_of(&t).ok_or_else(|| StarlarkError("expand_location_and_make_variables: targets must contain Targets".into()))?;
+                    let files = ct.get_actual().default_info.executable.clone().map(|exe| vec![exe]).unwrap_or_else(|| target_files(&ct));
+                    insert_target_location_keys(&mut map, &ct, files);
+                }
+            }
+            if st.rule_struct.is_none() {
+                let pkg = st.pkg_dir.path_string();
+                for out in &st.predeclared {
+                    let path = out.repository_relative_path();
+                    let rel = path.path_string();
+                    let name = if pkg.is_empty() { rel } else { rel.strip_prefix(&format!("{pkg}/")).unwrap_or(rel) };
+                    if let Ok(label) = Label::create(st.label.package_identifier().clone(), name) {
+                        map.entry(label).or_default().push(out.clone());
                     }
                 }
             }
-            let _ = &ctx;
-            let mapping = repo_mapping_for_target(st);
+            for attr_name in ["srcs", "deps", "implementation_deps", "data", "tools"] {
+                if let Some(rc) = &st.rule.extra.rule_class {
+                    if !matches!(rc.attrs.get(attr_name).map(|spec| &spec.ty), Some(zel_packages::AttrType::LabelList)) {
+                        continue;
+                    }
+                }
+                if let Some(targets) = st.deps.get(attr_name) {
+                    for target in targets {
+                        let files = if attr_name == "srcs" {
+                            target_files(target)
+                        } else {
+                            target.get_actual().default_info.executable.clone().map(|exe| vec![exe]).unwrap_or_else(|| target_files(target))
+                        };
+                        insert_target_location_keys(&mut map, target, files);
+                    }
+                }
+            }
+            let mapping = st.repo_mapping();
             let lookup = |n: &str| st.make_vars.get(n).cloned();
-            let s = expand_make_variables(&expr, &lookup).map_err(|e| StarlarkError(format!("attribute {attr}: {e}")))?;
-            crate::location::expand_locations_with_mapping(&s, &map, &st.label, LocationMode::Runfiles, &st.inputs.workspace_name, Some(&mapping))
-                .map(Value::String)
-                .map_err(StarlarkError)
+            match expand_with_locations(&expr, &lookup, &map, &st.label, LocationMode::Runfiles, &st.inputs.workspace_name, Some(&mapping), false) {
+                Ok(expanded) => Ok(Value::String(expanded.text)),
+                Err(e) => {
+                    st.rule_errors.lock().unwrap().push(format!("in {attr} attribute of {} rule {}: {e}", st.rule.rule_class, st.label.canonical_form()));
+                    Ok(Value::String(expr))
+                }
+            }
         })(),
         // SourceManifestAction with ManifestType.SOURCES_ONLY: one runfiles path per line.
         "create_sources_only_manifest" => (|| {
@@ -147,4 +199,138 @@ fn py_native(
         })(),
         _ => return None,
     })
+}
+
+fn artifact_root_value(path: String, root: ArtifactRoot) -> Value {
+    let kind = match root {
+        ArtifactRoot::Bin => "bin",
+        ArtifactRoot::Genfiles => "genfiles",
+        ArtifactRoot::Source => unreachable!("source is not an output root"),
+    };
+    mk_struct(vec![("path", Value::String(path)), ("_artifact_root", Value::String(kind.into()))])
+}
+
+#[cfg(test)]
+mod py_native_tests {
+    use super::*;
+    use super::java_compile_lowering_tests::test_ctx_state;
+
+    fn call(st: &Arc<CtxState>, name: &str, args: Vec<Value>) -> HostResult {
+        py_native(st, &format!("py_builtins.{name}"), &args, &BTreeMap::new()).unwrap()
+    }
+
+    fn target(name: &str, files: &[&str], executable: Option<&str>) -> Arc<ConfiguredTarget> {
+        let label = Label::parse_canonical(&format!("//pkg:{name}")).unwrap();
+        let artifact = |path: &str| Artifact::derived("k8-fastbuild", PathFragment::create(path), label.clone());
+        let mut target = ConfiguredTarget::new(label.clone(), BuildConfigurationKey::default(), "test".into());
+        target.default_info.files = files.iter().map(|p| artifact(p)).collect();
+        target.default_info.executable = executable.map(artifact);
+        Arc::new(target)
+    }
+
+    #[test]
+    fn expands_locations_make_variables_and_errors() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+        let tool = target("tool", &["pkg/tool.data", "pkg/tool with space"], Some("pkg/tool with space"));
+        let extra = target("extra", &["pkg/extra.data", "pkg/extra"], Some("pkg/extra"));
+        state.make_vars.insert("VAR".into(), "value".into());
+        state.deps.insert("tools".into(), vec![tool.clone()]);
+        for attr in ["srcs", "deps", "implementation_deps", "data"] {
+            state.deps.insert(attr.into(), vec![target(attr, &[&format!("pkg/{attr}.txt")], None)]);
+        }
+        state.predeclared.push(Artifact::derived("k8-fastbuild", PathFragment::create("pkg/out.txt"), label));
+        let st = Arc::new(state);
+        let expr = "$(VAR) $(location :tool) $(location :extra) $(location :srcs) $(location :deps) $(location :implementation_deps) $(location :data) $(location :out.txt)";
+        let args = vec![Value::None, Value::String("args".into()), Value::String(expr.into()), mk_list(vec![target_value(extra)])];
+        assert_eq!(call(&st, "expand_location_and_make_variables", args).unwrap(), Value::String("value 'pkg/tool with space' pkg/extra pkg/srcs.txt pkg/deps.txt pkg/implementation_deps.txt pkg/data.txt pkg/out.txt".into()));
+        for expr in ["$(UNKNOWN)", "$(location :missing)"] {
+            let args = vec![Value::None, Value::String("args".into()), Value::String(expr.into()), mk_list(vec![])];
+            assert_eq!(call(&st, "expand_location_and_make_variables", args).unwrap(), Value::String(expr.into()));
+        }
+        let errors = st.rule_errors.lock().unwrap();
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|e| e.contains("in args attribute")));
+    }
+
+    #[test]
+    fn declares_constant_metadata_in_requested_root() {
+        let st = test_ctx_state(&Label::parse_canonical("//pkg:rule").unwrap());
+        for root in [ArtifactRoot::Bin, ArtifactRoot::Genfiles] {
+            let value = call(&st, "declare_constant_metadata_file", vec![
+                Value::None,
+                Value::String("metadata.txt".into()),
+                artifact_root_value(st.bin_dir(), root),
+            ]).unwrap();
+            let artifact = artifact_of(&value).unwrap();
+            assert_eq!(artifact.root, root);
+            assert!(artifact.is_constant_metadata);
+            assert_eq!(artifact.root_relative_path.path_string(), "pkg/metadata.txt");
+        }
+        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("x".into()), Value::None]).is_err());
+        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
+        assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
+    }
+
+    #[test]
+    fn constant_metadata_output_requires_a_generating_action() {
+        use zel_packages::rule_class::RuleClass;
+
+        let mut ctx = EvalContext::new(PathFragment::empty(), None);
+        ctx.globals.insert(
+            "declare_metadata".into(),
+            Value::BuiltinFunction("host:builtins.py_builtins.declare_constant_metadata_file".into()),
+        );
+        ctx.eval_str(r#"
+def generated(ctx):
+    out = declare_metadata(ctx = ctx, name = "metadata.txt", root = ctx.bin_dir)
+    ctx.actions.write(out, "build data")
+    return []
+
+def orphan(ctx):
+    declare_metadata(ctx = ctx, name = "metadata.txt", root = ctx.bin_dir)
+    return []
+
+def ordinary_orphan(ctx):
+    ctx.actions.declare_file("ordinary.txt")
+    return []
+"#).unwrap();
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let state = test_ctx_state(&label);
+        let make_rule = |name: &str| {
+            let mut rule = state.rule.clone();
+            rule.extra.rule_class = Some(Arc::new(RuleClass {
+                name: "probe".into(),
+                attrs: BTreeMap::new(),
+                attr_order: vec!["name".into()],
+                implicit: BTreeMap::new(),
+                is_test: false,
+                is_executable: false,
+                open: false,
+                implicit_outputs: Vec::new(),
+                outputs_fn: None,
+                is_starlark: true,
+                build_setting: false,
+                build_setting_is_flag: false,
+                starlark: Some(Arc::new(StarlarkRuleSpec {
+                    implementation: ctx.globals.get(name).unwrap().clone(),
+                    kwargs: BTreeMap::new(),
+                    defined_in: "//:defs.bzl".into(),
+                    definition_digest: String::new(),
+                    definition_stack: Vec::new(),
+                    initializers: Vec::new(),
+                    build_setting_flag: false,
+                })),
+            }));
+            rule
+        };
+        let analyze = |name| analyze_starlark_rule(&make_rule(name), &state.cfg, state.inputs.clone());
+        let result = analyze("generated").unwrap();
+        assert_eq!(result.typed_actions.len(), 1);
+        assert!(result.typed_actions[0].outputs[0].is_constant_metadata);
+        for (name, filename) in [("orphan", "pkg/metadata.txt"), ("ordinary_orphan", "pkg/ordinary.txt")] {
+            let error = analyze(name).unwrap_err();
+            assert!(error.contains("have no generating action") && error.contains(filename), "{error}");
+        }
+    }
 }
