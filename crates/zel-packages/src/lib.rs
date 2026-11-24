@@ -54,6 +54,10 @@ pub struct RuleExtra {
     /// Explicitly-set, type-converted attribute values (defaults are *not* stored; see
     /// [`RuleInstance::attr_or_default`]).
     pub attr_values: BTreeMap<String, AttrValue>,
+    /// Implicit output labels, keyed by their Starlark output name, expanded during loading.
+    pub implicit_outputs: BTreeMap<String, Vec<Label>>,
+    /// Precomputed values indexed by the input attribute values used for each computation.
+    pub computed_defaults: BTreeMap<String, Vec<(Vec<(String, AttrValue)>, AttrValue)>>,
     /// `/path/BUILD:line:col` of the call that created the rule.
     pub location: Option<String>,
     /// `generator_name` (the enclosing macro's `name`), if created by a macro.
@@ -136,6 +140,15 @@ impl RuleInstance {
             for l in v.labels() {
                 if !out.contains(&l) {
                     out.push(l);
+                }
+            }
+        }
+        for values in self.extra.computed_defaults.values() {
+            for (_, value) in values {
+                for label in value.labels() {
+                    if !out.contains(&label) {
+                        out.push(label);
+                    }
                 }
             }
         }

@@ -2214,6 +2214,69 @@ impl PackageLoader {
             pkg_default_attrs.push("package_metadata".into());
         }
 
+        // Evaluate each possible configurable input during loading. Analysis selects from these
+        // results, while query sees dependencies from every possible result.
+        let mut computed_defaults = BTreeMap::new();
+        for (attr_name, attr) in &rc.attrs {
+            let Some(Value::UserFunction(def)) = &attr.computed_default else { continue };
+            if values.contains_key(attr_name) {
+                continue;
+            }
+            let mut combinations: Vec<Vec<(String, AttrValue)>> = vec![Vec::new()];
+            for param in &def.params {
+                if param.is_args || param.is_kwargs {
+                    return Err(herr(ctx, format!("invalid parameter '{}' in computed default", param.name)));
+                }
+                let param_value = if param.name == "name" {
+                    AttrValue::Str(name.clone())
+                } else {
+                    let Some(dep) = rc.attr(&param.name).filter(|_| !param.name.starts_with('_')) else {
+                        return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such attribute {} in rule", label.canonical_form(), param.name)));
+                    };
+                    values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
+                };
+                let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
+                let choices = crate::attr::possible_values(&param_value, ty).map_err(|e| herr(ctx, e))?;
+                if combinations.len().saturating_mul(choices.len()) > 64 {
+                    return Err(herr(ctx, format!("computed default of attribute '{attr_name}' exceeds the maximum of 64 combinations")));
+                }
+                let mut next = Vec::new();
+                for combination in &combinations {
+                    for choice in &choices {
+                        let mut combination = combination.clone();
+                        combination.push((param.name.clone(), choice.clone()));
+                        next.push(combination);
+                    }
+                }
+                combinations = next;
+            }
+            let mut results = Vec::new();
+            for combination in combinations {
+                let args = combination.iter().map(|(name, value)| (name.clone(), value.to_starlark_value())).collect();
+                drop(s);
+                let result = ctx.call_value(attr.computed_default.clone().unwrap(), Vec::new(), args)
+                    .map_err(|e| herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': {}", label.canonical_form(), e.0)))?;
+                s = st.lock().unwrap();
+                let converted = if matches!(result, Value::None) {
+                    attr.default_value()
+                } else {
+                    match (&attr.ty, &result) {
+                        (AttrType::Label, Value::Label(_)) => {}
+                        (AttrType::LabelList, Value::List(_) | Value::Tuple(_)) => {
+                            let items = zel_starlark::eval::builtins::value_to_sequence(&result).map_err(|e| herr(ctx, e.to_string()))?;
+                            if items.iter().any(|v| !matches!(v, Value::Label(_))) {
+                                return Err(herr(ctx, format!("computed default of attribute '{attr_name}' expected a list of labels")));
+                            }
+                        }
+                        _ => return Err(herr(ctx, format!("computed default of attribute '{attr_name}' returned {}, expected {}", result.type_name(), attr.ty.name()))),
+                    }
+                    convert_plain(&result, attr.ty, attr_name, &cctx).map_err(|e| herr(ctx, e))?
+                };
+                results.push((combination, converted));
+            }
+            computed_defaults.insert(attr_name.clone(), results);
+        }
+
         // Non-fatal validations.
         let mut soft_errors: Vec<String> = Vec::new();
         if rc.attr("size").is_some() {
@@ -2271,29 +2334,27 @@ impl PackageLoader {
         // rule-class attribute declaration order (`Rule.java`, `ImplicitOutputsFunction.java`).
         let mut out_labels: Vec<Label> = Vec::new();
         let implicit_templates: Vec<(String, String)> = if let Some(cb) = &rc.outputs_fn {
-            let mut attr_fields: BTreeMap<String, Value> = BTreeMap::new();
-            attr_fields.insert("name".to_string(), Value::String(name.clone()));
-            for an in &rc.attr_order {
-                if an == "name" {
-                    continue;
-                }
-                let Some(attr_def) = rc.attr_or_implicit(an) else {
-                    continue;
+            let Value::UserFunction(def) = cb else {
+                return Err(herr(ctx, "invalid implicit outputs function"));
+            };
+            let mut args = BTreeMap::new();
+            for param in &def.params {
+                let an = &param.name;
+                let val = if an == "name" {
+                    AttrValue::Str(name.clone())
+                } else {
+                    let Some(attr_def) = rc.attr_or_implicit(an) else {
+                        return Err(herr(ctx, format!("Attribute '{an}' either doesn't exist or uses a select()")));
+                    };
+                    if matches!(values.get(an), Some(AttrValue::Select(_))) {
+                        return Err(herr(ctx, format!("Attribute '{an}' either doesn't exist or uses a select()")));
+                    }
+                    values.get(an).cloned().unwrap_or_else(|| attr_def.default_value())
                 };
-                // `AttributeMap.isConfigurable`: an attribute is configurable on an instance
-                // only when its stored value is a `select()` (`SelectorList`).
-                if !matches!(values.get(an), Some(AttrValue::Select(_))) {
-                    let val = values
-                        .get(an)
-                        .cloned()
-                        .unwrap_or_else(|| attr_def.default_value());
-                    let pub_name = an.replace(['$', ':'], "_");
-                    attr_fields.insert(pub_name, val.to_value());
-                }
+                args.insert(an.clone(), val.to_starlark_value());
             }
-            let attrs_struct = Value::Struct(Arc::new(StructValue::new(attr_fields)));
             drop(s);
-            let res = ctx.call_value(cb.clone(), vec![attrs_struct], BTreeMap::new())?;
+            let res = ctx.call_value(cb.clone(), vec![], args)?;
             s = st.lock().unwrap();
             let Value::Dict(d) = res else {
                 return Err(herr(
@@ -2321,24 +2382,28 @@ impl PackageLoader {
             rc.implicit_outputs.clone()
         };
         let mut seen_implicit: BTreeSet<String> = BTreeSet::new();
+        let mut implicit_outputs = BTreeMap::new();
         for (okey, tmpl) in &implicit_templates {
             let expanded = expand_implicit_outputs(tmpl, &name, &values, rc)
                 .map_err(|e| herr(ctx, format!("For attribute '{okey}' in outputs: {e}")))?;
-            if rc.outputs_fn.is_some() && expanded.len() != 1 {
+            if rc.is_starlark && expanded.len() != 1 {
                 return Err(herr(
                     ctx,
                     format!("For attribute '{okey}' in outputs: Invalid placeholder(s) in template"),
                 ));
             }
+            let mut labels = Vec::new();
             for text in expanded {
                 if text == "." {
                     return Err(herr(ctx, "output file name can't be equal '.'"));
                 }
-                if seen_implicit.insert(text.clone()) {
-                    let l = Label::create(id.clone(), &text).map_err(|e| herr(ctx, e.to_string()))?;
-                    out_labels.push(l);
+                let l = Label::create(id.clone(), &text).map_err(|e| herr(ctx, e.to_string()))?;
+                if seen_implicit.insert(text) {
+                    out_labels.push(l.clone());
                 }
+                labels.push(l);
             }
+            implicit_outputs.insert(okey.clone(), labels);
         }
         for an in &rc.attr_order {
             match values.get(an) {
@@ -2438,7 +2503,9 @@ impl PackageLoader {
             }
         }
         // Same file as input and output.
-        for v in values.values() {
+        for v in values.values().chain(
+            computed_defaults.values().flat_map(|cases| cases.iter().map(|(_, value)| value)),
+        ) {
             for l in v.labels() {
                 if l.package_identifier() == &id && seen_outs.contains_key(l.name()) {
                     return Err(herr(
@@ -2593,6 +2660,8 @@ impl PackageLoader {
             extra: RuleExtra {
                 rule_class: Some(Arc::clone(rc)),
                 attr_values: values,
+                implicit_outputs,
+                computed_defaults,
                 location: Some(rule_loc.clone()),
                 generator_name: generator_name.clone(),
                 generator_function,
@@ -2758,6 +2827,11 @@ impl PackageLoader {
                 ctx,
                 format!("{fname}() got unexpected positional argument"),
             ));
+        }
+        if !matches!(kind, "label" | "label_list")
+            && matches!(kw.get("default").or_else(|| pos.first()), Some(Value::UserFunction(_)))
+        {
+            return Err(herr(ctx, format!("function defaults are not allowed for attr.{kind}")));
         }
         for bkey in ["mandatory", "allow_empty", "executable", "skip_validations"] {
             if let Some(v) = kw.get(bkey) {
@@ -3933,6 +4007,14 @@ impl PackageLoader {
                     }
                 }
                 let parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if matches!(parsed.computed_default, Some(Value::UserFunction(_))) {
+                    if !matches!(parsed.ty, AttrType::Label | AttrType::LabelList) {
+                        return Err(herr(ctx, format!("function defaults are not allowed for attribute type '{}'", parsed.ty.name())));
+                    }
+                    if !k.starts_with('_') {
+                        return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
+                    }
+                }
                 if let Some(pos) = attrs.iter().position(|existing| existing.name == k) {
                     attrs[pos] = parsed;
                 } else {
@@ -4783,6 +4865,13 @@ impl PackageLoader {
                     }
                     for l in v.labels() {
                         refs.push((l, rloc.clone()));
+                    }
+                }
+                for cases in r.extra.computed_defaults.values() {
+                    for (_, value) in cases {
+                        for label in value.labels() {
+                            refs.push((label, rloc.clone()));
+                        }
                     }
                 }
             }
