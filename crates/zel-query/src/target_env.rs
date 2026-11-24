@@ -288,7 +288,7 @@ fn disc_for(_name: &str, ty: AttrType) -> i32 {
 
 fn type_of_value(v: &AttrValue) -> AttrType {
     match v {
-        AttrValue::Int(_) => AttrType::Int,
+        AttrValue::Int(_) | AttrValue::BigInt(_) => AttrType::Int,
         AttrValue::Str(_) => AttrType::String,
         AttrValue::Bool(_) => AttrType::Bool,
         AttrValue::Tristate(_) => AttrType::Tristate,
@@ -542,6 +542,7 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
     }
     Some(match v {
         AttrValue::Int(i) => i.to_string(),
+        AttrValue::BigInt(i) => i.to_string(),
         AttrValue::Str(s) => s.clone(),
         AttrValue::Bool(b) => if *b { "1" } else { "0" }.to_string(),
         AttrValue::Tristate(t) => match *t {
