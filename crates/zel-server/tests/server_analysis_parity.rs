@@ -112,6 +112,10 @@ nested = rule(implementation = _impl, attrs = {
     "x": attr.string(default = select({"//:on": "nested", "//conditions:default": "other"})),
     "expected": attr.string(),
 })
+nested_none = rule(implementation = _impl, attrs = {
+    "x": attr.string(default = select({"//:on": None, "//conditions:default": "other"}) + "-default"),
+    "expected": attr.string(),
+})
 required = rule(implementation = _impl, attrs = {
     "x": attr.string(mandatory = True),
     "expected": attr.string(),
@@ -128,7 +132,7 @@ computed = rule(implementation = _computed_impl, attrs = {
 "#,
     );
     w.write("BUILD", r#"
-load(":defs.bzl", "r", "nested", "required", "computed")
+load(":defs.bzl", "r", "nested", "nested_none", "required", "computed")
 config_setting(name = "on", values = {"define": "a=b"})
 config_setting(name = "refined", define_values = {"a": "b", "c": "d"})
 r(name = "unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "fallback")
@@ -136,6 +140,9 @@ r(name = "concat_unset", x = select({"//conditions:default": "wrong", ":on": Non
 nested(name = "nested_default", expected = "nested")
 nested(name = "nested_unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "nested")
 nested(name = "nested_concat_unset", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "nested-suffix")
+nested_none(name = "nested_default_none", expected = "-default")
+nested_none(name = "nested_unset_none", x = select({":on": None, "//conditions:default": "wrong"}), expected = "-default")
+nested_none(name = "nested_concat_none", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "-default-suffix")
 filegroup(name = "a")
 filegroup(name = "other")
 # Bazel 9.3.2 precomputes this unset input as "" but resolves it to "a",
@@ -160,6 +167,9 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
         ("//:nested_default", vec!["--define=a=b"]),
         ("//:nested_unset", vec!["--define=a=b"]),
         ("//:nested_concat_unset", vec!["--define=a=b"]),
+        ("//:nested_default_none", vec!["--define=a=b"]),
+        ("//:nested_unset_none", vec!["--define=a=b"]),
+        ("//:nested_concat_none", vec!["--define=a=b"]),
         ("//:input_unset", vec!["--define=a=b"]),
         ("//:input_concat_unset", vec!["--define=a=b"]),
         ("//:refine", vec!["--define=a=b", "--define=c=d"]),
