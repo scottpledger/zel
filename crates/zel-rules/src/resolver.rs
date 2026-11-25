@@ -1670,7 +1670,7 @@ impl TargetResolver {
         &self,
         group: &Label,
     ) -> Result<zel_packages::pkg_spec::PackageGroupContents, String> {
-        zel_packages::pkg_spec::resolve_package_group(group, |label: &Label| {
+        zel_packages::pkg_spec::resolve_package_group(group, &mut |label: &Label| {
             let package = self.package(label.package_identifier())?;
             let Some(Target::PackageGroup { packages, .. }) = package.targets.get(label.name())
             else {
