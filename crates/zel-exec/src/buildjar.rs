@@ -2789,7 +2789,9 @@ mod tests {
         assert!(!bad_res.is_ok(), "expected strict deps failure");
         assert!(
             bad_res.output.contains("[error] [strict]")
-                && bad_res.output.contains("add_dep //ind:base //app:bad"),
+                && bad_res
+                    .output
+                    .contains("buildozer 'add deps //ind:base' //app:bad"),
             "{}",
             bad_res.output
         );
@@ -2834,7 +2836,10 @@ mod tests {
         let warn_res = run_bazel_java_builder("javac", &warn_req).unwrap();
         assert!(warn_res.is_ok(), "{}", warn_res.output);
         assert!(
-            warn_res.output.contains("[warning] [strict]"),
+            warn_res.output.contains("[warning] [strict]")
+                && warn_res
+                    .output
+                    .contains("buildozer 'add deps //ind:base' //app:bad"),
             "{}",
             warn_res.output
         );
