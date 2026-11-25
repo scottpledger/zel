@@ -979,7 +979,7 @@ impl RepositoryCache {
         if !canonical_id.is_empty() && !self.id_file(c, canonical_id).exists() {
             return Ok(None);
         }
-        fs::File::open(&f)
+        open_for_mtime(&f)
             .and_then(|file| {
                 file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
             })
@@ -1002,6 +1002,20 @@ impl RepositoryCache {
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 fn next_counter() -> u64 {
@@ -2522,13 +2536,20 @@ mod tests {
         cache.put(&c, b"x", "id").unwrap();
         let entry = cache.entry_file(&c);
         let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(60);
-        fs::File::open(&entry)
+        open_for_mtime(&entry)
             .unwrap()
             .set_times(fs::FileTimes::new().set_modified(old))
             .unwrap();
         assert!(cache.get(&c, "missing").unwrap().is_none());
         assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), old);
         assert!(cache.get(&c, "id").unwrap().is_some());
+        assert!(fs::metadata(&entry).unwrap().modified().unwrap() > old);
+        assert_eq!(fs::read(&entry).unwrap(), b"x");
+        open_for_mtime(&entry)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert!(cache.get(&c, "").unwrap().is_some());
         assert!(fs::metadata(&entry).unwrap().modified().unwrap() > old);
         let marker = cache.id_file(&c, "other");
         fs::create_dir(&marker).unwrap();
