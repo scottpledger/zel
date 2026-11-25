@@ -4,8 +4,15 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+cli = []
+
+[[bin]]
+name = "zel-starlark"
+path = "src/bin/zel-starlark.rs"
+required-features = ["cli"]
+
 [dependencies]
 zel-cmdline = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
-
