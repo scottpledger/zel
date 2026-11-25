@@ -2769,6 +2769,7 @@ mod tests {
     #[test]
     fn gnu_tar_pax_sparse_roundtrip() {
         use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::MetadataExt;
         let Some(tar) = ["gtar", "tar"].into_iter().find(|bin| {
             Command::new(bin).arg("--version").output().is_ok_and(|o| {
                 o.status.success() && String::from_utf8_lossy(&o.stdout).contains("GNU tar")
@@ -2785,6 +2786,17 @@ mod tests {
         file.seek(SeekFrom::Start(8388607)).unwrap();
         file.write_all(&[0]).unwrap();
         drop(file);
+        let metadata = fs::metadata(&payload).unwrap();
+        let allocated = metadata.blocks() * 512;
+        if allocated >= metadata.len() {
+            eprintln!(
+                "SKIP gnu_tar_pax_sparse_roundtrip: filesystem reports no sparse holes \
+                 ({} allocated bytes for {} bytes); GNU tar requires a sparse stat result",
+                allocated,
+                metadata.len()
+            );
+            return;
+        }
         for version in ["0.0", "0.1", "1.0"] {
             let archive = d.join(format!("{version}.tar"));
             let status = Command::new(tar)
@@ -2797,10 +2809,14 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
-            assert!(fs::read(&archive)
-                .unwrap()
-                .windows(11)
-                .any(|s| s == b"GNU.sparse."));
+            assert!(
+                fs::read(&archive)
+                    .unwrap()
+                    .windows(11)
+                    .any(|s| s == b"GNU.sparse."),
+                "{tar} sparse {version}: {allocated} allocated bytes for {} bytes",
+                metadata.len()
+            );
             let out = d.join(format!("out-{version}"));
             extract(&archive, &out, &ExtractOptions::default()).unwrap();
             assert_eq!(
