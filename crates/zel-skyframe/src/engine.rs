@@ -267,6 +267,15 @@ pub struct EvaluationStats {
     pub function_calls: usize,
     /// Rebuilt nodes whose new value equalled the old one (change pruning).
     pub pruned: Vec<SkyKey>,
+    /// Rebuilt nodes whose value changed, with the dependencies that changed since their
+    /// previous evaluation.
+    pub changed: Vec<EvaluationChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationChange {
+    pub key: SkyKey,
+    pub changed_deps: Vec<SkyKey>,
 }
 
 #[derive(Debug)]
@@ -1284,6 +1293,24 @@ impl InMemoryMemoizingEvaluator {
             .map(|n| n.deps.iter().flatten().cloned().collect())
             .unwrap_or_default();
         let new_deps: HashSet<SkyKey> = groups.iter().flatten().cloned().collect();
+        let last_evaluated = core
+            .graph
+            .nodes
+            .get(key)
+            .map(|n| n.last_evaluated)
+            .unwrap_or(0);
+        let mut changed_deps: Vec<SkyKey> = new_deps
+            .iter()
+            .filter(|dep| {
+                core.graph
+                    .nodes
+                    .get(*dep)
+                    .map(|node| node.last_changed > last_evaluated)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        changed_deps.sort();
         for d in old_deps.difference(&new_deps) {
             if let Some(dn) = core.graph.nodes.get_mut(d) {
                 dn.rdeps.remove(key);
@@ -1305,6 +1332,10 @@ impl InMemoryMemoizingEvaluator {
             .unwrap_or(false);
         if !unchanged {
             node.last_changed = version;
+            core.run.stats.changed.push(EvaluationChange {
+                key: key.clone(),
+                changed_deps,
+            });
         } else {
             core.run.stats.pruned.push(key.clone());
         }
