@@ -668,10 +668,25 @@ fn apply_to_file(
 
 /// Applies `patch_file` under `out_dir` with `strip` leading path components removed.
 pub fn apply(patch_file: &Path, strip: i64, out_dir: &Path) -> Result<(), PatchError> {
-    apply_inner(patch_file, strip, out_dir).map_err(|m| match m.strip_prefix(IO_MARK) {
+    apply_inner(patch_file, strip, out_dir).map_err(patch_error)
+}
+
+fn patch_error(m: String) -> PatchError {
+    match m.strip_prefix(IO_MARK) {
         Some(io) => PatchError::Io(io.to_string()),
         None => PatchError::Failed(m),
-    })
+    }
+}
+
+/// Applies only the MODULE.bazel hunks, without requiring the source archive's other files.
+pub(crate) fn apply_module(patch: &[u8], strip: i64, module: &str) -> Result<String, PatchError> {
+    let mut lines = split_lines(module.as_bytes());
+    apply_lines(split_lines(patch), strip, Path::new(""), Some(&mut lines)).map_err(patch_error)?;
+    let bytes: Vec<u8> = lines
+        .iter()
+        .flat_map(|l| l.chars().map(|c| c as u32 as u8).chain([b'\n']))
+        .collect();
+    String::from_utf8(bytes).map_err(|e| PatchError::Failed(e.to_string()))
 }
 
 /// Why [`apply`] failed.
@@ -695,6 +710,23 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
     if !patch_file.exists() {
         return Err(format!("Cannot find patch file: {}", patch_file.display()));
     }
+    apply_lines(read_lines(patch_file)?, strip, out_dir, None)
+}
+
+fn apply_lines(
+    lines: Vec<String>,
+    strip: i64,
+    out_dir: &Path,
+    mut module: Option<&mut Vec<String>>,
+) -> R<()> {
+    let module_only = module.is_some();
+    let file_path = |p: &str, loc| {
+        if module_only {
+            Ok(normalize(Path::new(""), p))
+        } else {
+            get_file_path(p, out_dir, loc)
+        }
+    };
     let mut is_git = false;
     let mut has_from = false;
     let mut has_to = false;
@@ -709,7 +741,6 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
     let mut nc = 0usize;
     let mut perm: i32 = -1;
 
-    let lines = read_lines(patch_file)?;
     for i in 0..=lines.len() {
         let line: &str = if i < lines.len() { &lines[i] } else { "$" };
         let ty = line_type(line, reading, is_git);
@@ -733,67 +764,91 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                         }
                     }
                 }
-                if renaming {
-                    let mut oe = String::new();
-                    let mut ne = String::new();
-                    match &old_file {
-                        None => oe = ", old file name is not specified".into(),
-                        Some(f) if !f.exists() => {
-                            oe = format!(
+                if let Some(module) = module.as_deref_mut() {
+                    let target = Some(Path::new("MODULE.bazel"));
+                    if renaming && (old_file.as_deref() == target || new_file.as_deref() == target)
+                    {
+                        return Err("Renaming MODULE.bazel while applying patches to it as a single file is not supported.".into());
+                    }
+                    if strip == 0
+                        && old_str.as_deref() == Some("a/MODULE.bazel")
+                        && new_str.as_deref() == Some("b/MODULE.bazel")
+                    {
+                        return Err(format!("error at line {start}: the patch file contains a/b prefixes, did you forget to set patch_strip = 1?"));
+                    }
+                    if old_file.as_deref() == target && new_file.as_deref() == target {
+                        let deltas = parse_unified(&content);
+                        let mut order: Vec<_> = deltas.iter().collect();
+                        order.sort_by_key(|d| d.pos);
+                        for d in order.into_iter().rev() {
+                            apply_delta(module, d, 2).map_err(|e| {
+                                format!("in patch applied to MODULE.bazel: {e}, error applying change near line {}", d.pos + 1)
+                            })?;
+                        }
+                    }
+                } else {
+                    if renaming {
+                        let mut oe = String::new();
+                        let mut ne = String::new();
+                        match &old_file {
+                            None => oe = ", old file name is not specified".into(),
+                            Some(f) if !f.exists() => {
+                                oe = format!(
+                                    ", old file name ({}) doesn't exist",
+                                    old_str.clone().unwrap_or_default()
+                                )
+                            }
+                            _ => {}
+                        }
+                        match &new_file {
+                            None => ne = ", new file name is not specified".into(),
+                            Some(f) if f.exists() => {
+                                ne = format!(
+                                    ", new file name ({}) already exists",
+                                    new_str.clone().unwrap_or_default()
+                                )
+                            }
+                            _ => {}
+                        }
+                        if !oe.is_empty() || !ne.is_empty() {
+                            return Err(format!("Cannot rename file (near line {start}){oe}{ne}."));
+                        }
+                    }
+                    let deltas = parse_unified(&content);
+                    // checkFilesStatusForPatching
+                    if old_file.is_none() && new_file.is_none() {
+                        return Err(format!("Wrong patch format near line {start}, neither new file or old file are specified."));
+                    }
+                    let is_add = deltas.len() == 1 && deltas[0].source.is_empty();
+                    let oex = old_file.as_ref().map(|f| f.exists()).unwrap_or(false);
+                    let nex = new_file.as_ref().map(|f| f.exists()).unwrap_or(false);
+                    if !is_add && !oex && !nex {
+                        let oe = match &old_file {
+                            None => ", old file name is not specified".to_string(),
+                            Some(_) => format!(
                                 ", old file name ({}) doesn't exist",
                                 old_str.clone().unwrap_or_default()
-                            )
-                        }
-                        _ => {}
-                    }
-                    match &new_file {
-                        None => ne = ", new file name is not specified".into(),
-                        Some(f) if f.exists() => {
-                            ne = format!(
-                                ", new file name ({}) already exists",
+                            ),
+                        };
+                        let ne = match &new_file {
+                            None => ", new file name is not specified".to_string(),
+                            Some(_) => format!(
+                                ", new file name ({}) doesn't exist",
                                 new_str.clone().unwrap_or_default()
-                            )
-                        }
-                        _ => {}
+                            ),
+                        };
+                        return Err(format!(
+                            "Cannot find file to patch (near line {start}){oe}{ne}."
+                        ));
                     }
-                    if !oe.is_empty() || !ne.is_empty() {
-                        return Err(format!("Cannot rename file (near line {start}){oe}{ne}."));
-                    }
+                    apply_to_file(
+                        &deltas,
+                        old_file.as_deref(),
+                        new_file.as_deref(),
+                        renaming,
+                        perm,
+                    )?;
                 }
-                let deltas = parse_unified(&content);
-                // checkFilesStatusForPatching
-                if old_file.is_none() && new_file.is_none() {
-                    return Err(format!("Wrong patch format near line {start}, neither new file or old file are specified."));
-                }
-                let is_add = deltas.len() == 1 && deltas[0].source.is_empty();
-                let oex = old_file.as_ref().map(|f| f.exists()).unwrap_or(false);
-                let nex = new_file.as_ref().map(|f| f.exists()).unwrap_or(false);
-                if !is_add && !oex && !nex {
-                    let oe = match &old_file {
-                        None => ", old file name is not specified".to_string(),
-                        Some(_) => format!(
-                            ", old file name ({}) doesn't exist",
-                            old_str.clone().unwrap_or_default()
-                        ),
-                    };
-                    let ne = match &new_file {
-                        None => ", new file name is not specified".to_string(),
-                        Some(_) => format!(
-                            ", new file name ({}) doesn't exist",
-                            new_str.clone().unwrap_or_default()
-                        ),
-                    };
-                    return Err(format!(
-                        "Cannot find file to patch (near line {start}){oe}{ne}."
-                    ));
-                }
-                apply_to_file(
-                    &deltas,
-                    old_file.as_deref(),
-                    new_file.as_deref(),
-                    renaming,
-                    perm,
-                )?;
             }
             content.clear();
             header = None;
@@ -811,12 +866,12 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                 if args.len() >= 4 {
                     let o = strip_path(args[2], strip).to_string();
                     if !o.is_empty() {
-                        old_file = Some(get_file_path(&o, out_dir, i + 1)?);
+                        old_file = Some(file_path(&o, i + 1)?);
                     }
                     old_str = Some(o);
                     let n = strip_path(args[3], strip).to_string();
                     if !n.is_empty() {
-                        new_file = Some(get_file_path(&n, out_dir, i + 1)?);
+                        new_file = Some(file_path(&n, i + 1)?);
                     }
                     new_str = Some(n);
                 }
@@ -829,7 +884,7 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                 content.push(line.to_string());
                 let p = extract_path(line, strip, i + 1)?;
                 old_file = match &p {
-                    Some(p) => Some(get_file_path(p, out_dir, i + 1)?),
+                    Some(p) => Some(file_path(p, i + 1)?),
                     None => None,
                 };
                 old_str = p;
@@ -838,7 +893,7 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                 content.push(line.to_string());
                 let p = extract_path(line, strip, i + 1)?;
                 new_file = match &p {
-                    Some(p) => Some(get_file_path(p, out_dir, i + 1)?),
+                    Some(p) => Some(file_path(p, i + 1)?),
                     None => None,
                 };
                 new_str = p;
@@ -918,7 +973,7 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                             line
                         ));
                     }
-                    old_file = Some(get_file_path(&s, out_dir, i + 1)?);
+                    old_file = Some(file_path(&s, i + 1)?);
                     old_str = Some(s);
                 }
             }
@@ -933,7 +988,7 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
                             line
                         ));
                     }
-                    new_file = Some(get_file_path(&s, out_dir, i + 1)?);
+                    new_file = Some(file_path(&s, i + 1)?);
                     new_str = Some(s);
                 }
             }
@@ -946,6 +1001,31 @@ fn apply_inner(patch_file: &Path, strip: i64, out_dir: &Path) -> R<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn module_patch_filters_files_and_preserves_utf8() {
+        let patch = "--- a/other.txt\n+++ b/other.txt\n@@ -1 +1 @@\n-old\n+new\n--- a/./MODULE.bazel\n+++ b/./MODULE.bazel\n@@ -1 +1 @@\n-old\n+module(name='m') # \u{e9}\n";
+        assert_eq!(
+            apply_module(patch.as_bytes(), 1, "old\r\n").unwrap(),
+            "module(name='m') # \u{e9}\n"
+        );
+        assert!(apply_module(
+            b"--- a/MODULE.bazel\n+++ b/MODULE.bazel\n@@ -1 +1 @@\n-old\n+new\n",
+            0,
+            "old\n"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("did you forget to set patch_strip = 1?"));
+        assert!(apply_module(
+            b"diff --git a/MODULE.bazel b/other\nsimilarity index 100%\nrename from MODULE.bazel\nrename to other\n",
+            1,
+            "old\n"
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("Renaming MODULE.bazel"));
+    }
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("zel-patch-{}-{name}", std::process::id()));

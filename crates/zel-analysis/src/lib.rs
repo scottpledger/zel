@@ -61,6 +61,8 @@ pub struct BuildConfigurationKey {
     pub user_defines: BTreeMap<String, String>,
     /// Starlark build-setting values (`--//pkg:flag=v`), keyed by canonical label string.
     pub flag_values: BTreeMap<String, String>,
+    /// Exact elements of list-valued Starlark settings in `flag_values`.
+    pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
@@ -152,14 +154,8 @@ impl Default for BuildConfigurationKey {
 
 impl BuildConfigurationKey {
     fn platform_in_output_dir(&self) -> bool {
-        self.native
-            .get("experimental_platform_in_output_dir")
-            .map(|setting| {
-                !matches!(
-                    setting.value.display().to_ascii_uppercase().as_str(),
-                    "NO" | "FALSE" | "0"
-                )
-            })
+        self.option_str("experimental_platform_in_output_dir")
+            .map(|setting| !matches!(setting.to_ascii_uppercase().as_str(), "NO" | "FALSE" | "0"))
             .unwrap_or(true)
     }
 
@@ -174,6 +170,7 @@ impl BuildConfigurationKey {
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
+            flag_list_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
@@ -299,6 +296,48 @@ impl BuildConfigurationKey {
             Some("false" | "0" | "no" | "f" | "n") => false,
             _ => default,
         }
+    }
+
+    pub fn has_separate_genfiles_directory(&self) -> bool {
+        !self.bool_option("incompatible_merge_genfiles_directory", true)
+    }
+
+    pub fn genfiles_root(&self) -> ArtifactRoot {
+        if self.has_separate_genfiles_directory() {
+            ArtifactRoot::SeparateGenfiles
+        } else {
+            ArtifactRoot::Genfiles
+        }
+    }
+
+    /// The last registered short name for the target platform, if any.
+    pub fn platform_cpu_name_override(&self, platform: &Label) -> Option<String> {
+        let name = "experimental_override_platform_cpu_name";
+        let entries: Vec<String> = if self.has_options_override(name) {
+            self.options
+                .get(name)
+                .map(|s| {
+                    s.split(build_options::MULTI_OPT_SEP)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            match self.native.get(name).map(|n| &n.value) {
+                Some(build_options::ConfigValue::List(entries)) => entries.clone(),
+                _ => Vec::new(),
+            }
+        };
+        entries
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.split_once('='))
+            .find_map(|(key, value)| {
+                Label::parse_canonical(key)
+                    .ok()
+                    .filter(|label| label == platform)
+                    .map(|_| value.to_string())
+            })
     }
 
     /// The configuration's action environment (`BuildConfigurationValue.getActionEnvironment`):
@@ -435,6 +474,7 @@ impl BuildConfigurationKey {
         }
         if exclude_starlark_flags {
             out.flag_values.clear();
+            out.flag_list_values.clear();
             out.flag_types.clear();
         }
         let overridden_non_preserved: Vec<String> = out
@@ -619,13 +659,19 @@ impl BuildConfigurationKey {
             return "fastbuild-noconfig".to_string();
         }
         let mode_setting = self
-            .native
-            .get("experimental_platform_in_output_dir")
-            .map(|n| n.value.display().to_ascii_uppercase())
+            .option_str("experimental_platform_in_output_dir")
+            .map(|value| value.to_ascii_uppercase())
             .unwrap_or_else(|| "AUTO".to_string());
         // The exec configuration of a non-default execution platform is named after that platform
         // when `--experimental_platform_in_output_dir` is `auto` or `yes`.
         // When `yes`, target configurations also use the platform short name when `--platforms` is set.
+        let override_name = self
+            .platforms
+            .first()
+            .cloned()
+            .or_else(|| self.option_str("host_platform"))
+            .and_then(|p| Label::parse_canonical(&p).ok())
+            .and_then(|p| self.platform_cpu_name_override(&p));
         let cpu_part = if self.is_exec && self.platform_in_output_dir() {
             self.platforms
                 .first()
@@ -635,13 +681,21 @@ impl BuildConfigurationKey {
                         "@@platforms//host:host" | "@platforms//host:host"
                     )
                 })
-                .map(|p| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
+                .map(|p| {
+                    override_name
+                        .clone()
+                        .unwrap_or_else(|| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
+                })
                 .unwrap_or_else(|| self.cpu.clone())
         } else if !self.is_exec && matches!(mode_setting.as_str(), "YES" | "TRUE" | "1") {
             self.platforms
                 .first()
-                .map(|p| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
-                .unwrap_or_else(|| self.cpu.clone())
+                .map(|p| {
+                    override_name
+                        .clone()
+                        .unwrap_or_else(|| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
+                })
+                .unwrap_or_else(|| override_name.clone().unwrap_or_else(|| self.cpu.clone()))
         } else {
             self.cpu.clone()
         };
@@ -829,9 +883,14 @@ impl BuildConfigurationKey {
                 .strip_prefix("@@")
                 .filter(|r| r.starts_with("//"))
                 .unwrap_or(k);
-            let rendered = match self.flag_types.get(k) {
-                Some(ty) => starlark_rule::render_flag_value(ty, v),
-                None => v.clone(),
+            let rendered = if let Some(items) = self.flag_list_values.get(k) {
+                o.starlark_lists.insert(label.to_string(), items.clone());
+                format!("[{}]", items.join(", "))
+            } else {
+                match self.flag_types.get(k) {
+                    Some(ty) => starlark_rule::render_flag_value(ty, v),
+                    None => v.clone(),
+                }
             };
             o.starlark.insert(label.to_string(), rendered);
         }
@@ -1109,6 +1168,20 @@ impl Artifact {
         }
     }
 
+    pub fn output_dir_for_repo(
+        config_mnemonic: &str,
+        repo: &zel_cmdline::RepositoryName,
+        sibling_repository_layout: bool,
+        root: ArtifactRoot,
+    ) -> String {
+        let mut dir = Self::bin_dir_for_repo(config_mnemonic, repo, sibling_repository_layout);
+        if root == ArtifactRoot::SeparateGenfiles {
+            dir.truncate(dir.len() - "bin".len());
+            dir.push_str("genfiles");
+        }
+        dir
+    }
+
     /// Derived files of targets in external repositories live below `external/<repo>/` (their
     /// root-relative path carries the prefix; `short_path` strips it again) unless
     /// `--experimental_sibling_repository_layout` is enabled.
@@ -1189,8 +1262,8 @@ impl Artifact {
         } else {
             Self::external_prefixed(&owner_label, root_relative_path)
         };
-        // `--incompatible_merge_genfiles_directory` (default): genfiles live under `bin`.
-        let bin_dir = Self::bin_dir_for_repo(config_mnemonic, repo, sibling_repository_layout);
+        let bin_dir =
+            Self::output_dir_for_repo(config_mnemonic, repo, sibling_repository_layout, root);
         let exec_path = if root_relative_path.is_empty() {
             PathFragment::create(&bin_dir)
         } else {
@@ -1210,15 +1283,15 @@ impl Artifact {
 
     /// Base name (`foo.txt` of `a/b/foo.txt`).
     pub fn basename(&self) -> &str {
-        self.root_relative_path.base_name()
+        self.exec_path.base_name()
     }
 
     /// File extension without the dot, or `""` (`File.extension`).
     pub fn extension(&self) -> &str {
-        let b = self.basename();
-        match b.rfind('.') {
-            Some(i) => &b[i + 1..],
-            None => "",
+        let path = self.exec_path.path_string();
+        match path.rfind('.') {
+            Some(i) if i > 0 && !path[i + 1..].contains('/') => &path[i + 1..],
+            _ => "",
         }
     }
 
@@ -1226,8 +1299,9 @@ impl Artifact {
     pub fn dirname(&self) -> String {
         let sp = self.exec_path.path_string().to_string();
         match sp.rfind('/') {
+            Some(0) => "/".to_string(),
             Some(i) => sp[..i].to_string(),
-            None => String::new(),
+            None => ".".to_string(),
         }
     }
 
@@ -1356,6 +1430,8 @@ pub enum ArtifactRoot {
     Bin,
     /// Rules with `output_to_genfiles = True` (same directory as `Bin`, genfiles merged).
     Genfiles,
+    /// Genfiles root when `--noincompatible_merge_genfiles_directory` is enabled.
+    SeparateGenfiles,
 }
 
 impl fmt::Display for Artifact {
@@ -2058,6 +2134,8 @@ pub struct ConfiguredTarget {
     pub instrumented_files: Option<InstrumentedFiles>,
     /// Name of the aspect that decorated this configured target (e.g. `//pkg:defs.bzl%asp`).
     pub aspect_name: Option<String>,
+    /// Ordered aspect descriptors already encountered on this dependency edge.
+    pub aspect_path: Vec<(usize, BTreeMap<String, zel_packages::AttrValue>)>,
     /// `AliasProvider`: chain of alias labels from head (outermost alias) to tail (alias
     /// pointing to the real non-alias target). Empty for non-alias targets.
     pub alias_chain: Vec<Label>,
@@ -2091,8 +2169,12 @@ pub struct ConfiguredTarget {
     pub exec_group_platforms: BTreeMap<String, String>,
     /// Resolved default toolchains of this target (`ToolchainContext`), exposed via `ctx.rule.toolchains`.
     pub toolchains: BTreeMap<String, zel_starlark::Value>,
+    /// Resolved implementation targets keyed by toolchain type, for aspect propagation.
+    pub toolchain_targets: BTreeMap<String, std::sync::Arc<ConfiguredTarget>>,
     /// Resolved named `exec_group` toolchains of this target, exposed via `ctx.rule.exec_groups`.
     pub exec_group_toolchains: BTreeMap<String, BTreeMap<String, zel_starlark::Value>>,
+    pub exec_group_toolchain_targets:
+        BTreeMap<String, BTreeMap<String, std::sync::Arc<ConfiguredTarget>>>,
     /// Toolchain Make variables (`TemplateVariableInfo`) of this target, exposed via `ctx.rule.var`.
     pub extra_make_variables: BTreeMap<String, String>,
 }
@@ -2144,6 +2226,7 @@ impl ConfiguredTarget {
             run_environment: None,
             instrumented_files: None,
             aspect_name: None,
+            aspect_path: Vec::new(),
             alias_chain: Vec::new(),
             actual_label: None,
             actual_rule_class: None,
@@ -2159,7 +2242,9 @@ impl ConfiguredTarget {
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),
+            toolchain_targets: BTreeMap::new(),
             exec_group_toolchains: BTreeMap::new(),
+            exec_group_toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
         }
     }
@@ -2566,6 +2651,55 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn artifact_exec_path_accessors() {
+        use super::*;
+        let label = Label::parse_canonical("//:owner").unwrap();
+        let mut a = Artifact::source(PathFragment::create(".bashrc"), label);
+        assert_eq!(
+            (a.basename(), a.dirname(), a.extension()),
+            (".bashrc", ".".to_string(), "")
+        );
+        // Bazel's extension search considers the full exec path, not just its basename.
+        a.exec_path = PathFragment::create("dir/.bashrc");
+        assert_eq!(
+            (a.basename(), a.dirname(), a.extension()),
+            (".bashrc", "dir".to_string(), "bashrc")
+        );
+        a.exec_path = PathFragment::create("/file.txt");
+        assert_eq!(
+            (a.basename(), a.dirname(), a.extension()),
+            ("file.txt", "/".to_string(), "txt")
+        );
+    }
+
+    #[test]
+    fn separate_genfiles_roots_respect_repository_layout() {
+        let label = Label::parse_canonical("@@ext//p:owner").unwrap();
+        let rel = PathFragment::create("p/out");
+        let legacy = Artifact::derived_in_root_with_layout(
+            "k8-fastbuild",
+            ArtifactRoot::SeparateGenfiles,
+            rel.clone(),
+            label.clone(),
+            false,
+        );
+        let sibling = Artifact::derived_in_root_with_layout(
+            "k8-fastbuild",
+            ArtifactRoot::SeparateGenfiles,
+            rel,
+            label,
+            true,
+        );
+        assert_eq!(
+            legacy.exec_path.path_string(),
+            "bazel-out/k8-fastbuild/genfiles/external/ext/p/out"
+        );
+        assert_eq!(
+            sibling.exec_path.path_string(),
+            "bazel-out/ext/k8-fastbuild/genfiles/p/out"
+        );
+    }
     use super::*;
 
     #[test]
