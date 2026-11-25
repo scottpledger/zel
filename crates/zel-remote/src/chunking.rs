@@ -320,4 +320,62 @@ mod tests {
         assert_eq!(c.cut(&[42; 128]), 64);
         assert_eq!(c.cut(&[42; 127]), 127);
     }
+
+    #[test]
+    fn canonical_reference_chunk_boundaries() {
+        let data: Vec<_> = (0..16_001)
+            .map(|i| ((i * 17 + i / 251) % 256) as u8)
+            .collect();
+        for (seed, expected) in [
+            (0, vec![4096, 1687, 2259, 3278, 1237, 3444]),
+            (666, vec![1262, 1511, 1508, 2524, 2985, 4096, 2115]),
+        ] {
+            let c = FastCdcChunker::new(&FastCdc2020Params {
+                avg_chunk_size_bytes: 1024,
+                seed,
+            })
+            .unwrap();
+            let mut lengths = Vec::new();
+            let mut remaining = data.as_slice();
+            while !remaining.is_empty() {
+                let size = c.cut(remaining);
+                lengths.push(size);
+                remaining = &remaining[size..];
+            }
+            assert_eq!(lengths, expected);
+        }
+        let c = RepMaxCdcChunker::new(&RepMaxCdcParams {
+            min_chunk_size_bytes: 256,
+            horizon_size_bytes: 2048,
+        })
+        .unwrap();
+        let mut remaining = data.as_slice();
+        for expected in [
+            414, 409, 271, 271, 271, 271, 271, 271, 271, 271, 271, 419, 409, 271, 271, 271,
+        ] {
+            let size = c.cut(remaining);
+            assert_eq!(size, expected);
+            remaining = &remaining[size..];
+        }
+    }
+
+    #[test]
+    fn explicit_function_does_not_fall_back_to_another_algorithm() {
+        let caps = CacheCapabilities {
+            rep_max_cdc_params: Some(RepMaxCdcParams {
+                min_chunk_size_bytes: 64,
+                horizon_size_bytes: 512,
+            }),
+            fast_cdc_2020_params: Some(FastCdc2020Params {
+                avg_chunk_size_bytes: 0,
+                seed: 0,
+            }),
+            ..Default::default()
+        };
+        assert!(matches!(
+            Chunker::negotiate(&caps, ChunkingFunction::Auto),
+            Some(Chunker::RepMax(_))
+        ));
+        assert!(Chunker::negotiate(&caps, ChunkingFunction::FastCdc2020).is_none());
+    }
 }

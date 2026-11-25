@@ -72,6 +72,8 @@ impl<'a> SubtreeMaterializer<'a> {
         {
             return Err(fail(format!("Invalid execroot-relative path: {path}")));
         }
+        let normalized = PathFragment::create(path);
+        let path = normalized.path_string();
         let root = Path::new(self.root.path_string());
         // Resolve ancestor links too: tree artifacts may be reached through directory aliases.
         let components: Vec<_> = Path::new(path).components().collect();
@@ -209,7 +211,11 @@ impl RemoteActionFileSystem {
     }
 
     fn invalidate(&self, path: &PathFragment) {
-        if let Some(relative) = self.relative(path) {
+        self.invalidate_relative(self.relative(path));
+    }
+
+    fn invalidate_relative(&self, relative: Option<String>) {
+        if let Some(relative) = relative {
             let prefix = format!("{relative}/");
             self.outputs
                 .lock()
@@ -277,8 +283,9 @@ impl FileSystem for RemoteActionFileSystem {
     }
 
     fn write_file(&self, path: &PathFragment, content: &[u8]) -> io::Result<()> {
+        let relative = self.remote_relative(path, true)?;
         self.local.write_file(path, content)?;
-        self.invalidate(path);
+        self.invalidate_relative(relative);
         Ok(())
     }
 
@@ -368,7 +375,10 @@ impl FileSystem for RemoteActionFileSystem {
     fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
         if let Some(relative) = self.remote_relative(path, true)? {
             if let Some(output) = self.outputs.lock().unwrap().get(&relative) {
-                return Ok(zel_util::from_hex(&output.digest.hash));
+                if Instant::now() < output.expires_at {
+                    return Ok(zel_util::from_hex(&output.digest.hash));
+                }
+                return Ok(None);
             }
         }
         self.local.get_fast_digest(path)
@@ -377,7 +387,8 @@ impl FileSystem for RemoteActionFileSystem {
         if let Some(digest) = self.get_fast_digest(path)? {
             return Ok(digest);
         }
-        self.local.get_digest(path)
+        let bytes = self.read_file(path)?;
+        Ok(self.digest_hash_function().hash_bytes(&bytes))
     }
 }
 

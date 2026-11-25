@@ -1976,6 +1976,60 @@ mod tests {
         );
     }
 
+    #[test]
+    fn chunked_download_rejects_invalid_manifests_and_corruption() {
+        let s = FakeReapiServer::new();
+        let data = vec![42; 8192];
+        let d = s.put_blob(&data);
+        s.configure(|cfg| {
+            cfg.fast_cdc_2020_params = Some(FastCdc2020Params {
+                avg_chunk_size_bytes: 1024,
+                seed: 0,
+            });
+            cfg.split_blob_support = true;
+            cfg.unary_responses.insert(
+                format!("{CAS}SplitBlob"),
+                SplitBlobResponse {
+                    chunk_digests: vec![
+                        Digest {
+                            hash: d.hash.clone(),
+                            size_bytes: i64::MAX,
+                        },
+                        d.clone(),
+                    ],
+                    chunking_function: chunking_function::FAST_CDC_2020,
+                }
+                .encode_to_vec(),
+            );
+        });
+        let mut c = client_for(&s, false);
+        c.cfg.cache_chunking = true;
+        c.cfg.verify_downloads = false;
+        assert!(
+            matches!(c.download_blob(&d, &meta()), Err(RemoteError::Grpc(e)) if e.code == code::DATA_LOSS)
+        );
+        s.configure(|cfg| {
+            cfg.unary_responses.insert(
+                format!("{CAS}SplitBlob"),
+                SplitBlobResponse {
+                    chunk_digests: vec![d.clone()],
+                    chunking_function: chunking_function::UNKNOWN,
+                }
+                .encode_to_vec(),
+            );
+            cfg.unary_responses.insert(
+                format!("{BS}Read"),
+                ReadResponse {
+                    data: vec![43; 8192],
+                }
+                .encode_to_vec(),
+            );
+        });
+        assert!(
+            matches!(c.download_blob(&d, &meta()), Err(RemoteError::Grpc(e)) if e.code == code::DATA_LOSS)
+        );
+    }
+
     fn meta() -> ActionMeta {
         ActionMeta::default()
     }
