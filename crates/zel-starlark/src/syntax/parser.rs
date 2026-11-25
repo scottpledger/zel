@@ -277,8 +277,7 @@ impl Parser {
             && matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(TokenKind::Gt)
-            )
-        {
+            ) {
             self.next();
             self.next();
             Some(self.parse_expr()?)
