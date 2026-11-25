@@ -12,26 +12,26 @@
       {
         "issue": 87,
         "pr": 181,
-        "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
-        "status": "Format & Clippy/Bazel SUCCESS; Ubuntu FAILURE; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL. Current unresolved finding: flag_transition_baseline omitted from TargetResolver cache key. Confirmed by code; replied with evidence and requested dedicated cache discriminator plus regression. Preserve current owner; do not merge."
+        "head": "61f06d3e9366e581ff1b50aba043acbf125bda37",
+        "status": "Current live head 61f06d3e9366e581ff1b50aba043acbf125bda37: Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=SUCCESS. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 148,
         "pr": 188,
         "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
-        "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
+        "status": "Current live head 72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58: Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=SUCCESS. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 159,
         "pr": 207,
         "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
-        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy job blocked by account billing/spending lock, Ubuntu/macOS/Windows still running, Bugbot absent. No merge."
+        "status": "Current live head 3b99c92512c336c4fb6044a7e5999735467b6fa5: Format & Clippy=FAILURE; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 146,
         "pr": 208,
         "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
-        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy and Ubuntu FAILURE exit 101, macOS queued, Windows running, Bugbot absent. Failure logs unavailable while workflow continues. No merge."
+        "status": "Current live head 47d5a01381b2d29f30409bf031a5af3a9c802307: Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       }
     ],
     "remaining_owned_queue": [
@@ -283,136 +283,185 @@
     ],
     "current_pr_checks": [
       {
+        "pr": 2,
+        "head": "7c1cf83642b19f74e17e5d8b3c010181ba0bc949",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=SUCCESS; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=NEUTRAL"
+      },
+      {
+        "pr": 163,
+        "head": "80a5bb19753eb747342dd9bc734e5cf26da9aafb",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=SUCCESS; macOS=CANCELLED; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=SUCCESS"
+      },
+      {
+        "pr": 168,
+        "head": "d0b12788649c1541ec1d583089f8df3a55523a22",
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=NEUTRAL"
+      },
+      {
+        "pr": 175,
+        "head": "2806a2905bde3872e3ac309d2f60c0a9e56f585b",
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=SUCCESS"
+      },
+      {
+        "pr": 177,
+        "head": "1fe417098cb3df1a6ee4ba5e882b20e96ff21f1a",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=SUCCESS"
+      },
+      {
         "pr": 181,
-        "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
-        "run": 45519754818,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=NEUTRAL (not success). Current Bugbot finding c4d42d9a-6373-45c8-819b-4e5229e5031d is confirmed valid: resolver cache identity omits flag_transition_baseline. Evidence-backed reply posted as review comment 4688849349; thread remains unresolved pending owner fix."
+        "head": "61f06d3e9366e581ff1b50aba043acbf125bda37",
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=SUCCESS"
+      },
+      {
+        "pr": 182,
+        "head": "5d2e9d70a24473724454c70d907a9eeb4e5f63d8",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=NEUTRAL"
+      },
+      {
+        "pr": 183,
+        "head": "4808e730a9ecd0df79d513ed58e059f5d418785a",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=SUCCESS; Cursor Bugbot=SUCCESS"
+      },
+      {
+        "pr": 184,
+        "head": "7520072aef05c19bb37f582fd90f7e6c47afde62",
+        "status": "Format & Clippy=SUCCESS; Ubuntu=SUCCESS; macOS=SUCCESS; Windows=SUCCESS; Bazel=FAILURE; Cursor Bugbot=NEUTRAL"
+      },
+      {
+        "pr": 186,
+        "head": "a22c2c9015c72fb32dc7e8cb5bcdcb6c9a7102cb",
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=NEUTRAL"
+      },
+      {
+        "pr": 187,
+        "head": "b121df0aa174d7e42cba5a977d4034d2ab1c9a1f",
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=NEUTRAL"
       },
       {
         "pr": 188,
         "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
-        "run": 45522418407,
-        "status": "Format & Clippy=IN_PROGRESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=QUEUED; Cursor Bugbot=SUCCESS. Previous head failed macOS sparse-tar and Ubuntu disk exhaustion; owner notified."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=SUCCESS",
+        "run": 45522418407
       },
       {
         "pr": 189,
         "head": "c9362a95d53816dce2d4e38735bed47c66a43cf0",
-        "run": 45519051965,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45519051965
       },
       {
         "pr": 190,
         "head": "85730f300565218def6e67ad6a49b3f68890224f",
-        "run": 45522623861,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=IN_PROGRESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=FAILURE; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45522623861
       },
       {
         "pr": 191,
         "head": "63a44028c5241649e13238b81abd788bf8be2d9e",
-        "run": 45523002662,
-        "status": "Format & Clippy=QUEUED; Ubuntu=QUEUED; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=IN_PROGRESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45523002662
       },
       {
         "pr": 192,
         "head": "2cfcec3392253b3a66f9dc6af2c1b82da916a01d",
-        "run": 45519342905,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=FAILURE; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=ABSENT",
+        "run": 45519342905
       },
       {
         "pr": 193,
         "head": "11169d3fbfe1496afa7aee6c12ce4f7649688c37",
-        "run": 45519554364,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=FAILURE; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=FAILURE; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45519554364
       },
       {
         "pr": 194,
         "head": "8bc61fb7e0d6068cd321d8c39968b91362a8ef2c",
-        "run": 45519606460,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=IN_PROGRESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45519606460
       },
       {
         "pr": 195,
         "head": "8942f7fadf08426baa9adb24986f0351d397164b",
-        "run": 45519685504,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45519685504
       },
       {
         "pr": 196,
         "head": "6b9cef19ff0f0fd88280e02e24d11042881b3fc7",
-        "run": 45520531297,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45520531297
       },
       {
         "pr": 197,
         "head": "5b6576635dcd41944f4166239bd783f5e10598ed",
-        "run": 45521007466,
-        "status": "Format & Clippy=FAILURE; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=SUCCESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521007466
       },
       {
         "pr": 198,
         "head": "86dfdee22cde8456fad05c1d23524c63be945910",
-        "run": 45521071999,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521071999
       },
       {
         "pr": 199,
         "head": "3d1953758acdd8dbff608201c0fe0ff1519570d9",
-        "run": 45521121425,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521121425
       },
       {
         "pr": 200,
         "head": "f4d54c990a8ed053fcab1e054f0ce5a39b80ec03",
-        "run": 45521181977,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=IN_PROGRESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521181977
       },
       {
         "pr": 201,
         "head": "f364a807f003dbee60740defb0fc1ddd0f949667",
-        "run": 45521189422,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521189422
       },
       {
         "pr": 202,
         "head": "723f90dc0a11058d1b08ce7c576c83ec3a3ef32b",
-        "run": 45521280690,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=IN_PROGRESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521280690
       },
       {
         "pr": 203,
         "head": "914a45d1ed8874086050b69042922b3cb5d42ab7",
-        "run": 45521300538,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=IN_PROGRESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521300538
       },
       {
         "pr": 204,
         "head": "8ad759f4bd4cf28461808877891afe5353158d0d",
-        "run": 45521515552,
-        "status": "Format & Clippy=IN_PROGRESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45521515552
       },
       {
         "pr": 205,
         "head": "e06a4d2f604e495751be4f0fa432054dc8380fad",
-        "run": 45522204085,
-        "status": "Format & Clippy=QUEUED; Ubuntu=QUEUED; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=IN_PROGRESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=FAILURE; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45522204085
       },
       {
         "pr": 206,
         "head": "e80805cc849bd603068a7f48b09b16b9333a1d35",
-        "run": 45522224568,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=SUCCESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45522224568
       },
       {
         "pr": 207,
         "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
-        "run": 45523545677,
-        "status": "Format & Clippy=FAILURE (job not started due billing/spending lock); Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=FAILURE; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45523545677
       },
       {
         "pr": 208,
         "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
-        "run": 45523891606,
-        "status": "Format & Clippy=FAILURE (exit 101; job still in progress at query); Ubuntu=FAILURE (exit 101; job still in progress at query); macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+        "status": "Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT",
+        "run": 45523891606
       }
     ],
     "ownership_state": "Only issues #146 and #159 have confirmed completed task checkpoints; their full-scope work remains open in draft PRs #208 and #207 respectively. No confirmed task is currently active. Eighteen attempted cloud task runs across #131–#137, #139 and #140 failed before producing code; their in-progress labels were removed and they are returned to the unclaimed queue. Eighteen separate cloud-agent-dispatch label events still have no visible task IDs/status; preserve those claims and do not duplicate. New Automation runs are blocked by missing issue context, billing_locked, missing workflow conclusions and no-jobs-created failures. #140 old checkout remains preserved. PRs #189–#208 are partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
@@ -577,26 +626,26 @@
       {
         "issue": 87,
         "pr": 181,
-        "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
-        "status": "Format & Clippy/Bazel SUCCESS; Ubuntu FAILURE; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL. Current unresolved finding: flag_transition_baseline omitted from TargetResolver cache key. Confirmed by code; replied with evidence and requested dedicated cache discriminator plus regression. Preserve current owner; do not merge."
+        "head": "61f06d3e9366e581ff1b50aba043acbf125bda37",
+        "status": "Current live head 61f06d3e9366e581ff1b50aba043acbf125bda37: Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=FAILURE; Bazel=FAILURE; Cursor Bugbot=SUCCESS. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 148,
         "pr": 188,
         "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
-        "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
+        "status": "Current live head 72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58: Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=SUCCESS. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 159,
         "pr": 207,
         "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
-        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy job blocked by account billing/spending lock, Ubuntu/macOS/Windows still running, Bugbot absent. No merge."
+        "status": "Current live head 3b99c92512c336c4fb6044a7e5999735467b6fa5: Format & Clippy=FAILURE; Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       },
       {
         "issue": 146,
         "pr": 208,
         "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
-        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy and Ubuntu FAILURE exit 101, macOS queued, Windows running, Bugbot absent. Failure logs unavailable while workflow continues. No merge."
+        "status": "Current live head 47d5a01381b2d29f30409bf031a5af3a9c802307: Format & Clippy=FAILURE; Ubuntu=FAILURE; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT. Preserve existing owner; no merge until full issue scope, valid review, and all six current-head gates pass."
       }
     ],
     "worker_count": 69,
@@ -1672,5 +1721,12 @@
     "status": "blocked",
     "evidence": "Eighteen task runs across nine issues (#131–#137, #139 and #140) are confirmed failed. Manual launches failed due missing issue context or billing; configured issue_labeled launches failed with billing_locked, missing_conclusion, or no_jobs_created. No code checkpoint resulted from these launches.",
     "next_action": "Resolve GitHub Actions/Copilot Automation billing or workflow-service failure, then use an issue-aware configured trigger and confirm task status before assigning more issues."
+  },
+  "live_refresh": {
+    "main": "a3f3cf65e1d5125d78bac29c7241f411a4e1e919",
+    "open_pr_count": 32,
+    "current_pr_heads_and_check_contexts_refreshed": true,
+    "merge_eligible_prs": [],
+    "note": "No open PR has all six required checks SUCCESS; drafts and incomplete issue work remain unmergeable."
   }
 }
