@@ -41,7 +41,7 @@ impl fmt::Display for WasmVal {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
@@ -881,7 +881,7 @@ impl Instance {
                     // call_indirect
                     let mut p = Parser::new(&code[pc..]);
                     let type_idx = p.read_u32_leb128()? as usize;
-                    let _table_idx = p.read_u32_leb128()?;
+                    let table_idx = p.read_u32_leb128()? as usize;
                     pc += p.pos;
 
                     let table_elem_idx = stack
@@ -890,7 +890,7 @@ impl Instance {
                         .as_i32()? as usize;
                     let fidx = self
                         .tables
-                        .first()
+                        .get(table_idx)
                         .and_then(|t| t.get(table_elem_idx))
                         .copied()
                         .flatten()
@@ -898,7 +898,20 @@ impl Instance {
                             format!("Uninitialized element {table_elem_idx} in call_indirect")
                         })?;
 
-                    let param_count = self.module.types[type_idx].params.len();
+                    let expected_type = self
+                        .module
+                        .types
+                        .get(type_idx)
+                        .ok_or("Invalid function type index in call_indirect")?;
+                    let actual_type = self
+                        .module
+                        .types
+                        .get(self.get_func_type_idx(fidx)?)
+                        .ok_or("Invalid function type index in call_indirect")?;
+                    if expected_type != actual_type {
+                        return Err("Indirect call type mismatch".into());
+                    }
+                    let param_count = expected_type.params.len();
                     if stack.len() < param_count {
                         return Err("Stack underflow in call_indirect arguments".into());
                     }
@@ -1537,7 +1550,8 @@ pub fn run_wasm_execution(
 
     let return_code = match exec_res {
         Ok(res) => match res.first() {
-            Some(WasmVal::I32(rc)) => *rc as i64,
+            Some(WasmVal::I32(rc)) => u32::try_from(*rc).map_or(u32::MAX as i64, i64::from),
+            Some(WasmVal::I64(rc)) => u32::try_from(*rc).map_or(u32::MAX as i64, i64::from),
             _ => 0,
         },
         Err(e) => {
@@ -1561,13 +1575,14 @@ pub fn run_wasm_execution(
             .unwrap(),
     ) as usize;
 
-    let output_str = if out_len > 0 && out_ptr + out_len <= instance.memory.len() {
-        let bytes = &instance.memory[out_ptr..out_ptr + out_len];
-        // ISO-8859-1 string decode as Bazel does
-        bytes.iter().map(|&b| b as char).collect::<String>()
-    } else {
-        String::new()
+    let Some(end) = out_ptr.checked_add(out_len) else {
+        return (-1, String::new(), "Output pointer out of bounds".into());
     };
+    let Some(bytes) = instance.memory.get(out_ptr..end) else {
+        return (-1, String::new(), "Output pointer out of bounds".into());
+    };
+    // ISO-8859-1 string decode as Bazel does
+    let output_str = bytes.iter().map(|&b| b as char).collect::<String>();
 
     (return_code, output_str, String::new())
 }
@@ -1575,6 +1590,134 @@ pub fn run_wasm_execution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execution_module(body: &[u8], result_type: u8) -> Vec<u8> {
+        fn section(wasm: &mut Vec<u8>, id: u8, data: &[u8]) {
+            assert!(data.len() < 128);
+            wasm.extend_from_slice(&[id, data.len() as u8]);
+            wasm.extend_from_slice(data);
+        }
+
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(
+            &mut wasm,
+            1,
+            &[
+                2,
+                0x60,
+                2,
+                0x7f,
+                0x7f,
+                1,
+                0x7f,
+                0x60,
+                4,
+                0x7f,
+                0x7f,
+                0x7f,
+                0x7f,
+                1,
+                result_type,
+            ],
+        );
+        section(&mut wasm, 3, &[2, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        section(
+            &mut wasm,
+            7,
+            &[
+                2, 8, b'a', b'l', b'l', b'o', b'c', b'a', b't', b'e', 0, 0, 3, b'r', b'u', b'n', 0,
+                1,
+            ],
+        );
+        let allocator = [0, 0x41, 8, 0x0b];
+        let mut code = vec![2, allocator.len() as u8];
+        code.extend_from_slice(&allocator);
+        code.push((body.len() + 1) as u8);
+        code.push(0);
+        code.extend_from_slice(body);
+        section(&mut wasm, 10, &code);
+        wasm
+    }
+
+    #[test]
+    fn test_execution_return_codes_and_output_bounds() {
+        for (result_type, body, expected) in [
+            (0x7f, &[0x41, 0x7f, 0x0b][..], u32::MAX as i64),
+            (0x7f, &[0x41, 42, 0x0b][..], 42),
+            (
+                0x7e,
+                &[0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b][..],
+                u32::MAX as i64,
+            ),
+        ] {
+            let wasm = execution_module(body, result_type);
+            assert_eq!(
+                run_wasm_execution(&wasm, "run", "", "allocate", 65536),
+                (expected, String::new(), String::new())
+            );
+        }
+
+        // Store an output pointer at the end of memory and a nonzero length.
+        let wasm = execution_module(
+            &[
+                0x20, 2, 0x41, 0x80, 0x80, 0x04, 0x36, 2, 0, 0x20, 3, 0x41, 1, 0x36, 2, 0, 0x41, 0,
+                0x0b,
+            ],
+            0x7f,
+        );
+        let (code, output, error) = run_wasm_execution(&wasm, "run", "", "allocate", 65536);
+        assert_eq!(code, -1);
+        assert!(output.is_empty());
+        assert!(error.contains("out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn test_indirect_call_checks_signature_and_table() {
+        let mut module = Module::default();
+        module.types = vec![
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I64],
+            },
+            FuncType {
+                params: vec![],
+                results: vec![ValType::I32],
+            },
+        ];
+        module.func_types = vec![0];
+        module.bodies = vec![FuncBody {
+            locals: vec![],
+            code: vec![0x41, 42, 0x0b],
+        }];
+        module.tables = vec![
+            TableType { min: 1, max: None },
+            TableType { min: 1, max: None },
+        ];
+        let mut instance = Instance::new(module, 65536).unwrap();
+        instance.tables[1][0] = Some(0);
+
+        let mut locals = vec![];
+        let mut stack = vec![WasmVal::I32(0)];
+        instance
+            .execute_code(&[0x11, 2, 1], &mut locals, &mut stack)
+            .unwrap();
+        assert_eq!(stack, vec![WasmVal::I32(42)]);
+        let mut stack = vec![WasmVal::I32(0)];
+        assert!(instance
+            .execute_code(&[0x11, 1, 1], &mut locals, &mut stack)
+            .err()
+            .unwrap()
+            .contains("type mismatch"));
+        let mut stack = vec![WasmVal::I32(0)];
+        assert!(instance
+            .execute_code(&[0x11, 0, 0], &mut locals, &mut stack)
+            .is_err());
+    }
 
     #[test]
     fn test_wasm_wat_execution() {
