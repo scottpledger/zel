@@ -60,8 +60,9 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "1e74c399df57b7523f2132c7904464d20bdf0bb1",
-    "current_progress_note": "cloud-issue-progress.json on this branch is the authoritative current task/ownership/checkpoint record; refresh it and current GitHub state before acting."
+    "current_progress_commit": "07112efdbf5b577b6e62aa883ea18bdfadf4d562",
+    "current_progress_note": "cloud-issue-progress.json at the referenced commit is the authoritative current task/ownership/checkpoint record; refresh it and current GitHub state before acting. It records new manual cloud tasks #131–#140 and 18 label events whose task IDs remain unknown.",
+    "issue_140_note": "Previous task d22be8ea-5fca-4c4a-a299-abf5bbe4eb6e completed blocked before edits; fresh task e1a25146-7f92-4768-80f4-d99f912732de is queued in a clean isolated cloud environment."
   },
   "local_preservation": {
     "unrelated_paths": [
@@ -202,6 +203,16 @@
       "pr": null,
       "status": "Incomplete ExtensionArg/sort/u64/initial ASCII checkpoint pushed. Unsigned-options test passed; bzlmod blocked. ASCII text replacement currently KNOWN WRONG.",
       "remaining": "Load each real rule's ordered schema/defaults, coerce labels in usage/definition contexts, exact typed None/defaults/discriminators/nodep/bool/list/dict proto and JSON. RepoSpec attrs inference insufficient. Text Label(...) repr; ASCII text counts internal bytes (a non-ASCII 10-byte sample gives10questionmarks) whereas JSON counts4scalars, binary proto untouched. All formats/subcommands/version/ExtensionArg/sort oracle tests and unchanged other output."
+    },
+    {
+      "issue": 140,
+      "branch": null,
+      "head": null,
+      "pr": null,
+      "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
+      "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
+      "status": "Fresh isolated cloud retry queued after prior task d22be8ea completed blocked before edits by unrelated BCR JSON modifications. Previous checkout/files remain preserved.",
+      "remaining": "Implement full Linux cgroup v1/v2 resource isolation, async tree deletion, and sandbox base/network parity. Use the clean task environment; full acceptance, focused tests, CI/review, and guarded merge remain."
     }
   ],
   "last_primary_coordinator_session": "90a7d2a6-545b-4dc9-be79-3470608c7dc0 (historical, provider-specific; not a portable handle)"
