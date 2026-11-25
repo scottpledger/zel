@@ -512,6 +512,63 @@ fn test_command_cache_status_filters_and_sharding() {
 }
 
 #[test]
+fn check_tests_up_to_date_does_not_run_stale_build_actions() {
+    let w = ws("check-tests-build");
+    w.write(
+        "pkg/BUILD",
+        r#"
+genrule(name = "data", outs = ["data.txt"], cmd = "echo built > $@")
+sh_test(name = "t", srcs = ["t.sh"], data = [":data"])
+"#,
+    );
+    w.exe("pkg/t.sh", "#!/bin/sh\nexit 0\n");
+
+    let (code, out) = w.zel(
+        &[],
+        &[
+            "test",
+            "//pkg:t",
+            "--check_tests_up_to_date",
+            "--nocheck_up_to_date",
+        ],
+    );
+    assert_eq!(code, 1, "{out}");
+    assert!(out.contains("is not up-to-date"), "{out}");
+    assert!(!w.bin("pkg/data.txt").exists(), "{out}");
+
+    let (code, out) = w.zel(&[], &["test", "//pkg:t"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(w.bin("pkg/data.txt").exists(), "{out}");
+    let (code, out) = w.zel(
+        &[],
+        &[
+            "test",
+            "//pkg:t",
+            "--check_tests_up_to_date",
+            "--nocheck_up_to_date",
+        ],
+    );
+    assert_eq!(code, 0, "{out}");
+}
+
+#[test]
+fn pretty_subcommands_format_test_and_xml_commands() {
+    let w = ws("pretty-test-subcommands");
+    w.write("pkg/BUILD", SH_TEST);
+    w.exe("pkg/t.sh", "#!/bin/sh\nexit 0\n");
+    let (code, out) = w.zel(&[], &["test", "//pkg:t", "--subcommands=PRETTY_PRINT"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("external/bazel_tools/tools/test/test-setup.sh \\\n    "),
+        "{out}"
+    );
+    assert!(
+        out.contains("external/bazel_tools/tools/test/generate-xml.sh \\\n    "),
+        "{out}"
+    );
+}
+
+#[test]
 fn coverage_command_produces_combined_lcov_report() {
     let w = ws("cov");
     w.write(
