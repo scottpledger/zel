@@ -1588,6 +1588,55 @@ mod java_compile_lowering_tests {
     }
 
     #[test]
+    fn coverage_compile_uses_jacoco_processor_and_declares_inputs() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let builder = Artifact::source(PathFragment::create("tools/JavaBuilder"), label.clone());
+        let runner = Artifact::source(PathFragment::create("tools/jacocorunner.jar"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        let ftr = Value::ProviderInstance {
+            provider_name: "FilesToRunProvider".into(),
+            fields: BTreeMap::from([("executable".into(), file_value(&builder))]),
+        };
+        let builder_tool = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("tool".into(), ftr),
+        ]))));
+        let toolchain = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("_javabuilder".into(), builder_tool),
+            ("_jacocorunner".into(), file_value(&runner)),
+        ]))));
+
+        for enabled in [false, true] {
+            let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+            state.cfg.options.insert("collect_code_coverage".into(), enabled.to_string());
+            let st = Arc::new(state);
+            let kw = BTreeMap::from([
+                ("java_toolchain".into(), toolchain.clone()),
+                ("output".into(), file_value(&output)),
+                ("sources".into(), mk_list(vec![file_value(&src)])),
+            ]);
+            java_create_compile_action(&st, &[], &kw).unwrap();
+            let actions = st.actions.lock().unwrap();
+            let compile = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+            let ActionKind::Spawn { arguments, .. } = &compile.kind else { panic!("expected spawn") };
+            let args = &arguments[0].args;
+            if enabled {
+                let i = args.iter().position(|a| a == "--post_processor").unwrap();
+                assert_eq!(args[i + 1], "jacoco");
+                let coverage = actions.iter().find(|a| a.mnemonic == "FileWrite").unwrap();
+                let cov_file = &coverage.outputs[0];
+                assert_eq!(args[i + 2], jpath(cov_file));
+                assert!(compile.inputs.contains(&runner));
+                assert!(compile.inputs.contains(cov_file));
+                assert!(matches!(&coverage.kind, ActionKind::FileWrite { content: crate::action::FileContent::Literal(s), .. } if s == "pkg/A.java\n"));
+            } else {
+                assert!(!args.iter().any(|a| a == "--post_processor"));
+                assert!(!compile.inputs.contains(&runner));
+            }
+        }
+    }
+
+    #[test]
     fn java_register_compile_classpath_arg_index_accounts_for_leading_jvm_args() {
         let label = Label::parse_canonical("//pkg:lib").unwrap();
         let st = test_ctx_state(&label);

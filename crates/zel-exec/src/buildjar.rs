@@ -2454,9 +2454,9 @@ mod tests {
         let err = check_strict_java_deps(
             StrictDepsMode::Error,
             Some("//app:main"),
-            "add_dep",
+            "custom_tool",
             &[],
-            &[(indirect_jar, DependencyKind::Explicit)],
+            &[(indirect_jar.clone(), DependencyKind::Explicit)],
         )
         .unwrap_err();
         assert!(err.iter().any(|m| m.contains("//dep:indirect")), "{err:?}");
@@ -2465,6 +2465,26 @@ mod tests {
                 .any(|m| m.contains("buildozer 'add deps //dep:indirect' //app:main")),
             "{err:?}"
         );
+        let warning = check_strict_java_deps(
+            StrictDepsMode::Warn,
+            Some("//app:main"),
+            "custom_tool",
+            &[],
+            &[(indirect_jar.clone(), DependencyKind::Explicit)],
+        )
+        .unwrap();
+        assert!(warning
+            .iter()
+            .any(|m| m.contains("buildozer 'add deps //dep:indirect' //app:main")));
+        assert!(check_strict_java_deps(
+            StrictDepsMode::Off,
+            Some("//app:main"),
+            "custom_tool",
+            &[],
+            &[(indirect_jar, DependencyKind::Explicit)],
+        )
+        .unwrap()
+        .is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
     }
