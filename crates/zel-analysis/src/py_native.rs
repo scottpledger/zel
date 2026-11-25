@@ -251,7 +251,7 @@ mod py_native_tests {
             let value = call(&st, "declare_constant_metadata_file", vec![
                 Value::None,
                 Value::String("metadata.txt".into()),
-                artifact_root_value(st.bin_dir(), root),
+                file_root_value(st.bin_dir(), root),
             ]).unwrap();
             let artifact = artifact_of(&value).unwrap();
             assert_eq!(artifact.root, root);
@@ -259,7 +259,7 @@ mod py_native_tests {
             assert_eq!(artifact.root_relative_path.path_string(), "pkg/metadata.txt");
         }
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("x".into()), Value::None]).is_err());
-        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
+        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), file_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
         assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
     }
 
