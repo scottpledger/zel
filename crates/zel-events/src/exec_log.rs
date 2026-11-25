@@ -523,7 +523,7 @@ mod tests {
         let json = std::fs::read_to_string(tmp("l.json")).unwrap();
         let lines: Vec<&str> = json.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert!(lines[0].starts_with("{\"commandArgs\":[\"/bin/bash\",\"-c\",\"echo hi > out\"],\"environmentVariables\":[{\"name\":\"A\",\"value\":\"1\"},{\"name\":\"PATH\",\"value\":\"/bin\"}]"), "{}", lines[0]);
+        assert!(lines[0].starts_with("{\"commandArgs\":[\"/bin/bash\",\"-c\",\"echo hi \\u003e out\"],\"environmentVariables\":[{\"name\":\"A\",\"value\":\"1\"},{\"name\":\"PATH\",\"value\":\"/bin\"}]"), "{}", lines[0]);
         assert!(lines[0].contains("\"timeoutMillis\":\"1500\""));
         assert!(lines[0].contains(
             "\"digest\":{\"hash\":\"dd\",\"sizeBytes\":\"100\",\"hashFunctionName\":\"SHA256\"}"

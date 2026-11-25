@@ -2360,6 +2360,7 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
                 message: rest.to_string(),
                 message_bytes: None,
                 tag: None,
+                detailed_exit_code: None,
             }),
             _ => out.push(Event::stderr(line)),
         }

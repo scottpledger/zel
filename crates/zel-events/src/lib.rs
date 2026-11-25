@@ -160,6 +160,7 @@ pub struct Event {
     pub message: String,
     pub message_bytes: Option<Vec<u8>>,
     pub tag: Option<String>,
+    pub detailed_exit_code: Option<zel_util::DetailedExitCode>,
 }
 
 impl fmt::Display for Event {
@@ -177,6 +178,7 @@ impl Event {
             message: message.into(),
             message_bytes: None,
             tag: None,
+            detailed_exit_code: None,
         }
     }
 
@@ -193,11 +195,17 @@ impl Event {
             message,
             message_bytes: Some(raw),
             tag: None,
+            detailed_exit_code: None,
         }
     }
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = Some(tag.into());
+        self
+    }
+
+    pub fn with_detailed_exit_code(mut self, code: zel_util::DetailedExitCode) -> Self {
+        self.detailed_exit_code = Some(code);
         self
     }
 
@@ -512,11 +520,26 @@ impl Reporter {
     }
 
     pub fn has_errors(&self) -> bool {
+        self.events.lock().unwrap().iter().any(|e| {
+            matches!(
+                e.kind,
+                EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
+            )
+        })
+    }
+
+    pub fn first_detailed_exit_code(&self) -> Option<zel_util::DetailedExitCode> {
         self.events
             .lock()
             .unwrap()
             .iter()
-            .any(|e| matches!(e.kind, EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout))
+            .filter(|e| {
+                matches!(
+                    e.kind,
+                    EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
+                )
+            })
+            .find_map(|e| e.detailed_exit_code.clone())
     }
 
     // ------------------------------------------------------------------ BEP
@@ -935,7 +958,12 @@ mod tests {
 
     #[test]
     fn reporter_recognizes_all_error_kinds() {
-        for kind in [EventKind::Error, EventKind::Fatal, EventKind::Fail, EventKind::Timeout] {
+        for kind in [
+            EventKind::Error,
+            EventKind::Fatal,
+            EventKind::Fail,
+            EventKind::Timeout,
+        ] {
             let reporter = Reporter::new();
             reporter.handle(Event::of(kind, None, "failure"));
             assert!(reporter.has_errors(), "{kind:?}");
@@ -943,6 +971,21 @@ mod tests {
         let reporter = Reporter::new();
         reporter.handle(Event::warning(None, "warning"));
         assert!(!reporter.has_errors());
+    }
+
+    #[test]
+    fn reporter_retains_first_error_detailed_exit_code() {
+        use zel_util::{DetailedExitCode, ExitCode};
+        let reporter = Reporter::new();
+        let first = DetailedExitCode::from_exit_code(ExitCode::BUILD_FAILURE);
+        let second = DetailedExitCode::from_exit_code(ExitCode::TESTS_FAILED);
+        reporter.handle(Event::info("ignored").with_detailed_exit_code(second.clone()));
+        reporter.handle(Event::error(None, "without detail"));
+        reporter.handle(
+            Event::of(EventKind::Fatal, None, "first").with_detailed_exit_code(first.clone()),
+        );
+        reporter.handle(Event::error(None, "second").with_detailed_exit_code(second));
+        assert_eq!(reporter.first_detailed_exit_code(), Some(first));
     }
 
     #[test]

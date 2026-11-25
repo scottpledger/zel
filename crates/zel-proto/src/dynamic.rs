@@ -617,7 +617,20 @@ impl Msg {
                     }
                 }
             }
-            for v in vals {
+            let mut ordered: Vec<_> = vals.iter().collect();
+            if f.map.is_some() {
+                ordered.sort_by(|a, b| match (a, b) {
+                    (Value::MapEntry(a, _), Value::MapEntry(b, _)) => match (&**a, &**b) {
+                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+                        (Value::UInt(a), Value::UInt(b)) => a.cmp(b),
+                        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                        (Value::Str(a), Value::Str(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+                        _ => std::cmp::Ordering::Equal,
+                    },
+                    _ => std::cmp::Ordering::Equal,
+                });
+            }
+            for v in ordered {
                 match v {
                     Value::MapEntry(k, val) => {
                         let (kt, vt) = f.map.as_ref().unwrap();
@@ -1086,6 +1099,25 @@ mod tests {
         let mut out = String::new();
         json_str("<>&='\"\n\u{2028}", &mut out);
         assert_eq!(out, r#""\u003c\u003e\u0026\u003d\u0027\"\n\u2028""#);
+    }
+
+    #[test]
+    fn text_format_sorts_map_keys() {
+        let mut md = Msg::new("build_event_stream.BuildMetadata");
+        md.put_map(
+            "metadata",
+            Value::Str("z".into()),
+            Value::Str("last".into()),
+        );
+        md.put_map(
+            "metadata",
+            Value::Str("a".into()),
+            Value::Str("first".into()),
+        );
+        assert_eq!(
+            md.to_text(),
+            "metadata {\n  key: \"a\"\n  value: \"first\"\n}\nmetadata {\n  key: \"z\"\n  value: \"last\"\n}\n"
+        );
     }
 
     #[test]
