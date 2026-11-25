@@ -43,6 +43,7 @@ pub struct CtxData {
 }
 
 pub struct PendingDownload {
+    pub owner: usize,
     #[allow(clippy::type_complexity)]
     pub receiver: Option<
         std::sync::mpsc::Receiver<(Result<crate::download::DownloadResult, String>, Vec<String>)>,
@@ -88,6 +89,30 @@ fn wait_pending_download(rt: &Arc<Rt>, id_str: &str) -> Result<Value, StarlarkEr
         Err(_) => return err("Download thread terminated unexpectedly"),
     };
     finish_download(rt, pd, r, warnings)
+}
+
+pub(crate) fn finish_pending_downloads(rt: &Arc<Rt>, owner: usize) -> Result<(), StarlarkError> {
+    let ids: Vec<usize> = rt
+        .state
+        .lock()
+        .unwrap()
+        .pending_downloads
+        .iter()
+        .enumerate()
+        .filter_map(|(id, download)| download.as_ref().filter(|d| d.owner == owner).map(|_| id))
+        .collect();
+    let mut first_error = None;
+    for id in ids {
+        if let Err(e) = wait_pending_download(rt, &id.to_string()) {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Completes a download like `StarlarkBaseExternalContext.completeDownload` (plus extraction for
@@ -2244,6 +2269,7 @@ fn dispatch_object_inner(
             };
             let downloader = rt.downloader();
             let pd = PendingDownload {
+                owner: idx,
                 receiver: None,
                 output: output.clone(),
                 target: target.clone(),
@@ -2628,12 +2654,10 @@ fn dispatch_object_inner(
                     "attrs_for_reproducibility can only be specified if reproducible is False",
                 );
             }
-            let mut fields = BTreeMap::new();
-            fields.insert("reproducible".into(), Value::Bool(reproducible));
-            fields.insert("attrs_for_reproducibility".into(), attrs.clone());
-            Ok(Value::Struct(Arc::new(zel_starlark::StructValue::new(
-                fields,
-            ))))
+            let mut state = rt.state.lock().unwrap();
+            let id = state.repo_metadata.len();
+            state.repo_metadata.push((reproducible, attrs.clone()));
+            Ok(Value::Host("repo_metadata".into(), id.to_string()))
         }
         "extension_metadata" if kind == "module_ctx" => {
             rt.host_dispatch(_ctx, "extension_metadata", args.to_vec(), kw.clone())
@@ -3338,6 +3362,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn pending_downloads_are_drained_by_context() {
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        for owner in [1, 2] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((Err("download failed".to_string()), vec![]))
+                .unwrap();
+            register_pending_download(
+                &rt,
+                PendingDownload {
+                    owner,
+                    receiver: Some(rx),
+                    output: PathBuf::new(),
+                    target: PathBuf::new(),
+                    allow_fail: false,
+                    extract_after: false,
+                    tmp_dir: None,
+                    extract_opts: None,
+                    deferred: None,
+                    canonical: "test+".into(),
+                },
+            );
+        }
+        assert!(finish_pending_downloads(&rt, 1).is_err());
+        assert!(rt.state.lock().unwrap().pending_downloads[0].is_none());
+        assert!(rt.state.lock().unwrap().pending_downloads[1].is_some());
+        assert!(finish_pending_downloads(&rt, 2).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn execute_aborts_on_sigterm_but_not_exit_143() {
@@ -3457,6 +3513,25 @@ mod tests {
             .unwrap_err()
             .0
             .contains("attrs_for_reproducibility can only be specified if reproducible is False"));
+        let metadata = dispatch_object(
+            &rt,
+            &mut eval_ctx,
+            "method:repository_ctx.repo_metadata",
+            vec![Value::Host("repository_ctx".into(), idx.to_string())],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(metadata.type_name(), "repo_metadata");
+        assert!(!metadata.is_hashable());
+        assert_eq!(metadata.repr(), "<repo_metadata>");
+        assert!(dispatch_object(
+            &rt,
+            &mut eval_ctx,
+            "attr:repo_metadata.reproducible",
+            vec![metadata],
+            BTreeMap::new(),
+        )
+        .is_err());
     }
 
     #[test]

@@ -360,6 +360,7 @@ pub(crate) struct RtState {
     pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
     pub exec_results: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    pub repo_metadata: Vec<(bool, Value)>,
     /// bzl key -> (sha256 of source, keys of directly loaded bzl files)
     pub bzl_deps: HashMap<String, (String, Vec<String>)>,
     /// Memoized transitive `.bzl` digests, parsed load lists, load-graph repo mappings, and

@@ -190,6 +190,7 @@ impl Value {
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
                 "pending_download" => "PendingDownload",
+                "repo_metadata" => "repo_metadata",
                 "exec_result" => "exec_result",
                 "module_extension" => "ModuleExtension",
                 "tag_class" => "TagClass",
@@ -257,7 +258,9 @@ impl Value {
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
             Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_hashable()),
-            Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
+            Self::Host(k, id) => {
+                k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+            }
             Self::List(_)
             | Self::Dict(_)
             | Self::Set(_)
@@ -755,6 +758,8 @@ impl Value {
             Self::Host(k, id) => {
                 if k == "Facts" {
                     out.push_str("Facts(<opaque, inspect with print()>)");
+                } else if k == "repo_metadata" {
+                    out.push_str("<repo_metadata>");
                 } else if k == "path" {
                     quote_starlark_string(id, out);
                 } else if k == "pending_download" {
