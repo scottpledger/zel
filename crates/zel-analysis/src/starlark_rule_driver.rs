@@ -10,30 +10,6 @@ fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     label.package_identifier().package_fragment().get_relative_str(label.name())
 }
 
-/// Substitutes `%{name}` and `%{attr}` in implicit output templates (`ImplicitOutputsFunction`).
-fn expand_output_template(tmpl: &str, rule: &RuleInstance) -> String {
-    let mut out = String::new();
-    let mut rest = tmpl;
-    while let Some(i) = rest.find("%{") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 2..];
-        if let Some(j) = after.find('}') {
-            let key = &after[..j];
-            if key == "name" {
-                out.push_str(rule.label.name());
-            } else if let Some(AttrValue::Str(s)) = rule.extra.attr_values.get(key) {
-                out.push_str(s);
-            }
-            rest = &after[j + 1..];
-        } else {
-            out.push_str(&rest[i..]);
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -254,6 +230,7 @@ fn attr_to_value_in(
     };
     Ok(match av {
         AttrValue::Int(i) => ConvertedAttr { value: Value::Int(BigInt::from_i64(*i)), deps: vec![], split: None },
+        AttrValue::BigInt(i) => ConvertedAttr { value: Value::Int(i.clone()), deps: vec![], split: None },
         AttrValue::Tristate(i) => ConvertedAttr { value: Value::Int(BigInt::from_i64(*i as i64)), deps: vec![], split: None },
         AttrValue::Str(s) => ConvertedAttr { value: Value::String(s.clone()), deps: vec![], split: None },
         AttrValue::Bool(b) => ConvertedAttr { value: Value::Bool(*b), deps: vec![], split: None },
@@ -442,14 +419,36 @@ fn convert_rule_attrs(
                     }
                 }
                 None => match &attr.computed_default {
+                    Some(Value::UserFunction(_)) => {
+                        let cases = rule.extra.computed_defaults.get(name).ok_or_else(|| {
+                            wrap(format!("computed default of attribute '{name}' was not precomputed"))
+                        })?;
+                        let mut result = None;
+                        for (inputs, value) in cases {
+                            let mut matches = true;
+                            for (input_name, expected) in inputs {
+                                let input = rule.attr_or_default(input_name).ok_or_else(|| {
+                                    wrap(format!("missing computed default input '{input_name}'"))
+                                })?;
+                                let resolved = crate::select::resolve_select(
+                                    &input, input_name, rule, cfg, resolver.as_ref(),
+                                ).map_err(wrap)?;
+                                if resolved != *expected {
+                                    matches = false;
+                                    break;
+                                }
+                            }
+                            if matches {
+                                result = Some(value.clone());
+                                break;
+                            }
+                        }
+                        result.ok_or_else(|| wrap(format!("no precomputed default for attribute '{name}'")))?
+                    }
                     Some(f) => computed_default_value(
                         f,
-                        attr,
                         name,
-                        &raw_attrs,
                         rule,
-                        &inputs.resolver,
-                        inputs.sibling_repository_layout,
                     )
                     .map_err(wrap)?,
                     None => attr.default_value(),
@@ -620,6 +619,7 @@ pub fn build_transition_attr_struct(
             A::Str(x) => Value::String(x.clone()),
             A::Bool(b) => Value::Bool(*b),
             A::Int(i) => Value::Int(BigInt::from_i64(*i)),
+            A::BigInt(i) => Value::Int(i.clone()),
             A::Tristate(t) => Value::Int(BigInt::from_i64(*t as i64)),
             A::Label(None) | A::Output(None) => Value::None,
             A::Label(Some(l)) | A::Output(Some(l)) => Value::Label(l.clone()),
@@ -848,13 +848,15 @@ pub fn analyze_starlark_rule(
         }
     }
     let cc_cov_script: Option<Artifact> = exe_fields.get("_collect_cc_coverage").and_then(artifact_of);
-    // Implicit outputs (`rule(outputs = {...})`).
-    for (key, tmpl) in &rc.implicit_outputs {
-        let fname = expand_output_template(tmpl, rule);
+    // Loading is the source of truth for both static and callback outputs.
+    for (key, labels) in &rule.extra.implicit_outputs {
+        let [output] = labels.as_slice() else {
+            return Err(wrap(format!("implicit output '{key}' must expand to exactly one file")));
+        };
         let a = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            pkg_dir.get_relative_str(&fname),
+            pkg_dir.get_relative_str(output.name()),
             label.clone(),
             inputs.sibling_repository_layout,
         );
@@ -999,16 +1001,11 @@ pub fn analyze_starlark_rule(
     }
 }
 
-/// Evaluates a computed attribute default (`default = fn`): the function's parameters are bound
-/// to the rule's (non-label) attribute values, as Bazel's `StarlarkComputedDefault` does.
+/// Evaluates built-in computed defaults that depend on analysis-specific behavior.
 fn computed_default_value(
     f: &Value,
-    attr: &Attribute,
     name: &str,
-    raw_attrs: &Value,
     rule: &RuleInstance,
-    resolver: &Arc<dyn DepResolver>,
-    sibling_repository_layout: bool,
 ) -> Result<AttrValue, String> {
     if let Value::BuiltinFunction(bn) = f {
         if bn == "cc_internal.stl_computed_default_fn" {
@@ -1029,69 +1026,7 @@ fn computed_default_value(
             };
         }
     }
-    let Value::UserFunction(def) = f else { return Err(format!("attribute '{name}': invalid computed default")) };
-    let mut kw = BTreeMap::new();
-    if let Value::Struct(s) = raw_attrs {
-        for p in &def.params {
-            if let Some(v) = s.fields.get(&p.name) {
-                kw.insert(p.name.clone(), v.clone());
-            }
-        }
-    }
-    let mut ctx = EvalContext::default();
-    ctx.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
-    ctx.thread.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
-    let deprecated_label_apis = resolver.package_loader()
-        .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
-        .unwrap_or(true);
-    ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
-    ctx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
-    ctx.host = Some(Arc::new(move |ctx, host_name, pos, _kw| {
-        if host_name == "Label" {
-            let v = pos.first().ok_or_else(|| {
-                zel_starlark::StarlarkError("Label() missing 1 required positional argument: input".into())
-            })?;
-            match v {
-                Value::Label(_) => Ok(v.clone()),
-                Value::String(s) => {
-                    let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
-                        zel_starlark::StarlarkError("Label() requires a defining module or package context".into())
-                    })?;
-                    Label::parse_with_package_context(s, &pkg, &mapping)
-                        .map(Value::Label)
-                        .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                }
-                other => Err(zel_starlark::StarlarkError(format!(
-                    "in call to Label(), parameter 'input' got value of type '{}', want 'string or Label'",
-                    other.type_name()
-                ))),
-            }
-        } else {
-            Err(zel_starlark::StarlarkError(format!("unknown builtin 'host:{host_name}'")))
-        }
-    }));
-    let r = ctx
-        .call_value(f.clone(), vec![], kw)
-        .map_err(|e| format!("in computed default of attribute '{name}': {}", e.0))?;
-    let bad = |r: &Value| format!("attribute '{name}': computed default returned {}", type_name(r));
-    Ok(match (&attr.ty, &r) {
-        (AttrType::Label, Value::None) => AttrValue::Label(None),
-        (AttrType::Label, Value::Label(l)) => AttrValue::Label(Some(l.clone())),
-        (AttrType::LabelList, v) => {
-            let items = sequence(v).ok_or_else(|| bad(&r))?;
-            let mut out = Vec::new();
-            for i in items {
-                match i {
-                    Value::Label(l) => out.push(l),
-                    _ => return Err(bad(&r)),
-                }
-            }
-            AttrValue::LabelList(out)
-        }
-        (AttrType::Bool, Value::Bool(b)) => AttrValue::Bool(*b),
-        (AttrType::String, Value::String(s)) => AttrValue::Str(s.clone()),
-        _ => return Err(bad(&r)),
-    })
+    Err(format!("attribute '{name}': invalid computed default"))
 }
 
 fn provider_key(v: &Value) -> Result<String, String> {
@@ -1626,7 +1561,9 @@ fn finish_target(
     ct.exec_platform = st.inputs.exec_platform.clone();
     ct.exec_group_platforms = st.inputs.exec_group_platforms.clone();
     ct.toolchains = st.inputs.toolchains.clone();
+    ct.toolchain_targets = st.inputs.toolchain_targets.clone();
     ct.exec_group_toolchains = st.inputs.exec_group_toolchains.clone();
+    ct.exec_group_toolchain_targets = st.inputs.exec_group_toolchain_targets.clone();
     ct.extra_make_variables = st.inputs.extra_make_variables.clone();
     Ok(ct)
 }

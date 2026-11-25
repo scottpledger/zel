@@ -309,6 +309,7 @@ pub(crate) struct ToolchainCtx {
     pub deps: Vec<Arc<ConfiguredTarget>>,
     /// Resolved toolchain implementation targets (`ToolchainContext.prerequisiteTargets`).
     pub resolved_targets: Vec<Arc<ConfiguredTarget>>,
+    pub targets_by_type: BTreeMap<String, Arc<ConfiguredTarget>>,
 }
 
 pub(crate) fn resolve_ctx_toolchains(
@@ -375,6 +376,7 @@ pub(crate) fn resolve_ctx_toolchains(
         make_variables: BTreeMap::new(),
         deps: Vec::new(),
         resolved_targets: Vec::new(),
+        targets_by_type: BTreeMap::new(),
     };
     for (req_label, real_label, tt) in &type_aliases {
         out.deps.push(tt.clone());
@@ -390,6 +392,10 @@ pub(crate) fn resolve_ctx_toolchains(
                 let ct = resolver.configured_target(l, cfg)?;
                 out.deps.push(ct.clone());
                 out.resolved_targets.push(ct.clone());
+                out.targets_by_type
+                    .insert(req_label.canonical_form(), ct.clone());
+                out.targets_by_type
+                    .insert(real_label.canonical_form(), ct.clone());
                 if let Some(Value::ProviderInstance { fields, .. }) =
                     ct.providers.get("TemplateVariableInfo")
                 {
@@ -642,6 +648,7 @@ fn analyze_rule_inner(
             inputs.exec_platform = Some(tc.exec_platform.clone());
             inputs.extra_make_variables.extend(tc.make_variables);
             inputs.toolchains.extend(tc.toolchains.clone());
+            inputs.toolchain_targets.extend(tc.targets_by_type);
             // `--incompatible_auto_exec_groups`: automatically creates an exec group keyed by
             // each requested toolchain type's canonical label.
             let auto_eg = cfg.bool_option("incompatible_auto_exec_groups", false);
@@ -663,6 +670,9 @@ fn analyze_rule_inner(
                     inputs
                         .exec_group_platforms
                         .insert(gname.clone(), gtc.exec_platform);
+                    inputs
+                        .exec_group_toolchain_targets
+                        .insert(gname.clone(), gtc.targets_by_type);
                     inputs.exec_group_toolchains.insert(gname, gtc.toolchains);
                 }
             }
@@ -707,6 +717,9 @@ fn analyze_rule_inner(
                 inputs
                     .exec_group_platforms
                     .insert(name.clone(), tc.exec_platform);
+                inputs
+                    .exec_group_toolchain_targets
+                    .insert(name.clone(), tc.targets_by_type);
                 inputs.exec_group_toolchains.insert(name, tc.toolchains);
             }
         }
@@ -733,6 +746,9 @@ fn analyze_rule_inner(
             inputs
                 .exec_group_toolchains
                 .insert("test".to_string(), tc.toolchains);
+            inputs
+                .exec_group_toolchain_targets
+                .insert("test".to_string(), tc.targets_by_type);
         }
         let mut ct = analyze_starlark_rule(rule, &cfg, inputs)?;
         ct.visibility = rule.extra.effective_visibility.clone();
