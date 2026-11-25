@@ -178,7 +178,7 @@ pub fn resolve_select(
                 rule.rule_class
             ));
         }
-        return Ok(definition.default_value());
+        return resolve_default_value(&definition.default_value(), attr, rule, cfg, resolver);
     }
     Ok(value)
 }
@@ -191,35 +191,93 @@ pub fn resolve_select_unset(
     cfg: &BuildConfigurationKey,
     resolver: &dyn DepResolver,
 ) -> Result<AttrValue, String> {
+    resolve_select_unset_inner(av, attr, rule, cfg, resolver, None)
+}
+
+/// Resolve an attribute default, using the type default for unset branches within it.
+pub fn resolve_default_value(
+    av: &AttrValue,
+    attr: &str,
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+) -> Result<AttrValue, String> {
+    if !matches!(av, AttrValue::Select(_) | AttrValue::Unset) {
+        return Ok(av.clone());
+    }
+    let definition = rule
+        .extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.attr(attr))
+        .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+    let type_default = zel_packages::attr::Attribute::new(attr, definition.ty).default_value();
+    let resolved = resolve_select_unset_inner(av, attr, rule, cfg, resolver, Some(&type_default))?;
+    Ok(if matches!(resolved, AttrValue::Unset) {
+        type_default
+    } else {
+        resolved
+    })
+}
+
+fn resolve_select_unset_inner(
+    av: &AttrValue,
+    attr: &str,
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+    default_override: Option<&AttrValue>,
+) -> Result<AttrValue, String> {
     let AttrValue::Select(parts) = av else {
         return Ok(av.clone());
     };
     let mut acc: Option<AttrValue> = None;
     for part in parts {
         let v = match part {
-            SelectPart::Plain(v) => resolve_select_unset(v, attr, rule, cfg, resolver)?,
+            SelectPart::Plain(v) => {
+                resolve_select_unset_inner(v, attr, rule, cfg, resolver, default_override)?
+            }
             SelectPart::Select {
                 entries,
                 no_match_error,
-            } => resolve_selector(entries, no_match_error, attr, rule, cfg, resolver)?,
+            } => resolve_selector(
+                entries,
+                no_match_error,
+                attr,
+                rule,
+                cfg,
+                resolver,
+                default_override,
+            )?,
         };
         acc = Some(match acc {
             None => v,
             Some(a) => {
                 if matches!(a, AttrValue::Unset) || matches!(v, AttrValue::Unset) {
-                    let definition = rule
-                        .extra
-                        .rule_class
-                        .as_ref()
-                        .and_then(|rc| rc.attr(attr))
-                        .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+                    let default = if let Some(default) = default_override {
+                        default.clone()
+                    } else {
+                        let definition = rule
+                            .extra
+                            .rule_class
+                            .as_ref()
+                            .and_then(|rc| rc.attr(attr))
+                            .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+                        resolve_default_value(
+                            &definition.default_value(),
+                            attr,
+                            rule,
+                            cfg,
+                            resolver,
+                        )?
+                    };
                     let a = if matches!(a, AttrValue::Unset) {
-                        definition.default_value()
+                        default.clone()
                     } else {
                         a
                     };
                     let v = if matches!(v, AttrValue::Unset) {
-                        definition.default_value()
+                        default
                     } else {
                         v
                     };
@@ -233,6 +291,7 @@ pub fn resolve_select_unset(
     acc.ok_or_else(|| format!("empty select in attribute '{attr}'"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_selector(
     entries: &[(Label, AttrValue)],
     no_match_error: &str,
@@ -240,6 +299,7 @@ fn resolve_selector(
     rule: &RuleInstance,
     cfg: &BuildConfigurationKey,
     resolver: &dyn DepResolver,
+    default_override: Option<&AttrValue>,
 ) -> Result<AttrValue, String> {
     let label = &rule.label;
     let mut matching: Vec<(Label, AttrValue, Vec<String>)> = Vec::new();
@@ -367,10 +427,10 @@ fn resolve_selector(
         ));
     }
     if let Some((_, v, _)) = matching.into_iter().next() {
-        return resolve_select_unset(&v, attr, rule, cfg, resolver);
+        return resolve_select_unset_inner(&v, attr, rule, cfg, resolver, default_override);
     }
     if let Some(d) = default {
-        return resolve_select_unset(d, attr, rule, cfg, resolver);
+        return resolve_select_unset_inner(d, attr, rule, cfg, resolver, default_override);
     }
     if cfg.bool_option("experimental_debug_selects_always_succeed", false) {
         let definition = rule

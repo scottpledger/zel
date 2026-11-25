@@ -447,18 +447,18 @@ fn convert_rule_attrs(
                 },
             })
         };
-        let av = match explicit {
-            Some(v) => v,
-            None => default_value()?,
-        };
-        let av = crate::select::resolve_select_unset(&av, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
-        let av = if matches!(av, AttrValue::Unset) {
-            if attr.mandatory {
-                return Err(wrap(format!("missing value for mandatory attribute '{name}' in '{}' rule", rule.rule_class)));
+        let av = if let Some(v) = explicit {
+            let resolved = crate::select::resolve_select_unset(&v, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
+            if matches!(resolved, AttrValue::Unset) {
+                if attr.mandatory {
+                    return Err(wrap(format!("missing value for mandatory attribute '{name}' in '{}' rule", rule.rule_class)));
+                }
+                crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
+            } else {
+                resolved
             }
-            default_value()?
         } else {
-            av
+            crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
         };
         if attr.non_empty {
             let is_empty = match &av {

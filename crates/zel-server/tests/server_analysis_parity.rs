@@ -108,6 +108,10 @@ r = rule(implementation = _impl, attrs = {
     "x": attr.string(default = "fallback"),
     "expected": attr.string(),
 })
+nested = rule(implementation = _impl, attrs = {
+    "x": attr.string(default = select({"//:on": "nested", "//conditions:default": "other"})),
+    "expected": attr.string(),
+})
 required = rule(implementation = _impl, attrs = {
     "x": attr.string(mandatory = True),
     "expected": attr.string(),
@@ -124,11 +128,14 @@ computed = rule(implementation = _computed_impl, attrs = {
 "#,
     );
     w.write("BUILD", r#"
-load(":defs.bzl", "r", "required", "computed")
+load(":defs.bzl", "r", "nested", "required", "computed")
 config_setting(name = "on", values = {"define": "a=b"})
 config_setting(name = "refined", define_values = {"a": "b", "c": "d"})
 r(name = "unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "fallback")
 r(name = "concat_unset", x = select({"//conditions:default": "wrong", ":on": None}) + "-suffix", expected = "fallback-suffix")
+nested(name = "nested_default", expected = "nested")
+nested(name = "nested_unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "nested")
+nested(name = "nested_concat_unset", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "nested-suffix")
 filegroup(name = "a")
 filegroup(name = "other")
 # Bazel 9.3.2 precomputes this unset input as "" but resolves it to "a",
@@ -150,6 +157,9 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
     for (target, flags) in [
         ("//:unset", vec!["--define=a=b"]),
         ("//:concat_unset", vec!["--define=a=b"]),
+        ("//:nested_default", vec!["--define=a=b"]),
+        ("//:nested_unset", vec!["--define=a=b"]),
+        ("//:nested_concat_unset", vec!["--define=a=b"]),
         ("//:input_unset", vec!["--define=a=b"]),
         ("//:input_concat_unset", vec!["--define=a=b"]),
         ("//:refine", vec!["--define=a=b", "--define=c=d"]),
