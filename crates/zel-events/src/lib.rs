@@ -336,6 +336,7 @@ struct BepState {
 /// Build Event Protocol stream.
 pub struct Reporter {
     events: Mutex<Vec<Event>>,
+    error_sensing: Mutex<(bool, Option<zel_util::DetailedExitCode>)>,
     handlers: Mutex<Vec<Arc<dyn EventHandler>>>,
     output_filter: Mutex<OutputFilter>,
     bep: Mutex<BepState>,
@@ -351,6 +352,7 @@ impl Default for Reporter {
     fn default() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            error_sensing: Mutex::new((false, None)),
             handlers: Mutex::new(Vec::new()),
             output_filter: Mutex::new(OutputFilter::OutputEverything),
             bep: Mutex::new(BepState {
@@ -466,6 +468,16 @@ impl Reporter {
 
     /// Reports an event: records it and streams it to all handlers right away.
     pub fn handle(&self, event: Event) {
+        if matches!(
+            event.kind,
+            EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
+        ) {
+            let mut sensed = self.error_sensing.lock().unwrap();
+            sensed.0 = true;
+            if sensed.1.is_none() {
+                sensed.1 = event.detailed_exit_code.clone();
+            }
+        }
         if event.kind != EventKind::Error && event.kind != EventKind::Debug {
             if let Some(tag) = &event.tag {
                 if !self.show_output(tag) {
@@ -520,26 +532,11 @@ impl Reporter {
     }
 
     pub fn has_errors(&self) -> bool {
-        self.events.lock().unwrap().iter().any(|e| {
-            matches!(
-                e.kind,
-                EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
-            )
-        })
+        self.error_sensing.lock().unwrap().0
     }
 
     pub fn first_detailed_exit_code(&self) -> Option<zel_util::DetailedExitCode> {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|e| {
-                matches!(
-                    e.kind,
-                    EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
-                )
-            })
-            .find_map(|e| e.detailed_exit_code.clone())
+        self.error_sensing.lock().unwrap().1.clone()
     }
 
     // ------------------------------------------------------------------ BEP
@@ -986,6 +983,24 @@ mod tests {
         );
         reporter.handle(Event::error(None, "second").with_detailed_exit_code(second));
         assert_eq!(reporter.first_detailed_exit_code(), Some(first));
+    }
+
+    #[test]
+    fn reporter_senses_filtered_error_events() {
+        use zel_util::{DetailedExitCode, ExitCode};
+        for kind in [EventKind::Fatal, EventKind::Fail, EventKind::Timeout] {
+            let reporter = Reporter::new();
+            reporter.set_output_filter(OutputFilter::OutputNothing);
+            let code = DetailedExitCode::from_exit_code(ExitCode::BUILD_FAILURE);
+            reporter.handle(
+                Event::of(kind, None, "filtered")
+                    .with_tag("//filtered")
+                    .with_detailed_exit_code(code.clone()),
+            );
+            assert!(reporter.events().is_empty(), "{kind:?}");
+            assert!(reporter.has_errors(), "{kind:?}");
+            assert_eq!(reporter.first_detailed_exit_code(), Some(code));
+        }
     }
 
     #[test]
