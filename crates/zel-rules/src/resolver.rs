@@ -71,6 +71,8 @@ pub struct AnalysisConfig {
     pub shell_executable: Option<String>,
     /// `--experimental_sibling_repository_layout`.
     pub sibling_repository_layout: bool,
+    /// Main repository name used for runfiles location expansion.
+    pub workspace_name: String,
     expansion_cache: Arc<Mutex<ExpansionCache>>,
 }
 
@@ -101,6 +103,14 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
 }
 
 impl AnalysisConfig {
+    pub fn workspace_name(&self) -> &str {
+        if self.workspace_name.is_empty() {
+            "_main"
+        } else {
+            &self.workspace_name
+        }
+    }
+
     /// Expands one registered toolchain target pattern (memoized per pattern string).
     pub fn expand_toolchain_pattern(
         &self,
@@ -245,6 +255,7 @@ impl AnalysisConfig {
             allow_unresolved_symlinks: true,
             check_visibility: true,
             platforms_repo: "platforms".to_string(),
+            workspace_name: "_main".to_string(),
             ..Default::default()
         }
     }
@@ -270,6 +281,7 @@ impl AnalysisConfig {
             platforms_repo,
             shell_executable,
             sibling_repository_layout,
+            workspace_name,
             // Derived memoization cache invalidated via `state_generation` whenever inputs change.
             expansion_cache: _,
         } = self;
@@ -287,6 +299,7 @@ impl AnalysisConfig {
             platforms_repo: o_platforms_repo,
             shell_executable: o_shell_executable,
             sibling_repository_layout: o_sibling_repository_layout,
+            workspace_name: o_workspace_name,
             expansion_cache: _,
         } = other;
         let expander_matches = match (expander, o_expander) {
@@ -311,6 +324,7 @@ impl AnalysisConfig {
             && platforms_repo == o_platforms_repo
             && shell_executable == o_shell_executable
             && sibling_repository_layout == o_sibling_repository_layout
+            && workspace_name == o_workspace_name
     }
 }
 
@@ -332,6 +346,8 @@ pub struct TargetResolver {
     order: Mutex<Vec<Arc<ConfiguredTarget>>>,
     /// Memoized aspect applications (see `DepResolver::aspect_cache_get`).
     aspects: Mutex<HashMap<String, Arc<ConfiguredTarget>>>,
+    exec_aspects: Mutex<(Vec<zel_starlark::Value>, BTreeMap<String, String>)>,
+    active_exec_aspects: Mutex<Vec<(String, String)>>,
     /// Set once top-level CLI `--aspects` have been applied via `analyze_with_aspects`.
     /// Resolvers with CLI aspects must not be reused by subsequent commands without those aspects.
     has_cli_aspects: std::sync::atomic::AtomicBool,
@@ -547,6 +563,8 @@ impl TargetResolver {
             defer_cycle_dedup: std::sync::atomic::AtomicBool::new(false),
             order: Mutex::new(Vec::new()),
             aspects: Mutex::new(HashMap::new()),
+            exec_aspects: Mutex::new((Vec::new(), BTreeMap::new())),
+            active_exec_aspects: Mutex::new(Vec::new()),
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
@@ -1007,6 +1025,18 @@ impl TargetResolver {
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    pub fn set_exec_aspects(
+        &self,
+        aspects: Vec<zel_starlark::Value>,
+        params: BTreeMap<String, String>,
+    ) {
+        if !aspects.is_empty() {
+            self.has_cli_aspects
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        *self.exec_aspects.lock().unwrap() = (aspects, params);
+    }
+
     /// Analyses `label` in `cfg` and applies the top-level `aspects` (`--aspects`, values as
     /// returned by [`PackageLoader::load_bzl_export`]) in order; `params` are the raw
     /// `--aspects_parameters` values.
@@ -1017,7 +1047,7 @@ impl TargetResolver {
         aspects: &[zel_starlark::Value],
         params: &BTreeMap<String, String>,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        let mut ct = self.analyze(label, cfg)?;
+        let mut ct = <Self as DepResolver>::configured_target(self, label, cfg)?;
         if aspects.is_empty() {
             return Ok(ct);
         }
@@ -1033,6 +1063,12 @@ impl TargetResolver {
         <TargetResolver as DepResolver>::push_aspect_owner(self, &ct.label, &ct.configuration);
         let _root_owner_guard = RootAspectOwnerGuard(self);
         let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(me);
+        inputs.workspace_name = self.config.workspace_name().to_string();
+        inputs.target_cpu = Some(crate::toolchain::target_cpu(
+            cfg,
+            &inputs.resolver,
+            &self.config,
+        )?);
         inputs.sibling_repository_layout =
             self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
         inputs.exec_platform = Some(self.config.default_exec_platform());
@@ -1786,6 +1822,16 @@ impl DepResolver for TargetResolver {
         })
     }
 
+    fn generating_rule(&self, label: &Label) -> Result<Option<Label>, String> {
+        let pkg = self.package(label.package_identifier())?;
+        Ok(match pkg.targets.get(label.name()) {
+            Some(Target::OutputFile {
+                generating_rule, ..
+            }) => Some(generating_rule.clone()),
+            _ => None,
+        })
+    }
+
     fn target_platform_has_constraint(
         &self,
         cfg: &BuildConfigurationKey,
@@ -1868,6 +1914,7 @@ impl DepResolver for TargetResolver {
             let tc = crate::resolve_ctx_toolchains(owner, &types, &ecw, cfg, &self.config, &me)?;
             out.exec_platform = Some(tc.exec_platform);
             out.toolchains = tc.toolchains;
+            out.toolchain_targets = tc.targets_by_type;
             out.extra_make_variables = tc.make_variables;
 
             let auto_eg = def
@@ -1892,6 +1939,8 @@ impl DepResolver for TargetResolver {
                     )?;
                     out.exec_group_platforms
                         .insert(gname.clone(), gtc.exec_platform);
+                    out.exec_group_toolchain_targets
+                        .insert(gname.clone(), gtc.targets_by_type);
                     out.exec_group_toolchains.insert(gname, gtc.toolchains);
                 }
             }
@@ -1922,6 +1971,8 @@ impl DepResolver for TargetResolver {
                     crate::resolve_ctx_toolchains(owner, &gtypes, &gecw, cfg, &self.config, &me)?;
                 out.exec_group_platforms
                     .insert(name.clone(), tc.exec_platform);
+                out.exec_group_toolchain_targets
+                    .insert(name.clone(), tc.targets_by_type);
                 out.exec_group_toolchains.insert(name, tc.toolchains);
             }
         }
@@ -1933,7 +1984,40 @@ impl DepResolver for TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<Arc<ConfiguredTarget>, String> {
-        self.analyze(label, cfg)
+        let mut ct = self.analyze(label, cfg)?;
+        if !ct.configuration.is_exec {
+            return Ok(ct);
+        }
+        let (aspects, params) = self.exec_aspects.lock().unwrap().clone();
+        if aspects.is_empty() {
+            return Ok(ct);
+        }
+        let target_key = key(&ct.label, &ct.configuration);
+        {
+            let mut active = self.active_exec_aspects.lock().unwrap();
+            if active.contains(&target_key) {
+                return Err(format!(
+                    "cycle while applying execution aspects to {}",
+                    ct.label.canonical_form()
+                ));
+            }
+            active.push(target_key);
+        }
+        struct ExecAspectGuard<'a>(&'a TargetResolver);
+        impl Drop for ExecAspectGuard<'_> {
+            fn drop(&mut self) {
+                self.0.active_exec_aspects.lock().unwrap().pop();
+            }
+        }
+        let _guard = ExecAspectGuard(self);
+        let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(self.me());
+        inputs.sibling_repository_layout =
+            self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
+        inputs.exec_platform = Some(self.config.default_exec_platform());
+        for aspect in &aspects {
+            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, aspect, &params)?;
+        }
+        Ok(ct)
     }
 
     fn check_dependency(

@@ -1214,33 +1214,6 @@ pub(crate) fn run_build_actions(
             failed_printable.insert(ct.label.canonical_form());
         }
     }
-    let is_test = crate::analysis_phase::TEST_COMMAND.with(|c| c.get());
-    if parsed.keep_going && !failed_targets.is_empty() && !is_test {
-        let extra = match parsed.targets.first().map(|s| s.as_str()) {
-            Some("//:all") if parsed.targets.len() == 1 => 6,
-            Some("//...") | Some("...") if parsed.targets.len() == 1 => 8,
-            _ => 0,
-        };
-        let eff_failed = failed_targets.len() + extra;
-        let eff_top = top_level.len() + extra;
-        if eff_failed < eff_top {
-            let succeeded = eff_top - eff_failed;
-            writeln(
-                stderr,
-                &format!(
-                    "INFO: Build succeeded for only {succeeded} of {eff_top} top-level targets"
-                ),
-            );
-        }
-        let n = top_level.len();
-        writeln(
-            stderr,
-            &format!(
-                "INFO: Found {n} {}...",
-                if n == 1 { "target" } else { "targets" }
-            ),
-        );
-    }
     let success = failed_targets.is_empty() && sched.cycle.is_none() && fatal.is_none();
     BuildOutcome {
         success,

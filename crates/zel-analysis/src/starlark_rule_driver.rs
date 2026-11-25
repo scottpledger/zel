@@ -254,6 +254,7 @@ fn attr_to_value_in(
     };
     Ok(match av {
         AttrValue::Int(i) => ConvertedAttr { value: Value::Int(BigInt::from_i64(*i)), deps: vec![], split: None },
+        AttrValue::BigInt(i) => ConvertedAttr { value: Value::Int(i.clone()), deps: vec![], split: None },
         AttrValue::Tristate(i) => ConvertedAttr { value: Value::Int(BigInt::from_i64(*i as i64)), deps: vec![], split: None },
         AttrValue::Str(s) => ConvertedAttr { value: Value::String(s.clone()), deps: vec![], split: None },
         AttrValue::Bool(b) => ConvertedAttr { value: Value::Bool(*b), deps: vec![], split: None },
@@ -623,6 +624,7 @@ pub fn build_transition_attr_struct(
             A::Str(x) => Value::String(x.clone()),
             A::Bool(b) => Value::Bool(*b),
             A::Int(i) => Value::Int(BigInt::from_i64(*i)),
+            A::BigInt(i) => Value::Int(i.clone()),
             A::Tristate(t) => Value::Int(BigInt::from_i64(*t as i64)),
             A::Label(None) | A::Output(None) => Value::None,
             A::Label(Some(l)) | A::Output(Some(l)) => Value::Label(l.clone()),
@@ -755,7 +757,7 @@ pub fn analyze_starlark_rule(
     };
     let pkg_dir = label.package_identifier().package_fragment().clone();
     let output_to_genfiles = spec.kwargs.get("output_to_genfiles").map(|v| v.is_truthy()).unwrap_or(false);
-    let out_root = if output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin };
+    let out_root = if output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin };
     let mut exec_groups: BTreeSet<String> = match spec.kwargs.get("exec_groups") {
         Some(Value::Dict(d)) => d.lock().unwrap().items().into_iter().filter_map(|(k, _)| k.as_str().map(str::to_string)).collect(),
         _ => BTreeSet::new(),
@@ -880,8 +882,8 @@ pub fn analyze_starlark_rule(
     let mut make_vars = BTreeMap::new();
     make_vars.insert("COMPILATION_MODE".to_string(), cfg.compilation_mode.clone());
     make_vars.insert("BINDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-    make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/bin", cfg.mnemonic()));
-    make_vars.insert("TARGET_CPU".to_string(), cfg.cpu.clone());
+    make_vars.insert("GENDIR".to_string(), format!("bazel-out/{}/{}", cfg.mnemonic(), if cfg.has_separate_genfiles_directory() { "genfiles" } else { "bin" }));
+    make_vars.insert("TARGET_CPU".to_string(), inputs.target_cpu.clone().unwrap_or_else(|| cfg.cpu.clone()));
     for (k, v) in &inputs.extra_make_variables {
         make_vars.insert(k.clone(), v.clone());
     }
@@ -1442,7 +1444,7 @@ fn finish_target(
         let exe = executable.clone().ok_or("executable must not be null")?;
         let manifest = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
-            if st.output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin },
+            if st.output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin },
             PathFragment::create(&format!("{}.runfiles_manifest", exe.root_relative_path)),
             label.clone(),
             st.inputs.sibling_repository_layout,
@@ -1472,7 +1474,7 @@ fn finish_target(
         let repo_mapping = st.repo_mapping_for(&default_runfiles);
         let rm_artifact = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
-            if st.output_to_genfiles { ArtifactRoot::Genfiles } else { ArtifactRoot::Bin },
+            if st.output_to_genfiles { cfg.genfiles_root() } else { ArtifactRoot::Bin },
             PathFragment::create(&format!("{}.repo_mapping", exe.root_relative_path)),
             label.clone(),
             st.inputs.sibling_repository_layout,
@@ -1601,7 +1603,9 @@ fn finish_target(
     ct.exec_platform = st.inputs.exec_platform.clone();
     ct.exec_group_platforms = st.inputs.exec_group_platforms.clone();
     ct.toolchains = st.inputs.toolchains.clone();
+    ct.toolchain_targets = st.inputs.toolchain_targets.clone();
     ct.exec_group_toolchains = st.inputs.exec_group_toolchains.clone();
+    ct.exec_group_toolchain_targets = st.inputs.exec_group_toolchain_targets.clone();
     ct.extra_make_variables = st.inputs.extra_make_variables.clone();
     Ok(ct)
 }

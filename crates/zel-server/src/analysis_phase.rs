@@ -28,6 +28,22 @@ use zel_cmdline::{Label, RepositoryName};
 use zel_packages::{PackageLoader, Target as PkgTarget};
 use zel_rules::{AnalysisConfig, TargetResolver};
 
+pub(crate) fn aspect_parameters(
+    parsed: &ParsedCommandOptions,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut params = BTreeMap::new();
+    for kv in crate::exec_phase::opt_all(parsed, "aspects_parameters") {
+        if let Some((key, value)) = kv.split_once('=') {
+            if let Some(previous) = params.insert(key.to_string(), value.to_string()) {
+                return Err(format!(
+                    "Error in top-level aspects parameters: Multiple entries with same key: {key}={value} and {key}={previous}"
+                ));
+            }
+        }
+    }
+    Ok(params)
+}
+
 /// What the daemon remembers of the previous analysis (`SkyframeBuildView`).
 #[derive(Debug, Clone)]
 pub struct AnalysisCacheState {
@@ -221,6 +237,8 @@ pub(crate) struct AnalysisOutcome {
     pub configured: Vec<ConfiguredTarget>,
     /// Labels whose analysis failed (`--keep_going` only).
     pub failed: Vec<String>,
+    /// Roots analyzed successfully but excluded due to action conflicts.
+    pub conflict_failed: HashSet<String>,
     /// Top-level targets skipped due to target-platform incompatibility (`target_compatible_with`).
     pub skipped_targets: HashSet<String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
@@ -240,6 +258,31 @@ thread_local! {
 }
 
 impl BlazeRuntime {
+    pub(crate) fn load_exec_aspects(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<Vec<zel_starlark::Value>, String> {
+        let rel = self.command_relative_dir(parsed);
+        opt_list(parsed, "exec_aspects")
+            .into_iter()
+            .map(|spec| {
+                if spec == "ValidateTarget" {
+                    return Ok(zel_starlark::Value::Host("native_aspect".into(), spec));
+                }
+                let (file, name) = spec
+                    .rsplit_once('%')
+                    .ok_or_else(|| format!("Aspect '{spec}' is unknown"))?;
+                let label = Self::canonical_option_label(loader, file, &rel)?;
+                let value = loader.load_bzl_export(&label, name)?;
+                if zel_packages::aspect::aspect_of(&value).is_none() {
+                    return Err(format!("'{spec}' is not an aspect"));
+                }
+                Ok(value)
+            })
+            .collect()
+    }
+
     /// Parses a label-valued option (`--platforms=//:p`, `--host_platform=@x//:y`) into canonical
     /// form using the main repository's mapping.
     pub(crate) fn canonical_option_label(
@@ -576,6 +619,7 @@ impl BlazeRuntime {
         loader: &Arc<PackageLoader>,
     ) -> Result<AnalysisConfig, String> {
         let mut acfg = AnalysisConfig::new();
+        acfg.workspace_name = self.dirs.execroot_workspace_name();
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
         // `RegisteredToolchainsFunction`), then the module graph's `register_toolchains`.
@@ -780,6 +824,7 @@ impl BlazeRuntime {
         let can_reuse_resolver = self.skyframe.is_tracking_incremental_state()
             && !parsed.get_bool("discard_analysis_cache").unwrap_or(false)
             && opt_list(parsed, "aspects").is_empty()
+            && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
         let resolver = if can_reuse_resolver {
@@ -845,6 +890,10 @@ impl BlazeRuntime {
         let rel = self.command_relative_dir(parsed);
         let mut aspects = Vec::new();
         for spec in opt_list(parsed, "aspects") {
+            if spec == "ValidateTarget" {
+                aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
+                continue;
+            }
             let loaded = (|| -> Result<zel_starlark::Value, String> {
                 let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
                     format!(
@@ -939,14 +988,20 @@ impl BlazeRuntime {
                 }
             }
         }
-        let mut aspect_params: BTreeMap<String, String> = BTreeMap::new();
-        for kv in crate::exec_phase::opt_all(parsed, "aspects_parameters") {
-            if let Some((k, v)) = kv.split_once('=') {
-                aspect_params.insert(k.to_string(), v.to_string());
-            }
-        }
+        let aspect_params = aspect_parameters(parsed).map_err(|e| {
+            writeln_bytes(stderr, &format!("ERROR: {e}"));
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            ExitCode::BUILD_FAILURE
+        })?;
+        let exec_aspects = self.load_exec_aspects(parsed, loader).map_err(|e| {
+            writeln_bytes(stderr, &format!("ERROR: {e}"));
+            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+            ExitCode::BUILD_FAILURE
+        })?;
+        resolver.set_exec_aspects(exec_aspects, aspect_params.clone());
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
+        let mut conflict_failed = HashSet::new();
         let mut skipped_incompatible = Vec::new();
         let build_tests_only = crate::exec_phase::opt_bool(parsed, "build_tests_only", false);
         let tag_filters = opt_list(parsed, "test_tag_filters");
@@ -1550,9 +1605,16 @@ impl BlazeRuntime {
         let decorated: Vec<Arc<ConfiguredTarget>> = out_roots.iter().flatten().cloned().collect();
         let reachable = resolver.reachable_targets(&decorated);
         Self::report_deprecated_deps(&reachable, loader, stderr);
-        // Action conflicts (`ActionConflictException`): two actions generating the same file.
-        if let Err(c) = TargetResolver::action_graph_for_targets(&reachable, &decorated) {
-            report_analysis_error(stderr, &c.message);
+        let conflicts = zel_analysis::collect_action_conflicts(
+            reachable
+                .iter()
+                .chain(decorated.iter())
+                .flat_map(|ct| ct.typed_actions.iter()),
+        );
+        for c in &conflicts {
+            report_analysis_error(stderr, &c.conflict.message);
+        }
+        if !conflicts.is_empty() && !parsed.keep_going {
             writeln_bytes(
                 stderr,
                 &format!(
@@ -1564,6 +1626,29 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return Err(ExitCode::BUILD_FAILURE);
         }
+        if !conflicts.is_empty() {
+            for root in &mut out_roots {
+                let Some(ct) = root.as_ref() else { continue };
+                let root_reachable = resolver.reachable_targets(std::slice::from_ref(ct));
+                let affected = root_reachable
+                    .iter()
+                    .chain(std::iter::once(ct))
+                    .flat_map(|target| target.typed_actions.iter())
+                    .any(|action| {
+                        conflicts
+                            .iter()
+                            .any(|c| c.actions.iter().any(|other| other.same_instance(action)))
+                    });
+                if affected {
+                    let label = ct.label.canonical_form();
+                    conflict_failed.insert(label.clone());
+                    failed.push(label);
+                    *root = None;
+                }
+            }
+        }
+        let healthy: Vec<_> = out_roots.iter().flatten().cloned().collect();
+        let reachable = resolver.reachable_targets(&healthy);
         let skipped_targets = self.check_platform_incompatibility(
             parsed,
             loader,
@@ -1581,6 +1666,7 @@ impl BlazeRuntime {
             roots: out_roots,
             configured,
             failed,
+            conflict_failed,
             skipped_targets,
             skipped_incompatible,
         })
@@ -2518,17 +2604,22 @@ fn select_actions(
             continue;
         }
         let default_on = selected_group(parsed, "default");
+        let test_command = TEST_COMMAND.with(|c| c.get());
+        let require_test_files =
+            ct.is_test && (test_command || selected_group(parsed, "_hidden_top_level_INTERNAL_"));
         let explicit_non_modifying_groups = opt_list(parsed, "output_groups")
             .iter()
             .any(|s| !s.starts_with('+') && !s.starts_with('-'));
-        if default_on || ct.is_test {
+        if default_on {
             for a in &ct.default_info.files {
                 push_art(&mut work, a.exec_path.path_string());
             }
+        }
+        if default_on || require_test_files {
             if let Some(e) = &ct.default_info.executable {
                 push_art(&mut work, e.exec_path.path_string());
             }
-            if !explicit_non_modifying_groups || ct.is_test {
+            if (default_on && !explicit_non_modifying_groups) || require_test_files {
                 for a in ct
                     .default_info
                     .default_runfiles
@@ -2552,10 +2643,7 @@ fn select_actions(
         }
         let run_validations = crate::exec_phase::opt_bool(parsed, "run_validations", true);
         for (g, files) in &ct.output_groups.groups {
-            if (g == "_validation" && run_validations)
-                || (g.starts_with("_hidden") && (!explicit_non_modifying_groups || ct.is_test))
-                || selected_group(parsed, g)
-            {
+            if (g == "_validation" && run_validations) || selected_group(parsed, g) {
                 for a in files {
                     push_art(&mut work, a.exec_path.path_string());
                 }
@@ -2563,7 +2651,7 @@ fn select_actions(
         }
         // Actions owned by the root that produce nothing consumed elsewhere (FileWrite of the
         // runfiles manifest etc.) are cheap and part of `bazel build`'s runfiles tree.
-        if !explicit_non_modifying_groups || ct.is_test {
+        if (default_on && !explicit_non_modifying_groups) || require_test_files {
             for (ai, a) in ct.actions.iter().enumerate() {
                 if a.outputs()
                     .iter()
@@ -2642,13 +2730,14 @@ fn select_actions(
 
 /// `--output_groups` selection (`BuildRequestOptions.outputGroups`): values without a `+`/`-`
 /// prefix replace the default group; `+g` adds `g`, `-g` removes it.
-fn selected_group(parsed: &ParsedCommandOptions, group: &str) -> bool {
+pub(crate) fn selected_group(parsed: &ParsedCommandOptions, group: &str) -> bool {
     let sel = opt_list(parsed, "output_groups");
     let extra_default = opt_list(parsed, "extra_default_output_groups");
     let replaces = sel
         .iter()
         .any(|s| !s.starts_with('+') && !s.starts_with('-'));
-    let mut on = (group == "default" && !replaces) || extra_default.iter().any(|g| g == group);
+    let mut on = (matches!(group, "default" | "_hidden_top_level_INTERNAL_") && !replaces)
+        || extra_default.iter().any(|g| g == group);
     for s in &sel {
         if let Some(g) = s.strip_prefix('-') {
             if g == group {
@@ -2719,6 +2808,10 @@ pub(crate) fn skyframe_configured_target_function(
                 });
             let loader = PackageLoader::new(zel_packages::LoaderConfig::new(Arc::clone(&fs), repo));
             let mut acfg = AnalysisConfig::new();
+            acfg.workspace_name = zel_exec::layout::execroot_workspace_name(
+                std::path::Path::new(workspace_dir.path_string()),
+                zel_exec::layout::bzlmod_enabled(),
+            );
             if let Some(regs) = command_resolver.registrations() {
                 acfg.toolchain_patterns = regs.toolchains;
                 acfg.execution_platform_patterns = regs.execution_platforms;

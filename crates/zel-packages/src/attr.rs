@@ -68,6 +68,7 @@ pub enum AttrValue {
     /// An explicitly unset select branch, resolved only after choosing the branch.
     Unset,
     Int(i64),
+    BigInt(zel_starlark::BigInt),
     Str(String),
     Bool(bool),
     Tristate(i32),
@@ -802,6 +803,7 @@ impl AttrValue {
         match self {
             Self::Unset => Value::None,
             Self::Int(i) => Value::Int(zel_starlark::BigInt::from_i64(*i)),
+            Self::BigInt(i) => Value::Int(i.clone()),
             Self::Str(s) => Value::String(s.clone()),
             Self::Bool(b) => Value::Bool(*b),
             Self::Tristate(t) => Value::Int(zel_starlark::BigInt::from_i64(i64::from(*t))),

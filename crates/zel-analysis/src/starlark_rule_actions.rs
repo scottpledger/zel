@@ -168,8 +168,7 @@ fn host_method(
                     && !st.cfg.is_exec,
             )),
             "runfiles_enabled" => Ok(Value::Bool(st.cfg.env.runfiles_enabled)),
-            // Genfiles are merged into bin in this implementation.
-            "has_separate_genfiles_directory" => Ok(Value::Bool(false)),
+            "has_separate_genfiles_directory" => Ok(Value::Bool(st.cfg.has_separate_genfiles_directory())),
             "disabled_features" => {
                 check_kwargs("disabled_features", pos, kw, &[])?;
                 let fs = FeatureSet::parse(&st.cfg.global_features());
@@ -331,18 +330,6 @@ pub fn target_runfiles(t: &ConfiguredTarget, data: bool) -> Runfiles {
         rf = rf.merge(&Runfiles { artifacts: t.default_info.files.clone(), ..Default::default() });
     }
     rf
-}
-
-fn repo_mapping_for_target(st: &CtxState) -> zel_cmdline::RepositoryMapping {
-    let owner = st.label.repository().clone();
-    let entries = st
-        .inputs
-        .resolver
-        .repo_mapping_entries(owner.name())
-        .into_iter()
-        .map(|(a, c)| (a, zel_cmdline::RepositoryName::create_unvalidated(c)))
-        .collect();
-    zel_cmdline::RepositoryMapping::new(entries, owner)
 }
 
 fn insert_target_location_keys(map: &mut BTreeMap<Label, Vec<Artifact>>, t: &ConfiguredTarget, files: Vec<Artifact>) {
