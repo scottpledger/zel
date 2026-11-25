@@ -601,7 +601,7 @@ mod tests {
                 PackageGroupContents {
                     specs: vec![spec("-//a/secret").unwrap()],
                     includes: vec![PackageGroupContents::from_specs(vec![
-                        spec("//a/secret").unwrap(),
+                        spec("//a/secret").unwrap()
                     ])],
                 },
             ],

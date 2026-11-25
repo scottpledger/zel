@@ -686,6 +686,61 @@ aspect_with_private_dep = aspect(
 }
 
 #[test]
+fn required_base_aspect_private_attribute_uses_aspect_definition_package() {
+    let ws = Ws::new(&[
+        (
+            "rule/defs.bzl",
+            "def _impl(ctx):\n    return []\n\nbase_rule = rule(implementation = _impl)\n",
+        ),
+        (
+            "rule/BUILD",
+            "load(\":defs.bzl\", \"base_rule\")\nbase_rule(name = \"subject\")\n",
+        ),
+        (
+            "aspect/defs.bzl",
+            r#"
+def _base_impl(target, ctx):
+    return []
+
+base_aspect = aspect(
+    implementation = _base_impl,
+    attrs = {"_dep": attr.label(default = "//secret:dep")},
+)
+
+def _outer_impl(target, ctx):
+    return []
+
+outer_aspect = aspect(implementation = _outer_impl, requires = [base_aspect])
+"#,
+        ),
+        ("aspect/BUILD", ""),
+        (
+            "secret/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//aspect:__pkg__\"])\n",
+        ),
+    ]);
+    let (resolver, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let aspect = resolver
+        .loader()
+        .load_bzl_export(
+            &Label::parse_canonical("//aspect:defs.bzl").unwrap(),
+            "outer_aspect",
+        )
+        .unwrap();
+    resolver
+        .analyze_with_aspects(
+            &Label::parse_canonical("//rule:subject").unwrap(),
+            &cfg,
+            &[aspect],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+}
+
+#[test]
 fn target_compatible_with_checks_visibility_and_late_bound_attrs_are_exempt() {
     let ws = Ws::new(&[
         (
@@ -700,23 +755,22 @@ fn target_compatible_with_checks_visibility_and_late_bound_attrs_are_exempt() {
     ]);
 
     let incompatible_err = ws.analyze("//client:bad").unwrap_err();
-    assert!(incompatible_err.contains("Visibility error"), "{incompatible_err}");
+    assert!(
+        incompatible_err.contains("Visibility error"),
+        "{incompatible_err}"
+    );
 
     let resolver = ws.resolver();
     let package = resolver
         .loader()
-        .load_package(
-            &zel_cmdline::PackageIdentifier::create_in_main_repo("client").unwrap(),
-        )
+        .load_package(&zel_cmdline::PackageIdentifier::create_in_main_repo("client").unwrap())
         .unwrap();
     let Some(Target::Rule(mut consumer)) = package.targets.get("consumer").cloned() else {
         panic!("expected consumer rule");
     };
     let mut rule_class = (**consumer.extra.rule_class.as_ref().unwrap()).clone();
-    let mut late_bound = zel_packages::attr::Attribute::new(
-        "_late",
-        zel_packages::attr::AttrType::Label,
-    );
+    let mut late_bound =
+        zel_packages::attr::Attribute::new("_late", zel_packages::attr::AttrType::Label);
     late_bound.late_bound = Some(("CoreOptions".into(), "late_bound_option".into()));
     rule_class.attrs.insert("_late".into(), late_bound);
     consumer.extra.rule_class = Some(Arc::new(rule_class));
@@ -752,7 +806,10 @@ fn output_file_testonly_is_flagged_and_visibility_and_testonly_both_report() {
         AnalysisConfig::new(),
     );
     let default_err = resolver
-        .analyze(&Label::parse_canonical("//client:consumer").unwrap(), &default_cfg)
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &default_cfg,
+        )
         .unwrap_err();
     assert!(default_err.contains("Visibility error"), "{default_err}");
     assert!(!default_err.contains("testonly"), "{default_err}");
@@ -767,7 +824,10 @@ fn output_file_testonly_is_flagged_and_visibility_and_testonly_both_report() {
     );
     let (resolver, enabled_cfg) = ws.resolver_with(enabled_cfg, AnalysisConfig::new());
     let enabled_err = resolver
-        .analyze(&Label::parse_canonical("//client:consumer").unwrap(), &enabled_cfg)
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &enabled_cfg,
+        )
         .unwrap_err();
     assert!(enabled_err.contains("Visibility error"), "{enabled_err}");
     assert!(enabled_err.contains("testonly"), "{enabled_err}");

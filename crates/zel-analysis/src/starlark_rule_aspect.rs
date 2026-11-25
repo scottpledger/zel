@@ -474,7 +474,9 @@ fn apply_aspect_path(
                     }
                 }
             }
-            let (base_asp_inputs, _) = build_aspect_exec_inputs(base_def)?;
+            let (mut base_asp_inputs, _) = build_aspect_exec_inputs(base_def)?;
+            base_asp_inputs.private_attr_visibility_origin =
+                Label::parse_canonical(&base_def.defined_in.lock().unwrap()).ok();
             let sub_bundle = convert_rule_attrs(
                 &brule,
                 &base_asp_attrs,

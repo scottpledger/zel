@@ -1640,11 +1640,7 @@ impl TargetResolver {
         self.is_visible_rec(spec, from)
     }
 
-    fn is_visible_rec(
-        &self,
-        spec: &Label,
-        from: &PackageIdentifier,
-    ) -> Result<bool, String> {
+    fn is_visible_rec(&self, spec: &Label, from: &PackageIdentifier) -> Result<bool, String> {
         let name = spec.name();
         if spec.repository().is_main() && spec.package_name() == "visibility" {
             match name {
@@ -1674,7 +1670,7 @@ impl TargetResolver {
         &self,
         group: &Label,
     ) -> Result<zel_packages::pkg_spec::PackageGroupContents, String> {
-        zel_packages::pkg_spec::resolve_package_group(group, |label| {
+        zel_packages::pkg_spec::resolve_package_group(group, |label: &Label| {
             let package = self.package(label.package_identifier())?;
             let Some(Target::PackageGroup { packages, .. }) = package.targets.get(label.name())
             else {
@@ -1692,12 +1688,8 @@ impl TargetResolver {
             let specs = packages
                 .iter()
                 .map(|raw| {
-                    zel_packages::pkg_spec::PackageSpec::parse(
-                        &mapping,
-                        label.repository(),
-                        raw,
-                    )
-                    .map_err(|e| format!("package group '{}': {e}", label.canonical_form()))
+                    zel_packages::pkg_spec::PackageSpec::parse(&mapping, label.repository(), raw)
+                        .map_err(|e| format!("package group '{}': {e}", label.canonical_form()))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             let includes = package
@@ -2041,13 +2033,13 @@ impl DepResolver for TargetResolver {
         // Visibility for late-bound and internal toolchain dependencies is checked elsewhere.
         let skip_vis = is_late_bound
             || matches!(
-            attr,
-            "$toolchains"
-                | "$target_platform"
-                | "$exec_platform"
-                | "$genrule_setup"
-                | "[toolchain dependency: test]"
-        );
+                attr,
+                "$toolchains"
+                    | "$target_platform"
+                    | "$exec_platform"
+                    | "$genrule_setup"
+                    | "[toolchain dependency: test]"
+            );
         let mut errors = Vec::new();
         if self.config.check_visibility && !skip_vis {
             // Visibility of a private (underscore) attribute's default is checked from the
