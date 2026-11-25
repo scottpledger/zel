@@ -47,8 +47,10 @@ impl VendorFile {
     pub fn load_or_init(vendor_dir: &Path) -> Result<Self, String> {
         let path = vendor_dir.join(VENDOR_FILE_NAME);
         if !path.exists() {
-            let _ = fs::create_dir_all(vendor_dir);
-            let _ = fs::write(&path, VENDOR_FILE_HEADER);
+            fs::create_dir_all(vendor_dir)
+                .map_err(|e| format!("ERROR: error creating vendor directory: {e}"))?;
+            fs::write(&path, VENDOR_FILE_HEADER)
+                .map_err(|e| format!("ERROR: error writing VENDOR.bazel file: {e}"))?;
             return Ok(Self::default());
         }
         Self::load(vendor_dir)
@@ -87,6 +89,8 @@ impl VendorFile {
                                         .to_string(),
                                 ));
                             };
+                            zel_cmdline::RepositoryName::validate(rest)
+                                .map_err(|e| StarlarkError(e.to_string()))?;
                             repos.push(rest.to_string());
                         }
                         other => {
@@ -357,5 +361,29 @@ pin("@@c+")
     fn vendor_file_requires_double_at() {
         let content = r#"ignore("a+")"#;
         assert!(VendorFile::parse(content).is_err());
+    }
+
+    #[test]
+    fn vendor_file_validates_canonical_names() {
+        for builtin in ["ignore", "pin"] {
+            for name in [".", "..", "a/b", "é", "a b"] {
+                let content = format!(r#"{builtin}("@@{name}")"#);
+                assert!(VendorFile::parse(&content).is_err(), "{content}");
+            }
+            let content = format!(r#"{builtin}("@@", "@@a-Z_0.+")"#);
+            assert!(VendorFile::parse(&content).is_ok(), "{content}");
+        }
+    }
+
+    #[test]
+    fn load_or_init_propagates_directory_errors() {
+        let parent = std::env::temp_dir().join(format!(
+            "zel-vendor-file-parent-{}",
+            std::process::id()
+        ));
+        fs::write(&parent, b"not a directory").unwrap();
+        let result = VendorFile::load_or_init(&parent.join("vendor"));
+        fs::remove_file(&parent).unwrap();
+        assert!(result.is_err());
     }
 }
