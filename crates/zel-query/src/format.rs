@@ -130,6 +130,7 @@ pub struct FormatOpts {
     pub output: String,
     pub printer: LabelPrinter,
     pub order: OrderOutput,
+    pub incompatible_lexicographical_output: bool,
     pub line_terminator: String,
     pub relative_locations: bool,
     pub display_full_kind: bool,
@@ -164,6 +165,7 @@ impl Default for FormatOpts {
             output: "label".into(),
             printer: LabelPrinter::default(),
             order: OrderOutput::Auto,
+            incompatible_lexicographical_output: true,
             line_terminator: "\n".into(),
             relative_locations: false,
             display_full_kind: false,
@@ -216,7 +218,9 @@ pub fn is_streamed(name: &str) -> bool {
 
 /// Whether an ordering option makes the result lexicographically sorted before output.
 pub fn lexicographically_sort(opts: &FormatOpts) -> bool {
-    opts.order == OrderOutput::Auto && is_streamed(&opts.output)
+    opts.order == OrderOutput::Auto
+        && opts.incompatible_lexicographical_output
+        && is_streamed(&opts.output)
 }
 
 /// Orders `nodes` for a streamed formatter according to `--order_output`.
@@ -228,6 +232,7 @@ pub fn order_nodes(
 ) -> Vec<Node> {
     match opts.order {
         OrderOutput::No => nodes.to_vec(),
+        OrderOutput::Auto if !opts.incompatible_lexicographical_output => nodes.to_vec(),
         OrderOutput::Auto if top_somepath => nodes.to_vec(),
         OrderOutput::Auto => {
             let mut v = nodes.to_vec();

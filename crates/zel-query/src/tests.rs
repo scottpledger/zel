@@ -572,6 +572,41 @@ fn order_output_deps_and_full() {
 }
 
 #[test]
+fn no_lexicographical_auto_disables_graphless_query() {
+    let ws = tree();
+    let resolver = ws.resolver();
+    let env = crate::target_env::TargetEnv::new(&resolver, QueryOpts::default());
+    let nodes: Vec<_> = ["//app:other", "//app:app"]
+        .iter()
+        .map(|s| crate::engine::Node::new(zel_cmdline::Label::parse_canonical(s).unwrap()))
+        .collect();
+    let mut fmt = FormatOpts::default();
+    assert_eq!(
+        crate::format::order_nodes(&env, &nodes, &fmt, false)[0],
+        nodes[1]
+    );
+    fmt.incompatible_lexicographical_output = false;
+    assert_eq!(crate::format::order_nodes(&env, &nodes, &fmt, false), nodes);
+
+    let result = q(&ws, "//app:app", |q, f| {
+        q.graphless_query = Some(true);
+        f.incompatible_lexicographical_output = false;
+    });
+    assert_eq!(result.exit_code, 2);
+    assert!(result
+        .stderr
+        .iter()
+        .any(|e| e.contains("requires --order_output")));
+
+    let result = q(&ws, "//app:app", |q, f| {
+        q.graphless_query = Some(true);
+        f.incompatible_lexicographical_output = false;
+        f.order = OrderOutput::No;
+    });
+    assert_eq!(result.exit_code, 0, "{:?}", result.stderr);
+}
+
+#[test]
 fn minrank_maxrank() {
     let ws = tree();
     let o = q(&ws, "deps(//app:other)", |_, f| f.output = "minrank".into());

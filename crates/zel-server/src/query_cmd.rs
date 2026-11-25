@@ -153,6 +153,11 @@ impl BlazeRuntime {
             output,
             printer,
             order,
+            incompatible_lexicographical_output: flag(
+                parsed,
+                "incompatible_lexicographical_output",
+                true,
+            ),
             line_terminator: if flag(parsed, "line_terminator_null", false) {
                 "\0".into()
             } else {

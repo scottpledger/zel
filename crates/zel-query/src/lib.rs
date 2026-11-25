@@ -75,10 +75,7 @@ pub fn run_query(
     }
     let mut opts = opts.clone();
     let streamed = format::is_streamed(&fmt.output)
-        && matches!(
-            fmt.order,
-            format::OrderOutput::No | format::OrderOutput::Auto
-        );
+        && (fmt.order == format::OrderOutput::No || format::lexicographically_sort(fmt));
     opts.sky = streamed && (!opts.universe_scope.is_empty() || opts.infer_universe_scope);
     // `QueryEnvironmentBasedCommand`: YES requires a streaming formatter and ordering.
     if opts.graphless_query == Some(true) && !streamed {
@@ -350,6 +347,16 @@ pub fn run_genquery(
             "--noxml:line_numbers" => fmt.xml_line_numbers = false,
             "--xml:default_values" => fmt.xml_default_values = true,
             "--noxml:default_values" => fmt.xml_default_values = false,
+            "--incompatible_lexicographical_output" => {
+                fmt.incompatible_lexicographical_output = true
+            }
+            "--noincompatible_lexicographical_output" => {
+                fmt.incompatible_lexicographical_output = false
+            }
+            _ if o.starts_with("--incompatible_lexicographical_output=") => {
+                fmt.incompatible_lexicographical_output =
+                    parse_bool_opt(o, &o["--incompatible_lexicographical_output=".len()..])?;
+            }
             "--graph:factored" => fmt.graph_factored = true,
             "--nograph:factored" => fmt.graph_factored = false,
             _ if o.starts_with("--graph:factored=") => {
@@ -414,12 +421,7 @@ pub fn run_genquery(
     fmt.implicit_deps = qopts.implicit_deps;
     fmt.tool_deps = qopts.tool_deps;
     fmt.nodep_deps = qopts.nodep_deps;
-    let graphless = format::is_streamed(&fmt.output);
-    fmt.order = if graphless {
-        format::OrderOutput::Auto
-    } else {
-        format::OrderOutput::Full
-    };
+    let graphless = format::lexicographically_sort(&fmt);
 
     let resolver = PatternResolver::new(loader.clone(), zel_vfs::PathFragment::empty());
     let scope_probe = TargetEnv::new(&resolver, QueryOpts::default());
