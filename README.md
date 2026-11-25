@@ -43,6 +43,12 @@ cargo test --workspace
 ./scripts/zel_compat_test.sh
 ```
 
+The experimental standalone Starlark interpreter is available with
+`cargo run -p zel-starlark --features cli --bin zel-starlark`. Pass `-- -c 'print(1)'`
+to execute a command, or omit `-c` for the basic REPL. Compound statements in the
+REPL are terminated by a blank line. The REPL does not yet support all multiline
+input forms, and the Starlark debugger server is not implemented.
+
 ### With Bazel (`@rules_rs`) or Zel (Self-Hosted)
 
 ```bash
