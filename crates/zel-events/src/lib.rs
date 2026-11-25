@@ -516,7 +516,7 @@ impl Reporter {
             .lock()
             .unwrap()
             .iter()
-            .any(|e| e.kind == EventKind::Error)
+            .any(|e| matches!(e.kind, EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout))
     }
 
     // ------------------------------------------------------------------ BEP
@@ -931,6 +931,18 @@ mod tests {
         assert_eq!(out.err_string(), "INFO: first\nERROR: second\n");
         assert_eq!(r.events().len(), 2);
         assert!(r.has_errors());
+    }
+
+    #[test]
+    fn reporter_recognizes_all_error_kinds() {
+        for kind in [EventKind::Error, EventKind::Fatal, EventKind::Fail, EventKind::Timeout] {
+            let reporter = Reporter::new();
+            reporter.handle(Event::of(kind, None, "failure"));
+            assert!(reporter.has_errors(), "{kind:?}");
+        }
+        let reporter = Reporter::new();
+        reporter.handle(Event::warning(None, "warning"));
+        assert!(!reporter.has_errors());
     }
 
     #[test]

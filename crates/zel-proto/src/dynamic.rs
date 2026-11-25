@@ -667,7 +667,7 @@ fn json_str(s: &str, out: &mut String) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            // JsonFormat escapes <, >, & and ' ? No: it only escapes control chars + U+2028/9.
+            '<' | '>' | '&' | '=' | '\'' => out.push_str(&format!("\\u{:04x}", c as u32)),
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
             c => out.push(c),
@@ -755,6 +755,10 @@ fn text_escape(bytes: &[u8]) -> String {
     let mut s = String::new();
     for &b in bytes {
         match b {
+            0x07 => s.push_str("\\a"),
+            0x08 => s.push_str("\\b"),
+            0x0b => s.push_str("\\v"),
+            0x0c => s.push_str("\\f"),
             b'\n' => s.push_str("\\n"),
             b'\r' => s.push_str("\\r"),
             b'\t' => s.push_str("\\t"),
@@ -1075,6 +1079,14 @@ pub fn format_duration(secs: i64, nanos: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_control_and_html_characters() {
+        assert_eq!(text_escape(&[7, 8, 11, 12, 0]), "\\a\\b\\v\\f\\000");
+        let mut out = String::new();
+        json_str("<>&='\"\n\u{2028}", &mut out);
+        assert_eq!(out, r#""\u003c\u003e\u0026\u003d\u0027\"\n\u2028""#);
+    }
 
     #[test]
     fn roundtrip_and_formats() {
