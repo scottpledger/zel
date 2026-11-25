@@ -1669,8 +1669,7 @@ mod tests {
         let opt = parse_linux_sandbox_args(
             "ls",
             &s(&[
-                "-M", "/z", "-m", "/target", "-M", "/a", "-m", "/target", "-M",
-                "/same", "true",
+                "-M", "/z", "-m", "/target", "-M", "/a", "-m", "/target", "-M", "/same", "true",
             ]),
         )
         .unwrap();

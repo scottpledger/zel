@@ -641,44 +641,21 @@ pub fn usage_text(program: &str, error: &str) -> String {
 /// `sscanf(optarg, "%lf", &x) == 1` semantics: a leading floating point number; trailing garbage
 /// is ignored.
 fn scan_double(s: &str) -> Option<f64> {
-    let t = s.trim_start();
-    let mut end = 0;
-    let b = t.as_bytes();
-    let mut seen_digit = false;
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
+    extern "C" {
+        fn strtod(s: *const std::ffi::c_char, end: *mut *mut std::ffi::c_char) -> f64;
     }
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-        seen_digit = true;
-        end = i;
+    let c = std::ffi::CString::new(s).ok()?;
+    let mut end = std::ptr::null_mut();
+    let value = unsafe { strtod(c.as_ptr(), &mut end) };
+    (end != c.as_ptr().cast_mut()).then_some(value)
+}
+
+fn duration_from_secs(secs: f64) -> Duration {
+    if secs.is_nan() || secs <= 0.0 {
+        Duration::ZERO
+    } else {
+        Duration::try_from_secs_f64(secs).unwrap_or(Duration::MAX)
     }
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-            seen_digit = true;
-            end = i;
-        }
-    }
-    if !seen_digit {
-        return None;
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        let mut j = i + 1;
-        if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
-            j += 1;
-        }
-        let ds = j;
-        while j < b.len() && b[j].is_ascii_digit() {
-            j += 1;
-        }
-        if j > ds {
-            end = j;
-        }
-    }
-    t[..end].parse().ok()
 }
 
 /// Parses `argv[1..]` like `ParseCommandLine`/`ParseOptions`. Errors are the full `Usage()` text
@@ -696,121 +673,125 @@ pub fn parse_args(program: &str, args: &[String]) -> Result<ProcessWrapperOption
         if !a.starts_with('-') || a == "-" {
             break;
         }
-        // Normalize into (short-char, optional inline value).
-        let (c, inline): (char, Option<String>) = if let Some(long) = a.strip_prefix("--") {
+        let mut short = "";
+        let mut long_option = None;
+        if let Some(long) = a.strip_prefix("--") {
             let (name, val) = match long.split_once('=') {
                 Some((n, v)) => (n, Some(v.to_string())),
                 None => (long, None),
             };
-            let mapped = match name {
-                "graceful_sigterm" => 'g',
-                "timeout" => 't',
-                "kill_delay" => 'k',
-                "stdout" => 'o',
-                "stderr" => 'e',
-                "stats" => 's',
-                "debug" => 'd',
-                _ => {
-                    return Err(usage_text(
-                        program,
-                        &format!("Unrecognized argument: -? ({})", i + 1),
-                    ))
+            let options = [
+                ("graceful_sigterm", 'g'),
+                ("timeout", 't'),
+                ("kill_delay", 'k'),
+                ("stdout", 'o'),
+                ("stderr", 'e'),
+                ("stats", 's'),
+                ("debug", 'd'),
+            ];
+            let exact = options.iter().find(|(n, _)| *n == name);
+            let mut matching = options.iter().filter(|(n, _)| n.starts_with(name));
+            let selected = exact.or_else(|| {
+                let first = matching.next()?;
+                matching.next().is_none().then_some(first)
+            });
+            let c = selected.map(|(_, c)| *c).ok_or_else(|| {
+                usage_text(program, &format!("Unrecognized argument: -? ({})", i + 1))
+            })?;
+            if matches!(c, 'g' | 'd') && val.is_some() {
+                return Err(usage_text(
+                    program,
+                    &format!("Unrecognized argument: -? ({})", i + 1),
+                ));
+            }
+            long_option = Some((c, val));
+        } else {
+            short = &a[1..];
+        }
+        while long_option.is_some() || !short.is_empty() {
+            let (c, inline) = if let Some(option) = long_option.take() {
+                option
+            } else {
+                let c = short.chars().next().unwrap();
+                short = &short[c.len_utf8()..];
+                if matches!(c, 't' | 'k' | 'o' | 'e' | 's') && !short.is_empty() {
+                    let value = short.to_string();
+                    short = "";
+                    (c, Some(value))
+                } else {
+                    (c, None)
                 }
             };
-            (mapped, val)
-        } else {
-            let mut chars = a[1..].chars();
-            let c = chars.next().unwrap();
-            let rest: String = chars.collect();
-            (c, if rest.is_empty() { None } else { Some(rest) })
-        };
-        let takes_arg = matches!(c, 't' | 'k' | 'o' | 'e' | 's');
-        let known = takes_arg || matches!(c, 'g' | 'd');
-        if !known {
-            return Err(usage_text(
-                program,
-                &format!("Unrecognized argument: -{c} ({})", i + 1),
-            ));
-        }
-        let mut value = None;
-        if takes_arg {
-            value = match inline {
-                Some(v) => Some(v),
-                None => {
-                    i += 1;
-                    match args.get(i) {
-                        Some(v) => Some(v.clone()),
-                        None => {
-                            return Err(usage_text(
-                                program,
-                                &format!("Flag -{c} requires an argument"),
-                            ))
+            let takes_arg = matches!(c, 't' | 'k' | 'o' | 'e' | 's');
+            let known = takes_arg || matches!(c, 'g' | 'd');
+            if !known {
+                return Err(usage_text(
+                    program,
+                    &format!("Unrecognized argument: -{c} ({})", i + 1),
+                ));
+            }
+            let mut value = None;
+            if takes_arg {
+                value = match inline {
+                    Some(v) => Some(v),
+                    None => {
+                        i += 1;
+                        match args.get(i) {
+                            Some(v) => Some(v.clone()),
+                            None => {
+                                return Err(usage_text(
+                                    program,
+                                    &format!("Flag -{c} requires an argument"),
+                                ))
+                            }
                         }
                     }
+                };
+            }
+            match c {
+                'g' => opt.graceful_sigterm = true,
+                'd' => opt.debug = true,
+                't' => {
+                    let v = value.unwrap();
+                    opt.timeout_secs = scan_double(&v).ok_or_else(|| {
+                        usage_text(program, &format!("Invalid timeout (-t) value: {v}"))
+                    })?;
                 }
-            };
-        } else if inline.is_some() && !a.starts_with("--") {
-            // Bundled short flags such as `-gd`.
-            let mut flags = vec![c];
-            flags.extend(inline.as_ref().unwrap().chars());
-            for f in flags {
-                match f {
-                    'g' => opt.graceful_sigterm = true,
-                    'd' => opt.debug = true,
-                    other => {
+                'k' => {
+                    let v = value.unwrap();
+                    opt.kill_delay_secs = scan_double(&v).ok_or_else(|| {
+                        usage_text(program, &format!("Invalid kill delay (-k) value: {v}"))
+                    })?;
+                }
+                'o' => {
+                    if opt.stdout_path.as_deref().is_some_and(|s| !s.is_empty()) {
                         return Err(usage_text(
                             program,
-                            &format!("Unrecognized argument: -{other} ({})", i + 1),
-                        ))
+                            "Cannot redirect stdout (-o) to more than one destination.",
+                        ));
                     }
+                    opt.stdout_path = value.filter(|v| !v.is_empty());
                 }
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            'g' => opt.graceful_sigterm = true,
-            'd' => opt.debug = true,
-            't' => {
-                let v = value.unwrap();
-                opt.timeout_secs = scan_double(&v).ok_or_else(|| {
-                    usage_text(program, &format!("Invalid timeout (-t) value: {v}"))
-                })?;
-            }
-            'k' => {
-                let v = value.unwrap();
-                opt.kill_delay_secs = scan_double(&v).ok_or_else(|| {
-                    usage_text(program, &format!("Invalid kill delay (-k) value: {v}"))
-                })?;
-            }
-            'o' => {
-                if opt.stdout_path.as_deref().is_some_and(|s| !s.is_empty()) {
-                    return Err(usage_text(
-                        program,
-                        "Cannot redirect stdout (-o) to more than one destination.",
-                    ));
+                'e' => {
+                    if opt.stderr_path.as_deref().is_some_and(|s| !s.is_empty()) {
+                        return Err(usage_text(
+                            program,
+                            "Cannot redirect stderr (-e) to more than one destination.",
+                        ));
+                    }
+                    opt.stderr_path = value.filter(|v| !v.is_empty());
                 }
-                opt.stdout_path = value.filter(|v| !v.is_empty());
-            }
-            'e' => {
-                if opt.stderr_path.as_deref().is_some_and(|s| !s.is_empty()) {
-                    return Err(usage_text(
-                        program,
-                        "Cannot redirect stderr (-e) to more than one destination.",
-                    ));
+                's' => {
+                    if opt.stats_path.as_deref().is_some_and(|s| !s.is_empty()) {
+                        return Err(usage_text(
+                            program,
+                            "Cannot write stats (-s) to more than one destination.",
+                        ));
+                    }
+                    opt.stats_path = value.filter(|v| !v.is_empty());
                 }
-                opt.stderr_path = value.filter(|v| !v.is_empty());
+                _ => unreachable!(),
             }
-            's' => {
-                if opt.stats_path.as_deref().is_some_and(|s| !s.is_empty()) {
-                    return Err(usage_text(
-                        program,
-                        "Cannot write stats (-s) to more than one destination.",
-                    ));
-                }
-                opt.stats_path = value.filter(|v| !v.is_empty());
-            }
-            _ => unreachable!(),
         }
         i += 1;
     }
@@ -1162,8 +1143,8 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     #[cfg_attr(unix, allow(unused_mut))]
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
-    let timeout = (opt.timeout_secs > 0.0).then(|| Duration::from_secs_f64(opt.timeout_secs));
-    let kill_delay = Duration::from_secs_f64(opt.kill_delay_secs.max(0.0));
+    let timeout = (opt.timeout_secs > 0.0).then(|| duration_from_secs(opt.timeout_secs));
+    let kill_delay = duration_from_secs(opt.kill_delay_secs);
     let mut term_sent: Option<Instant> = None;
     let mut killed = false;
     let mut wrapper_sig: Option<i32> = None;
@@ -1494,8 +1475,8 @@ pub fn run(
         v
     };
 
-    let timeout = (opt.timeout_secs > 0.0).then(|| Duration::from_secs_f64(opt.timeout_secs));
-    let kill_delay = Duration::from_secs_f64(opt.kill_delay_secs.max(0.0));
+    let timeout = (opt.timeout_secs > 0.0).then(|| duration_from_secs(opt.timeout_secs));
+    let kill_delay = duration_from_secs(opt.kill_delay_secs);
     let mut term_sent: Option<Instant> = None;
     let mut killed = false;
     let mut timed_out = false;
@@ -1769,7 +1750,36 @@ mod tests {
         assert_eq!(scan_double("10s"), Some(10.0));
         assert_eq!(scan_double(".5"), Some(0.5));
         assert_eq!(scan_double("1e2"), Some(100.0));
+        assert_eq!(scan_double("-0x1.8p+2tail"), Some(-6.0));
+        assert_eq!(scan_double("INF"), Some(f64::INFINITY));
+        assert!(scan_double("nan").unwrap().is_nan());
         assert_eq!(scan_double("x"), None);
+    }
+
+    #[test]
+    fn clustered_and_abbreviated_options() {
+        let opt = parse_args("pw", &s(&["-dt5", "-gdo", "file", "--kill_d=2", "cmd"])).unwrap();
+        assert!(opt.debug && opt.graceful_sigterm);
+        assert_eq!(opt.timeout_secs, 5.0);
+        assert_eq!(opt.kill_delay_secs, 2.0);
+        assert_eq!(opt.stdout_path.as_deref(), Some("file"));
+        assert_eq!(
+            parse_args("pw", &s(&["--t", "3", "cmd"]))
+                .unwrap()
+                .timeout_secs,
+            3.0
+        );
+        for flag in ["--debug=1", "--graceful_sigterm=1", "--s", "-dgz"] {
+            assert!(parse_args("pw", &s(&[flag, "cmd"])).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn non_finite_durations_do_not_panic() {
+        assert_eq!(duration_from_secs(f64::NAN), Duration::ZERO);
+        assert_eq!(duration_from_secs(f64::NEG_INFINITY), Duration::ZERO);
+        assert_eq!(duration_from_secs(f64::INFINITY), Duration::MAX);
+        assert_eq!(duration_from_secs(f64::MAX), Duration::MAX);
     }
 
     #[test]
