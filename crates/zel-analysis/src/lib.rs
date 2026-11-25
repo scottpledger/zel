@@ -2150,6 +2150,8 @@ pub struct ConfiguredTarget {
     pub instrumented_files: Option<InstrumentedFiles>,
     /// Name of the aspect that decorated this configured target (e.g. `//pkg:defs.bzl%asp`).
     pub aspect_name: Option<String>,
+    /// Ordered aspect descriptors already encountered on this dependency edge.
+    pub aspect_path: Vec<(usize, BTreeMap<String, zel_packages::AttrValue>)>,
     /// `AliasProvider`: chain of alias labels from head (outermost alias) to tail (alias
     /// pointing to the real non-alias target). Empty for non-alias targets.
     pub alias_chain: Vec<Label>,
@@ -2183,8 +2185,12 @@ pub struct ConfiguredTarget {
     pub exec_group_platforms: BTreeMap<String, String>,
     /// Resolved default toolchains of this target (`ToolchainContext`), exposed via `ctx.rule.toolchains`.
     pub toolchains: BTreeMap<String, zel_starlark::Value>,
+    /// Resolved implementation targets keyed by toolchain type, for aspect propagation.
+    pub toolchain_targets: BTreeMap<String, std::sync::Arc<ConfiguredTarget>>,
     /// Resolved named `exec_group` toolchains of this target, exposed via `ctx.rule.exec_groups`.
     pub exec_group_toolchains: BTreeMap<String, BTreeMap<String, zel_starlark::Value>>,
+    pub exec_group_toolchain_targets:
+        BTreeMap<String, BTreeMap<String, std::sync::Arc<ConfiguredTarget>>>,
     /// Toolchain Make variables (`TemplateVariableInfo`) of this target, exposed via `ctx.rule.var`.
     pub extra_make_variables: BTreeMap<String, String>,
 }
@@ -2236,6 +2242,7 @@ impl ConfiguredTarget {
             run_environment: None,
             instrumented_files: None,
             aspect_name: None,
+            aspect_path: Vec::new(),
             alias_chain: Vec::new(),
             actual_label: None,
             actual_rule_class: None,
@@ -2251,7 +2258,9 @@ impl ConfiguredTarget {
             exec_platform: None,
             exec_group_platforms: BTreeMap::new(),
             toolchains: BTreeMap::new(),
+            toolchain_targets: BTreeMap::new(),
             exec_group_toolchains: BTreeMap::new(),
+            exec_group_toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
         }
     }

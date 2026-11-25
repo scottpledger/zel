@@ -1532,7 +1532,7 @@ mod java_compile_lowering_tests {
         }
     }
 
-    fn test_ctx_state(label: &Label) -> Arc<CtxState> {
+    pub(super) fn test_ctx_state(label: &Label) -> Arc<CtxState> {
         let rule = RuleInstance {
             label: label.clone(),
             rule_class: "java_library".into(),
