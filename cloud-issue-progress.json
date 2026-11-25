@@ -6,7 +6,7 @@
   "max_active_issue_workers": null,
   "ownership": {
     "local_owner_state": "The 80-issue bulk claim from 2026-11-24T23:58Z\u20132026-11-25T00:00Z was released after the managing worker died. Seven issues are assigned to isolated cloud workers; issue 162 was released after its worker reported an unsafe checkpoint blocker before source edits. Seventy-three issues from that batch remain unclaimed. Four earlier cloud-owned issues remain unduplicated.",
-    "remote_lease": "The user confirmed the old 80-issue bulk-claim owner died and authorized takeover. Seven follow-ups and seven fresh issue tasks are queued; #162 is in progress. Do not duplicate #149/#161 or older #74/#87/#148 owners. Recheck live task status, PR heads, checks and labels; this artifact is not an atomic lock.",
+    "remote_lease": "The user confirmed the old 80-issue bulk-claim owner died and authorized takeover. Seven follow-ups and thirteen fresh issue tasks are queued; #162 is in progress. Do not duplicate #149/#161 or older #74/#87/#148 owners. Recheck live task status, PR heads, checks and labels; this artifact is not an atomic lock.",
     "active_issues": [
       {
         "issue": 143,
@@ -126,6 +126,48 @@
         "session_id": "d166fcbd-9386-5e1e-a7f0-f7c332e2b252",
         "state": "in_progress",
         "pr": null
+      },
+      {
+        "issue": 142,
+        "task_id": "94fe5211-28b3-4898-9a3a-2faf8fcd85f7",
+        "session_id": "eac9a089-f36e-5ce2-b783-7d6dcae25c22",
+        "state": "queued",
+        "pr": null
+      },
+      {
+        "issue": 141,
+        "task_id": "2812e679-d8a9-46b3-9c3a-ec6b07902768",
+        "session_id": "57246eb4-974f-5c77-bfc9-b4eeb7298acc",
+        "state": "queued",
+        "pr": null
+      },
+      {
+        "issue": 140,
+        "task_id": "d22be8ea-5fca-4c4a-a299-abf5bbe4eb6e",
+        "session_id": "b2183f82-fad9-50ce-9f76-fbbe12e50384",
+        "state": "queued",
+        "pr": null
+      },
+      {
+        "issue": 146,
+        "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
+        "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
+        "state": "queued",
+        "pr": null
+      },
+      {
+        "issue": 145,
+        "task_id": "8520cf3c-e69e-4a18-bc09-a4260e87ecc3",
+        "session_id": "f6e50afa-81f2-57f5-92e7-591a904d3181",
+        "state": "queued",
+        "pr": null
+      },
+      {
+        "issue": 144,
+        "task_id": "1f5da0f2-60cc-487d-82c9-89946aea9695",
+        "session_id": "6f915167-1047-5b92-9acf-92437954bc45",
+        "state": "queued",
+        "pr": null
       }
     ],
     "awaiting_external_checks": [
@@ -143,12 +185,6 @@
       }
     ],
     "remaining_owned_queue": [
-      146,
-      145,
-      144,
-      142,
-      141,
-      140,
       139,
       137,
       136,
@@ -229,7 +265,13 @@
       74,
       87,
       138,
+      140,
+      141,
+      142,
       143,
+      144,
+      145,
+      146,
       147,
       148,
       150,
@@ -328,12 +370,6 @@
       3
     ],
     "unclaimed_stale_bulk_batch": [
-      146,
-      145,
-      144,
-      142,
-      141,
-      140,
       139,
       137,
       136,
@@ -408,7 +444,7 @@
         "status": "Cursor Bugbot SUCCESS; Format & Clippy, Ubuntu, macOS, Windows, and Bazel checks pending."
       }
     ],
-    "ownership_state": "Fourteen cloud tasks are queued: seven follow-ups to continue incomplete PR checkpoints (#189\u2013#195) and seven newly claimed eligible issues (#150, #153\u2013#156, #157, #159); #162 has a confirmed in-progress reassignment. Issues #149 and #161 remain in progress under unknown owners and were skipped. Existing owners #74/#87/#148 remain unduplicated; #86 is merged/closed.",
+    "ownership_state": "Twenty cloud tasks are queued: seven follow-ups to continue incomplete PR checkpoints (#189\u2013#195) and thirteen newly claimed eligible issues (#140\u2013#146, #150, #153\u2013#157, #159); #162 is in progress. Issues #149 and #161 remain in progress under unknown owners and were skipped. Existing owners #74/#87/#148 remain unduplicated; #86 is merged/closed.",
     "skipped_in_progress_issues": [
       {
         "issue": 149,
@@ -841,6 +877,54 @@
       "task_id": "0a895d02-0ba7-4ebe-b552-c344031d966f",
       "session_id": "d166fcbd-9386-5e1e-a7f0-f7c332e2b252",
       "status": "in_progress; re-assigned after prior task completed without edits; preserve unrelated BCR JSON modifications."
+    },
+    {
+      "issue": 142,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "94fe5211-28b3-4898-9a3a-2faf8fcd85f7",
+      "session_id": "eac9a089-f36e-5ce2-b783-7d6dcae25c22",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
+    },
+    {
+      "issue": 141,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "2812e679-d8a9-46b3-9c3a-ec6b07902768",
+      "session_id": "57246eb4-974f-5c77-bfc9-b4eeb7298acc",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
+    },
+    {
+      "issue": 140,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "d22be8ea-5fca-4c4a-a299-abf5bbe4eb6e",
+      "session_id": "b2183f82-fad9-50ce-9f76-fbbe12e50384",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
+    },
+    {
+      "issue": 146,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
+      "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
+    },
+    {
+      "issue": 145,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "8520cf3c-e69e-4a18-bc09-a4260e87ecc3",
+      "session_id": "f6e50afa-81f2-57f5-92e7-591a904d3181",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
+    },
+    {
+      "issue": 144,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "1f5da0f2-60cc-487d-82c9-89946aea9695",
+      "session_id": "6f915167-1047-5b92-9acf-92437954bc45",
+      "status": "queued; assigned to isolated cloud worker for full issue scope, validation and PR."
     }
   ],
   "storage_blocker": "Filesystem filled during builds. After workers stopped, disposable Cargo target output for issues 87 and 148 was cleaned, reclaiming 2.4 GiB and 3.5 GiB respectively; / had 7.0 GiB free afterward. Worktrees, commits and deliberately saved reference artifacts remain intact. Session SQLite write/read succeeded; session event-log persistence has not been independently verified.",
@@ -977,7 +1061,7 @@
       "status": "in_progress; isolated worker session; no checkpoint, PR or validation reported yet."
     }
   ],
-  "cloud_task_capability": "Verified: repository Copilot Automation enabled/manageable; configured issue_labeled trigger creates isolated issue-scoped tasks. Fourteen tasks are queued (seven existing-PR follow-ups and seven fresh eligible issues); issue #162 is in progress. Prior tasks created incomplete PR checkpoints, not completed issue fixes.",
+  "cloud_task_capability": "Verified: repository Copilot Automation enabled/manageable; configured issue_labeled trigger creates isolated issue-scoped tasks. Twenty tasks are queued (seven existing-PR follow-ups and thirteen fresh eligible issues); issue #162 is in progress. Prior tasks created incomplete PR checkpoints, not completed issue fixes.",
   "primary_coordinator": {
     "client_session_id": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
     "host_id": "47d8c0ad-4728-4390-a86d-4f14729835cb",
