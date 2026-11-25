@@ -264,7 +264,14 @@ message!(Command {
     6 working_directory: String,
     7 output_paths: Vec<String>,
     8 output_node_properties: Vec<String>,
+    9 output_directory_format: i32,
 });
+/// `Command.OutputDirectoryFormat`.
+pub mod output_directory_format {
+    pub const TREE_ONLY: i32 = 0;
+    pub const DIRECTORY_ONLY: i32 = 1;
+    pub const TREE_AND_DIRECTORY: i32 = 2;
+}
 message!(Action {
     1 command_digest: Option<Digest>,
     2 input_root_digest: Option<Digest>,
@@ -493,6 +500,17 @@ pub mod code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_directory_format_wire_compatibility() {
+        assert!(Command::default().encode_to_vec().is_empty());
+        for format in [output_directory_format::DIRECTORY_ONLY, output_directory_format::TREE_AND_DIRECTORY, 99] {
+            let command = Command { output_directory_format: format, ..Default::default() };
+            let bytes = command.encode_to_vec();
+            assert_eq!(bytes, vec![0x48, format as u8]);
+            assert_eq!(Command::decode(&bytes).unwrap(), command);
+        }
+    }
 
     #[test]
     fn digest_roundtrip_and_canonical_bytes() {
