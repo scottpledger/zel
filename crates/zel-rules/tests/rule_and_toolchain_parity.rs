@@ -489,6 +489,18 @@ exec_parent(name = "exec_parent", dep = ":inside")
             };
             assert_eq!(fields["value"].as_str(), Some(expected));
         }
+        let count = resolver.analyzed_count();
+        let outside = resolver
+            .analyze(&Label::parse_canonical("//outside:probe").unwrap(), &cfg)
+            .unwrap();
+        let Value::ProviderInstance { fields, .. } = &outside.providers["//:defs.bzl%Info"] else {
+            panic!("expected Info");
+        };
+        assert_eq!(
+            fields["value"].as_str(),
+            Some(baseline.unwrap_or("default"))
+        );
+        assert_eq!(resolver.analyzed_count(), count);
     }
     let defs_path = root.get_relative_str("defs.bzl");
     let mut defs = fs.read_file(&defs_path).unwrap();

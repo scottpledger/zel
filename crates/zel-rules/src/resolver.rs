@@ -1156,6 +1156,7 @@ impl TargetResolver {
                             }
                         }
                         out.transition_changes.remove(&key);
+                        out.flag_transition_baseline.remove(&key);
                     }
                 }
             }
