@@ -1674,30 +1674,32 @@ mod tests {
 
     #[test]
     fn test_indirect_call_checks_signature_and_table() {
-        let mut module = Module::default();
-        module.types = vec![
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I64],
-            },
-            FuncType {
-                params: vec![],
-                results: vec![ValType::I32],
-            },
-        ];
-        module.func_types = vec![0];
-        module.bodies = vec![FuncBody {
-            locals: vec![],
-            code: vec![0x41, 42, 0x0b],
-        }];
-        module.tables = vec![
-            TableType { min: 1, max: None },
-            TableType { min: 1, max: None },
-        ];
+        let module = Module {
+            types: vec![
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ],
+            func_types: vec![0],
+            bodies: vec![FuncBody {
+                locals: vec![],
+                code: vec![0x41, 42, 0x0b],
+            }],
+            tables: vec![
+                TableType { min: 1, max: None },
+                TableType { min: 1, max: None },
+            ],
+            ..Module::default()
+        };
         let mut instance = Instance::new(module, 65536).unwrap();
         instance.tables[1][0] = Some(0);
 
