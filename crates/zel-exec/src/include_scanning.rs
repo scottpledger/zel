@@ -93,4 +93,20 @@ mod tests {
         cache.invalidate(&link);
         assert!(cache.exists(&link).unwrap());
     }
+
+    #[test]
+    fn errors_are_not_cached_as_missing_paths() {
+        let fs = InMemoryFileSystem::default();
+        let path = PathFragment::create("/loop.h");
+        fs.create_symbolic_link(&path, &path).unwrap();
+        let cache = PathExistenceCache::new(&fs);
+
+        assert_eq!(
+            cache.exists(&path).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        fs.delete(&path).unwrap();
+        fs.write_file(&path, b"header").unwrap();
+        assert!(cache.exists(&path).unwrap());
+    }
 }
