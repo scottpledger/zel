@@ -226,6 +226,28 @@ fn evaluates_a_dag_with_batches_and_sequential_restarts() {
 }
 
 #[test]
+fn graph_snapshot_keeps_successful_values_and_edges_at_one_point_in_time() {
+    let w = World::new(vec![
+        ("a", Def::Leaf(1)),
+        ("bad", Def::Fail("failure")),
+        ("top", Def::Tolerant(vec!["a", "bad"])),
+    ]);
+    let e = evaluator(&w);
+    e.evaluate(&[key("top")]);
+    let snapshot = e.snapshot_graph();
+    assert_eq!(snapshot.len(), 2);
+    assert!(!snapshot.contains_key(&key("bad")));
+    assert_eq!(names(&snapshot[&key("top")].direct_deps), ["a", "bad"]);
+    assert_eq!(names(&snapshot[&key("a")].reverse_deps), ["top"]);
+    assert_eq!(num(Some(Arc::clone(&snapshot[&key("a")].value))), 1);
+
+    e.invalidate(&[key("a")]);
+    assert!(!e.snapshot_graph().contains_key(&key("top")));
+    assert_eq!(names(&snapshot[&key("a")].reverse_deps), ["top"]);
+    assert_eq!(num(Some(Arc::clone(&snapshot[&key("a")].value))), 1);
+}
+
+#[test]
 fn unchanged_graph_reevaluates_nothing() {
     let w = World::new(vec![("a", Def::Leaf(1)), ("top", Def::Sum(vec!["a"]))]);
     let e = evaluator(&w);

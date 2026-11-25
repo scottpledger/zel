@@ -497,6 +497,14 @@ pub struct InMemoryMemoizingEvaluator {
     pub options: Mutex<EvaluationOptions>,
 }
 
+/// A successful, clean graph entry and its recorded edges at the time of a snapshot.
+#[derive(Clone)]
+pub struct GraphSnapshotEntry {
+    pub value: Arc<dyn SkyValue>,
+    pub direct_deps: Vec<SkyKey>,
+    pub reverse_deps: Vec<SkyKey>,
+}
+
 impl Default for InMemoryMemoizingEvaluator {
     fn default() -> Self {
         Self::new()
@@ -737,6 +745,33 @@ impl InMemoryMemoizingEvaluator {
             .filter_map(|(k, n)| match n.value.as_ref()? {
                 NodeValue::Value(v) => Some((k.clone(), Arc::clone(v))),
                 _ => None,
+            })
+            .collect()
+    }
+
+    /// Captures successful clean entries and their edges under a single graph lock.
+    ///
+    /// Edges can refer to entries omitted from the snapshot, such as failed or dirty nodes.
+    pub fn snapshot_graph(&self) -> HashMap<SkyKey, GraphSnapshotEntry> {
+        let core = self.core.lock().unwrap();
+        core.graph
+            .nodes
+            .iter()
+            .filter_map(|(key, node)| {
+                if !node.is_done() {
+                    return None;
+                }
+                let NodeValue::Value(value) = node.value.as_ref()? else {
+                    return None;
+                };
+                Some((
+                    key.clone(),
+                    GraphSnapshotEntry {
+                        value: Arc::clone(value),
+                        direct_deps: node.deps.iter().flatten().cloned().collect(),
+                        reverse_deps: node.rdeps.iter().cloned().collect(),
+                    },
+                ))
             })
             .collect()
     }
