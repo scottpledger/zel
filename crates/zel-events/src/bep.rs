@@ -344,7 +344,11 @@ pub fn serialize_event_with_options(
     let ev = &rewritten;
     match format {
         BepFormat::Json => {
-            let mut s = ev.to_json();
+            let mut s = if ev.has_unresolvable_any() {
+                r#"{"id":"unknown","exception":"InvalidProtocolBufferException"}"#.to_string()
+            } else {
+                ev.to_json()
+            };
             s.push('\n');
             s.into_bytes()
         }
@@ -2662,6 +2666,24 @@ mod tests {
         assert!(BuildEventStreamer::is_posted(&state, &ids::progress(10)));
         assert!(!BuildEventStreamer::is_posted(&state, &ids::progress(0)));
         assert!(!BuildEventStreamer::is_posted(&state, &ids::progress(-1)));
+    }
+
+    #[test]
+    fn json_transport_falls_back_for_unresolvable_any() {
+        let mut any = Msg::new("google.protobuf.Any");
+        any.set_str("type_url", "type.googleapis.com/unknown.Message");
+        let mut action = Msg::new("build_event_stream.ActionExecuted");
+        action.set_msg("strategy_details", any);
+        let mut event = Msg::new("build_event_stream.BuildEvent");
+        event.set_msg("action", action);
+        assert_eq!(
+            serialize_event(BepFormat::Json, &event),
+            b"{\"id\":\"unknown\",\"exception\":\"InvalidProtocolBufferException\"}\n"
+        );
+        assert!(!serialize_event(BepFormat::Binary, &event).is_empty());
+        assert!(String::from_utf8(serialize_event(BepFormat::Text, &event))
+            .unwrap()
+            .contains("type.googleapis.com/unknown.Message"));
     }
 
     fn streamer() -> (BuildEventStreamer, Arc<MemoryTransport>) {

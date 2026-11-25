@@ -446,6 +446,30 @@ impl Msg {
         out
     }
 
+    /// Returns whether JSON serialization encounters an Any that cannot be decoded.
+    pub fn has_unresolvable_any(&self) -> bool {
+        if self.type_name() == "google.protobuf.Any" {
+            let url = self.get_str("type_url");
+            let raw = self.get_bytes("value");
+            if url.is_empty() && raw.is_empty() {
+                return false;
+            }
+            let name = url.rsplit_once('/').map(|(_, n)| n).unwrap_or(url);
+            return match Msg::decode(name, raw) {
+                Ok(inner) => inner.has_unresolvable_any(),
+                Err(_) => true,
+            };
+        }
+        fn invalid_value(value: &Value) -> bool {
+            match value {
+                Value::Msg(m) => m.has_unresolvable_any(),
+                Value::MapEntry(k, v) => invalid_value(k) || invalid_value(v),
+                _ => false,
+            }
+        }
+        self.fields.values().flatten().any(invalid_value)
+    }
+
     fn write_json(&self, out: &mut String, indent: Option<usize>, depth: usize) {
         match self.desc.full_name.as_str() {
             "google.protobuf.Timestamp" => {
