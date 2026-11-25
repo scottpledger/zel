@@ -79,6 +79,10 @@ pub struct FakeConfig {
     pub symlink_absolute_path_strategy: i32,
     /// When set, Execute returns an `ExecuteResponse` with `result: None` and OK status.
     pub omit_action_result: bool,
+    pub fast_cdc_2020_params: Option<FastCdc2020Params>,
+    pub rep_max_cdc_params: Option<RepMaxCdcParams>,
+    pub split_blob_support: bool,
+    pub splice_blob_support: bool,
 }
 
 impl Default for FakeConfig {
@@ -120,6 +124,10 @@ impl Default for FakeConfig {
             supported_compressors: vec![0, 1], // IDENTITY, ZSTD
             symlink_absolute_path_strategy: 0,
             omit_action_result: false,
+            fast_cdc_2020_params: None,
+            rep_max_cdc_params: None,
+            split_blob_support: false,
+            splice_blob_support: false,
         }
     }
 }
@@ -174,6 +182,9 @@ fn verify_blob_hash(hash: &str, data: &[u8], df_proto: i32) -> bool {
         DigestFn::Blake3,
         DigestFn::Sha384,
         DigestFn::Sha512,
+        DigestFn::Vso,
+        DigestFn::Murmur3,
+        DigestFn::Sha256Tree,
     ] {
         if hash.len() == df.hex_len() && df.hash(data) == hash {
             return true;
@@ -456,6 +467,10 @@ impl FakeReapiServer {
                     max_batch_total_size_bytes: cfg.max_batch_total_size_bytes,
                     supported_compressors: cfg.supported_compressors.clone(),
                     symlink_absolute_path_strategy: cfg.symlink_absolute_path_strategy,
+                    fast_cdc_2020_params: cfg.fast_cdc_2020_params.clone(),
+                    rep_max_cdc_params: cfg.rep_max_cdc_params.clone(),
+                    split_blob_support: cfg.split_blob_support,
+                    splice_blob_support: cfg.splice_blob_support,
                     ..Default::default()
                 }),
                 execution_capabilities: Some(ExecutionCapabilities {
@@ -482,6 +497,53 @@ impl FakeReapiServer {
             return Ok(vec![caps.encode_to_vec()]);
         }
         match path.strip_prefix(CAS) {
+            Some("SplitBlob") => {
+                if !cfg.split_blob_support {
+                    return Err(GrpcStatus::new(code::UNIMPLEMENTED, "SplitBlob disabled"));
+                }
+                let r = SplitBlobRequest::decode(first).map_err(bad)?;
+                let d = r.blob_digest.ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
+                let df = DigestFn::from_proto(r.digest_function).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
+                let c = crate::chunking::Chunker::negotiate(&CacheCapabilities {
+                    fast_cdc_2020_params: cfg.fast_cdc_2020_params,
+                    rep_max_cdc_params: cfg.rep_max_cdc_params,
+                    ..Default::default()
+                }, match r.chunking_function {
+                    chunking_function::FAST_CDC_2020 => crate::chunking::ChunkingFunction::FastCdc2020,
+                    chunking_function::REP_MAX_CDC => crate::chunking::ChunkingFunction::RepMaxCdc,
+                    _ => crate::chunking::ChunkingFunction::Auto,
+                }).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "chunking function"))?;
+                let mut g = self.sh.inner.lock().unwrap();
+                let data = g.cas.get(&d.hash).cloned().ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "blob"))?;
+                let mut chunks = Vec::new();
+                let mut rest = data.as_slice();
+                while !rest.is_empty() {
+                    let n = c.cut(rest);
+                    let digest = df.digest(&rest[..n]);
+                    g.cas.insert(digest.hash.clone(), rest[..n].to_vec());
+                    chunks.push(digest);
+                    rest = &rest[n..];
+                }
+                return Ok(vec![SplitBlobResponse { chunk_digests: chunks, chunking_function: c.function() }.encode_to_vec()]);
+            }
+            Some("SpliceBlob") => {
+                if !cfg.splice_blob_support {
+                    return Err(GrpcStatus::new(code::UNIMPLEMENTED, "SpliceBlob disabled"));
+                }
+                let r = SpliceBlobRequest::decode(first).map_err(bad)?;
+                let d = r.blob_digest.ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
+                let df = DigestFn::from_proto(r.digest_function).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
+                let mut g = self.sh.inner.lock().unwrap();
+                let mut data = Vec::new();
+                for chunk in r.chunk_digests {
+                    data.extend_from_slice(g.cas.get(&chunk.hash).ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "chunk"))?);
+                }
+                if df.digest(&data) != d {
+                    return Err(GrpcStatus::new(code::INVALID_ARGUMENT, "blob digest mismatch"));
+                }
+                g.cas.insert(d.hash.clone(), data);
+                return Ok(vec![SpliceBlobResponse { blob_digest: Some(d) }.encode_to_vec()]);
+            }
             Some("FindMissingBlobs") => {
                 let r = FindMissingBlobsRequest::decode(first).map_err(bad)?;
                 let mut g = self.sh.inner.lock().unwrap();

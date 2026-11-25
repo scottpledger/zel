@@ -530,6 +530,8 @@ pub struct RemoteOptions {
     pub local_fallback: bool,
     pub local_fallback_for_remote_cache: bool,
     pub cache_compression: bool,
+    pub cache_chunking: bool,
+    pub cache_chunking_function: crate::chunking::ChunkingFunction,
     pub cache_compression_threshold: usize,
     pub google_credentials: Option<String>,
     pub google_default_credentials: bool,
@@ -585,6 +587,8 @@ impl Default for RemoteOptions {
             local_fallback: false,
             local_fallback_for_remote_cache: false,
             cache_compression: false,
+            cache_chunking: false,
+            cache_chunking_function: crate::chunking::ChunkingFunction::Auto,
             cache_compression_threshold: 100,
             google_credentials: None,
             google_default_credentials: false,
@@ -831,6 +835,10 @@ impl RemoteOptions {
             };
         }
         o.download_mode = mode;
+        o.cache_chunking = b("experimental_remote_cache_chunking", false)?;
+        if let Some(v) = src.last("experimental_remote_cache_chunking_function") {
+            o.cache_chunking_function = crate::chunking::ChunkingFunction::parse(&v)?;
+        }
 
         if let Some(v) = src
             .last("remote_build_event_upload")
@@ -1051,6 +1059,8 @@ impl RemoteOptions {
                 .clone()
                 .unwrap_or_else(|| tool_invocation_id.to_string()),
             cache_compression: self.cache_compression,
+            cache_chunking: self.cache_chunking,
+            cache_chunking_function: self.cache_chunking_function,
             compression_threshold: self.cache_compression_threshold,
             verify_downloads: self.verify_downloads,
             execution_priority: self.execution_priority,

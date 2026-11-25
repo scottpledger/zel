@@ -16,6 +16,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/remote` and `profiler`.
 
 pub mod credentials;
+pub mod chunking;
 pub mod digest;
 pub mod disk_cache;
 pub mod fake_server;
