@@ -7,7 +7,7 @@
   "max_issue_workers": null,
   "execution": {
     "coordinator_session": null,
-    "observed": "Repository Copilot Automation is enabled and manageable. Manual task runs returned UUIDs but omitted issue context or failed before work; configured issue_labeled runs also returned failures (billing_locked, missing_conclusion, or no_jobs_created). No launch from this batch produced code. Previously completed workers #146/#159 left incomplete draft PRs #208/#207. Historical coordinator/session IDs are not portable.",
+    "observed": "Repository Copilot Automation is enabled and manageable. Manual task runs returned UUIDs but omitted issue context or failed before work; configured issue_labeled runs also returned failures (billing_locked, missing_conclusion, or no_jobs_created). No launch from that batch produced code. Previously completed workers #146/#159 left incomplete draft PRs #208/#207. Historical coordinator/session IDs are not portable.",
     "cloud_automations_enabled": true,
     "cloud_automations_manage_access": true,
     "boundary": "Use the verified repository Copilot Automation and actual GitHub tools. Do not duplicate issue_labeled events whose task UUID/status is unknown. Do not launch additional workers until billing/workflow service failures are resolved; preserve existing partial PR work and do not bypass merge protection.",
@@ -61,8 +61,8 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "fdeab51916a34d50fdca37a41f0c8144b31ac51c",
-    "current_progress_note": "cloud-issue-progress.json at the referenced commit is authoritative. It records current ownership, 18 unknown issue_labeled task events, 18 failed launch runs across nine released issues (#131–#137, #139, #140), draft PRs #207/#208 for incomplete owned issues #159/#146, and current checks/blockers. Refresh live GitHub state before acting.",
+    "current_progress_commit": "2df8df3029ce42a9f1823de2c37f9d9eac7a552d",
+    "current_progress_note": "cloud-issue-progress.json at the referenced commit is authoritative. It records refreshed heads/checks for all 32 open PRs, 18 unknown issue_labeled task events, 18 failed launch runs across nine released issues (#131–#137, #139, #140), draft PRs #207/#208 for incomplete owned issues #159/#146, and current blockers. Live main remains a3f3cf65e1d5125d78bac29c7241f411a4e1e919. No open PR has all six required checks SUCCESS.",
     "issue_140_note": "Issue #140 is unclaimed: prior task d22be8ea completed blocked before edits due unrelated BCR JSON modifications; retry e1a25146 also failed before edits. In-progress label removed. Preserve prior checkout/files; do not relaunch until the cloud Automation/billing failure is resolved.",
     "failed_cloud_launches": {
       "issues": [
@@ -98,7 +98,13 @@
         "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
         "status": "Completed worker; incomplete draft. report_progress plumbing and broader acceptance remain."
       }
-    ]
+    ],
+    "live_refresh": {
+      "main": "a3f3cf65e1d5125d78bac29c7241f411a4e1e919",
+      "open_pr_count": 32,
+      "merge_eligible_prs": [],
+      "note": "No open PR has all six required checks SUCCESS; do not merge partial work."
+    }
   },
   "local_preservation": {
     "unrelated_paths": [
@@ -203,10 +209,10 @@
     {
       "issue": 87,
       "branch": "scottpledger-platform-configuration-parity",
-      "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
+      "head": "61f06d3e9366e581ff1b50aba043acbf125bda37",
       "pr": 181,
-      "status": "PR #181 current head fe406cfa. Format & Clippy and Bazel SUCCESS; Ubuntu FAILED; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL (not success). No merge.",
-      "remaining": "Preserve existing owner. Investigate/fix Ubuntu failure, wait for current macOS/Windows, obtain current-head Cursor Bugbot SUCCESS, finish acceptance/review, then perform guarded merge only when all six gates and other requirements pass."
+      "status": "Current PR #181 head 61f06d3e. Format & Clippy/Ubuntu/Windows/Bazel FAILURE; macOS QUEUED; Cursor Bugbot SUCCESS. Preserve existing owner; no merge.",
+      "remaining": "Preserve existing owner. Investigate current-head failures and any unresolved review feedback; obtain current-head SUCCESS for all six gates, finish acceptance/review, then perform guarded merge only when all requirements pass."
     },
     {
       "issue": 88,
@@ -247,7 +253,7 @@
       "pr": 207,
       "task_id": "4d589ebe-6f2b-4b89-bd55-92700fcf8b03",
       "session_id": "3762815d-4876-54fb-8201-5feb0050a341",
-      "status": "Incomplete draft PR #207; worker completed. Bazel SUCCESS; Format & Clippy blocked by billing/spending lock; Ubuntu/macOS/Windows were running; Bugbot absent at last refresh.",
+      "status": "Incomplete draft PR #207 current head 3b99c925. Format & Clippy FAILURE; Ubuntu/macOS/Windows IN_PROGRESS; Bazel SUCCESS; Cursor Bugbot ABSENT. Worker completed; no merge.",
       "remaining": "Execution-wide union filesystem integration, output-tree mounting, and CLI lifecycle RPC wiring; then all six gates, review, conflicts, guarded merge and closure."
     },
     {
@@ -257,7 +263,7 @@
       "pr": 208,
       "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
       "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
-      "status": "Incomplete draft PR #208; worker completed. Bazel SUCCESS; Format & Clippy and Ubuntu FAILURE; macOS queued, Windows running; Bugbot absent at last refresh.",
+      "status": "Incomplete draft PR #208 current head 47d5a013. Format & Clippy/Ubuntu FAILURE; macOS QUEUED; Windows IN_PROGRESS; Bazel SUCCESS; Cursor Bugbot ABSENT. Worker completed; no merge.",
       "remaining": "Finish report_progress plumbing and broader acceptance; inspect current CI logs, address failures, then all six gates, review, conflicts, guarded merge and closure."
     }
   ],
