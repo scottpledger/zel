@@ -1669,6 +1669,24 @@ fn run_genquery_formats_expression_with_opts() {
 }
 
 #[test]
+fn genquery_validates_conditional_edges_limit() {
+    let ws = tree();
+    let loader = ws.resolver().loader().clone();
+    let scope = ["//lib:l".to_string()];
+    for value in ["-1", "0", "4"] {
+        let opts = [format!("--graph:conditional_edges_limit={value}")];
+        assert!(crate::run_genquery(&loader, "//lib:l", &scope, true, &opts).is_ok());
+    }
+    for value in ["-2", "invalid", "", "2147483648"] {
+        let opts = [format!("--graph:conditional_edges_limit={value}")];
+        assert!(
+            crate::run_genquery(&loader, "//lib:l", &scope, true, &opts).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn aquery_expands_top_level_test_suites_without_analysing_them() {
     // `//:s` depends on a private test of another package: analysing the suite would be a visibility
     // error, but aquery expands the suite into its tests and never analyses it.

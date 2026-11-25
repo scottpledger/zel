@@ -375,14 +375,14 @@ pub fn run_genquery(
                 }
             }
             _ if o.starts_with("--graph:conditional_edges_limit=") => {
-                if let Ok(v) = o["--graph:conditional_edges_limit=".len()..].parse::<i32>() {
-                    if v < -1 {
-                        return Err(
-                            "--graph:conditional_edges_limit must be at least -1".to_string()
-                        );
-                    }
-                    fmt.graph_conditional_edges_limit = v;
+                let value = &o["--graph:conditional_edges_limit=".len()..];
+                let v = value.parse::<i32>().map_err(|_| {
+                    format!("error while parsing query options: '{o}': Not a valid integer: '{value}'")
+                })?;
+                if v < -1 {
+                    return Err("--graph:conditional_edges_limit must be at least -1".to_string());
                 }
+                fmt.graph_conditional_edges_limit = v;
             }
             _ if o.starts_with("--universe_scope") => {
                 return Err("option --universe_scope is not allowed".to_string())
