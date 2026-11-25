@@ -2183,6 +2183,16 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn bep_bytestream_end_to_end_build_and_test() {
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(bep_bytestream_end_to_end_build_and_test_body)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[cfg(unix)]
+    fn bep_bytestream_end_to_end_build_and_test_body() {
         let root = std::env::temp_dir().join(format!("zel-obs-bs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let ws = root.join("ws");

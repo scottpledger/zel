@@ -54,6 +54,9 @@ pub struct MacroVisibilityContext {
     pub is_finalizer: bool,
 }
 
+/// Input attribute values and the corresponding result of a computed default.
+pub type ComputedDefaultCase = (Vec<(String, AttrValue)>, AttrValue);
+
 /// Extra per-rule information of the typed model (`Rule.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleExtra {
@@ -62,6 +65,10 @@ pub struct RuleExtra {
     /// Explicitly-set, type-converted attribute values (defaults are *not* stored; see
     /// [`RuleInstance::attr_or_default`]).
     pub attr_values: BTreeMap<String, AttrValue>,
+    /// Implicit output names and labels, expanded during loading in declaration order.
+    pub implicit_outputs: Vec<(String, Vec<Label>)>,
+    /// Precomputed values indexed by the input attribute values used for each computation.
+    pub computed_defaults: BTreeMap<String, Vec<ComputedDefaultCase>>,
     /// `/path/BUILD:line:col` of the call that created the rule.
     pub location: Option<String>,
     /// `generator_name` (the enclosing macro's `name`), if created by a macro.
@@ -146,6 +153,15 @@ impl RuleInstance {
             for l in v.labels() {
                 if !out.contains(&l) {
                     out.push(l);
+                }
+            }
+        }
+        for values in self.extra.computed_defaults.values() {
+            for (_, value) in values {
+                for label in value.labels() {
+                    if !out.contains(&label) {
+                        out.push(label);
+                    }
                 }
             }
         }
