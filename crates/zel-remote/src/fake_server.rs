@@ -131,6 +131,7 @@ struct Inner {
     ops: HashMap<String, Vec<Operation>>,
     counts: HashMap<String, usize>,
     last_headers: HashMap<String, Vec<Header>>,
+    last_get_action_result: Option<GetActionResultRequest>,
     faults: VecDeque<(String, GrpcStatus)>,
     next_op: u64,
     executions: usize,
@@ -282,6 +283,10 @@ impl FakeReapiServer {
 
     pub fn get_action_result(&self, d: &Digest) -> Option<ActionResult> {
         self.sh.inner.lock().unwrap().ac.get(&d.hash).cloned()
+    }
+
+    pub fn last_get_action_result_request(&self) -> Option<GetActionResultRequest> {
+        self.sh.inner.lock().unwrap().last_get_action_result.clone()
     }
 
     pub fn put_action_result(&self, d: &Digest, r: ActionResult) {
@@ -647,8 +652,9 @@ impl FakeReapiServer {
         match path.strip_prefix(AC) {
             Some("GetActionResult") => {
                 let r = GetActionResultRequest::decode(first).map_err(bad)?;
-                let d = r.action_digest.unwrap_or_default();
-                let g = self.sh.inner.lock().unwrap();
+                let d = r.action_digest.clone().unwrap_or_default();
+                let mut g = self.sh.inner.lock().unwrap();
+                g.last_get_action_result = Some(r);
                 return match g.ac.get(&d.hash) {
                     Some(ar) => Ok(vec![ar.encode_to_vec()]),
                     None => Err(GrpcStatus::new(5, "action result not found")),
