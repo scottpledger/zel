@@ -1963,7 +1963,7 @@ fn add_override(
     module_name: String,
     o: ModuleOverride,
 ) -> Result<Value, StarlarkError> {
-    if s.ignore_dev_deps {
+    if !s.opts_key.is_root() {
         return Ok(Value::None);
     }
     if s.overrides.iter().any(|(n, _)| *n == module_name) {
@@ -2148,6 +2148,27 @@ local_path_override(module_name = "devonly", path = "../x")
         )
         .unwrap();
         assert!(result.overrides.is_empty());
+    }
+
+    #[test]
+    fn overrides_depend_on_root_not_ignore_dev_deps() {
+        let single = "module(name='foo')\nlocal_path_override(module_name='x', path='a')";
+        let duplicate = format!("{single}\nlocal_path_override(module_name='x', path='b')");
+
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        assert_eq!(eval_module_file(single, root).unwrap().overrides.len(), 1);
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        let error = eval_module_file(&duplicate, root).unwrap_err();
+        assert!(error.contains("multiple overrides for dep x"), "{error}");
+
+        let mut non_root = opts(false);
+        non_root.ignore_dev_deps = false;
+        assert!(eval_module_file(&duplicate, non_root)
+            .unwrap()
+            .overrides
+            .is_empty());
     }
 
     #[test]
