@@ -2557,6 +2557,9 @@ impl Rt {
             }
             _ => return,
         };
+        if entries.is_empty() {
+            return;
+        }
         let Value::Struct(cur) = attr_struct else {
             return;
         };
@@ -2792,6 +2795,43 @@ mod tests {
             ws,
             ob,
         }
+    }
+
+    #[test]
+    fn empty_reproducibility_attributes_do_not_report_dropped_arguments() {
+        let e = setup(
+            "empty_reproducibility_attrs",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='empty_dict', mode='dict', value='changed')\nr(name='empty_metadata', mode='metadata', value='changed')\nr(name='false_metadata', mode='false', value='changed')\nr(name='nonempty', mode='nonempty', value='changed')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    ctx.file("BUILD.bazel", "")
+    if ctx.attr.mode == "dict":
+        return {}
+    if ctx.attr.mode == "metadata":
+        return ctx.repo_metadata()
+    if ctx.attr.mode == "false":
+        return ctx.repo_metadata(reproducible = False)
+    return {"value": "new"}
+r = repository_rule(implementation = _impl, attrs = {
+    "mode": attr.string(),
+    "value": attr.string(),
+})
+"#,
+        );
+        for name in ["empty_dict", "empty_metadata", "false_metadata"] {
+            e.rt.fetch_repo(&format!("+r+{name}")).unwrap();
+            let log = e.rt.take_log().join("\n");
+            assert!(!log.contains("canonical reproducible form"), "{log}");
+        }
+        e.rt.fetch_repo("+r+nonempty").unwrap();
+        let log = e.rt.take_log().join("\n");
+        assert!(log.contains("canonical reproducible form"), "{log}");
+        assert!(log.contains("value = "), "{log}");
     }
 
     #[test]
