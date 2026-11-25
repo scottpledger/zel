@@ -7,11 +7,12 @@
   "max_issue_workers": null,
   "execution": {
     "coordinator_session": null,
-    "observed": "Repository Copilot Automation is enabled and manageable. Manual runs return task UUIDs; isolated tasks are queried by UUID. The former coordinator/session IDs are historical and not portable.",
+    "observed": "Repository Copilot Automation is enabled and manageable. Manual task runs returned UUIDs but omitted issue context or failed before work; configured issue_labeled runs also returned failures (billing_locked, missing_conclusion, or no_jobs_created). No launch from this batch produced code. Previously completed workers #146/#159 left incomplete draft PRs #208/#207. Historical coordinator/session IDs are not portable.",
     "cloud_automations_enabled": true,
     "cloud_automations_manage_access": true,
-    "boundary": "Use the verified repository Copilot Automation and actual GitHub tools. Do not duplicate issue_labeled events whose task UUID/status is unknown. Use isolated task runs, preserve work, and do not bypass merge protection.",
-    "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299"
+    "boundary": "Use the verified repository Copilot Automation and actual GitHub tools. Do not duplicate issue_labeled events whose task UUID/status is unknown. Do not launch additional workers until billing/workflow service failures are resolved; preserve existing partial PR work and do not bypass merge protection.",
+    "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+    "cloud_launch_blocker": "Eighteen task runs across #131–#137, #139, #140 failed before code. Resolve GitHub Copilot Automation billing or workflow-service errors before retrying."
   },
   "workflow": [
     "Read live GitHub state before acting; snapshots below may be stale.",
@@ -60,9 +61,44 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "07112efdbf5b577b6e62aa883ea18bdfadf4d562",
-    "current_progress_note": "cloud-issue-progress.json at the referenced commit is the authoritative current task/ownership/checkpoint record; refresh it and current GitHub state before acting. It records new manual cloud tasks #131–#140 and 18 label events whose task IDs remain unknown.",
-    "issue_140_note": "Previous task d22be8ea-5fca-4c4a-a299-abf5bbe4eb6e completed blocked before edits; fresh task e1a25146-7f92-4768-80f4-d99f912732de is queued in a clean isolated cloud environment."
+    "current_progress_commit": "fdeab51916a34d50fdca37a41f0c8144b31ac51c",
+    "current_progress_note": "cloud-issue-progress.json at the referenced commit is authoritative. It records current ownership, 18 unknown issue_labeled task events, 18 failed launch runs across nine released issues (#131–#137, #139, #140), draft PRs #207/#208 for incomplete owned issues #159/#146, and current checks/blockers. Refresh live GitHub state before acting.",
+    "issue_140_note": "Issue #140 is unclaimed: prior task d22be8ea completed blocked before edits due unrelated BCR JSON modifications; retry e1a25146 also failed before edits. In-progress label removed. Preserve prior checkout/files; do not relaunch until the cloud Automation/billing failure is resolved.",
+    "failed_cloud_launches": {
+      "issues": [
+        131,
+        132,
+        133,
+        134,
+        135,
+        136,
+        137,
+        139,
+        140
+      ],
+      "runs": 18,
+      "status": "all confirmed failed before code; in-progress claims removed; no checkpoint or PR produced"
+    },
+    "incomplete_owned_prs": [
+      {
+        "issue": 159,
+        "pr": 207,
+        "task_id": "4d589ebe-6f2b-4b89-bd55-92700fcf8b03",
+        "session_id": "3762815d-4876-54fb-8201-5feb0050a341",
+        "branch": "copilot/task-1452087-1446328862-f0aa0a63-b12c-5702-a99f-e10af1b642eb",
+        "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
+        "status": "Completed worker; incomplete draft. Execution-wide union filesystem integration, output-tree mounting, and CLI lifecycle RPC wiring remain."
+      },
+      {
+        "issue": 146,
+        "pr": 208,
+        "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
+        "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
+        "branch": "copilot/task-1452087-1446328862-23cd3bb1-9813-5d53-ad7e-d945035c4818",
+        "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
+        "status": "Completed worker; incomplete draft. report_progress plumbing and broader acceptance remain."
+      }
+    ]
   },
   "local_preservation": {
     "unrelated_paths": [
@@ -205,14 +241,24 @@
       "remaining": "Load each real rule's ordered schema/defaults, coerce labels in usage/definition contexts, exact typed None/defaults/discriminators/nodep/bool/list/dict proto and JSON. RepoSpec attrs inference insufficient. Text Label(...) repr; ASCII text counts internal bytes (a non-ASCII 10-byte sample gives10questionmarks) whereas JSON counts4scalars, binary proto untouched. All formats/subcommands/version/ExtensionArg/sort oracle tests and unchanged other output."
     },
     {
-      "issue": 140,
-      "branch": null,
-      "head": null,
-      "pr": null,
-      "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
-      "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
-      "status": "Fresh isolated cloud retry queued after prior task d22be8ea completed blocked before edits by unrelated BCR JSON modifications. Previous checkout/files remain preserved.",
-      "remaining": "Implement full Linux cgroup v1/v2 resource isolation, async tree deletion, and sandbox base/network parity. Use the clean task environment; full acceptance, focused tests, CI/review, and guarded merge remain."
+      "issue": 159,
+      "branch": "copilot/task-1452087-1446328862-f0aa0a63-b12c-5702-a99f-e10af1b642eb",
+      "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
+      "pr": 207,
+      "task_id": "4d589ebe-6f2b-4b89-bd55-92700fcf8b03",
+      "session_id": "3762815d-4876-54fb-8201-5feb0050a341",
+      "status": "Incomplete draft PR #207; worker completed. Bazel SUCCESS; Format & Clippy blocked by billing/spending lock; Ubuntu/macOS/Windows were running; Bugbot absent at last refresh.",
+      "remaining": "Execution-wide union filesystem integration, output-tree mounting, and CLI lifecycle RPC wiring; then all six gates, review, conflicts, guarded merge and closure."
+    },
+    {
+      "issue": 146,
+      "branch": "copilot/task-1452087-1446328862-23cd3bb1-9813-5d53-ad7e-d945035c4818",
+      "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
+      "pr": 208,
+      "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
+      "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
+      "status": "Incomplete draft PR #208; worker completed. Bazel SUCCESS; Format & Clippy and Ubuntu FAILURE; macOS queued, Windows running; Bugbot absent at last refresh.",
+      "remaining": "Finish report_progress plumbing and broader acceptance; inspect current CI logs, address failures, then all six gates, review, conflicts, guarded merge and closure."
     }
   ],
   "last_primary_coordinator_session": "90a7d2a6-545b-4dc9-be79-3470608c7dc0 (historical, provider-specific; not a portable handle)"
