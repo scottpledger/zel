@@ -104,7 +104,7 @@
         "issue": 87,
         "pr": 181,
         "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
-        "status": "Format & Clippy and Bazel SUCCESS; Ubuntu FAIL; macOS/Windows pending; Cursor Bugbot SKIPPING, not success. No merge."
+        "status": "Format & Clippy/Bazel SUCCESS; Ubuntu FAILURE; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL. Current unresolved finding: flag_transition_baseline omitted from TargetResolver cache key. Confirmed by code; replied with evidence and requested dedicated cache discriminator plus regression. Preserve current owner; do not merge."
       },
       {
         "issue": 148,
@@ -356,7 +356,7 @@
         "pr": 181,
         "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
         "run": 45519754818,
-        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=NEUTRAL (not success)."
+        "status": "Format & Clippy=SUCCESS; Ubuntu=FAILURE; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=NEUTRAL (not success). Current Bugbot finding c4d42d9a-6373-45c8-819b-4e5229e5031d is confirmed valid: resolver cache identity omits flag_transition_baseline. Evidence-backed reply posted as review comment 4688849349; thread remains unresolved pending owner fix."
       },
       {
         "pr": 188,
@@ -642,7 +642,7 @@
         "issue": 87,
         "pr": 181,
         "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
-        "status": "Format & Clippy and Bazel SUCCESS; Ubuntu FAIL; macOS/Windows pending; Cursor Bugbot SKIPPING, not success. No merge."
+        "status": "Format & Clippy/Bazel SUCCESS; Ubuntu FAILURE; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL. Current unresolved finding: flag_transition_baseline omitted from TargetResolver cache key. Confirmed by code; replied with evidence and requested dedicated cache discriminator plus regression. Preserve current owner; do not merge."
       },
       {
         "issue": 148,
@@ -651,7 +651,17 @@
         "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
       }
     ],
-    "worker_count": 59
+    "worker_count": 59,
+    "review_findings": [
+      {
+        "pr": 181,
+        "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
+        "comment_id": 4688626085,
+        "bug_id": "c4d42d9a-6373-45c8-819b-4e5229e5031d",
+        "status": "confirmed valid; response comment 4688849349; unresolved pending owner fix",
+        "evidence": "BuildConfigurationKey::checksum() delegates to build_options().checksum(); TargetResolver::key() hashes label/mnemonic/checksum/semantics key but omits flag_transition_baseline; scoped_configuration reads baseline to restore PROJECT flags."
+      }
+    ]
   },
   "continuation": "Automation 4eb3ec52-76d4-4bef-a3cf-220b68e9c299 is active and supports isolated manual issue runs. Eight tasks now have confirmed task IDs for issues #139 and #131–#137; each issue is in progress and has an ownership comment. Five of those tasks are queued; #135 is in progress. Eighteen earlier label events for existing partial issues remain unconfirmed by task ID, so no duplicate launch is allowed until status/ownership is discoverable. Workers do not merge. Coordinator reviews and integrates task changes and requires full acceptance, valid review fixes, no conflicts, current-main ancestry and all six current-head gates before serialized expected-head merge and issue closure.",
   "future_build_policy": "Upon explicit resumption, allow only one Cargo/Bazel build at a time; set CARGO_BUILD_JOBS=2 and a session-owned explicit CARGO_TARGET_DIR. Recheck free space before builds and clean only verified disposable build outputs after use. This policy is recorded for future dispatch; it is not applied to stopped workers.",
@@ -1374,7 +1384,7 @@
   "primary_coordinator": {
     "client_session_id": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
     "host_id": "47d8c0ad-4728-4390-a86d-4f14729835cb",
-    "status": "Refreshed handoff, issues, task states, PR heads and current-head CI. Verified 25 previously known issue tasks are completed; #146 and #159 remain in progress. Started eight new isolated Automation tasks for unclaimed issues #139 and #131–#137 (seven queued, #135 in progress). Eighteen separate cloud-agent-dispatch label events occurred for incomplete issues, but their new task UUIDs are not visible; do not retry or take over those issues until task status/ownership is confirmed. No PR was merged.",
+    "status": "Refreshed handoff, issues, task states, PR heads and current-head CI. Verified 25 previously known issue tasks are completed; #146 and #159 remain in progress. Started eight new isolated Automation tasks for unclaimed issues #139 and #131–#137 (seven queued, #135 in progress). Eighteen separate cloud-agent-dispatch label events occurred for incomplete issues, but their new task UUIDs are not visible; do not retry or take over those issues until task status/ownership is confirmed. No PR was merged. Validated the current PR #181 Bugbot finding against checksum and resolver cache-key code, posted an evidence-backed response, and left the thread unresolved pending a fix.",
     "local_parent": "ae023358-88a6-4dfb-ac8c-4fcb2c2c674d",
     "local_parent_role": "inactive for dispatch and decisions per handoff"
   },
