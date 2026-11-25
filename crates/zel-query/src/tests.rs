@@ -826,6 +826,30 @@ fn xml_output_has_java_layout() {
 }
 
 #[test]
+fn xml_rule_default_settings_normalize_package_features() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "package(features = ['z', 'a', 'z', 'no_layering_check', '-a'])\nfilegroup(name = 'x')\n",
+    )]);
+    let o = q(&ws, "//:x", |_, f| f.output = "xml".into());
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let settings: Vec<_> = out
+        .lines()
+        .filter(|line| line.contains("rule-default-setting"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        settings,
+        vec![
+            "<rule-default-setting name=\"z\"/>",
+            "<rule-default-setting name=\"-a\"/>",
+            "<rule-default-setting name=\"-layering_check\"/>",
+        ]
+    );
+}
+
+#[test]
 fn proto_family_is_consistent() {
     let ws = rich();
     let bin = q(&ws, "//pkg:s", |_, f| f.output = "proto".into());

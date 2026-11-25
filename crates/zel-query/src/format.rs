@@ -1497,9 +1497,11 @@ fn xml_output(
                     el.children
                         .push(XmlEl::new("rule-output").attr("name", lp(&o)));
                 }
-                for f in &info.pkg.args.features {
+                let (on, off) =
+                    zel_packages::PackageArgs::parse_feature_set(&info.pkg.args.features);
+                for f in zel_packages::PackageArgs::format_feature_set(&on, &off) {
                     el.children
-                        .push(XmlEl::new("rule-default-setting").attr("name", f.clone()));
+                        .push(XmlEl::new("rule-default-setting").attr("name", f));
                 }
                 el
             }
