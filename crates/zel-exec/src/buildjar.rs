@@ -788,7 +788,7 @@ pub fn check_strict_java_deps(
     if !missing_labels.is_empty() {
         if let Some(target) = target_label {
             messages.push(format!(
-                " ** Please add the following dependencies:\n  {fix_deps_tool} {} {target}",
+                " ** Please add the following dependencies:\n ** You can use the following buildozer command:\n  buildozer 'add deps {}' {target}",
                 missing_labels.join(" ")
             ));
         }
@@ -2462,7 +2462,7 @@ mod tests {
         assert!(err.iter().any(|m| m.contains("//dep:indirect")), "{err:?}");
         assert!(
             err.iter()
-                .any(|m| m.contains("add_dep //dep:indirect //app:main")),
+                .any(|m| m.contains("buildozer 'add deps //dep:indirect' //app:main")),
             "{err:?}"
         );
 
