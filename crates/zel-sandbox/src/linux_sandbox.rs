@@ -193,7 +193,7 @@ pub fn parse_linux_sandbox_args(
         match flag {
             'W' => opt.working_dir = Some(val),
             'T' => {
-                let v = val.parse::<i64>().map_err(|_| {
+                let v = val.parse::<i32>().map_err(|_| {
                     linux_sandbox_usage(program, &format!("Invalid timeout (-T) value: {val}"))
                 })?;
                 if v < 0 {
@@ -202,10 +202,10 @@ pub fn parse_linux_sandbox_args(
                         "Timeout (-T) must not be negative.",
                     ));
                 }
-                opt.timeout_secs = v;
+                opt.timeout_secs = i64::from(v);
             }
             't' => {
-                let v = val.parse::<i64>().map_err(|_| {
+                let v = val.parse::<i32>().map_err(|_| {
                     linux_sandbox_usage(program, &format!("Invalid kill delay (-t) value: {val}"))
                 })?;
                 if v < 0 {
@@ -214,7 +214,7 @@ pub fn parse_linux_sandbox_args(
                         "Kill delay (-t) must not be negative.",
                     ));
                 }
-                opt.kill_delay_secs = v;
+                opt.kill_delay_secs = i64::from(v);
             }
             'l' => {
                 if opt.stdout_path.as_deref().is_some_and(|s| !s.is_empty()) {
@@ -1650,6 +1650,38 @@ mod tests {
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
+    }
+
+    #[test]
+    fn timeout_and_kill_delay_are_nonnegative_i32() {
+        for flag in ["-T", "-t"] {
+            for value in ["0", "2147483647"] {
+                assert!(parse_linux_sandbox_args("ls", &s(&[flag, value, "true"])).is_ok());
+            }
+            for value in ["-1", "-2147483648", "-2147483649", "2147483648"] {
+                assert!(parse_linux_sandbox_args("ls", &s(&[flag, value, "true"])).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn bind_mounts_preserve_order_and_repeated_targets() {
+        let opt = parse_linux_sandbox_args(
+            "ls",
+            &s(&[
+                "-M", "/z", "-m", "/target", "-M", "/a", "-m", "/target", "-M",
+                "/same", "true",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(
+            opt.bind_mounts,
+            vec![
+                ("/z".into(), "/target".into()),
+                ("/a".into(), "/target".into()),
+                ("/same".into(), "/same".into()),
+            ]
+        );
     }
 
     #[test]
