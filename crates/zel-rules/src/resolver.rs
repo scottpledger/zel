@@ -419,13 +419,15 @@ enum ProjectInput {
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
+    // Baselines affect downstream PROJECT scope resets but not Bazel's option checksum.
     (
         label.canonical_form(),
         format!(
-            "{}#{}{}",
+            "{}#{}{}#{:?}",
             cfg.mnemonic(),
             cfg.checksum(),
-            cfg.semantics_cache_key()
+            cfg.semantics_cache_key(),
+            cfg.flag_transition_baseline
         ),
     )
 }

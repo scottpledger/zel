@@ -400,6 +400,7 @@ list_parent = rule(implementation = _parent, attrs = {
 })
 def _exec_parent(ctx):
     return [Info(value = ctx.attr.dep[Info].value)]
+bridge = rule(implementation = _exec_parent, attrs = {"dep": attr.label()})
 exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg = "exec")})
 "#,
     );
@@ -408,7 +409,7 @@ exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg
         &root,
         "proj/BUILD",
         r#"
-load("//:defs.bzl", "flag", "list_flag", "probe", "parent", "list_parent", "list_probe", "exec_parent")
+load("//:defs.bzl", "flag", "list_flag", "probe", "parent", "list_parent", "list_probe", "bridge", "exec_parent")
 package(default_visibility = ["//visibility:public"])
 flag(name = "flag", scope = "project", build_setting_default = "default")
 list_flag(name = "list_flag", scope = "project", build_setting_default = [])
@@ -418,6 +419,8 @@ list_parent(name = "list_outside_parent", dep = "//outside:list_probe")
 probe(name = "inside")
 parent(name = "inside_parent", dep = ":inside")
 parent(name = "outside_parent", dep = "//outside:probe")
+bridge(name = "bridge", dep = "//outside:probe")
+parent(name = "bridge_parent", dep = ":bridge")
 parent(name = "prefix_parent", dep = "//project:probe")
 exec_parent(name = "exec_parent", dep = ":inside")
 "#,
@@ -476,6 +479,7 @@ exec_parent(name = "exec_parent", dep = ":inside")
         for (name, expected) in [
             ("inside_parent", "changed"),
             ("outside_parent", outside),
+            ("bridge_parent", outside),
             ("prefix_parent", "changed"),
         ] {
             let label = Label::parse_canonical(&format!("//proj:{name}")).unwrap();
