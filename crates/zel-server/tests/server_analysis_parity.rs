@@ -137,6 +137,7 @@ config_setting(name = "on", values = {"define": "a=b"})
 config_setting(name = "refined", define_values = {"a": "b", "c": "d"})
 r(name = "unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "fallback")
 r(name = "concat_unset", x = select({"//conditions:default": "wrong", ":on": None}) + "-suffix", expected = "fallback-suffix")
+r(name = "both_unset", x = select({":on": None, "//conditions:default": "wrong"}) + select({":on": None, "//conditions:default": "wrong"}), expected = "fallbackfallback")
 nested(name = "nested_default", expected = "nested")
 nested(name = "nested_unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "nested")
 nested(name = "nested_concat_unset", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "nested-suffix")
@@ -150,6 +151,7 @@ filegroup(name = "other")
 computed(name = "input_unset", mode = select({"//conditions:default": "other", ":on": None}))
 computed(name = "input_concat_unset", mode = select({"//conditions:default": "other", ":on": None}) + "-suffix")
 required(name = "required", x = select({":on": None, "//conditions:default": "ok"}), expected = "ok")
+required(name = "required_concat", x = select({":on": None, "//conditions:default": "ok"}) + "-suffix", expected = "-suffix")
 r(name = "refine", x = select({":on": "wrong", ":refined": "right"}), expected = "right")
 r(name = "missing", x = select({":on": "wrong"}, no_match_error = "custom select failure"))
 r(name = "debug", x = select({":on": "wrong"}), expected = "")
@@ -164,6 +166,7 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
     for (target, flags) in [
         ("//:unset", vec!["--define=a=b"]),
         ("//:concat_unset", vec!["--define=a=b"]),
+        ("//:both_unset", vec!["--define=a=b"]),
         ("//:nested_default", vec!["--define=a=b"]),
         ("//:nested_unset", vec!["--define=a=b"]),
         ("//:nested_concat_unset", vec!["--define=a=b"]),
@@ -195,9 +198,11 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
     let (code, _, err, _) = w.run(&["build", "//:missing"]);
     assert_ne!(code, 0);
     assert!(err.contains("custom select failure"), "{err}");
-    let (code, _, err, _) = w.run(&["build", "//:required", "--define=a=b"]);
-    assert_ne!(code, 0, "{err}");
-    assert!(err.contains("mandatory"), "{err}");
+    for target in ["//:required", "//:required_concat"] {
+        let (code, _, err, _) = w.run(&["build", target, "--define=a=b"]);
+        assert_ne!(code, 0, "{err}");
+        assert!(err.contains("mandatory"), "{err}");
+    }
     let (code, _, err, _) = w.run(&[
         "build",
         "//other:uses",

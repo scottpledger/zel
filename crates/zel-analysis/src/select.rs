@@ -254,15 +254,21 @@ fn resolve_select_unset_inner(
             None => v,
             Some(a) => {
                 if matches!(a, AttrValue::Unset) || matches!(v, AttrValue::Unset) {
+                    let definition = rule
+                        .extra
+                        .rule_class
+                        .as_ref()
+                        .and_then(|rc| rc.attr(attr))
+                        .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+                    if definition.mandatory {
+                        return Err(format!(
+                            "missing value for mandatory attribute '{attr}' in '{}' rule",
+                            rule.rule_class
+                        ));
+                    }
                     let default = if let Some(default) = default_override {
                         default.clone()
                     } else {
-                        let definition = rule
-                            .extra
-                            .rule_class
-                            .as_ref()
-                            .and_then(|rc| rc.attr(attr))
-                            .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
                         resolve_default_value(
                             &definition.default_value(),
                             attr,
