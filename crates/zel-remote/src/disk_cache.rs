@@ -113,6 +113,21 @@ pub struct GcLockGuard {
     _file: File,
 }
 
+#[cfg(unix)]
+impl Drop for GcLockGuard {
+    fn drop(&mut self) {
+        use std::os::unix::io::AsRawFd;
+        extern "C" {
+            fn flock(fd: i32, operation: i32) -> i32;
+        }
+        const LOCK_UN: i32 = 8;
+        // A forked child may still hold a duplicate descriptor until it execs.
+        unsafe {
+            flock(self._file.as_raw_fd(), LOCK_UN);
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct DiskCache {
     root: PathBuf,
@@ -1171,6 +1186,23 @@ mod tests {
         assert_eq!(ran.deleted_bytes, 128);
         assert!(!dc.path(Store::Cas, &d.hash).exists());
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn gc_lock_is_released_when_an_inherited_descriptor_remains_open() {
+        let root = tmpdir("gc-inherited-lock");
+        let dc = DiskCache::open(&root, DigestFn::Sha256, true).unwrap();
+        let guard = dc.try_acquire_gc_lock().unwrap().expect("lock acquired");
+        let inherited = guard._file.try_clone().unwrap();
+
+        drop(guard);
+        let next = dc.try_acquire_gc_lock().unwrap();
+        assert!(next.is_some());
+
+        drop(next);
+        drop(inherited);
         let _ = std::fs::remove_dir_all(&root);
     }
 
