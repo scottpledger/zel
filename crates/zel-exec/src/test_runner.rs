@@ -1012,7 +1012,11 @@ fn run_attempt(
                 "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
                 spec.label,
                 spec.label,
-                crate::describe_command(&sub_argv, &sub_env, &execroot, true)
+                if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::describe_command_pretty(&sub_argv, &sub_env, &execroot)
+                } else {
+                    crate::describe_command(&sub_argv, &sub_env, &execroot, true)
+                }
             )));
             let mut xml_env = sub_env.clone();
             xml_env.insert("TEST_NAME".into(), spec.label.clone());
@@ -1035,7 +1039,11 @@ fn run_attempt(
                 "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
                 spec.label,
                 spec.label,
-                crate::describe_command(&xml_argv, &xml_env, &execroot, true)
+                if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::describe_command_pretty(&xml_argv, &xml_env, &execroot)
+                } else {
+                    crate::describe_command(&xml_argv, &xml_env, &execroot, true)
+                }
             )));
         }
     }
