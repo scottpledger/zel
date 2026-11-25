@@ -301,13 +301,15 @@ simple(name = "simple")
     let mut simple_cfg = acfg.clone();
     simple_cfg.extra_execution_platforms = vec![Label::parse_canonical("//:preferred").unwrap()];
     let simple_resolver = TargetResolver::new(loader.clone(), simple_cfg);
-    let simple = simple_resolver
-        .analyze(
-            &Label::parse_canonical("//:simple").unwrap(),
-            &BuildConfigurationKey::target("arm", "fastbuild"),
-        )
-        .unwrap();
-    assert_eq!(simple.exec_platform.as_deref(), Some("//:fallback"));
+    for cpu in ["arm", "k8"] {
+        let simple = simple_resolver
+            .analyze(
+                &Label::parse_canonical("//:simple").unwrap(),
+                &BuildConfigurationKey::target(cpu, "fastbuild"),
+            )
+            .unwrap();
+        assert_eq!(simple.exec_platform.as_deref(), Some("//:fallback"));
+    }
     acfg.extra_execution_platforms = vec![Label::parse_canonical("//:bad").unwrap()];
     let resolver = TargetResolver::new(loader, acfg);
     let err = resolver

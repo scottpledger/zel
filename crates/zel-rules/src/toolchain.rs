@@ -391,12 +391,13 @@ fn platform_settings_match(
     Ok(true)
 }
 
-fn platform_allows_toolchain(platform: &ConfiguredTarget, toolchain_type: &Label) -> bool {
+fn platform_allows_toolchain(platform: &ConfiguredTarget, toolchain_type: Option<&Label>) -> bool {
     match platform.providers.get("PlatformInfo") {
         Some(Value::ProviderInstance { fields, .. })
             if matches!(fields.get("check_toolchain_types"), Some(Value::Bool(true))) =>
         {
-            list_labels(fields.get("allowed_toolchain_types")).contains(toolchain_type)
+            toolchain_type
+                .is_some_and(|ty| list_labels(fields.get("allowed_toolchain_types")).contains(ty))
         }
         _ => true,
     }
@@ -614,7 +615,7 @@ pub(crate) fn resolve_toolchains_lazy(
 
     if types.is_empty() {
         for ep in &exec_platforms {
-            if satisfies(ep, &ecw) {
+            if platform_allows_toolchain(ep, None) && satisfies(ep, &ecw) {
                 return Ok(ResolvedToolchains {
                     execution_platform: ep.clone(),
                     toolchains: BTreeMap::new(),
@@ -660,7 +661,7 @@ pub(crate) fn resolve_toolchains_lazy(
         let mut chosen: BTreeMap<String, Option<Label>> = BTreeMap::new();
         let mut missing: Vec<Label> = Vec::new();
         for t in types {
-            if !platform_allows_toolchain(ep, &t.toolchain_type) {
+            if !platform_allows_toolchain(ep, Some(&t.toolchain_type)) {
                 if t.mandatory {
                     missing.push(t.toolchain_type.clone());
                 }
@@ -847,13 +848,13 @@ pub fn resolve_toolchains(
     let mut best: Option<(usize, ResolvedToolchains)> = None;
     let mut missing_for_all: Vec<Label> = Vec::new();
     'platform: for ep in &exec_platforms {
-        if !satisfies(ep, &ecw) {
+        if !satisfies(ep, &ecw) || (types.is_empty() && !platform_allows_toolchain(ep, None)) {
             continue;
         }
         let mut chosen: BTreeMap<String, Option<Label>> = BTreeMap::new();
         let mut missing: Vec<Label> = Vec::new();
         for t in types {
-            if !platform_allows_toolchain(ep, &t.toolchain_type) {
+            if !platform_allows_toolchain(ep, Some(&t.toolchain_type)) {
                 if t.mandatory {
                     missing.push(t.toolchain_type.clone());
                 }
