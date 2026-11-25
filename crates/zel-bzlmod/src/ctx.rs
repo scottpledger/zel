@@ -3179,10 +3179,12 @@ pub fn run_process(
         match child.try_wait() {
             Ok(Some(st)) => {
                 #[cfg(unix)]
-                if {
+                let terminated_by_sigterm = {
                     use std::os::unix::process::ExitStatusExt;
                     st.signal() == Some(15)
-                } {
+                };
+                #[cfg(unix)]
+                if terminated_by_sigterm {
                     let _ = t1.join();
                     let _ = t2.join();
                     return err("execute command terminated by SIGTERM");
@@ -3322,7 +3324,13 @@ mod tests {
             Value::Bool(false)
         );
         assert_eq!(delete(&ws.join("keep")).unwrap(), Value::Bool(false));
+        #[cfg(unix)]
         assert!(delete(&repo.join("file/child")).is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            delete(&repo.join("file/child")).unwrap(),
+            Value::Bool(false)
+        );
         std::fs::remove_dir_all(&root).unwrap();
     }
 
