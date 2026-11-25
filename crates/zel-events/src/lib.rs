@@ -719,12 +719,11 @@ impl Reporter {
             return Ok(());
         }
         self.finish_bep();
-        let mut out = String::new();
+        let mut out = Vec::new();
         for ev in self.bep_history() {
-            out.push_str(&ev.to_json());
-            out.push('\n');
+            out.extend(bep::serialize_event(bep::BepFormat::Json, &ev));
         }
-        fs.write_file(path, out.as_bytes())
+        fs.write_file(path, &out)
     }
 
     /// Writes BEP lines regardless of deferral (after the stream has been finalized).
@@ -888,6 +887,26 @@ pub enum BepEvent {
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn reporter_json_file_uses_unresolvable_any_fallback() {
+        let reporter = Reporter::new();
+        let mut any = Msg::new("google.protobuf.Any");
+        any.set_str("type_url", "type.googleapis.com/unknown.Message");
+        let mut action = Msg::new("build_event_stream.ActionExecuted");
+        action.set_msg("strategy_details", any);
+        let mut event = Msg::new("build_event_stream.BuildEvent");
+        event.set_msg("action", action);
+        reporter.bep.lock().unwrap().history.send(&event);
+
+        let fs = InMemoryFileSystem::default();
+        let path = PathFragment::create("/bep.json");
+        reporter.write_bep_json_file(&fs, &path).unwrap();
+        assert_eq!(
+            fs.read_file(&path).unwrap(),
+            b"{\"id\":\"unknown\",\"exception\":\"InvalidProtocolBufferException\"}\n"
+        );
+    }
 
     #[test]
     fn test_reporter_and_bep_json() {
