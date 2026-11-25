@@ -1175,7 +1175,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
             fw.outputs = vec![cov_file.clone()];
             st.register(fw)?;
             post_processor_args.push("--post_processor".into());
-            post_processor_args.push(jpath(&jrunner));
+            post_processor_args.push("jacoco".into());
             post_processor_args.push(jpath(&cov_file));
             coverage_inputs.push(jrunner);
             coverage_inputs.push(cov_file);
