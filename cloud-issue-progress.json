@@ -415,7 +415,7 @@
         "status": "Format & Clippy=FAILURE (exit 101; job still in progress at query); Ubuntu=FAILURE (exit 101; job still in progress at query); macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
       }
     ],
-    "ownership_state": "Only issues #146 and #159 have confirmed completed task checkpoints; their full-scope work remains open in draft PRs #208 and #207 respectively. No confirmed task is currently active. The nine new issue launch attempts for #131–#137, #139 and #140 failed before producing code; their in-progress labels were removed and they are returned to the unclaimed queue. Eighteen separate cloud-agent-dispatch label events still have no visible task IDs/status; preserve those claims and do not duplicate. New Automation runs are blocked by missing issue context, billing_locked, missing workflow conclusions and no-jobs-created failures. #140 old checkout remains preserved. PRs #189–#208 are partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
+    "ownership_state": "Only issues #146 and #159 have confirmed completed task checkpoints; their full-scope work remains open in draft PRs #208 and #207 respectively. No confirmed task is currently active. Eighteen attempted cloud task runs across #131–#137, #139 and #140 failed before producing code; their in-progress labels were removed and they are returned to the unclaimed queue. Eighteen separate cloud-agent-dispatch label events still have no visible task IDs/status; preserve those claims and do not duplicate. New Automation runs are blocked by missing issue context, billing_locked, missing workflow conclusions and no-jobs-created failures. #140 old checkout remains preserved. PRs #189–#208 are partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
     "skipped_in_progress_issues": [
       {
         "issue": 149,
@@ -1567,7 +1567,7 @@
   "primary_coordinator": {
     "client_session_id": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
     "host_id": "47d8c0ad-4728-4390-a86d-4f14729835cb",
-    "status": "Refreshed all current issue, task, PR and CI state. Confirmed #146/#159 tasks completed with incomplete draft PRs #208/#207; recorded their current heads and checks. All nine cloud launches attempted for #131–#137, #139 and #140 failed before code; labels were removed and issues returned to unclaimed queue. Manual event payload lacks issue context, while configured issue_labeled requests fail due billing lock/missing conclusion/no jobs. No merge. Valid current PR181 Bugbot finding was verified and answered with evidence; thread remains open.",
+    "status": "Refreshed all current issue, task, PR and CI state. Confirmed #146/#159 tasks completed with incomplete draft PRs #208/#207; recorded their current heads and checks. All eighteen cloud task runs attempted for #131–#137, #139 and #140 failed before code; labels were removed and issues returned to unclaimed queue. Manual event payload lacks issue context, while configured issue_labeled requests fail due billing lock/missing conclusion/no jobs. No merge. Valid current PR181 Bugbot finding was verified and answered with evidence; thread remains open.",
     "local_parent": "ae023358-88a6-4dfb-ac8c-4fcb2c2c674d",
     "local_parent_role": "inactive for dispatch and decisions per handoff"
   },
@@ -1604,6 +1604,40 @@
       "issue": 162,
       "task_id": "3b4b26a1-c73b-47fe-900f-4f1afb66d932",
       "reason": "Issue-scoped Automation started correctly but completed without edits because its checkout had two unrelated modified BCR JSON source files and the only supported push tool could not exclude them. Preserve them; issue was unclaimed."
+    },
+    {
+      "issues": [
+        131,
+        132,
+        133,
+        134,
+        135,
+        136,
+        137,
+        139,
+        140
+      ],
+      "task_ids": [
+        "b9931343-f04c-41da-9b5b-fd3a115a5310",
+        "208dae80-264c-496c-aab5-cc4e6dc34d97",
+        "baf03f45-7962-4cf7-ab45-2208943fde43",
+        "a4cb3b63-a466-42cc-9e9b-0b0481304dca",
+        "d4e95752-4b0e-4504-97c9-21623bcfe5e1",
+        "71d0efe6-feac-45fa-8489-f0dbb8950e76",
+        "2e78897d-fb1a-4e29-8e77-3847194c68dc",
+        "c52227c8-a2a8-4016-bc44-acda2255aacc",
+        "e1a25146-7f92-4768-80f4-d99f912732de",
+        "fc7afc6c-f626-469b-8bf9-85e08d157720",
+        "215c3a1c-c050-41e4-83b9-9251f1e5a32a",
+        "140102f9-6dce-4fa9-a9e6-f6ca80c6c7bf",
+        "cb14d12e-beb2-4574-9e1a-a09a362a7401",
+        "04fbae4c-575a-4414-89cd-e31ad3ef6a24",
+        "d53798f0-db80-4b07-97e2-b6fba6cfbf53",
+        "b1499a0e-7620-477e-9249-725dc079dd2e",
+        "cc2fb249-2fb7-4060-ab17-23dfe8c80948",
+        "bf72a283-695f-488f-9a6a-4ef67f16d749"
+      ],
+      "reason": "Eighteen confirmed failed task runs: manual launches lacked issue context or were billing-blocked; configured issue_labeled requests failed with billing_locked, missing_conclusion, or no_jobs_created. No new code or PRs. In-progress claims were removed; do not retry until platform/billing is healthy."
     }
   ],
   "merge_slot": null,
@@ -1636,7 +1670,7 @@
   ],
   "cloud_launch_blocker": {
     "status": "blocked",
-    "evidence": "Nine attempted tasks for #131–#140 are confirmed failed. Manual launches failed due missing issue context or billing; configured issue_labeled launches failed with billing_locked, missing_conclusion, or no_jobs_created. No code checkpoint resulted from these launches.",
+    "evidence": "Eighteen task runs across nine issues (#131–#137, #139 and #140) are confirmed failed. Manual launches failed due missing issue context or billing; configured issue_labeled launches failed with billing_locked, missing_conclusion, or no_jobs_created. No code checkpoint resulted from these launches.",
     "next_action": "Resolve GitHub Actions/Copilot Automation billing or workflow-service failure, then use an issue-aware configured trigger and confirm task status before assigning more issues."
   }
 }
