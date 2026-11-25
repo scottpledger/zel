@@ -1240,11 +1240,54 @@ impl Rt {
                 .insert(id.clone(), computed.clone());
             computed
         };
+        if let Some(meta) = &result.metadata {
+            if let Some((_root_key, root_usage)) = usages.iter().find(|(k, _)| k.is_root()) {
+                let all_repos: BTreeSet<String> =
+                    result.generated.iter().map(|(n, _)| n.clone()).collect();
+                let fixup_bzl = match id.bzl_file.strip_prefix("@@//") {
+                    Some(rest) => {
+                        let rn = res
+                            .dep_graph
+                            .get(&ModuleKey::root())
+                            .map(|m| m.repo_name.clone())
+                            .unwrap_or_default();
+                        format!("@{rn}//{rest}")
+                    }
+                    None => id.bzl_file.clone(),
+                };
+                match crate::tidy::fixup_for(
+                    &id.name,
+                    &fixup_bzl,
+                    root_usage,
+                    Some(meta),
+                    &all_repos,
+                ) {
+                    Ok(Some(fixup)) if verify_imports => {
+                        self.info(format!("WARNING: {}", fixup.warning))
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let shown = id
+                            .bzl_file
+                            .strip_prefix("@@//")
+                            .map(|r| format!("//{r}"))
+                            .unwrap_or_else(|| id.bzl_file.clone());
+                        return Err(format!(
+                            "ERROR: {e}\nERROR: error evaluating module extension {} in {shown}",
+                            id.name
+                        ));
+                    }
+                }
+            }
+        }
         // Verify override_repo / inject_repo and imports when requested (even if cached from raw eval).
         if verify_imports {
             let names: Vec<&str> = result.generated.iter().map(|(n, _)| n.as_str()).collect();
             let (r, p, f) = parse_bzl_label(&id.bzl_file);
-            let ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
+            let mut ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
+            if let Some((module, usage)) = &id.isolation_key {
+                ext_id.push_str(&format!("%{module}+{usage}"));
+            }
             let overrides_for_ext = res.repo_overrides.get(id);
             for (mk, u) in &usages {
                 if mk.is_root() {
@@ -1266,16 +1309,20 @@ impl Rt {
                         }
                     }
                 }
-                for (local, exported) in u.imports() {
+                for (proxy, (local, exported)) in u
+                    .proxies
+                    .iter()
+                    .flat_map(|proxy| proxy.imports.iter().map(move |import| (proxy, import)))
+                {
                     let is_overridden_or_injected =
-                        overrides_for_ext.is_some_and(|m| m.contains_key(&exported));
+                        overrides_for_ext.is_some_and(|m| m.contains_key(exported));
                     if !is_overridden_or_injected
-                        && !result.generated.iter().any(|(n, _)| *n == exported)
+                        && !result.generated.iter().any(|(n, _)| n == exported)
                     {
                         return Err(format!(
                             "ERROR: module extension {ext_id} does not generate repository \"{exported}\", yet it is imported as \"{local}\" in the usage at {}{}",
-                            u.proxies.first().map(|p| p.location.clone()).unwrap_or_else(|| mk.to_string()),
-                            crate::ctxargs::did_you_mean(&exported, &names)
+                            proxy.location,
+                            crate::ctxargs::did_you_mean(exported, &names)
                         ));
                     }
                 }
@@ -2139,46 +2186,6 @@ impl Rt {
                 }
             }
         }
-        if let Some(meta) = &out.metadata {
-            if let Some((_root_key, root_usage)) = usages.iter().find(|(k, _)| k.is_root()) {
-                let all_repos: BTreeSet<String> =
-                    out.generated.iter().map(|(n, _)| n.clone()).collect();
-                let fixup_bzl = match id.bzl_file.strip_prefix("@@//") {
-                    // The usage's label is normalized with the root module's repo name.
-                    Some(rest) => {
-                        let rn = self
-                            .resolution
-                            .dep_graph
-                            .get(&ModuleKey::root())
-                            .map(|m| m.repo_name.clone())
-                            .unwrap_or_default();
-                        format!("@{rn}//{rest}")
-                    }
-                    None => id.bzl_file.clone(),
-                };
-                match crate::tidy::fixup_for(
-                    &id.name,
-                    &fixup_bzl,
-                    root_usage,
-                    Some(meta),
-                    &all_repos,
-                ) {
-                    Ok(Some(fixup)) => self.info(format!("WARNING: {}", fixup.warning)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        let shown = id
-                            .bzl_file
-                            .strip_prefix("@@//")
-                            .map(|r| format!("//{r}"))
-                            .unwrap_or_else(|| id.bzl_file.clone());
-                        return Err(format!(
-                            "ERROR: {e}\nERROR: error evaluating module extension {} in {shown}",
-                            id.name
-                        ));
-                    }
-                }
-            }
-        }
         out.env_variables = env_seen.lock().unwrap().clone();
         for e in &def.environ {
             out.env_variables
@@ -2832,6 +2839,71 @@ r = repository_rule(implementation = _impl, attrs = {
         let log = e.rt.take_log().join("\n");
         assert!(log.contains("canonical reproducible form"), "{log}");
         assert!(log.contains("value = "), "{log}");
+    }
+
+    #[test]
+    fn extension_fixup_warning_is_suppressed_for_raw_and_emitted_for_cached_result() {
+        let e = setup(
+            "cached_extension_fixup_warning",
+            "module(name='root')\ne = use_extension('//:defs.bzl', 'ext')\nuse_repo(e, 'good')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _repo(ctx):
+    ctx.file("BUILD.bazel", "")
+r = repository_rule(implementation = _repo)
+def _ext(ctx):
+    r(name = "good")
+    r(name = "other")
+    return ctx.extension_metadata(root_module_direct_deps = ["good", "other"], root_module_direct_dev_deps = [])
+ext = module_extension(implementation = _ext)
+"#,
+        );
+        let id =
+            e.rt.resolution
+                .extension_ids()
+                .into_iter()
+                .find(|id| id.name == "ext")
+                .unwrap();
+        e.rt.eval_extension_raw(&id).unwrap();
+        assert!(!e.rt.take_log().join("\n").contains("incorrect imports"));
+        e.rt.eval_extension(&id).unwrap();
+        assert!(e.rt.take_log().join("\n").contains("incorrect imports"));
+    }
+
+    #[test]
+    fn missing_import_error_identifies_declaring_proxy() {
+        let e = setup(
+            "missing_import_declaring_proxy",
+            "module(name='root')\nfirst = use_extension('//:defs.bzl', 'ext')\nsecond = use_extension('//:defs.bzl', 'ext')\nuse_repo(second, 'missing')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _ext(ctx):\n    pass\next = module_extension(implementation = _ext)\n",
+        );
+        let id =
+            e.rt.resolution
+                .extension_ids()
+                .into_iter()
+                .find(|id| id.name == "ext")
+                .unwrap();
+        let usages = e.rt.resolution.usages_of(&id);
+        let proxy = usages
+            .iter()
+            .find(|(key, _)| key.is_root())
+            .unwrap()
+            .1
+            .proxies
+            .iter()
+            .find(|p| p.proxy_name == "second")
+            .unwrap();
+        let error = e.rt.eval_extension(&id).unwrap_err();
+        assert!(error.contains(&proxy.location), "{error}");
     }
 
     #[test]
