@@ -891,6 +891,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -901,6 +902,7 @@ impl EvalContext {
                 let new_def = Arc::new(UserFunctionDef {
                     name: func.name.clone(),
                     params: evaluated_params,
+                    return_type: func.return_type.clone(),
                     body: func.body.clone(),
                     location: func.location.clone(),
                     module: Some(self.current_module_env()),
@@ -1931,6 +1933,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -1940,6 +1943,7 @@ impl EvalContext {
                 let user_def = Arc::new(UserFunctionDef {
                     name: "lambda".to_string(),
                     params: evaluated_params,
+                    return_type: None,
                     body: vec![Stmt::Return(Some((**body).clone()), loc.clone())],
                     location: loc.clone(),
                     module: Some(self.current_module_env()),
@@ -1981,6 +1985,7 @@ impl EvalContext {
         };
         let param = |name: &str, is_args: bool, is_kwargs: bool| ParamDef {
             name: name.to_string(),
+            type_annotation: None,
             default: None,
             is_args,
             is_kwargs,
@@ -1989,6 +1994,7 @@ impl EvalContext {
         Value::UserFunction(Arc::new(UserFunctionDef {
             name: attr.to_string(),
             params: vec![param("$args", true, false), param("$kwargs", false, true)],
+            return_type: None,
             body: vec![Stmt::Return(Some(call), loc.clone())],
             location: loc.clone(),
             module: Some(self.current_module_env()),

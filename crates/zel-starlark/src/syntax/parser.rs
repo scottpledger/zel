@@ -238,11 +238,12 @@ impl Parser {
                 )));
             };
 
-            // Optional type annotation `: Type`
-            if matches!(self.peek(), TokenKind::Colon) {
+            let type_annotation = if matches!(self.peek(), TokenKind::Colon) {
                 self.next();
-                let _ = self.parse_expr()?;
-            }
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
 
             let default = if matches!(self.peek(), TokenKind::Assign) {
                 self.next();
@@ -253,6 +254,7 @@ impl Parser {
 
             params.push(ParamDef {
                 name: pname,
+                type_annotation,
                 default,
                 is_args,
                 is_kwargs,
@@ -271,7 +273,7 @@ impl Parser {
         // Optional return type `-> Type`
         // (e.g. `-> None`)
         // In Starlark lexer, `->` is minus followed by gt
-        if matches!(self.peek(), TokenKind::Minus)
+        let return_type = if matches!(self.peek(), TokenKind::Minus)
             && matches!(
                 self.tokens.get(self.pos + 1).map(|t| &t.kind),
                 Some(TokenKind::Gt)
@@ -279,13 +281,16 @@ impl Parser {
         {
             self.next();
             self.next();
-            let _ = self.parse_expr()?;
-        }
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
 
         let body = self.parse_suite()?;
         Ok(Stmt::Def(Arc::new(UserFunctionDef {
             name,
             params,
+            return_type,
             body,
             location: loc,
             module: None,
@@ -678,6 +683,7 @@ impl Parser {
             };
             params.push(ParamDef {
                 name,
+                type_annotation: None,
                 default,
                 is_args,
                 is_kwargs,
