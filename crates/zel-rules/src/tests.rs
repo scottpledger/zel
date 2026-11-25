@@ -743,6 +743,7 @@ outer_aspect = aspect(implementation = _outer_impl, requires = [base_aspect])
 #[test]
 fn target_compatible_with_checks_visibility_and_late_bound_attrs_are_exempt() {
     let ws = Ws::new(&[
+        ("BUILD", ""),
         (
             "defs.bzl",
             "def _impl(ctx):\n    return []\n\ncustom = rule(implementation = _impl)\n",
