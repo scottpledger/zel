@@ -136,22 +136,35 @@ constraint_setting(name = "os")
 constraint_value(name = "linux", constraint_setting = ":os")
 constraint_value(name = "windows", constraint_setting = ":os")
 platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
 
 filegroup(
     name = "native",
     srcs = [],
     target_compatible_with = select({
         ":linux": [],
-        "//conditions:default": [":windows"],
+        "//conditions:default": [":linux"],
     }),
 )
 alias(name = "native_alias", actual = ":native")
+filegroup(name = "plain", srcs = [])
+alias(
+    name = "select_alias",
+    actual = ":plain",
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":linux"],
+    }),
+)
 "#,
     );
 
-    for target in ["//:native", "//:native_alias"] {
+    for target in ["//:native", "//:native_alias", "//:select_alias"] {
         let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", target]);
         assert_eq!(code, 0, "{target}: {err}");
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:windows_platform", target]);
+        assert_ne!(code, 0, "{target}: {err}");
+        assert!(err.contains("incompatible"), "{target}: {err}");
     }
 }
 
@@ -194,10 +207,17 @@ filegroup(
     srcs = [],
     target_compatible_with = select({
         ":windows": [":windows"],
-        "//conditions:default": [":windows"],
+        "//conditions:default": [":linux"],
     }),
 )
-alias(name = "native_alias", actual = ":native")
+alias(
+    name = "native_alias",
+    actual = ":native",
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":linux"],
+    }),
+)
 wrap(name = "wrapped", dep = ":native_alias")
 "#,
     );
