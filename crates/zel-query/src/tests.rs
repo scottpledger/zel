@@ -614,6 +614,64 @@ fn graph_output() {
     );
 }
 
+#[test]
+fn factored_dot_preserves_self_edges() {
+    let node = crate::engine::Node::new(zel_cmdline::Label::parse_canonical("//:a").unwrap());
+    let graph =
+        crate::engine::Digraph::build(std::slice::from_ref(&node), &mut |n| vec![n.clone()]);
+    let dot = crate::format::write_dot(
+        &graph,
+        &|n| n.label.to_string(),
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        -1,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"//:a\" -> \"//:a\""), "{dot}");
+}
+
+#[test]
+fn factored_dot_node_limit_counts_utf16_units() {
+    let nodes: Vec<_> = ["//:a", "//:b"]
+        .iter()
+        .map(|s| crate::engine::Node::new(zel_cmdline::Label::parse_canonical(s).unwrap()))
+        .collect();
+    let graph = crate::engine::Digraph::build(&nodes, &mut |_| Vec::new());
+    let label = |n: &crate::engine::Node| {
+        if n.label.name() == "a" {
+            "éé"
+        } else {
+            "😀"
+        }
+        .to_string()
+    };
+    let limit = "\\n...and 9999999 more items".len() as i32 + 6;
+    let dot = crate::format::write_dot(
+        &graph,
+        &label,
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        limit,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"éé\\n😀\""), "{dot}");
+    let dot = crate::format::write_dot(
+        &graph,
+        &label,
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        limit - 1,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"éé\\n...and 1 more items\""), "{dot}");
+}
+
 fn rich() -> Ws {
     Ws::new(&[
         ("BUILD", ""),

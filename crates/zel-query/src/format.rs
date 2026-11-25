@@ -1142,27 +1142,27 @@ pub fn write_dot(
         // Class graph.
         let cn = sorted_classes.len();
         let mut csucc: Vec<Vec<usize>> = vec![Vec::new(); cn];
-        let mut cpred: Vec<Vec<usize>> = vec![Vec::new(); cn];
         for i in 0..n {
             for &j in &g.succ[i] {
                 let (a, b) = (cls(i), cls(j));
-                if a != b && !csucc[a].contains(&b) {
+                if !csucc[a].contains(&b) {
                     csucc[a].push(b);
-                    cpred[b].push(a);
                 }
             }
         }
         let label_of = |c: usize| -> String {
             let max = node_limit;
             let reserved = "\\n...and 9999999 more items".len() as i32;
-            let actual = max - reserved;
+            let actual = i64::from(max) - i64::from(reserved);
             let mut buf = String::new();
             let mut first = true;
             for (count, &m) in sorted_classes[c].iter().enumerate() {
                 let s = label(&g.nodes[m]);
                 if !first {
                     buf.push_str("\\n");
-                    if max != -1 && (buf.len() + s.len()) as i32 > actual {
+                    if max != -1
+                        && (buf.encode_utf16().count() + s.encode_utf16().count()) as i64 > actual
+                    {
                         buf.push_str(&format!(
                             "...and {} more items",
                             sorted_classes[c].len() - count
