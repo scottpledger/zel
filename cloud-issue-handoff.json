@@ -1,21 +1,22 @@
 {
   "repository": "scottpledger/zel",
   "purpose": "Portable handoff of existing issue work and the remaining backlog. This artifact is not a completed fix and must not be merged into main as a product change.",
-  "user_request": "Move all owned in-progress work and continue the backlog in cloud.",
-  "max_simultaneous_agents": 5,
-  "coordinator_counts_toward_limit": true,
-  "max_issue_workers": 4,
+  "user_request": "Continue the eligible open backlog in cloud; user explicitly confirmed takeover of stale claims from the dead coordinator and removed the former five-worker limit. Preserve other active owners, pending-trigger uncertainty, branches, and issue history.",
+  "max_simultaneous_agents": null,
+  "coordinator_counts_toward_limit": null,
+  "max_issue_workers": null,
   "execution": {
-    "coordinator_session": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
-    "observed": "Remote Linux worktree; exact service lifetime, laptop-disconnect behavior and native worker routing are being verified.",
-    "cloud_automations_enabled": false,
-    "cloud_automations_manage_access": false,
-    "boundary": "Use only the separately authorized finite remote task and supported native worker tools. No cron, scheduled Actions, HTTP scheduling or account switching to bypass disabled Automations."
+    "coordinator_session": null,
+    "observed": "Repository Copilot Automation is enabled and manageable. Manual runs return task UUIDs; isolated tasks are queried by UUID. The former coordinator/session IDs are historical and not portable.",
+    "cloud_automations_enabled": true,
+    "cloud_automations_manage_access": true,
+    "boundary": "Use the verified repository Copilot Automation and actual GitHub tools. Do not duplicate issue_labeled events whose task UUID/status is unknown. Use isolated task runs, preserve work, and do not bypass merge protection.",
+    "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299"
   },
   "workflow": [
     "Read live GitHub state before acting; snapshots below may be stale.",
-    "Existing owned in-progress claims are transfers, not external claims. Assign one isolated worktree and one issue to each worker; never run the old local owner and a remote owner simultaneously.",
-    "Maintain at most four active issue workers plus the coordinator. Blocked or completed turns are not complete issues. Stop owned commands/watchers/timers before releasing a worker slot.",
+    "The user authorized takeover of claims from the dead coordinator, but preserve known active replacement owners (#74/#87/#148) and external claims (#53/#54/#77). Confirm task completion/ownership for every event-triggered run before reassignment.",
+    "No numerical cloud-worker limit is set; the user explicitly removed the former five-worker cap. Give each worker one issue. Do not replace active owners or re-dispatch issues with unconfirmed task IDs; preserve pushed and unpushed work.",
     "After owned work is complete or a slot is released, select an open unclaimed backlog issue, check for competing PRs/owners, mark it in progress, and complete the same lifecycle.",
     "Use the existing PR when one exists. Do not create duplicate PRs or discard existing review history.",
     "Complete the entire issue acceptance scope, not only a checkpoint. Preserve unrelated changes and reject success-shaped fallbacks.",
@@ -29,18 +30,38 @@
     "Persist material queue/ownership/progress updates on GitHub so the laptop is not required. If supported native coordination or host lifetime is unavailable, report the blocker rather than inventing persistence."
   ],
   "snapshot": {
-    "main": "4e81009c26a0b501bc228a045e2ac61767e943ff",
-    "main_problem": "ArtifactRoot::SeparateGenfiles is unhandled in analysis objects.rs and py_native.rs after merged #167/#179 integration.",
+    "main": "a3f3cf65e1d5125d78bac29c7241f411a4e1e919",
+    "main_problem": "The earlier SeparateGenfiles main regression was repaired by merged PR #185 (merge commit 0d846f2344ef03cf398868db7488127fe2087025). PR #176 then merged as current main a3f3cf65e1d5125d78bac29c7241f411a4e1e919. Refresh live main before acting.",
     "priority_repair": 185,
     "repair_head": "b975dac7085d0c5722300e6e53514632eb79bb90",
-    "repair_last_gates": "Five SUCCESS; macOS still running. No review threads; snapshot main is an ancestor.",
-    "next_priority": 176,
-    "next_priority_note": "User flagged ready. Six SUCCESS and five resolved threads at 705bc2a4, but head is 12 commits behind snapshot main. Reconcile repaired current main and refresh gates before merging.",
+    "repair_last_gates": "PR #185 merged 2026-11-24T22:45:05Z at 0d846f2344ef03cf398868db7488127fe2087025; issue #82 is CLOSED.",
+    "next_priority": null,
+    "next_priority_note": "PR #176 merged as a3f3cf65e1d5125d78bac29c7241f411a4e1e919; issue #86 is CLOSED. PR #181 remains with its existing owner and has a current-head Ubuntu failure; do not replace that owner.",
     "alternative_repair": "PR181 d13 contains production genfiles fixes identical to PR185 plus its own full issue work. Last five SUCCESS/macOS running. Do not waive any gate; retain PR185 stronger regression.",
-    "excluded_external_issues": [53, 54, 77],
-    "completed_owned_issues": [81, 83, 84, 89, 90, 91, 92, 93, 94, 95, 170],
-    "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them.",
-    "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work."
+    "excluded_external_issues": [
+      53,
+      54,
+      77
+    ],
+    "completed_owned_issues": [
+      81,
+      82,
+      83,
+      84,
+      86,
+      89,
+      90,
+      91,
+      92,
+      93,
+      94,
+      95,
+      170
+    ],
+    "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
+    "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
+    "current_progress_commit": "1e74c399df57b7523f2132c7904464d20bdf0bb1",
+    "current_progress_note": "cloud-issue-progress.json on this branch is the authoritative current task/ownership/checkpoint record; refresh it and current GitHub state before acting."
   },
   "local_preservation": {
     "unrelated_paths": [
@@ -135,14 +156,6 @@
       "depends_on_pr": 177
     },
     {
-      "issue": 82,
-      "branch": "scottpledger-fix-separate-genfiles-metadata",
-      "head": "b975dac7085d0c5722300e6e53514632eb79bb90",
-      "pr": 185,
-      "status": "Priority corrective main integration repair. Issue reopened after original167 merge; still OPEN/claimed.",
-      "remaining": "Fresh six SUCCESS/threads/current-main ancestry/expected-head merge. Strong metadata regression checks aliased/separate roots, configured genfiles accessor and distinct same-exec-path identities. Analysis89 passed1ignored. Confirm82closure only after corrective fix actually lands."
-    },
-    {
       "issue": 85,
       "branch": "scottpledger-starlark-loading-flags",
       "head": "2806a2905bde3872e3ac309d2f60c0a9e56f585b",
@@ -151,20 +164,12 @@
       "remaining": "Reconcile corrected main and refresh gates. Do not reintroduce false flat-two-element finding: Bazel depth2. Hoisted duplicate singleton depth1, parent distinct leaf depth2, grandchild depth3 boundaries verified."
     },
     {
-      "issue": 86,
-      "branch": "scottpledger-fix-rule-outputs-and-defaults",
-      "head": "705bc2a46c9c8373cb4e3a28312032b5ea9c7647",
-      "pr": 176,
-      "status": "User-prioritized next candidate. Old head six SUCCESS and five resolved threads, but 12 commits behind snapshot main.",
-      "remaining": "Reconcile repaired current main, preserve correlated selector keys/default callbacks and definition-time rejection semantics, fresh six gates/threads/guarded merge/closure. Notify79 after merge."
-    },
-    {
       "issue": 87,
       "branch": "scottpledger-platform-configuration-parity",
-      "head": "d13e34803a713ed5d5c18471ad786cab43c3a242",
+      "head": "fe406cfa7966b70b8dc347e2311ea79276ac5c97",
       "pr": 181,
-      "status": "Query platforms fixture, genfiles integration and selected-platform auxiliary FileWrite review fixes pushed. Genrule7unit2integration passed; threads resolved.",
-      "remaining": "Current main reconciliation/fresh gates. Production genfiles fix matches185 but stronger185 regression must be retained. Latest five SUCCESS/macOS running. Never call a zero-match separate_genfiles filter a pass; actual genfiles filter had two passes."
+      "status": "PR #181 current head fe406cfa. Format & Clippy and Bazel SUCCESS; Ubuntu FAILED; macOS/Windows IN_PROGRESS; Cursor Bugbot NEUTRAL (not success). No merge.",
+      "remaining": "Preserve existing owner. Investigate/fix Ubuntu failure, wait for current macOS/Windows, obtain current-head Cursor Bugbot SUCCESS, finish acceptance/review, then perform guarded merge only when all six gates and other requirements pass."
     },
     {
       "issue": 88,
@@ -198,5 +203,6 @@
       "status": "Incomplete ExtensionArg/sort/u64/initial ASCII checkpoint pushed. Unsigned-options test passed; bzlmod blocked. ASCII text replacement currently KNOWN WRONG.",
       "remaining": "Load each real rule's ordered schema/defaults, coerce labels in usage/definition contexts, exact typed None/defaults/discriminators/nodep/bool/list/dict proto and JSON. RepoSpec attrs inference insufficient. Text Label(...) repr; ASCII text counts internal bytes (a non-ASCII 10-byte sample gives10questionmarks) whereas JSON counts4scalars, binary proto untouched. All formats/subcommands/version/ExtensionArg/sort oracle tests and unchanged other output."
     }
-  ]
+  ],
+  "last_primary_coordinator_session": "90a7d2a6-545b-4dc9-be79-3470608c7dc0 (historical, provider-specific; not a portable handle)"
 }
