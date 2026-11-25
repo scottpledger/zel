@@ -401,7 +401,9 @@ fn convert_test_resources(input: &str) -> Result<OptionValue, OptionsParsingErro
     for s in value.split(',') {
         let value = DoubleSpec::ASSIGNMENT.convert(s, &host).map_err(err)?;
         if value == 0.0 && value.is_sign_negative() {
-            return Err(err(format!("Value '({value:.6})' must be at least 0.000000.")));
+            return Err(err(format!(
+                "Value '({value:.6})' must be at least 0.000000."
+            )));
         }
         values.push(value);
     }
