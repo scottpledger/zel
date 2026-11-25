@@ -659,6 +659,59 @@ fn completion_variables() -> String {
     out
 }
 
+fn fish_completion() -> String {
+    let mut out = String::new();
+    let commands = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let startup_defs: Vec<&OptionDefinition> = ALL_STARTUP_OPTIONS
+        .iter()
+        .filter(|d| !d.is_internal())
+        .collect();
+    for executable in ["zel", "bazel"] {
+        out.push_str(&format!(
+            "complete -c {executable} -n '__fish_use_subcommand' -a '{commands}'\n"
+        ));
+        fish_completion_options(&mut out, executable, "__fish_use_subcommand", &startup_defs);
+        for command in COMMANDS {
+            fish_completion_options(
+                &mut out,
+                executable,
+                &format!("__fish_seen_subcommand_from {}", command.name),
+                &command_options(command.name),
+            );
+        }
+    }
+    out
+}
+
+fn fish_completion_options(
+    out: &mut String,
+    executable: &str,
+    condition: &str,
+    defs: &[&OptionDefinition],
+) {
+    for line in completion_options(defs).lines() {
+        let line = line.strip_prefix("--").expect("completion option");
+        let (name, value) = match line.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (line, None),
+        };
+        out.push_str(&format!(
+            "complete -c {executable} -n '{condition}' -l {name}"
+        ));
+        if let Some(value) = value {
+            out.push_str(" -r");
+            if let Some(values) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                out.push_str(&format!(" -a '{}'", values.replace(',', " ")));
+            }
+        }
+        out.push('\n');
+    }
+}
+
 // ------------------------------------------------------------------- flags-as-proto / html
 
 fn base64(data: &[u8]) -> String {
@@ -1124,11 +1177,12 @@ impl BlazeRuntime {
                         include_str!("../../resources/help/bazel-complete-template.bash"),
                     );
                 }
+                Some("fish") => put(stdout, &fish_completion()),
                 None => put(stdout, &completion_variables()),
                 Some(other) => {
                     writeln_bytes(
                         stderr,
-                        &format!("ERROR: The completion command only supports 'bash' as an argument, got '{other}'"),
+                        &format!("ERROR: The completion command only supports 'bash' or 'fish' as an argument, got '{other}'"),
                     );
                     return ExitCode::COMMAND_LINE_ERROR;
                 }
@@ -1192,6 +1246,25 @@ impl BlazeRuntime {
 mod tests {
     use super::*;
     use zel_proto::dynamic::Msg;
+
+    #[test]
+    fn fish_completion_covers_commands_and_scoped_flags() {
+        let script = fish_completion();
+        for executable in ["zel", "bazel"] {
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_use_subcommand' -a '"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build' -l keep_going\n"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build' -l nokeep_going\n"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_use_subcommand' -l output_base -r\n"
+            )));
+        }
+    }
 
     fn b64_decode(s: &str) -> Vec<u8> {
         let mut out = Vec::new();
