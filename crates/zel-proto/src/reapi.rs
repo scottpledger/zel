@@ -526,8 +526,15 @@ mod tests {
     #[test]
     fn command_output_directory_format_wire_compatibility() {
         assert!(Command::default().encode_to_vec().is_empty());
-        for format in [output_directory_format::DIRECTORY_ONLY, output_directory_format::TREE_AND_DIRECTORY, 99] {
-            let command = Command { output_directory_format: format, ..Default::default() };
+        for format in [
+            output_directory_format::DIRECTORY_ONLY,
+            output_directory_format::TREE_AND_DIRECTORY,
+            99,
+        ] {
+            let command = Command {
+                output_directory_format: format,
+                ..Default::default()
+            };
             let bytes = command.encode_to_vec();
             assert_eq!(bytes, vec![0x48, format as u8]);
             assert_eq!(Command::decode(&bytes).unwrap(), command);

@@ -612,8 +612,14 @@ pub mod sha256 {
         block[..32].copy_from_slice(&tree_digest(&data[..split]));
         block[32..].copy_from_slice(&tree_digest(&data[split..]));
         let initial = [
-            0xcbbb9d5du32, 0x629a292a, 0x9159015a, 0x152fecd8,
-            0x67332667, 0x8eb44a87, 0xdb0c2e0d, 0x47b5481d,
+            0xcbbb9d5du32,
+            0x629a292a,
+            0x9159015a,
+            0x152fecd8,
+            0x67332667,
+            0x8eb44a87,
+            0xdb0c2e0d,
+            0x47b5481d,
         ];
         let mut state = initial;
         compress_block(&mut state, &block);

@@ -52,13 +52,31 @@ impl GearTable {
 }
 
 const MASKS: [u64; 26] = [
-    0, 0, 0, 0, 0, 0x0000000001804110, 0x0000000001803110,
-    0x0000000018035100, 0x0000001800035300, 0x0000019000353000,
-    0x0000590003530000, 0x0000d90003530000, 0x0000d90103530000,
-    0x0000d90303530000, 0x0000d90313530000, 0x0000d90f03530000,
-    0x0000d90303537000, 0x0000d90703537000, 0x0000d90707537000,
-    0x0000d91707537000, 0x0000d91747537000, 0x0000d91767537000,
-    0x0000d93767537000, 0x0000d93777537000, 0x0000d93777577000,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0x0000000001804110,
+    0x0000000001803110,
+    0x0000000018035100,
+    0x0000001800035300,
+    0x0000019000353000,
+    0x0000590003530000,
+    0x0000d90003530000,
+    0x0000d90103530000,
+    0x0000d90303530000,
+    0x0000d90313530000,
+    0x0000d90f03530000,
+    0x0000d90303537000,
+    0x0000d90703537000,
+    0x0000d90707537000,
+    0x0000d91707537000,
+    0x0000d91747537000,
+    0x0000d91767537000,
+    0x0000d93767537000,
+    0x0000d93777537000,
+    0x0000d93777577000,
     0x0000db3777577000,
 ];
 
@@ -74,7 +92,10 @@ impl FastCdcChunker {
         if !(1024..=8 * 1024 * 1024).contains(&average) || !average.is_power_of_two() {
             return None;
         }
-        Some(Self { average, seed: u64::from(params.seed) })
+        Some(Self {
+            average,
+            seed: u64::from(params.seed),
+        })
     }
 
     pub fn cut(&self, data: &[u8]) -> usize {
@@ -130,8 +151,11 @@ impl RepMaxCdcChunker {
         }
         let mut end = data.len().min(self.peek) - self.minimum;
         let gear = GearTable::values();
-        let initial = data[self.minimum - 64..self.minimum].iter()
-            .fold(0u64, |hash, byte| (hash << 1).wrapping_add(gear[*byte as usize]));
+        let initial = data[self.minimum - 64..self.minimum]
+            .iter()
+            .fold(0u64, |hash, byte| {
+                (hash << 1).wrapping_add(gear[*byte as usize])
+            });
         loop {
             let mut hash = initial;
             let mut best_hash = hash;
@@ -164,8 +188,18 @@ pub enum Chunker {
 
 impl Chunker {
     pub fn negotiate(caps: &CacheCapabilities, function: ChunkingFunction) -> Option<Self> {
-        let fast = || caps.fast_cdc_2020_params.as_ref().and_then(FastCdcChunker::new).map(Self::Fast);
-        let rep = || caps.rep_max_cdc_params.as_ref().and_then(RepMaxCdcChunker::new).map(Self::RepMax);
+        let fast = || {
+            caps.fast_cdc_2020_params
+                .as_ref()
+                .and_then(FastCdcChunker::new)
+                .map(Self::Fast)
+        };
+        let rep = || {
+            caps.rep_max_cdc_params
+                .as_ref()
+                .and_then(RepMaxCdcChunker::new)
+                .map(Self::RepMax)
+        };
         match function {
             ChunkingFunction::Auto => fast().or_else(rep),
             ChunkingFunction::FastCdc2020 => fast(),
@@ -220,26 +254,56 @@ mod tests {
     fn gear_and_parameter_validation() {
         assert_eq!(GearTable::values()[0], 0x3b5d3c7d207e37dc);
         assert_eq!(GearTable::values()[255], 0xaabd2b2a451504e1);
-        assert!(FastCdcChunker::new(&FastCdc2020Params { avg_chunk_size_bytes: 1000, seed: 0 }).is_none());
-        assert!(RepMaxCdcChunker::new(&RepMaxCdcParams { min_chunk_size_bytes: 63, horizon_size_bytes: 0 }).is_none());
-        assert!(RepMaxCdcChunker::new(&RepMaxCdcParams { min_chunk_size_bytes: u64::MAX, horizon_size_bytes: 1 }).is_none());
+        assert!(FastCdcChunker::new(&FastCdc2020Params {
+            avg_chunk_size_bytes: 1000,
+            seed: 0
+        })
+        .is_none());
+        assert!(RepMaxCdcChunker::new(&RepMaxCdcParams {
+            min_chunk_size_bytes: 63,
+            horizon_size_bytes: 0
+        })
+        .is_none());
+        assert!(RepMaxCdcChunker::new(&RepMaxCdcParams {
+            min_chunk_size_bytes: u64::MAX,
+            horizon_size_bytes: 1
+        })
+        .is_none());
     }
 
     #[test]
     fn chunk_bounds_and_stream_reassembly() {
-        let data: Vec<_> = (0..100_003).map(|i| ((i * 17 + i / 251) % 256) as u8).collect();
+        let data: Vec<_> = (0..100_003)
+            .map(|i| ((i * 17 + i / 251) % 256) as u8)
+            .collect();
         for c in [
-            Chunker::Fast(FastCdcChunker::new(&FastCdc2020Params { avg_chunk_size_bytes: 1024, seed: 666 }).unwrap()),
-            Chunker::RepMax(RepMaxCdcChunker::new(&RepMaxCdcParams { min_chunk_size_bytes: 256, horizon_size_bytes: 2048 }).unwrap()),
+            Chunker::Fast(
+                FastCdcChunker::new(&FastCdc2020Params {
+                    avg_chunk_size_bytes: 1024,
+                    seed: 666,
+                })
+                .unwrap(),
+            ),
+            Chunker::RepMax(
+                RepMaxCdcChunker::new(&RepMaxCdcParams {
+                    min_chunk_size_bytes: 256,
+                    horizon_size_bytes: 2048,
+                })
+                .unwrap(),
+            ),
         ] {
             let mut input = data.as_slice();
             let mut buffer = Vec::new();
             let mut assembled = Vec::new();
             loop {
                 let chunk = c.read_chunk(&mut input, &mut buffer).unwrap();
-                if chunk.is_empty() { break; }
+                if chunk.is_empty() {
+                    break;
+                }
                 assert!(chunk.len() <= c.threshold());
-                if let Chunker::RepMax(r) = &c { assert!((r.minimum..2 * r.minimum).contains(&chunk.len())); }
+                if let Chunker::RepMax(r) = &c {
+                    assert!((r.minimum..2 * r.minimum).contains(&chunk.len()));
+                }
                 assembled.extend(chunk);
             }
             assert_eq!(assembled, data);
@@ -248,7 +312,11 @@ mod tests {
 
     #[test]
     fn zero_horizon_uniform_repmax() {
-        let c = RepMaxCdcChunker::new(&RepMaxCdcParams { min_chunk_size_bytes: 64, horizon_size_bytes: 0 }).unwrap();
+        let c = RepMaxCdcChunker::new(&RepMaxCdcParams {
+            min_chunk_size_bytes: 64,
+            horizon_size_bytes: 0,
+        })
+        .unwrap();
         assert_eq!(c.cut(&[42; 128]), 64);
         assert_eq!(c.cut(&[42; 127]), 127);
     }

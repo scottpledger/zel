@@ -83,6 +83,8 @@ pub struct FakeConfig {
     pub rep_max_cdc_params: Option<RepMaxCdcParams>,
     pub split_blob_support: bool,
     pub splice_blob_support: bool,
+    /// Encoded unary responses for testing companion services on the same transport.
+    pub unary_responses: HashMap<String, Vec<u8>>,
 }
 
 impl Default for FakeConfig {
@@ -128,6 +130,7 @@ impl Default for FakeConfig {
             rep_max_cdc_params: None,
             split_blob_support: false,
             splice_blob_support: false,
+            unary_responses: HashMap::new(),
         }
     }
 }
@@ -452,6 +455,9 @@ impl FakeReapiServer {
         let first = msgs.first().map(|v| v.as_slice()).unwrap_or(&[]);
         let bad = |e: zel_proto::DecodeError| GrpcStatus::new(3, format!("bad request: {e}"));
         let cfg = self.sh.cfg.lock().unwrap().clone();
+        if let Some(response) = cfg.unary_responses.get(path) {
+            return Ok(vec![response.clone()]);
+        }
         if path == CAPS {
             let _ = GetCapabilitiesRequest::decode(first).map_err(bad)?;
             let caps = ServerCapabilities {
@@ -502,19 +508,34 @@ impl FakeReapiServer {
                     return Err(GrpcStatus::new(code::UNIMPLEMENTED, "SplitBlob disabled"));
                 }
                 let r = SplitBlobRequest::decode(first).map_err(bad)?;
-                let d = r.blob_digest.ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
-                let df = DigestFn::from_proto(r.digest_function).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
-                let c = crate::chunking::Chunker::negotiate(&CacheCapabilities {
-                    fast_cdc_2020_params: cfg.fast_cdc_2020_params,
-                    rep_max_cdc_params: cfg.rep_max_cdc_params,
-                    ..Default::default()
-                }, match r.chunking_function {
-                    chunking_function::FAST_CDC_2020 => crate::chunking::ChunkingFunction::FastCdc2020,
-                    chunking_function::REP_MAX_CDC => crate::chunking::ChunkingFunction::RepMaxCdc,
-                    _ => crate::chunking::ChunkingFunction::Auto,
-                }).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "chunking function"))?;
+                let d = r
+                    .blob_digest
+                    .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
+                let df = DigestFn::from_proto(r.digest_function)
+                    .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
+                let c = crate::chunking::Chunker::negotiate(
+                    &CacheCapabilities {
+                        fast_cdc_2020_params: cfg.fast_cdc_2020_params,
+                        rep_max_cdc_params: cfg.rep_max_cdc_params,
+                        ..Default::default()
+                    },
+                    match r.chunking_function {
+                        chunking_function::FAST_CDC_2020 => {
+                            crate::chunking::ChunkingFunction::FastCdc2020
+                        }
+                        chunking_function::REP_MAX_CDC => {
+                            crate::chunking::ChunkingFunction::RepMaxCdc
+                        }
+                        _ => crate::chunking::ChunkingFunction::Auto,
+                    },
+                )
+                .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "chunking function"))?;
                 let mut g = self.sh.inner.lock().unwrap();
-                let data = g.cas.get(&d.hash).cloned().ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "blob"))?;
+                let data = g
+                    .cas
+                    .get(&d.hash)
+                    .cloned()
+                    .ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "blob"))?;
                 let mut chunks = Vec::new();
                 let mut rest = data.as_slice();
                 while !rest.is_empty() {
@@ -524,25 +545,42 @@ impl FakeReapiServer {
                     chunks.push(digest);
                     rest = &rest[n..];
                 }
-                return Ok(vec![SplitBlobResponse { chunk_digests: chunks, chunking_function: c.function() }.encode_to_vec()]);
+                return Ok(vec![SplitBlobResponse {
+                    chunk_digests: chunks,
+                    chunking_function: c.function(),
+                }
+                .encode_to_vec()]);
             }
             Some("SpliceBlob") => {
                 if !cfg.splice_blob_support {
                     return Err(GrpcStatus::new(code::UNIMPLEMENTED, "SpliceBlob disabled"));
                 }
                 let r = SpliceBlobRequest::decode(first).map_err(bad)?;
-                let d = r.blob_digest.ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
-                let df = DigestFn::from_proto(r.digest_function).ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
+                let d = r
+                    .blob_digest
+                    .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "missing digest"))?;
+                let df = DigestFn::from_proto(r.digest_function)
+                    .ok_or_else(|| GrpcStatus::new(code::INVALID_ARGUMENT, "digest function"))?;
                 let mut g = self.sh.inner.lock().unwrap();
                 let mut data = Vec::new();
                 for chunk in r.chunk_digests {
-                    data.extend_from_slice(g.cas.get(&chunk.hash).ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "chunk"))?);
+                    data.extend_from_slice(
+                        g.cas
+                            .get(&chunk.hash)
+                            .ok_or_else(|| GrpcStatus::new(code::NOT_FOUND, "chunk"))?,
+                    );
                 }
                 if df.digest(&data) != d {
-                    return Err(GrpcStatus::new(code::INVALID_ARGUMENT, "blob digest mismatch"));
+                    return Err(GrpcStatus::new(
+                        code::INVALID_ARGUMENT,
+                        "blob digest mismatch",
+                    ));
                 }
                 g.cas.insert(d.hash.clone(), data);
-                return Ok(vec![SpliceBlobResponse { blob_digest: Some(d) }.encode_to_vec()]);
+                return Ok(vec![SpliceBlobResponse {
+                    blob_digest: Some(d),
+                }
+                .encode_to_vec()]);
             }
             Some("FindMissingBlobs") => {
                 let r = FindMissingBlobsRequest::decode(first).map_err(bad)?;

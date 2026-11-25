@@ -153,7 +153,8 @@ impl DigestFn {
         let mut id = b"VSO Content Identifier Seed".to_vec();
         let blocks = data.len().div_ceil(BLOCK).max(1);
         for index in 0..blocks {
-            let block = &data[(index * BLOCK).min(data.len())..((index + 1) * BLOCK).min(data.len())];
+            let block =
+                &data[(index * BLOCK).min(data.len())..((index + 1) * BLOCK).min(data.len())];
             let mut pages = Vec::with_capacity(32 * 32);
             for page in block.chunks(64 * 1024) {
                 pages.extend_from_slice(&sha256::digest(page));
@@ -184,9 +185,17 @@ impl DigestFn {
             let k1 = u64::from_le_bytes(chunk[..8].try_into().unwrap());
             let k2 = u64::from_le_bytes(chunk[8..].try_into().unwrap());
             h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
-            h1 = h1.rotate_left(27).wrapping_add(h2).wrapping_mul(5).wrapping_add(0x52dce729);
+            h1 = h1
+                .rotate_left(27)
+                .wrapping_add(h2)
+                .wrapping_mul(5)
+                .wrapping_add(0x52dce729);
             h2 ^= k2.wrapping_mul(C2).rotate_left(33).wrapping_mul(C1);
-            h2 = h2.rotate_left(31).wrapping_add(h1).wrapping_mul(5).wrapping_add(0x38495ab5);
+            h2 = h2
+                .rotate_left(31)
+                .wrapping_add(h1)
+                .wrapping_mul(5)
+                .wrapping_add(0x38495ab5);
         }
         let tail = chunks.remainder();
         let mut k1 = 0u64;
@@ -232,7 +241,12 @@ mod tests {
         for (name, function, value, length) in [
             ("vso", DigestFn::Vso, digest_function::VSO, 66),
             ("murmur3", DigestFn::Murmur3, digest_function::MURMUR3, 32),
-            ("sha256_tree", DigestFn::Sha256Tree, digest_function::SHA256TREE, 64),
+            (
+                "sha256_tree",
+                DigestFn::Sha256Tree,
+                digest_function::SHA256TREE,
+                64,
+            ),
         ] {
             assert_eq!(DigestFn::parse(name).unwrap(), function);
             assert_eq!(DigestFn::from_proto(value), Some(function));
@@ -249,25 +263,87 @@ mod tests {
     fn sha256tree_official_vectors() {
         // remote-apis/build/bazel/remote/execution/v2/sha256tree_test_vectors.txt.
         for (length, expected) in [
-            (1025, "36c0998b21839ef74300b9de47d96d1f62323dc81f2b4231e98ce70cd6ffe750"),
-            (2048, "b584996386f01793751c5cf0c39561f51b7e9924b818943b3cb2f6928cea0fa9"),
-            (2049, "7318d2029b0392edf4cf109edb5a086b4bdadbb7950f710a1483eb881d9e5d44"),
-            (102400, "0668d69e5331840d2f1823d717b7b3f5d1fdc8a09504cddb692b87ff83d50e5f"),
+            (
+                1025,
+                "36c0998b21839ef74300b9de47d96d1f62323dc81f2b4231e98ce70cd6ffe750",
+            ),
+            (
+                2048,
+                "b584996386f01793751c5cf0c39561f51b7e9924b818943b3cb2f6928cea0fa9",
+            ),
+            (
+                2049,
+                "7318d2029b0392edf4cf109edb5a086b4bdadbb7950f710a1483eb881d9e5d44",
+            ),
+            (
+                102400,
+                "0668d69e5331840d2f1823d717b7b3f5d1fdc8a09504cddb692b87ff83d50e5f",
+            ),
         ] {
             let data: Vec<_> = (0..length).map(|i| (i % 251) as u8).collect();
             assert_eq!(DigestFn::Sha256Tree.hash(&data), expected);
         }
         for length in [0, 1, 1024] {
             let data = vec![42; length];
-            assert_eq!(DigestFn::Sha256Tree.hash(&data), DigestFn::Sha256.hash(&data));
+            assert_eq!(
+                DigestFn::Sha256Tree.hash(&data),
+                DigestFn::Sha256.hash(&data)
+            );
         }
     }
 
     #[test]
     fn murmur3_reference_vectors() {
-        assert_eq!(DigestFn::Murmur3.hash(b""), "00000000000000000000000000000000");
-        assert_eq!(DigestFn::Murmur3.hash(b"foo"), "6145f501578671e2877dba2be487af7e");
-        assert_eq!(DigestFn::Murmur3.hash(b"hello"), "029bbd41b3a7d8cb191dae486a901e5b");
+        assert_eq!(
+            DigestFn::Murmur3.hash(b""),
+            "00000000000000000000000000000000"
+        );
+        assert_eq!(
+            DigestFn::Murmur3.hash(b"foo"),
+            "6145f501578671e2877dba2be487af7e"
+        );
+        assert_eq!(
+            DigestFn::Murmur3.hash(b"hello"),
+            "029bbd41b3a7d8cb191dae486a901e5b"
+        );
+    }
+
+    #[test]
+    fn vso_published_page_and_block_vectors() {
+        // BuildXL InterfacesTest/Hashing/VsoHashTests.cs, BlobIdsDoNotChange.
+        for (length, expected) in [
+            (
+                0,
+                "1e57cf2792a900d06c1cdfb3c453f35bc86f72788aa9724c96c929d1cc6b456a00",
+            ),
+            (
+                1,
+                "3da32150b5e69b54e7ad1765d9573bc5e6e05d3b6529556c1b4a436a76a511f400",
+            ),
+            (
+                65535,
+                "4ae1ad6462d75d117a5dafcf98167981371a4b21e1cee49d0b982de2ce01032300",
+            ),
+            (
+                65536,
+                "85840e1cb7cbfd78b464921c54c96f68c19066f20860efa8cce671b40ba5162300",
+            ),
+            (
+                65537,
+                "d92a37c547f9d5b6b7b791a24f587da8189cca14ebc8511d2482e7448763e2bd00",
+            ),
+            (
+                2097152,
+                "6dae3ed3e623aed293297c289c3d20a53083529138b7631e99920ef0d93af3cd00",
+            ),
+            (
+                2097153,
+                "1f9f3c008ea37ecb65bc5fb14a420cebb3ca72a9601ec056709a6b431f91807100",
+            ),
+        ] {
+            let data: Vec<_> = (0..length).map(|i| (i % 256) as u8).collect();
+            assert_eq!(DigestFn::Vso.hash(&data), expected, "length {length}");
+        }
     }
 
     #[test]

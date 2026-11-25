@@ -506,6 +506,8 @@ pub fn normalize_path_option(raw: &str) -> Option<String> {
 pub struct RemoteOptions {
     pub remote_cache: Option<String>,
     pub remote_executor: Option<String>,
+    pub remote_output_service: Option<String>,
+    pub remote_output_service_output_path_prefix: String,
     pub remote_instance_name: String,
     pub disk_cache: Option<String>,
     /// `--experimental_disk_cache_gc_max_size`; `0` means unlimited.
@@ -568,6 +570,8 @@ impl Default for RemoteOptions {
         Self {
             remote_cache: None,
             remote_executor: None,
+            remote_output_service: None,
+            remote_output_service_output_path_prefix: String::new(),
             remote_instance_name: String::new(),
             disk_cache: None,
             disk_cache_gc_max_size: 0,
@@ -835,6 +839,12 @@ impl RemoteOptions {
             };
         }
         o.download_mode = mode;
+        o.remote_output_service = src
+            .last("experimental_remote_output_service")
+            .filter(|s| !s.is_empty());
+        o.remote_output_service_output_path_prefix = src
+            .last("experimental_remote_output_service_output_path_prefix")
+            .unwrap_or_default();
         o.cache_chunking = b("experimental_remote_cache_chunking", false)?;
         if let Some(v) = src.last("experimental_remote_cache_chunking_function") {
             o.cache_chunking_function = crate::chunking::ChunkingFunction::parse(&v)?;
@@ -1176,6 +1186,21 @@ impl RemoteOptions {
             }
             None => Ok(None),
         }
+    }
+
+    pub fn build_output_service(
+        &self,
+    ) -> Result<Option<crate::output_service::BazelOutputService>, String> {
+        self.remote_output_service
+            .as_ref()
+            .map(|endpoint| {
+                Ok(crate::output_service::BazelOutputService::new(
+                    self.channel_for(endpoint, &[])?,
+                    self.retry_policy(),
+                    self.timeout,
+                ))
+            })
+            .transpose()
     }
 
     fn channel_for(&self, endpoint: &str, extra: &[Header]) -> Result<Arc<Channel>, String> {

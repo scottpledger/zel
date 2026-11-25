@@ -1138,7 +1138,8 @@ impl ReapiClient {
         if let Some(chunker) = self.negotiated_chunker(d, false)? {
             match self.download_chunked_blob(d, meta, chunker.function()) {
                 Err(RemoteError::Grpc(e)) if e.code == code::UNIMPLEMENTED => {
-                    self.chunk_download_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                    self.chunk_download_disabled
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 result => return result,
             }
@@ -1146,45 +1147,105 @@ impl ReapiClient {
         self.download_blob_unchunked(d, meta)
     }
 
-    fn negotiated_chunker(&self, d: &Digest, upload: bool) -> Result<Option<crate::chunking::Chunker>> {
-        let disabled = if upload { &self.chunk_upload_disabled } else { &self.chunk_download_disabled };
+    fn negotiated_chunker(
+        &self,
+        d: &Digest,
+        upload: bool,
+    ) -> Result<Option<crate::chunking::Chunker>> {
+        let disabled = if upload {
+            &self.chunk_upload_disabled
+        } else {
+            &self.chunk_download_disabled
+        };
         if !self.cfg.cache_chunking || disabled.load(std::sync::atomic::Ordering::Relaxed) {
             return Ok(None);
         }
-        let caps = self.cache_capabilities()?.cache_capabilities.unwrap_or_default();
-        if if upload { !caps.splice_blob_support } else { !caps.split_blob_support } {
+        let caps = self
+            .cache_capabilities()?
+            .cache_capabilities
+            .unwrap_or_default();
+        if if upload {
+            !caps.splice_blob_support
+        } else {
+            !caps.split_blob_support
+        } {
             return Ok(None);
         }
-        Ok(crate::chunking::Chunker::negotiate(&caps, self.cfg.cache_chunking_function)
-            .filter(|c| d.size_bytes >= c.threshold() as i64))
+        Ok(
+            crate::chunking::Chunker::negotiate(&caps, self.cfg.cache_chunking_function)
+                .filter(|c| d.size_bytes >= c.threshold() as i64),
+        )
     }
 
-    pub fn split_blob(&self, d: &Digest, function: i32, meta: &ActionMeta) -> Result<SplitBlobResponse> {
-        self.unary(&self.cache, &format!("{CAS}SplitBlob"), &SplitBlobRequest {
-            instance_name: self.cfg.instance_name.clone(), blob_digest: Some(d.clone()),
-            digest_function: self.cfg.digest_fn.proto_value(), chunking_function: function,
-        }, meta)
+    pub fn split_blob(
+        &self,
+        d: &Digest,
+        function: i32,
+        meta: &ActionMeta,
+    ) -> Result<SplitBlobResponse> {
+        self.unary(
+            &self.cache,
+            &format!("{CAS}SplitBlob"),
+            &SplitBlobRequest {
+                instance_name: self.cfg.instance_name.clone(),
+                blob_digest: Some(d.clone()),
+                digest_function: self.cfg.digest_fn.proto_value(),
+                chunking_function: function,
+            },
+            meta,
+        )
     }
 
-    pub fn splice_blob(&self, d: &Digest, chunks: Vec<Digest>, function: i32, meta: &ActionMeta) -> Result<()> {
-        let response: SpliceBlobResponse = self.unary(&self.cache, &format!("{CAS}SpliceBlob"), &SpliceBlobRequest {
-            instance_name: self.cfg.instance_name.clone(), blob_digest: Some(d.clone()), chunk_digests: chunks,
-            digest_function: self.cfg.digest_fn.proto_value(), chunking_function: function,
-        }, meta)?;
+    pub fn splice_blob(
+        &self,
+        d: &Digest,
+        chunks: Vec<Digest>,
+        function: i32,
+        meta: &ActionMeta,
+    ) -> Result<()> {
+        let response: SpliceBlobResponse = self.unary(
+            &self.cache,
+            &format!("{CAS}SpliceBlob"),
+            &SpliceBlobRequest {
+                instance_name: self.cfg.instance_name.clone(),
+                blob_digest: Some(d.clone()),
+                chunk_digests: chunks,
+                digest_function: self.cfg.digest_fn.proto_value(),
+                chunking_function: function,
+            },
+            meta,
+        )?;
         if response.blob_digest.as_ref() != Some(d) {
-            return Err(GrpcStatus::new(code::DATA_LOSS, "SpliceBlob returned an unexpected digest").into());
+            return Err(GrpcStatus::new(
+                code::DATA_LOSS,
+                "SpliceBlob returned an unexpected digest",
+            )
+            .into());
         }
         self.uploads.lock().unwrap().present.insert(d.clone());
         Ok(())
     }
 
-    fn download_chunked_blob(&self, d: &Digest, meta: &ActionMeta, function: i32) -> Result<Vec<u8>> {
+    fn download_chunked_blob(
+        &self,
+        d: &Digest,
+        meta: &ActionMeta,
+        function: i32,
+    ) -> Result<Vec<u8>> {
         let response = self.split_blob(d, function, meta)?;
         let total = response.chunk_digests.iter().try_fold(0i64, |n, c| {
-            if c.size_bytes <= 0 { None } else { n.checked_add(c.size_bytes) }
+            if c.size_bytes <= 0 {
+                None
+            } else {
+                n.checked_add(c.size_bytes)
+            }
         });
         if total != Some(d.size_bytes) {
-            return Err(GrpcStatus::new(code::DATA_LOSS, "SplitBlob returned invalid chunk lengths").into());
+            return Err(GrpcStatus::new(
+                code::DATA_LOSS,
+                "SplitBlob returned invalid chunk lengths",
+            )
+            .into());
         }
         let mut data = Vec::new();
         for chunk in response.chunk_digests {
@@ -1200,7 +1261,13 @@ impl ReapiClient {
         Ok(data)
     }
 
-    fn upload_chunked_blob(&self, d: &Digest, source: &BlobSource, meta: &ActionMeta, c: &crate::chunking::Chunker) -> Result<()> {
+    fn upload_chunked_blob(
+        &self,
+        d: &Digest,
+        source: &BlobSource,
+        meta: &ActionMeta,
+        c: &crate::chunking::Chunker,
+    ) -> Result<()> {
         let mut input: Box<dyn Read + '_> = match source {
             BlobSource::File(path) => Box::new(File::open(path)?),
             BlobSource::Bytes(data) => Box::new(data.as_slice()),
@@ -1210,19 +1277,26 @@ impl ReapiClient {
         let mut length = 0i64;
         loop {
             let bytes = c.read_chunk(&mut input, &mut buffer)?;
-            if bytes.is_empty() { break; }
+            if bytes.is_empty() {
+                break;
+            }
             length += bytes.len() as i64;
             if length > d.size_bytes {
                 return Err(RemoteError::Other("Blob grew while chunking".into()));
             }
             let digest = self.cfg.digest_fn.digest(&bytes);
-            if !self.find_missing_blobs(std::slice::from_ref(&digest), meta)?.is_empty() {
+            if !self
+                .find_missing_blobs(std::slice::from_ref(&digest), meta)?
+                .is_empty()
+            {
                 self.write_blob_bytestream(&digest, &bytes, meta)?;
             }
             chunks.push(digest);
         }
         if length != d.size_bytes {
-            return Err(RemoteError::Other("Blob changed size while chunking".into()));
+            return Err(RemoteError::Other(
+                "Blob changed size while chunking".into(),
+            ));
         }
         self.splice_blob(d, chunks, c.function(), meta)
     }
@@ -1425,7 +1499,8 @@ impl ReapiClient {
                 match self.upload_chunked_blob(d, src, meta, &chunker) {
                     Ok(()) => continue,
                     Err(RemoteError::Grpc(e)) if e.code == code::UNIMPLEMENTED => {
-                        self.chunk_upload_disabled.store(true, std::sync::atomic::Ordering::Relaxed);
+                        self.chunk_upload_disabled
+                            .store(true, std::sync::atomic::Ordering::Relaxed);
                     }
                     Err(e) => return Err(e),
                 }
@@ -1800,11 +1875,20 @@ mod tests {
 
     #[test]
     fn chunked_cas_roundtrip_and_deduplication() {
-        for function in [crate::chunking::ChunkingFunction::FastCdc2020, crate::chunking::ChunkingFunction::RepMaxCdc] {
+        for function in [
+            crate::chunking::ChunkingFunction::FastCdc2020,
+            crate::chunking::ChunkingFunction::RepMaxCdc,
+        ] {
             let s = FakeReapiServer::new();
             s.configure(|cfg| {
-                cfg.fast_cdc_2020_params = Some(FastCdc2020Params { avg_chunk_size_bytes: 1024, seed: 666 });
-                cfg.rep_max_cdc_params = Some(RepMaxCdcParams { min_chunk_size_bytes: 256, horizon_size_bytes: 2048 });
+                cfg.fast_cdc_2020_params = Some(FastCdc2020Params {
+                    avg_chunk_size_bytes: 1024,
+                    seed: 666,
+                });
+                cfg.rep_max_cdc_params = Some(RepMaxCdcParams {
+                    min_chunk_size_bytes: 256,
+                    horizon_size_bytes: 2048,
+                });
                 cfg.split_blob_support = true;
                 cfg.splice_blob_support = true;
             });
@@ -1814,12 +1898,18 @@ mod tests {
             let data: Vec<_> = (0..16_001).map(|i| (i % 251) as u8).collect();
             let d = c.cfg.digest_fn.digest(&data);
             let blobs = BTreeMap::from([(d.clone(), BlobSource::Bytes(data.clone()))]);
-            c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta()).unwrap();
+            c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta())
+                .unwrap();
             assert_eq!(s.request_count("SpliceBlob"), 1);
             let writes = s.cas_write_count();
             assert!(writes > 1);
-            c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta()).unwrap();
-            assert_eq!(s.cas_write_count(), writes, "existing chunks must be reused");
+            c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta())
+                .unwrap();
+            assert_eq!(
+                s.cas_write_count(),
+                writes,
+                "existing chunks must be reused"
+            );
             assert_eq!(c.download_blob(&d, &meta()).unwrap(), data);
             assert_eq!(s.request_count("SplitBlob"), 1);
         }
@@ -1829,7 +1919,10 @@ mod tests {
     fn chunked_cas_unimplemented_falls_back_and_disables_rpc() {
         let s = FakeReapiServer::new();
         s.configure(|cfg| {
-            cfg.fast_cdc_2020_params = Some(FastCdc2020Params { avg_chunk_size_bytes: 1024, seed: 0 });
+            cfg.fast_cdc_2020_params = Some(FastCdc2020Params {
+                avg_chunk_size_bytes: 1024,
+                seed: 0,
+            });
             cfg.split_blob_support = true;
             cfg.splice_blob_support = true;
         });
@@ -1838,11 +1931,19 @@ mod tests {
         let data = vec![42; 8192];
         let d = c.cfg.digest_fn.digest(&data);
         let blobs = BTreeMap::from([(d.clone(), BlobSource::Bytes(data.clone()))]);
-        s.inject_fault("SpliceBlob", GrpcStatus::new(code::UNIMPLEMENTED, "legacy server"));
-        c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta()).unwrap();
-        c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta()).unwrap();
+        s.inject_fault(
+            "SpliceBlob",
+            GrpcStatus::new(code::UNIMPLEMENTED, "legacy server"),
+        );
+        c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta())
+            .unwrap();
+        c.upload_blobs(std::slice::from_ref(&d), &blobs, &meta())
+            .unwrap();
         assert_eq!(s.request_count("SpliceBlob"), 1);
-        s.inject_fault("SplitBlob", GrpcStatus::new(code::UNIMPLEMENTED, "legacy server"));
+        s.inject_fault(
+            "SplitBlob",
+            GrpcStatus::new(code::UNIMPLEMENTED, "legacy server"),
+        );
         assert_eq!(c.download_blob(&d, &meta()).unwrap(), data);
         assert_eq!(c.download_blob(&d, &meta()).unwrap(), data);
         assert_eq!(s.request_count("SplitBlob"), 1);
@@ -1858,13 +1959,21 @@ mod tests {
         assert_eq!(c.download_blob(&d, &meta()).unwrap(), data);
         assert_eq!(s.request_count("SplitBlob"), 0);
         s.configure(|cfg| {
-            cfg.fast_cdc_2020_params = Some(FastCdc2020Params { avg_chunk_size_bytes: 1024, seed: 0 });
+            cfg.fast_cdc_2020_params = Some(FastCdc2020Params {
+                avg_chunk_size_bytes: 1024,
+                seed: 0,
+            });
             cfg.split_blob_support = true;
         });
         let mut c = client_for(&s, false);
         c.cfg.cache_chunking = true;
-        s.inject_fault("SplitBlob", GrpcStatus::new(code::PERMISSION_DENIED, "denied"));
-        assert!(matches!(c.download_blob(&d, &meta()), Err(RemoteError::Grpc(e)) if e.code == code::PERMISSION_DENIED));
+        s.inject_fault(
+            "SplitBlob",
+            GrpcStatus::new(code::PERMISSION_DENIED, "denied"),
+        );
+        assert!(
+            matches!(c.download_blob(&d, &meta()), Err(RemoteError::Grpc(e)) if e.code == code::PERMISSION_DENIED)
+        );
     }
 
     fn meta() -> ActionMeta {
