@@ -1149,6 +1149,8 @@ impl fmt::Display for Value {
             Self::Host(k, id) => {
                 if k == "Facts" {
                     write!(f, "Facts(<opaque, inspect with print()>)")
+                } else if k == "repo_metadata" {
+                    write!(f, "<repo_metadata>")
                 } else if k == "path" || k == "dotted_version" || k == "obj" {
                     write!(f, "{id}")
                 } else if k == "pending_download" {

@@ -2100,7 +2100,9 @@ fn dispatch_object_inner(
                 out
             };
             let timeout = match arg(args, kwr, 1, "timeout") {
-                Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
+                Some(Value::Int(i)) => i
+                    .to_i64()
+                    .ok_or_else(|| StarlarkError("execute timeout is out of range".into()))?,
                 _ => 600,
             };
             validate_process_args(&argv, timeout)?;
@@ -3360,6 +3362,25 @@ mod tests {
         for timeout in [0, -1] {
             assert!(run_process(&["unused".into()], &dir, &env, timeout).is_err());
         }
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let idx = rt.register_ctx(test_context(dir));
+        let mut kw = BTreeMap::new();
+        kw.insert("arguments".into(), list_value(vec![str_value("unused")]));
+        kw.insert(
+            "timeout".into(),
+            Value::Int(zel_starlark::BigInt::from_str_auto("-999999999999999999999").unwrap()),
+        );
+        assert!(dispatch_object(
+            &rt,
+            &mut EvalContext::default(),
+            "method:repository_ctx.execute",
+            vec![Value::Host("repository_ctx".into(), idx.to_string())],
+            kw,
+        )
+        .is_err());
     }
 
     #[test]
@@ -3524,6 +3545,7 @@ mod tests {
         assert_eq!(metadata.type_name(), "repo_metadata");
         assert!(!metadata.is_hashable());
         assert_eq!(metadata.repr(), "<repo_metadata>");
+        assert_eq!(metadata.to_string(), "<repo_metadata>");
         assert!(dispatch_object(
             &rt,
             &mut eval_ctx,
