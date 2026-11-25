@@ -101,8 +101,160 @@ extern "C" {
     fn prctl(option: i32, arg2: usize, arg3: usize, arg4: usize, arg5: usize) -> i32;
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 const WNOHANG: i32 = 1;
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct Kevent {
+    ident: usize,
+    filter: i16,
+    flags: u16,
+    fflags: u32,
+    data: isize,
+    udata: *mut std::ffi::c_void,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+#[cfg(target_os = "macos")]
+extern "C" {
+    fn kqueue() -> i32;
+    fn kevent(
+        fd: i32,
+        changes: *const Kevent,
+        nchanges: i32,
+        events: *mut Kevent,
+        nevents: i32,
+        timeout: *const Timespec,
+    ) -> i32;
+    fn close(fd: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+struct DarwinExitWatcher {
+    fd: i32,
+    exited: bool,
+}
+
+#[cfg(target_os = "macos")]
+impl DarwinExitWatcher {
+    fn new(pid: i32) -> std::io::Result<Self> {
+        let fd = unsafe { kqueue() };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let mut watcher = Self { fd, exited: false };
+        let change = Kevent {
+            ident: pid as usize,
+            filter: -5,                      // EVFILT_PROC
+            flags: 0x0001 | 0x0004 | 0x0010, // EV_ADD | EV_ENABLE | EV_ONESHOT
+            fflags: 0x80000000,              // NOTE_EXIT
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let result = unsafe { kevent(fd, &change, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(3) {
+                watcher.exited = true;
+            } else {
+                return Err(error);
+            }
+        }
+        Ok(watcher)
+    }
+
+    fn exited(&mut self) -> std::io::Result<bool> {
+        if self.exited {
+            return Ok(true);
+        }
+        let mut event = Kevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        let timeout = Timespec {
+            tv_sec: 0,
+            tv_nsec: 500_000,
+        };
+        let result = unsafe { kevent(self.fd, std::ptr::null(), 0, &mut event, 1, &timeout) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        if result > 0 && event.flags & 0x4000 != 0 {
+            return Err(std::io::Error::from_raw_os_error(event.data as i32));
+        }
+        self.exited = result > 0;
+        Ok(self.exited)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for DarwinExitWatcher {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = close(self.fd);
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_reap_group(pid: i32, status: &mut i32, usage: &mut Rusage) -> std::io::Result<()> {
+    let mut found = false;
+    loop {
+        let mut child_status = 0;
+        let mut child_usage = Rusage::default();
+        let result = unsafe { wait4(-pid, &mut child_status, 0, &mut child_usage) };
+        if result < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            if error.raw_os_error() == Some(10) && found {
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if result == pid {
+            *status = child_status;
+            *usage = child_usage;
+            found = true;
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_watch_child(pid: i32) -> std::io::Result<DarwinExitWatcher> {
+    DarwinExitWatcher::new(pid).map_err(|error| {
+        unsafe {
+            let _ = kill(-pid, SIGKILL);
+            let _ = wait4(pid, std::ptr::null_mut(), 0, std::ptr::null_mut());
+        }
+        error
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_child_exited(watcher: &mut DarwinExitWatcher, pid: i32) -> std::io::Result<bool> {
+    watcher.exited().map_err(|error| {
+        darwin_kill_pgrp_members(pid, SIGKILL);
+        let _ = darwin_reap_group(pid, &mut 0, &mut Rusage::default());
+        error
+    })
+}
 
 #[cfg(unix)]
 static GOT_SIGTERM: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1143,6 +1295,8 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
     #[cfg_attr(unix, allow(unused_mut))]
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
+    #[cfg(target_os = "macos")]
+    let mut exit_watcher = darwin_watch_child(pid)?;
     let timeout = (opt.timeout_secs > 0.0).then(|| duration_from_secs(opt.timeout_secs));
     let kill_delay = duration_from_secs(opt.kill_delay_secs);
     let mut term_sent: Option<Instant> = None;
@@ -1154,16 +1308,23 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
         let mut status: i32 = 0;
         let mut ru = Rusage::default();
         loop {
-            let r = unsafe { wait4(pid, &mut status, WNOHANG, &mut ru) };
-            if r == pid {
+            #[cfg(target_os = "macos")]
+            if darwin_child_exited(&mut exit_watcher, pid)? {
                 break;
             }
-            if r < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            #[cfg(not(target_os = "macos"))]
+            {
+                let r = unsafe { wait4(pid, &mut status, WNOHANG, &mut ru) };
+                if r == pid {
+                    break;
                 }
-                return Err(e);
+                if r < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
             let got_sig = STANDALONE_WRAPPER_SIG.swap(0, std::sync::atomic::Ordering::SeqCst);
             if got_sig != 0 {
@@ -1194,28 +1355,35 @@ pub fn run_standalone(opt: &ProcessWrapperOptions) -> std::io::Result<(Terminati
                     killed = true;
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             std::thread::sleep(Duration::from_micros(500));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            darwin_kill_pgrp_members(pid, SIGKILL);
+            darwin_reap_group(pid, &mut status, &mut ru)?;
         }
         let usage = ResourceUsage::from_rusage(&ru);
         if let Some(p) = opt.stats_path.as_deref().filter(|s| !s.is_empty()) {
             std::fs::write(p, usage.encode_execution_statistics())?;
         }
-        #[cfg(target_os = "macos")]
-        darwin_kill_pgrp_members(pid, SIGKILL);
-        kill_everything_once(pid as u32, SIGKILL, true);
-        // Reap any reparented grandchildren adopted via PR_SET_CHILD_SUBREAPER.
-        loop {
-            let mut sub_status: i32 = 0;
-            let mut sub_ru = Rusage::default();
-            let r = unsafe { wait4(-1, &mut sub_status, 0, &mut sub_ru) };
-            if r < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                break;
-            }
+        #[cfg(not(target_os = "macos"))]
+        {
             kill_everything_once(pid as u32, SIGKILL, true);
+            // Reap any reparented grandchildren adopted via PR_SET_CHILD_SUBREAPER.
+            loop {
+                let mut sub_status: i32 = 0;
+                let mut sub_ru = Rusage::default();
+                let r = unsafe { wait4(-1, &mut sub_status, 0, &mut sub_ru) };
+                if r < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                kill_everything_once(pid as u32, SIGKILL, true);
+            }
         }
         let termination = if status & 0x7f == 0 {
             Termination::Exited((status >> 8) & 0xff)
@@ -1434,6 +1602,8 @@ pub fn run(
     #[cfg(not(windows))]
     let mut child = cmd.spawn()?;
     let pid = child.id() as i32;
+    #[cfg(target_os = "macos")]
+    let mut exit_watcher = darwin_watch_child(pid)?;
     let readers: Vec<std::thread::JoinHandle<Vec<u8>>> = {
         let mut v = Vec::new();
         if capture_out {
@@ -1488,17 +1658,24 @@ pub fn run(
         let mut status: i32 = 0;
         let mut ru = Rusage::default();
         loop {
-            // SAFETY: valid pointers to locals.
-            let r = unsafe { wait4(pid, &mut status, WNOHANG, &mut ru) };
-            if r == pid {
+            #[cfg(target_os = "macos")]
+            if darwin_child_exited(&mut exit_watcher, pid)? {
                 break;
             }
-            if r < 0 {
-                let e = std::io::Error::last_os_error();
-                if e.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
+            #[cfg(not(target_os = "macos"))]
+            {
+                // SAFETY: valid pointers to locals.
+                let r = unsafe { wait4(pid, &mut status, WNOHANG, &mut ru) };
+                if r == pid {
+                    break;
                 }
-                return Err(e);
+                if r < 0 {
+                    let e = std::io::Error::last_os_error();
+                    if e.kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(e);
+                }
             }
             if opt.graceful_sigterm
                 && !forwarded_sigterm
@@ -1547,13 +1724,20 @@ pub fn run(
                     killed = true;
                 }
             }
+            #[cfg(not(target_os = "macos"))]
             std::thread::sleep(Duration::from_micros(500));
+        }
+        #[cfg(target_os = "macos")]
+        {
+            darwin_kill_pgrp_members(pid, SIGKILL);
+            darwin_reap_group(pid, &mut status, &mut ru)?;
         }
         let usage = ResourceUsage::from_rusage(&ru);
         if let Some(p) = opt.stats_path.as_deref().filter(|s| !s.is_empty()) {
             std::fs::write(p, usage.encode_execution_statistics())?;
         }
         // The child is done for, but may have grandchildren that we still have to kill.
+        #[cfg(not(target_os = "macos"))]
         signal_process_group(pid as u32, SIGKILL);
         let received_sig = take_wrapper_signal();
         // Decode the wait status (WIFEXITED / WTERMSIG).
