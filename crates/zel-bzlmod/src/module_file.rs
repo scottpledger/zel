@@ -2156,6 +2156,10 @@ local_path_override(module_name = "devonly", path = "../x")
         o.include_reader = Some(Arc::new(|_| Ok(String::new())));
         let error = eval_module_file("include('//:dir/.hidden.MODULE.bazel')", o).unwrap_err();
         assert!(error.contains("must not start with '.'"), "{error}");
+
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|_| Ok(String::new())));
+        eval_module_file("include('//:.dir/valid.MODULE.bazel')", o).unwrap();
     }
 
     #[test]

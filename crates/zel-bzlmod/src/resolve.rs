@@ -2322,6 +2322,25 @@ mod tests {
     }
 
     #[test]
+    fn registry_module_without_declared_version_fails_version_check() {
+        let (r, url) = reg("missing_declared_version");
+        add(&r, "a", "1.0", "");
+        write(&r, "modules/a/1.0/MODULE.bazel", "module(name='a')\n");
+        let ws = tmpdir("missing_declared_version_ws");
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\nbazel_dep(name='a', version='1.0')\n",
+        );
+        let error = resolve(&opts(&ws, &url)).unwrap_err();
+        assert!(
+            error.message.contains("declares a different version"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[test]
     fn missing_module_and_yanked() {
         let (r, url) = reg("res5");
         add(&r, "a", "1.0", "");
