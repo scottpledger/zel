@@ -1013,6 +1013,9 @@ impl PackageLoader {
             "exports_files" => self.native_exports_files(ctx, st, &pos, &kw),
             "package_group" => self.native_package_group(ctx, st, &pos, &kw),
             "licenses" => {
+                if !st.lock().unwrap().macro_stack.is_empty() {
+                    return Err(herr(ctx, "licenses() cannot be used inside a symbolic macro"));
+                }
                 check_kwargs("licenses", &kw, &["license_strings", "license_types"])
                     .map_err(|e| herr(ctx, e))?;
                 if pos.len() > 1 {
@@ -1034,10 +1037,10 @@ impl PackageLoader {
                             "licenses() missing 1 required positional argument: license_strings",
                         )
                     })?;
-                let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
-                let loc = fmt_loc(&ctx.last_call_loc);
-                let mut s = st.lock().unwrap();
-                let id = s.id.clone();
+                        let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
+                        let loc = fmt_loc(&ctx.last_call_loc);
+                        let mut s = st.lock().unwrap();
+                        let id = s.id.clone();
                 let mapping = s.mapping.clone();
                 let cctx = ConvertCtx {
                     pkg: &id,
@@ -1889,6 +1892,9 @@ impl PackageLoader {
         check_kwargs("environment_group", kw, &["name", "environments", "defaults"])
             .map_err(|e| herr(ctx, e))?;
         let mut s = st.lock().unwrap();
+        if !s.macro_stack.is_empty() {
+            return Err(herr(ctx, "environment_group() cannot be used inside a symbolic macro"));
+        }
         let id = s.id.clone();
         let mapping = s.mapping.clone();
         let cctx = ConvertCtx {
@@ -1917,6 +1923,18 @@ impl PackageLoader {
         };
         let environments = get_labels("environments")?;
         let defaults = get_labels("defaults")?;
+        if environments.is_empty() {
+            return Err(herr(ctx, "environment_group() requires at least one environment"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for environment in &environments {
+            if !seen.insert(environment) {
+                return Err(herr(
+                    ctx,
+                    format!("duplicate environment '{}' in environment group '{name}'", environment.canonical_form()),
+                ));
+            }
+        }
         for d in &defaults {
             if !environments.contains(d) {
                 return Err(herr(

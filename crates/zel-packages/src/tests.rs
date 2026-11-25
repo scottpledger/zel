@@ -606,6 +606,47 @@ fn environment_group_declaration() {
 }
 
 #[test]
+fn environment_group_and_licenses_validation() {
+    for (build, expected) in [
+        ("environment_group(name='g', environments=[], defaults=[])", "requires at least one environment"),
+        ("environment_group(name='g', environments=[':a', '//:a'], defaults=[])", "duplicate environment '//:a'"),
+    ] {
+        let ws = Ws::new(&[("BUILD", build)]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{actual}");
+    }
+    for (call, expected) in [
+        ("native.environment_group(name=name, environments=[':a'], defaults=[])", "environment_group() cannot be used inside a symbolic macro"),
+        ("native.licenses(['notice'])", "licenses() cannot be used inside a symbolic macro"),
+    ] {
+        let bzl = format!("def _impl(name, **kwargs):\n    {call}\nm = macro(implementation=_impl)\n");
+        let ws = Ws::new(&[("BUILD", "load(':m.bzl', 'm')\nm(name='x')"), ("m.bzl", &bzl)]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{actual}");
+    }
+}
+
+#[test]
+fn provider_definition_validation() {
+    for (definition, expected) in [
+        ("provider(fields=['x', 'x'])", "duplicate provider field 'x'"),
+        ("provider(fields={1: 'doc'})", "fields dict keys must be strings"),
+        ("provider(fields={'x': 1})", "fields dict values must be strings"),
+        ("provider(init=1)", "init must be callable"),
+    ] {
+        let bzl = format!("p = {definition}\n");
+        let ws = Ws::new(&[("BUILD", "load(':p.bzl', 'p')"), ("p.bzl", &bzl)]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{definition}: {actual}");
+    }
+    let ws = Ws::new(&[
+        ("BUILD", "load(':p.bzl', 'p', 'q')"),
+        ("p.bzl", "def _init(**kwargs):\n    return kwargs\np, _raw = provider(fields={'x': 'doc'}, init=_init)\nq = provider(fields=['x', 'y'])\n"),
+    ]);
+    assert!(load_errors(&ws, "").is_empty());
+}
+
+#[test]
 fn bzl_load_macros_helpers_and_constants() {
     let ws = Ws::new(&[
         (
