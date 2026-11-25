@@ -1618,6 +1618,7 @@ impl BuildObserver {
         }
         // Profile.
         if let Some((path, _)) = &self.profile_path {
+            self.profiler.stop();
             let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
             if self.default_profile && path == &default_cmd_profile {
                 let per_inv = format!(

@@ -423,6 +423,7 @@ struct Inner {
     recs: Vec<Rec>,
     threads: HashMap<std::thread::ThreadId, u64>,
     next_tid: u64,
+    stopped: bool,
 }
 
 /// A recording profiler. Cheap to call from many threads.
@@ -587,6 +588,26 @@ impl Profiler {
     /// Records an instantaneous event (`logEvent`).
     pub fn log_event(&self, task: ProfilerTask, desc: &str) {
         self.push_task(task, self.now_ns(), 0, desc, None);
+    }
+
+    /// Marks the end of the profile once before it is written.
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        inner.stopped = true;
+        if self.is_profiling(ProfilerTask::INFO) {
+            let tid = self.tid(&mut inner);
+            inner.recs.push(Rec::Task {
+                tid,
+                start_ns: self.now_ns(),
+                dur_ns: 0,
+                task: ProfilerTask::INFO,
+                desc: "Finishing".to_string(),
+                action: None,
+            });
+        }
     }
 
     /// Starts a scoped task that is recorded when the guard drops (`Profiler.profile`).
@@ -758,7 +779,7 @@ impl Profiler {
         else {
             return String::new();
         };
-        let ph = if *dur_ns == 0 { "i" } else { "X" };
+        let ph = if *dur_ns <= 0 { "i" } else { "X" };
         let mut s = String::from("{");
         s.push_str(&format!("\"cat\":{},", json::escape(task.description())));
         s.push_str(&format!(
@@ -766,7 +787,7 @@ impl Profiler {
             json::escape(desc),
             start_ns / 1000
         ));
-        if *dur_ns != 0 {
+        if *dur_ns > 0 {
             s.push_str(&format!(",\"dur\":{}", dur_ns / 1000));
         }
         s.push_str(",\"pid\":1");
@@ -1578,6 +1599,24 @@ mod tests {
         assert!(j.ends_with("\n]\n}"));
         let parsed = json::parse(j.as_bytes()).unwrap();
         assert!(parsed.get("traceEvents").unwrap().as_array().unwrap().len() >= 7);
+    }
+
+    #[test]
+    fn stop_records_finishing_once_and_negative_duration_is_instant() {
+        let p = Profiler::with_options(opts(SlimProfile::DISABLED));
+        p.log_simple_task(1_000, -1_000, ProfilerTask::INFO, "negative");
+        p.stop();
+        p.stop();
+        let j = p.to_json();
+        assert!(
+            j.contains("\"name\":\"negative\",\"ph\":\"i\",\"ts\":1,\"pid\":1"),
+            "{j}"
+        );
+        assert!(
+            j.contains("\"cat\":\"general information\",\"name\":\"Finishing\",\"ph\":\"i\""),
+            "{j}"
+        );
+        assert_eq!(j.matches("\"name\":\"Finishing\"").count(), 1);
     }
 
     #[test]
