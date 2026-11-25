@@ -26,6 +26,7 @@ pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
 pub mod file_cache;
+pub mod include_scanning;
 pub mod input_expander;
 pub mod java_compile;
 pub mod junit_runner;
