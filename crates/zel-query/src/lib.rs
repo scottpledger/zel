@@ -66,6 +66,13 @@ pub fn run_query(
     fmt: &FormatOpts,
 ) -> QueryOutcome {
     let mut outcome = QueryOutcome::default();
+    if fmt.graph_conditional_edges_limit < -1 {
+        outcome
+            .stderr
+            .push("ERROR: --graph:conditional_edges_limit must be at least -1".to_string());
+        outcome.exit_code = exit::COMMAND_LINE_ERROR;
+        return outcome;
+    }
     let mut opts = opts.clone();
     let streamed = format::is_streamed(&fmt.output)
         && matches!(
@@ -362,6 +369,11 @@ pub fn run_genquery(
             }
             _ if o.starts_with("--graph:conditional_edges_limit=") => {
                 if let Ok(v) = o["--graph:conditional_edges_limit=".len()..].parse::<i32>() {
+                    if v < -1 {
+                        return Err(
+                            "--graph:conditional_edges_limit must be at least -1".to_string()
+                        );
+                    }
                     fmt.graph_conditional_edges_limit = v;
                 }
             }

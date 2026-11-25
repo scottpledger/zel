@@ -615,6 +615,20 @@ fn graph_output() {
 }
 
 #[test]
+fn graph_rejects_conditional_edges_limit_below_minus_one() {
+    let ws = tree();
+    let result = q(&ws, "//app:app", |_, f| {
+        f.output = "graph".into();
+        f.graph_conditional_edges_limit = -2;
+    });
+    assert_eq!(result.exit_code, 2);
+    assert!(result
+        .stderr
+        .iter()
+        .any(|e| e.contains("must be at least -1")));
+}
+
+#[test]
 fn factored_dot_preserves_self_edges() {
     let node = crate::engine::Node::new(zel_cmdline::Label::parse_canonical("//:a").unwrap());
     let graph =

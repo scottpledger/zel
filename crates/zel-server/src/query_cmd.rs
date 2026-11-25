@@ -224,6 +224,13 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
+        if int_flag(&parsed, "graph:conditional_edges_limit", 4) < -1 {
+            writeln_bytes(
+                stderr,
+                "ERROR: --graph:conditional_edges_limit must be at least -1",
+            );
+            return ExitCode::COMMAND_LINE_ERROR;
+        }
         let cwd = self.command_cwd(&parsed);
         let allow_empty = cmd_kind == "aquery"
             && (parsed.get_bool("skyframe_state").unwrap_or(false)
