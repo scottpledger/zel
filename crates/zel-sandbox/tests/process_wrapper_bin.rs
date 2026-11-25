@@ -105,13 +105,11 @@ fn non_finite_timeouts_do_not_panic() {
 #[test]
 fn fast_exits_and_orphaned_process_groups_are_reaped() {
     for _ in 0..50 {
-        assert!(
-            pw()
-                .args(["--", "/bin/sh", "-c", "exit 0"])
-                .status()
-                .unwrap()
-                .success()
-        );
+        assert!(pw()
+            .args(["--", "/bin/sh", "-c", "exit 0"])
+            .status()
+            .unwrap()
+            .success());
     }
     let started = std::time::Instant::now();
     let output = pw()
