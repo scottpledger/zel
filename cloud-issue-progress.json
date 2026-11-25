@@ -97,6 +97,15 @@
         "pr": null,
         "branch": null,
         "head": null
+      },
+      {
+        "issue": 140,
+        "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
+        "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
+        "state": "queued",
+        "pr": null,
+        "branch": null,
+        "head": null
       }
     ],
     "awaiting_external_checks": [
@@ -473,7 +482,7 @@
         "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
       }
     ],
-    "ownership_state": "Ten confirmed cloud tasks are active or queued: #146 and #159 in progress; #135 in progress; #139 and #131–#134, #136–#137 queued. Twenty-five previously identified tasks have completed. Eighteen cloud-agent-dispatch label events were recorded for issues #138, #141–#145, #147, #150–#158, #160 and #162, but no task IDs/statuses are visible for those event runs; preserve claims and do not duplicate. #140 remains blocked by unsafe checkpointing; PRs #189–#206 remain partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #86 is merged/closed.",
+    "ownership_state": "Eleven confirmed cloud tasks are active or queued: #146 and #159 remain in progress; #135 is in progress; #139, #140 and #131–#134, #136–#137 are queued. Twenty-five previously identified tasks have completed. Eighteen cloud-agent-dispatch label events for existing partial issues remain without visible task IDs/status; preserve claims and do not duplicate. Issue #140’s previous task completed blocked before edits; a new clean isolated task now owns the issue, with the old checkout preserved. PRs #189–#206 remain partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
     "skipped_in_progress_issues": [
       {
         "issue": 149,
@@ -630,13 +639,7 @@
         "state": "task UUID/status not visible; do not relaunch or take over until ownership/status is confirmed"
       }
     ],
-    "blocked_issues": [
-      {
-        "issue": 140,
-        "state": "blocked",
-        "reason": "Task completed before edits because unrelated modified BCR JSON files were present and report_progress cannot safely exclude them; preserve those files. No PR exists."
-      }
-    ],
+    "blocked_issues": [],
     "approval_blockers": [
       {
         "issue": 87,
@@ -651,7 +654,7 @@
         "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
       }
     ],
-    "worker_count": 59,
+    "worker_count": 60,
     "review_findings": [
       {
         "pr": 181,
@@ -1244,10 +1247,19 @@
       "session_id": "f37889fb-3f1d-56cb-b7e8-83dbb8950e76",
       "status": "queued",
       "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+    },
+    {
+      "issue": 140,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
+      "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
+      "status": "queued; fresh isolated retry after previous task completed blocked before edits",
+      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
     }
   ],
   "storage_blocker": "Filesystem filled during builds. After workers stopped, disposable Cargo target output for issues 87 and 148 was cleaned, reclaiming 2.4 GiB and 3.5 GiB respectively; / had 7.0 GiB free afterward. Worktrees, commits and deliberately saved reference artifacts remain intact. Session SQLite write/read succeeded; session event-log persistence has not been independently verified.",
-  "limitations": "Worker IDs and session worktree paths are host-local, not portable. The Automation checkpoint tool pushes the task branch only; workers cannot write an existing PR branch directly. The coordinator must inspect and safely integrate validated task branches without force-pushing. Issue #140 is blocked because its checkout contains unrelated modified BCR JSON files and the only supported checkpoint operation would include those changes; preserve them until a clean checkout or scoped push path exists. No numerical runtime lifetime is exposed; laptop-disconnect behavior and notification delivery remain unverified.",
+  "limitations": "Worker IDs and session worktree paths are host-local, not portable. The Automation checkpoint tool pushes the task branch only; workers cannot write an existing PR branch directly. The coordinator must inspect and safely integrate validated task branches without force-pushing. Issue #140’s prior task was blocked by unrelated modified BCR JSON files in that checkout; a fresh isolated cloud retry is queued, while the old files/checkout remain preserved. No numerical runtime lifetime is exposed; laptop-disconnect behavior and notification delivery remain unverified.",
   "cloud_probe": {
     "issue": 74,
     "app_session_id": "e80e1993-6f6c-4f1e-a806-f842ccd6b797",
@@ -1384,7 +1396,7 @@
   "primary_coordinator": {
     "client_session_id": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
     "host_id": "47d8c0ad-4728-4390-a86d-4f14729835cb",
-    "status": "Refreshed handoff, issues, task states, PR heads and current-head CI. Verified 25 previously known issue tasks are completed; #146 and #159 remain in progress. Started eight new isolated Automation tasks for unclaimed issues #139 and #131–#137 (seven queued, #135 in progress). Eighteen separate cloud-agent-dispatch label events occurred for incomplete issues, but their new task UUIDs are not visible; do not retry or take over those issues until task status/ownership is confirmed. No PR was merged. Validated the current PR #181 Bugbot finding against checksum and resolver cache-key code, posted an evidence-backed response, and left the thread unresolved pending a fix.",
+    "status": "Refreshed handoff, issues, task states, PR heads and current-head CI. Verified 25 previously known issue tasks are completed; #146 and #159 remain in progress. Started eight new isolated Automation tasks for unclaimed issues #139 and #131–#137 (seven queued, #135 in progress). Eighteen separate cloud-agent-dispatch label events occurred for incomplete issues, but their new task UUIDs are not visible; do not retry or take over those issues until task status/ownership is confirmed. No PR was merged. Validated the current PR #181 Bugbot finding against checksum and resolver cache-key code, posted an evidence-backed response, and left the thread unresolved pending a fix. The prior #140 task is confirmed completed and blocked before edits; a fresh clean isolated task was launched and queued without touching the old checkout.",
     "local_parent": "ae023358-88a6-4dfb-ac8c-4fcb2c2c674d",
     "local_parent_role": "inactive for dispatch and decisions per handoff"
   },
