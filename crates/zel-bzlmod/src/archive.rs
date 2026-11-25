@@ -875,6 +875,61 @@ fn set_mtime(path: &Path, time: SystemTime) -> Result<(), String> {
         .map_err(|e| io_err("Failed to set modification time", path, e))
 }
 
+fn set_gzip_mtime(path: &Path, mtime: u32) -> Result<(), String> {
+    // GzFunction multiplies Commons Compress's millisecond metadata by 1000.
+    #[cfg(not(windows))]
+    {
+        set_mtime(path, unix_time(i64::from(mtime) * 1000)?)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetFileTime(
+                handle: *mut std::ffi::c_void,
+                creation: *const FileTime,
+                access: *const FileTime,
+                modified: *const FileTime,
+            ) -> i32;
+        }
+
+        // Java File.setLastModified converts directly to FILETIME, with wrapping
+        // arithmetic, rather than imposing Rust SystemTime's signed range.
+        let ticks = (u64::from(mtime) * 1_000_000 + 11_644_473_600_000).wrapping_mul(10_000);
+        let time = FileTime {
+            low: ticks as u32,
+            high: (ticks >> 32) as u32,
+        };
+        let file = fs::OpenOptions::new()
+            .access_mode(0x0100) // FILE_WRITE_ATTRIBUTES
+            .open(path)
+            .map_err(|e| io_err("Failed to open", path, e))?;
+        if unsafe {
+            SetFileTime(
+                file.as_raw_handle(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &time,
+            )
+        } == 0
+        {
+            return Err(io_err(
+                "Failed to set modification time",
+                path,
+                std::io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(any(unix, windows))]
 fn zip_time(date: u16, time: u16) -> Result<SystemTime, String> {
     // mktime interprets DOS fields in the local timezone, as Bazel's Calendar does.
@@ -2167,16 +2222,8 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Gz => {
             let (data, fname, mtime) =
                 gunzip_with_metadata(&raw).map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(
-                data,
-                fname,
-                ArchiveKind::Gz,
-                archive,
-                &root,
-                opts,
-                // GzFunction multiplies Commons Compress's millisecond metadata by 1000.
-                Some(unix_time(i64::from(mtime) * 1000)?),
-            )
+            let out = extract_single_file(data, fname, ArchiveKind::Gz, archive, &root, opts)?;
+            set_gzip_mtime(&out, mtime)
         }
         ArchiveKind::TarXz => {
             let tar = tar_stream_or_error(crate::codecs::xz_decompress_concatenated(&raw))
@@ -2187,7 +2234,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Xz => {
             let data = crate::codecs::xz_decompress(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ArchiveKind::Xz, archive, &root, opts, None)
+            extract_single_file(data, None, ArchiveKind::Xz, archive, &root, opts).map(|_| ())
         }
         ArchiveKind::TarZst => {
             let tar = tar_stream_or_error(crate::codecs::zstd_decompress(&raw))
@@ -2198,7 +2245,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Zst => {
             let data = crate::codecs::zstd_decompress(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ArchiveKind::Zst, archive, &root, opts, None)
+            extract_single_file(data, None, ArchiveKind::Zst, archive, &root, opts).map(|_| ())
         }
         ArchiveKind::TarBz2 => {
             let tar = tar_stream_or_error(crate::codecs::bunzip2(&raw))
@@ -2209,7 +2256,7 @@ pub fn extract(archive: &Path, dest: &Path, opts: &ExtractOptions) -> Result<(),
         ArchiveKind::Bz2 => {
             let data = crate::codecs::bunzip2(&raw)
                 .map_err(|e| format!("{}: {}", archive.display(), e))?;
-            extract_single_file(data, None, ArchiveKind::Bz2, archive, &root, opts, None)
+            extract_single_file(data, None, ArchiveKind::Bz2, archive, &root, opts).map(|_| ())
         }
         ArchiveKind::SevenZ => crate::codecs::extract_7z(&raw, archive, &root, opts),
         ArchiveKind::Ar => extract_ar(&raw, archive, &root, opts),
@@ -2224,8 +2271,7 @@ fn extract_single_file(
     archive: &Path,
     root: &Path,
     opts: &ExtractOptions,
-    mtime: Option<SystemTime>,
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let name = if let Some(n) = header_name.filter(|n| !n.trim().is_empty()) {
         n
     } else {
@@ -2284,10 +2330,7 @@ fn extract_single_file(
         fs::create_dir_all(p).map_err(|e| io_err("Failed to create directory", p, e))?;
     }
     fs::write(&out, data).map_err(|e| io_err("Failed to write", &out, e))?;
-    if let Some(time) = mtime {
-        set_mtime(&out, time)?;
-    }
-    Ok(())
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -2737,10 +2780,10 @@ mod tests {
         let d = tmpdir("gnu-pax-sparse");
         let payload = d.join("payload");
         let mut file = fs::File::create(&payload).unwrap();
-        file.set_len(32768).unwrap();
         file.seek(SeekFrom::Start(8192)).unwrap();
         file.write_all(b"payload").unwrap();
-        file.set_len(8388608).unwrap();
+        file.seek(SeekFrom::Start(8388607)).unwrap();
+        file.write_all(&[0]).unwrap();
         drop(file);
         for version in ["0.0", "0.1", "1.0"] {
             let archive = d.join(format!("{version}.tar"));
@@ -2923,21 +2966,14 @@ mod tests {
                 Path::new(archive),
                 &root,
                 &opts,
-                None,
             )
             .unwrap();
             assert_eq!(fs::read(root.join(expected)).unwrap(), b"data");
         }
-        assert!(extract_single_file(
-            vec![],
-            None,
-            ArchiveKind::Gz,
-            Path::new(".gz"),
-            &d,
-            &opts,
-            None
-        )
-        .is_err());
+        assert!(
+            extract_single_file(vec![], None, ArchiveKind::Gz, Path::new(".gz"), &d, &opts,)
+                .is_err()
+        );
     }
 
     #[cfg(unix)]
@@ -2955,7 +2991,6 @@ mod tests {
                 Path::new("file.GZ"),
                 &d.join("gzip"),
                 &ExtractOptions::default(),
-                None,
             )
             .unwrap();
             extract_entries_7z(
@@ -3112,6 +3147,76 @@ mod tests {
             assert_eq!(
                 fs::metadata(file).unwrap().modified().unwrap(),
                 UNIX_EPOCH + Duration::from_secs(456000)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn gzip_windows_timestamps_match_java_filesystem() {
+        use std::os::windows::fs::MetadataExt;
+
+        match Command::new("java").arg("--version").output() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                eprintln!("SKIP gzip_windows_timestamps_match_java_filesystem: Java unavailable");
+                return;
+            }
+            result => assert!(result.unwrap().status.success()),
+        }
+        let d = tmpdir("gzip-windows-time");
+        let source = d.join("TimestampOracle.java");
+        fs::write(
+            &source,
+            r#"import java.io.File;
+class TimestampOracle {
+  public static void main(String[] args) {
+    System.exit(new File(args[0]).setLastModified(Long.parseLong(args[1])) ? 0 : 2);
+  }
+}
+"#,
+        )
+        .unwrap();
+        for mtime in [123u32, 900_000_000, 1_692_102_896, u32::MAX] {
+            let reference = d.join(format!("reference-{mtime}"));
+            fs::write(&reference, b"data").unwrap();
+            let oracle = Command::new("java")
+                .arg(&source)
+                .arg(&reference)
+                .arg((u64::from(mtime) * 1_000_000).to_string())
+                .output()
+                .unwrap();
+            let mut gzip = gzip_stored(b"data");
+            gzip[4..8].copy_from_slice(&mtime.to_le_bytes());
+            let archive = d.join(format!("file-{mtime}.gz"));
+            fs::write(&archive, gzip).unwrap();
+            let out = d.join(format!("out-{mtime}"));
+            let result = extract(&archive, &out, &ExtractOptions::default());
+            if oracle.status.success() {
+                result.unwrap();
+                assert_eq!(
+                    fs::metadata(out.join(format!("file-{mtime}")))
+                        .unwrap()
+                        .last_write_time(),
+                    fs::metadata(&reference).unwrap().last_write_time(),
+                    "gzip timestamp {mtime}"
+                );
+            } else {
+                assert_eq!(
+                    oracle.status.code(),
+                    Some(2),
+                    "Java oracle failed: {}",
+                    String::from_utf8_lossy(&oracle.stderr)
+                );
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("Failed to set modification time"),
+                    "gzip timestamp {mtime}"
+                );
+            }
+            assert_eq!(
+                fs::read(out.join(format!("file-{mtime}"))).unwrap(),
+                b"data"
             );
         }
     }
