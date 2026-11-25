@@ -201,15 +201,6 @@ fn py_native(
     })
 }
 
-fn artifact_root_value(path: String, root: ArtifactRoot) -> Value {
-    let kind = match root {
-        ArtifactRoot::Bin => "bin",
-        ArtifactRoot::Genfiles | ArtifactRoot::SeparateGenfiles => "genfiles",
-        ArtifactRoot::Source => unreachable!("source is not an output root"),
-    };
-    mk_struct(vec![("path", Value::String(path)), ("_artifact_root", Value::String(kind.into()))])
-}
-
 #[cfg(test)]
 mod py_native_tests {
     use super::*;
