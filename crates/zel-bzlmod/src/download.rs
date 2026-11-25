@@ -979,6 +979,11 @@ impl RepositoryCache {
         if !canonical_id.is_empty() && !self.id_file(c, canonical_id).exists() {
             return Ok(None);
         }
+        fs::File::open(&f)
+            .and_then(|file| {
+                file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+            })
+            .map_err(|e| format!("Failed to touch {}: {}", f.display(), e))?;
         Ok(Some(f))
     }
 
@@ -991,7 +996,9 @@ impl RepositoryCache {
         fs::rename(&tmp, dir.join("file"))
             .map_err(|e| format!("Failed to store cache entry {}: {}", dir.display(), e))?;
         if !canonical_id.is_empty() {
-            let _ = fs::write(self.id_file(c, canonical_id), b"");
+            let id_file = self.id_file(c, canonical_id);
+            fs::write(&id_file, b"")
+                .map_err(|e| format!("Failed to write {}: {}", id_file.display(), e))?;
         }
         Ok(())
     }
@@ -1090,7 +1097,7 @@ impl Default for Downloader {
             retry_wait: Duration::from_millis(100),
             rewriter: None,
             timeout: Duration::from_secs(60),
-            max_redirects: 20,
+            max_redirects: 40,
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
             #[cfg(test)]
@@ -1570,7 +1577,7 @@ impl Downloader {
                     .find(|(n, _)| n == k)
                     .map(|(_, v)| v.clone())
             };
-            if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+            if matches!(resp.code, 301 | 302 | 303 | 307) {
                 let loc = get("location").filter(|s| !s.is_empty()).ok_or_else(|| {
                     fe(
                         format!("Redirect {} without Location header", resp.code),
@@ -2515,6 +2522,30 @@ mod tests {
     }
 
     #[test]
+    fn repository_cache_touches_hits_and_reports_marker_errors() {
+        let d = tmpdir("cache-touch");
+        let cache = RepositoryCache::new(d.join("cache"));
+        let c = Checksum::sha256_hex(&sha256_hex(b"x")).unwrap();
+        cache.put(&c, b"x", "id").unwrap();
+        let entry = cache.entry_file(&c);
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        fs::File::open(&entry)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert!(cache.get(&c, "missing").unwrap().is_none());
+        assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), old);
+        assert!(cache.get(&c, "id").unwrap().is_some());
+        assert!(fs::metadata(&entry).unwrap().modified().unwrap() > old);
+        let marker = cache.id_file(&c, "other");
+        fs::create_dir(&marker).unwrap();
+        assert!(cache
+            .put(&c, b"x", "other")
+            .unwrap_err()
+            .contains("Failed to write"));
+    }
+
+    #[test]
     fn sha1_cache_dir() {
         let d = tmpdir("sha1");
         fs::write(d.join("s"), b"one").unwrap();
@@ -2809,6 +2840,43 @@ mod tests {
             "{}",
             e
         );
+    }
+
+    #[test]
+    fn http_rejects_308_and_allows_40_redirects() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-redirect-cap");
+        let (port, seen) = serve(83, |path, _| {
+            if path == "/308" {
+                return b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /0\r\n\r\n".to_vec();
+            }
+            let n: usize = path[1..].parse().unwrap();
+            if n == 40 {
+                ok(b"done")
+            } else {
+                format!("HTTP/1.1 302 Found\r\nLocation: /{}\r\n\r\n", n + 1).into_bytes()
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let e = quick()
+            .download(&req(vec![format!("{base}/308")], d.join("308")))
+            .unwrap_err();
+        assert!(e.contains("308"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        quick()
+            .download(&req(vec![format!("{base}/0")], d.join("ok")))
+            .unwrap();
+        assert_eq!(fs::read(d.join("ok")).unwrap(), b"done");
+        let dl = Downloader {
+            max_redirects: 39,
+            ..quick()
+        };
+        assert!(dl
+            .download(&req(vec![format!("{base}/0")], d.join("too-many")))
+            .unwrap_err()
+            .contains("Too many redirects"));
     }
 
     #[test]
