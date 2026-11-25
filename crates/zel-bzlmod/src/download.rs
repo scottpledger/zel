@@ -1987,28 +1987,21 @@ fn http_single_hop_direct_or_http_proxy(
             r.read_exact(&mut crlf)
                 .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
         }
-    } else if let Some(cl) = get("content-length") {
-        let n: usize = cl
-            .parse()
-            .map_err(|_| fe(format!("Invalid Content-Length '{}'", cl), false))?;
-        let mut got = Vec::new();
-        r.take(n as u64)
-            .read_to_end(&mut got)
-            .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
-        if got.len() != n {
-            return Err(fe(
-                format!(
-                    "Download size mismatch: Content-Length was {} but got {} bytes",
-                    n,
-                    got.len()
-                ),
-                true,
-            ));
-        }
-        body = got;
     } else {
         r.read_to_end(&mut body)
             .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
+        if let Some(n) = get("content-length").and_then(|cl| cl.parse::<u64>().ok()) {
+            if body.len() as u64 != n {
+                return Err(fe(
+                    format!(
+                        "Download size mismatch: Content-Length was {} but got {} bytes",
+                        n,
+                        body.len()
+                    ),
+                    true,
+                ));
+            }
+        }
     }
     Ok(SingleHopResponse {
         code,
@@ -2877,6 +2870,42 @@ mod tests {
             .download(&req(vec![format!("{base}/0")], d.join("too-many")))
             .unwrap_err()
             .contains("Too many redirects"));
+    }
+
+    #[test]
+    fn http_content_length_checks_complete_body() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-content-length");
+        let (port, _) = serve(4, |path, _| {
+            let length = match path {
+                "/invalid" => "invalid",
+                "/short" => "4",
+                "/long" => "2",
+                _ => "3",
+            };
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\nabc").into_bytes()
+        });
+        for path in ["invalid", "exact"] {
+            quick()
+                .download(&req(
+                    vec![format!("http://127.0.0.1:{port}/{path}")],
+                    d.join(path),
+                ))
+                .unwrap();
+            assert_eq!(fs::read(d.join(path)).unwrap(), b"abc");
+        }
+        for path in ["short", "long"] {
+            let error = quick()
+                .download(&req(
+                    vec![format!("http://127.0.0.1:{port}/{path}")],
+                    d.join(path),
+                ))
+                .unwrap_err();
+            assert!(error.contains("Download size mismatch"), "{error}");
+            assert!(!d.join(path).exists());
+        }
     }
 
     #[test]
