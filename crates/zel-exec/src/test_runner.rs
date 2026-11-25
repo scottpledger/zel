@@ -498,7 +498,7 @@ pub fn build_test_env_with_policy(
 
 /// Renders an exit code or terminating signal as Bazel does (`TerminationStatus.toShortString`).
 pub fn format_exit_status(exit_code: i32) -> String {
-    if exit_code > 128 && exit_code <= 128 + 64 {
+    if (129..=191).contains(&exit_code) {
         let sig = exit_code - 128;
         match sig {
             1 => "Hangup".to_string(),
@@ -516,6 +516,22 @@ pub fn format_exit_status(exit_code: i32) -> String {
             13 => "Broken pipe".to_string(),
             14 => "Alarm clock".to_string(),
             15 => "Terminated".to_string(),
+            16 => "Stack fault".to_string(),
+            17 => "Child exited".to_string(),
+            18 => "Continued".to_string(),
+            19 => "Stopped (signal)".to_string(),
+            20 => "Stopped".to_string(),
+            21 => "Stopped (tty input)".to_string(),
+            22 => "Stopped (tty output)".to_string(),
+            23 => "Urgent I/O condition".to_string(),
+            24 => "CPU time limit exceeded".to_string(),
+            25 => "File size limit exceeded".to_string(),
+            26 => "Virtual timer expired".to_string(),
+            27 => "Profiling timer expired".to_string(),
+            28 => "Window changed".to_string(),
+            29 => "I/O possible".to_string(),
+            30 => "Power failure".to_string(),
+            31 => "Bad system call".to_string(),
             _ => format!("Signal {sig}"),
         }
     } else {
@@ -2007,6 +2023,35 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_status_signal_range_and_glibc_names() {
+        assert_eq!(format_exit_status(128), "Exit 128");
+        assert_eq!(format_exit_status(129), "Hangup");
+        let names = [
+            "Stack fault",
+            "Child exited",
+            "Continued",
+            "Stopped (signal)",
+            "Stopped",
+            "Stopped (tty input)",
+            "Stopped (tty output)",
+            "Urgent I/O condition",
+            "CPU time limit exceeded",
+            "File size limit exceeded",
+            "Virtual timer expired",
+            "Profiling timer expired",
+            "Window changed",
+            "I/O possible",
+            "Power failure",
+            "Bad system call",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(format_exit_status(144 + index as i32), *name);
+        }
+        assert_eq!(format_exit_status(191), "Signal 63");
+        assert_eq!(format_exit_status(192), "Exit 192");
+    }
 
     fn setup(name: &str, script: &str) -> TestSpec {
         let root = std::env::temp_dir().join(format!("zel-tr-{name}-{}", std::process::id()));
