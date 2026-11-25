@@ -610,8 +610,9 @@ fn expand_replacement(repl: &str, caps: &[Option<String>]) -> String {
 
     while !rest.is_empty() {
         if rest.starts_with('\\') && rest.len() >= 2 {
-            out.push(rest.chars().nth(1).unwrap());
-            rest = &rest[2..];
+            let ch = rest.chars().nth(1).unwrap();
+            out.push(ch);
+            rest = &rest[1 + ch.len_utf8()..];
         } else if let Some(after) = rest.strip_prefix("${urlencode($") {
             if let Some(end) = after.find(")}") {
                 let num_str = &after[..end];
@@ -655,14 +656,23 @@ fn expand_replacement(repl: &str, caps: &[Option<String>]) -> String {
                 rest = &rest[1..];
             }
         } else if rest.starts_with('$') && rest.len() >= 2 && rest.as_bytes()[1].is_ascii_digit() {
-            let mut end = 1;
+            let mut end = 2;
+            let mut n = usize::from(rest.as_bytes()[1] - b'0');
             while end < rest.len() && rest.as_bytes()[end].is_ascii_digit() {
+                let Some(next) = n
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(usize::from(rest.as_bytes()[end] - b'0')))
+                else {
+                    break;
+                };
+                if next >= caps.len() {
+                    break;
+                }
+                n = next;
                 end += 1;
             }
-            if let Ok(n) = rest[1..end].parse::<usize>() {
-                if let Some(Some(g)) = caps.get(n) {
-                    out.push_str(g);
-                }
+            if let Some(Some(g)) = caps.get(n) {
+                out.push_str(g);
             }
             rest = &rest[end..];
         } else {
@@ -725,7 +735,10 @@ impl UrlRewriter {
     /// share the allow/block/rewrite lists and the single `all_blocked_message`.
     pub fn parse_into(&mut self, path: &str, contents: &str) -> Result<(), String> {
         let r = self;
-        for (n, line) in contents.lines().enumerate() {
+        let lines = contents
+            .split_terminator('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
+        for (n, line) in lines.enumerate() {
             // `Location.toString` omits a zero column.
             let loc = format!("{}:{}", path, n + 1);
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -740,7 +753,7 @@ impl UrlRewriter {
                             loc, parts[0], line
                         ));
                     }
-                    let h = parts[1].to_ascii_lowercase();
+                    let h = parts[1].to_string();
                     if parts[0] == "allow" {
                         r.allow.push(h);
                     } else {
@@ -835,7 +848,7 @@ impl UrlRewriter {
     }
 
     fn host_matches(url: &Url, host: &str) -> bool {
-        let h = url.host.to_ascii_lowercase();
+        let h = url.host.as_str();
         h == host || h.ends_with(&format!(".{}", host))
     }
 
@@ -854,18 +867,11 @@ impl UrlRewriter {
                 out.push(u.clone());
                 continue;
             }
-            let mut without_scheme = u[parsed.scheme.len() + 3..].to_string();
-            // lower-case host
-            if let Some(pos) = without_scheme.find(&parsed.host) {
-                if pos == parsed.userinfo.as_ref().map(|x| x.len() + 1).unwrap_or(0) {
-                    let lower = parsed.host.to_ascii_lowercase();
-                    without_scheme.replace_range(pos..pos + parsed.host.len(), &lower);
-                }
-            }
+            let without_scheme = &u[parsed.scheme.len() + 3..];
             let mut candidates: Vec<String> = Vec::new();
             let mut matched = false;
             for (_, re, repl) in &self.rewrites {
-                if let Some(caps) = re.full_match(&without_scheme) {
+                if let Some(caps) = re.full_match(without_scheme) {
                     matched = true;
                     let expanded = expand_replacement(repl, &caps);
                     let lower_exp = expanded.to_ascii_lowercase();
@@ -2907,6 +2913,41 @@ mod tests {
         assert!(UrlRewriter::parse("c", "all_blocked_message\n").is_err());
         assert!(UrlRewriter::parse("c", "all_blocked_message a\nall_blocked_message b\n").is_err());
         assert!(UrlRewriter::parse("c", "").is_ok());
+    }
+
+    #[test]
+    fn downloader_config_preserves_case_and_line_endings() {
+        let r = UrlRewriter::parse(
+            "c",
+            "block Example.com\rallow good.Example.com\r\nrewrite Source/(.*) Target/\\é$10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            r.amend(&[
+                "http://Example.com/a".into(),
+                "http://example.com/a".into(),
+                "http://good.Example.com/a".into(),
+                "http://Source/x".into(),
+                "http://source/x".into(),
+            ]),
+            vec![
+                "http://example.com/a",
+                "http://good.Example.com/a",
+                "http://Target/éx0",
+                "http://source/x",
+            ]
+        );
+        assert!(UrlRewriter::parse("c", "block a\r\nallow b\rbogus\n")
+            .unwrap_err()
+            .starts_with("c:3:"));
+    }
+
+    #[test]
+    fn downloader_config_rejects_non_utf8() {
+        let d = tmpdir("config-non-utf8");
+        fs::write(d.join("bad.cfg"), b"allow example.com\xff").unwrap();
+        assert!(UrlRewriter::from_config_paths(&d, &["bad.cfg".into()]).is_err());
+        assert!(UrlRewriter::parse_file(&d.join("bad.cfg")).is_err());
     }
 
     #[test]
