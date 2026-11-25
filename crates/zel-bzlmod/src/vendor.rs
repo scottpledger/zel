@@ -377,10 +377,8 @@ pin("@@c+")
 
     #[test]
     fn load_or_init_propagates_directory_errors() {
-        let parent = std::env::temp_dir().join(format!(
-            "zel-vendor-file-parent-{}",
-            std::process::id()
-        ));
+        let parent =
+            std::env::temp_dir().join(format!("zel-vendor-file-parent-{}", std::process::id()));
         fs::write(&parent, b"not a directory").unwrap();
         let result = VendorFile::load_or_init(&parent.join("vendor"));
         fs::remove_file(&parent).unwrap();

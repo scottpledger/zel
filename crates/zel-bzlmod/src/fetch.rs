@@ -1704,6 +1704,7 @@ impl Rt {
                     .map(|(k, v)| (k.as_str(), list_value(v.clone())))
                     .collect(),
             );
+            tags_struct.freeze();
             modules.push(crate::rt::opaque_struct_value(
                 vec![
                     ("name", str_value(&m.name)),
