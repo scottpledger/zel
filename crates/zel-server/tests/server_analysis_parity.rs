@@ -113,7 +113,7 @@ required = rule(implementation = _impl, attrs = {
     "expected": attr.string(),
 })
 def _computed(mode):
-    return Label("//:a") if mode in ["", "a"] else Label("//:other")
+    return Label("//:a") if mode in ["", "a", "a-suffix"] else Label("//:other")
 def _computed_impl(ctx):
     if ctx.attr._x.label != Label("//:a"):
         fail("wrong computed default")
@@ -134,6 +134,7 @@ filegroup(name = "other")
 # Bazel 9.3.2 precomputes this unset input as "" but resolves it to "a",
 # then crashes because the "a" case is missing.
 computed(name = "input_unset", mode = select({"//conditions:default": "other", ":on": None}))
+computed(name = "input_concat_unset", mode = select({"//conditions:default": "other", ":on": None}) + "-suffix")
 required(name = "required", x = select({":on": None, "//conditions:default": "ok"}), expected = "ok")
 r(name = "refine", x = select({":on": "wrong", ":refined": "right"}), expected = "right")
 r(name = "missing", x = select({":on": "wrong"}, no_match_error = "custom select failure"))
@@ -150,6 +151,7 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
         ("//:unset", vec!["--define=a=b"]),
         ("//:concat_unset", vec!["--define=a=b"]),
         ("//:input_unset", vec!["--define=a=b"]),
+        ("//:input_concat_unset", vec!["--define=a=b"]),
         ("//:refine", vec!["--define=a=b", "--define=c=d"]),
         (
             "//:debug",

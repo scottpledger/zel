@@ -1782,7 +1782,7 @@ fn bazel_parity_select_attrs_and_implicit_outputs() {
             r#"
 load(":defs.bzl", "r_cb", "r_tmpls", "r_types")
 r_cb(name = "sub/a", mode = "m1")
-r_tmpls(name = "sub/b", srcs = ["foo.cc", "bar.h"], tag = select({"//conditions:default": "ok"}))
+r_tmpls(name = "sub/b", srcs = ["foo.cc"], tag = select({"//conditions:default": "ok"}))
 r_types(
     name = "t1",
     nums = [1, 2],
@@ -1799,8 +1799,8 @@ r_types(
 def _impl(ctx):
     pass
 
-def _outs(attrs):
-    return {"out": "%{dirname}%{basename}." + attrs.mode}
+def _outs(mode):
+    return {"out": "%{dirname}%{basename}." + mode}
 
 r_cb = rule(
     implementation = _impl,
@@ -1836,11 +1836,18 @@ r_types = rule(
     let p = ws.load("");
     assert!(!p.contains_errors, "{:?}", errors(&p));
     assert_eq!(rule(&p, "sub/a").outs, vec!["sub/a.m1"]);
-    // Cross product of `srcs` (stems without extension) with unconditional-simplified `tag`.
+    // Label stems and unconditional-simplified `tag`.
     assert_eq!(
         rule(&p, "sub/b").outs,
-        vec!["sub/b_foo_ok.o", "sub/b_bar_ok.o", "sub/fixed.txt"]
+        vec!["sub/b_foo_ok.o", "sub/fixed.txt"]
     );
+    let implicit_names: Vec<_> = rule(&p, "sub/b")
+        .extra
+        .implicit_outputs
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
+    assert_eq!(implicit_names, ["gen", "dir_only"]);
     let t1 = rule(&p, "t1");
     // Unconditional select simplification + 32-bit wrap on int addition.
     assert_eq!(t1.extra.attr_values["sum_i"], AttrValue::Int(-2147483648));
@@ -1886,6 +1893,237 @@ r_types = rule(
     assert!(load_errors(&scl_restricted, "")
         .join("\n")
         .contains("name 'select' is not defined"));
+}
+
+#[test]
+fn computed_defaults_cover_select_branches_and_implicit_outputs() {
+    let defs = r#"
+def _impl(ctx):
+    pass
+
+def _default(mode, dep):
+    if mode == "bad":
+        fail("bad unselected branch")
+    return [dep, Label(input = ":" + mode)]
+
+def _outs(suffix):
+    return {"generated": "%{dirname}%{basename}." + suffix}
+
+r = rule(
+    implementation = _impl,
+    attrs = {
+        "mode": attr.string(),
+        "dep": attr.label(default = Label(":fixed")),
+        "suffix": attr.string(default = "gen"),
+        "_implicit": attr.label_list(default = _default),
+    },
+    outputs = _outs,
+)
+"#;
+    let ws = Ws::new(&[
+        ("defs.bzl", defs),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "dir/x", mode = select({"//:cond": "first", "//conditions:default": "second"}))
+"#,
+        ),
+    ]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let r = rule(&pkg, "dir/x");
+    let labels: Vec<String> = r
+        .dependency_labels()
+        .iter()
+        .map(Label::canonical_form)
+        .collect();
+    assert!(labels.contains(&"//:fixed".to_string()));
+    assert!(labels.contains(&"//:first".to_string()));
+    assert!(labels.contains(&"//:second".to_string()));
+    assert!(matches!(
+        pkg.targets.get("first"),
+        Some(Target::InputFile { .. })
+    ));
+    assert!(matches!(
+        pkg.targets.get("second"),
+        Some(Target::InputFile { .. })
+    ));
+    assert_eq!(r.extra.implicit_outputs[0].0, "generated");
+    assert_eq!(r.extra.implicit_outputs[0].1[0].name(), "dir/x.gen");
+    assert_eq!(r.extra.computed_defaults["_implicit"].len(), 2);
+
+    let bad = Ws::new(&[
+        ("defs.bzl", defs),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "x", mode = select({"//:cond": "bad", "//conditions:default": "good"}))
+"#,
+        ),
+    ]);
+    assert!(errors(&bad.load(""))
+        .iter()
+        .any(|e| e.contains("bad unselected branch")));
+}
+
+#[test]
+fn computed_defaults_correlate_identical_selector_keys() {
+    let defs = r#"
+def _impl(ctx): pass
+def _default(value):
+    if value not in ["aA", "bB"]:
+        fail("unreachable combination")
+    return Label(":dep")
+r = rule(implementation = _impl, attrs = {
+    "value": attr.string(),
+    "_dep": attr.label(default = _default),
+})
+"#;
+    let ws = Ws::new(&[
+        ("defs.bzl", defs),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "r")
+r(name = "x", value = select({"//:cond": "a", "//conditions:default": "b"}) + select({"//conditions:default": "B", "//:cond": "A"}))
+"#,
+        ),
+    ]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    assert_eq!(rule(&pkg, "x").extra.computed_defaults["_dep"].len(), 2);
+
+    let defs = r#"
+def _impl(ctx): pass
+def _default(value): return Label(":dep")
+r = rule(implementation = _impl, attrs = {
+    "value": attr.string(),
+    "_dep": attr.label(default = _default),
+})
+"#;
+    let choices = |prefix: &str| {
+        (0..9)
+            .map(|i| format!("'//:c{i}': '{prefix}{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let build = format!(
+        "load(':defs.bzl', 'r')\nr(name='x', value=select({{{}}}) + select({{{}}}))",
+        choices("a"),
+        choices("b")
+    );
+    let ws = Ws::new(&[("defs.bzl", defs), ("BUILD", &build)]);
+    let pkg = ws.load("");
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    assert_eq!(rule(&pkg, "x").extra.computed_defaults["_dep"].len(), 9);
+}
+
+#[test]
+fn computed_defaults_reject_excess_combinations_and_invalid_outputs() {
+    let defs = r#"
+def _impl(ctx): pass
+def _default(a, b): return Label(":dep")
+r = rule(implementation = _impl, attrs = {
+    "a": attr.string(), "b": attr.string(),
+    "_dep": attr.label(default = _default),
+})
+"#;
+    let choices = |n: usize| {
+        (0..n)
+            .map(|i| format!("'//:c{i}': '{i}'"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    for (count, should_fail) in [(8, false), (9, true)] {
+        let build = format!(
+            "load(':defs.bzl', 'r')\nr(name='x', a=select({{{}}}), b=select({{{}}}))",
+            choices(count),
+            choices(8),
+        );
+        let ws = Ws::new(&[("defs.bzl", defs), ("BUILD", &build)]);
+        let pkg = ws.load("");
+        assert_eq!(pkg.contains_errors, should_fail, "{:?}", errors(&pkg));
+        if should_fail {
+            assert!(errors(&pkg).iter().any(|e| e.contains("64 combinations")));
+        }
+    }
+
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r')\nr(name='x', names=['a', 'b'])",
+        ),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+r = rule(implementation = _impl, attrs = {"names": attr.string_list()},
+         outputs = {"out": "%{name}_%{names}"})
+"#,
+        ),
+    ]);
+    assert!(errors(&ws.load(""))
+        .iter()
+        .any(|e| e.contains("Invalid placeholder")));
+
+    for (definition, expected) in [
+        (
+            "bad = attr.int(default = _default)",
+            "function defaults are not allowed",
+        ),
+        (
+            "bad = rule(implementation = _impl, attrs = {'dep': attr.label(default = _default)})",
+            "must be private",
+        ),
+        (
+            "bad = aspect(implementation = _impl, attrs = {'_dep': attr.label(default = _default)})",
+            "with computed default value is unsupported",
+        ),
+        (
+            "bad = rule(implementation = _impl, attrs = {'late': attr.label(default = configuration_field(fragment = 'cpp', name = 'custom_malloc'))})",
+            "must be private",
+        ),
+    ] {
+        let bzl = format!("def _impl(ctx): pass\ndef _default(): return None\n{definition}\n");
+        let ws = Ws::new(&[("defs.bzl", &bzl), ("BUILD", "load(':defs.bzl', 'bad')")]);
+        let errors = load_errors(&ws, "");
+        assert!(errors.iter().any(|e| e.contains(expected)), "{definition}: {errors:?}");
+    }
+
+    let ws = Ws::new(&[
+        ("BUILD", "load(':defs.bzl', 'r')\nr(name='x')"),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+def _default(): return ["not a Label"]
+r = rule(implementation = _impl, attrs = {"_dep": attr.label_list(default = _default)})
+"#,
+        ),
+    ]);
+    assert!(errors(&ws.load(""))
+        .iter()
+        .any(|e| e.contains("expected a list of labels")));
+
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r_test')\nr_test(name='x', size='small')",
+        ),
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx): pass
+def _default(timeout): return Label(":dep")
+r_test = rule(implementation = _impl, test = True, attrs = {"_dep": attr.label(default = _default)})
+"#,
+        ),
+    ]);
+    assert!(errors(&ws.load(""))
+        .iter()
+        .any(|e| e.contains("No such regular (non computed) attribute 'timeout'")));
 }
 
 #[test]

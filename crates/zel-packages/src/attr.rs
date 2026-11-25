@@ -144,7 +144,7 @@ pub struct Attribute {
     /// (`RuleContext.checkRuleDependencyClass`).
     pub allowed_rule_classes: Option<Vec<String>>,
     /// Computed default (`default = fn`): a Starlark function whose parameter names are the
-    /// names of the rule's other attributes; called at analysis time.
+    /// names of the rule's other attributes; precomputed during package loading.
     pub computed_default: Option<zel_starlark::Value>,
     /// Starlark transition (`cfg = my_transition`), if any.
     pub cfg_transition: Option<zel_starlark::Value>,
@@ -686,6 +686,76 @@ fn concat_attr_values(ty: AttrType, vals: Vec<AttrValue>) -> Result<AttrValue, S
     }
 }
 
+/// Enumerates possible values of a configurable attribute for computed defaults.
+pub(crate) fn possible_values(
+    value: &AttrValue,
+    ty: AttrType,
+    default: &AttrValue,
+) -> Result<Vec<AttrValue>, String> {
+    let AttrValue::Select(parts) = value else {
+        return Ok(vec![value.clone()]);
+    };
+    let key_sets: Vec<Option<Vec<Label>>> = parts
+        .iter()
+        .map(|part| match part {
+            SelectPart::Plain(_) => None,
+            SelectPart::Select { entries, .. } => {
+                let mut keys: Vec<Label> = entries.iter().map(|(label, _)| label.clone()).collect();
+                keys.sort();
+                Some(keys)
+            }
+        })
+        .collect();
+    let mut combinations = vec![Vec::<(Option<Label>, AttrValue)>::new()];
+    for (index, part) in parts.iter().enumerate() {
+        let choices: Vec<(Option<&Label>, &AttrValue)> = match part {
+            SelectPart::Plain(value) => vec![(None, value)],
+            SelectPart::Select { entries, .. } => entries
+                .iter()
+                .map(|(label, value)| (Some(label), value))
+                .collect(),
+        };
+        // Selectors with identical key sets choose the same condition, regardless of key order.
+        let previous = key_sets[index].as_ref().and_then(|keys| {
+            key_sets[..index]
+                .iter()
+                .position(|other| other.as_ref() == Some(keys))
+        });
+        let mut next = Vec::new();
+        for combination in &combinations {
+            for (label, value) in &choices {
+                if previous.is_some_and(|p| combination[p].0.as_ref() != *label) {
+                    continue;
+                }
+                let mut combination = combination.clone();
+                combination.push((label.cloned(), (*value).clone()));
+                next.push(combination);
+                if next.len() > 64 {
+                    return Err("computed default exceeds the maximum of 64 combinations".into());
+                }
+            }
+        }
+        combinations = next;
+    }
+    combinations
+        .into_iter()
+        .map(|v| {
+            concat_attr_values(
+                ty,
+                v.into_iter()
+                    .map(|(_, value)| {
+                        if matches!(value, AttrValue::Unset) {
+                            default.clone()
+                        } else {
+                            value
+                        }
+                    })
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
 /// Converts any Starlark value (including `select()` chains) to `ty`, simplifying unconditional
 /// selects (`BuildType.selectableConvert(..., simplifyUnconditionalSelects = true)`).
 /// Returns `Ok(None)` when the value simplifies to `select({"//conditions:default": None})` on a
@@ -790,6 +860,45 @@ pub fn convert_value(
 }
 
 impl AttrValue {
+    /// Converts to the value passed to Starlark rule callbacks, preserving Label objects.
+    pub fn to_starlark_value(&self) -> Value {
+        fn list(values: Vec<Value>) -> Value {
+            Value::List(Arc::new(Mutex::new(StarlarkList::new(values))))
+        }
+        fn dict(values: Vec<(Value, Value)>) -> Value {
+            Value::Dict(Arc::new(Mutex::new(
+                StarlarkDict::from_entries(values).expect("converted attribute keys are unique"),
+            )))
+        }
+        match self {
+            Self::Label(Some(l)) | Self::Output(Some(l)) => Value::Label(l.clone()),
+            Self::LabelList(ls) | Self::OutputList(ls) => {
+                list(ls.iter().cloned().map(Value::Label).collect())
+            }
+            Self::LabelListDict(d) => dict(
+                d.iter()
+                    .map(|(k, vs)| {
+                        (
+                            Value::String(k.clone()),
+                            list(vs.iter().cloned().map(Value::Label).collect()),
+                        )
+                    })
+                    .collect(),
+            ),
+            Self::LabelKeyedStrDict(d) => dict(
+                d.iter()
+                    .map(|(k, v)| (Value::Label(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            ),
+            Self::StrKeyedLabelDict(d) => dict(
+                d.iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::Label(v.clone())))
+                    .collect(),
+            ),
+            _ => self.to_value(),
+        }
+    }
+
     /// Converts back to a Starlark value (labels become canonical strings).
     pub fn to_value(&self) -> Value {
         fn list(items: Vec<Value>) -> Value {

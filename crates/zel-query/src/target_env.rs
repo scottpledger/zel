@@ -965,6 +965,27 @@ pub fn rule_deps_ext(
             }
         }
     }
+    if implicit {
+        for (name, cases) in &rule.extra.computed_defaults {
+            let Some(attr) = rule.extra.rule_class.as_ref().and_then(|rc| rc.attr(name)) else {
+                continue;
+            };
+            if (!tool && attr.tool_dep.unwrap_or(attr.cfg_exec)) || attr.nodep {
+                continue;
+            }
+            for (_, value) in cases {
+                for label in value.labels() {
+                    if !out.iter().any(|(existing, _)| *existing == label) {
+                        let shown_name = name
+                            .strip_prefix('_')
+                            .map(|rest| format!("${rest}"))
+                            .unwrap_or_else(|| name.clone());
+                        out.push((label, shown_name));
+                    }
+                }
+            }
+        }
+    }
     // `LabelVisitationUtils.visitRuleToolchains`: toolchain types of the rule class (implicit deps).
     if implicit {
         for l in rule_class_toolchain_types(rule) {
@@ -1759,6 +1780,13 @@ impl<'a> TargetEnv<'a> {
             if let Target::Rule(r) = t {
                 if r.extra.macro_instance.is_some() {
                     continue;
+                }
+                if r.extra.computed_defaults.values().any(|cases| {
+                    cases
+                        .iter()
+                        .any(|(_, value)| value.labels().contains(label))
+                }) {
+                    return true;
                 }
                 for (an, v) in &r.extra.attr_values {
                     let is_output = r
@@ -2783,7 +2811,13 @@ impl QueryEnv for TargetEnv<'_> {
         let Some(a) = entries.iter().find(|a| a.name == attr) else {
             return Ok(Vec::new());
         };
-        let labels = if a.name == "visibility" {
+        let computed_name = attr.strip_prefix('$').map(|rest| format!("_{rest}"));
+        let labels = if let Some(cases) = computed_name
+            .as_ref()
+            .and_then(|name| r.extra.computed_defaults.get(name))
+        {
+            cases.iter().flat_map(|(_, value)| value.labels()).collect()
+        } else if a.name == "visibility" {
             visibility_group_labels(&a.value.labels())
         } else {
             // `labels()` does not include the condition keys of `select()`s.
