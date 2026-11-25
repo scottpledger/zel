@@ -1650,18 +1650,13 @@ impl TargetResolver {
             }
         }
         if name == "__pkg__" || name == "__subpackages__" {
-            let mapping = self
-                .loader
-                .config()
-                .lookup
-                .resolver
-                .mapping(spec.repository());
-            let parsed = zel_packages::pkg_spec::PackageSpec::parse(
-                &mapping,
-                spec.repository(),
-                &spec.canonical_form(),
-            )?;
-            return Ok(parsed.matches_positive(from));
+            let package = spec.package_identifier();
+            return Ok(if name == "__pkg__" {
+                package == from
+            } else {
+                zel_packages::pkg_spec::PackageSpec::AllBeneath(package.clone())
+                    .matches_positive(from)
+            });
         }
         Ok(self.package_group_contents(spec)?.contains(from))
     }
@@ -2207,6 +2202,38 @@ pub(crate) fn source_file_target_with_layout(
     groups.insert("default".to_string(), vec![art]);
     ct.output_groups = zel_analysis::OutputGroupInfo { groups };
     ct
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use zel_cmdline::RepositoryName;
+    use zel_packages::{LoaderConfig, SimpleRepoResolver};
+    use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
+
+    #[test]
+    fn subpackage_visibility_label_keeps_unresolved_repository_identity() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let loader = PackageLoader::new(LoaderConfig::new(
+            fs,
+            Arc::new(SimpleRepoResolver::new(root)),
+        ));
+        let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+
+        let owner = RepositoryName::create_unvalidated("protobuf+");
+        let repository = RepositoryName::create_non_visible("io_kythe", &owner);
+        let group =
+            PackageIdentifier::create(repository.clone(), PathFragment::create("kythe/cxx/tools"))
+                .unwrap();
+        let subpackages = Label::create(group.clone(), "__subpackages__").unwrap();
+        let descendant =
+            PackageIdentifier::create(repository, PathFragment::create("kythe/cxx/tools/compiler"))
+                .unwrap();
+
+        assert!(resolver.is_visible(&subpackages, &descendant).unwrap());
+    }
 }
 
 #[cfg(test)]
