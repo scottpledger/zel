@@ -458,6 +458,70 @@
       "task_id": "e5775229-9db9-40ac-9330-bea77f043c3b",
       "session_id": "d1dfdfba-391b-5b97-8df1-0b9749c0b181",
       "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 162,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "3b4b26a1-c73b-47fe-900f-4f1afb66d932",
+      "session_id": "d4098179-d65e-5a6d-8663-7ccf7947121a",
+      "status": "in_progress; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 160,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "55fc506a-791b-4b99-9afd-8edb63122c72",
+      "session_id": "276c2cbc-21fc-59ab-a50b-a3cfe5ea500d",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 158,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "e12b1471-9b8c-41b3-8444-7f23afbf89bf",
+      "session_id": "69ee896f-c43c-5c2f-aa82-ac9196f511aa",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 152,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "62391264-88dd-4d36-9e49-162a0f23a3cf",
+      "session_id": "2edbca0e-296f-5103-9678-551b5b67d657",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 151,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "c14f81a2-b883-4ac9-a6d2-3cd94841d3a6",
+      "session_id": "9561bef5-ed26-5f2f-aa5c-8ae9001b24fc",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 147,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "66389973-b0aa-4ca2-bbc9-573aebde0890",
+      "session_id": "7463c3f0-1529-5989-9655-a28990e7fa04",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 143,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "3936cde0-c2c1-44bf-a480-4cf19212b2a3",
+      "session_id": "813b08d0-871b-541b-9805-af0ff678cf06",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
+    },
+    {
+      "issue": 138,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "e5775229-9db9-40ac-9330-bea77f043c3b",
+      "session_id": "d1dfdfba-391b-5b97-8df1-0b9749c0b181",
+      "status": "queued; one isolated cloud session; implementation, branch, PR and tests pending."
     }
   ],
   "storage_blocker": "Filesystem filled during builds. After workers stopped, disposable Cargo target output for issues 87 and 148 was cleaned, reclaiming 2.4 GiB and 3.5 GiB respectively; / had 7.0 GiB free afterward. Worktrees, commits and deliberately saved reference artifacts remain intact. Session SQLite write/read succeeded; session event-log persistence has not been independently verified.",
@@ -496,6 +560,54 @@
       "status": "Worker reports unpushed implementation and regressions in progress: sparse bounds, writable Windows timestamp handles, 7z umask, metadata and chmod/error coverage. Reduced-debug library baseline 266 passed, two failed due globally enforced Git signing in fixtures; focused archive run 43 passed, one failed test corrected and rerun pending. No PR or full-fix claim.",
       "host_id": "3cf64849-3126-421a-8070-be9fd72f1584",
       "scope_blocker": "Resolved by user: match observed Bazel 9.3.2 gzip timestamp scaling and negative-fractional PAX behavior; worker directed to verify and implement. One earlier temporary unsigned-fixture run was disclosed and is not normal compliant proof; no global/source signing changes."
+    },
+    {
+      "issue": 162,
+      "task_id": "3b4b26a1-c73b-47fe-900f-4f1afb66d932",
+      "session_id": "d4098179-d65e-5a6d-8663-7ccf7947121a",
+      "status": "in_progress; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 160,
+      "task_id": "55fc506a-791b-4b99-9afd-8edb63122c72",
+      "session_id": "276c2cbc-21fc-59ab-a50b-a3cfe5ea500d",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 158,
+      "task_id": "e12b1471-9b8c-41b3-8444-7f23afbf89bf",
+      "session_id": "69ee896f-c43c-5c2f-aa82-ac9196f511aa",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 152,
+      "task_id": "62391264-88dd-4d36-9e49-162a0f23a3cf",
+      "session_id": "2edbca0e-296f-5103-9678-551b5b67d657",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 151,
+      "task_id": "c14f81a2-b883-4ac9-a6d2-3cd94841d3a6",
+      "session_id": "9561bef5-ed26-5f2f-aa5c-8ae9001b24fc",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 147,
+      "task_id": "66389973-b0aa-4ca2-bbc9-573aebde0890",
+      "session_id": "7463c3f0-1529-5989-9655-a28990e7fa04",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 143,
+      "task_id": "3936cde0-c2c1-44bf-a480-4cf19212b2a3",
+      "session_id": "813b08d0-871b-541b-9805-af0ff678cf06",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
+    },
+    {
+      "issue": 138,
+      "task_id": "e5775229-9db9-40ac-9330-bea77f043c3b",
+      "session_id": "d1dfdfba-391b-5b97-8df1-0b9749c0b181",
+      "status": "queued; isolated task active/queued, no checkpoint or PR reported."
     },
     {
       "issue": 162,
