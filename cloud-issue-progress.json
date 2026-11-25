@@ -7,107 +7,7 @@
   "ownership": {
     "local_owner_state": "The old 80-issue bulk claim was released after its owner died. Existing owners #74/#87/#148 and external #53/#54/#77 remain untouched. Existing partial PRs #189–#206 remain open and unmerged. Issue #140 is claimed but blocked before implementation by unrelated BCR JSON modifications that cannot safely be included in the checkpoint push.",
     "remote_lease": "The user authorized takeover of the stale batch and removed the former five-worker limit. Current confirmed tasks are #146 and #159; #143/#144/#145/#147 completed checkpoints and their follow-up tasks have been requested by issue_labeled events but task UUID/status is unconfirmed. Eighteen follow-up labels have been applied; do not retry an unconfirmed trigger. This is advisory state, not an atomic lock; refresh task/PR/issue state before acting.",
-    "active_issues": [
-      {
-        "issue": 159,
-        "task_id": "4d589ebe-6f2b-4b89-bd55-92700fcf8b03",
-        "session_id": "3762815d-4876-54fb-8201-5feb0050a341",
-        "state": "in_progress",
-        "pr": null,
-        "branch": "copilot/task-1452087-1446328862-f0aa0a63-b12c-5702-a99f-e10af1b642eb",
-        "head": "5d30bea410bafe27a673db9c03cd4e4416965b5"
-      },
-      {
-        "issue": 146,
-        "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
-        "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
-        "state": "in_progress",
-        "pr": null,
-        "branch": "copilot/task-1452087-1446328862-23cd3bb1-9813-5d53-ad7e-d945035c4818",
-        "head": "cf9ed1d6c9cdc2bb90050ace29e7fd282e698ca4"
-      },
-      {
-        "issue": 139,
-        "task_id": "b9931343-f04c-41da-9b5b-fd3a115a5310",
-        "session_id": "72dd8e82-6aef-528d-9652-adeb7131b4f4",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 137,
-        "task_id": "208dae80-264c-496c-aab5-cc4e6dc34d97",
-        "session_id": "6130605a-ac7a-5f49-8534-85635b62683a",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 136,
-        "task_id": "baf03f45-7962-4cf7-ab45-2208943fde43",
-        "session_id": "4d36e1a3-af35-55fc-bc38-2afaacde5368",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 135,
-        "task_id": "a4cb3b63-a466-42cc-9e9b-0b0481304dca",
-        "session_id": "2fc5447d-a96b-5868-9734-8408454ce4b6",
-        "state": "in_progress",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 134,
-        "task_id": "d4e95752-4b0e-4504-97c9-21623bcfe5e1",
-        "session_id": "3866ea3a-9853-5b63-a575-f37a0dad77ee",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 133,
-        "task_id": "71d0efe6-feac-45fa-8489-f0dbb8950e76",
-        "session_id": "a375b770-05cd-569b-a076-d8e46f40ae56",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 132,
-        "task_id": "2e78897d-fb1a-4e29-8e77-3847194c68dc",
-        "session_id": "029dc772-a365-599d-9ce1-119c2bb58210",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 131,
-        "task_id": "c52227c8-a2a8-4016-bc44-acda2255aacc",
-        "session_id": "f37889fb-3f1d-56cb-b7e8-83dbb8950e76",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      },
-      {
-        "issue": 140,
-        "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
-        "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
-        "state": "queued",
-        "pr": null,
-        "branch": null,
-        "head": null
-      }
-    ],
+    "active_issues": [],
     "awaiting_external_checks": [
       {
         "issue": 87,
@@ -120,9 +20,30 @@
         "pr": 188,
         "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
         "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
+      },
+      {
+        "issue": 159,
+        "pr": 207,
+        "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
+        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy job blocked by account billing/spending lock, Ubuntu/macOS/Windows still running, Bugbot absent. No merge."
+      },
+      {
+        "issue": 146,
+        "pr": 208,
+        "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
+        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy and Ubuntu FAILURE exit 101, macOS queued, Windows running, Bugbot absent. Failure logs unavailable while workflow continues. No merge."
       }
     ],
     "remaining_owned_queue": [
+      140,
+      139,
+      137,
+      136,
+      135,
+      134,
+      133,
+      132,
+      131,
       130,
       129,
       128,
@@ -194,16 +115,7 @@
     "active_cloud_issues": [
       74,
       87,
-      131,
-      132,
-      133,
-      134,
-      135,
-      136,
-      137,
       138,
-      139,
-      140,
       141,
       142,
       143,
@@ -308,6 +220,15 @@
       3
     ],
     "unclaimed_stale_bulk_batch": [
+      140,
+      139,
+      137,
+      136,
+      135,
+      134,
+      133,
+      132,
+      131,
       130,
       129,
       128,
@@ -480,9 +401,21 @@
         "head": "e80805cc849bd603068a7f48b09b16b9333a1d35",
         "run": 45522224568,
         "status": "Format & Clippy=SUCCESS; Ubuntu=IN_PROGRESS; macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+      },
+      {
+        "pr": 207,
+        "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
+        "run": 45523545677,
+        "status": "Format & Clippy=FAILURE (job not started due billing/spending lock); Ubuntu=IN_PROGRESS; macOS=IN_PROGRESS; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
+      },
+      {
+        "pr": 208,
+        "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
+        "run": 45523891606,
+        "status": "Format & Clippy=FAILURE (exit 101; job still in progress at query); Ubuntu=FAILURE (exit 101; job still in progress at query); macOS=QUEUED; Windows=IN_PROGRESS; Bazel=SUCCESS; Cursor Bugbot=ABSENT."
       }
     ],
-    "ownership_state": "Eleven confirmed cloud tasks are active or queued: #146 and #159 remain in progress; #135 is in progress; #139, #140 and #131–#134, #136–#137 are queued. Twenty-five previously identified tasks have completed. Eighteen cloud-agent-dispatch label events for existing partial issues remain without visible task IDs/status; preserve claims and do not duplicate. Issue #140’s previous task completed blocked before edits; a new clean isolated task now owns the issue, with the old checkout preserved. PRs #189–#206 remain partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
+    "ownership_state": "Only issues #146 and #159 have confirmed completed task checkpoints; their full-scope work remains open in draft PRs #208 and #207 respectively. No confirmed task is currently active. The nine new issue launch attempts for #131–#137, #139 and #140 failed before producing code; their in-progress labels were removed and they are returned to the unclaimed queue. Eighteen separate cloud-agent-dispatch label events still have no visible task IDs/status; preserve those claims and do not duplicate. New Automation runs are blocked by missing issue context, billing_locked, missing workflow conclusions and no-jobs-created failures. #140 old checkout remains preserved. PRs #189–#208 are partial/unmerged. #149/#161 remain skipped under unknown owners; #74/#87/#148 remain with prior owners; #82/#86 are closed.",
     "skipped_in_progress_issues": [
       {
         "issue": 149,
@@ -652,9 +585,21 @@
         "pr": 188,
         "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
         "status": "Current run 45522418407: five CI checks pending and Cursor Bugbot SUCCESS. Prior head had macOS sparse-tar assertion and Ubuntu disk exhaustion; owner notified and new head must pass."
+      },
+      {
+        "issue": 159,
+        "pr": 207,
+        "head": "3b99c92512c336c4fb6044a7e5999735467b6fa5",
+        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy job blocked by account billing/spending lock, Ubuntu/macOS/Windows still running, Bugbot absent. No merge."
+      },
+      {
+        "issue": 146,
+        "pr": 208,
+        "head": "47d5a01381b2d29f30409bf031a5af3a9c802307",
+        "status": "Incomplete draft; Bazel SUCCESS, Format & Clippy and Ubuntu FAILURE exit 101, macOS queued, Windows running, Bugbot absent. Failure logs unavailable while workflow continues. No merge."
       }
     ],
-    "worker_count": 60,
+    "worker_count": 69,
     "review_findings": [
       {
         "pr": 181,
@@ -664,9 +609,154 @@
         "status": "confirmed valid; response comment 4688849349; unresolved pending owner fix",
         "evidence": "BuildConfigurationKey::checksum() delegates to build_options().checksum(); TargetResolver::key() hashes label/mnemonic/checksum/semantics key but omits flag_transition_baseline; scoped_configuration reads baseline to restore PROJECT flags."
       }
+    ],
+    "launch_blockers": [
+      {
+        "issues": [
+          131,
+          132,
+          133,
+          134,
+          135,
+          136,
+          137,
+          139,
+          140
+        ],
+        "status": "unclaimed; no active task",
+        "reason": "Manual runs did not provide issue context. Configured issue_labeled Run now requests were accepted but failed with billing_locked, missing_conclusion, or no_jobs_created; no code checkpoints or PRs were produced for these attempts. Stop launching until the Automation/billing/run service is healthy."
+      }
+    ],
+    "failed_cloud_runs": [
+      {
+        "issue": 139,
+        "task_id": "b9931343-f04c-41da-9b5b-fd3a115a5310",
+        "state": "failed",
+        "session_id": "72dd8e82-6aef-528d-9652-adeb7131b4f4",
+        "reason": "failed: manual run did not identify a triggering issue"
+      },
+      {
+        "issue": 137,
+        "task_id": "208dae80-264c-496c-aab5-cc4e6dc34d97",
+        "state": "failed",
+        "session_id": "6130605a-ac7a-5f49-8534-85635b62683a",
+        "reason": "failed: manual run did not identify an issue"
+      },
+      {
+        "issue": 136,
+        "task_id": "baf03f45-7962-4cf7-ab45-2208943fde43",
+        "state": "failed",
+        "session_id": "4d36e1a3-af35-55fc-bc38-2afaacde5368",
+        "reason": "failed: manual run omitted issue number/body"
+      },
+      {
+        "issue": 135,
+        "task_id": "a4cb3b63-a466-42cc-9e9b-0b0481304dca",
+        "state": "failed",
+        "session_id": "2fc5447d-a96b-5868-9734-8408454ce4b6",
+        "reason": "failed: manual run did not identify an issue; task branch cloned but no implementation/push"
+      },
+      {
+        "issue": 134,
+        "task_id": "d4e95752-4b0e-4504-97c9-21623bcfe5e1",
+        "state": "failed",
+        "session_id": "3866ea3a-9853-5b63-a575-f37a0dad77ee",
+        "reason": "failed: manual run did not identify an issue"
+      },
+      {
+        "issue": 133,
+        "task_id": "71d0efe6-feac-45fa-8489-f0dbb8950e76",
+        "state": "failed",
+        "session_id": "a375b770-05cd-569b-a076-d8e46f40ae56",
+        "reason": "failed: billing_locked; run not started"
+      },
+      {
+        "issue": 132,
+        "task_id": "2e78897d-fb1a-4e29-8e77-3847194c68dc",
+        "state": "failed",
+        "session_id": "029dc772-a365-599d-9ce1-119c2bb58210",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 131,
+        "task_id": "c52227c8-a2a8-4016-bc44-acda2255aacc",
+        "state": "failed",
+        "session_id": "f37889fb-3f1d-56cb-b7e8-83dbb8950e76",
+        "reason": "failed: manual run did not identify a triggering issue"
+      },
+      {
+        "issue": 140,
+        "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
+        "state": "failed",
+        "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
+        "reason": "failed: no checkpoint/PR; task status returned failed without diagnostic details"
+      },
+      {
+        "issue": 139,
+        "task_id": "fc7afc6c-f626-469b-8bf9-85e08d157720",
+        "state": "failed",
+        "session_id": "ad15a5b6-b5fd-553d-98ea-ce971b711634",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 137,
+        "task_id": "215c3a1c-c050-41e4-83b9-9251f1e5a32a",
+        "state": "failed",
+        "session_id": "9966158a-c8de-50e4-8fb0-1168d038a046",
+        "reason": "failed: billing_locked; run not started"
+      },
+      {
+        "issue": 136,
+        "task_id": "140102f9-6dce-4fa9-a9e6-f6ca80c6c7bf",
+        "state": "failed",
+        "session_id": "18e9154d-95a0-5b42-a98d-a40293deb48f",
+        "reason": "failed: billing_locked; run not started"
+      },
+      {
+        "issue": 135,
+        "task_id": "cb14d12e-beb2-4574-9e1a-a09a362a7401",
+        "state": "failed",
+        "session_id": "54fee17c-557a-5fcf-8e60-801392495fb1",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 134,
+        "task_id": "04fbae4c-575a-4414-89cd-e31ad3ef6a24",
+        "state": "failed",
+        "session_id": "b24aa65f-e31b-583c-898c-bbca611b2a68",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 133,
+        "task_id": "d53798f0-db80-4b07-97e2-b6fba6cfbf53",
+        "state": "failed",
+        "session_id": "7926ab21-7369-516b-801d-b5ed13e204ab",
+        "reason": "failed: workflow run created no jobs"
+      },
+      {
+        "issue": 132,
+        "task_id": "b1499a0e-7620-477e-9249-725dc079dd2e",
+        "state": "failed",
+        "session_id": "3fe1f7af-4611-561e-8730-df1bb64e89d1",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 131,
+        "task_id": "cc2fb249-2fb7-4060-ab17-23dfe8c80948",
+        "state": "failed",
+        "session_id": "7ccca9da-d5cc-53dc-ac5a-7eeb9055e30a",
+        "reason": "failed: workflow conclusion missing"
+      },
+      {
+        "issue": 140,
+        "task_id": "bf72a283-695f-488f-9a6a-4ef67f16d749",
+        "state": "failed",
+        "session_id": "2d9f0976-971e-52c7-af6d-6c44de266183",
+        "reason": "failed: no checkpoint/PR; task status returned failed without diagnostic details"
+      }
     ]
   },
-  "continuation": "Automation 4eb3ec52-76d4-4bef-a3cf-220b68e9c299 is active and supports isolated manual issue runs. Eight tasks now have confirmed task IDs for issues #139 and #131–#137; each issue is in progress and has an ownership comment. Five of those tasks are queued; #135 is in progress. Eighteen earlier label events for existing partial issues remain unconfirmed by task ID, so no duplicate launch is allowed until status/ownership is discoverable. Workers do not merge. Coordinator reviews and integrates task changes and requires full acceptance, valid review fixes, no conflicts, current-main ancestry and all six current-head gates before serialized expected-head merge and issue closure.",
+  "continuation": "Do not retry cloud task launches until account billing/spending and Automation workflow failures are resolved. Manual runs do not provide issue context; use configured issue_labeled only after the backend can create healthy sessions and confirm actual task states before relaunching. Issues #131–#137, #139 and #140 are unclaimed/open with failure notes. Keep #146/#159 in progress with PRs #208/#207 incomplete and shepherd their current CI/review. Preserve eighteen earlier label events with unknown task IDs; do not duplicate. Workers do not merge. Require full acceptance, valid review fixes, no conflicts, current-main ancestry and all six current-head gates before serialized guarded merge and issue closure.",
   "future_build_policy": "Upon explicit resumption, allow only one Cargo/Bazel build at a time; set CARGO_BUILD_JOBS=2 and a session-owned explicit CARGO_TARGET_DIR. Recheck free space before builds and clean only verified disposable build outputs after use. This policy is recorded for future dispatch; it is not applied to stopped workers.",
   "merge_policy": "Coordinator serializes merges after current main, current head, six successful gates, resolved review, and expected-head guard are verified.",
   "verified": {
@@ -1028,13 +1118,13 @@
     },
     {
       "issue": 159,
-      "pr": null,
+      "pr": 207,
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "4d589ebe-6f2b-4b89-bd55-92700fcf8b03",
       "session_id": "3762815d-4876-54fb-8201-5feb0050a341",
-      "status": "in_progress; partial checkpoint branch/head 5d30bea4; full issue work/PR still pending.",
+      "status": "completed; incomplete draft PR #207; output-tree mounting, CLI lifecycle and execution-wide integration remain",
       "remote_branch": "copilot/task-1452087-1446328862-f0aa0a63-b12c-5702-a99f-e10af1b642eb",
-      "checkpoint_head": "5d30bea410bafe27a673db9c03cd4e4416965b5a"
+      "checkpoint_head": "3b99c92512c336c4fb6044a7e5999735467b6fa5"
     },
     {
       "issue": 157,
@@ -1138,13 +1228,13 @@
     },
     {
       "issue": 146,
-      "pr": null,
+      "pr": 208,
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "265c73bf-1e22-4f81-b804-06bf30836592",
       "session_id": "2bd83ba6-8f9d-5a3a-9d04-0b0534ac1936",
-      "status": "in_progress; incomplete checkpoint cf9ed1d6 on worker branch, no PR yet.",
+      "status": "completed; incomplete draft PR #208; report_progress plumbing and broader acceptance remain",
       "remote_branch": "copilot/task-1452087-1446328862-23cd3bb1-9813-5d53-ad7e-d945035c4818",
-      "checkpoint_head": "cf9ed1d6c9cdc2bb90050ace29e7fd282e698ca4"
+      "checkpoint_head": "47d5a01381b2d29f30409bf031a5af3a9c802307"
     },
     {
       "issue": 145,
@@ -1182,8 +1272,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "b9931343-f04c-41da-9b5b-fd3a115a5310",
       "session_id": "72dd8e82-6aef-528d-9652-adeb7131b4f4",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run did not identify a triggering issue",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 137,
@@ -1191,8 +1281,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "208dae80-264c-496c-aab5-cc4e6dc34d97",
       "session_id": "6130605a-ac7a-5f49-8534-85635b62683a",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run did not identify an issue",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 136,
@@ -1200,8 +1290,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "baf03f45-7962-4cf7-ab45-2208943fde43",
       "session_id": "4d36e1a3-af35-55fc-bc38-2afaacde5368",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run omitted issue number/body",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 135,
@@ -1209,8 +1299,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "a4cb3b63-a466-42cc-9e9b-0b0481304dca",
       "session_id": "2fc5447d-a96b-5868-9734-8408454ce4b6",
-      "status": "in_progress",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run did not identify an issue; task branch cloned but no implementation/push",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 134,
@@ -1218,8 +1308,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "d4e95752-4b0e-4504-97c9-21623bcfe5e1",
       "session_id": "3866ea3a-9853-5b63-a575-f37a0dad77ee",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run did not identify an issue",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 133,
@@ -1227,8 +1317,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "71d0efe6-feac-45fa-8489-f0dbb8950e76",
       "session_id": "a375b770-05cd-569b-a076-d8e46f40ae56",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: billing_locked; run not started",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 132,
@@ -1236,8 +1326,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "2e78897d-fb1a-4e29-8e77-3847194c68dc",
       "session_id": "029dc772-a365-599d-9ce1-119c2bb58210",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: workflow conclusion missing",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 131,
@@ -1245,8 +1335,8 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "c52227c8-a2a8-4016-bc44-acda2255aacc",
       "session_id": "f37889fb-3f1d-56cb-b7e8-83dbb8950e76",
-      "status": "queued",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: manual run did not identify a triggering issue",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
     },
     {
       "issue": 140,
@@ -1254,12 +1344,93 @@
       "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
       "task_id": "e1a25146-7f92-4768-80f4-d99f912732de",
       "session_id": "4945897c-a1c6-5102-9b5d-70af05be9fe5",
-      "status": "queued; fresh isolated retry after previous task completed blocked before edits",
-      "launch": "manual Automation request; confirmed task UUID; completion not confirmed"
+      "status": "failed: no checkpoint/PR; task status returned failed without diagnostic details",
+      "launch": "manual Automation request; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 139,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "fc7afc6c-f626-469b-8bf9-85e08d157720",
+      "session_id": "ad15a5b6-b5fd-553d-98ea-ce971b711634",
+      "status": "failed: workflow conclusion missing",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 137,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "215c3a1c-c050-41e4-83b9-9251f1e5a32a",
+      "session_id": "9966158a-c8de-50e4-8fb0-1168d038a046",
+      "status": "failed: billing_locked; run not started",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 136,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "140102f9-6dce-4fa9-a9e6-f6ca80c6c7bf",
+      "session_id": "18e9154d-95a0-5b42-a98d-a40293deb48f",
+      "status": "failed: billing_locked; run not started",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 135,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "cb14d12e-beb2-4574-9e1a-a09a362a7401",
+      "session_id": "54fee17c-557a-5fcf-8e60-801392495fb1",
+      "status": "failed: workflow conclusion missing",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 134,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "04fbae4c-575a-4414-89cd-e31ad3ef6a24",
+      "session_id": "b24aa65f-e31b-583c-898c-bbca611b2a68",
+      "status": "failed: workflow conclusion missing",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 133,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "d53798f0-db80-4b07-97e2-b6fba6cfbf53",
+      "session_id": "7926ab21-7369-516b-801d-b5ed13e204ab",
+      "status": "failed: workflow run created no jobs",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 132,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "b1499a0e-7620-477e-9249-725dc079dd2e",
+      "session_id": "3fe1f7af-4611-561e-8730-df1bb64e89d1",
+      "status": "failed: workflow conclusion missing",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 131,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "cc2fb249-2fb7-4060-ab17-23dfe8c80948",
+      "session_id": "7ccca9da-d5cc-53dc-ac5a-7eeb9055e30a",
+      "status": "failed: workflow conclusion missing",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
+    },
+    {
+      "issue": 140,
+      "pr": null,
+      "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+      "task_id": "bf72a283-695f-488f-9a6a-4ef67f16d749",
+      "session_id": "2d9f0976-971e-52c7-af6d-6c44de266183",
+      "status": "failed: no checkpoint/PR; task status returned failed without diagnostic details",
+      "launch": "configured issue_labeled Run now; confirmed failed; no PR/checkpoint"
     }
   ],
   "storage_blocker": "Filesystem filled during builds. After workers stopped, disposable Cargo target output for issues 87 and 148 was cleaned, reclaiming 2.4 GiB and 3.5 GiB respectively; / had 7.0 GiB free afterward. Worktrees, commits and deliberately saved reference artifacts remain intact. Session SQLite write/read succeeded; session event-log persistence has not been independently verified.",
-  "limitations": "Worker IDs and session worktree paths are host-local, not portable. The Automation checkpoint tool pushes the task branch only; workers cannot write an existing PR branch directly. The coordinator must inspect and safely integrate validated task branches without force-pushing. Issue #140’s prior task was blocked by unrelated modified BCR JSON files in that checkout; a fresh isolated cloud retry is queued, while the old files/checkout remain preserved. No numerical runtime lifetime is exposed; laptop-disconnect behavior and notification delivery remain unverified.",
+  "limitations": "Cloud task launches are currently blocked: manual events omit issue context; configured issue_labeled requests fail with account billing/spending lock, missing workflow conclusion or no jobs created. Do not launch more until this is resolved. The Automation checkpoint tool pushes task branches only; coordinator must inspect and safely integrate validated task branches. Preserve old #140 unrelated BCR JSON worktree/files. No numerical worker limit exists, but do not duplicate the eighteen label-triggered runs whose task IDs remain unknown.",
   "cloud_probe": {
     "issue": 74,
     "app_session_id": "e80e1993-6f6c-4f1e-a806-f842ccd6b797",
@@ -1392,11 +1563,11 @@
       "status": "in_progress; isolated worker session; no checkpoint, PR or validation reported yet."
     }
   ],
-  "cloud_task_capability": "Repository Copilot Automation is enabled and manageable. Its allowed tools include report_progress, which pushes the worker task branch, but no push_files or direct write to an existing PR branch. The Automation prompt now directs workers to work on their task branch, avoid duplicate PRs, and report exact branch/head. Coordinator safely integrated targeted reviewed changes into existing PR branches using file-SHA-guarded GitHub Contents API commits for #190 and #191; full-branch merges can conflict and must not be forced.",
+  "cloud_task_capability": "Repository Copilot Automation is enabled and manageable. Manual runs return task IDs but do not populate issue context and fail before implementation. Correctly configured issue_labeled Run now requests also returned task IDs but the runs failed before code with billing_locked, missing_conclusion, or no_jobs_created. Do not retry until the cloud/billing/workflow service is healthy. Existing #146/#159 workers completed and created partial draft PRs #208/#207.",
   "primary_coordinator": {
     "client_session_id": "90a7d2a6-545b-4dc9-be79-3470608c7dc0",
     "host_id": "47d8c0ad-4728-4390-a86d-4f14729835cb",
-    "status": "Refreshed handoff, issues, task states, PR heads and current-head CI. Verified 25 previously known issue tasks are completed; #146 and #159 remain in progress. Started eight new isolated Automation tasks for unclaimed issues #139 and #131–#137 (seven queued, #135 in progress). Eighteen separate cloud-agent-dispatch label events occurred for incomplete issues, but their new task UUIDs are not visible; do not retry or take over those issues until task status/ownership is confirmed. No PR was merged. Validated the current PR #181 Bugbot finding against checksum and resolver cache-key code, posted an evidence-backed response, and left the thread unresolved pending a fix. The prior #140 task is confirmed completed and blocked before edits; a fresh clean isolated task was launched and queued without touching the old checkout.",
+    "status": "Refreshed all current issue, task, PR and CI state. Confirmed #146/#159 tasks completed with incomplete draft PRs #208/#207; recorded their current heads and checks. All nine cloud launches attempted for #131–#137, #139 and #140 failed before code; labels were removed and issues returned to unclaimed queue. Manual event payload lacks issue context, while configured issue_labeled requests fail due billing lock/missing conclusion/no jobs. No merge. Valid current PR181 Bugbot finding was verified and answered with evidence; thread remains open.",
     "local_parent": "ae023358-88a6-4dfb-ac8c-4fcb2c2c674d",
     "local_parent_role": "inactive for dispatch and decisions per handoff"
   },
@@ -1462,5 +1633,10 @@
       ],
       "details": "Integrated reviewed source-jar/no-runner JaCoCo post-processor handling and strict-deps assertions matching the existing buildozer footer. Full task branch was not merged because it diverged and carried unrelated upstream changes."
     }
-  ]
+  ],
+  "cloud_launch_blocker": {
+    "status": "blocked",
+    "evidence": "Nine attempted tasks for #131–#140 are confirmed failed. Manual launches failed due missing issue context or billing; configured issue_labeled launches failed with billing_locked, missing_conclusion, or no_jobs_created. No code checkpoint resulted from these launches.",
+    "next_action": "Resolve GitHub Actions/Copilot Automation billing or workflow-service failure, then use an issue-aware configured trigger and confirm task status before assigning more issues."
+  }
 }
