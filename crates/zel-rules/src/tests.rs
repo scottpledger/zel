@@ -1278,7 +1278,7 @@ my_toolchain = rule(implementation = _tc, attrs = {"tool": attr.string()})
 
 def _use(ctx):
     out = ctx.actions.declare_file("u.txt")
-    ctx.actions.write(out, ctx.toolchains["//tc:t"].tool)
+    ctx.actions.write(out, str(ctx.toolchains) + "|" + ctx.toolchains["//tc:t"].tool)
     return [DefaultInfo(files = depset([out]))]
 use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 "#,
@@ -1292,7 +1292,10 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
         panic!()
     };
-    assert_eq!(content.render(), b"mytool");
+    assert_eq!(
+        content.render(),
+        b"<toolchain_context.resolved_labels: [//tc:impl]>|mytool"
+    );
 
     // No registered toolchains → Bazel's error text.
     let (r, cfg) = ws.resolver_with(

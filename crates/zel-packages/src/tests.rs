@@ -687,9 +687,31 @@ fn starlark_rule_attribute_and_name_limits() {
     let actual = load_errors(&ws, "").join("\n");
     assert!(actual.contains("more than 200 attributes"), "{actual}");
 
+    let boundary_name = "a".repeat(128);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{boundary_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let errors = load_errors(&ws, "");
+    assert!(errors.is_empty(), "{errors:?}");
+
     let long_name = "a".repeat(129);
     let bzl = format!(
         "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{long_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("128 UTF-16 code units"), "{actual}");
+
+    let utf16_over_limit_name = "😀".repeat(65);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{utf16_over_limit_name}')\n"
     );
     let ws = Ws::new(&[
         ("BUILD", "load(':rules.bzl', 'my_rule')"),
