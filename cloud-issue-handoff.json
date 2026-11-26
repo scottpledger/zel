@@ -61,8 +61,8 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "6199775cc70980a66229a1b5ad87b583aef54753",
-    "current_progress_note": "See cloud-issue-progress.json: issue 209 Ubuntu CI disk repair has a confirmed running cloud task f30d1124-aad1-4650-97f2-95ec5bf74a34, session 4d1097b0-d19d-5765-842f-1d064f1f1cb4; do not duplicate. Original owners of PRs 186/187 released clean worktrees, but successor ownership is not yet confirmed. Historical CI/ownership records may be stale; refresh before acting.",
+    "current_progress_commit": "20eda36736c54bd6dbbcdd7887648f8d05610bc1",
+    "current_progress_note": "See cloud-issue-progress.json for three confirmed running cloud tasks: issue 209 Ubuntu CI disk repair; issue 56/PR187 Windows watchfs; issue 61/PR186 Windows clean. Original PR owners and known duplicate sessions released ownership and preserved work. Do not duplicate these tasks. Historical ownership/check references may be stale; refresh before acting.",
     "issue_140_note": "Issue #140 is unclaimed: prior task d22be8ea completed blocked before edits due unrelated BCR JSON modifications; retry e1a25146 also failed before edits. In-progress label removed. Preserve prior checkout/files; do not relaunch until the cloud Automation/billing failure is resolved.",
     "failed_cloud_launches": {
       "issues": [
