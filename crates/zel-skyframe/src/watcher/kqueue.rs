@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::WatchView;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -68,7 +68,20 @@ extern "C" {
 
 struct Entry {
     path: PathFragment,
-    directory: bool,
+    children: Option<BTreeSet<String>>,
+}
+
+fn directory_children(path: &PathFragment) -> Result<BTreeSet<String>, String> {
+    std::fs::read_dir(path.path_string())
+        .map_err(|error| format!("read directory {path}: {error}"))?
+        .map(|entry| {
+            let entry = entry.map_err(|error| format!("read directory {path}: {error}"))?;
+            entry
+                .file_name()
+                .into_string()
+                .map_err(|_| format!("non-UTF-8 directory entry in {path}"))
+        })
+        .collect()
 }
 
 pub(super) struct Queue {
@@ -152,11 +165,22 @@ impl Queue {
             unsafe { close(fd) };
             return Err(format!("register {path} with kqueue: {error}"));
         }
+        let children = if metadata.is_dir() {
+            match directory_children(path) {
+                Ok(children) => Some(children),
+                Err(error) => {
+                    unsafe { close(fd) };
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         self.by_fd.insert(
             fd,
             Entry {
                 path: path.clone(),
-                directory: metadata.is_dir(),
+                children,
             },
         );
         self.by_path.insert(path.clone(), fd);
@@ -197,15 +221,20 @@ impl Queue {
                     return Err(format!("kqueue watch error: {}", event.data));
                 }
                 let fd = event.ident as i32;
-                let Some(entry) = self.by_fd.get(&fd) else {
+                let Some(entry) = self.by_fd.get_mut(&fd) else {
                     return Err("unknown kqueue watch".into());
                 };
                 view.modified_paths.insert(entry.path.clone());
-                if entry.directory {
+                if let Some(children) = &mut entry.children {
                     view.dirty_directories.insert(entry.path.clone());
-                    view.reconcile_subtrees.push(entry.path.clone());
                     if event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) != 0 {
                         view.dirty_subtrees.push(entry.path.clone());
+                    } else if event.fflags & NOTE_WRITE != 0 {
+                        let current = directory_children(&entry.path)?;
+                        for name in children.symmetric_difference(&current) {
+                            view.dirty_subtrees.push(entry.path.get_relative_str(name));
+                        }
+                        *children = current;
                     }
                 } else if event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) != 0 {
                     view.dirty_subtrees.push(entry.path.clone());
@@ -276,5 +305,25 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn directory_write_only_invalidates_changed_entries() {
+        let path = std::env::temp_dir().join(format!("zel-kqueue-entries-{}", std::process::id()));
+        std::fs::create_dir_all(path.join("tracked")).unwrap();
+        let root = PathFragment::create(path.to_str().unwrap());
+        let mut queue = Queue::new().unwrap();
+        queue.watch(&root).unwrap();
+        std::fs::write(path.join("untracked"), "x").unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert!(view.dirty_directories.contains(&root));
+        assert_eq!(
+            view.dirty_subtrees,
+            vec![root.get_relative_str("untracked")]
+        );
+        assert!(view.reconcile_subtrees.is_empty());
+        drop(queue);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
