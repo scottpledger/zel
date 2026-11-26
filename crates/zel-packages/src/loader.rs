@@ -158,6 +158,15 @@ pub trait PackageCache: Send + Sync {
         loader: &Arc<PackageLoader>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError>;
+
+    fn load_piece(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
+        loader.load_package_piece_uncached(id, target_name)
+    }
 }
 
 /// A package that could not be loaded at all (as opposed to one containing errors).
@@ -745,6 +754,17 @@ impl PackageLoader {
         if !self.lazy_macro_expansion_enabled(id) {
             return self.load_package(id);
         }
+        if let Some(cache) = &self.cfg.package_cache {
+            return cache.load_piece(self, id, target_name);
+        }
+        self.load_package_piece_uncached(id, target_name)
+    }
+
+    pub fn load_package_piece_uncached(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
         self.load_package_uncached_for_target(id, Some(target_name))
     }
 

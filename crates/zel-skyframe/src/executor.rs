@@ -26,8 +26,9 @@ use crate::engine::{EvaluationOptions, EvaluationResult, InMemoryMemoizingEvalua
 use crate::recording_fs::RecordingFileSystem;
 use crate::{
     DirectoryListingStateFunction, Environment, FileStateFunction, PackageFunction,
-    PackageLoadContext, PackageLoadFunction, PackageLoadValue, PackageLookupFunction, SkyFunction,
-    SkyFunctionError, SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
+    PackageLoadContext, PackageLoadFunction, PackageLoadValue, PackageLookupFunction,
+    PackagePieceFunction, PackagePieceValue, SkyFunction, SkyFunctionError, SkyFunctionName,
+    SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
 };
 use std::any::Any;
 use std::sync::atomic::Ordering;
@@ -143,6 +144,10 @@ impl SkyframeExecutor {
             .register_function(
                 SkyFunctionName::PACKAGE_LOAD,
                 Arc::new(PackageLoadFunction::new(Arc::clone(&pkg_ctx))),
+            )
+            .register_function(
+                SkyFunctionName::PACKAGE_PIECE,
+                Arc::new(PackagePieceFunction::new(Arc::clone(&pkg_ctx))),
             );
         for (name, f) in extra {
             evaluator.register_function(name, f);
@@ -394,6 +399,45 @@ impl PackageCache for SkyframePackageCache {
                     .unwrap_or_else(|| "package loading did not complete".to_string());
                 Err(PackageLoadError {
                     message: msg,
+                    events: Vec::new(),
+                    repo_fetch_error: None,
+                })
+            }
+        }
+    }
+
+    fn load_piece(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
+        *self.exec.pkg_ctx.loader.lock().unwrap() = Some(Arc::downgrade(loader));
+        let key = SkyKey::PackagePiece(id.clone(), target_name.to_string());
+        let opts = EvaluationOptions {
+            keep_going: self.exec.package_load_keep_going.load(Ordering::SeqCst),
+            threads: self.exec.package_load_threads.load(Ordering::SeqCst),
+            cancel: None,
+        };
+        let res = self
+            .exec
+            .evaluator
+            .evaluate_with(std::slice::from_ref(&key), &opts);
+        match res.get::<PackagePieceValue>(&key) {
+            Some(value) => {
+                if matches!(&value.0, Err(error) if error.repo_fetch_error.is_some()) {
+                    self.exec.evaluator.invalidate(std::slice::from_ref(&key));
+                }
+                value.0.clone()
+            }
+            None => {
+                let message = res
+                    .errors
+                    .get(&key)
+                    .map(|error| error.message.clone())
+                    .unwrap_or_else(|| "package piece loading did not complete".to_string());
+                Err(PackageLoadError {
+                    message,
                     events: Vec::new(),
                     repo_fetch_error: None,
                 })
