@@ -2205,9 +2205,11 @@
     "task_id": "f30d1124-aad1-4650-97f2-95ec5bf74a34",
     "event": "issue_labeled",
     "type": "labeled",
-    "status": "requested; initial status read returned 404, task not yet visible or inaccessible; execution unconfirmed. Keep claim and do not duplicate until confirmed failed or released.",
+    "status": "in_progress; confirmed by task and session status and issue-aware session events",
     "requested_at": "2026-11-26T18:42:31.918131+00:00",
-    "scope": "Resolve Ubuntu packaging CI disk exhaustion in separate PR preserving full suite and requiring hosted validation."
+    "scope": "Resolve Ubuntu packaging CI disk exhaustion in separate PR preserving full suite and requiring hosted validation.",
+    "session_id": "4d1097b0-d19d-5765-842f-1d064f1f1cb4",
+    "remote_branch": "copilot/task-1452087-1446328862-4fe7b1dd-e23a-5230-a96b-ee2fbf994303"
   },
   "windows_owner_release_2026_11_26": [
     {
