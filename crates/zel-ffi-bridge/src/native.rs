@@ -26,10 +26,10 @@
 //! | `unix_jni_linux.cc` network stats          | [`system::net_io_counters`]                  |
 //! | `unix_jni.cc` process helpers              | [`process`]                                  |
 //!
-//! Not implemented (documented gaps): sleep prevention, suspension and thermal monitors
-//! (macOS IOKit/CoreFoundation notification APIs), FSEvents proper (the kqueue watcher gives the
-//! same "what changed" answers for the sizes of trees Zel watches, without a CF run loop),
-//! Windows, and BLAKE3 (`blake3_jni.cc`).
+//! Not implemented (documented gaps): suspension and thermal monitors (macOS
+//! IOKit/CoreFoundation notification APIs), FSEvents proper (the kqueue watcher gives the same
+//! "what changed" answers for the sizes of trees Zel watches, without a CF run loop), Windows,
+//! and BLAKE3 (`blake3_jni.cc`).
 
 #[cfg(unix)]
 mod unix_impl {
