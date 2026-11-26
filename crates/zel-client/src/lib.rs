@@ -1459,7 +1459,7 @@ pub fn spawn_detached_daemon(
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        daemon_client::spawn_without_inherited_stdio(&mut cmd)?
+        zel_server::sys::spawn_without_inherited_stdio(&mut cmd)?
     };
     #[cfg(not(windows))]
     let child = cmd.spawn()?;

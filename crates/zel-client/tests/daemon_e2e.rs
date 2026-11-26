@@ -387,6 +387,17 @@ fn windows_output_base_lock_serializes_clients() {
     drop(lock);
     assert!(child.wait().unwrap().success());
     assert_eq!(e.pid(), Some(pid));
+
+    let marker = zel_server::commands::clean::expunge_marker_path(&e.ob);
+    fs::write(&marker, b"").unwrap();
+    let mut waiting_client = e.cmd(&[], &["version"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        waiting_client.try_wait().unwrap().is_none(),
+        "client must wait while output-base expunge is in progress"
+    );
+    fs::remove_file(marker).unwrap();
+    assert!(waiting_client.wait().unwrap().success());
 }
 
 #[cfg(windows)]
@@ -429,12 +440,13 @@ fn windows_async_expunge_deletes_after_server_exit_without_following_junctions()
         );
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(!e.ob.join("async-clean.log").exists());
 
     fs::create_dir_all(&tree).unwrap();
     fs::write(&file, "artifact").unwrap();
     let clean = e.run(&[], &["clean", "--expunge", "--async"]);
     assert_eq!(clean.status.code(), Some(0), "{}", s(&clean.stderr));
-    assert!(s(&clean.stderr).contains("Output base moved to "));
+    assert!(s(&clean.stderr).contains("Output base scheduled to be moved to "));
     assert!(wait_dead(pid, 10), "server did not stop");
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -451,6 +463,10 @@ fn windows_async_expunge_deletes_after_server_exit_without_following_junctions()
     }
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     assert!(!e.ob.exists());
+    assert!(
+        !zel_server::commands::clean::expunge_marker_path(&e.ob).exists(),
+        "expunge marker must be removed after cleanup"
+    );
 }
 
 #[test]

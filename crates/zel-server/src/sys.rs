@@ -286,6 +286,7 @@ pub fn process_alive(pid: i32) -> bool {
         if pid <= 0 {
             return false;
         }
+
         const WNOHANG: i32 = 1;
         let mut status: i32 = 0;
         if unsafe { waitpid(pid, &mut status, WNOHANG) } == pid {
@@ -327,6 +328,61 @@ pub fn process_alive(pid: i32) -> bool {
         let _ = pid;
         false
     }
+}
+
+#[cfg(windows)]
+pub fn spawn_without_inherited_stdio(
+    cmd: &mut std::process::Command,
+) -> std::io::Result<std::process::Child> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
+        fn GetHandleInformation(h_object: *mut core::ffi::c_void, lpdw_flags: *mut u32) -> i32;
+        fn SetHandleInformation(
+            h_object: *mut core::ffi::c_void,
+            dw_mask: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
+    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
+    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
+    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
+    let invalid = (-1isize) as *mut core::ffi::c_void;
+
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Restore([(*mut core::ffi::c_void, u32); 3]);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            for &(h, old) in &self.0 {
+                if !h.is_null() {
+                    unsafe {
+                        let _ =
+                            SetHandleInformation(h, HANDLE_FLAG_INHERIT, old & HANDLE_FLAG_INHERIT);
+                    }
+                }
+            }
+        }
+    }
+    let mut saved = [(std::ptr::null_mut(), 0u32); 3];
+    for (i, id) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
+        .into_iter()
+        .enumerate()
+    {
+        let h = unsafe { GetStdHandle(id) };
+        if !h.is_null() && h != invalid {
+            let mut flags = 0u32;
+            if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
+                saved[i] = (h, flags);
+                unsafe {
+                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
+                }
+            }
+        }
+    }
+    let _restore = Restore(saved);
+    cmd.spawn()
 }
 
 /// Sends `sig` to `pid`; returns whether the call succeeded.

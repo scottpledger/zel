@@ -641,15 +641,29 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let pid2 = e2.pid().unwrap();
     let o = e2.run(&[], &["clean", "--expunge_async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     assert!(
         s(&o.stderr).contains("INFO: Output base moved to "),
         "{}",
         s(&o.stderr)
     );
+    #[cfg(windows)]
+    assert!(
+        s(&o.stderr).contains("INFO: Output base scheduled to be moved to "),
+        "{}",
+        s(&o.stderr)
+    );
     assert!(wait_dead(pid2, 10));
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     assert!(!e2.ob.exists());
+    #[cfg(windows)]
+    {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while e2.ob.exists() {
+            assert!(Instant::now() < deadline, "async expunge did not finish");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
 
     let bad = e2.run(&["--batch"], &["clean", "foo"]);
     assert_eq!(bad.status.code(), Some(2));

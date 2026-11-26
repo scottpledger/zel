@@ -559,15 +559,55 @@ pub fn acquire_output_base_lock(
     block: bool,
     err: &mut dyn Write,
 ) -> Result<(OutputBaseLock, u64), i32> {
-    let _ = fs::create_dir_all(output_base);
-    acquire_lock(
-        "output base",
-        &output_base.join("lock"),
-        true,
-        batch_mode,
-        block,
-        err,
-    )
+    #[cfg(windows)]
+    {
+        let marker = zel_server::commands::clean::expunge_marker_path(output_base);
+        loop {
+            if marker.exists() {
+                if !block {
+                    let _ = writeln!(
+                        err,
+                        "FATAL: Exiting because the output base is being expunged."
+                    );
+                    return Err(ExitCode::LOCK_HELD_NOBLOCK_FOR_LOCK.numeric_exit_code());
+                }
+                std::thread::sleep(Duration::from_millis(100));
+                continue;
+            }
+            let _ = fs::create_dir_all(output_base);
+            let (lock, wait_ms) = acquire_lock(
+                "output base",
+                &output_base.join("lock"),
+                true,
+                batch_mode,
+                block,
+                err,
+            )?;
+            if !marker.exists() {
+                return Ok((lock, wait_ms));
+            }
+            drop(lock);
+            if !block {
+                let _ = writeln!(
+                    err,
+                    "FATAL: Exiting because the output base is being expunged."
+                );
+                return Err(ExitCode::LOCK_HELD_NOBLOCK_FOR_LOCK.numeric_exit_code());
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = fs::create_dir_all(output_base);
+        acquire_lock(
+            "output base",
+            &output_base.join("lock"),
+            true,
+            batch_mode,
+            block,
+            err,
+        )
+    }
 }
 
 /// `lock_install_base`: blocking shared lock on `<install_base>.lock` (a sibling of the install base).
@@ -1216,59 +1256,6 @@ fn random_cookie() -> String {
     s
 }
 
-#[cfg(windows)]
-pub(crate) fn spawn_without_inherited_stdio(cmd: &mut Command) -> io::Result<std::process::Child> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
-        fn GetHandleInformation(h_object: *mut core::ffi::c_void, lpdw_flags: *mut u32) -> i32;
-        fn SetHandleInformation(
-            h_object: *mut core::ffi::c_void,
-            dw_mask: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-    let invalid = (-1isize) as *mut core::ffi::c_void;
-
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    struct Restore([(*mut core::ffi::c_void, u32); 3]);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for &(h, old) in &self.0 {
-                if !h.is_null() {
-                    unsafe {
-                        let _ =
-                            SetHandleInformation(h, HANDLE_FLAG_INHERIT, old & HANDLE_FLAG_INHERIT);
-                    }
-                }
-            }
-        }
-    }
-    let mut saved = [(std::ptr::null_mut(), 0u32); 3];
-    for (i, id) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-        .into_iter()
-        .enumerate()
-    {
-        let h = unsafe { GetStdHandle(id) };
-        if !h.is_null() && h != invalid {
-            let mut flags = 0u32;
-            if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
-                saved[i] = (h, flags);
-                unsafe {
-                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-                }
-            }
-        }
-    }
-    let _restore = Restore(saved);
-    cmd.spawn()
-}
-
 fn start_server(
     spec: &ServerSpec<'_>,
     args: &[String],
@@ -1326,7 +1313,7 @@ fn start_server(
         const DETACHED_PROCESS: u32 = 0x0000_0008;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
-        spawn_without_inherited_stdio(&mut cmd)
+        sys::spawn_without_inherited_stdio(&mut cmd)
     }
     .map_err(|e| env_err(format!("cannot start server {}: {e}", spec.exe.display())))?;
     #[cfg(not(windows))]

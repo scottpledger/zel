@@ -92,20 +92,16 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
 
     const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let log = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(parent.join("async-clean.log"))?;
-    Command::new(std::env::current_exe()?)
+    let mut command = Command::new(std::env::current_exe()?);
+    command
         .arg("--internal_async_clean")
         .arg(parent.join(name))
         .current_dir(parent.parent().unwrap_or(parent))
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    crate::sys::spawn_without_inherited_stdio(&mut command).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -120,6 +116,213 @@ pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub fn expunge_marker_path(output_base: &Path) -> PathBuf {
+    let name = output_base
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    output_base.with_file_name(format!("{name}.zel-expunging"))
+}
+
+#[cfg(windows)]
+fn spawn_expunge_deletion(
+    output_base: &Path,
+    marker: &Path,
+    server_pid: u32,
+) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut command = Command::new(std::env::current_exe()?);
+    command
+        .arg("--internal_async_clean")
+        .arg(output_base)
+        .arg("--expunge_after_server_exit")
+        .arg(server_pid.to_string())
+        .arg(marker)
+        .current_dir(output_base.parent().unwrap_or(output_base))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    crate::sys::spawn_without_inherited_stdio(&mut command).map(|_| ())
+}
+
+#[cfg(windows)]
+struct WindowsOutputBaseLock(std::fs::File);
+
+#[cfg(windows)]
+impl Drop for WindowsOutputBaseLock {
+    fn drop(&mut self) {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct Overlapped {
+            internal: usize,
+            internal_high: usize,
+            offset: u32,
+            offset_high: u32,
+            event: *mut core::ffi::c_void,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn UnlockFileEx(
+                h_file: *mut core::ffi::c_void,
+                dw_reserved: u32,
+                n_low: u32,
+                n_high: u32,
+                lp_overlapped: *mut Overlapped,
+            ) -> i32;
+        }
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 4096,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        unsafe {
+            let _ = UnlockFileEx(
+                self.0.as_raw_handle(),
+                0,
+                1,
+                0,
+                &mut overlapped,
+            );
+        }
+    }
+}
+
+#[cfg(windows)]
+fn lock_output_base(target: &Path) -> std::io::Result<WindowsOutputBaseLock> {
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use std::time::{Duration, Instant};
+
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_low: u32,
+            n_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0x0000_0001 | 0x0000_0002 | 0x0000_0004)
+            .open(target.join("lock"))?;
+        let mut overlapped = Overlapped {
+            internal: 0,
+            internal_high: 0,
+            offset: 4096,
+            offset_high: 0,
+            event: std::ptr::null_mut(),
+        };
+        let locked = unsafe {
+            LockFileEx(
+                file.as_raw_handle(),
+                LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+                0,
+                1,
+                0,
+                &mut overlapped,
+            )
+        };
+        if locked != 0 {
+            return Ok(WindowsOutputBaseLock(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(33) {
+            return Err(err);
+        }
+        if Instant::now() >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the output-base lock",
+            ));
+        }
+        drop(file);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[cfg(windows)]
+pub fn run_async_expunge_deletion(
+    target: &Path,
+    server_pid: u32,
+    marker: &Path,
+) -> std::io::Result<()> {
+    use std::time::{Duration, Instant};
+
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while crate::sys::process_alive(server_pid as i32) {
+        if Instant::now() >= deadline {
+            let _ = std::fs::remove_file(marker);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "timed out waiting for the server to exit",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let result = (|| {
+        let _lock = lock_output_base(target)?;
+        if !marker.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "output-base expunge marker disappeared",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let moved = loop {
+            match move_to_temp(target) {
+                Ok(path) => break path,
+                Err(e) if Instant::now() < deadline => {
+                    if e.kind() == std::io::ErrorKind::NotFound && !target.exists() {
+                        return Ok(None);
+                    }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        drop(_lock);
+        run_async_deletion(&moved)?;
+        Ok(Some(()))
+    })();
+    match result {
+        Ok(_) => match std::fs::remove_file(marker) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+        Err(e) => {
+            let _ = std::fs::remove_file(marker);
+            Err(e)
         }
     }
 }
@@ -359,6 +562,29 @@ impl BlazeRuntime {
         } else if expunge {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
+            #[cfg(windows)]
+            {
+                let marker = expunge_marker_path(&output_base);
+                if let Err(e) = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&marker)
+                {
+                    return fail(stderr, format!("{}: {e}", marker.display()));
+                }
+                if let Err(e) = spawn_expunge_deletion(&output_base, &marker, self.server_pid) {
+                    let _ = std::fs::remove_file(&marker);
+                    return fail(stderr, format!("{}: {e}", output_base.display()));
+                }
+                writeln_bytes(
+                    stderr,
+                    &format!(
+                        "INFO: Output base scheduled to be moved to {} for deletion",
+                        output_base.display()
+                    ),
+                );
+            }
+            #[cfg(not(windows))]
             match move_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
