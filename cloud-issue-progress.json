@@ -2283,5 +2283,17 @@
       "pr_208": "Prior issue worker completed, but PR had later cloud-agent-dispatch-pr label event at 06:56:38 with no known task/status; ownership unconfirmed."
     },
     "next_action": "Recover task identifiers/status or get explicit ownership release from all relevant previous owners; use supported issue-aware cloud launches, incorporate current main, preserve issue scope and require fresh six-gate CI plus reviews before guarded merges."
+  },
+  "takeover_confirmation_2026_11_26": {
+    "confirmation": "User selected “Yes, take over our PRs” in response to confirmation that prior workers stopped and their work is preserved. This authorizes takeover of our PRs, not externally owned issues #53/#54/#77. Preserve all prior checkpoints and unrelated files.",
+    "recorded_at": "2026-11-26T20:20:12.313247+00:00",
+    "pilot": {
+      "pr": 175,
+      "issue": 85,
+      "head_at_dispatch": "437286eb1a51492f8e6a3eb6b10721a5d0bf7a9a",
+      "trigger": "cloud-agent-dispatch-pr label event at 2026-11-26T20:19:57Z",
+      "status": "requested; no task ID or new workflow run observable at first check; do not retry or assume active until verified"
+    },
+    "next_action": "Verify task creation and healthy dispatch mechanism before expanding fan-out. Do not retry unconfirmed pilot. Preserve externally owned PRs and require issue completeness plus six required gates before merge."
   }
 }
