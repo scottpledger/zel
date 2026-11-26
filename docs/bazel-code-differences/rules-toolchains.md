@@ -8,6 +8,19 @@ Category rule: Native rule implementations, language rules, platforms, configura
 - Source review: Bazel 9.3.2 (`5951e93c05876016377063a150f8b56f38276461`) versus zel (`2084b3f5a9bd343f38ffbc7633d65f21bab0f654`)
 - Complete review: [bazel-code-differences.md](bazel-code-differences.md)
 
+## Current registration behavior
+
+For [#87](https://github.com/scottpledger/zel/issues/87), Zel applies negative
+`--extra_toolchains` patterns in command-line order: `//:bad,-//:bad` removes
+`//:bad`, while `-//:bad,//:bad` re-registers it. Later positive CLI patterns
+retain priority, and target order within each pattern is preserved. Exclusions
+match registration labels before resolving aliases.
+
+This is an intentional difference from the observed Bazel 9.3.2 behavior, which
+still selects `//:bad` for `--extra_toolchains=//:bad,-//:bad`. Ordered
+`--extra_execution_platforms` exclusions follow the observed Bazel behavior.
+The source-review entries below describe the historical commits listed above.
+
 ### `src/main/java/com/google/devtools/build/lib/platform/SleepPreventionModule.java`
 - Bazel lines: 66
 - Zel counterpart: `none`

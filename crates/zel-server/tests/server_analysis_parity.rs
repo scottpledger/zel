@@ -214,6 +214,327 @@ r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), exp
 }
 
 #[test]
+fn extra_toolchains_subtract_in_command_line_order() {
+    let w = Ws::new("toolchain-subtraction");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo(value = ctx.attr.value)]
+tc_impl = rule(implementation = _impl, attrs = {"value": attr.string()})
+def _use(ctx):
+    out = ctx.actions.declare_file("selected.txt")
+    ctx.actions.write(out, ctx.toolchains["//:tt"].value)
+    return [DefaultInfo(files = depset([out]))]
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the test toolchain")
+tc_impl(name = "bad_impl", value = "bad")
+tc_impl(name = "good_impl", value = "good")
+toolchain(name = "bad", toolchain_type = ":tt", toolchain = ":bad_impl")
+toolchain(name = "good", toolchain_type = ":tt", toolchain = ":good_impl")
+alias(name = "good_alias", actual = ":good")
+use(name = "use")
+"#,
+    );
+    for (patterns, expected) in [
+        ("//:all,-//:bad,-//:good_alias", "good"),
+        ("-//:bad,//:bad", "bad"),
+    ] {
+        let (code, _, error, _) =
+            w.run(&["build", &format!("--extra_toolchains={patterns}"), "//:use"]);
+        assert_eq!(code, 0, "{patterns}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(w.bin_dir().join("selected.txt")).unwrap(),
+            expected
+        );
+    }
+    let (code, _, error, _) = w.run(&["build", "--extra_toolchains=//:bad,-//:bad", "//:use"]);
+    assert_ne!(code, 0);
+    assert!(error.contains("install the test toolchain"), "{error}");
+}
+
+#[test]
+fn platform_mappings_apply_to_initial_and_transitioned_configurations() {
+    let w = Ws::new("platform-mapping");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True))
+multi = rule(implementation = _flag, build_setting = config.string(flag = True, allow_multiple = True))
+def _typed_probe(ctx):
+    values = ctx.attr._multi[Info].value
+    out = ctx.actions.declare_file("typed.txt")
+    ctx.actions.write(out, values[0] + ":" + values[1])
+    return [DefaultInfo(files = depset([out]))]
+typed_probe = rule(implementation = _typed_probe, attrs = {"_multi": attr.label(default = "//:multi")})
+def _probe(ctx):
+    value = ctx.attr.cpu + ":" + ctx.attr.status + ":" + ctx.attr._flag[Info].value
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, value)
+    return [Info(value = value), DefaultInfo(files = depset([out]))]
+probe = rule(implementation = _probe, attrs = {
+    "status": attr.string(),
+    "cpu": attr.string(),
+    "_flag": attr.label(default = "//:flag"),
+})
+def _transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p"]}
+to_p = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _flags_transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p_flags"]}
+to_p_flags = transition(implementation = _flags_transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _parent(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+parent_flags = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p_flags),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "flag", "multi", "typed_probe", "probe", "parent", "parent_flags")
+constraint_setting(name = "os")
+constraint_value(name = "special", constraint_setting = ":os")
+platform(name = "p", constraint_values = [":special"])
+platform(name = "p_flags", constraint_values = [":special"], flags = ["--cpu=platform", "--//:flag=from_platform", "--//:multi=one,two", "--//:multi=three"])
+config_setting(name = "on_p", constraint_values = [":special"])
+config_setting(name = "mapped_cpu", values = {"cpu": "mapped"})
+config_setting(name = "trigger_cpu", values = {"cpu": "trigger"})
+config_setting(name = "platform_cpu", values = {"cpu": "platform"})
+flag(name = "flag", build_setting_default = "default")
+multi(name = "multi", build_setting_default = "")
+typed_probe(name = "typed")
+probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", ":platform_cpu": "platform", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
+parent(name = "parent", dep = ":probe")
+parent_flags(name = "parent_flags", dep = ":probe")
+"#,
+    );
+    w.write(
+        "platform_mappings",
+        "platforms:\n  //:p\n    --cpu=mapped\n    --//:flag=from_mapping\n  //:p_flags\n    --cpu=mapped\n    --//:flag=from_mapping\nflags:\n  --cpu=trigger\n  //:p\n",
+    );
+    let read = |cpu: &str, name: &str| {
+        std::fs::read_to_string(w.root.join(format!(
+            "ob/execroot/_main/bazel-out/{cpu}-fastbuild/bin/{name}.txt"
+        )))
+        .unwrap()
+    };
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p",
+        "--cpu=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=trigger", "//:probe"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--cpu=command",
+        "--//:flag=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "probe"), "platform:yes:from_platform");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--//:multi=command",
+        "//:typed",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "typed"), "one,two:three");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent_flags"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent_flags"), "platform:yes:from_platform");
+
+    w.write(
+        "alternate_mappings",
+        "flags:\n  --//:flag=default\n  //:p\n",
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=alternate_mappings",
+        "--cpu=other",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "probe"), "other:yes:default");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=missing_mappings",
+        "//:probe",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("missing_mappings"), "{err}");
+}
+
+#[test]
+fn project_scope_changes_invalidate_analysis() {
+    let w = Ws::new("project-scope-invalidation");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.attr._flag[Info].value)]
+probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
+def _transition(settings, attr):
+    return {"//proj:flag": "changed"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//proj:flag"])
+def _parent(ctx):
+    out = ctx.actions.declare_file("result.txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "proj/BUILD",
+        "load('//:defs.bzl', 'flag', 'parent')\npackage(default_visibility = ['//visibility:public'])\nflag(name = 'flag', scope = 'project', build_setting_default = 'default')\nparent(name = 'parent', dep = '//outside:probe')\n",
+    );
+    w.write(
+        "outside/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+    );
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let args = [
+        "build",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    let output = w.bin_dir().join("proj/result.txt");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    std::fs::remove_file(w.ws.join("proj/PROJECT.scl")).unwrap();
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'actual': '//:PROJECT.scl'}\n",
+    );
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    w.write(
+        "PROJECT.scl",
+        "load('//:project_data.scl', 'dirs')\nproject = {'active_directories': dirs}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+    w.write("project_data.scl", "dirs = ['//proj']\n");
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    let query_args = [
+        "aquery",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
+    let (code, before, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    let (code, after, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(
+        before, after,
+        "aquery reused stale project scopes: {before}"
+    );
+}
+
+#[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
     w.write(

@@ -24,7 +24,9 @@ mod config;
 pub mod failure;
 mod legacy;
 mod native;
+pub mod platform_mapping;
 pub mod resolver;
+pub mod starlark_options;
 pub mod toolchain;
 
 pub use resolver::{AnalysisConfig, PatternExpander, RegisteredToolchain, TargetResolver};
@@ -674,6 +676,8 @@ fn analyze_rule_inner(
                         rule.label.canonical_form()
                     )
                 })?;
+                cfg = resolver.map_platform_configuration(&cfg)?;
+                cfg = resolver.scope_configuration(&rule.label, &cfg)?;
             }
         }
         let mut inputs = AnalysisInputs::new(resolver.clone());
@@ -751,6 +755,16 @@ fn analyze_rule_inner(
                     inputs.exec_group_toolchains.insert(gname, gtc.toolchains);
                 }
             }
+        } else if !cfg.core_only
+            && !rule
+                .extra
+                .rule_class
+                .as_ref()
+                .is_some_and(|rc| rc.build_setting)
+        {
+            inputs.exec_platform = Some(
+                resolve_ctx_toolchains(&rule.label, &[], &[], &cfg, acfg, &resolver)?.exec_platform,
+            );
         }
         // Exec groups: each group resolves its own toolchains / execution platform
         // (`copy_from_rule` inherits the rule's).
@@ -825,6 +839,12 @@ fn analyze_rule_inner(
                 .exec_group_toolchain_targets
                 .insert("test".to_string(), tc.targets_by_type);
         }
+        resolver::validate_execution_property_groups(
+            rule,
+            &cfg,
+            resolver.as_ref(),
+            inputs.exec_group_platforms.keys().cloned(),
+        )?;
         let mut ct = analyze_starlark_rule(rule, &cfg, inputs)?;
         ct.visibility = rule.extra.effective_visibility.clone();
         if ct.incompatible.is_none() {
@@ -862,6 +882,14 @@ fn analyze_rule_inner(
         resolver: &resolver,
         acfg,
     };
+    if !is_plat {
+        resolver::validate_execution_property_groups(
+            rule,
+            config,
+            resolver.as_ref(),
+            rule.is_test_rule().then(|| "test".to_string()),
+        )?;
+    }
     let mut ct = match rule.rule_class.as_str() {
         "filegroup" => native::filegroup(&n)?,
         "alias" => native::alias(&n)?,

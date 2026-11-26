@@ -3822,17 +3822,17 @@ impl BlazeRuntime {
                             .extend(files.iter().cloned());
                     }
                 };
-                for (dl, dc) in analysis.resolver.direct_deps(&ct.label, &ct.configuration) {
-                    if let Ok(dct) = analysis.resolver.analyze(&dl, &dc) {
-                        add_dep_arts(&dct);
-                    }
-                }
-                for al in &ct.alias_targets {
-                    for (dl, dc) in analysis.resolver.direct_deps(al, &ct.configuration) {
+                let mut current = Some(&ct);
+                while let Some(target) = current {
+                    for (dl, dc) in analysis
+                        .resolver
+                        .direct_deps(&target.label, &target.configuration)
+                    {
                         if let Ok(dct) = analysis.resolver.analyze(&dl, &dc) {
                             add_dep_arts(&dct);
                         }
                     }
+                    current = target.actual.as_deref();
                 }
                 let eff_lbl = effective_target.label();
                 let mapping = run_loader

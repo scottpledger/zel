@@ -605,7 +605,7 @@ fn collect(
         let mut cts = vec![(ct, None)];
         if env.tenv.opts.include_aspects {
             for asp in env.tr.aspects_for(&n.label) {
-                if asp.configuration != cfg {
+                if asp.configuration.checksum() != cfg.checksum() {
                     continue;
                 }
                 let asp_name = asp

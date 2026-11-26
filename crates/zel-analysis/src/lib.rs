@@ -41,6 +41,9 @@ pub use action::*;
 pub use args::{expand_tree_artifact_args, TREE_MARKER};
 pub use runfiles::*;
 
+/// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
+pub type StarlarkTransitionBaseline = Option<(String, String, Option<Vec<String>>)>;
+
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct BuildConfigurationKey {
@@ -48,9 +51,13 @@ pub struct BuildConfigurationKey {
     pub compilation_mode: String,
     pub is_exec: bool,
     pub core_only: bool,
+    /// Whether platform flags or mappings have been applied at this configuration boundary.
+    pub platform_mapping_applied: bool,
     /// The target keeps the test fragment (`TestTrimmingTransitionFactory.create` returned
     /// `NoTransition`: test rules, test_suite, aliases): its options are the untrimmed ones.
     pub keep_test: bool,
+    /// The test fragment was removed by an earlier rule transition.
+    pub test_options_trimmed: bool,
     /// Exec configuration that keeps the test fragment (the exec transition applied directly to a test
     /// target's attribute, e.g. its coverage tools, before any test trimming).
     pub keep_test_exec: bool,
@@ -65,6 +72,10 @@ pub struct BuildConfigurationKey {
     pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
+    /// Resolved scopes for explicitly set Starlark build settings.
+    pub flag_scopes: BTreeMap<String, String>,
+    /// Original encoded values and types of Starlark settings touched by transitions.
+    pub flag_transition_baseline: BTreeMap<String, StarlarkTransitionBaseline>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: BTreeMap<String, String>,
@@ -165,13 +176,17 @@ impl BuildConfigurationKey {
             compilation_mode: compilation_mode.into(),
             is_exec: false,
             core_only: false,
+            platform_mapping_applied: false,
             keep_test: false,
+            test_options_trimmed: false,
             keep_test_exec: false,
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
             flag_list_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
+            flag_scopes: BTreeMap::new(),
+            flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
             transition_changes: BTreeMap::new(),
@@ -472,11 +487,17 @@ impl BuildConfigurationKey {
         if exclude_defines {
             out.user_defines.clear();
         }
-        if exclude_starlark_flags {
-            out.flag_values.clear();
-            out.flag_list_values.clear();
-            out.flag_types.clear();
-        }
+        let keep_starlark = |name: &str| match self.flag_scopes.get(name).map(String::as_str) {
+            Some("PROJECT" | "UNIVERSAL") => true,
+            Some("TARGET") => false,
+            _ => !exclude_starlark_flags,
+        };
+        out.flag_values.retain(|name, _| keep_starlark(name));
+        out.flag_list_values.retain(|name, _| keep_starlark(name));
+        out.flag_types.retain(|name, _| keep_starlark(name));
+        out.flag_scopes.retain(|name, _| keep_starlark(name));
+        out.flag_transition_baseline
+            .retain(|name, _| keep_starlark(name));
         let overridden_non_preserved: Vec<String> = out
             .options
             .keys()
@@ -493,7 +514,7 @@ impl BuildConfigurationKey {
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
             Some("platforms") => true,
             Some(name) => is_preserved_native(name),
-            None => !exclude_starlark_flags,
+            None => keep_starlark(k),
         };
         out.transition_changes.retain(|k, _| keep_change(k));
         out.transition_baseline.retain(|k, _| keep_change(k));
@@ -502,6 +523,7 @@ impl BuildConfigurationKey {
             .or_else(|| self.options.get("host_compilation_mode").cloned())
             .unwrap_or_else(|| "opt".to_string());
         out.is_exec = true;
+        out.platform_mapping_applied = false;
         out.keep_test = false;
         out.keep_test_exec = false;
         out.env.action_env = out.env.host_action_env.clone();
@@ -893,6 +915,9 @@ impl BuildConfigurationKey {
                 }
             };
             o.starlark.insert(label.to_string(), rendered);
+            if let Some(scope) = self.flag_scopes.get(k) {
+                o.scopes.insert(label.to_string(), scope.clone());
+            }
         }
         o.normalize();
         if self.is_exec {
