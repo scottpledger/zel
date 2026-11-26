@@ -61,8 +61,8 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "8df6556f1f66cbfd6aa93e24ad04f040dbff2a71",
-    "current_progress_note": "See progress for Ubuntu follow-up: PR #210 merged and #209 completed; PR 186/187 label requests remain unconfirmed, many other prior issue/PR dispatches have unknown ownership, and current runtime cannot inspect task status. Do not duplicate without confirmed release.",
+    "current_progress_commit": "22f365f6e4c57db8850b2785bc7483b96a202a8e",
+    "current_progress_note": "User explicitly confirmed prior workers stopped, work preserved and authorized takeover of our PRs; do not take external #53/#54/#77. A PR #175 worker was requested via label event 2026-11-26T20:19:57Z but task creation has not been confirmed; do not retry an unconfirmed dispatch. PR #186/#187 later dispatches remain unconfirmed. Verify cloud launch health before fan-out, preserve checkpoints, complete issue scope and require all six gates.",
     "issue_140_note": "Issue #140 is unclaimed: prior task d22be8ea completed blocked before edits due unrelated BCR JSON modifications; retry e1a25146 also failed before edits. In-progress label removed. Preserve prior checkout/files; do not relaunch until the cloud Automation/billing failure is resolved.",
     "failed_cloud_launches": {
       "issues": [
