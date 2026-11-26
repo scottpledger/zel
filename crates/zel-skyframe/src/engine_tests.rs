@@ -242,7 +242,9 @@ fn graph_snapshot_keeps_successful_values_and_edges_at_one_point_in_time() {
     assert_eq!(num(Some(Arc::clone(&snapshot[&key("a")].value))), 1);
 
     e.invalidate(&[key("a")]);
-    assert!(!e.snapshot_graph().contains_key(&key("top")));
+    let dirty_snapshot = e.snapshot_graph();
+    assert!(!dirty_snapshot.contains_key(&key("a")));
+    assert!(!dirty_snapshot.contains_key(&key("top")));
     assert_eq!(names(&snapshot[&key("a")].reverse_deps), ["top"]);
     assert_eq!(num(Some(Arc::clone(&snapshot[&key("a")].value))), 1);
 }
