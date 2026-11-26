@@ -4077,6 +4077,15 @@ impl PackageLoader {
                 other => return Err(herr(ctx, type_mismatch("outputs", other, "dict or function", "rule"))),
             }
         }
+        if attrs.len() > 200 {
+            return Err(herr(
+                ctx,
+                format!(
+                    "rule() may not declare more than 200 attributes (got {})",
+                    attrs.len()
+                ),
+            ));
+        }
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
         if build_setting {

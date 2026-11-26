@@ -2645,6 +2645,11 @@ impl PackageLoader {
                 if let Some(r) = reg.rules.get_mut(idx) {
                     if r.name.is_none() {
                         let eff_name = r.explicit_name.clone().unwrap_or_else(|| k.to_string());
+                        if eff_name.encode_utf16().count() > 128 {
+                            return Err(format!(
+                                "Invalid rule class name '{eff_name}': names may not exceed 128 UTF-16 code units"
+                            ));
+                        }
                         if !crate::rule_class::is_valid_rule_class_name(&eff_name)
                             || (!r.test && eff_name.ends_with("_test"))
                             || (r.test && !eff_name.ends_with("_test"))

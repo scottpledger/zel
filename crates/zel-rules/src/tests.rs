@@ -151,6 +151,32 @@ greet = rule(implementation = _impl, attrs = {"who": attr.string(default = "worl
 }
 
 #[test]
+fn ctx_toolchains_repr_shows_resolved_labels() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("repr.txt")
+    ctx.actions.write(out, str(ctx.toolchains))
+    return [DefaultInfo(files = depset([out]))]
+
+show = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'show')\nshow(name = 'show')\n"),
+    ]);
+    let ct = ws.analyze("//:show").unwrap();
+    assert_eq!(ct.typed_actions.len(), 1);
+    match &ct.typed_actions[0].kind {
+        ActionKind::FileWrite { content, .. } => {
+            assert_eq!(content.render(), b"<toolchain_context.resolved_labels: []>")
+        }
+        other => panic!("expected file write action, got {other:?}"),
+    }
+}
+
+#[test]
 fn validation_groups_propagate_and_default_groups_are_unioned() {
     let ws = Ws::new(&[
         (
@@ -1511,6 +1537,24 @@ fn alias_and_filegroup_forward_providers() {
     let ct = ws.analyze("//:al").unwrap();
     assert_eq!(ct.label.canonical_form(), "//:al");
     assert_eq!(ct.default_info.files[0].exec_path.to_string(), "a.txt");
+}
+
+#[test]
+fn input_files_and_environment_groups_use_null_configuration() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "environment(name='env')\nenvironment_group(name='envs', environments=[':env'], defaults=[])",
+        ),
+        ("source.txt", "source"),
+    ]);
+    let source = ws.analyze("//:source.txt").unwrap();
+    assert!(source.configuration.core_only);
+    assert_eq!(source.configuration.mnemonic(), "fastbuild-noconfig");
+
+    let group = ws.analyze("//:envs").unwrap();
+    assert!(group.configuration.core_only);
+    assert_eq!(group.configuration.mnemonic(), "fastbuild-noconfig");
 }
 
 #[test]

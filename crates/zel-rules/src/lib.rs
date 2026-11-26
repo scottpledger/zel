@@ -103,7 +103,7 @@ pub fn analyze_target_with(
     match target {
         Target::InputFile { label } => Ok(resolver::source_file_target_with_layout(
             label,
-            config,
+            &config.to_core_only(),
             sibling_layout,
         )),
         Target::OutputFile {
@@ -236,10 +236,10 @@ pub fn analyze_target_with(
             Ok(ct)
         }
         Target::EnvironmentGroup { label, .. } => {
-            // Not configurable: environment groups are only used by the (legacy) constraint checks.
+            // Input files and environment groups are analyzed in Bazel's null configuration.
             Ok(ConfiguredTarget::new(
                 label.clone(),
-                config.clone(),
+                config.to_core_only(),
                 "environment_group".to_string(),
             ))
         }

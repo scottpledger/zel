@@ -672,6 +672,34 @@ fn provider_definition_validation() {
 }
 
 #[test]
+fn starlark_rule_attribute_and_name_limits() {
+    let attrs = (0..201)
+        .map(|i| format!("'a{i}': attr.string()"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, attrs = {{{attrs}}})\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("more than 200 attributes"), "{actual}");
+
+    let long_name = "a".repeat(129);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{long_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("128 UTF-16 code units"), "{actual}");
+}
+
+#[test]
 fn bzl_load_macros_helpers_and_constants() {
     let ws = Ws::new(&[
         (
