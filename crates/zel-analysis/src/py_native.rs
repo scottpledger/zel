@@ -93,7 +93,7 @@ fn py_native(
                 "PyCopyWithoutCaching",
                 ActionKind::Spawn {
                     executable: "/bin/cp".to_string(),
-                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None }],
+                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None, deferred: None }],
                     shell_command: None,
                 },
             );
@@ -201,15 +201,6 @@ fn py_native(
     })
 }
 
-fn artifact_root_value(path: String, root: ArtifactRoot) -> Value {
-    let kind = match root {
-        ArtifactRoot::Bin => "bin",
-        ArtifactRoot::Genfiles | ArtifactRoot::SeparateGenfiles => "genfiles",
-        ArtifactRoot::Source => unreachable!("source is not an output root"),
-    };
-    mk_struct(vec![("path", Value::String(path)), ("_artifact_root", Value::String(kind.into()))])
-}
-
 #[cfg(test)]
 mod py_native_tests {
     use super::*;
@@ -260,7 +251,7 @@ mod py_native_tests {
             let value = call(&st, "declare_constant_metadata_file", vec![
                 Value::None,
                 Value::String("metadata.txt".into()),
-                artifact_root_value(st.bin_dir(), root),
+                file_root_value(st.bin_dir(), root),
             ]).unwrap();
             let artifact = artifact_of(&value).unwrap();
             assert_eq!(artifact.root, root);
@@ -268,7 +259,7 @@ mod py_native_tests {
             assert_eq!(artifact.root_relative_path.path_string(), "pkg/metadata.txt");
         }
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("x".into()), Value::None]).is_err());
-        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
+        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), file_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
         assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
     }
 

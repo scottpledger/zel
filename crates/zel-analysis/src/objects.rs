@@ -191,6 +191,21 @@ pub fn artifact_of(v: &Value) -> Option<Artifact> {
     }
 }
 
+pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value {
+    let kind = match root {
+        crate::ArtifactRoot::Source => "source",
+        crate::ArtifactRoot::Bin => "bin",
+        crate::ArtifactRoot::Genfiles | crate::ArtifactRoot::SeparateGenfiles => "genfiles",
+    };
+    Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+        ("path".to_string(), Value::String(path)),
+        (
+            "_artifact_root".to_string(),
+            Value::String(kind.to_string()),
+        ),
+    ]))))
+}
+
 pub fn runfiles_value(r: Runfiles) -> Value {
     let mut t = table().lock().unwrap();
     t.items.push(Obj::Runfiles(Arc::new(r)));
@@ -254,7 +269,6 @@ pub(crate) fn args_of(v: &Value) -> Option<Arc<Mutex<ArgsBuilder>>> {
 
 /// `File.<attr>` (`FileApi`).
 pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
-    use std::collections::BTreeMap;
     Ok(match attr {
         "path" => Value::String(a.exec_path.path_string().to_string()),
         "short_path" => Value::String(a.short_path()),
@@ -265,11 +279,7 @@ pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
         "is_directory" => Value::Bool(a.is_tree_artifact),
         "is_symlink" => Value::Bool(a.is_unresolved_symlink),
         "owner" => Value::Label(a.owner_label.clone()),
-        "root" => {
-            let mut m = BTreeMap::new();
-            m.insert("path".to_string(), Value::String(a.root_path()));
-            Value::Struct(Arc::new(StructValue::new(m)))
-        }
+        "root" => file_root_value(a.root_path(), a.root),
         "tree_relative_path" => {
             if let Some(rel) = table()
                 .lock()

@@ -1936,6 +1936,10 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                     p.payload.extend_from_slice(&(s as u32).to_le_bytes());
                     p.payload.extend_from_slice(&(e as u32).to_le_bytes());
                 }
+                if let Some(deferred) = &spec.deferred {
+                    p.payload
+                        .extend_from_slice(deferred.fingerprint().as_bytes());
+                }
             }
         }
         ActionAnalysisMetadata::SourceSymlinkManifestAction { spec, inputs, .. } => {
@@ -2060,11 +2064,23 @@ fn expand_tree_dir_via_fs(
     fs: &dyn FileSystem,
     execroot: &PathFragment,
     dir: &str,
+    remote: Option<&RemoteSpawnRunner>,
 ) -> Result<Vec<String>, String> {
     let dir_norm = dir.replace('\\', "/").trim_end_matches('/').to_string();
     let root = execroot.get_relative(&PathFragment::create(&dir_norm));
-    let mut files = Vec::new();
-    let mut stack: Vec<(PathFragment, String)> = vec![(root, dir_norm.clone())];
+    let remote_entries = remote
+        .map(|r| r.remote_tree_entries(&dir_norm))
+        .unwrap_or_default();
+    let mut files = std::collections::BTreeSet::new();
+    let mut stack: Vec<(PathFragment, String)> = if fs.exists(&root, true) {
+        vec![(root.clone(), dir_norm.clone())]
+    } else if remote_entries.is_empty() {
+        return Err(format!(
+            "cannot expand directory '{dir_norm}': directory does not exist"
+        ));
+    } else {
+        Vec::new()
+    };
     while let Some((abs_dir, rel_prefix)) = stack.pop() {
         let entries = fs
             .readdir(&abs_dir)
@@ -2087,12 +2103,31 @@ fn expand_tree_dir_via_fs(
             if is_dir {
                 stack.push((child_abs, child_rel));
             } else {
-                files.push(child_rel);
+                files.insert(child_rel);
             }
         }
     }
-    files.sort();
-    Ok(files)
+    for (rel, _, _) in remote_entries {
+        let path = format!("{dir_norm}/{rel}");
+        let mut ancestor = execroot.get_relative_str(&path);
+        let mut shadowed = false;
+        while let Some(parent) = ancestor.parent_directory() {
+            if parent == root {
+                break;
+            }
+            if let Ok(stat) = fs.stat(&parent, true) {
+                if !stat.is_directory {
+                    shadowed = true;
+                    break;
+                }
+            }
+            ancestor = parent;
+        }
+        if !shadowed {
+            files.insert(path);
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 pub fn execute_action_with(
@@ -2129,6 +2164,105 @@ fn execute_action_with_rewind(
     let digest = opts.digest;
     let outputs = action.outputs();
     let started = std::time::Instant::now();
+    if let ActionAnalysisMetadata::SpawnAction {
+        deferred_command_line: Some(original),
+        ..
+    } = action
+    {
+        let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+        let missing: Vec<String> = original
+            .inputs
+            .iter()
+            .filter(|input| {
+                input.is_tree_artifact
+                    && !input.is_source
+                    && !exists_in_action_fs(
+                        fs,
+                        execroot,
+                        input.exec_path.path_string(),
+                        true,
+                        remote,
+                    )
+            })
+            .map(|input| input.exec_path.path_string().to_string())
+            .collect();
+        if !missing.is_empty() {
+            for output in &outputs {
+                delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+            }
+            if let Some(primary) = outputs.first() {
+                action_cache.remove(primary.exec_path.path_string());
+            }
+            let detail = if opts.rewind_lost_inputs {
+                "attempting action rewinding"
+            } else {
+                "action rewinding is disabled"
+            };
+            return Ok(ActionExecutionOutcome {
+                cache_hit: false,
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                failure: Some(ActionFailure {
+                    messages: vec![format!(
+                        "ERROR: {}: Unexpected lost inputs ({detail}): {}",
+                        build_file_location(opts.workspace_dir.as_ref(), action.owner()),
+                        missing.join(", ")
+                    )],
+                    exit_code: 1,
+                    catastrophic: false,
+                    lost_inputs: if opts.rewind_lost_inputs {
+                        missing
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                wall_time_ms: started.elapsed().as_millis() as u64,
+                runner: None,
+                progress: String::new(),
+            });
+        }
+        let expanded = match original
+            .expand_command_line(&|dir| expand_tree_dir_via_fs(fs, execroot, dir, remote))
+        {
+            Ok(expanded) => expanded,
+            Err(message) => {
+                for output in &outputs {
+                    delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+                }
+                if let Some(primary) = outputs.first() {
+                    action_cache.remove(primary.exec_path.path_string());
+                }
+                return Ok(ActionExecutionOutcome {
+                    cache_hit: false,
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    failure: Some(ActionFailure {
+                        messages: vec![format!(
+                            "ERROR: {}: {} failed: {message}",
+                            build_file_location(opts.workspace_dir.as_ref(), action.owner()),
+                            action.mnemonic()
+                        )],
+                        exit_code: 1,
+                        catastrophic: false,
+                        lost_inputs: Vec::new(),
+                    }),
+                    wall_time_ms: started.elapsed().as_millis() as u64,
+                    runner: None,
+                    progress: String::new(),
+                });
+            }
+        };
+        let mut outcome = ActionExecutionOutcome::ok(false);
+        for lowered in expanded.lower() {
+            outcome = execute_action_with(&lowered, execroot, fs, action_cache, reporter, opts)?;
+            if outcome.failure.is_some() {
+                break;
+            }
+        }
+        return Ok(outcome);
+    }
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
     let mut parts = action_key_parts(action);
@@ -2561,6 +2695,7 @@ fn execute_action_with_rewind(
             content,
             is_executable,
             param_file_spec,
+            inputs,
             ..
         } => {
             let out_path = execroot.get_relative(&output.exec_path);
@@ -2581,7 +2716,9 @@ fn execute_action_with_rewind(
             }
             let final_bytes: Vec<u8> =
                 if let Some(spec) = param_file_spec.as_ref().filter(|s| s.has_tree_artifacts()) {
-                    match spec.render_expanded(&|dir| expand_tree_dir_via_fs(fs, execroot, dir)) {
+                    match spec.render_expanded(inputs, &|dir| {
+                        expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
+                    }) {
                         Ok(bytes) => bytes,
                         Err(msg) => {
                             return Ok(fail(
@@ -2604,7 +2741,7 @@ fn execute_action_with_rewind(
                         let had_trailing_nl = text.ends_with('\n');
                         let raw_lines: Vec<String> = text.lines().map(str::to_string).collect();
                         match zel_analysis::expand_tree_artifact_args(&raw_lines, &|dir| {
-                            expand_tree_dir_via_fs(fs, execroot, dir)
+                            expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
                         }) {
                             Ok(expanded) => {
                                 let mut joined = expanded.join("\n");
@@ -3005,6 +3142,7 @@ fn execute_action_with_rewind(
             tools,
             unused_inputs_list,
             java_compile,
+            ..
         } => {
             for so in spawn_outputs {
                 let rel = execroot.get_relative(&so.exec_path);
@@ -3036,7 +3174,7 @@ fn execute_action_with_rewind(
             // `add_all(tree_artifact)` placeholders expand to the files of the (now produced)
             // directory (`expand_directories`).
             let argv_expanded = match zel_analysis::expand_tree_artifact_args(argv, &|dir| {
-                expand_tree_dir_via_fs(fs, execroot, dir)
+                expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
             }) {
                 Ok(a) => a,
                 Err(msg) => {
@@ -4625,6 +4763,7 @@ mod tests {
             tools: vec![tool_art],
             unused_inputs_list: None,
             java_compile: None,
+            deferred_command_line: None,
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -4676,6 +4815,7 @@ mod tests {
                     args: vec!["--header".into(), placeholder],
                     format: zel_analysis::ParamFileFormat::Shell,
                     flag_groups: Vec::new(),
+                    deferred: None,
                 },
                 is_executable: false,
             },
@@ -4980,6 +5120,7 @@ mod tests {
                         tools: Vec::new(),
                         unused_inputs_list: None,
                         java_compile: None,
+                        deferred_command_line: None,
                     });
                 }
                 Ok(acts)

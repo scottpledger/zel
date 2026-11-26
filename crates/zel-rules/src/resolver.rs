@@ -2132,72 +2132,62 @@ impl TargetResolver {
     }
 
     fn is_visible(&self, spec: &Label, from: &PackageIdentifier) -> Result<bool, String> {
-        let mut visited = std::collections::HashSet::new();
-        self.is_visible_rec(spec, from, &mut visited)
+        self.is_visible_rec(spec, from)
     }
 
-    fn is_visible_rec(
-        &self,
-        spec: &Label,
-        from: &PackageIdentifier,
-        visited: &mut std::collections::HashSet<Label>,
-    ) -> Result<bool, String> {
+    fn is_visible_rec(&self, spec: &Label, from: &PackageIdentifier) -> Result<bool, String> {
         let name = spec.name();
-        let spkg = spec.package_identifier();
-        Ok(match name {
-            "public" if spec.package_name() == "visibility" => true,
-            "private" if spec.package_name() == "visibility" => false,
-            "__pkg__" => spkg == from,
-            "__subpackages__" => {
-                spkg.repository() == from.repository()
-                    && (spkg.package_fragment().path_string().is_empty()
-                        || from.package_fragment().path_string()
-                            == spkg.package_fragment().path_string()
-                        || from
-                            .package_fragment()
-                            .path_string()
-                            .starts_with(&format!("{}/", spkg.package_fragment().path_string())))
+        if spec.repository().is_main() && spec.package_name() == "visibility" {
+            match name {
+                "public" => return Ok(true),
+                "private" => return Ok(false),
+                _ => {}
             }
-            _ => {
-                if !visited.insert(spec.clone()) {
-                    return Ok(false);
-                }
-                // A package_group.
-                let pkg = self.package(spkg)?;
-                let mapping = self
-                    .loader
-                    .config()
-                    .lookup
-                    .resolver
-                    .mapping(spkg.repository());
-                match pkg.targets.get(name) {
-                    Some(Target::PackageGroup { packages, .. }) => {
-                        let mut ok = false;
-                        for p in packages {
-                            let (neg, p) = match p.strip_prefix('-') {
-                                Some(r) => (true, r),
-                                None => (false, p.as_str()),
-                            };
-                            let m = package_spec_matches(p, from, spkg.repository(), &mapping);
-                            if m {
-                                ok = !neg;
-                            }
-                        }
-                        if !ok {
-                            if let Some(incs) = pkg.group_includes.get(name) {
-                                for i in incs {
-                                    if self.is_visible_rec(i, from, visited)? {
-                                        ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    }
-                    _ => false,
-                }
-            }
+        }
+        if name == "__pkg__" || name == "__subpackages__" {
+            let package = spec.package_identifier();
+            return Ok(if name == "__pkg__" {
+                package == from
+            } else {
+                zel_packages::pkg_spec::PackageSpec::AllBeneath(package.clone())
+                    .matches_positive(from)
+            });
+        }
+        Ok(self.package_group_contents(spec)?.contains(from))
+    }
+
+    fn package_group_contents(
+        &self,
+        group: &Label,
+    ) -> Result<zel_packages::pkg_spec::PackageGroupContents, String> {
+        zel_packages::pkg_spec::resolve_package_group(group, &mut |label: &Label| {
+            let package = self.package(label.package_identifier())?;
+            let Some(Target::PackageGroup { packages, .. }) = package.targets.get(label.name())
+            else {
+                return Err(format!(
+                    "Label '{}' does not refer to a package group",
+                    label.canonical_form()
+                ));
+            };
+            let mapping = self
+                .loader
+                .config()
+                .lookup
+                .resolver
+                .mapping(label.repository());
+            let specs = packages
+                .iter()
+                .map(|raw| {
+                    zel_packages::pkg_spec::PackageSpec::parse(&mapping, label.repository(), raw)
+                        .map_err(|e| format!("package group '{}': {e}", label.canonical_form()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let includes = package
+                .group_includes
+                .get(label.name())
+                .cloned()
+                .unwrap_or_default();
+            Ok((specs, includes))
         })
     }
 }
@@ -2255,47 +2245,6 @@ pub(crate) fn validate_execution_property_groups(
         }
     }
     Ok(())
-}
-
-/// Whether `from` matches a package_group `packages` entry; unqualified specs name packages of
-/// the package_group's own repository (`group_repo`), and `@repo//...` uses `mapping`.
-fn package_spec_matches(
-    spec: &str,
-    from: &PackageIdentifier,
-    group_repo: &zel_cmdline::RepositoryName,
-    mapping: &zel_cmdline::RepositoryMapping,
-) -> bool {
-    let (repo_part, canonical, rest) = match spec.strip_prefix('@') {
-        Some(r) => {
-            let is_canon = r.starts_with('@');
-            let r = r.trim_start_matches('@');
-            match r.split_once("//") {
-                Some((repo, rest)) => (Some(repo), is_canon, rest),
-                None => (None, false, spec),
-            }
-        }
-        None => (None, false, spec.strip_prefix("//").unwrap_or(spec)),
-    };
-    if let Some(r) = repo_part {
-        let resolved = if canonical {
-            zel_cmdline::RepositoryName::create_unvalidated(r)
-        } else {
-            mapping.get(r)
-        };
-        if *from.repository() != resolved {
-            return false;
-        }
-    } else if from.repository() != group_repo {
-        return false;
-    }
-    let pkg = from.package_fragment().path_string();
-    if rest == "..." {
-        return true;
-    }
-    if let Some(prefix) = rest.strip_suffix("/...") {
-        return pkg == prefix || pkg.starts_with(&format!("{prefix}/"));
-    }
-    pkg == rest
 }
 
 impl DepResolver for TargetResolver {
@@ -2624,6 +2573,16 @@ impl DepResolver for TargetResolver {
         attr: &str,
         dep: &ConfiguredTarget,
     ) -> Result<(), String> {
+        self.check_dependency_with_private_attr_origin(consumer, attr, dep, None)
+    }
+
+    fn check_dependency_with_private_attr_origin(
+        &self,
+        consumer: &RuleInstance,
+        attr: &str,
+        dep: &ConfiguredTarget,
+        private_attr_visibility_origin: Option<&Label>,
+    ) -> Result<(), String> {
         if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
             let mut e = self.edges.lock().unwrap();
             let v = e.entry(owner).or_default();
@@ -2742,39 +2701,41 @@ impl DepResolver for TargetResolver {
                 ));
             }
         }
-        // Visibility (`target_compatible_with`, `$toolchains`, `$target_platform`, `$exec_platform`,
-        // `$genrule_setup` are exempt).
-        let skip_vis = matches!(
-            attr,
-            "target_compatible_with"
-                | "$toolchains"
-                | "$target_platform"
-                | "$exec_platform"
-                | "$genrule_setup"
-                | "[toolchain dependency: test]"
-        );
+        let is_late_bound = consumer
+            .extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.attr_or_implicit(attr))
+            .is_some_and(|a| a.late_bound.is_some());
+        // Visibility for late-bound and internal toolchain dependencies is checked elsewhere.
+        let skip_vis = is_late_bound
+            || matches!(
+                attr,
+                "$toolchains"
+                    | "$target_platform"
+                    | "$exec_platform"
+                    | "$genrule_setup"
+                    | "[toolchain dependency: test]"
+            );
         let skip_config_setting_visibility = dep.rule_class == "config_setting"
             && !self
                 .loader
                 .config()
                 .incompatible_enforce_config_setting_visibility;
+        let mut errors = Vec::new();
         if self.config.check_visibility && !skip_vis && !skip_config_setting_visibility {
             // Visibility of a private (underscore) attribute's default is checked from the
             // package of the rule's definition (--incompatible_visibility_private_attributes_at_definition),
             // with fallback to the consuming target's package.
-            let is_late_bound = consumer
-                .extra
-                .rule_class
-                .as_ref()
-                .and_then(|rc| rc.attrs.get(attr))
-                .is_some_and(|a| a.late_bound.is_some());
             let def_label = if attr.starts_with('_') && !is_late_bound {
-                consumer
-                    .extra
-                    .rule_class
-                    .as_ref()
-                    .and_then(|rc| rc.starlark.as_ref())
-                    .and_then(|sp| Label::parse_canonical(&sp.defined_in).ok())
+                private_attr_visibility_origin.cloned().or_else(|| {
+                    consumer
+                        .extra
+                        .rule_class
+                        .as_ref()
+                        .and_then(|rc| rc.starlark.as_ref())
+                        .and_then(|sp| Label::parse_canonical(&sp.defined_in).ok())
+                })
             } else {
                 None
             };
@@ -2793,14 +2754,23 @@ impl DepResolver for TargetResolver {
             };
             // `package_group` targets are always visible (their visibility is implicitly public).
             if dep.rule_class != "package_group" {
-                let mut visible = match &def_label {
-                    Some(l) => check_from(l.package_identifier())?,
-                    None => false,
-                };
-                if !visible {
-                    visible = check_from(consumer_pkg)?;
+                let mut visible = false;
+                let mut visibility_error = None;
+                if let Some(l) = &def_label {
+                    match check_from(l.package_identifier()) {
+                        Ok(v) => visible = v,
+                        Err(e) => visibility_error = Some(e),
+                    }
                 }
-                if !visible {
+                if !visible && visibility_error.is_none() {
+                    match check_from(consumer_pkg) {
+                        Ok(v) => visible = v,
+                        Err(e) => visibility_error = Some(e),
+                    }
+                }
+                if let Some(e) = visibility_error {
+                    errors.push(e);
+                } else if !visible {
                     let reported_from = def_label
                         .as_ref()
                         .map(|l| l.canonical_form())
@@ -2819,7 +2789,7 @@ impl DepResolver for TargetResolver {
                         .clone()
                         .map(|l| format!("{l}: "))
                         .unwrap_or_default();
-                    return Err(format!(
+                    errors.push(format!(
                         "{loc}in {} rule {}: {msg}",
                         consumer.rule_class,
                         consumer.label.canonical_form()
@@ -2830,7 +2800,30 @@ impl DepResolver for TargetResolver {
         // testonly (skipped when consumer is an alias since alias advertises any provider and the
         // consumer of the alias checks both the alias and the underlying target's testonly).
         let dep_is_testonly = dep.testonly || dep.actual_testonly.unwrap_or(false);
-        if dep_is_testonly && !consumer.testonly && consumer.rule_class != "alias" {
+        let output_file_testonly_enabled = if dep.actual_rule_class_name() == "generated file" {
+            self.stack_cfg
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|cfg| {
+                    cfg.native
+                        .get("incompatible_check_testonly_for_output_files")
+                })
+                .is_some_and(|setting| {
+                    matches!(
+                        &setting.value,
+                        zel_analysis::build_options::ConfigValue::Scalar(value)
+                            if value == "true"
+                    )
+                })
+        } else {
+            true
+        };
+        if dep_is_testonly
+            && output_file_testonly_enabled
+            && !consumer.testonly
+            && consumer.rule_class != "alias"
+        {
             let head = if attr.starts_with('$') {
                 let loc = consumer
                     .extra
@@ -2846,13 +2839,17 @@ impl DepResolver for TargetResolver {
             } else {
                 prefix()
             };
-            return Err(format!(
+            errors.push(format!(
                 "{head}non-test target '{}' depends on testonly {} and doesn't have testonly attribute set",
                 consumer.label.canonical_form(),
                 dep.describe_with_aliases(false)
             ));
         }
-        Ok(())
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 
@@ -2892,6 +2889,38 @@ pub(crate) fn source_file_target_with_layout(
     groups.insert("default".to_string(), vec![art]);
     ct.output_groups = zel_analysis::OutputGroupInfo { groups };
     ct
+}
+
+#[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use zel_cmdline::RepositoryName;
+    use zel_packages::{LoaderConfig, SimpleRepoResolver};
+    use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
+
+    #[test]
+    fn subpackage_visibility_label_keeps_unresolved_repository_identity() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let loader = PackageLoader::new(LoaderConfig::new(
+            fs,
+            Arc::new(SimpleRepoResolver::new(root)),
+        ));
+        let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+
+        let owner = RepositoryName::create_unvalidated("protobuf+");
+        let repository = RepositoryName::create_non_visible("io_kythe", &owner);
+        let group =
+            PackageIdentifier::create(repository.clone(), PathFragment::create("kythe/cxx/tools"))
+                .unwrap();
+        let subpackages = Label::create(group.clone(), "__subpackages__").unwrap();
+        let descendant =
+            PackageIdentifier::create(repository, PathFragment::create("kythe/cxx/tools/compiler"))
+                .unwrap();
+
+        assert!(resolver.is_visible(&subpackages, &descendant).unwrap());
+    }
 }
 
 #[cfg(test)]

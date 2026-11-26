@@ -566,6 +566,106 @@ filegroup(name = "bad", srcs = [], target_compatible_with = [":cv"])
 }
 
 #[test]
+fn target_compatible_with_select_constraint_value_and_alias() {
+    let w = Ws::new("tcw-select-cv");
+    w.write(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":linux"],
+    }),
+)
+alias(name = "native_alias", actual = ":native")
+filegroup(name = "plain", srcs = [])
+alias(
+    name = "select_alias",
+    actual = ":plain",
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":linux"],
+    }),
+)
+"#,
+    );
+
+    for target in ["//:native", "//:native_alias", "//:select_alias"] {
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", target]);
+        assert_eq!(code, 0, "{target}: {err}");
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:windows_platform", target]);
+        assert_ne!(code, 0, "{target}: {err}");
+        assert!(err.contains("incompatible"), "{target}: {err}");
+    }
+}
+
+#[test]
+fn target_compatible_with_uses_transitioned_target_platform() {
+    let w = Ws::new("tcw-transitioned-platform");
+    w.write(
+        "defs.bzl",
+        r#"
+def _to_windows_impl(settings, attr):
+    return {"//command_line_option:platforms": ["//:windows_platform"]}
+
+_to_windows = transition(
+    implementation = _to_windows_impl,
+    inputs = [],
+    outputs = ["//command_line_option:platforms"],
+)
+
+def _wrap_impl(ctx):
+    return [DefaultInfo(files = depset(ctx.files.dep))]
+
+wrap = rule(
+    implementation = _wrap_impl,
+    attrs = {"dep": attr.label(cfg = _to_windows)},
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "wrap")
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":linux"],
+    }),
+)
+alias(
+    name = "native_alias",
+    actual = ":native",
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":linux"],
+    }),
+)
+wrap(name = "wrapped", dep = ":native_alias")
+"#,
+    );
+
+    let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", "//:wrapped"]);
+    assert_eq!(code, 0, "{err}");
+}
+
+#[test]
 fn starlark_flag_alias_chain_and_compile_one_dependency() {
     let w = Ws::new("star-alias");
     w.write(
@@ -1515,7 +1615,33 @@ tree_flag_rule = rule(implementation = _impl)
     let cache = CompactPersistentActionCache::new();
     let reporter = Reporter::new();
     let opts = ExecOptions::default();
-    for act in &ct.actions {
+    let spawn = ct
+        .typed_actions
+        .iter()
+        .find(|a| {
+            a.outputs
+                .iter()
+                .any(|o| o.exec_path.path_string().ends_with("/result.out"))
+        })
+        .expect("spawn action for result.out");
+    let expanded = spawn
+        .expand_command_line(&|dir| {
+            let root = execroot.get_relative(&PathFragment::create(dir));
+            let mut entries: Vec<String> = exec_fs
+                .readdir(&root)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            entries.sort();
+            Ok(entries
+                .into_iter()
+                .map(|name| format!("{dir}/{name}"))
+                .collect())
+        })
+        .unwrap();
+    let lowered = expanded.lower();
+    for act in &lowered {
         if act.mnemonic() == "FileWrite" {
             let res =
                 execute_action_with(act, &execroot, &exec_fs, &cache, &reporter, &opts).unwrap();
@@ -1545,8 +1671,7 @@ tree_flag_rule = rule(implementation = _impl)
         )
     );
 
-    let spawn_meta = ct
-        .actions
+    let spawn_meta = lowered
         .iter()
         .find(|a| {
             a.outputs()
@@ -1557,23 +1682,8 @@ tree_flag_rule = rule(implementation = _impl)
     let zel_analysis::ActionAnalysisMetadata::SpawnAction { ref argv, .. } = *spawn_meta else {
         panic!("expected SpawnAction");
     };
-    let expanded_argv = zel_analysis::expand_tree_artifact_args(argv, &|dir| {
-        let root = execroot.get_relative(&PathFragment::create(dir));
-        let mut entries: Vec<String> = exec_fs
-            .readdir(&root)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
-        entries.sort();
-        Ok(entries
-            .into_iter()
-            .map(|name| format!("{dir}/{name}"))
-            .collect())
-    })
-    .unwrap();
     assert_eq!(
-        &expanded_argv[1..],
+        &argv[1..],
         &[
             format!("@{}", params_rel.path_string()),
             "static_pos".to_string(),

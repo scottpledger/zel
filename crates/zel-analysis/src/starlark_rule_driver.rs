@@ -137,7 +137,12 @@ fn attr_to_value_in(
     let cfg = _cfg;
     let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
         let mut ct = inputs.resolver.configured_target(l, dep_cfg)?;
-        inputs.resolver.check_dependency(rule, &attr.name, &ct)?;
+        inputs.resolver.check_dependency_with_private_attr_origin(
+            rule,
+            &attr.name,
+            &ct,
+            inputs.private_attr_visibility_origin.as_ref(),
+        )?;
         // Aspects declared on the attribute (`attr.label(aspects = [...])`), then the aspect
         // currently propagating along this attribute (`attr_aspects`).
         for asp in &attr.aspects {

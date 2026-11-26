@@ -719,6 +719,309 @@ fn visibility_and_testonly_enforced() {
 }
 
 #[test]
+fn package_group_visibility_uses_parsed_specs_and_transitive_includes() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+package_group(name = "public_group", packages = ["public"])
+package_group(name = "private_group", packages = ["private"])
+package_group(name = "pkg_group", packages = ["//client:__pkg__"])
+package_group(name = "subpackages_group", packages = ["//tree:__subpackages__"])
+package_group(name = "ordered_group", packages = ["-//secret/...", "//..."])
+package_group(name = "deny_secret", packages = ["-//secret/..."])
+package_group(name = "nested_deny", includes = [":deny_secret"])
+package_group(name = "included_group", packages = ["//..."], includes = [":nested_deny"])
+"#,
+        ),
+        (
+            "target/BUILD",
+            r#"
+filegroup(name = "public_dep", srcs = [], visibility = ["//:public_group"])
+filegroup(name = "private_dep", srcs = [], visibility = ["//:private_group"])
+filegroup(name = "pkg_dep", srcs = [], visibility = ["//:pkg_group"])
+filegroup(name = "subpackages_dep", srcs = [], visibility = ["//:subpackages_group"])
+filegroup(name = "ordered_dep", srcs = [], visibility = ["//:ordered_group"])
+filegroup(name = "included_dep", srcs = [], visibility = ["//:included_group"])
+"#,
+        ),
+        (
+            "client/BUILD",
+            r#"
+filegroup(name = "public_ok", srcs = ["//target:public_dep"])
+filegroup(name = "pkg_ok", srcs = ["//target:pkg_dep"])
+"#,
+        ),
+        (
+            "client/sub/BUILD",
+            "filegroup(name = \"pkg_bad\", srcs = [\"//target:pkg_dep\"])\n",
+        ),
+        (
+            "tree/sub/BUILD",
+            "filegroup(name = \"subpackages_ok\", srcs = [\"//target:subpackages_dep\"])\n",
+        ),
+        (
+            "secret/BUILD",
+            r#"
+filegroup(name = "private_bad", srcs = ["//target:private_dep"])
+filegroup(name = "ordered_bad", srcs = ["//target:ordered_dep"])
+filegroup(name = "included_bad", srcs = ["//target:included_dep"])
+"#,
+        ),
+        (
+            "friend/BUILD",
+            r#"
+filegroup(name = "ordered_ok", srcs = ["//target:ordered_dep"])
+filegroup(name = "included_ok", srcs = ["//target:included_dep"])
+"#,
+        ),
+    ]);
+
+    for label in [
+        "//client:public_ok",
+        "//client:pkg_ok",
+        "//tree/sub:subpackages_ok",
+        "//friend:ordered_ok",
+        "//friend:included_ok",
+    ] {
+        ws.analyze(label).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+    for label in [
+        "//client/sub:pkg_bad",
+        "//secret:private_bad",
+        "//secret:ordered_bad",
+        "//secret:included_bad",
+    ] {
+        let err = ws.analyze(label).unwrap_err();
+        assert!(err.contains("Visibility error"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn visibility_rejects_labels_that_are_not_package_groups() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = \"not_group\", srcs = [])\n"),
+        (
+            "target/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//:not_group\"])\n",
+        ),
+        (
+            "client/BUILD",
+            "filegroup(name = \"consumer\", srcs = [\"//target:dep\"])\n",
+        ),
+    ]);
+    let err = ws.analyze("//client:consumer").unwrap_err();
+    assert!(
+        err.contains("Label '//:not_group' does not refer to a package group"),
+        "{err}"
+    );
+}
+
+#[test]
+fn aspect_private_attribute_visibility_uses_aspect_definition_package() {
+    let ws = Ws::new(&[
+        (
+            "base/defs.bzl",
+            r#"
+def _rule_impl(ctx):
+    return []
+
+base_rule = rule(implementation = _rule_impl)
+"#,
+        ),
+        (
+            "base/BUILD",
+            "load(\":defs.bzl\", \"base_rule\")\nbase_rule(name = \"subject\")\n",
+        ),
+        (
+            "aspect/defs.bzl",
+            r#"
+def _aspect_impl(target, ctx):
+    return []
+
+aspect_with_private_dep = aspect(
+    implementation = _aspect_impl,
+    attrs = {"_dep": attr.label(default = "//secret:dep")},
+)
+"#,
+        ),
+        ("aspect/BUILD", ""),
+        (
+            "secret/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//aspect:__pkg__\"])\n",
+        ),
+    ]);
+    let (resolver, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let aspect = resolver
+        .loader()
+        .load_bzl_export(
+            &Label::parse_canonical("//aspect:defs.bzl").unwrap(),
+            "aspect_with_private_dep",
+        )
+        .unwrap();
+    resolver
+        .analyze_with_aspects(
+            &Label::parse_canonical("//base:subject").unwrap(),
+            &cfg,
+            &[aspect],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn required_base_aspect_private_attribute_uses_aspect_definition_package() {
+    let ws = Ws::new(&[
+        (
+            "rule/defs.bzl",
+            "def _impl(ctx):\n    return []\n\nbase_rule = rule(implementation = _impl)\n",
+        ),
+        (
+            "rule/BUILD",
+            "load(\":defs.bzl\", \"base_rule\")\nbase_rule(name = \"subject\")\n",
+        ),
+        (
+            "aspect/defs.bzl",
+            r#"
+def _base_impl(target, ctx):
+    return []
+
+base_aspect = aspect(
+    implementation = _base_impl,
+    attrs = {"_dep": attr.label(default = "//secret:dep")},
+)
+
+def _outer_impl(target, ctx):
+    return []
+
+outer_aspect = aspect(implementation = _outer_impl, requires = [base_aspect])
+"#,
+        ),
+        ("aspect/BUILD", ""),
+        (
+            "secret/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//aspect:__pkg__\"])\n",
+        ),
+    ]);
+    let (resolver, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let aspect = resolver
+        .loader()
+        .load_bzl_export(
+            &Label::parse_canonical("//aspect:defs.bzl").unwrap(),
+            "outer_aspect",
+        )
+        .unwrap();
+    resolver
+        .analyze_with_aspects(
+            &Label::parse_canonical("//rule:subject").unwrap(),
+            &cfg,
+            &[aspect],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn target_compatible_with_checks_visibility_and_late_bound_attrs_are_exempt() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "defs.bzl",
+            "def _impl(ctx):\n    return []\n\ncustom = rule(implementation = _impl)\n",
+        ),
+        ("secret/BUILD", "constraint_setting(name = \"setting\")\nconstraint_value(name = \"private_value\", constraint_setting = \":setting\")\n"),
+        (
+            "client/BUILD",
+            "load(\"//:defs.bzl\", \"custom\")\ncustom(name = \"bad\", target_compatible_with = [\"//secret:private_value\"])\nfilegroup(name = \"consumer\", srcs = [])\n",
+        ),
+    ]);
+
+    let incompatible_err = ws.analyze("//client:bad").unwrap_err();
+    assert!(
+        incompatible_err.contains("Visibility error"),
+        "{incompatible_err}"
+    );
+
+    let resolver = ws.resolver();
+    let package = resolver
+        .loader()
+        .load_package(&zel_cmdline::PackageIdentifier::create_in_main_repo("client").unwrap())
+        .unwrap();
+    let Some(Target::Rule(mut consumer)) = package.targets.get("consumer").cloned() else {
+        panic!("expected consumer rule");
+    };
+    let mut rule_class = (**consumer.extra.rule_class.as_ref().unwrap()).clone();
+    let mut late_bound =
+        zel_packages::attr::Attribute::new("_late", zel_packages::attr::AttrType::Label);
+    late_bound.late_bound = Some(("CoreOptions".into(), "late_bound_option".into()));
+    rule_class.attrs.insert("_late".into(), late_bound);
+    consumer.extra.rule_class = Some(Arc::new(rule_class));
+    let mut dep = ConfiguredTarget::new(
+        Label::parse_canonical("//secret:dep").unwrap(),
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        "filegroup".into(),
+    );
+    dep.visibility = vec![Label::parse_canonical("//visibility:private").unwrap()];
+    zel_analysis::starlark_rule::DepResolver::check_dependency(
+        resolver.as_ref(),
+        &consumer,
+        "_late",
+        &dep,
+    )
+    .unwrap();
+}
+
+#[test]
+fn output_file_testonly_is_flagged_and_visibility_and_testonly_both_report() {
+    let ws = Ws::new(&[
+        (
+            "target/BUILD",
+            "genrule(name = \"test_gen\", srcs = [], outs = [\"out.txt\"], cmd = \"touch $@\", testonly = True)\n",
+        ),
+        (
+            "client/BUILD",
+            "filegroup(name = \"consumer\", srcs = [\"//target:out.txt\"])\n",
+        ),
+    ]);
+    let (resolver, default_cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let default_err = resolver
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &default_cfg,
+        )
+        .unwrap_err();
+    assert!(default_err.contains("Visibility error"), "{default_err}");
+    assert!(!default_err.contains("testonly"), "{default_err}");
+
+    let mut enabled_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    enabled_cfg.native.insert(
+        "incompatible_check_testonly_for_output_files".into(),
+        zel_analysis::NativeSetting {
+            raw: "true".into(),
+            value: zel_analysis::build_options::ConfigValue::Scalar("true".into()),
+        },
+    );
+    let (resolver, enabled_cfg) = ws.resolver_with(enabled_cfg, AnalysisConfig::new());
+    let enabled_err = resolver
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &enabled_cfg,
+        )
+        .unwrap_err();
+    assert!(enabled_err.contains("Visibility error"), "{enabled_err}");
+    assert!(enabled_err.contains("testonly"), "{enabled_err}");
+}
+
+#[test]
 fn language_rules_are_not_native() {
     let ws = Ws::new(&[
         ("BUILD", "cc_library(name = \"l\", srcs = [\"a.cc\"])\n"),
@@ -1262,7 +1565,10 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         ("e/c.h", ""),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (argv, params) = ct.typed_actions[0].command_line();
+    let expanded = ct.typed_actions[0]
+        .expand_command_line(&|dir| Err(format!("unexpected tree: {dir}")))
+        .unwrap();
+    let (argv, params) = expanded.command_line();
     assert_eq!(
         argv,
         vec![
@@ -1275,11 +1581,12 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         String::from_utf8(params[0].1.clone()).unwrap(),
         "-Id\n-Ie\n--out\nbazel-out/k8-fastbuild/bin/o\n"
     );
-    // The lowered flat model writes the param file first and feeds it to the spawn.
-    assert_eq!(ct.actions.len(), 2);
-    assert_eq!(ct.actions[0].mnemonic(), "FileWrite");
-    assert_eq!(ct.actions[1].mnemonic(), "Tool");
-    assert!(ct.actions[1]
+    // Runtime lowering writes the param file first and feeds it to the spawn.
+    let lowered = expanded.lower();
+    assert_eq!(lowered.len(), 2);
+    assert_eq!(lowered[0].mnemonic(), "FileWrite");
+    assert_eq!(lowered[1].mnemonic(), "Tool");
+    assert!(lowered[1]
         .inputs()
         .iter()
         .any(|i| i.exec_path.to_string().ends_with("o-0.params")));
@@ -2152,7 +2459,7 @@ undeclared = rule(implementation = _bad)
 }
 
 #[test]
-fn tree_artifact_args_use_expansion_markers() {
+fn tree_artifact_args_expand_at_execution() {
     let ws = Ws::new(&[
         (
             "defs.bzl",
@@ -2172,16 +2479,15 @@ r = rule(implementation = _impl)
         ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n"),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (_, argv, _, _) = spawn_of(&ct, 1);
-    let marker = &argv[4];
-    assert!(marker.starts_with(zel_analysis::TREE_MARKER), "{argv:?}");
-    let expanded = zel_analysis::expand_tree_artifact_args(&argv, &|d| {
-        assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
-        Ok(vec![format!("{d}/a"), format!("{d}/b")])
-    })
-    .unwrap();
+    let expanded = ct.typed_actions[1]
+        .expand_command_line(&|d| {
+            assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
+            Ok(vec![format!("{d}/a"), format!("{d}/b")])
+        })
+        .unwrap();
+    let (argv, _) = expanded.command_line();
     assert_eq!(
-        &expanded[4..],
+        &argv[4..],
         &[
             "--in=bazel-out/k8-fastbuild/bin/d/a".to_string(),
             "--in=bazel-out/k8-fastbuild/bin/d/b".to_string(),
@@ -4454,12 +4760,12 @@ load(":defs.bzl", "check_group")
 
 package_group(
     name = "inc",
-    packages = ["//extra"],
+    packages = ["//extra", "-//allowed/secret/..."],
 )
 
 package_group(
     name = "grp",
-    packages = ["//allowed/...", "-//allowed/secret/..."],
+    packages = ["//allowed/..."],
     includes = [":inc"],
 )
 

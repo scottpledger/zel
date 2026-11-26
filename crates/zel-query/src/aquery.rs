@@ -364,6 +364,7 @@ fn executable_actions(
             ActionKind::Spawn {
                 executable: format!("{tools_prefix}/tools/test/test-setup.sh"),
                 arguments: vec![zel_analysis::CommandLineArgs {
+                    deferred: None,
                     args: vec![short.clone()],
                     param_file: None,
                 }],
