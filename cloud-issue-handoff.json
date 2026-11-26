@@ -61,8 +61,8 @@
     ],
     "completed_note": "These eleven issues were verified CLOSED without in progress. Their local worktrees remain retained; do not restart them. Issues #82 and #86 were verified CLOSED on 2026-11-25; PR #185 is MERGED, PR #176 is MERGED as current main. Do not restart them.",
     "canceled_duplicates": "Three delayed native issue-open planners for #56/#61 were canceled. Do not restart or archive their saved work.",
-    "current_progress_commit": "2df8df3029ce42a9f1823de2c37f9d9eac7a552d",
-    "current_progress_note": "cloud-issue-progress.json at the referenced commit is authoritative. It records refreshed heads/checks for all 32 open PRs, 18 unknown issue_labeled task events, 18 failed launch runs across nine released issues (#131–#137, #139, #140), draft PRs #207/#208 for incomplete owned issues #159/#146, and current blockers. Live main remains a3f3cf65e1d5125d78bac29c7241f411a4e1e919. No open PR has all six required checks SUCCESS.",
+    "current_progress_commit": "d3c2182567c014e36a9ff962929f84df814a9acb",
+    "current_progress_note": "See cloud-issue-progress.json ci_investigation_2026_11_26 for current PR heads and check results. No PR has all six required checks SUCCESS; 31/32 have an Ubuntu failure, with disk exhaustion in four sampled recent jobs. Some older failures show billing/spending-lock annotations, but current billing health is unverified. Historical ownership snapshots and other head/check references may be stale; refresh before acting.",
     "issue_140_note": "Issue #140 is unclaimed: prior task d22be8ea completed blocked before edits due unrelated BCR JSON modifications; retry e1a25146 also failed before edits. In-progress label removed. Preserve prior checkout/files; do not relaunch until the cloud Automation/billing failure is resolved.",
     "failed_cloud_launches": {
       "issues": [
