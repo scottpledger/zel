@@ -332,7 +332,7 @@ fn attr_to_value_in(
             deps: vec![],
             split: None,
         },
-        AttrValue::Select(_) => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
+        AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
 }
 
@@ -416,11 +416,8 @@ fn convert_rule_attrs(
         } else {
             rule.extra.attr_values.get(name).cloned()
         };
-        let av = match explicit {
-            Some(v) => v,
-            None => match &attr.late_bound {
-                // `default = configuration_field(fragment, name)`: the label stored in the
-                // configuration option `name` (e.g. `--crosstool_top`), if any.
+        let default_value = || -> Result<AttrValue, String> {
+            Ok(match &attr.late_bound {
                 Some((frag, opt)) => {
                     let l = crate::fragments::late_bound_label(frag, opt, cfg);
                     match attr.ty {
@@ -455,17 +452,24 @@ fn convert_rule_attrs(
                         }
                         result.ok_or_else(|| wrap(format!("no precomputed default for attribute '{name}'")))?
                     }
-                    Some(f) => computed_default_value(
-                        f,
-                        name,
-                        rule,
-                    )
-                    .map_err(wrap)?,
+                    Some(f) => computed_default_value(f, name, rule).map_err(wrap)?,
                     None => attr.default_value(),
                 },
-            },
+            })
         };
-        let av = crate::select::resolve_select(&av, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
+        let av = if let Some(v) = explicit {
+            let resolved = crate::select::resolve_select_unset(&v, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
+            if matches!(resolved, AttrValue::Unset) {
+                if attr.mandatory {
+                    return Err(wrap(format!("missing value for mandatory attribute '{name}' in '{}' rule", rule.rule_class)));
+                }
+                crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
+            } else {
+                resolved
+            }
+        } else {
+            crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
+        };
         if attr.non_empty {
             let is_empty = match &av {
                 AttrValue::LabelList(l) | AttrValue::OutputList(l) => l.is_empty(),
@@ -673,7 +677,7 @@ pub fn build_transition_attr_struct(
                     .map(|(a, b)| (Value::String(a.clone()), Value::Label(b.clone())))
                     .collect(),
             ),
-            A::Select(_) => continue,
+            A::Select(_) | A::Unset => continue,
         };
         let skyname = k
             .strip_prefix('$')

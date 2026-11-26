@@ -59,10 +59,12 @@ fn split_settings(
         BTreeSet::new(),
     );
     for s in items {
-        if s.starts_with("values:") {
+        if let Some(define) = s.strip_prefix("values:define=") {
+            defs.insert(define);
+        } else if let Some(define) = s.strip_prefix("define:") {
+            defs.insert(define);
+        } else if s.starts_with("values:") {
             vals.insert(s.as_str());
-        } else if s.starts_with("define:") {
-            defs.insert(s.as_str());
         } else if s.starts_with("flag:") {
             flags.insert(s.as_str());
         } else if s.starts_with("constraint:") {
@@ -90,6 +92,11 @@ fn is_default(l: &Label) -> bool {
 fn concat(a: AttrValue, b: AttrValue, attr: &str) -> Result<AttrValue, String> {
     use AttrValue::*;
     Ok(match (a, b) {
+        (Int(x), Int(y)) => Int(i64::from((x as i32).wrapping_add(y as i32))),
+        (IntList(mut x), IntList(y)) => {
+            x.extend(y);
+            IntList(x)
+        }
         (StrList(mut x), StrList(y)) => {
             x.extend(y);
             StrList(x)
@@ -104,28 +111,32 @@ fn concat(a: AttrValue, b: AttrValue, attr: &str) -> Result<AttrValue, String> {
         }
         (Str(x), Str(y)) => Str(x + &y),
         (StrDict(mut x), StrDict(y)) => {
-            for (k, v) in y {
-                if x.insert(k.clone(), v).is_some() {
-                    return Err(format!(
-                        "Duplicate key '{k}' when concatenating dicts in attribute '{attr}'"
-                    ));
-                }
-            }
+            x.extend(y);
             StrDict(x)
         }
         (StrListDict(mut x), StrListDict(y)) => {
-            for (k, v) in y {
-                if x.insert(k.clone(), v).is_some() {
-                    return Err(format!(
-                        "Duplicate key '{k}' when concatenating dicts in attribute '{attr}'"
-                    ));
-                }
-            }
+            x.extend(y);
             StrListDict(x)
         }
         (LabelKeyedStrDict(mut x), LabelKeyedStrDict(y)) => {
-            x.extend(y);
+            for (k, v) in y {
+                if let Some(slot) = x.iter_mut().find(|(key, _)| key == &k) {
+                    slot.1 = v;
+                } else {
+                    x.push((k, v));
+                }
+            }
             LabelKeyedStrDict(x)
+        }
+        (StrKeyedLabelDict(mut x), StrKeyedLabelDict(y)) => {
+            for (k, v) in y {
+                if let Some(slot) = x.iter_mut().find(|(key, _)| key == &k) {
+                    slot.1 = v;
+                } else {
+                    x.push((k, v));
+                }
+            }
+            StrKeyedLabelDict(x)
         }
         (LabelListDict(mut x), LabelListDict(y)) => {
             for (k, v) in y {
@@ -153,26 +164,140 @@ pub fn resolve_select(
     cfg: &BuildConfigurationKey,
     resolver: &dyn DepResolver,
 ) -> Result<AttrValue, String> {
+    let value = resolve_select_unset(av, attr, rule, cfg, resolver)?;
+    if matches!(value, AttrValue::Unset) {
+        let definition = rule
+            .extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.attr(attr))
+            .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+        if definition.mandatory {
+            return Err(format!(
+                "missing value for mandatory attribute '{attr}' in '{}' rule",
+                rule.rule_class
+            ));
+        }
+        return resolve_default_value(&definition.default_value(), attr, rule, cfg, resolver);
+    }
+    Ok(value)
+}
+
+/// Resolve selectors while retaining an explicitly unset result for default evaluation.
+pub fn resolve_select_unset(
+    av: &AttrValue,
+    attr: &str,
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+) -> Result<AttrValue, String> {
+    resolve_select_unset_inner(av, attr, rule, cfg, resolver, None)
+}
+
+/// Resolve an attribute default, using the type default for unset branches within it.
+pub fn resolve_default_value(
+    av: &AttrValue,
+    attr: &str,
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+) -> Result<AttrValue, String> {
+    if !matches!(av, AttrValue::Select(_) | AttrValue::Unset) {
+        return Ok(av.clone());
+    }
+    let definition = rule
+        .extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.attr(attr))
+        .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+    let type_default = zel_packages::attr::Attribute::new(attr, definition.ty).default_value();
+    let resolved = resolve_select_unset_inner(av, attr, rule, cfg, resolver, Some(&type_default))?;
+    Ok(if matches!(resolved, AttrValue::Unset) {
+        type_default
+    } else {
+        resolved
+    })
+}
+
+fn resolve_select_unset_inner(
+    av: &AttrValue,
+    attr: &str,
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+    default_override: Option<&AttrValue>,
+) -> Result<AttrValue, String> {
     let AttrValue::Select(parts) = av else {
         return Ok(av.clone());
     };
     let mut acc: Option<AttrValue> = None;
     for part in parts {
         let v = match part {
-            SelectPart::Plain(v) => resolve_select(v, attr, rule, cfg, resolver)?,
+            SelectPart::Plain(v) => {
+                resolve_select_unset_inner(v, attr, rule, cfg, resolver, default_override)?
+            }
             SelectPart::Select {
                 entries,
                 no_match_error,
-            } => resolve_selector(entries, no_match_error, attr, rule, cfg, resolver)?,
+            } => resolve_selector(
+                entries,
+                no_match_error,
+                attr,
+                rule,
+                cfg,
+                resolver,
+                default_override,
+            )?,
         };
         acc = Some(match acc {
             None => v,
-            Some(a) => concat(a, v, attr)?,
+            Some(a) => {
+                if matches!(a, AttrValue::Unset) || matches!(v, AttrValue::Unset) {
+                    let definition = rule
+                        .extra
+                        .rule_class
+                        .as_ref()
+                        .and_then(|rc| rc.attr(attr))
+                        .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+                    if definition.mandatory {
+                        return Err(format!(
+                            "missing value for mandatory attribute '{attr}' in '{}' rule",
+                            rule.rule_class
+                        ));
+                    }
+                    let default = if let Some(default) = default_override {
+                        default.clone()
+                    } else {
+                        resolve_default_value(
+                            &definition.default_value(),
+                            attr,
+                            rule,
+                            cfg,
+                            resolver,
+                        )?
+                    };
+                    let a = if matches!(a, AttrValue::Unset) {
+                        default.clone()
+                    } else {
+                        a
+                    };
+                    let v = if matches!(v, AttrValue::Unset) {
+                        default
+                    } else {
+                        v
+                    };
+                    concat(a, v, attr)?
+                } else {
+                    concat(a, v, attr)?
+                }
+            }
         });
     }
     acc.ok_or_else(|| format!("empty select in attribute '{attr}'"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_selector(
     entries: &[(Label, AttrValue)],
     no_match_error: &str,
@@ -180,6 +305,7 @@ fn resolve_selector(
     rule: &RuleInstance,
     cfg: &BuildConfigurationKey,
     resolver: &dyn DepResolver,
+    default_override: Option<&AttrValue>,
 ) -> Result<AttrValue, String> {
     let label = &rule.label;
     let mut matching: Vec<(Label, AttrValue, Vec<String>)> = Vec::new();
@@ -307,10 +433,19 @@ fn resolve_selector(
         ));
     }
     if let Some((_, v, _)) = matching.into_iter().next() {
-        return resolve_select(&v, attr, rule, cfg, resolver);
+        return resolve_select_unset_inner(&v, attr, rule, cfg, resolver, default_override);
     }
     if let Some(d) = default {
-        return resolve_select(d, attr, rule, cfg, resolver);
+        return resolve_select_unset_inner(d, attr, rule, cfg, resolver, default_override);
+    }
+    if cfg.bool_option("experimental_debug_selects_always_succeed", false) {
+        let definition = rule
+            .extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.attr(attr))
+            .ok_or_else(|| format!("missing definition for attribute '{attr}'"))?;
+        return Ok(zel_packages::attr::Attribute::new(attr, definition.ty).default_value());
     }
     let mut error = format!(
         "configurable attribute \"{attr}\" in {} doesn't match this configuration",
@@ -335,3 +470,60 @@ fn resolve_selector(
 
 #[allow(dead_code)]
 fn _unused(_: BTreeMap<String, String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn define_refinement_is_canonical() {
+        let one = vec!["values:define=a=b".to_string()];
+        let equivalent = vec!["define:a=b".to_string()];
+        let refined = vec!["define:a=b".to_string(), "define:c=d".to_string()];
+        assert!(!refines(&one, &equivalent));
+        assert!(!refines(&equivalent, &one));
+        assert!(refines(&refined, &one));
+    }
+
+    #[test]
+    fn concatenates_typed_values_with_overwrite() {
+        use AttrValue::*;
+        assert_eq!(
+            concat(Int(i32::MAX.into()), Int(1), "x").unwrap(),
+            Int(i32::MIN.into())
+        );
+        assert_eq!(
+            concat(IntList(vec![1]), IntList(vec![2]), "x").unwrap(),
+            IntList(vec![1, 2])
+        );
+        assert_eq!(
+            concat(
+                StrDict(BTreeMap::from([("a".into(), "1".into())])),
+                StrDict(BTreeMap::from([("a".into(), "2".into())])),
+                "x"
+            )
+            .unwrap(),
+            StrDict(BTreeMap::from([("a".into(), "2".into())]))
+        );
+        let a = zel_cmdline::Label::parse_canonical("//:a").unwrap();
+        let b = zel_cmdline::Label::parse_canonical("//:b").unwrap();
+        assert_eq!(
+            concat(
+                StrKeyedLabelDict(vec![("k".into(), a.clone())]),
+                StrKeyedLabelDict(vec![("k".into(), b.clone())]),
+                "x"
+            )
+            .unwrap(),
+            StrKeyedLabelDict(vec![("k".into(), b)])
+        );
+        assert_eq!(
+            concat(
+                LabelKeyedStrDict(vec![(a.clone(), "old".into())]),
+                LabelKeyedStrDict(vec![(a.clone(), "new".into())]),
+                "x"
+            )
+            .unwrap(),
+            LabelKeyedStrDict(vec![(a, "new".into())])
+        );
+    }
+}

@@ -2828,12 +2828,55 @@ impl EvalContext {
         }
         match func_name {
             "select" => {
+                if eval_pos.len() > 2 {
+                    return Err(StarlarkError(format!(
+                        "{loc}: select() accepts at most 2 positional arguments"
+                    )));
+                }
+                for k in eval_kw.keys() {
+                    if k != "no_match_error" {
+                        return Err(StarlarkError(format!(
+                            "{loc}: select() got unexpected keyword argument '{k}'"
+                        )));
+                    }
+                }
+                if eval_pos.len() > 1 && eval_kw.contains_key("no_match_error") {
+                    return Err(StarlarkError(format!(
+                        "{loc}: select() got multiple values for an argument"
+                    )));
+                }
+                let no_match_error = match eval_pos.get(1).or_else(|| eval_kw.get("no_match_error"))
+                {
+                    None => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: select() no_match_error must be a string, got {}",
+                            v.type_name()
+                        )))
+                    }
+                };
                 let entries = match eval_pos.first() {
                     Some(Value::Dict(d)) => {
                         let guard = d.lock().unwrap();
+                        if guard.entries.is_empty() {
+                            return Err(StarlarkError(format!(
+                                "{loc}: select({{}}) with an empty dictionary can never resolve"
+                            )));
+                        }
                         let mut list = Vec::new();
                         for (k, v) in &guard.entries {
-                            list.push((k.to_string(), v.clone()));
+                            let key = match k {
+                                Value::String(s) => s.clone(),
+                                Value::Label(l) => l.canonical_form(),
+                                _ => {
+                                    return Err(StarlarkError(format!(
+                                        "{loc}: select() keys must be strings or Labels, got {}",
+                                        k.type_name()
+                                    )))
+                                }
+                            };
+                            list.push((key, v.clone()));
                         }
                         list
                     }
@@ -2843,7 +2886,10 @@ impl EvalContext {
                         )));
                     }
                 };
-                return Ok(Ok(Value::SelectorList(SelectorList::from_select(entries))));
+                return Ok(Ok(Value::SelectorList(SelectorList::from_select(
+                    entries,
+                    no_match_error,
+                ))));
             }
             "depset" => {
                 if eval_pos.len() > 2 {
@@ -4853,6 +4899,37 @@ fn slice_sequence_i64<T: Clone>(
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn select_arguments_and_equality() {
+        let mut ctx = EvalContext::default();
+        ctx.eval_str(
+            r#"
+a = select({":a": 1, ":b": 2}, no_match_error = "custom")
+b = select({":b": 2, ":a": 1}, "custom")
+same = a == b
+different = a == select({":a": 1, ":b": 2}, "other")
+text = str(a)
+"#,
+        )
+        .unwrap();
+        assert_eq!(ctx.globals.get("same"), Some(&Value::Bool(true)));
+        assert_eq!(ctx.globals.get("different"), Some(&Value::Bool(false)));
+        assert_eq!(
+            ctx.globals.get("text"),
+            Some(&Value::String("select({\":a\": 1, \":b\": 2})".into()))
+        );
+        for source in [
+            "x = select({})",
+            "x = select({1: 'x'})",
+            "x = select({':a': 'x'}, unknown = 'x')",
+            "x = select({':a': 'x'}, 3)",
+            "x = select({':a': 'x'}, 'a', 'b')",
+            "x = select(x = {':a': 'x'})",
+        ] {
+            assert!(EvalContext::default().eval_str(source).is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn test_starlark_depset_and_comprehensions() {

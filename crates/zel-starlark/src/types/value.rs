@@ -702,7 +702,7 @@ impl Value {
                     }
                     match elem {
                         SelectorElement::Native(v) => v.repr_into(out, stack),
-                        SelectorElement::Select(entries) => {
+                        SelectorElement::Select { entries, .. } => {
                             out.push_str("select({");
                             for (i, (k, v)) in entries.iter().enumerate() {
                                 if i > 0 {
@@ -1121,7 +1121,7 @@ impl fmt::Display for Value {
             }
             Self::Range(r) => write!(f, "{r}"),
             Self::Depset(d) => write!(f, "{d}"),
-            Self::SelectorList(s) => write!(f, "select({:?})", s.elements),
+            Self::SelectorList(_) => write!(f, "{}", self.repr()),
             Self::Struct(s) => write!(f, "{s}"),
             Self::Provider { name } => write!(f, "<provider {name}>"),
             Self::ProviderInstance {

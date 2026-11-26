@@ -330,14 +330,14 @@ fn starlarkify(v: &AttrValue, pkg: &PackageIdentifier) -> Option<Value> {
                                 elems.push(zel_starlark::SelectorElement::Native(sv));
                             }
                         }
-                        SelectPart::Select { entries, .. } => {
+                        SelectPart::Select { entries, no_match_error } => {
                             let map = entries
                                 .iter()
                                 .map(|(cond, ev)| {
                                     (cond.canonical_form(), inner(ev, pkg).unwrap_or(Value::None))
                                 })
                                 .collect();
-                            elems.push(zel_starlark::SelectorElement::Select(map));
+                            elems.push(zel_starlark::SelectorElement::Select { entries: map, no_match_error: no_match_error.clone() });
                         }
                     }
                 }
@@ -2117,7 +2117,9 @@ impl PackageLoader {
         let mut effective_vis: Vec<Label> = match values.get("visibility") {
             Some(AttrValue::LabelList(l)) => l.clone(),
             Some(AttrValue::Select(_)) => Vec::new(),
-            _ if rc.name == "config_setting" => {
+            _ if rc.name == "config_setting"
+                && !(self.cfg.incompatible_enforce_config_setting_visibility
+                    && self.cfg.incompatible_config_setting_private_default_visibility) => {
                 vec![Label::parse_canonical("//visibility:public").unwrap()]
             }
             _ if macro_ctx.is_some() => {
@@ -2129,7 +2131,9 @@ impl PackageLoader {
             effective_vis = crate::pkg_spec::concat_visibility_with_package(&effective_vis, def_pkg);
         }
         if !visibility_explicit {
-            if rc.name == "config_setting" {
+            if rc.name == "config_setting"
+                && !(self.cfg.incompatible_enforce_config_setting_visibility
+                    && self.cfg.incompatible_config_setting_private_default_visibility) {
                 let pub_vis = vec![Label::parse_canonical("//visibility:public").unwrap()];
                 values.insert("visibility".into(), AttrValue::LabelList(pub_vis));
             } else if macro_ctx.is_none() {
@@ -2231,7 +2235,8 @@ impl PackageLoader {
                     values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
                 };
                 let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
-                let choices = crate::attr::possible_values(&param_value, ty).map_err(|e| herr(ctx, e))?;
+                let default = rc.attr(&param.name).map(|a| a.default_value()).unwrap_or_else(|| AttrValue::Str(String::new()));
+                let choices = crate::attr::possible_values(&param_value, ty, &default).map_err(|e| herr(ctx, e))?;
                 if combinations.len().saturating_mul(choices.len()) > 64 {
                     return Err(herr(ctx, format!("computed default of attribute '{attr_name}' exceeds the maximum of 64 combinations")));
                 }
