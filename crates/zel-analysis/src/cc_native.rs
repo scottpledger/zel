@@ -620,7 +620,11 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     let copts_filter = cc_kw(pos, kw, 100, "copts_filter").and_then(|v| v.as_str());
     let tool = fc.tool_path_for_action(&action_name).map_err(|e| StarlarkError(e.0))?;
     let argv = cc_filtered_compile_argv(&fc, &action_name, &vars, copts_filter)?;
-    let exec_reqs = cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    let mut exec_reqs =
+        cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    if st.cfg.bool_option("cc_include_scanning", false) {
+        exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+    }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
 
     // Exact output ordering (`CppCompileAction.getOutputs`):
@@ -740,7 +744,11 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     let copts_filter = cc_kw(pos, kw, 100, "copts_filter").and_then(|v| v.as_str());
     let tool = fc.tool_path_for_action(&action_name).map_err(|e| StarlarkError(e.0))?;
     let argv = cc_filtered_compile_argv(&fc, &action_name, &vars, copts_filter)?;
-    let exec_reqs = cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    let mut exec_reqs =
+        cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    if st.cfg.bool_option("cc_include_scanning", false) {
+        exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+    }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
     let param_file = if fc.is_enabled("compiler_param_file") {
         Some(crate::action::ParamFileInfo {
@@ -2553,6 +2561,8 @@ mod cc_native_tests {
         let vars = cc_features::make_variables(None, BTreeMap::new());
 
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("cc_include_scanning".into(), "true".into());
         cfg.env.action_env = vec![zel_util::action_env::EnvVar::Set(
             "FROM_ACTION_ENV".into(),
             "1".into(),
@@ -2641,6 +2651,9 @@ mod cc_native_tests {
 
         let mut actions = st.actions.lock().unwrap().clone();
         assert_eq!(actions.len(), 3);
+        assert!(actions[0]
+            .execution_requirements
+            .contains_key("zel-include-scanning"));
         for a in &mut actions {
             a.apply_configuration_env(&cfg);
         }
