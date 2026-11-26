@@ -2198,5 +2198,31 @@
       "https://github.com/scottpledger/zel/actions/runs/45552221105/job/138995815539",
       "https://github.com/scottpledger/zel/actions/runs/45552236813/job/138995864633"
     ]
-  }
+  },
+  "dispatch_2026_11_26": {
+    "issue": 209,
+    "automation_id": "4eb3ec52-76d4-4bef-a3cf-220b68e9c299",
+    "task_id": "f30d1124-aad1-4650-97f2-95ec5bf74a34",
+    "event": "issue_labeled",
+    "type": "labeled",
+    "status": "requested; initial status read returned 404, task not yet visible or inaccessible; execution unconfirmed. Keep claim and do not duplicate until confirmed failed or released.",
+    "requested_at": "2026-11-26T18:42:31.918131+00:00",
+    "scope": "Resolve Ubuntu packaging CI disk exhaustion in separate PR preserving full suite and requiring hosted validation."
+  },
+  "windows_owner_release_2026_11_26": [
+    {
+      "issue": 61,
+      "pr": 186,
+      "owner_session": "45923e29-d95b-4e58-a2e2-4d11840475ba",
+      "release": "Original owner explicitly released, reported clean worktree and no unpushed work; could not confirm any newer owner. Await former coordinator before assigning cloud replacement.",
+      "head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17"
+    },
+    {
+      "issue": 56,
+      "pr": 187,
+      "owner_session": "38a38d85-ddcf-4760-aeea-968814f21912",
+      "release": "Original owner explicitly released, reported clean worktree and no unpushed work; could not confirm any newer owner. Await former coordinator before assigning cloud replacement.",
+      "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b"
+    }
+  ]
 }
