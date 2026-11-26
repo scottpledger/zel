@@ -503,7 +503,6 @@ mod unix_impl {
         #[cfg(target_os = "macos")]
         #[link(name = "IOKit", kind = "framework")]
         extern "C" {
-            static kIOPMAssertionTypeNoIdleSleep: CfStringRef;
             fn IOPMAssertionCreateWithName(
                 assertion_type: CfStringRef,
                 level: u32,
@@ -526,27 +525,36 @@ mod unix_impl {
 
         #[cfg(target_os = "macos")]
         pub fn prevent_sleep() -> io::Result<SleepPreventionGuard> {
+            let assertion_type = CString::new("NoIdleSleep").expect("static string has no NUL");
             let name = CString::new("Zel command execution").expect("static string has no NUL");
-            // SAFETY: `name` is NUL terminated and the encoding is kCFStringEncodingUTF8.
+            // SAFETY: both strings are NUL terminated and the encoding is kCFStringEncodingUTF8.
+            let cf_assertion_type = unsafe {
+                CFStringCreateWithCString(std::ptr::null(), assertion_type.as_ptr(), 0x0800_0100)
+            };
+            if cf_assertion_type.is_null() {
+                return Err(io::Error::other(
+                    "CoreFoundation could not create the sleep assertion type",
+                ));
+            }
             let cf_name =
                 unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100) };
             if cf_name.is_null() {
+                // SAFETY: `cf_assertion_type` is a retained CoreFoundation string created above.
+                unsafe { CFRelease(cf_assertion_type) };
                 return Err(io::Error::other(
                     "CoreFoundation could not create the sleep assertion name",
                 ));
             }
             let mut assertion_id = 0;
-            // SAFETY: the assertion type is exported by IOKit and both output/input pointers are valid.
+            // SAFETY: both CF strings are valid and the output pointer is writable.
             let status = unsafe {
-                IOPMAssertionCreateWithName(
-                    kIOPMAssertionTypeNoIdleSleep,
-                    255,
-                    cf_name,
-                    &mut assertion_id,
-                )
+                IOPMAssertionCreateWithName(cf_assertion_type, 255, cf_name, &mut assertion_id)
             };
-            // SAFETY: `cf_name` is a retained CoreFoundation string created above.
-            unsafe { CFRelease(cf_name) };
+            // SAFETY: both values are retained CoreFoundation strings created above.
+            unsafe {
+                CFRelease(cf_assertion_type);
+                CFRelease(cf_name);
+            }
             if status != 0 {
                 return Err(io::Error::from_raw_os_error(status));
             }
