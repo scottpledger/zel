@@ -455,7 +455,10 @@ fn windows_async_expunge_deletes_after_server_exit_without_following_junctions()
             .filter_map(Result::ok)
             .filter(|entry| entry.file_name().to_string_lossy().starts_with("ob_tmp_"))
             .collect();
-        if remaining.is_empty() {
+        if remaining.is_empty()
+            && !e.ob.exists()
+            && !zel_server::commands::clean::expunge_marker_path(&e.ob).exists()
+        {
             break;
         }
         assert!(Instant::now() < deadline, "async deletion did not finish");

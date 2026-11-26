@@ -659,7 +659,7 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     #[cfg(windows)]
     {
         let deadline = Instant::now() + Duration::from_secs(30);
-        while e2.ob.exists() {
+        while e2.ob.exists() || zel_server::commands::clean::expunge_marker_path(&e2.ob).exists() {
             assert!(Instant::now() < deadline, "async expunge did not finish");
             std::thread::sleep(Duration::from_millis(100));
         }

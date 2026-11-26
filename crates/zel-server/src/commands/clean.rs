@@ -122,11 +122,9 @@ pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
 
 #[cfg(windows)]
 pub fn expunge_marker_path(output_base: &Path) -> PathBuf {
-    let name = output_base
-        .file_name()
-        .map(|n| n.to_string_lossy())
-        .unwrap_or_default();
-    output_base.with_file_name(format!("{name}.zel-expunging"))
+    let mut name = output_base.file_name().unwrap_or_default().to_os_string();
+    name.push(".zel-expunging");
+    output_base.with_file_name(name)
 }
 
 #[cfg(windows)]
@@ -188,13 +186,7 @@ impl Drop for WindowsOutputBaseLock {
             event: std::ptr::null_mut(),
         };
         unsafe {
-            let _ = UnlockFileEx(
-                self.0.as_raw_handle(),
-                0,
-                1,
-                0,
-                &mut overlapped,
-            );
+            let _ = UnlockFileEx(self.0.as_raw_handle(), 0, 1, 0, &mut overlapped);
         }
     }
 }

@@ -65,10 +65,10 @@ fn main() {
             let target = Path::new(&target);
             let result = match args.next() {
                 None => zel_server::commands::clean::run_async_deletion(target),
-                Some(mode)
-                    if mode == std::ffi::OsStr::new("--expunge_after_server_exit") =>
-                {
-                    let Some(pid) = args.next().and_then(|pid| pid.to_string_lossy().parse().ok())
+                Some(mode) if mode == std::ffi::OsStr::new("--expunge_after_server_exit") => {
+                    let Some(pid) = args
+                        .next()
+                        .and_then(|pid| pid.to_string_lossy().parse().ok())
                     else {
                         eprintln!("ERROR: invalid expunge server PID");
                         std::process::exit(2);
@@ -93,10 +93,7 @@ fn main() {
                 }
             };
             if let Err(e) = result {
-                eprintln!(
-                    "ERROR: failed to clean {}: {e}",
-                    target.display()
-                );
+                eprintln!("ERROR: failed to clean {}: {e}", target.display());
                 std::process::exit(36);
             }
             return;
