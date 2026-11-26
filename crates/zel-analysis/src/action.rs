@@ -137,11 +137,12 @@ pub struct CommandLineArgs {
     pub args: Vec<String>,
     /// Present if `use_param_file()` was called on the Args object.
     pub param_file: Option<ParamFileInfo>,
+    /// Vector arguments evaluated after the action's inputs become available.
+    pub deferred: Option<crate::DeferredArgs>,
 }
 
-/// Quoting / limits used when deciding whether a param file is needed. Bazel derives the limit
-/// from the platform (`CommandLineLimits`); on unix-like hosts the safe value is 128 KiB.
-pub const DEFAULT_PARAM_FILE_THRESHOLD: usize = 128 * 1024;
+/// Default `--min_param_file_size` (`CoreOptions.minParamFileSize`).
+pub const DEFAULT_PARAM_FILE_THRESHOLD: i32 = 32768;
 
 /// Shell-quotes one argument for [`ParamFileFormat::Shell`] (`ShellEscaper.escapeString`).
 pub fn shell_escape(s: &str) -> String {
@@ -178,6 +179,7 @@ pub enum FileContent {
         args: Vec<String>,
         format: ParamFileFormat,
         flag_groups: Vec<(usize, usize)>,
+        deferred: Option<crate::DeferredArgs>,
     },
 }
 
@@ -191,6 +193,7 @@ impl FileContent {
                 args,
                 format,
                 flag_groups,
+                ..
             } => {
                 let pf = ParamFileInfo {
                     format: *format,
@@ -356,6 +359,8 @@ pub struct Action {
     /// Set for `SourceSymlinkManifest` actions so lowering produces a `SourceSymlinkManifestAction`
     /// that resolves unresolved symlinks at execution time.
     pub source_manifest: Option<crate::SourceSymlinkManifestSpec>,
+    /// Maximum command-line length used to decide whether to spill an Args segment.
+    pub min_param_file_size: i32,
     pub kind: ActionKind,
 }
 
@@ -562,6 +567,7 @@ impl Action {
             java_compile: None,
             key_info: None,
             source_manifest: None,
+            min_param_file_size: DEFAULT_PARAM_FILE_THRESHOLD,
             kind,
         }
     }
@@ -582,6 +588,11 @@ impl Action {
         ) {
             return;
         }
+        self.min_param_file_size = cfg
+            .option_str("min_param_file_size")
+            .expect("min_param_file_size has a default")
+            .parse()
+            .expect("min_param_file_size is a validated integer");
         self.action_env = Some(zel_util::action_env::create_spawn_action_environment(
             &cfg.action_environment(),
             self.use_default_shell_env,
@@ -640,7 +651,11 @@ impl Action {
                 shell_command,
             } => {
                 fp.add_str("Spawn").add_str(executable);
+                fp.add_i32(self.min_param_file_size);
                 for a in arguments {
+                    if let Some(deferred) = &a.deferred {
+                        fp.add_str(&deferred.fingerprint());
+                    }
                     match &a.param_file {
                         Some(p) if p.format == ParamFileFormat::FlagPerLine => {
                             let lead = p.leading_args.min(a.args.len());
@@ -693,9 +708,13 @@ impl Action {
                 if let FileContent::Args {
                     format,
                     flag_groups,
+                    deferred,
                     ..
                 } = content
                 {
+                    if let Some(deferred) = deferred {
+                        fp.add_str(&deferred.fingerprint());
+                    }
                     if *format == ParamFileFormat::FlagPerLine && !flag_groups.is_empty() {
                         fp.add_i32(flag_groups.len() as i32);
                         for &(s, e) in flag_groups {
@@ -869,13 +888,60 @@ impl Action {
         )
     }
 
+    /// Resolve deferred argument vectors and tree artifacts after the inputs have been produced.
+    pub fn expand_command_line(
+        &self,
+        list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<Self, String> {
+        let mut action = self.clone();
+        if let ActionKind::Spawn { arguments, .. } = &mut action.kind {
+            for arg in arguments {
+                let (args, groups) = if let Some(deferred) = arg.deferred.take() {
+                    deferred.expand(&self.inputs, list_dir)?
+                } else if let Some(pf) = &arg.param_file {
+                    let mut expanded = Vec::new();
+                    let mut groups = Vec::new();
+                    let mut cursor = 0;
+                    for &(start, end) in &pf.flag_groups {
+                        expanded.extend(crate::expand_tree_artifact_args(
+                            &arg.args[cursor..start],
+                            list_dir,
+                        )?);
+                        let new_start = expanded.len();
+                        expanded.extend(crate::expand_tree_artifact_args(
+                            &arg.args[start..end],
+                            list_dir,
+                        )?);
+                        groups.push((new_start, expanded.len()));
+                        cursor = end;
+                    }
+                    expanded.extend(crate::expand_tree_artifact_args(
+                        &arg.args[cursor..],
+                        list_dir,
+                    )?);
+                    (expanded, groups)
+                } else {
+                    (
+                        crate::expand_tree_artifact_args(&arg.args, list_dir)?,
+                        Vec::new(),
+                    )
+                };
+                arg.args = args;
+                if let Some(pf) = &mut arg.param_file {
+                    pf.flag_groups = groups;
+                }
+            }
+        }
+        Ok(action)
+    }
+
     fn command_line_with_specs(&self) -> (Vec<String>, Vec<LoweredParamFile>) {
         let mut argv = Vec::new();
         let mut params = Vec::new();
         let ActionKind::Spawn {
             executable,
             arguments,
-            ..
+            shell_command,
         } = &self.kind
         else {
             return (argv, params);
@@ -887,17 +953,21 @@ impl Action {
             .map(|o| o.exec_path.path_string().to_string())
             .unwrap_or_default();
         let mut spilled_idx = 0usize;
+        // `CommandLines.expand` reserves 512 characters for each command-line part.
+        let parts = arguments.len() + usize::from(shell_command.is_none());
+        let conservative_limit = i64::from(self.min_param_file_size) - parts as i64 * 512;
         for (i, a) in arguments.iter().enumerate() {
             match &a.param_file {
                 Some(pf) => {
                     let lead = pf.leading_args.min(a.args.len());
                     let grouped = pf.format_flag_groups(lead, &a.args);
-                    let total: usize = a.args[..lead]
+                    let total: usize = argv
                         .iter()
+                        .chain(a.args[..lead].iter())
                         .chain(grouped.iter())
                         .map(|s| s.encode_utf16().count() + 1)
                         .sum();
-                    if pf.use_always || total > DEFAULT_PARAM_FILE_THRESHOLD {
+                    if pf.use_always || total as i64 > conservative_limit {
                         argv.extend(a.args[..lead].iter().cloned());
                         let path = match &pf.explicit_path {
                             Some(ep) => ep.clone(),
@@ -979,6 +1049,7 @@ impl Action {
                                         format: pf.format,
                                         flag_groups: spec_groups,
                                         flags_only: true,
+                                        deferred: None,
                                     },
                                 ));
                             } else {
@@ -1040,6 +1111,7 @@ impl Action {
                                         format: pf.format,
                                         flag_groups: Vec::new(),
                                         flags_only: true,
+                                        deferred: None,
                                     },
                                 ));
                             }
@@ -1055,6 +1127,7 @@ impl Action {
                                     format: pf.format,
                                     flag_groups: Vec::new(),
                                     flags_only: false,
+                                    deferred: None,
                                 },
                             ));
                         }
@@ -1095,7 +1168,17 @@ impl Action {
         }
         match &self.kind {
             ActionKind::Spawn { .. } => {
-                let (argv, params) = self.command_line_with_specs();
+                let deferred = match &self.kind {
+                    ActionKind::Spawn { arguments, .. } => arguments.iter().any(|a| {
+                        a.deferred.is_some() || a.args.iter().any(|s| s.contains("\u{1}ZEL_TREE"))
+                    }),
+                    _ => false,
+                };
+                let (argv, params) = if deferred {
+                    (self.all_arguments(), Vec::new())
+                } else {
+                    self.command_line_with_specs()
+                };
                 let mut inputs = self.inputs.clone();
                 let tree_inputs: Vec<Artifact> = self
                     .inputs
@@ -1185,6 +1268,7 @@ impl Action {
                     tools: self.tools.clone(),
                     unused_inputs_list: self.unused_inputs_list.clone(),
                     java_compile: java_compile.map(Box::new),
+                    deferred_command_line: deferred.then(|| Box::new(self.clone())),
                 });
             }
             ActionKind::FileWrite {
@@ -1205,11 +1289,13 @@ impl Action {
                                 args,
                                 format,
                                 flag_groups,
+                                deferred,
                             } => Some(crate::ParamFileWriteSpec {
                                 args: args.clone(),
                                 format: *format,
                                 flag_groups: flag_groups.clone(),
                                 flags_only: false,
+                                deferred: deferred.clone(),
                             }),
                             FileContent::Literal(_) | FileContent::Bytes(_) => None,
                         };
@@ -1799,6 +1885,7 @@ mod tests {
             ActionKind::Spawn {
                 executable: "/bin/true".into(),
                 arguments: vec![CommandLineArgs {
+                    deferred: None,
                     args: vec!["--flag".into()],
                     param_file: Some(ParamFileInfo {
                         flag_format: "100%%-%s".into(),
@@ -1865,6 +1952,7 @@ mod tests {
             ActionKind::Spawn {
                 executable: "/bin/tool".into(),
                 arguments: vec![CommandLineArgs {
+                    deferred: None,
                     args: vec!["--x".into(), "a b".into()],
                     param_file: Some(ParamFileInfo {
                         use_always: true,
@@ -1885,6 +1973,113 @@ mod tests {
         );
         let lowered = a.lower();
         assert_eq!(lowered.len(), 2);
+    }
+
+    #[test]
+    fn param_file_limit_counts_previous_segments_and_executable() {
+        let mut action = Action::new(
+            Label::parse_canonical("//a:b").unwrap(),
+            "Compile",
+            ActionKind::Spawn {
+                executable: "/tool".into(),
+                arguments: vec![
+                    CommandLineArgs {
+                        deferred: None,
+                        args: vec!["abc".into()],
+                        param_file: None,
+                    },
+                    CommandLineArgs {
+                        deferred: None,
+                        args: vec!["de".into()],
+                        param_file: Some(ParamFileInfo::default()),
+                    },
+                ],
+                shell_command: None,
+            },
+        );
+        action.outputs.push(art("a/out"));
+        // Three command-line parts reserve 1536 characters; actual argv uses 13.
+        let mut cfg = crate::BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("min_param_file_size".into(), "1549".into());
+        action.apply_configuration_env(&cfg);
+        let (argv, params) = action.command_line();
+        assert_eq!(argv, ["/tool", "abc", "de"]);
+        assert!(params.is_empty());
+        let unspilled_key = action.key();
+        cfg.options
+            .insert("min_param_file_size".into(), "1548".into());
+        action.apply_configuration_env(&cfg);
+        assert_ne!(unspilled_key, action.key());
+        let (argv, params) = action.command_line();
+        assert_eq!(argv[0..2], ["/tool", "abc"]);
+        assert_eq!(params.len(), 1);
+        assert_eq!(params[0].1, b"de\n");
+
+        if let ActionKind::Spawn {
+            arguments,
+            shell_command,
+            ..
+        } = &mut action.kind
+        {
+            arguments.insert(
+                0,
+                CommandLineArgs {
+                    deferred: None,
+                    args: vec!["-c".into(), "x".into()],
+                    param_file: None,
+                },
+            );
+            *shell_command = Some("x".into());
+        }
+        action.min_param_file_size = 1554;
+        assert!(action.command_line().1.is_empty());
+        action.min_param_file_size = 1553;
+        assert_eq!(action.command_line().1.len(), 1);
+    }
+
+    #[test]
+    fn param_file_limit_uses_expanded_tree_length() {
+        let mut action = Action::new(
+            Label::parse_canonical("//a:b").unwrap(),
+            "Compile",
+            ActionKind::Spawn {
+                executable: "/tool".into(),
+                arguments: vec![
+                    CommandLineArgs {
+                        args: vec!["prefix".into()],
+                        param_file: None,
+                        deferred: None,
+                    },
+                    CommandLineArgs {
+                        args: vec![format!("{}\u{1}\u{1}tree", crate::TREE_MARKER)],
+                        param_file: Some(ParamFileInfo::default()),
+                        deferred: None,
+                    },
+                ],
+                shell_command: None,
+            },
+        );
+        action.outputs.push(art("a/out"));
+        let list = |_: &str| Ok(vec!["tree/abcdefgh".to_string(), "tree/ij".to_string()]);
+        // Three parts reserve 1536; expanded argv uses 6 + 7 + 14 + 8 = 35.
+        action.min_param_file_size = 1571;
+        assert!(action
+            .expand_command_line(&list)
+            .unwrap()
+            .command_line()
+            .1
+            .is_empty());
+        action.min_param_file_size = 1570;
+        assert_eq!(
+            action
+                .expand_command_line(&list)
+                .unwrap()
+                .command_line()
+                .1
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -2007,10 +2202,12 @@ mod tests {
                 executable: "/bin/tar_tool".into(),
                 arguments: vec![
                     CommandLineArgs {
+                        deferred: None,
                         args: vec!["--inline-first".into()],
                         param_file: None,
                     },
                     CommandLineArgs {
+                        deferred: None,
                         args: vec![
                             "--output".into(),
                             "out.tar".into(),
@@ -2085,6 +2282,7 @@ mod tests {
                 ActionKind::Spawn {
                     executable: "/bin/tar_tool".into(),
                     arguments: vec![CommandLineArgs {
+                        deferred: None,
                         args: vec!["--output".into(), "out.tar".into(), "pos_input".into()],
                         param_file: Some(ParamFileInfo {
                             flag_format: "@%s".into(),
@@ -2160,6 +2358,7 @@ mod tests {
                 ActionKind::Spawn {
                     executable: "/bin/tool".into(),
                     arguments: vec![CommandLineArgs {
+                        deferred: None,
                         args: vec!["--flag".into(), "v".into()],
                         param_file: Some(ParamFileInfo {
                             flag_format: "@%s".into(),
@@ -2264,6 +2463,7 @@ mod tests {
             ActionKind::Spawn {
                 executable: "/bin/tool".into(),
                 arguments: vec![CommandLineArgs {
+                    deferred: None,
                     args: ungrouped_args,
                     param_file: Some(ParamFileInfo {
                         flag_format: "@%s".into(),
@@ -2284,7 +2484,7 @@ mod tests {
             tree_short.clone(),
         ];
         ungrouped.outputs.push(art("a/ungrouped.out"));
-        let lowered_ungrouped = ungrouped.lower();
+        let lowered_ungrouped = ungrouped.expand_command_line(&list_dir).unwrap().lower();
         let crate::ActionAnalysisMetadata::FileWriteAction {
             param_file_spec: Some(ref ungrouped_spec),
             ..
@@ -2300,7 +2500,7 @@ mod tests {
             panic!("expected SpawnAction");
         };
         let ungrouped_params =
-            String::from_utf8(ungrouped_spec.render_expanded(&list_dir).unwrap()).unwrap();
+            String::from_utf8(ungrouped_spec.render_expanded(&[], &list_dir).unwrap()).unwrap();
         let ungrouped_expanded_argv =
             crate::expand_tree_artifact_args(ungrouped_argv, &list_dir).unwrap();
         assert_eq!(
@@ -2360,6 +2560,7 @@ mod tests {
             ActionKind::Spawn {
                 executable: "/bin/tool".into(),
                 arguments: vec![CommandLineArgs {
+                    deferred: None,
                     args: grouped_args,
                     param_file: Some(ParamFileInfo {
                         flag_format: "@%s".into(),
@@ -2375,7 +2576,7 @@ mod tests {
         );
         grouped.inputs = vec![tree_before, tree_fmt, tree_pos];
         grouped.outputs.push(art("a/grouped.out"));
-        let lowered_grouped = grouped.lower();
+        let lowered_grouped = grouped.expand_command_line(&list_dir).unwrap().lower();
         let crate::ActionAnalysisMetadata::FileWriteAction {
             param_file_spec: Some(ref grouped_spec),
             ..
@@ -2391,7 +2592,7 @@ mod tests {
             panic!("expected SpawnAction");
         };
         let grouped_params =
-            String::from_utf8(grouped_spec.render_expanded(&list_dir).unwrap()).unwrap();
+            String::from_utf8(grouped_spec.render_expanded(&[], &list_dir).unwrap()).unwrap();
         let grouped_expanded_argv =
             crate::expand_tree_artifact_args(grouped_argv, &list_dir).unwrap();
         assert_eq!(

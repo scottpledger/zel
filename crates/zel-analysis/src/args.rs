@@ -175,9 +175,178 @@ pub(crate) struct ArgsBuilder {
     pub param_file: Option<ParamFileInfo>,
     pub format: Option<ParamFileFormat>,
     pub directory_artifacts: Vec<Artifact>,
+    pub context_factory: Option<crate::starlark_rule::ArgsContextFactory>,
+    pub deferred: Vec<DeferredVector>,
+}
+
+#[derive(Clone)]
+pub(crate) struct DeferredVector {
+    index: usize,
+    method: String,
+    pos: Vec<Value>,
+    kw: BTreeMap<String, Value>,
+    context: std::sync::Arc<crate::starlark_rule::ArgsExecutionContext>,
+}
+
+#[derive(Clone)]
+pub struct DeferredArgs {
+    args: Vec<String>,
+    groups: Vec<(usize, usize)>,
+    operations: Vec<DeferredVector>,
+}
+
+type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
+
+impl std::fmt::Debug for DeferredArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeferredArgs")
+            .field("fingerprint", &self.fingerprint())
+            .finish()
+    }
+}
+
+impl PartialEq for DeferredArgs {
+    fn eq(&self, other: &Self) -> bool {
+        self.fingerprint() == other.fingerprint()
+    }
+}
+impl Eq for DeferredArgs {}
+
+impl DeferredArgs {
+    pub fn fingerprint(&self) -> String {
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_strings(self.args.iter());
+        for &(start, end) in &self.groups {
+            fp.add_u64(start as u64).add_u64(end as u64);
+        }
+        for op in &self.operations {
+            fp.add_u64(op.index as u64).add_str(&op.method).add_str(
+                &crate::starlark_rule::fingerprint_args_values(&op.pos, &op.kw),
+            );
+        }
+        fp.hex_digest_and_reset()
+    }
+
+    pub fn expand(
+        &self,
+        inputs: &[Artifact],
+        list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
+    ) -> Result<ExpandedArgs, String> {
+        let mut trees = BTreeMap::new();
+        let mut input_paths = std::collections::BTreeSet::new();
+        for input in inputs {
+            let path = input.exec_path.path_string();
+            input_paths.insert(path.to_string());
+            if input.is_tree_artifact {
+                let mut children = Vec::new();
+                for child in list_dir(path)? {
+                    let relative = child
+                        .strip_prefix(&format!("{path}/"))
+                        .ok_or_else(|| format!("tree child '{child}' is not inside '{path}'"))?;
+                    let mut artifact = input.clone();
+                    artifact.exec_path = input.exec_path.get_relative_str(relative);
+                    artifact.root_relative_path =
+                        input.root_relative_path.get_relative_str(relative);
+                    artifact.is_tree_artifact = false;
+                    input_paths.insert(child.clone());
+                    children.push(crate::objects::tree_file_value(
+                        &artifact,
+                        relative.to_string(),
+                    ));
+                }
+                trees.insert(path.to_string(), children);
+            }
+        }
+        let inputs = std::sync::Arc::new(input_paths);
+        let trees = std::sync::Arc::new(trees);
+        let mut result = ArgsBuilder::default();
+        let mut ops = self.operations.iter().peekable();
+        for &(start, end) in &self.groups {
+            while ops.peek().is_some_and(|op| op.index <= start) {
+                Self::expand_op(ops.next().unwrap(), &inputs, &trees, &mut result)?;
+            }
+            let new_start = result.args.len();
+            result.args.extend_from_slice(&self.args[start..end]);
+            result.groups.push((new_start, result.args.len()));
+        }
+        for op in ops {
+            Self::expand_op(op, &inputs, &trees, &mut result)?;
+        }
+        Ok((result.args, result.groups))
+    }
+
+    fn expand_op(
+        op: &DeferredVector,
+        inputs: &std::sync::Arc<std::collections::BTreeSet<String>>,
+        trees: &std::sync::Arc<BTreeMap<String, Vec<Value>>>,
+        result: &mut ArgsBuilder,
+    ) -> Result<(), String> {
+        let mut pos = op.pos.clone();
+        let mut kw = op.kw.clone();
+        let values = pos.last_mut().expect("deferred vector has values");
+        if !matches!(kw.get("expand_directories"), Some(Value::Bool(false))) {
+            let items = flatten(values, &op.method).map_err(|e| e.0)?;
+            let mut expanded = Vec::new();
+            for item in items {
+                if let Some(artifact) = artifact_of(&item).filter(|a| a.is_tree_artifact) {
+                    let path = artifact.exec_path.path_string();
+                    let children = trees.get(path).ok_or_else(|| {
+                        format!(
+                            "Failed to expand directory '{}'. Either add the directory as an input of the action or set 'expand_directories = False' in the 'add_all' or 'add_joined' call to have the path of the directory added to the command line instead of its contents.",
+                            artifact.root_relative_path
+                        )
+                    })?;
+                    expanded.extend(children.iter().cloned());
+                } else {
+                    expanded.push(item);
+                }
+            }
+            *values = Value::Tuple(expanded);
+        }
+        kw.insert("expand_directories".into(), Value::Bool(false));
+        let mut ctx = op.context.evaluator(inputs.clone(), trees.clone());
+        args_method(result, &mut ctx, &op.method, &pos, &kw).map_err(|e| e.0)
+    }
 }
 
 impl ArgsBuilder {
+    pub(crate) fn deferred_plan(&self) -> Option<DeferredArgs> {
+        (!self.deferred.is_empty()).then(|| DeferredArgs {
+            args: self.args.clone(),
+            groups: self.groups.clone(),
+            operations: self.deferred.clone(),
+        })
+    }
+
+    fn defer_vector(
+        &mut self,
+        ctx: &EvalContext,
+        method: &str,
+        name: Option<String>,
+        items: Vec<Value>,
+        kw: &BTreeMap<String, Value>,
+    ) -> Result<bool, StarlarkError> {
+        let Some(factory) = &self.context_factory else {
+            return Ok(false);
+        };
+        let mut options = kw.clone();
+        options.remove("arg_name_or_values");
+        options.remove("values");
+        let mut pos = Vec::new();
+        if let Some(name) = name {
+            pos.push(Value::String(name));
+        }
+        pos.push(Value::Tuple(items));
+        self.deferred.push(DeferredVector {
+            index: self.args.len(),
+            method: method.to_string(),
+            pos,
+            kw: options,
+            context: factory(ctx)?,
+        });
+        Ok(true)
+    }
+
     pub fn finish(&self) -> CommandLineArgs {
         let mut p = self.param_file.clone();
         if let Some(ref mut p) = p {
@@ -189,6 +358,7 @@ impl ArgsBuilder {
         CommandLineArgs {
             args: self.args.clone(),
             param_file: p,
+            deferred: self.deferred_plan(),
         }
     }
 }
@@ -254,13 +424,37 @@ pub(crate) fn format_arg(fmt: &str, arg: &str) -> Result<String, StarlarkError> 
 }
 
 /// Converts one element to its command-line string (`CommandLineItem.expandToCommandLine`).
-pub(crate) fn stringify(v: &Value, what: &str) -> Result<String, StarlarkError> {
+pub(crate) fn stringify(
+    v: &Value,
+    what: &str,
+    main_repo_mapping: Option<&BTreeMap<String, String>>,
+) -> Result<String, StarlarkError> {
     match v {
         Value::String(s) => Ok(s.clone()),
         Value::Int(i) => Ok(i.to_string()),
         Value::Bool(b) => Ok(if *b { "True" } else { "False" }.to_string()),
         Value::Float(f) => Ok(zel_starlark::format_float(*f)),
-        Value::Label(l) => Ok(l.canonical_form()),
+        Value::Label(l) => {
+            let repo = l.repository();
+            let prefix = if !repo.is_visible() {
+                repo.name_with_at()
+            } else if repo.is_main() {
+                String::new()
+            } else if let Some((apparent, _)) = main_repo_mapping
+                .and_then(|mapping| mapping.iter().find(|(_, canonical)| canonical.as_str() == repo.name()))
+            {
+                format!("@{apparent}")
+            } else {
+                repo.name_with_at()
+            };
+            Ok(format!("{prefix}//{}:{}", l.package_name(), l.name()))
+        }
+        Value::Struct(s) if matches!(s.fields.get("_artifact_root"), Some(Value::String(kind)) if matches!(kind.as_str(), "source" | "bin" | "genfiles")) => {
+            match s.fields.get("path") {
+                Some(Value::String(path)) => Ok(path.clone()),
+                _ => Err(e(format!("Error in {what}: invalid FileRoot path"))),
+            }
+        }
         Value::Host(k, _) if k == "file" => {
             Ok(artifact_of(v).expect("file").exec_path.path_string().to_string())
         }
@@ -395,7 +589,11 @@ fn map_elements(
                         }
                     }
                 }
-                out.push(MappedItem::Concrete(stringify(&it, func)?));
+                out.push(MappedItem::Concrete(stringify(
+                    &it,
+                    func,
+                    ctx.main_repo_mapping.as_deref(),
+                )?));
             }
             Some(f) => {
                 // `Args.java`: pass the directory expander when the user function declares
@@ -502,7 +700,7 @@ pub(crate) fn args_method(
                     let vs = if matches!(v, Value::None) {
                         "None".to_string()
                     } else {
-                        stringify(v, "add")?
+                        stringify(v, "add", ctx.main_repo_mapping.as_deref())?
                     };
                     b.args.push(fmtd(vs)?);
                 }
@@ -511,7 +709,7 @@ pub(crate) fn args_method(
                     let vs = if matches!(first, Value::None) {
                         "None".to_string()
                     } else {
-                        stringify(first, "add")?
+                        stringify(first, "add", ctx.main_repo_mapping.as_deref())?
                     };
                     b.args.push(fmtd(vs)?);
                 }
@@ -576,6 +774,14 @@ pub(crate) fn args_method(
                         }
                     }
                 }
+            }
+            let needs_deferred = map_each.is_some()
+                || (expand_dirs_param
+                    && items.iter().any(|item| {
+                        artifact_of(item).is_some_and(|artifact| artifact.is_tree_artifact)
+                    }));
+            if needs_deferred && b.defer_vector(ctx, "add_all", name.clone(), items.clone(), kw)? {
+                return Ok(());
             }
             let expand_dirs = expand_dirs_param && map_each.is_none();
             let mut mapped = map_elements(ctx, items, map_each, expand_dirs, "add_all")?;
@@ -680,7 +886,7 @@ pub(crate) fn args_method(
             let omit_if_empty =
                 want_bool(kw.get("omit_if_empty"), "add_joined", "omit_if_empty", true)?;
             let uniquify = want_bool(kw.get("uniquify"), "add_joined", "uniquify", false)?;
-            let _expand_dirs = want_bool(
+            let expand_dirs = want_bool(
                 kw.get("expand_directories"),
                 "add_joined",
                 "expand_directories",
@@ -695,6 +901,25 @@ pub(crate) fn args_method(
             let map_each = validate_map_each(kw.get("map_each"), allow_closure)?;
 
             let items = flatten(&values, "add_joined")?;
+            if expand_dirs {
+                for item in &items {
+                    if let Some(a) = artifact_of(item) {
+                        if a.is_tree_artifact {
+                            b.directory_artifacts.push(a);
+                        }
+                    }
+                }
+            }
+            let needs_deferred = map_each.is_some()
+                || (expand_dirs
+                    && items.iter().any(|item| {
+                        artifact_of(item).is_some_and(|artifact| artifact.is_tree_artifact)
+                    }));
+            if needs_deferred
+                && b.defer_vector(ctx, "add_joined", name.clone(), items.clone(), kw)?
+            {
+                return Ok(());
+            }
             let mapped = map_elements(ctx, items, map_each, false, "add_joined")?;
             let mut strs: Vec<String> = mapped
                 .into_iter()
@@ -853,6 +1078,32 @@ mod tests {
         assert!(format_arg("%s %s", "v").is_err());
         assert!(validate_format_str("param_file_arg", "%%s").is_err());
         assert!(validate_format_str("param_file_arg", "100%%-%s").is_ok());
+    }
+
+    #[test]
+    fn file_roots_and_labels_use_command_line_display() {
+        let root = crate::objects::file_root_value("out/bin".into(), crate::ArtifactRoot::Bin);
+        assert_eq!(stringify(&root, "add", None).unwrap(), "out/bin");
+        let plain =
+            crate::starlark_rule::mk_struct(vec![("path", Value::String("out/bin".into()))]);
+        assert!(stringify(&plain, "add", None).is_err());
+        let main = Value::Label(
+            zel_cmdline::Label::parse_canonical("@@//pkg:pkg")
+                .unwrap()
+                .with_unambiguous_display(),
+        );
+        assert_eq!(stringify(&main, "add", None).unwrap(), "//pkg:pkg");
+        let external =
+            Value::Label(zel_cmdline::Label::parse_canonical("@@canonical//pkg:lib").unwrap());
+        let mapping = BTreeMap::from([("alias".to_string(), "canonical".to_string())]);
+        assert_eq!(
+            stringify(&external, "add", Some(&mapping)).unwrap(),
+            "@alias//pkg:lib"
+        );
+        assert_eq!(
+            stringify(&external, "add", None).unwrap(),
+            "@@canonical//pkg:lib"
+        );
     }
 
     #[test]

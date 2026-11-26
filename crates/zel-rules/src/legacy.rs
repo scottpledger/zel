@@ -88,6 +88,7 @@ pub(crate) fn analyze_legacy(
                     tools: vec![],
                     unused_inputs_list: None,
                     java_compile: None,
+                    deferred_command_line: None,
                 });
             }
         }
@@ -167,6 +168,7 @@ pub(crate) fn analyze_legacy(
                     tools: vec![],
                     unused_inputs_list: None,
                     java_compile: None,
+                    deferred_command_line: None,
                 });
             } else {
                 actions.push(ActionAnalysisMetadata::FileWriteAction {

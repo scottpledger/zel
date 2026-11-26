@@ -1723,7 +1723,6 @@ impl BlazeRuntime {
             &reachable,
             &mut out_roots,
             &mut failed,
-            key,
             stderr,
         )?;
         let configured =
@@ -1758,8 +1757,7 @@ impl BlazeRuntime {
         )
     }
 
-    /// Checks `target_compatible_with` constraints for analyzed configured targets against the
-    /// target platform (`TopLevelConstraintSemantics.checkPlatformRestrictions`).
+    /// Checks `target_compatible_with` constraints against each configured target's platform.
     #[allow(clippy::too_many_arguments)]
     fn check_platform_incompatibility(
         &self,
@@ -1769,7 +1767,6 @@ impl BlazeRuntime {
         all: &[Arc<ConfiguredTarget>],
         out_roots: &mut [Option<Arc<ConfiguredTarget>>],
         failed: &mut Vec<String>,
-        key: &BuildConfigurationKey,
         stderr: &mut Vec<u8>,
     ) -> Result<HashSet<String>, ExitCode> {
         use zel_packages::attr::AttrValue;
@@ -1800,12 +1797,7 @@ impl BlazeRuntime {
         }
 
         let dep_resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver> = resolver.clone();
-        let Ok(Some(target_plat)) =
-            zel_rules::toolchain::target_platform(key, &dep_resolver, &resolver.config)
-        else {
-            return Ok(HashSet::new());
-        };
-        let plat_label = target_plat.label.canonical_form();
+        let mut platform_cache = HashMap::new();
 
         // Map (label, cfg_key) -> incompatibility reason string (chain + reason).
         #[derive(Clone)]
@@ -1819,10 +1811,22 @@ impl BlazeRuntime {
             let ct_key = (ct.label.canonical_form(), ct.configuration.checksum());
             let mut direct_constraints: Vec<String> = Vec::new();
             let mut direct_config_settings: Vec<String> = Vec::new();
+            let mut plat_label = "unknown target platform".to_string();
 
             if let Some(pkg) = load_pkg(ct.label.package_identifier()) {
                 if let Some(PkgTarget::Rule(r)) = pkg.targets.get(ct.label.name()) {
                     if let Some(tcw) = r.attr_or_default("target_compatible_with") {
+                        let tcw = zel_analysis::select::resolve_select(
+                            &tcw,
+                            "target_compatible_with",
+                            r,
+                            &ct.configuration,
+                            dep_resolver.as_ref(),
+                        )
+                        .map_err(|error| {
+                            report_analysis_error(stderr, &error);
+                            ExitCode::BUILD_FAILURE
+                        })?;
                         let labels: Vec<Label> = match tcw {
                             AttrValue::LabelList(ls) => ls,
                             AttrValue::StrList(ss) => {
@@ -1842,61 +1846,32 @@ impl BlazeRuntime {
                                     })
                                     .collect()
                             }
-                            AttrValue::Select(parts) => {
-                                // Evaluate select() branches against ct's configuration
-                                let mut out_l = Vec::new();
-                                for part in parts {
-                                    match part {
-                                        zel_packages::attr::SelectPart::Plain(
-                                            AttrValue::LabelList(ls),
-                                        ) => out_l.extend(ls),
-                                        zel_packages::attr::SelectPart::Select {
-                                            entries, ..
-                                        } => {
-                                            let mut matched: Option<AttrValue> = None;
-                                            let mut default_v: Option<AttrValue> = None;
-                                            for (cond_lbl, val) in entries {
-                                                if cond_lbl.canonical_form()
-                                                    == "//conditions:default"
-                                                {
-                                                    default_v = Some(val);
-                                                } else if let Ok(cond_ct) =
-                                                    resolver.analyze(&cond_lbl, &ct.configuration)
-                                                {
-                                                    if cond_ct
-                                                        .providers
-                                                        .get("ConfigMatchingProvider")
-                                                        .and_then(
-                                                            zel_analysis::select::matching_info,
-                                                        )
-                                                        .is_some_and(|(m, _)| m)
-                                                    {
-                                                        matched = Some(val);
-                                                        break;
-                                                    }
-                                                }
-                                            }
-                                            if let Some(AttrValue::LabelList(ls)) =
-                                                matched.or(default_v)
-                                            {
-                                                out_l.extend(ls);
-                                            }
-                                        }
-                                        _ => {}
-                                    }
-                                }
-                                out_l
-                            }
                             _ => Vec::new(),
                         };
 
                         for cv_lbl in labels {
                             if let Ok(cv_ct) = resolver.analyze(&cv_lbl, &ct.configuration) {
                                 if cv_ct.providers.contains_key("ConstraintValueInfo") {
-                                    if !zel_rules::toolchain::platform_has_value(
-                                        &target_plat,
-                                        &cv_ct,
-                                    ) {
+                                    let target_plat = platform_cache
+                                        .entry(ct.configuration.checksum())
+                                        .or_insert_with(|| {
+                                            zel_rules::toolchain::target_platform(
+                                                &ct.configuration,
+                                                &dep_resolver,
+                                                &resolver.config,
+                                            )
+                                        })
+                                        .clone()
+                                        .map_err(|error| {
+                                            report_analysis_error(stderr, &error);
+                                            ExitCode::BUILD_FAILURE
+                                        })?;
+                                    if let Some(platform) = &target_plat {
+                                        plat_label = platform.label.canonical_form();
+                                    }
+                                    if !target_plat.as_ref().is_some_and(|platform| {
+                                        zel_rules::toolchain::platform_has_value(platform, &cv_ct)
+                                    }) {
                                         direct_constraints.push(cv_lbl.canonical_form());
                                     }
                                 } else if let Some(cs_p) =
