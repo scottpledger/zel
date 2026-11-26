@@ -49,8 +49,131 @@ struct ActionSpan {
 struct SamplerShared {
     stop: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
-    /// `(rel_ns, cpu_secs, rss_mb, load_avg)` samples collected every ~200ms.
-    samples: std::sync::Mutex<Vec<(i64, f64, f64, f64)>>,
+    samples: std::sync::Mutex<Vec<ResourceSample>>,
+    skyframe: Arc<std::sync::RwLock<Option<Arc<zel_skyframe::SkyframeExecutor>>>>,
+}
+
+#[derive(Clone, Copy)]
+struct ResourceSample {
+    rel_ns: i64,
+    process_cpu_seconds: f64,
+    process_rss_mb: f64,
+    load_average: Option<f64>,
+    system_cpu_ticks: Option<(u64, u64)>,
+    system_memory_mb: Option<f64>,
+    network_bytes: Option<(u64, u64)>,
+    worker_memory_mb: Option<f64>,
+    pressure: Option<[f64; 5]>,
+    skyframe_counts: Option<[(usize, usize); 7]>,
+}
+
+const SKYFRAME_METRICS: [(zel_skyframe::SkyFunctionName, &str, &str, &str); 7] = [
+    (
+        zel_skyframe::SkyFunctionName::PACKAGE,
+        "SkyFunction (PACKAGE)",
+        "package (total)",
+        "package (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::BZL_LOAD,
+        "SkyFunction (BZL_LOAD)",
+        "bzl_load (total)",
+        "bzl_load (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::GLOB,
+        "SkyFunction (GLOB)",
+        "glob (total)",
+        "glob (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::GLOBS,
+        "SkyFunction (GLOBS)",
+        "globs (total)",
+        "globs (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::CONFIGURED_TARGET,
+        "SkyFunction (CONFIGURED_TARGET)",
+        "configured target (total)",
+        "configured target (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::ASPECT,
+        "SkyFunction (ASPECT)",
+        "aspect (total)",
+        "aspect (done)",
+    ),
+    (
+        zel_skyframe::SkyFunctionName::ACTION_EXECUTION,
+        "SkyFunction (ACTION_EXECUTION)",
+        "action execution (total)",
+        "action execution (done)",
+    ),
+];
+
+#[derive(Clone, Copy)]
+struct ResourceSamplingOptions {
+    load_average: bool,
+    network: bool,
+    workers: bool,
+    pressure: bool,
+    skyframe_counts: bool,
+}
+
+impl ResourceSample {
+    fn collect(
+        started: Instant,
+        options: ResourceSamplingOptions,
+        skyframe: Option<&Arc<zel_skyframe::SkyframeExecutor>>,
+    ) -> Self {
+        let process_rss = crate::sys::process_resident_bytes(std::process::id())
+            .unwrap_or_else(crate::sys::resident_bytes);
+        let pressure = if options.pressure {
+            crate::sys::pressure_stall_percentages().map(|values| {
+                [
+                    values.get("cpu").copied().unwrap_or(0.0),
+                    values.get("memory-some").copied().unwrap_or(0.0),
+                    values.get("io-some").copied().unwrap_or(0.0),
+                    values.get("memory-full").copied().unwrap_or(0.0),
+                    values.get("io-full").copied().unwrap_or(0.0),
+                ]
+            })
+        } else {
+            None
+        };
+        Self {
+            rel_ns: started.elapsed().as_nanos().min(i64::MAX as u128) as i64,
+            process_cpu_seconds: crate::sys::cpu_seconds(),
+            process_rss_mb: process_rss as f64 / (1024.0 * 1024.0),
+            load_average: options.load_average.then(crate::sys::load_average),
+            system_cpu_ticks: crate::sys::system_cpu_ticks(),
+            system_memory_mb: crate::sys::system_memory_used_bytes()
+                .map(|bytes| bytes as f64 / (1024.0 * 1024.0)),
+            network_bytes: options
+                .network
+                .then(crate::sys::system_network_bytes)
+                .flatten(),
+            worker_memory_mb: options
+                .workers
+                .then(crate::sys::worker_resident_bytes)
+                .flatten()
+                .map(|bytes| bytes as f64 / (1024.0 * 1024.0)),
+            pressure,
+            skyframe_counts: if options.skyframe_counts {
+                skyframe.map(|executor| {
+                    let names: Vec<_> = SKYFRAME_METRICS.iter().map(|m| m.0).collect();
+                    let counts = executor.evaluator.function_counts(&names);
+                    std::array::from_fn(|index| {
+                        let name = SKYFRAME_METRICS[index].0;
+                        counts.get(&name).copied().unwrap_or_default()
+                    })
+                })
+            } else {
+                None
+            },
+        }
+    }
 }
 
 struct ResourceSampler {
@@ -59,16 +182,13 @@ struct ResourceSampler {
 }
 
 impl ResourceSampler {
-    fn start(started: Instant) -> Self {
+    fn start(started: Instant, options: ResourceSamplingOptions) -> Self {
+        let skyframe = Arc::new(std::sync::RwLock::new(None));
         let shared = Arc::new(SamplerShared {
             stop: std::sync::Mutex::new(false),
             cv: std::sync::Condvar::new(),
-            samples: std::sync::Mutex::new(vec![(
-                0,
-                crate::sys::cpu_seconds(),
-                crate::sys::resident_bytes() as f64 / (1024.0 * 1024.0),
-                crate::sys::load_average(),
-            )]),
+            samples: std::sync::Mutex::new(vec![ResourceSample::collect(started, options, None)]),
+            skyframe,
         });
         let sh = shared.clone();
         let h = std::thread::Builder::new()
@@ -84,12 +204,11 @@ impl ResourceSampler {
                     if *stop {
                         break;
                     }
-                    let rel_ns = started.elapsed().as_nanos().min(i64::MAX as u128) as i64;
-                    sh.samples.lock().unwrap().push((
-                        rel_ns,
-                        crate::sys::cpu_seconds(),
-                        crate::sys::resident_bytes() as f64 / (1024.0 * 1024.0),
-                        crate::sys::load_average(),
+                    let skyframe = sh.skyframe.read().unwrap().clone();
+                    sh.samples.lock().unwrap().push(ResourceSample::collect(
+                        started,
+                        options,
+                        skyframe.as_ref(),
                     ));
                 }
             })
@@ -100,7 +219,11 @@ impl ResourceSampler {
         }
     }
 
-    fn stop_and_take(&self, started: Instant) -> Vec<(i64, f64, f64, f64)> {
+    fn stop_and_take(
+        &self,
+        started: Instant,
+        options: ResourceSamplingOptions,
+    ) -> Vec<ResourceSample> {
         {
             let mut stop = self.shared.stop.lock().unwrap();
             *stop = true;
@@ -109,15 +232,14 @@ impl ResourceSampler {
         if let Some(h) = self.handle.lock().unwrap().take() {
             let _ = h.join();
         }
-        let rel_ns = started.elapsed().as_nanos().max(1).min(i64::MAX as u128) as i64;
+        let skyframe = self.shared.skyframe.read().unwrap().clone();
         let mut samples = self.shared.samples.lock().unwrap();
-        samples.push((
-            rel_ns,
-            crate::sys::cpu_seconds(),
-            crate::sys::resident_bytes() as f64 / (1024.0 * 1024.0),
-            crate::sys::load_average(),
-        ));
+        samples.push(ResourceSample::collect(started, options, skyframe.as_ref()));
         std::mem::take(&mut *samples)
+    }
+
+    fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        *self.shared.skyframe.write().unwrap() = Some(executor);
     }
 }
 
@@ -158,6 +280,8 @@ pub(crate) struct BuildObserver {
     out: Arc<BufferOutErr>,
     profile_path: Option<(String, bool)>,
     sampler: Option<ResourceSampler>,
+    resource_options: ResourceSamplingOptions,
+    skyframe_executor: std::sync::Mutex<Option<Arc<zel_skyframe::SkyframeExecutor>>>,
     default_profile: bool,
     output_base: String,
     invocation_id: String,
@@ -412,6 +536,7 @@ impl BuildObserver {
                         _ => {}
                     }
                 }
+
                 d.raw_values.last().cloned()
             })
         };
@@ -634,9 +759,6 @@ impl BuildObserver {
 
         let started = crate::command_start_instant();
         let cpu_at_start = crate::sys::cpu_seconds();
-        let sampler = profile_path
-            .as_ref()
-            .map(|_| ResourceSampler::start(started));
         let parse_bool =
             |n: &str, d: bool| match get(n).map(|s| s.trim().to_ascii_lowercase()).as_deref() {
                 Some("0") | Some("false") | Some("f") | Some("no") | Some("n") => false,
@@ -644,6 +766,16 @@ impl BuildObserver {
                 Some(_) => d,
                 None => d,
             };
+        let resource_options = ResourceSamplingOptions {
+            load_average: parse_bool("experimental_collect_load_average_in_profiler", true),
+            network: parse_bool("experimental_collect_system_network_usage", true),
+            workers: parse_bool("experimental_collect_worker_data_in_profiler", true),
+            pressure: parse_bool("experimental_collect_pressure_stall_indicators", false),
+            skyframe_counts: parse_bool("experimental_collect_skyframe_counts_in_profiler", false),
+        };
+        let sampler = profile_path
+            .as_ref()
+            .map(|_| ResourceSampler::start(started, resource_options));
         let perform_build = parse_bool("build", true);
         let record_all_mnemonics =
             parse_bool("experimental_record_metrics_for_all_mnemonics", false);
@@ -657,6 +789,8 @@ impl BuildObserver {
             out,
             profile_path,
             sampler,
+            resource_options,
+            skyframe_executor: std::sync::Mutex::new(None),
             default_profile,
             output_base: output_base.to_string(),
             invocation_id,
@@ -692,6 +826,16 @@ impl BuildObserver {
                 .and_then(|p| p.get_bool("experimental_convenience_symlinks_bep_event"))
                 .unwrap_or(true),
             convenience_symlinks: Default::default(),
+        }
+    }
+
+    pub(crate) fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        if self.profile_path.is_some() {
+            executor.set_profiler(Some(self.profiler.clone()));
+            if let Some(sampler) = &self.sampler {
+                sampler.set_skyframe_executor(executor.clone());
+            }
+            *self.skyframe_executor.lock().unwrap() = Some(executor);
         }
     }
 
@@ -1296,12 +1440,18 @@ impl BuildObserver {
             if !spans.is_empty() {
                 let bucket = 200_000_000i64;
                 let all: Vec<(i64, i64)> = spans.iter().map(|s| (s.start_ns, s.end_ns)).collect();
-                self.profiler.add_action_count_series(&all, bucket);
+                let local_cache_hits: Vec<(i64, i64)> = spans
+                    .iter()
+                    .filter(|s| s.cache_hit)
+                    .map(|s| (s.start_ns, s.end_ns))
+                    .collect();
                 let local: Vec<(i64, i64)> = spans
                     .iter()
                     .filter(|s| s.is_local_spawn)
                     .map(|s| (s.start_ns, s.end_ns))
                     .collect();
+                self.profiler
+                    .add_action_count_series(&all, &local, &local_cache_hits, bucket);
                 if !local.is_empty() {
                     let mut ts = profiler::TimeSeries::new(0, bucket);
                     for &(st, en) in &local {
@@ -1311,10 +1461,10 @@ impl BuildObserver {
                     if !v.is_empty() {
                         self.profiler.add_counter_series(
                             "action count (local)",
-                            None,
+                            Some("detailed_memory_dump"),
                             0,
                             bucket,
-                            &[("action".to_string(), v)],
+                            &[("local action".to_string(), v)],
                         );
                     }
                 }
@@ -1367,78 +1517,209 @@ impl BuildObserver {
         }
         // Counter lanes of `CollectLocalResourceUsage`.
         {
-            let wall = self.started.elapsed();
-            let ns = wall.as_nanos().max(1).min(i64::MAX as u128) as i64;
             let samples = self
                 .sampler
                 .as_ref()
-                .map(|s| s.stop_and_take(self.started))
+                .map(|s| s.stop_and_take(self.started, self.resource_options))
                 .unwrap_or_default();
-            if samples.len() >= 3 && ns >= 200_000_000 {
-                let bucket = 200_000_000i64;
-                let mut cpu_ts = profiler::TimeSeries::new(0, bucket);
-                let mut rss_ts = profiler::TimeSeries::new(0, bucket);
-                let mut load_ts = profiler::TimeSeries::new(0, bucket);
-                for win in samples.windows(2) {
-                    let (t0, c0, _, _) = win[0];
-                    let (t1, c1, r1, l1) = win[1];
-                    if t1 <= t0 {
-                        continue;
-                    }
-                    let dt_s = ((t1 - t0) as f64 / 1_000_000_000.0).max(1e-6);
-                    let cpu_cores = ((c1 - c0).max(0.0) / dt_s).min(64.0);
-                    cpu_ts.add_range(t0, t1, cpu_cores);
-                    rss_ts.add_range(t0, t1, r1);
-                    load_ts.add_range(t0, t1, l1);
+            let bucket = 200_000_000i64;
+            let mut process_cpu = profiler::TimeSeries::new(0, bucket);
+            let mut process_memory = profiler::TimeSeries::new(0, bucket);
+            let mut system_cpu = profiler::TimeSeries::new(0, bucket);
+            let mut system_memory = profiler::TimeSeries::new(0, bucket);
+            let mut network_down = profiler::TimeSeries::new(0, bucket);
+            let mut network_up = profiler::TimeSeries::new(0, bucket);
+            let mut load = profiler::TimeSeries::new(0, bucket);
+            let mut workers = profiler::TimeSeries::new(0, bucket);
+            let mut pressure_cpu = profiler::TimeSeries::new(0, bucket);
+            let mut pressure_memory = profiler::TimeSeries::new(0, bucket);
+            let mut pressure_io = profiler::TimeSeries::new(0, bucket);
+            let mut pressure_memory_full = profiler::TimeSeries::new(0, bucket);
+            let mut pressure_io_full = profiler::TimeSeries::new(0, bucket);
+            let mut skyframe_series: Vec<_> = SKYFRAME_METRICS
+                .iter()
+                .map(|(_, lane, total, done)| {
+                    (
+                        *lane,
+                        *total,
+                        *done,
+                        profiler::TimeSeries::new(0, bucket),
+                        profiler::TimeSeries::new(0, bucket),
+                    )
+                })
+                .collect();
+            let cpu_count = std::thread::available_parallelism()
+                .map(|n| n.get() as f64)
+                .unwrap_or(1.0);
+            for win in samples.windows(2) {
+                let (start, end) = (win[0], win[1]);
+                if end.rel_ns <= start.rel_ns {
+                    continue;
                 }
-                let cpu_v = cpu_ts.into_values();
-                let rss_v = rss_ts.into_values();
-                let load_v = load_ts.into_values();
-                let zeroes = vec![0.0; cpu_v.len().max(1)];
-                let series: [(&str, &[f64]); 8] = [
-                    ("CPU usage (Bazel)", &cpu_v),
-                    ("CPU usage (total)", &cpu_v),
-                    ("Memory usage (Bazel)", &rss_v),
-                    ("Memory usage (total)", &rss_v),
-                    ("Network Down usage (total)", &zeroes),
-                    ("Network Up usage (total)", &zeroes),
-                    ("System load average", &load_v),
-                    ("Total worker memory usage", &zeroes),
-                ];
-                for (lane, v) in series {
-                    if !v.is_empty() {
-                        self.profiler.add_counter_series(
-                            lane,
-                            None,
-                            0,
-                            bucket,
-                            &[(lane.to_string(), v.to_vec())],
+                let dt_s = (end.rel_ns - start.rel_ns) as f64 / 1_000_000_000.0;
+                let process_cpu_cores =
+                    ((end.process_cpu_seconds - start.process_cpu_seconds).max(0.0) / dt_s)
+                        .min(cpu_count);
+                process_cpu.add_range(start.rel_ns, end.rel_ns, process_cpu_cores);
+                process_memory.add_range(start.rel_ns, end.rel_ns, end.process_rss_mb);
+
+                if let (Some((t0, i0)), Some((t1, i1))) =
+                    (start.system_cpu_ticks, end.system_cpu_ticks)
+                {
+                    let elapsed = t1.saturating_sub(t0);
+                    if elapsed > 0 {
+                        let used = elapsed.saturating_sub(i1.saturating_sub(i0));
+                        system_cpu.add_range(
+                            start.rel_ns,
+                            end.rel_ns,
+                            used as f64 / elapsed as f64 * cpu_count,
                         );
                     }
                 }
-            } else {
-                let cpu = ((crate::sys::cpu_seconds() - self.cpu_at_start).max(0.0)
-                    / wall.as_secs_f64().max(0.001))
-                .min(64.0);
-                let rss_mb = crate::sys::resident_bytes() as f64 / (1024.0 * 1024.0);
-                let load = crate::sys::load_average();
-                let lanes: [(&str, f64); 8] = [
-                    ("CPU usage (Bazel)", cpu),
-                    ("CPU usage (total)", cpu),
-                    ("Memory usage (Bazel)", rss_mb),
-                    ("Memory usage (total)", rss_mb),
-                    ("Network Down usage (total)", 0.0),
-                    ("Network Up usage (total)", 0.0),
-                    ("System load average", load),
-                    ("Total worker memory usage", 0.0),
-                ];
-                for (lane, v) in lanes {
+                if let Some(memory_mb) = end.system_memory_mb {
+                    system_memory.add_range(start.rel_ns, end.rel_ns, memory_mb);
+                }
+                if let (Some((rx0, tx0)), Some((rx1, tx1))) =
+                    (start.network_bytes, end.network_bytes)
+                {
+                    let seconds = dt_s.max(0.001);
+                    network_down.add_range(
+                        start.rel_ns,
+                        end.rel_ns,
+                        rx1.saturating_sub(rx0) as f64 * 8.0 / seconds / 1_000_000.0,
+                    );
+                    network_up.add_range(
+                        start.rel_ns,
+                        end.rel_ns,
+                        tx1.saturating_sub(tx0) as f64 * 8.0 / seconds / 1_000_000.0,
+                    );
+                }
+                if let Some(value) = end.load_average {
+                    load.add_range(start.rel_ns, end.rel_ns, value);
+                }
+                if let Some(value) = end.worker_memory_mb {
+                    workers.add_range(start.rel_ns, end.rel_ns, value);
+                }
+                if let Some(values) = end.pressure {
+                    pressure_cpu.add_range(start.rel_ns, end.rel_ns, values[0]);
+                    pressure_memory.add_range(start.rel_ns, end.rel_ns, values[1]);
+                    pressure_io.add_range(start.rel_ns, end.rel_ns, values[2]);
+                    pressure_memory_full.add_range(start.rel_ns, end.rel_ns, values[3]);
+                    pressure_io_full.add_range(start.rel_ns, end.rel_ns, values[4]);
+                }
+                if let Some(counts) = end.skyframe_counts {
+                    for ((_, _, _, total, done), (total_count, done_count)) in
+                        skyframe_series.iter_mut().zip(counts.iter().copied())
+                    {
+                        total.add_range(start.rel_ns, end.rel_ns, total_count as f64);
+                        done.add_range(start.rel_ns, end.rel_ns, done_count as f64);
+                    }
+                }
+            }
+            let add = |lane: &str, name: &str, color: Option<&str>, ts: profiler::TimeSeries| {
+                let values = ts.into_values();
+                if !values.is_empty() {
+                    self.profiler.add_counter_series(
+                        lane,
+                        color,
+                        0,
+                        bucket,
+                        &[(name.to_string(), values)],
+                    );
+                }
+            };
+            add("CPU usage (Bazel)", "cpu", Some("good"), process_cpu);
+            add(
+                "Memory usage (Bazel)",
+                "memory",
+                Some("olive"),
+                process_memory,
+            );
+            add(
+                "CPU usage (total)",
+                "system cpu",
+                Some("rail_load"),
+                system_cpu,
+            );
+            add(
+                "Memory usage (total)",
+                "system memory",
+                Some("bad"),
+                system_memory,
+            );
+            if self.resource_options.network {
+                add(
+                    "Network Down usage (total)",
+                    "system network down (Mbps)",
+                    Some("rail_response"),
+                    network_down,
+                );
+                add(
+                    "Network Up usage (total)",
+                    "system network up (Mbps)",
+                    Some("rail_response"),
+                    network_up,
+                );
+            }
+            if self.resource_options.load_average {
+                add("System load average", "load", Some("generic_work"), load);
+            }
+            if self.resource_options.workers {
+                add(
+                    "Total worker memory usage",
+                    "workers memory",
+                    Some("rail_animation"),
+                    workers,
+                );
+            }
+            if self.resource_options.pressure {
+                add(
+                    "CPU pressure stall level",
+                    "cpu pressure (some)",
+                    Some("thread_state_running"),
+                    pressure_cpu,
+                );
+                add(
+                    "Memory pressure stall level",
+                    "memory pressure (some)",
+                    Some("rail_idle"),
+                    pressure_memory,
+                );
+                add(
+                    "Memory pressure stall level",
+                    "memory pressure (full)",
+                    Some("thread_state_unknown"),
+                    pressure_memory_full,
+                );
+                add(
+                    "I/O pressure stall level",
+                    "i/o pressure (some)",
+                    Some("cq_build_attempt_failed"),
+                    pressure_io,
+                );
+                add(
+                    "I/O pressure stall level",
+                    "i/o pressure (full)",
+                    Some("rail_animation"),
+                    pressure_io_full,
+                );
+            }
+            if self.resource_options.skyframe_counts {
+                for (lane, total_name, done_name, total, done) in skyframe_series {
+                    let total_values = total.into_values();
+                    let done_values = done.into_values();
+                    if total_values.is_empty() && done_values.is_empty() {
+                        continue;
+                    }
                     self.profiler.add_counter_series(
                         lane,
                         None,
                         0,
-                        ns,
-                        &[(lane.to_string(), vec![v, v])],
+                        bucket,
+                        &[
+                            (total_name.to_string(), total_values),
+                            (done_name.to_string(), done_values),
+                        ],
                     );
                 }
             }
@@ -1618,6 +1899,9 @@ impl BuildObserver {
         }
         // Profile.
         if let Some((path, _)) = &self.profile_path {
+            if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
+                executor.set_profiler(None);
+            }
             self.profiler.stop();
             let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
             if self.default_profile && path == &default_cmd_profile {
