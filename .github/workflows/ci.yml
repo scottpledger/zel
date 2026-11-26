@@ -76,21 +76,21 @@ jobs:
         with:
           key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || '' }}
 
-      - name: Run Cargo workspace unit & integration tests
-        run: cargo test --workspace --locked
+      - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
+        if: runner.os != 'Windows'
+        run: ./scripts/zel_compat_test.sh
 
-      - name: Report Ubuntu disk usage after tests
+      - name: Report Ubuntu disk usage after packaging
         if: always() && runner.os == 'Linux'
         shell: bash
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
 
-      - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
-        if: runner.os != 'Windows'
-        run: ./scripts/zel_compat_test.sh
+      - name: Run Cargo workspace unit & integration tests
+        run: cargo test --workspace --locked
 
-      - name: Report Ubuntu disk usage after packaging
+      - name: Report Ubuntu disk usage after tests
         if: always() && runner.os == 'Linux'
         shell: bash
         run: |
