@@ -524,10 +524,13 @@ fn help_topics() {
     let compf = s(&e.run(&["--batch"], &["help", "completion", "fish"]).stdout);
     assert!(compf.contains("complete -c zel"));
     assert!(compf.contains("complete -c bazel"));
-    let bad = e.run(&["--batch"], &["help", "completion", "zsh"]);
+    let compz = s(&e.run(&["--batch"], &["help", "completion", "zsh"]).stdout);
+    assert!(compz.starts_with("#compdef zel bazel"));
+    assert!(compz.contains("query --output=label //..."));
+    let bad = e.run(&["--batch"], &["help", "completion", "fishy"]);
     assert_eq!(bad.status.code(), Some(2));
     assert!(s(&bad.stderr).contains(
-        "The completion command only supports 'bash' or 'fish' as an argument, got 'zsh'"
+        "The completion command only supports 'bash', 'fish', or 'zsh' as an argument, got 'fishy'"
     ));
     let nc = e.run(&["--batch"], &["help", "nosuch"]);
     assert_eq!(nc.status.code(), Some(2));
