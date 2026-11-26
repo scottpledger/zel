@@ -2272,5 +2272,16 @@
         "scope": "Review and integrate issue 56 checkpoint 0804b00e, incorporate main, address Windows failures and macOS review thread, hosted validation."
       }
     ]
+  },
+  "ubuntu_followup_2026_11_26_2016": {
+    "observed_at": "2026-11-26T20:17:18.467596+00:00",
+    "main": "5979890e71b4efce8110191d057a534c7670a7a5",
+    "request": "Start cloud workers to update qualifying PRs with merged Ubuntu fix, address remaining failures and merge only after full acceptance and all required gates.",
+    "status": "Blocked on ownership and cloud-task observability. Prior PR 186/187 label-trigger requests from 20:04 have no task UUID/status and no visible new cloud workflow run; do not retry or take over without confirmed release. Many other PRs have earlier unconfirmed issue or PR label events; externally owned PRs and active owner PRs remain excluded. This runtime exposes neither the prior task-status/run-automation tools nor cross-session owner communication; no new dispatch attempted.",
+    "examples": {
+      "pr_207": "Prior issue worker completed, but PR had later cloud-agent-dispatch-pr label event at 06:56:39 with no known task/status; ownership unconfirmed.",
+      "pr_208": "Prior issue worker completed, but PR had later cloud-agent-dispatch-pr label event at 06:56:38 with no known task/status; ownership unconfirmed."
+    },
+    "next_action": "Recover task identifiers/status or get explicit ownership release from all relevant previous owners; use supported issue-aware cloud launches, incorporate current main, preserve issue scope and require fresh six-gate CI plus reviews before guarded merges."
   }
 }
