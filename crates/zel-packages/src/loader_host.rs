@@ -3083,6 +3083,9 @@ impl PackageLoader {
         if let Some(Value::Bool(true)) = s.fields.get("executable") {
             a.executable = true;
         }
+        if let Some(Value::Bool(true)) = s.fields.get("skip_validations") {
+            a.skip_validations = true;
+        }
         match s.fields.get("cfg") {
             Some(Value::String(c)) if c == "exec" || c == "host" => a.cfg_exec = true,
             Some(Value::String(_)) | Some(Value::None) | None => {}
@@ -4942,7 +4945,12 @@ impl PackageLoader {
                 l.name().to_string(),
                 Target::InputFile { label: l.clone() },
             );
-            if let Some(dv) = &default_vis {
+            if self.cfg.semantics.incompatible_no_implicit_file_export {
+                s.exported_files.insert(
+                    l.name().to_string(),
+                    vec![Label::parse_canonical("//visibility:private").unwrap()],
+                );
+            } else if let Some(dv) = &default_vis {
                 s.exported_files
                     .entry(l.name().to_string())
                     .or_insert_with(|| dv.clone());

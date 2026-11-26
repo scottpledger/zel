@@ -2321,15 +2321,15 @@ Key architectural deficits include:
   - *Zel behavior*: Zel does not look for, evaluate, or support `REPO.bazel`.
   - *Source refs*: `com.google.devtools.build.lib.skyframe.RepoFileFunction.java:55-185`; `com.google.devtools.build.lib.packages.RepoFileGlobals.java:29-85`.
 
-* **[MISSING] `--deleted_packages` Flag**:
+* **[SUPPORTED] `--deleted_packages` Flag**:
   - *Bazel behavior*: Bazel supports `--deleted_packages=<list>`, allowing users or tools to mark specific packages as nonexistent so Bazel ignores any BUILD files present in those directories (`PackageOptions.java:95-109`, `PackageLookupValue.java:55-73`).
-  - *Zel behavior*: Zel does not support `--deleted_packages` in options, package lookup, or package discovery.
-  - *Source refs*: `com.google.devtools.build.lib.pkgcache.PackageOptions.java:95-109`; `crates/zel-options/src/lib.rs`.
+  - *Zel behavior*: Package lookup and discovery honor main-repository and repository-qualified deleted packages.
+  - *Source refs*: `com.google.devtools.build.lib.pkgcache.PackageOptions.java:95-109`; `crates/zel-server/src/loading.rs`; `crates/zel-packages/src/lookup.rs`.
 
-* **[STUB] `--package_path` Multi-Root Support**:
+* **[SUPPORTED] `--package_path` Multi-Root Support**:
   - *Bazel behavior*: `--package_path` accepts a colon-separated list of filesystem directories (`dir1:dir2:%workspace%`). Packages and BUILD files are resolved across all roots in priority order (`PackageOptions.java:80-94`).
-  - *Zel behavior*: Zel only has a hardcoded string `map.insert("package_path", "%workspace%")` in `zel-server` (line 567) returned for `zel info package_path`. The server and Skyframe's `PackageLookupFunction` (`crates/zel-skyframe/src/lib.rs:528-583`) only check the single `workspace_root` directory. Multiple roots cannot be specified or searched.
-  - *Source refs*: `com.google.devtools.build.lib.pkgcache.PackageOptions.java:80-94`; `crates/zel-skyframe/src/lib.rs:528-583`; `crates/zel-server/src/lib.rs:567`.
+  - *Zel behavior*: Package lookup, recursive discovery, `.bzl` loading, and the execution forest use the ordered package roots.
+  - *Source refs*: `com.google.devtools.build.lib.pkgcache.PackageOptions.java:80-94`; `crates/zel-packages/src/lookup.rs`; `crates/zel-exec/src/layout.rs`.
 
 * **[DIFFERENT] Directory vs File Collision for `BUILD` / `BUILD.bazel`**:
   - *Bazel behavior*: Bazel explicitly checks that `BUILD.bazel` or `BUILD` is a regular file (`PackageLookupFunction.java`). If a directory is named `BUILD` or `BUILD.bazel`, Bazel ignores it or reports an error; it does not treat the parent directory as a package.

@@ -197,17 +197,21 @@ fn decode_latin1_if_utf8(s: String, decode_utf8: bool) -> String {
 /// Parses raw file `bytes` as Latin-1 (1 column per byte) without lossy UTF-8 replacement.
 pub fn parse_bytes(file: &str, bytes: &[u8]) -> ParseOutput {
     let is_utf8 = std::str::from_utf8(bytes).is_ok();
-    parse_inner(file, bytes, is_utf8)
+    parse_inner(file, bytes, is_utf8, false)
 }
 
 /// Parses `src` and returns scanner/parser errors plus the structural resolver errors.
 pub fn parse(file: &str, src: &str) -> ParseOutput {
-    parse_inner(file, src.as_bytes(), true)
+    parse_inner(file, src.as_bytes(), true, false)
 }
 
-fn parse_inner(file: &str, bytes: &[u8], decode_utf8: bool) -> ParseOutput {
+pub fn parse_bytes_with_type_syntax(file: &str, bytes: &[u8]) -> ParseOutput {
+    parse_inner(file, bytes, std::str::from_utf8(bytes).is_ok(), true)
+}
+
+fn parse_inner(file: &str, bytes: &[u8], decode_utf8: bool, type_syntax: bool) -> ParseOutput {
     let buf: Vec<char> = bytes.iter().map(|&b| b as char).collect();
-    let mut p = Parser::new(Lexer::new(file, buf));
+    let mut p = Parser::new(Lexer::new(file, buf), type_syntax);
     p.parse_file_input();
     let mut rerrs = std::mem::take(&mut p.rerrors);
     // The first pass (load bindings) runs before the traversal; the rest is in source order
@@ -1387,6 +1391,7 @@ const ERROR_LIMIT: usize = 5;
 
 struct Parser {
     lexer: Lexer,
+    type_syntax: bool,
     errors_count: usize,
     recovery_mode: bool,
     /// Structural resolver errors: `(traversal key offset (< 0: first pass), error offset, message)`.
@@ -1501,9 +1506,10 @@ fn is_forbidden_keyword(k: TK) -> bool {
 }
 
 impl Parser {
-    fn new(lexer: Lexer) -> Self {
+    fn new(lexer: Lexer, type_syntax: bool) -> Self {
         let mut p = Parser {
             lexer,
+            type_syntax,
             errors_count: 0,
             recovery_mode: false,
             rerrors: Vec::new(),
@@ -2192,11 +2198,15 @@ impl Parser {
         }
     }
 
-    /// Type annotations are disabled in Bazel by default: report and do not consume.
     fn maybe_parse_type_annotation_after(&mut self, expected: TK) {
         if self.kind() == expected {
-            let (s, k, v) = (self.lexer.start, self.lexer.kind, self.lexer.value.clone());
-            self.syntax_error_at(s, k, &v, "type annotations are disallowed");
+            if self.type_syntax {
+                self.next_token();
+                self.parse_test();
+            } else {
+                let (s, k, v) = (self.lexer.start, self.lexer.kind, self.lexer.value.clone());
+                self.syntax_error_at(s, k, &v, "type annotations are disallowed");
+            }
         }
     }
 
@@ -2464,12 +2474,14 @@ impl Parser {
 
     /// `parseTypeAliasStatementTail`: only the diagnostics (type syntax is disabled).
     fn parse_type_alias_tail(&mut self, type_start: isize) {
-        self.syntax_error_at(
-            type_start,
-            TK::Identifier,
-            &Val::Text("type".into()),
-            "type annotations are disallowed",
-        );
+        if !self.type_syntax {
+            self.syntax_error_at(
+                type_start,
+                TK::Identifier,
+                &Val::Text("type".into()),
+                "type annotations are disallowed",
+            );
+        }
         self.parse_ident();
         self.parse_optional_type_parameters();
         self.expect(TK::Equals);
@@ -2527,8 +2539,10 @@ impl Parser {
 
     fn parse_optional_type_parameters(&mut self) {
         if self.kind() == TK::LBracket {
-            let (s, k, v) = (self.lexer.start, self.lexer.kind, self.lexer.value.clone());
-            self.syntax_error_at(s, k, &v, "type annotations are disallowed");
+            if !self.type_syntax {
+                let (s, k, v) = (self.lexer.start, self.lexer.kind, self.lexer.value.clone());
+                self.syntax_error_at(s, k, &v, "type annotations are disallowed");
+            }
             self.next_token();
             self.parse_type_parameter();
             while self.kind() != TK::RBracket && self.kind() != TK::Eof {
@@ -2628,6 +2642,22 @@ mod tests {
                 "2:4: indentation error".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn type_syntax_preserves_normal_parsing_and_loads() {
+        let output = parse_bytes_with_type_syntax(
+            "defs.bzl",
+            b"load(':dep.bzl', 'value')\ndef f(x: list[str]) -> str:\n    return value\n",
+        );
+        assert!(output.errors.is_empty(), "{:?}", output.errors);
+        assert_eq!(output.loads.len(), 1);
+        assert!(!parse_bytes_with_type_syntax(
+            "defs.bzl",
+            b"def f(x: str) -> str:\n    return (\n"
+        )
+        .errors
+        .is_empty());
     }
 
     #[test]

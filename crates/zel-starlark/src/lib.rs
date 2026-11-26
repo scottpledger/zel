@@ -151,10 +151,10 @@ pub struct EvalContext {
     /// `true` if the last [`EvalContext::eval_file_checked`] failed before executing any
     /// statement (Bazel: "compilation" failed, as opposed to "initialization").
     pub static_failure: bool,
-    /// Skip the Bazel scanner/parser port (which, like Bazel without
-    /// `--experimental_starlark_type_syntax`, rejects type annotations): set for `@_builtins`,
-    /// which Bazel always parses with type syntax enabled.
+    /// Accept type annotations in the Bazel scanner/parser.
     pub allow_type_syntax: bool,
+    /// Skip the Bazel scanner/parser for embedded builtins.
+    pub skip_bazel_parser: bool,
     /// Canonical label of each `load()` label string (filled by the preload hook).
     pub canonical_loads: BTreeMap<String, String>,
     /// Globals of this module as seen by functions defined here but called from other modules.
@@ -243,6 +243,7 @@ impl EvalContext {
             load_symbol_positions: BTreeMap::new(),
             static_failure: false,
             allow_type_syntax: false,
+            skip_bazel_parser: false,
             canonical_loads: BTreeMap::new(),
             module_env: Arc::new(ModuleEnv::default()),
             strict_names: false,
@@ -388,8 +389,13 @@ impl EvalContext {
         self.static_failure = true;
         self.load_symbol_positions.clear();
         // Bazel's scanner/parser errors (recovering, capped at five parser errors) come first.
-        let parsed = if self.allow_type_syntax {
+        let parsed = if self.skip_bazel_parser {
             syntax::bazel_syntax::ParseOutput::empty()
+        } else if self.allow_type_syntax {
+            syntax::bazel_syntax::parse_bytes_with_type_syntax(
+                &self.file_name,
+                raw_bytes.unwrap_or(source.as_bytes()),
+            )
         } else if let Some(bytes) = raw_bytes {
             syntax::bazel_syntax::parse_bytes(&self.file_name, bytes)
         } else {
@@ -2924,12 +2930,20 @@ impl EvalContext {
                         )));
                     }
                 };
-                return Ok(Ok(Value::Depset(Arc::new(Depset::new_checked(
+                let depset = Depset::new_checked(
                     order,
                     direct,
                     transitive,
                     self.semantics.incompatible_always_check_depset_elements,
-                )?))));
+                )?;
+                if i64::from(depset.depth()) > i64::from(self.semantics.nested_set_depth_limit) {
+                    return Err(StarlarkError(format!(
+                        "depset depth {} exceeds limit ({})",
+                        depset.depth(),
+                        self.semantics.nested_set_depth_limit
+                    )));
+                }
+                return Ok(Ok(Value::Depset(Arc::new(depset))));
             }
             "glob" => {
                 let include = eval_pos

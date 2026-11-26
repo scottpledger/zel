@@ -19,6 +19,7 @@ mod analysis_phase;
 pub mod commands;
 pub mod daemon;
 mod exec_phase;
+mod extra_actions;
 mod failure;
 pub mod live;
 mod loading;
@@ -33,7 +34,6 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use zel_analysis::BuildConfigurationKey;
-use zel_cmdline::PackageIdentifier;
 use zel_events::BepEvent;
 use zel_exec::{plant_symlink_forest, CompactPersistentActionCache};
 use zel_options::ParsedCommandOptions;
@@ -2261,6 +2261,7 @@ impl BlazeRuntime {
                 &bin_dir,
                 &testlogs_dir,
                 &source_artifacts,
+                &build_loader.config().lookup.package_roots,
             ) {
                 writeln_bytes(
                     stderr,

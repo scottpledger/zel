@@ -70,6 +70,9 @@ pub struct Depset {
     pub direct: Vec<Value>,
     pub transitive: Vec<Arc<Depset>>,
     pub elem_type: Option<String>,
+    depth: u32,
+    // A compacted depth-1 node may retain its sole leaf in transitive children.
+    singleton: Option<Value>,
 }
 
 impl PartialEq for Depset {
@@ -183,6 +186,8 @@ impl Depset {
                 direct: Vec::new(),
                 transitive: Vec::new(),
                 elem_type: None,
+                depth: 0,
+                singleton: None,
             });
         }
         if stored_transitive.len() == 1
@@ -200,9 +205,34 @@ impl Depset {
                 direct: t0.direct.clone(),
                 transitive: t0.transitive.clone(),
                 elem_type: first_type,
+                depth: t0.depth,
+                singleton: t0.singleton.clone(),
             });
         }
         let id = DEPSET_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+        #[allow(clippy::mutable_key_type)]
+        let mut leaves: HashSet<Value> = dedup_direct.iter().cloned().collect();
+        let mut nonleaves = 0;
+        let mut max_child_depth = u32::from(!leaves.is_empty());
+        for t in &stored_transitive {
+            max_child_depth = max_child_depth.max(t.depth);
+            if t.depth == 1 {
+                leaves.insert(
+                    t.singleton
+                        .as_ref()
+                        .expect("depth-1 depset has one leaf")
+                        .clone(),
+                );
+            } else {
+                nonleaves += 1;
+            }
+        }
+        let depth = max_child_depth + u32::from(leaves.len() + nonleaves > 1);
+        let singleton = if depth == 1 {
+            leaves.into_iter().next()
+        } else {
+            None
+        };
         Ok(Self {
             id,
             order,
@@ -210,7 +240,13 @@ impl Depset {
             direct: dedup_direct,
             transitive: stored_transitive,
             elem_type: first_type,
+            depth,
+            singleton,
         })
+    }
+
+    pub fn depth(&self) -> u32 {
+        self.depth
     }
 
     /// Whether the set has no elements at all (Depset.truth() is !isEmpty()).
@@ -297,6 +333,91 @@ impl fmt::Display for Depset {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn depth_counts_distinct_hoisted_singletons() {
+        let a = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("x".into())],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let b = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("x".into())],
+                vec![],
+            )
+            .unwrap(),
+        );
+        let result = Depset::new(DepsetOrder::Default, vec![], vec![a, b]).unwrap();
+        assert_eq!(result.depth(), 1);
+        let compacted = Arc::new(result);
+        let duplicate = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("x".into())],
+            vec![Arc::clone(&compacted)],
+        )
+        .unwrap();
+        assert_eq!(duplicate.depth(), 1);
+        let parent = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("y".into())],
+                vec![compacted],
+            )
+            .unwrap(),
+        );
+        assert_eq!(parent.depth(), 2);
+        let grandchild = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("z".into())],
+            vec![parent],
+        )
+        .unwrap();
+        assert_eq!(grandchild.depth(), 3);
+    }
+
+    #[test]
+    fn depth_matches_bazel_for_flat_and_nested_sets() {
+        let empty = Depset::new(DepsetOrder::Default, vec![], vec![]).unwrap();
+        assert_eq!(empty.depth(), 0);
+
+        let singleton = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("a".into())],
+            vec![],
+        )
+        .unwrap();
+        assert_eq!(singleton.depth(), 1);
+
+        let flat = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![
+                    Value::String("a".into()),
+                    Value::String("b".into()),
+                    Value::String("c".into()),
+                ],
+                vec![],
+            )
+            .unwrap(),
+        );
+        assert_eq!(flat.depth(), 2);
+
+        let compacted = Depset::new(DepsetOrder::Default, vec![], vec![Arc::clone(&flat)]).unwrap();
+        assert_eq!(compacted.depth(), 2);
+
+        let nested = Depset::new(
+            DepsetOrder::Default,
+            vec![Value::String("d".into())],
+            vec![flat],
+        )
+        .unwrap();
+        assert_eq!(nested.depth(), 3);
+    }
 
     #[test]
     fn depset_parity_repr_identity_and_transitive_types() {

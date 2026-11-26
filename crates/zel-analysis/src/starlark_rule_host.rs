@@ -11,6 +11,12 @@ fn dispatch(
     mut pos: Vec<Value>,
     kw: BTreeMap<String, Value>,
 ) -> HostResult {
+    if name == "builtins.py_builtins.are_action_listeners_enabled" {
+        return Ok(Value::Bool(matches!(
+            st.cfg.build_options().get("experimental_action_listener"),
+            Some(crate::build_options::ConfigValue::List(list)) if !list.is_empty()
+        )));
+    }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", true);
         return if enabled {
