@@ -29,6 +29,7 @@ pub mod cycles;
 pub mod diff;
 pub mod engine;
 pub mod executor;
+pub mod frontier;
 pub mod recording_fs;
 pub mod watcher;
 

@@ -503,6 +503,7 @@ pub struct GraphSnapshotEntry {
     pub value: Arc<dyn SkyValue>,
     pub direct_deps: Vec<SkyKey>,
     pub reverse_deps: Vec<SkyKey>,
+    pub last_changed: Version,
 }
 
 impl Default for InMemoryMemoizingEvaluator {
@@ -770,6 +771,7 @@ impl InMemoryMemoizingEvaluator {
                         value: Arc::clone(value),
                         direct_deps: node.deps.iter().flatten().cloned().collect(),
                         reverse_deps: node.rdeps.iter().cloned().collect(),
+                        last_changed: node.last_changed,
                     },
                 ))
             })

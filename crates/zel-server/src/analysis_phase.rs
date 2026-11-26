@@ -243,6 +243,10 @@ pub(crate) struct AnalysisOutcome {
     pub skipped_targets: HashSet<String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
     pub skipped_incompatible: Vec<String>,
+    /// Sorted `FRONTIER_CANDIDATE:` lines for manifest-only remote analysis cache mode.
+    pub frontier_manifest: Vec<String>,
+    /// Whether this analysis should stop after emitting the manifest.
+    pub dump_frontier_manifest_only: bool,
 }
 
 fn is_test_command(parsed: &ParsedCommandOptions) -> bool {
@@ -1811,6 +1815,28 @@ impl BlazeRuntime {
             &skipped_targets,
             &extra_outputs,
         );
+        let dump_frontier_manifest_only =
+            crate::exec_phase::opt_last(parsed, "experimental_remote_analysis_cache_mode")
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("dump_upload_manifest_only"));
+        let frontier_manifest = if dump_frontier_manifest_only {
+            let mut labels: std::collections::BTreeSet<_> = reachable
+                .iter()
+                .map(|target| target.label.canonical_form())
+                .collect();
+            for target in &reachable {
+                for action in &target.actions {
+                    for input in action.inputs().into_iter().filter(|input| input.is_source) {
+                        labels.insert(input.owner_label.canonical_form());
+                    }
+                }
+            }
+            labels
+                .into_iter()
+                .map(|label| format!("FRONTIER_CANDIDATE: {label}"))
+                .collect()
+        } else {
+            Vec::new()
+        };
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
@@ -1819,6 +1845,8 @@ impl BlazeRuntime {
             conflict_failed,
             skipped_targets,
             skipped_incompatible,
+            frontier_manifest,
+            dump_frontier_manifest_only,
         })
     }
 }

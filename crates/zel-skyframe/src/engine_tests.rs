@@ -240,6 +240,7 @@ fn graph_snapshot_keeps_successful_values_and_edges_at_one_point_in_time() {
     assert_eq!(names(&snapshot[&key("top")].direct_deps), ["a", "bad"]);
     assert_eq!(names(&snapshot[&key("a")].reverse_deps), ["top"]);
     assert_eq!(num(Some(Arc::clone(&snapshot[&key("a")].value))), 1);
+    assert_eq!(snapshot[&key("a")].last_changed, 1);
 
     e.invalidate(&[key("a")]);
     let dirty_snapshot = e.snapshot_graph();

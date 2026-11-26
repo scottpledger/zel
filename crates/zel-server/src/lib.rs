@@ -1940,6 +1940,12 @@ impl BlazeRuntime {
             self.state_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
+        if analysis.dump_frontier_manifest_only {
+            for line in &analysis.frontier_manifest {
+                writeln_bytes(stdout, line);
+            }
+            return ExitCode::SUCCESS;
+        }
         // `RunUnder`: a label run_under must be an executable target.
         if command == "test" || command == "coverage" {
             if let Some(ru) = exec_phase::opt_last(&parsed, "run_under") {
@@ -3669,6 +3675,12 @@ impl BlazeRuntime {
                 Ok(a) => a,
                 Err(code) => return code,
             };
+        if analysis.dump_frontier_manifest_only {
+            for line in &analysis.frontier_manifest {
+                writeln_bytes(stdout, line);
+            }
+            return ExitCode::SUCCESS;
+        }
         let Some(Some(ct)) = analysis.roots.first().cloned() else {
             return ExitCode::BUILD_FAILURE;
         };
