@@ -925,6 +925,7 @@ pub fn analyze_starlark_rule(
         declared_trees: Mutex::new(BTreeSet::new()),
         declared_files: Mutex::new(BTreeSet::new()),
         declared_artifacts: Mutex::new(Vec::new()),
+        artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(attr_errors),
         make_vars,
         frozen: Mutex::new(false),

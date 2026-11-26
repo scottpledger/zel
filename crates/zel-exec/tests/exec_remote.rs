@@ -610,6 +610,95 @@ fn remote_strategy_executes_remotely_then_hits_the_remote_cache() {
 }
 
 #[test]
+fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
+    let root = tmp("coverage-materialize");
+    let er = root.join("ob/execroot/_main");
+    let server = FakeReapiServer::new();
+    server.set_executor(|ctx| {
+        let path = ctx
+            .command
+            .output_paths
+            .iter()
+            .find(|path| path.ends_with("coverage.dat"))
+            .expect("coverage output")
+            .clone();
+        let digest = ctx.server.put_blob(b"remote coverage");
+        Ok(ActionResult {
+            output_files: vec![OutputFile {
+                path,
+                digest: Some(digest),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    let opts = StrategyOptions {
+        spawn_strategy: vec!["remote".into()],
+        ..Default::default()
+    };
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &["--remote_download_outputs=minimal"],
+        opts,
+        DynamicOptions::default(),
+    );
+    let setup = er.join("test-setup.sh");
+    zel_exec::test_runner::install_test_setup(&setup).unwrap();
+    let spec = zel_exec::test_runner::TestSpec {
+        label: "//pkg:coverage_test".into(),
+        exe_path: er.join("bin/coverage_test"),
+        exe_runfiles_path: "bin/coverage_test".into(),
+        runfiles_dir: er.join("bin/coverage_test.runfiles"),
+        exec_root: er.clone(),
+        workspace_name: "_main".into(),
+        test_log_dir: er.join("bazel-out/testlogs/pkg/coverage_test"),
+        size: "small".into(),
+        timeout_secs: 30,
+        shard_count: 0,
+        runs_per_test: 1,
+        flaky_attempts: 1,
+        runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: zel_exec::test_runner::CancelConcurrentTests::Never,
+        run_under: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        base_env: Default::default(),
+        test_filter: None,
+        coverage: true,
+        coverage_script: None,
+        lcov_merger: None,
+        coverage_manifest: None,
+        zip_undeclared_outputs: false,
+        setup_script: setup,
+        kill_delay_ms: None,
+        test_tmpdir: None,
+        check_sharding_support: false,
+        test_runner_fail_fast: false,
+    };
+    let reporter = Reporter::new();
+    let test_exec = zel_exec::test_runner::TestExec {
+        runtime: &rt,
+        reporter: &reporter,
+        inputs: vec![],
+        execution_info: BTreeMap::new(),
+        resources: zel_exec::resources::ResourceSet::default(),
+        announce_subcommands: false,
+        config_checksum: "deadbeef".into(),
+        cache_results: false,
+        streamed_out: None,
+    };
+
+    let result = zel_exec::test_runner::run_test_in(&spec, Some(&test_exec)).unwrap();
+    assert!(result.status.is_passed());
+    assert_eq!(
+        std::fs::read(spec.test_log_dir.join("coverage.dat")).unwrap(),
+        b"remote coverage"
+    );
+}
+
+#[test]
 fn remote_is_not_usable_without_an_executor_or_for_local_spawns() {
     let root = tmp("noexec");
     let server = FakeReapiServer::new();
