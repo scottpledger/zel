@@ -62,15 +62,40 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Reduce Ubuntu Cargo artifact size
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
+          echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || '' }}
 
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
 
+      - name: Report Ubuntu disk usage after tests
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          if [ -d target ]; then du -sh target; fi
+
       - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
         if: runner.os != 'Windows'
         run: ./scripts/zel_compat_test.sh
+
+      - name: Report Ubuntu disk usage after packaging
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          if [ -d target ]; then du -sh target; fi
 
       - name: Verify self-hosted build of //crates:zel (Unix)
         if: runner.os != 'Windows'
