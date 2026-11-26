@@ -86,7 +86,9 @@ fn dispatch(
         };
         let groups = zel_packages::pkg_spec::PackageGroupContents::decode_canonical_groups(encoded);
         let target_pkg = target_label.package_identifier();
-        return Ok(Value::Bool(groups.iter().any(|g| g.contains(target_pkg))));
+        return Ok(Value::Bool(
+            zel_packages::pkg_spec::PackageGroupContents::contains_groups(&groups, target_pkg),
+        ));
     }
     if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
         return Ok(Value::Bool(true));

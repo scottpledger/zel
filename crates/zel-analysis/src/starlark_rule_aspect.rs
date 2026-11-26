@@ -698,7 +698,9 @@ fn apply_aspect_path(
                     }
                 }
             }
-            let (base_asp_inputs, _) = build_aspect_exec_inputs(base_def)?;
+            let (mut base_asp_inputs, _) = build_aspect_exec_inputs(base_def)?;
+            base_asp_inputs.private_attr_visibility_origin =
+                Label::parse_canonical(&base_def.defined_in.lock().unwrap()).ok();
             let sub_bundle = convert_rule_attrs(
                 &brule,
                 &base_asp_attrs,
@@ -730,7 +732,9 @@ fn apply_aspect_path(
         // 2. Toolchains and `exec_groups` of the main aspect (isolated from base target's and
         // caller's toolchains), resolved before converting the aspect's own attributes so
         // `cfg = config.exec(exec_group = ...)` uses the aspect's execution platforms.
-        let (ainputs, aspect_exec_groups) = build_aspect_exec_inputs(def)?;
+        let (mut ainputs, aspect_exec_groups) = build_aspect_exec_inputs(def)?;
+        ainputs.private_attr_visibility_origin =
+            Label::parse_canonical(&def.defined_in.lock().unwrap()).ok();
 
         // 3. The main aspect's own attributes (implicit dependencies and parameters).
         let mut aspect_attr_map: BTreeMap<String, Attribute> = BTreeMap::new();

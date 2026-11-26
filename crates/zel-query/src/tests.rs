@@ -2280,11 +2280,8 @@ fn visibility_environment_group_config_setting_javatests_and_included_negations(
         vec!["//java/com/foo:internal_lib"]
     );
 
-    // Sibling included package_group negative spec does not cancel sibling positive spec
-    assert_eq!(
-        ql(&ws, "visible(//a/sub:consumer, //vis:guarded)"),
-        vec!["//vis:guarded"]
-    );
+    // A negative spec in one included package_group blocks a sibling group's positive spec.
+    assert!(ql(&ws, "visible(//a/sub:consumer, //vis:guarded)").is_empty());
 
     // Invalid visibility label reports error
     let o_bad = q(&ws, "visible(//a/sub:consumer, //badvis:t)", |_, _| {});

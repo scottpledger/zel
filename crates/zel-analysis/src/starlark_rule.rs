@@ -97,6 +97,18 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Validates a rule attribute dependency with an optional `.bzl` origin for private aspect
+    /// attributes. Other dependency checks keep using the rule's own definition.
+    fn check_dependency_with_private_attr_origin(
+        &self,
+        consumer: &RuleInstance,
+        attr: &str,
+        dep: &ConfiguredTarget,
+        _origin: Option<&Label>,
+    ) -> Result<(), String> {
+        self.check_dependency(consumer, attr, dep)
+    }
+
     /// `(apparent name, canonical name)` entries of the repository mapping of the repository
     /// with canonical name `repo` (empty string = main repository). Used for the runfiles
     /// `_repo_mapping` manifest (`RepoMappingManifestAction`).
@@ -195,6 +207,8 @@ pub struct AspectExecResolution {
 #[derive(Clone)]
 pub struct AnalysisInputs {
     pub resolver: Arc<dyn DepResolver>,
+    /// Defining `.bzl` file used for visibility checks on private aspect attributes.
+    pub private_attr_visibility_origin: Option<Label>,
     /// Resolved toolchains: toolchain-type label → `ToolchainInfo` instance (or `None` for
     /// optional toolchains that did not resolve). Keyed by canonical label string.
     pub toolchains: BTreeMap<String, Value>,
@@ -229,6 +243,7 @@ impl AnalysisInputs {
     pub fn new(resolver: Arc<dyn DepResolver>) -> Self {
         Self {
             resolver,
+            private_attr_visibility_origin: None,
             toolchains: BTreeMap::new(),
             toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
