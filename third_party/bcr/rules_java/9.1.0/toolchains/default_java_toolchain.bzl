@@ -82,6 +82,7 @@ _BASE_TOOLCHAIN_CONFIGURATION = dict(
     header_compiler_direct = Label("//toolchains:turbine_direct"),
     ijar = Label("//toolchains:ijar"),
     javabuilder = Label("@remote_java_tools//:JavaBuilder"),
+    deps_checker = Label("@remote_java_tools//:ImportDepsChecker"),
     javac_supports_workers = True,
     jacocorunner = Label("@remote_java_tools//:jacoco_coverage_runner_filegroup"),
     jvm_opts = BASE_JDK9_JVM_OPTS,
