@@ -38,6 +38,17 @@ chmod +x "${LAUNCHER_DIR}/zel"
 # 1. Package zel (${READ_VERSION}) using the dev profile for fast test execution
 "${SCRIPT_DIR}/package_zel.sh"   --version="${READ_VERSION}"   --output_dir="${REL_DIR}"   --profile=dev
 
+for package in "${LAUNCHER_REL}" "${REL_DIR}"; do
+  for checksum in "${package}"/*.sha256; do
+    [[ -f "${checksum}" ]] || { echo "FAIL: Missing package checksums in ${package}" >&2; exit 1; }
+    if command -v sha256sum &>/dev/null; then
+      (cd "${package}" && sha256sum -c "$(basename "${checksum}")")
+    else
+      (cd "${package}" && shasum -a 256 -c "$(basename "${checksum}")")
+    fi
+  done
+done
+
 OS_NAME="$(uname -s | tr '[:upper:]' '[:lower:]')"
 ARCH_NAME="$(uname -m)"
 case "${ARCH_NAME}" in
@@ -48,11 +59,18 @@ esac
 
 ZEL_BIN="${REL_DIR}/zel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 BAZEL_BIN="${REL_DIR}/bazel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+NOJDK_BIN="${REL_DIR}/bazel_nojdk-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 
 [[ -x "${ZEL_BIN}" ]] || { echo "FAIL: Missing executable ${ZEL_BIN}" >&2; exit 1; }
 [[ -f "${ZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${ZEL_BIN}.sha256" >&2; exit 1; }
 [[ -x "${BAZEL_BIN}" ]] || { echo "FAIL: Missing executable ${BAZEL_BIN}" >&2; exit 1; }
 [[ -f "${BAZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${BAZEL_BIN}.sha256" >&2; exit 1; }
+[[ -x "${NOJDK_BIN}" ]] || { echo "FAIL: Missing executable ${NOJDK_BIN}" >&2; exit 1; }
+[[ -f "${NOJDK_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${NOJDK_BIN}.sha256" >&2; exit 1; }
+cmp -s "${ZEL_BIN}" "${BAZEL_BIN}" && cmp -s "${ZEL_BIN}" "${NOJDK_BIN}" || {
+  echo "FAIL: Packaged binaries differ" >&2
+  exit 1
+}
 
 # 2. Verify native `zel --version` and `bazel --version` output formats
 ZEL_VER_OUT="$("${ZEL_BIN}" --version)"
