@@ -147,6 +147,18 @@ impl BlazeRuntime {
                 } else {
                     !has_cli_aspects && !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg)
                 };
+                let can_reuse = if can_reuse {
+                    match r.project_inputs_changed() {
+                        Ok(changed) => !changed,
+                        Err(e) => {
+                            writeln_bytes(stderr, &format!("ERROR: {e}"));
+                            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                            return ExitCode::BUILD_FAILURE;
+                        }
+                    }
+                } else {
+                    false
+                };
                 if can_reuse {
                     r.update_for_command(acfg);
                     r
