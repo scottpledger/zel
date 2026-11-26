@@ -236,6 +236,7 @@ rust_library(
         ":zel_util",
         ":zel_vfs",
         "@crates//:rustls",
+        "@crates//:libc",
         "@crates//:rustls-native-certs",
         "@crates//:rustls-rustcrypto",
         "@crates//:ureq",

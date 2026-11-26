@@ -2192,7 +2192,7 @@ fn dispatch_object_inner(
             };
             let extract_opts = if extract_after {
                 Some(ExtractOptions {
-                    strip_prefix,
+                    strip_prefix: (!strip_prefix.is_empty()).then_some(strip_prefix),
                     strip_components: strip_components.max(0) as usize,
                     add_prefix: String::new(),
                     rename_files: rename_files.into_iter().collect(),
@@ -2282,7 +2282,7 @@ fn dispatch_object_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from);
             let opts = ExtractOptions {
-                strip_prefix,
+                strip_prefix: (!strip_prefix.is_empty()).then_some(strip_prefix),
                 strip_components: strip_components.max(0) as usize,
                 add_prefix: String::new(),
                 rename_files: rename_files.into_iter().collect(),
