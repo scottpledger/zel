@@ -134,7 +134,7 @@ impl Ws {
         configure: impl FnOnce(&mut QueryOpts, &mut FormatOpts, &mut PostOpts),
     ) -> PostOutcome {
         let resolver = self.resolver();
-        let tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+        let tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
         let mut qopts = QueryOpts::default();
         let mut fopts = FormatOpts::default();
         let mut popts = PostOpts::default();
@@ -149,6 +149,12 @@ impl Ws {
             &popts,
         )
     }
+}
+
+fn query_analysis_config() -> AnalysisConfig {
+    let mut config = AnalysisConfig::default();
+    config.platforms_repo = "platforms".into();
+    config
 }
 
 pub(crate) fn tree() -> Ws {
@@ -1920,7 +1926,7 @@ fn aquery_filter_chain_and_top_level_test_suite_behavior() {
 
     // Top-level test_suite is excluded even if a configured target for it already exists in TargetResolver.
     let resolver = ws.resolver();
-    let tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+    let tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
     let top = BuildConfigurationKey::default();
     let _ = crate::post_analysis::run_post_analysis(
         &resolver,
@@ -2698,7 +2704,7 @@ fn cquery_and_aquery_formatters_skyframe_state_and_starlark_validation() {
     );
 
     let resolver = ws.resolver();
-    let shared_tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+    let shared_tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
     let seed_popts = PostOpts {
         aquery: true,
         output: "summary".into(),

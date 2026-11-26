@@ -1182,6 +1182,126 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 }
 
 #[test]
+fn toolchain_resolution_reports_type_message_and_broken_target_settings() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl)
+def _use(ctx):
+    return []
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the custom toolchain")
+tc_impl(name = "impl")
+config_setting(name = "bad", values = {"not_an_option": "x"})
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", target_settings = [":bad"])
+use(name = "u")
+"#,
+        ),
+    ]);
+    let label = Label::parse_canonical("//:u").unwrap();
+    let (r, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("install the custom toolchain"), "{err}");
+
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:tc").unwrap()];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("unknown option: 'not_an_option'"), "{err}");
+}
+
+#[test]
+fn test_fragment_is_retained_for_config_settings_that_reference_test_options() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+config_setting(name = "test_option", values = {"test_filter": "foo"})
+config_setting(name = "other_option", values = {"cpu": "k8"})
+filegroup(name = "ordinary")
+filegroup(name = "test_fragment", transitive_configs = ["//command_line_option/fragment:test"])
+alias(name = "alias", actual = ":ordinary")
+label_flag(name = "flag", build_setting_default = ":ordinary")
+label_setting(name = "setting", build_setting_default = ":ordinary")
+label_flag(name = "selected_flag", build_setting_default = ":test_option")
+label_setting(name = "selected_setting", build_setting_default = ":test_option")
+"#,
+    )]);
+    let r = ws.resolver();
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert("test_filter".into(), "foo".into());
+    let has_test_options = |label: &str| {
+        r.analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap()
+            .configuration
+            .build_options()
+            .fragments
+            .contains_key(zel_analysis::build_options::TEST_OPTIONS)
+    };
+    assert!(has_test_options("//:test_option"));
+    assert!(!has_test_options("//:other_option"));
+    assert!(!has_test_options("//:ordinary"));
+    assert!(has_test_options("//:test_fragment"));
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        assert!(has_test_options(label), "{label}");
+    }
+    let ct = r
+        .analyze(&Label::parse_canonical("//:test_option").unwrap(), &cfg)
+        .unwrap();
+    assert!(
+        zel_analysis::select::matching_info(&ct.providers["ConfigMatchingProvider"])
+            .unwrap()
+            .0
+    );
+    for label in ["//:selected_flag", "//:selected_setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert!(
+            zel_analysis::select::matching_info(&ct.providers["ConfigMatchingProvider"])
+                .unwrap()
+                .0,
+            "{label}"
+        );
+    }
+    let trimmed = r
+        .analyze(&Label::parse_canonical("//:ordinary").unwrap(), &cfg)
+        .unwrap()
+        .configuration
+        .clone();
+    for label in ["//:test_option", "//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &trimmed)
+            .unwrap();
+        assert!(
+            !ct.configuration
+                .build_options()
+                .fragments
+                .contains_key(zel_analysis::build_options::TEST_OPTIONS),
+            "{label}"
+        );
+    }
+    cfg.keep_test = true;
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert!(ct.configuration.keep_test, "{label}");
+    }
+}
+
+#[test]
 fn build_setting_value_and_flag_values_config_setting() {
     let ws = Ws::new(&[
         (
@@ -2418,6 +2538,63 @@ r(name = "wants_blue", cv = ":blue")
 }
 
 #[test]
+fn genrule_script_actions_use_selected_execution_platform() {
+    let ws = Ws::new(&[(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+my_toolchain = rule(implementation = _impl)
+"#,
+    )]);
+    let long_command = format!("echo {} > $@", "x".repeat(70_000));
+    ws.write(
+        "BUILD",
+        &format!(
+            r#"
+load(":defs.bzl", "my_toolchain")
+constraint_setting(name = "kind")
+constraint_value(name = "special", constraint_setting = ":kind")
+platform(name = "default_exec", exec_properties = {{"platform": "default"}})
+platform(name = "special_exec", constraint_values = [":special"], exec_properties = {{"platform": "special", "removed": "platform"}})
+toolchain_type(name = "tt")
+my_toolchain(name = "impl")
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", exec_compatible_with = [":special"])
+genrule(name = "constraint", outs = ["constraint.txt"], cmd = "{long_command}", exec_compatible_with = [":special"], exec_properties = {{"removed": "", "target": "value"}})
+genrule(name = "toolchain", outs = ["toolchain.txt"], cmd = "{long_command}", toolchains = [":tt"], exec_properties = {{"removed": "", "target": "value"}})
+"#
+        ),
+    );
+    let mut acfg = AnalysisConfig::new();
+    acfg.execution_platform_patterns = vec!["//:default_exec".into(), "//:special_exec".into()];
+    acfg.toolchain_patterns = vec!["//:tc".into()];
+    let (resolver, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    for label in ["//:constraint", "//:toolchain"] {
+        let ct = resolver
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert_eq!(ct.typed_actions.len(), 2);
+        for action in &ct.typed_actions {
+            assert_eq!(
+                action.exec_platform.as_deref(),
+                Some("//:special_exec"),
+                "{label}: {}",
+                action.mnemonic
+            );
+            assert_eq!(
+                action.exec_properties.get("platform").map(String::as_str),
+                Some("special")
+            );
+            assert_eq!(
+                action.exec_properties.get("target").map(String::as_str),
+                Some("value")
+            );
+            assert!(!action.exec_properties.contains_key("removed"));
+        }
+    }
+}
+
+#[test]
 fn registered_execution_platforms_and_toolchain_patterns_expand_lazily() {
     let files: &[(&str, &str)] = &[
         (
@@ -2466,6 +2643,15 @@ use(name = "u")
     acfg.toolchain_patterns = vec!["//:all".to_string()];
     acfg.execution_platform_patterns = vec!["//:gizmo_exec".to_string()];
     assert_eq!(analyze(acfg).unwrap(), "bazel-out/k8-fastbuild/bin/o");
+    // Negative platform patterns remove preceding matches, but a later positive restores them.
+    let mut acfg = AnalysisConfig::new();
+    acfg.toolchain_patterns = vec!["//:all".to_string()];
+    acfg.execution_platform_patterns =
+        vec!["//:gizmo_exec".to_string(), "-//:gizmo_exec".to_string()];
+    assert!(analyze(acfg.clone()).is_err());
+    acfg.execution_platform_patterns
+        .push("//:gizmo_exec".to_string());
+    assert!(analyze(acfg).is_ok());
     // A pattern naming a non-toolchain target is an error (and only when toolchains are needed).
     let mut acfg = AnalysisConfig::new();
     acfg.toolchain_patterns = vec!["//:impl".to_string()];
