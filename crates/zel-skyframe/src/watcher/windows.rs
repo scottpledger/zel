@@ -17,6 +17,8 @@ use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread::{self, JoinHandle};
 use zel_vfs::PathFragment;
 
 const FILE_LIST_DIRECTORY: u32 = 1;
@@ -232,12 +234,12 @@ struct RootWatch {
 }
 
 #[derive(Default)]
-pub(super) struct Backend {
+struct WatchState {
     watches: BTreeMap<PathFragment, RootWatch>,
 }
 
-impl Backend {
-    pub fn watch(&mut self, root: &PathFragment) -> Result<bool, String> {
+impl WatchState {
+    fn watch(&mut self, root: &PathFragment) -> Result<bool, String> {
         if self.watches.contains_key(root) {
             return Ok(false);
         }
@@ -256,7 +258,7 @@ impl Backend {
         Ok(true)
     }
 
-    pub fn drain(&mut self) -> Result<WatchView, String> {
+    fn drain(&mut self) -> Result<WatchView, String> {
         let mut view = WatchView::default();
         for (root, watch) in &mut self.watches {
             if let Some((parent, sentinel)) = &mut watch.parent {
@@ -266,13 +268,93 @@ impl Backend {
         }
         Ok(view)
     }
+}
+
+enum Command {
+    Watch(PathFragment, mpsc::SyncSender<Result<bool, String>>),
+    Drain(mpsc::SyncSender<Result<WatchView, String>>),
+}
+
+struct Worker {
+    commands: mpsc::Sender<Command>,
+    thread: JoinHandle<()>,
+}
+
+#[derive(Default)]
+pub(super) struct Backend {
+    worker: Option<Worker>,
+    count: usize,
+}
+
+impl Backend {
+    pub fn watch(&mut self, root: &PathFragment) -> Result<bool, String> {
+        if self.worker.is_none() {
+            let (commands, receiver) = mpsc::channel();
+            // Windows cancels outstanding asynchronous I/O when its initiating thread exits.
+            // Keep every watch request, rearm, and cancellation on this backend's owner thread.
+            let thread = thread::Builder::new()
+                .name("zel-watchfs-windows".into())
+                .spawn(move || {
+                    let mut state = WatchState::default();
+                    while let Ok(command) = receiver.recv() {
+                        match command {
+                            Command::Watch(root, reply) => {
+                                let _ = reply.send(state.watch(&root));
+                            }
+                            Command::Drain(reply) => {
+                                let _ = reply.send(state.drain());
+                            }
+                        }
+                    }
+                })
+                .map_err(|error| format!("start watch thread: {error}"))?;
+            self.worker = Some(Worker { commands, thread });
+        }
+        let (reply, result) = mpsc::sync_channel(0);
+        self.worker
+            .as_ref()
+            .unwrap()
+            .commands
+            .send(Command::Watch(root.clone(), reply))
+            .map_err(|_| "watch thread stopped".to_string())?;
+        let added = result
+            .recv()
+            .map_err(|_| "watch thread stopped".to_string())??;
+        if added {
+            self.count += 1;
+        }
+        Ok(added)
+    }
+
+    pub fn drain(&mut self) -> Result<WatchView, String> {
+        let Some(worker) = &self.worker else {
+            return Ok(WatchView::default());
+        };
+        let (reply, result) = mpsc::sync_channel(0);
+        worker
+            .commands
+            .send(Command::Drain(reply))
+            .map_err(|_| "watch thread stopped".to_string())?;
+        result
+            .recv()
+            .map_err(|_| "watch thread stopped".to_string())?
+    }
 
     pub fn watch_node(&mut self, _path: &PathFragment) -> Result<(), String> {
         Ok(())
     }
 
     pub fn count(&self) -> usize {
-        self.watches.len()
+        self.count
+    }
+}
+
+impl Drop for Backend {
+    fn drop(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            drop(worker.commands);
+            let _ = worker.thread.join();
+        }
     }
 }
 
@@ -327,5 +409,46 @@ mod tests {
         assert!(backend.drain().is_err());
         drop(backend);
         std::fs::remove_dir_all(parent).unwrap();
+    }
+
+    #[test]
+    fn requests_survive_registering_and_draining_threads_exiting() {
+        let path =
+            std::env::temp_dir().join(format!("zel-watch-thread-test-{}", std::process::id()));
+        std::fs::create_dir_all(&path).unwrap();
+        let file = path.join("input.txt");
+        std::fs::write(&file, "initial").unwrap();
+        let root = PathFragment::create(path.to_str().unwrap());
+        let expected = root.get_relative_str("input.txt");
+        let root_for_thread = root.clone();
+        let mut backend = std::thread::spawn(move || {
+            let mut backend = Backend::default();
+            backend.watch(&root_for_thread).unwrap();
+            backend
+        })
+        .join()
+        .unwrap();
+
+        for content in ["first edit", "second edit"] {
+            std::fs::write(&file, content).unwrap();
+            // Each drain rearms the request; the caller also exits before the next edit.
+            let expected = expected.clone();
+            backend = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                loop {
+                    let view = backend.drain().unwrap();
+                    if view.affects_path(&expected, false) {
+                        break;
+                    }
+                    assert!(std::time::Instant::now() < deadline, "edit not reported");
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                backend
+            })
+            .join()
+            .unwrap();
+        }
+        drop(backend);
+        std::fs::remove_dir_all(path).unwrap();
     }
 }
