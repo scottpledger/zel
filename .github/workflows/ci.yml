@@ -87,6 +87,13 @@ jobs:
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
 
+      - name: Verify self-hosted build of //crates:zel (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
+          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
+          rm -rf /tmp/zel-ci-selfhost
+
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
 
@@ -96,12 +103,6 @@ jobs:
         run: |
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
           if [ -d target ]; then du -sh target; fi
-
-      - name: Verify self-hosted build of //crates:zel (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
 
       - name: Verify zel CLI smoke tests (Windows)
         if: runner.os == 'Windows'
