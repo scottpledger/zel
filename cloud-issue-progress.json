@@ -2228,5 +2228,23 @@
       "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
       "additional_evidence": "Duplicate session 365f3ecc-ce32-4ff0-a5a5-71aa60374f02 confirms cancelled assignment, no issue implementation/commits, relinquished ownership. Preserve its pre-existing unrelated modified BCR JSON files and saved plan."
     }
+  ],
+  "windows_dispatch_2026_11_26": [
+    {
+      "issue": 56,
+      "pr": 187,
+      "task_id": "ece76e74-f05b-41f0-87af-a77f035ad0f0",
+      "status": "requested; execution unconfirmed; do not duplicate",
+      "prior_head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
+      "ownership": "original PR owner explicitly released with no unpushed work; known duplicate session relinquished, saved artifacts and unrelated files preserved."
+    },
+    {
+      "issue": 61,
+      "pr": 186,
+      "task_id": "8e4e6669-c613-4de2-926c-eed5e73a99e7",
+      "status": "requested; execution unconfirmed; do not duplicate",
+      "prior_head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17",
+      "ownership": "original PR owner explicitly released with no unpushed work; both known duplicate sessions relinquished; saved plans preserved."
+    }
   ]
 }
