@@ -725,6 +725,7 @@ mod tests {
             tools: Vec::new(),
             unused_inputs_list: None,
             java_compile: None,
+            deferred_command_line: None,
         }
     }
 

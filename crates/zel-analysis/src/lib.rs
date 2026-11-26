@@ -38,7 +38,7 @@ pub mod starlark_rule;
 pub mod transition;
 
 pub use action::*;
-pub use args::{expand_tree_artifact_args, TREE_MARKER};
+pub use args::{expand_tree_artifact_args, DeferredArgs, TREE_MARKER};
 pub use runfiles::*;
 
 /// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
@@ -1619,49 +1619,56 @@ pub struct ParamFileWriteSpec {
     pub format: ParamFileFormat,
     pub flag_groups: Vec<(usize, usize)>,
     pub flags_only: bool,
+    pub deferred: Option<DeferredArgs>,
 }
 
 impl ParamFileWriteSpec {
     /// Returns true if any argument contains a deferred tree-artifact placeholder.
     pub fn has_tree_artifacts(&self) -> bool {
-        self.args.iter().any(|s| s.contains("\u{1}ZEL_TREE"))
+        self.deferred.is_some() || self.args.iter().any(|s| s.contains("\u{1}ZEL_TREE"))
     }
 
     /// Expands tree-artifact placeholders via `list_dir` and renders the parameter file bytes.
     pub fn render_expanded(
         &self,
+        inputs: &[Artifact],
         list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
     ) -> Result<Vec<u8>, String> {
-        let mut lines = if self.format == ParamFileFormat::FlagPerLine
-            && !self.flag_groups.is_empty()
-        {
-            let mut collapsed = Vec::with_capacity(self.flag_groups.len());
+        let expanded;
+        let (args, groups) = if let Some(deferred) = &self.deferred {
+            expanded = deferred.expand(inputs, list_dir)?;
+            (&expanded.0, &expanded.1)
+        } else {
+            (&self.args, &self.flag_groups)
+        };
+        let mut lines = if self.format == ParamFileFormat::FlagPerLine && !groups.is_empty() {
+            let mut collapsed = Vec::with_capacity(groups.len());
             let mut cursor = 0usize;
-            for &(start, end) in &self.flag_groups {
-                if end == 0 || start >= self.args.len() || start >= end {
+            for &(start, end) in groups {
+                if end == 0 || start >= args.len() || start >= end {
                     continue;
                 }
                 let s = start;
-                let e = end.min(self.args.len());
+                let e = end.min(args.len());
                 while cursor < s {
                     let expanded =
-                        crate::expand_tree_artifact_args(&self.args[cursor..cursor + 1], list_dir)?;
+                        crate::expand_tree_artifact_args(&args[cursor..cursor + 1], list_dir)?;
                     collapsed.extend(expanded);
                     cursor += 1;
                 }
-                let expanded = crate::expand_tree_artifact_args(&self.args[s..e], list_dir)?;
+                let expanded = crate::expand_tree_artifact_args(&args[s..e], list_dir)?;
                 crate::args::collapse_flag_per_line_group(expanded, &mut collapsed);
                 cursor = e;
             }
-            while cursor < self.args.len() {
+            while cursor < args.len() {
                 let expanded =
-                    crate::expand_tree_artifact_args(&self.args[cursor..cursor + 1], list_dir)?;
+                    crate::expand_tree_artifact_args(&args[cursor..cursor + 1], list_dir)?;
                 collapsed.extend(expanded);
                 cursor += 1;
             }
             collapsed
         } else {
-            crate::expand_tree_artifact_args(&self.args, list_dir)?
+            crate::expand_tree_artifact_args(args, list_dir)?
         };
         if self.flags_only {
             lines.retain(|s| s.starts_with("--"));
@@ -1765,6 +1772,8 @@ pub enum ActionAnalysisMetadata {
         unused_inputs_list: Option<Artifact>,
         /// Reduced-classpath data of a `JavaCompileAction` (`--experimental_java_classpath=bazel`).
         java_compile: Option<Box<JavaCompileSpec>>,
+        /// Original spawn when its command line must be evaluated after input discovery.
+        deferred_command_line: Option<Box<Action>>,
     },
     FileWriteAction {
         owner: Label,
@@ -1879,9 +1888,13 @@ impl ActionAnalysisMetadata {
                 inputs,
                 outputs,
                 unused_inputs_list,
+                deferred_command_line,
                 ..
             } => {
                 fp.add_strings(argv);
+                if let Some(action) = deferred_command_line {
+                    fp.add_str(&action.key());
+                }
                 for (k, v) in env {
                     fp.add_str(k).add_str(v);
                 }
@@ -1921,6 +1934,9 @@ impl ActionAnalysisMetadata {
                         .add_i32(spec.flag_groups.len() as i32);
                     for &(s, e) in &spec.flag_groups {
                         fp.add_i32(s as i32).add_i32(e as i32);
+                    }
+                    if let Some(deferred) = &spec.deferred {
+                        fp.add_str(&deferred.fingerprint());
                     }
                 }
             }

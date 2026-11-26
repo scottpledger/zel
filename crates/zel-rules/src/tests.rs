@@ -1262,7 +1262,10 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         ("e/c.h", ""),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (argv, params) = ct.typed_actions[0].command_line();
+    let expanded = ct.typed_actions[0]
+        .expand_command_line(&|dir| Err(format!("unexpected tree: {dir}")))
+        .unwrap();
+    let (argv, params) = expanded.command_line();
     assert_eq!(
         argv,
         vec![
@@ -1275,11 +1278,12 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         String::from_utf8(params[0].1.clone()).unwrap(),
         "-Id\n-Ie\n--out\nbazel-out/k8-fastbuild/bin/o\n"
     );
-    // The lowered flat model writes the param file first and feeds it to the spawn.
-    assert_eq!(ct.actions.len(), 2);
-    assert_eq!(ct.actions[0].mnemonic(), "FileWrite");
-    assert_eq!(ct.actions[1].mnemonic(), "Tool");
-    assert!(ct.actions[1]
+    // Runtime lowering writes the param file first and feeds it to the spawn.
+    let lowered = expanded.lower();
+    assert_eq!(lowered.len(), 2);
+    assert_eq!(lowered[0].mnemonic(), "FileWrite");
+    assert_eq!(lowered[1].mnemonic(), "Tool");
+    assert!(lowered[1]
         .inputs()
         .iter()
         .any(|i| i.exec_path.to_string().ends_with("o-0.params")));
@@ -2152,7 +2156,7 @@ undeclared = rule(implementation = _bad)
 }
 
 #[test]
-fn tree_artifact_args_use_expansion_markers() {
+fn tree_artifact_args_expand_at_execution() {
     let ws = Ws::new(&[
         (
             "defs.bzl",
@@ -2172,16 +2176,15 @@ r = rule(implementation = _impl)
         ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n"),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (_, argv, _, _) = spawn_of(&ct, 1);
-    let marker = &argv[4];
-    assert!(marker.starts_with(zel_analysis::TREE_MARKER), "{argv:?}");
-    let expanded = zel_analysis::expand_tree_artifact_args(&argv, &|d| {
-        assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
-        Ok(vec![format!("{d}/a"), format!("{d}/b")])
-    })
-    .unwrap();
+    let expanded = ct.typed_actions[1]
+        .expand_command_line(&|d| {
+            assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
+            Ok(vec![format!("{d}/a"), format!("{d}/b")])
+        })
+        .unwrap();
+    let (argv, _) = expanded.command_line();
     assert_eq!(
-        &expanded[4..],
+        &argv[4..],
         &[
             "--in=bazel-out/k8-fastbuild/bin/d/a".to_string(),
             "--in=bazel-out/k8-fastbuild/bin/d/b".to_string(),

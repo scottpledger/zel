@@ -1397,7 +1397,33 @@ tree_flag_rule = rule(implementation = _impl)
     let cache = CompactPersistentActionCache::new();
     let reporter = Reporter::new();
     let opts = ExecOptions::default();
-    for act in &ct.actions {
+    let spawn = ct
+        .typed_actions
+        .iter()
+        .find(|a| {
+            a.outputs
+                .iter()
+                .any(|o| o.exec_path.path_string().ends_with("/result.out"))
+        })
+        .expect("spawn action for result.out");
+    let expanded = spawn
+        .expand_command_line(&|dir| {
+            let root = execroot.get_relative(&PathFragment::create(dir));
+            let mut entries: Vec<String> = exec_fs
+                .readdir(&root)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            entries.sort();
+            Ok(entries
+                .into_iter()
+                .map(|name| format!("{dir}/{name}"))
+                .collect())
+        })
+        .unwrap();
+    let lowered = expanded.lower();
+    for act in &lowered {
         if act.mnemonic() == "FileWrite" {
             let res =
                 execute_action_with(act, &execroot, &exec_fs, &cache, &reporter, &opts).unwrap();
@@ -1427,8 +1453,7 @@ tree_flag_rule = rule(implementation = _impl)
         )
     );
 
-    let spawn_meta = ct
-        .actions
+    let spawn_meta = lowered
         .iter()
         .find(|a| {
             a.outputs()
@@ -1439,23 +1464,8 @@ tree_flag_rule = rule(implementation = _impl)
     let zel_analysis::ActionAnalysisMetadata::SpawnAction { ref argv, .. } = *spawn_meta else {
         panic!("expected SpawnAction");
     };
-    let expanded_argv = zel_analysis::expand_tree_artifact_args(argv, &|dir| {
-        let root = execroot.get_relative(&PathFragment::create(dir));
-        let mut entries: Vec<String> = exec_fs
-            .readdir(&root)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
-        entries.sort();
-        Ok(entries
-            .into_iter()
-            .map(|name| format!("{dir}/{name}"))
-            .collect())
-    })
-    .unwrap();
     assert_eq!(
-        &expanded_argv[1..],
+        &argv[1..],
         &[
             format!("@{}", params_rel.path_string()),
             "static_pos".to_string(),
