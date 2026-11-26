@@ -2879,6 +2879,31 @@ impl DepResolver for TargetResolver {
                 dep.describe_with_aliases(false)
             ));
         }
+        let enforce_constraints = self
+            .stack_cfg
+            .lock()
+            .unwrap()
+            .last()
+            .map(|config| config.bool_option("enforce_constraints", true))
+            .unwrap_or_else(|| dep.configuration.bool_option("enforce_constraints", true));
+        if enforce_constraints
+            && !matches!(
+                attr,
+                "compatible_with"
+                    | "restricted_to"
+                    | "fulfills"
+                    | "visibility"
+                    | "includes"
+                    | "transitive_visibility"
+                    | "target_compatible_with"
+                    | "exec_compatible_with"
+                    | "exec_group_compatible_with"
+            )
+            && !attr.starts_with('$')
+            && !attr.starts_with("[toolchain dependency:")
+        {
+            crate::constraints::check_dependency(consumer, attr, dep, &self.loader)?;
+        }
         if errors.is_empty() {
             Ok(())
         } else {

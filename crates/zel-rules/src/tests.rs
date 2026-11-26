@@ -4876,6 +4876,81 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
 }
 
 #[test]
+fn legacy_environment_constraints_check_dependencies_and_fulfills() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _dependency_impl(ctx):
+    return []
+def _consumer_impl(ctx):
+    _ = ctx.attr.dep
+    return []
+dependency = rule(implementation = _dependency_impl)
+consumer = rule(implementation = _consumer_impl, attrs = {"dep": attr.label()})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "consumer", "dependency")
+environment(name = "a")
+environment(name = "b", fulfills = [":a"])
+environment(name = "c", fulfills = [":b"])
+environment(name = "other")
+environment_group(name = "envs", environments = [":a", ":b", ":c", ":other"], defaults = [":a"])
+dependency(name = "transitive", restricted_to = [":c"])
+consumer(name = "compatible", restricted_to = [":a"], dep = ":transitive")
+dependency(name = "incompatible", restricted_to = [":other"])
+consumer(name = "incompatible_consumer", dep = ":incompatible")
+"#,
+        ),
+    ]);
+
+    let result = ws.analyze("//:compatible");
+    assert!(result.is_ok(), "{result:?}");
+    let target = result.unwrap();
+    let loader = PackageLoader::new(LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    ));
+    assert!(constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:a").unwrap()],
+        &loader
+    )
+    .is_ok());
+    let target_environment_error = constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:b").unwrap()],
+        &loader,
+    )
+    .unwrap_err();
+    assert!(
+        target_environment_error.contains("does not support target environment //:b"),
+        "{target_environment_error}"
+    );
+    let error = ws.analyze("//:incompatible_consumer").unwrap_err();
+    assert!(
+        error.contains("does not support environment //:a"),
+        "{error}"
+    );
+
+    let mut config = BuildConfigurationKey::target("k8", "fastbuild");
+    config
+        .options
+        .insert("enforce_constraints".into(), "false".into());
+    let (resolver, config) = ws.resolver_with(config, AnalysisConfig::new());
+    let target = resolver
+        .analyze(
+            &Label::parse_canonical("//:incompatible_consumer").unwrap(),
+            &config,
+        )
+        .unwrap();
+    assert_eq!(target.label.canonical_form(), "//:incompatible_consumer");
+}
+
+#[test]
 fn package_specification_info_contains_matches_specs_and_includes() {
     let ws = Ws::new(&[
         (

@@ -2049,6 +2049,8 @@ fn dispatch_object_inner(
                 Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
                 _ => 600,
             };
+            let timeout =
+                crate::rt::scale_timeout_seconds(timeout, rt.opts.experimental_scale_timeouts);
             let envm = arg(args, kwr, 2, "environment");
             let quiet = bool_arg(args, kwr, 3, "quiet", true);
             let wd = match arg(args, kwr, 4, "working_directory") {
@@ -3168,6 +3170,7 @@ impl Rt {
         let mut d = Downloader::new();
         d.distdirs = self.opts.distdirs.clone();
         d.disable_download = self.opts.disable_download;
+        d.timeout = crate::rt::scale_timeout(d.timeout, self.opts.experimental_scale_timeouts);
         if let Some(c) = &self.opts.repository_cache {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }

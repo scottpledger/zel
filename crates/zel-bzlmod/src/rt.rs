@@ -26,6 +26,7 @@ pub struct ExternalOptions {
     /// `BuildLanguageOptions.stableFingerprint` of the command's Starlark semantics.
     pub semantics_fingerprint: Vec<u8>,
     pub download_retries: u32,
+    pub experimental_scale_timeouts: f64,
     pub client_env: BTreeMap<String, String>,
     pub vendor_dir: Option<PathBuf>,
     pub force: bool,
@@ -53,6 +54,7 @@ impl Default for ExternalOptions {
             downloader_rewriter: None,
             semantics_fingerprint: Vec::new(),
             download_retries: 5,
+            experimental_scale_timeouts: 1.0,
             client_env: BTreeMap::new(),
             vendor_dir: None,
             force: false,
@@ -539,8 +541,64 @@ const BZL_BUILTIN_NAMES: &[&str] = &[
     "__do_not_use_fail_with_incompatible_use_cc_configure_from_rules_cc",
 ];
 
+pub(crate) fn scale_timeout(timeout: std::time::Duration, scale: f64) -> std::time::Duration {
+    if !scale.is_finite() || scale <= 0.0 {
+        return timeout;
+    }
+    let seconds = timeout.as_secs_f64() * scale;
+    if !seconds.is_finite() || seconds >= u64::MAX as f64 {
+        return std::time::Duration::MAX;
+    }
+    std::time::Duration::from_secs_f64(seconds)
+}
+
+pub(crate) fn scale_timeout_seconds(timeout: i64, scale: f64) -> i64 {
+    if timeout <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return timeout;
+    }
+    let seconds = (timeout as f64 * scale).ceil();
+    if seconds >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        seconds as i64
+    }
+}
+
+#[cfg(test)]
+mod timeout_scaling_tests {
+    use super::{scale_timeout, scale_timeout_seconds};
+    use std::time::Duration;
+
+    #[test]
+    fn scales_repository_timeouts_and_preserves_invalid_factors() {
+        assert_eq!(
+            scale_timeout(Duration::from_secs(10), 1.5),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            scale_timeout(Duration::from_secs(1), 0.25),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            scale_timeout(Duration::from_secs(10), f64::NAN),
+            Duration::from_secs(10)
+        );
+        assert_eq!(scale_timeout_seconds(3, 1.5), 5);
+        assert_eq!(scale_timeout_seconds(3, 0.0), 3);
+    }
+}
+
 impl Rt {
-    pub fn new(opts: ExternalOptions, resolution: Arc<Resolution>) -> Arc<Rt> {
+    pub fn new(mut opts: ExternalOptions, resolution: Arc<Resolution>) -> Arc<Rt> {
+        let mut initial_log = Vec::new();
+        if !opts.experimental_scale_timeouts.is_finite() || opts.experimental_scale_timeouts <= 0.0
+        {
+            initial_log.push(
+                "WARNING: Ignoring request to scale repository timeouts by a non-positive or invalid factor"
+                    .to_string(),
+            );
+            opts.experimental_scale_timeouts = 1.0;
+        }
         Arc::new_cyclic(|me| Rt {
             opts,
             lock: Mutex::new(LockState::default()),
@@ -549,7 +607,7 @@ impl Rt {
                 me: me.clone(),
                 ..Default::default()
             }),
-            log: Mutex::new(vec![]),
+            log: Mutex::new(initial_log),
         })
     }
 
