@@ -115,6 +115,95 @@ impl Ws {
 }
 
 #[test]
+fn aspect_cli_rejects_duplicate_parameters_and_accepts_validate_target() {
+    let w = make_ws("aspect-cli");
+    w.write("BUILD", "filegroup(name = 'r')\n");
+    for command in ["build", "cquery", "aquery"] {
+        let out = w.run(&[
+            command,
+            "//:r",
+            "--aspects_parameters=x=1",
+            "--aspects_parameters=x=2",
+        ]);
+        assert_ne!(out.code, 0, "{command}: {}", out.err);
+        assert!(
+            out.err.contains("Multiple entries with same key"),
+            "{command}: {}",
+            out.err
+        );
+    }
+    let out = w.run(&["build", "//:r", "--aspects=ValidateTarget"]);
+    assert_eq!(out.code, 0, "{}", out.err);
+}
+
+#[test]
+fn aspect_query_reports_errors_on_rules_and_generated_files() {
+    let w = make_ws("aspect-query-errors");
+    w.write(
+        "defs.bzl",
+        r#"
+def _aspect(target, ctx):
+    fail("aspect reached " + str(target.label))
+a = aspect(implementation = _aspect, apply_to_generating_rules = True)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "exports_files(['defs.bzl'])\ngenrule(name = 'r', outs = ['out.txt'], cmd = 'touch $@')\n",
+    );
+    for command in ["cquery", "aquery"] {
+        for target in ["//:r", "//:out.txt"] {
+            let out = w.run(&[command, target, "--aspects=//:defs.bzl%a"]);
+            assert_ne!(out.code, 0, "{command} {target}: {}", out.err);
+            assert!(
+                out.err.contains("aspect reached"),
+                "{command} {target}: {}",
+                out.err
+            );
+        }
+    }
+}
+
+#[test]
+fn exec_aspect_is_visible_on_exec_dependency() {
+    let w = make_ws("exec-aspect");
+    w.write(
+        "defs.bzl",
+        r#"
+P = provider()
+def _aspect(target, ctx):
+    return [P()]
+a = aspect(implementation = _aspect)
+def _leaf(ctx):
+    return []
+leaf = rule(implementation = _leaf)
+def _consumer(ctx):
+    if P not in ctx.attr.tool:
+        fail("missing execution aspect")
+    return []
+consumer = rule(implementation = _consumer, attrs = {"tool": attr.label(cfg = "exec")})
+"#,
+    );
+    w.write("BUILD", "load(':defs.bzl', 'leaf', 'consumer')\nexports_files(['defs.bzl'])\nleaf(name = 'tool')\nconsumer(name = 'c', tool = ':tool')\n");
+    let without = w.run(&["build", "//:c"]);
+    assert_ne!(without.code, 0);
+    assert!(
+        without.err.contains("missing execution aspect"),
+        "{}",
+        without.err
+    );
+    let with = w.run(&["build", "//:c", "--exec_aspects=//:defs.bzl%a"]);
+    assert_eq!(with.code, 0, "{}", with.err);
+    for command in ["cquery", "aquery"] {
+        let out = w.run(&[command, "deps(//:c)", "--exec_aspects=//:defs.bzl%a"]);
+        assert_eq!(out.code, 0, "{command}: {}", out.err);
+    }
+    let bad = w.run(&["build", "//:c", "--exec_aspects=UnknownAspect"]);
+    assert_ne!(bad.code, 0);
+    assert!(bad.err.contains("unknown"), "{}", bad.err);
+}
+
+#[test]
 fn starlark_options_validation_aliases_and_types() {
     let w = make_ws("starlark-opts");
     w.write(
@@ -245,6 +334,74 @@ genrule(name = "g", outs = ["g.out"], cmd = "echo hi > $@")
     let r = w.run(&["version", "--not_a_real_flag"]);
     assert_eq!(r.code, 2, "{}", r.err);
     assert!(r.err.contains("Unrecognized option"), "{}", r.err);
+}
+
+#[test]
+fn repeatable_starlark_flags_preserve_commas_and_empty_values() {
+    let w = make_ws("repeatable-starlark-elements");
+    w.write(
+        "p/defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, repr(ctx.build_setting_value))
+    return [DefaultInfo(files = depset([out]))]
+
+multi = rule(implementation = _impl, build_setting = config.string(flag = True, allow_multiple = True))
+rep_list = rule(implementation = _impl, build_setting = config.string_list(flag = True, repeatable = True))
+rep_set = rule(implementation = _impl, build_setting = config.string_set(flag = True, repeatable = True))
+"#,
+    );
+    w.write(
+        "p/BUILD",
+        r#"
+load(":defs.bzl", "multi", "rep_list", "rep_set")
+multi(name = "multi", build_setting_default = "default")
+rep_list(name = "list", build_setting_default = ["a", "b"])
+rep_set(name = "set", build_setting_default = ["a", "b"])
+"#,
+    );
+    let r = w.run(&[
+        "build",
+        "--//p:multi=a,b",
+        "--//p:multi=",
+        "--//p:list=a,b",
+        "--//p:list=",
+        "--//p:set=a,b",
+        "--//p:set=",
+        "//p:multi",
+        "//p:list",
+        "//p:set",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    for (name, expected) in [
+        ("multi", "[\"a,b\", \"\"]"),
+        ("list", "[\"a,b\", \"\"]"),
+        ("set", "set([\"a,b\", \"\"])"),
+    ] {
+        let content =
+            std::fs::read_to_string(w.ws.join(format!("bazel-bin/p/{name}.txt"))).unwrap();
+        assert_eq!(content, expected, "{name}");
+    }
+    let r = w.run(&[
+        "build",
+        "--//p:multi=",
+        "--//p:list=a,b",
+        "--//p:set=",
+        "//p:multi",
+        "//p:list",
+        "//p:set",
+    ]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    for (name, expected) in [
+        ("multi", "[\"\"]"),
+        ("list", "[\"a,b\"]"),
+        ("set", "set([\"\"])"),
+    ] {
+        let content =
+            std::fs::read_to_string(w.ws.join(format!("bazel-bin/p/{name}.txt"))).unwrap();
+        assert_eq!(content, expected, "{name}");
+    }
 }
 
 #[cfg(unix)]
@@ -1088,6 +1245,85 @@ fn test_bep_undeclared_outputs_zip_and_nozip_names() {
             && !att2.contains("test.outputs/fail_only.txt")
             && !att2.contains("test.outputs_manifest__MANIFEST"),
         "passing retry attempt 2 leaked stale extras from attempt 1:\n{att2}"
+    );
+}
+
+#[test]
+fn deprecated_label_apis_flag_reloads_starlark() {
+    let w = make_ws("label-api-flag");
+    w.write(
+        "defs.bzl",
+        r#"
+def check():
+    label = Label("//:x")
+    if hasattr(label, "relative"):
+        fail("deprecated Label API is enabled")
+    if label.repo_root != "":
+        fail("incorrect repo_root")
+"#,
+    );
+    w.write("BUILD", "load('//:defs.bzl', 'check')\ncheck()\n");
+    let enabled = w.run(&["query", "//:all"]);
+    assert_ne!(enabled.code, 0, "{}", enabled.err);
+    assert!(
+        enabled.err.contains("deprecated Label API is enabled"),
+        "{}",
+        enabled.err
+    );
+    let disabled = w.run(&[
+        "query",
+        "--noincompatible_enable_deprecated_label_apis",
+        "//:all",
+    ]);
+    assert_eq!(disabled.code, 0, "{}", disabled.err);
+    let enabled_again = w.run(&["query", "//:all"]);
+    assert_ne!(enabled_again.code, 0, "{}", enabled_again.err);
+    assert!(
+        enabled_again
+            .err
+            .contains("deprecated Label API is enabled"),
+        "{}",
+        enabled_again.err
+    );
+}
+
+#[test]
+fn deprecated_label_apis_flag_applies_during_analysis() {
+    let w = make_ws("label-api-analysis");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    if hasattr(Label("//:x"), "relative"):
+        fail("deprecated Label API is enabled in analysis")
+    return []
+probe = rule(implementation = _impl)
+"#,
+    );
+    w.write("BUILD", "load('//:defs.bzl', 'probe')\nprobe(name='p')\n");
+    let enabled = w.run(&["build", "//:p"]);
+    assert_ne!(enabled.code, 0, "{}", enabled.err);
+    assert!(
+        enabled
+            .err
+            .contains("deprecated Label API is enabled in analysis"),
+        "{}",
+        enabled.err
+    );
+    let disabled = w.run(&[
+        "build",
+        "--noincompatible_enable_deprecated_label_apis",
+        "//:p",
+    ]);
+    assert_eq!(disabled.code, 0, "{}", disabled.err);
+    let enabled_again = w.run(&["build", "//:p"]);
+    assert_ne!(enabled_again.code, 0, "{}", enabled_again.err);
+    assert!(
+        enabled_again
+            .err
+            .contains("deprecated Label API is enabled in analysis"),
+        "{}",
+        enabled_again.err
     );
 }
 

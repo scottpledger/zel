@@ -129,6 +129,170 @@ fn wait_dead(pid: i32, secs: u64) -> bool {
     false
 }
 
+#[cfg(unix)]
+#[test]
+fn computed_default_dependencies_and_implicit_outputs() {
+    let e = Env::new("computed-outputs");
+    let registry = format!("--registry=file://{}", local_registry().display());
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    ctx.actions.write(ctx.outputs.out, ctx.attr._computed[0].label.name)
+
+def _computed(mode):
+    if mode in ["ab", "ba"]:
+        fail("unreachable selector pairing")
+    return [Label(":" + mode)]
+
+def _outputs(suffix):
+    return {"out": "%{dirname}%{basename}." + suffix}
+
+r = rule(implementation = _impl, attrs = {
+    "mode": attr.string(),
+    "suffix": attr.string(default = "gen"),
+    "_computed": attr.label_list(default = _computed),
+}, outputs = _outputs)
+
+def _static_impl(ctx):
+    ctx.actions.write(ctx.outputs.out, "static")
+
+static = rule(implementation = _static_impl, attrs = {
+    "src": attr.label(default = Label(":thing.cc"), allow_single_file = True),
+}, outputs = {"out": "%{dirname}%{basename}_%{src}.txt"})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
+load(":defs.bzl", "r", "static")
+r(name = "sub/x", mode = select({"//:opt": "a", "//conditions:default": "b"}))
+r(name = "sub/z", mode = select({"//:opt": "a", "//conditions:default": "b"}) + select({"//conditions:default": "b", "//:opt": "a"}))
+static(name = "sub/y")
+config_setting(name = "opt", values = {"compilation_mode": "opt"})
+filegroup(name = "a")
+filegroup(name = "b")
+filegroup(name = "aa")
+filegroup(name = "bb")
+"#,
+    )
+    .unwrap();
+    fs::write(e.ws.join("thing.cc"), "").unwrap();
+    let query = e.run(&["--batch"], &["query", &registry, "deps(//:sub/x)"]);
+    assert!(query.status.success(), "{}", s(&query.stderr));
+    let labels: Vec<_> = s(&query.stdout).lines().map(str::to_owned).collect();
+    for label in ["//:a", "//:b", "//:opt", "//:sub/x"] {
+        assert!(labels.contains(&label.to_owned()), "{labels:?}");
+    }
+    let query = e.run(
+        &["--batch"],
+        &["query", &registry, "labels('$computed', //:sub/x)"],
+    );
+    assert!(query.status.success(), "{}", s(&query.stderr));
+    let labels: Vec<_> = s(&query.stdout).lines().map(str::to_owned).collect();
+    assert!(labels.contains(&"//:a".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"//:b".to_owned()), "{labels:?}");
+    let filtered = e.run(
+        &["--batch"],
+        &["query", &registry, "--noimplicit_deps", "deps(//:sub/x)"],
+    );
+    assert!(filtered.status.success(), "{}", s(&filtered.stderr));
+    assert!(!s(&filtered.stdout).contains("//:a"));
+    assert!(!s(&filtered.stdout).contains("//:b"));
+
+    for (options, expected) in [(vec![], "b"), (vec!["-c", "opt"], "a")] {
+        let mut args = vec!["build", &registry, "//:sub/x", "//:sub/y", "//:sub/z"];
+        args.extend(options);
+        let build = e.run(&["--batch"], &args);
+        assert!(build.status.success(), "{}", s(&build.stderr));
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/x.gen")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/y_thing.txt")).unwrap(),
+            "static"
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/z.gen")).unwrap(),
+            expected.repeat(2)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_output_default_files_preserve_declaration_order() {
+    let e = Env::new("implicit-output-order");
+    let registry = format!("--registry=file://{}", local_registry().display());
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    ctx.actions.write(ctx.outputs.z_first, "first")
+    ctx.actions.write(ctx.outputs.a_second, "second")
+
+def _outputs(name):
+    return {"z_first": name + ".first", "a_second": name + ".second"}
+
+static = rule(implementation = _impl, outputs = {
+    "z_first": "%{name}.first",
+    "a_second": "%{name}.second",
+})
+callback = rule(implementation = _impl, outputs = _outputs)
+
+def _override_impl(ctx):
+    _impl(ctx)
+    return [DefaultInfo(files = depset([ctx.outputs.a_second, ctx.outputs.z_first]))]
+
+override = rule(implementation = _override_impl, outputs = _outputs)
+
+def _inspect_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, "\n".join([f.basename for f in ctx.attr.src[DefaultInfo].files.to_list()]))
+    return [DefaultInfo(files = depset([out]))]
+
+inspect = rule(implementation = _inspect_impl, attrs = {"src": attr.label()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
+load(":defs.bzl", "static", "callback", "override", "inspect")
+static(name = "static")
+callback(name = "callback")
+override(name = "override")
+inspect(name = "static_order", src = ":static")
+inspect(name = "callback_order", src = ":callback")
+inspect(name = "override_order", src = ":override")
+"#,
+    )
+    .unwrap();
+    let build = e.run(
+        &["--batch"],
+        &[
+            "build",
+            &registry,
+            "//:static_order",
+            "//:callback_order",
+            "//:override_order",
+        ],
+    );
+    assert!(build.status.success(), "{}", s(&build.stderr));
+    for name in ["static", "callback"] {
+        assert_eq!(
+            fs::read_to_string(e.ws.join(format!("bazel-bin/{name}_order.txt"))).unwrap(),
+            format!("{name}.first\n{name}.second")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(e.ws.join("bazel-bin/override_order.txt")).unwrap(),
+        "override.second\noverride.first"
+    );
+}
+
 #[test]
 fn version_prints_all_build_data_fields_and_gnu_format() {
     let e = Env::new("version");

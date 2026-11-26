@@ -570,6 +570,7 @@ fn repr_list<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
 pub fn repr_value(v: &AttrValue) -> String {
     match v {
         AttrValue::Int(i) => i.to_string(),
+        AttrValue::BigInt(i) => i.to_string(),
         AttrValue::Str(s) => starlark_quote(s),
         AttrValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         AttrValue::Tristate(t) => t.to_string(),
@@ -1655,6 +1656,9 @@ fn write_value(m: &mut Msg, nums: &ValNums, v: &AttrValue) {
     match v {
         AttrValue::Int(i) => {
             m.int32(nums.int_value, "int_value", *i as i32);
+        }
+        AttrValue::BigInt(i) => {
+            m.str(nums.string_value, "string_value", i.to_string());
         }
         AttrValue::Str(s) => {
             m.str(nums.string_value, "string_value", s.clone());

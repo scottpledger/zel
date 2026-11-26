@@ -14,11 +14,11 @@
 
 //! Process-wide table of analysis objects that Starlark sees as opaque `Host(kind, id)` values:
 //! `File` (`Artifact`), `runfiles`, `Target` (a configured target as seen by a dependent rule),
-//! and `Args`. Files are interned by (exec path, kind) so equal files compare/hash equal and
-//! can live in depsets and dict keys; ids stay valid across configured targets.
+//! and `Args`. Files are interned by (exec path, kind, root) and targets by configured-target identity,
+//! so equal values compare/hash equal in depsets and dicts.
 
 use crate::args::ArgsBuilder;
-use crate::{Action, Artifact, ConfiguredTarget, Runfiles};
+use crate::{Action, Artifact, ArtifactRoot, ConfiguredTarget, Runfiles};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 use zel_cmdline::Label;
@@ -55,6 +55,7 @@ pub(crate) enum Obj {
 struct Table {
     items: Vec<Obj>,
     files: HashMap<(String, u8), usize>,
+    targets: HashMap<usize, usize>,
     tree_rel: HashMap<String, String>,
 }
 
@@ -97,7 +98,18 @@ fn host_repr(kind: &str, id: &str) -> Option<String> {
     match (kind, t.items.get(idx)?) {
         ("file", Obj::File(a)) => Some(format_file_repr(a)),
         ("target", Obj::Target(ct)) => {
-            if ct.rule_class == "source file" {
+            if ct.aspect_name.is_some() {
+                Some(format!(
+                    "<merged target {}>",
+                    ct.actual_target_label().canonical_form()
+                ))
+            } else if ct.is_alias() {
+                Some(format!(
+                    "<alias target {} of {}>",
+                    ct.label.canonical_form(),
+                    ct.actual_target_label().canonical_form()
+                ))
+            } else if ct.rule_class == "source file" {
                 Some(format!("<input file target {}>", ct.label.canonical_form()))
             } else if ct.rule_class == "generated file" {
                 Some(format!(
@@ -135,7 +147,13 @@ fn file_key(a: &Artifact) -> (String, u8) {
         a.exec_path.path_string().to_string(),
         (a.is_tree_artifact as u8)
             | ((a.is_unresolved_symlink as u8) << 1)
-            | ((a.is_constant_metadata as u8) << 2),
+            | ((a.is_constant_metadata as u8) << 2)
+            | ((match a.root {
+                ArtifactRoot::Source => 0,
+                ArtifactRoot::Bin => 1,
+                ArtifactRoot::Genfiles => 2,
+                ArtifactRoot::SeparateGenfiles => 3,
+            }) << 3),
     )
 }
 
@@ -193,8 +211,15 @@ pub fn runfiles_of(v: &Value) -> Option<Arc<Runfiles>> {
 
 pub fn target_value(ct: Arc<ConfiguredTarget>) -> Value {
     let mut t = table().lock().unwrap();
+    // The table retains each Arc, so its address cannot be reused for another target.
+    let key = Arc::as_ptr(&ct) as usize;
+    if let Some(&i) = t.targets.get(&key) {
+        return Value::Host("target".into(), i.to_string());
+    }
+    let i = t.items.len();
     t.items.push(Obj::Target(ct));
-    Value::Host("target".into(), (t.items.len() - 1).to_string())
+    t.targets.insert(key, i);
+    Value::Host("target".into(), i.to_string())
 }
 
 pub fn target_of(v: &Value) -> Option<Arc<ConfiguredTarget>> {
@@ -348,5 +373,34 @@ pub fn analysis_failure_of(v: &Value) -> Option<(Label, String)> {
     match t.items.get(id.parse::<usize>().ok()?)? {
         Obj::AnalysisFailure { label, message } => Some((label.clone(), message.clone())),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::BuildConfigurationKey;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    #[test]
+    fn target_handles_preserve_configured_target_identity() {
+        let ct = Arc::new(ConfiguredTarget::new(
+            Label::parse_canonical("//:dep").unwrap(),
+            BuildConfigurationKey::target("k8", "fastbuild"),
+            "rule".into(),
+        ));
+        let first = target_value(ct.clone());
+        let second = target_value(ct.clone());
+        let distinct = target_value(Arc::new((*ct).clone()));
+        assert_eq!(first, second);
+        assert_ne!(first, distinct);
+        let hash = |v: &Value| {
+            let mut h = DefaultHasher::new();
+            v.hash(&mut h);
+            h.finish()
+        };
+        assert_eq!(hash(&first), hash(&second));
+        assert!(Arc::ptr_eq(&target_of(&first).unwrap(), &ct));
     }
 }

@@ -210,7 +210,7 @@ fn cc_native(
     if let Some(r) = java_native(st, name, pos, kw) {
         return Some(r);
     }
-    if let Some(r) = py_native(st, _ctx, name, pos, kw) {
+    if let Some(r) = py_native(st, name, pos, kw) {
         return Some(r);
     }
     let n = name.strip_prefix("cc_internal.")?;

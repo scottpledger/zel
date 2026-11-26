@@ -348,6 +348,7 @@ pub fn set_setting(
             }
         }
     } else {
+        cfg.flag_list_values.remove(key);
         cfg.flag_values.insert(key.to_string(), s.clone());
     }
     if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
@@ -617,11 +618,32 @@ fn setting_value_with_spec(
     cfg: &BuildConfigurationKey,
     key: &str,
     spec: Option<&BuildSettingSpec>,
-) -> Value {
+) -> Result<Value, String> {
     let Some(spec) = spec else {
-        return setting_value(cfg, key);
+        return Ok(setting_value(cfg, key));
     };
     if let Some(raw) = cfg.flag_values.get(&spec.resolved_key) {
+        if let Some(items) = cfg.flag_list_values.get(&spec.resolved_key) {
+            let values: Vec<Value> = items
+                .iter()
+                .map(|part| {
+                    if spec.allow_multiple {
+                        crate::starlark_rule::convert_flag_value(&spec.ty, part)
+                    } else {
+                        Ok(Value::String(part.clone()))
+                    }
+                })
+                .collect::<Result<_, _>>()?;
+            if spec.ty == "string_set" && !spec.allow_multiple {
+                let set = zel_starlark::StarlarkSet::from_elements(values).map_err(|e| e.0)?;
+                let val = Value::Set(std::sync::Arc::new(std::sync::Mutex::new(set)));
+                val.freeze();
+                return Ok(val);
+            }
+            return Ok(Value::List(std::sync::Arc::new(std::sync::Mutex::new(
+                zel_starlark::StarlarkList::new(values),
+            ))));
+        }
         if spec.ty == "string_set" {
             let mut set = zel_starlark::StarlarkSet::new();
             for part in raw.split(',').filter(|s| !s.is_empty()) {
@@ -629,7 +651,7 @@ fn setting_value_with_spec(
             }
             let val = Value::Set(std::sync::Arc::new(std::sync::Mutex::new(set)));
             val.freeze();
-            return val;
+            return Ok(val);
         }
         if spec.allow_multiple || spec.ty == "string_list" {
             let mut items = Vec::new();
@@ -638,15 +660,15 @@ fn setting_value_with_spec(
                     items.push(v);
                 }
             }
-            return Value::List(std::sync::Arc::new(std::sync::Mutex::new(
+            return Ok(Value::List(std::sync::Arc::new(std::sync::Mutex::new(
                 zel_starlark::StarlarkList::new(items),
-            )));
+            ))));
         }
         if let Ok(v) = crate::starlark_rule::convert_flag_value(&spec.ty, raw) {
-            return v;
+            return Ok(v);
         }
     }
-    default_value_for_spec(spec)
+    Ok(default_value_for_spec(spec))
 }
 
 fn validate_scalar_for_spec(
@@ -727,6 +749,7 @@ fn set_setting_with_spec(
     }
     let resolved = &spec.resolved_key;
     let eff_ctx = spec.setting_ctx.as_ref().or(tctx);
+    let mut list_new = None;
     let raw_new = if spec.allow_multiple {
         if !matches!(value, Value::List(_) | Value::Tuple(_)) {
             return Err(format!(
@@ -739,7 +762,9 @@ fn set_setting_with_spec(
         for item in &seq {
             parts.push(validate_scalar_for_spec(key, &spec.ty, item, eff_ctx)?);
         }
-        parts.join(",")
+        let raw = parts.join(",");
+        list_new = Some(parts);
+        raw
     } else if spec.ty == "string_list" {
         if !matches!(value, Value::List(_) | Value::Tuple(_)) {
             return Err(format!(
@@ -753,7 +778,9 @@ fn set_setting_with_spec(
         for item in &seq {
             parts.push(validate_scalar_for_spec(key, "string", item, eff_ctx)?);
         }
-        parts.join(",")
+        let raw = parts.join(",");
+        list_new = Some(parts);
+        raw
     } else if spec.ty == "string_set" {
         let items: Vec<Value> = match value {
             Value::Set(s) => s.lock().unwrap().elements.clone(),
@@ -775,7 +802,9 @@ fn set_setting_with_spec(
                 seen.push(s);
             }
         }
-        seen.join(",")
+        let raw = seen.join(",");
+        list_new = Some(seen);
+        raw
     } else {
         validate_scalar_for_spec(key, &spec.ty, value, eff_ctx)?
     };
@@ -795,8 +824,11 @@ fn set_setting_with_spec(
     } else {
         render_java(&def_val, false)?
     };
-    let new_rendered = crate::starlark_rule::render_flag_value(&spec.ty, &raw_new);
-    let before_val = setting_value_with_spec(cfg, key, Some(spec));
+    let new_rendered = match &list_new {
+        Some(items) => format!("[{}]", items.join(", ")),
+        None => crate::starlark_rule::render_flag_value(&spec.ty, &raw_new),
+    };
+    let before_val = setting_value_with_spec(cfg, key, Some(spec))?;
     let before_java = if cfg.flag_values.contains_key(resolved) {
         if let Value::Set(s) = &before_val {
             let elems: Vec<String> = s
@@ -814,11 +846,36 @@ fn set_setting_with_spec(
         None
     };
 
-    if new_rendered == def_rendered {
+    let is_default = match (&list_new, &def_val) {
+        (Some(items), Value::Set(set)) => {
+            let default = set.lock().unwrap();
+            items.len() == default.elements.len()
+                && items
+                    .iter()
+                    .all(|item| default.elements.iter().any(|v| v.as_str() == Some(item)))
+        }
+        (Some(items), Value::List(_) | Value::Tuple(_)) => {
+            let default =
+                zel_starlark::eval::builtins::value_to_sequence(&def_val).map_err(|e| e.0)?;
+            let default = default
+                .iter()
+                .map(stringify)
+                .collect::<Result<Vec<_>, _>>()?;
+            items == &default
+        }
+        _ => new_rendered == def_rendered,
+    };
+    if is_default {
         cfg.flag_values.remove(resolved);
+        cfg.flag_list_values.remove(resolved);
         cfg.flag_types.remove(resolved);
     } else {
         cfg.flag_values.insert(resolved.clone(), raw_new);
+        if let Some(items) = list_new {
+            cfg.flag_list_values.insert(resolved.clone(), items);
+        } else {
+            cfg.flag_list_values.remove(resolved);
+        }
         cfg.flag_types.insert(resolved.clone(), spec.ty.clone());
     }
 
@@ -827,9 +884,7 @@ fn set_setting_with_spec(
         .entry(resolved.clone())
         .or_insert(before_java)
         .clone();
-    if baseline.as_deref() == Some(new_rendered.as_str())
-        || (baseline.is_none() && new_rendered == def_rendered)
-    {
+    if baseline.as_deref() == Some(new_rendered.as_str()) || (baseline.is_none() && is_default) {
         cfg.transition_changes.remove(resolved);
     } else {
         cfg.transition_changes
@@ -979,11 +1034,7 @@ pub fn apply_transition_split_with_exec_ctx(
     }
     match s.fields.get("_build_setting").and_then(|v| v.as_str()) {
         Some("none") => {
-            let mut out = cfg.clone();
-            out.flag_values.clear();
-            out.flag_types.clear();
-            out.transition_changes.clear();
-            return Ok(vec![(None, out)]);
+            return Ok(vec![(None, cfg.to_core_only())]);
         }
         Some("target") => {
             return Ok(vec![(None, cfg.clone())]);
@@ -1054,6 +1105,7 @@ pub fn apply_transition_split_with_exec_ctx(
                         _ => continue,
                     };
                     if let Value::String(vs) = v {
+                        out.flag_list_values.remove(&ck);
                         out.flag_values.insert(ck.clone(), vs.clone());
                         out.transition_changes.insert(ck, vs);
                     }
@@ -1090,7 +1142,7 @@ pub fn apply_transition_split_with_exec_ctx(
         let spec = input_specs.get(ci).and_then(|s| s.as_ref());
         settings.push((
             Value::String(norm_key(i)),
-            setting_value_with_spec(cfg, ci, spec),
+            setting_value_with_spec(cfg, ci, spec)?,
         ));
     }
     let settings_dict = Value::Dict(std::sync::Arc::new(std::sync::Mutex::new(
@@ -1103,7 +1155,14 @@ pub fn apply_transition_split_with_exec_ctx(
         .unwrap_or(false);
     ctx.semantics.experimental_sibling_repository_layout = sibling_layout;
     ctx.thread.semantics.experimental_sibling_repository_layout = sibling_layout;
-    let tctx_for_label = tctx.clone();
+    let deprecated_label_apis = resolver
+        .and_then(|r| r.package_loader())
+        .map(|l| l.config().incompatible_enable_deprecated_label_apis)
+        .unwrap_or(true);
+    ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
+    ctx.thread
+        .semantics
+        .incompatible_enable_deprecated_label_apis = deprecated_label_apis;
     ctx.host = Some(std::sync::Arc::new(move |ctx, host_name, pos, _kw| {
         if host_name == "Label" {
             let v = pos.first().ok_or_else(|| {
@@ -1114,17 +1173,14 @@ pub fn apply_transition_split_with_exec_ctx(
             return match v {
                 Value::Label(_) => Ok(v.clone()),
                 Value::String(s) => {
-                    if let Some((pkg, mapping)) =
-                        ctx.current_label_ctx().or_else(|| tctx_for_label.clone())
-                    {
-                        zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
-                            .map(Value::Label)
-                            .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                    } else {
-                        zel_cmdline::Label::parse_canonical(s)
-                            .map(Value::Label)
-                            .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                    }
+                    let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                        zel_starlark::StarlarkError(
+                            "Label() requires a defining module or package context".into(),
+                        )
+                    })?;
+                    zel_cmdline::Label::parse_with_package_context(s, &pkg, &mapping)
+                        .map(Value::Label)
+                        .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
                 }
                 other => Err(zel_starlark::StarlarkError(format!(
                     "Label() got {} for 'input', want string or Label",
@@ -1353,6 +1409,96 @@ mod tests {
         let mut f = BTreeMap::new();
         f.insert("_build_setting".into(), Value::String(kind.into()));
         Value::Struct(std::sync::Arc::new(zel_starlark::StructValue::new(f)))
+    }
+
+    #[test]
+    fn none_transition_discards_configuration_state() {
+        let mut cfg = BuildConfigurationKey::target("arm", "opt").to_exec_for("//p:exec");
+        cfg.options.insert("copt".into(), "-DTEST".into());
+        cfg.user_defines.insert("key".into(), "value".into());
+        cfg.flag_values.insert("//p:flag".into(), "a,b".into());
+        cfg.flag_list_values
+            .insert("//p:flag".into(), vec!["a,b".into()]);
+        cfg.flag_types
+            .insert("//p:flag".into(), "string_list".into());
+        cfg.transition_changes
+            .insert("//p:flag".into(), "[a,b]".into());
+        cfg.transition_baseline.insert("//p:flag".into(), None);
+        let out =
+            apply_transition_split_with_resolver(&native_transition("none"), &cfg, None, None)
+                .unwrap()
+                .remove(0)
+                .1;
+        assert_eq!(out, BuildConfigurationKey::default().to_core_only());
+        assert!(out.build_options().has_no_config());
+    }
+
+    #[test]
+    fn list_setting_transition_preserves_elements() {
+        use zel_packages::attr::AttrValue;
+        for (ty, multiple) in [
+            ("string", true),
+            ("string_list", false),
+            ("string_set", false),
+        ] {
+            let spec = BuildSettingSpec {
+                resolved_key: "//p:flag".into(),
+                ty: ty.into(),
+                allow_multiple: multiple,
+                default_attr: Some(if multiple {
+                    AttrValue::Str("default".into())
+                } else {
+                    AttrValue::StrList(vec!["a".into(), "b".into()])
+                }),
+                setting_ctx: None,
+            };
+            let value = to_list_value(vec!["a,b".into(), "".into()]);
+            let mut cfg = BuildConfigurationKey::default();
+            set_setting_with_spec(&mut cfg, "//p:flag", &value, Some(&spec), None).unwrap();
+            assert_eq!(cfg.flag_list_values["//p:flag"], vec!["a,b", ""]);
+            let result = setting_value_with_spec(&cfg, "//p:flag", Some(&spec)).unwrap();
+            let items = match result {
+                Value::Set(s) => s.lock().unwrap().elements.clone(),
+                v => zel_starlark::eval::builtins::value_to_sequence(&v).unwrap(),
+            };
+            assert_eq!(
+                items,
+                vec![Value::String("a,b".into()), Value::String("".into())]
+            );
+        }
+    }
+
+    #[test]
+    fn empty_element_and_empty_list_have_distinct_configuration_checksums() {
+        let spec = BuildSettingSpec {
+            resolved_key: "//p:flag".into(),
+            ty: "string_list".into(),
+            allow_multiple: false,
+            default_attr: Some(zel_packages::attr::AttrValue::StrList(vec![
+                "default".into()
+            ])),
+            setting_ctx: None,
+        };
+        let mut empty = BuildConfigurationKey::default();
+        let mut singleton = empty.clone();
+        set_setting_with_spec(
+            &mut empty,
+            "//p:flag",
+            &to_list_value(vec![]),
+            Some(&spec),
+            None,
+        )
+        .unwrap();
+        set_setting_with_spec(
+            &mut singleton,
+            "//p:flag",
+            &to_list_value(vec!["".into()]),
+            Some(&spec),
+            None,
+        )
+        .unwrap();
+        assert_ne!(empty.checksum(), singleton.checksum());
+        assert!(!empty.build_options().matches(&singleton.build_options()));
     }
 
     fn composed_transition(steps: Vec<Value>) -> Value {
