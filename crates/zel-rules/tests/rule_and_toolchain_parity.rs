@@ -143,6 +143,583 @@ own_package(name = "own_package")
 }
 
 #[test]
+fn execution_platform_exclusions_match_before_alias_resolution() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "platform(name = 'p')\nalias(name = 'a', actual = ':p')\nfilegroup(name = 'other')\n",
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    for (patterns, expected) in [
+        (vec!["//:p", "-//:a"], vec!["//:p"]),
+        (vec!["//:a", "-//:p"], vec!["//:p"]),
+        (vec!["//:p", "//:a", "-//:p"], vec!["//:p"]),
+        (vec!["//:p", "-//:p"], vec![]),
+        (vec!["//:p", "-//:other"], vec!["//:p"]),
+        (vec!["-//:p", "//:p"], vec!["//:p"]),
+    ] {
+        let mut config = AnalysisConfig::new();
+        config.execution_platform_patterns = patterns.into_iter().map(str::to_string).collect();
+        let resolver = TargetResolver::new(loader.clone(), config);
+        let actual: Vec<_> = resolver
+            .config
+            .all_execution_platforms()
+            .unwrap()
+            .iter()
+            .map(Label::canonical_form)
+            .collect();
+        assert_eq!(actual, expected);
+    }
+}
+
+#[test]
+fn toolchain_exclusions_are_ordered_and_preserve_registration_priority() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _impl(ctx):
+    return [platform_common.ToolchainInfo(value = ctx.attr.value)]
+tc_impl = rule(implementation = _impl, attrs = {"value": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.toolchains["//:tt"].value)]
+probe = rule(implementation = _probe, toolchains = ["//:tt"])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "probe")
+toolchain_type(name = "tt")
+tc_impl(name = "bad_impl", value = "bad")
+tc_impl(name = "good_impl", value = "good")
+toolchain(name = "bad", toolchain_type = ":tt", toolchain = ":bad_impl")
+toolchain(name = "good", toolchain_type = ":tt", toolchain = ":good_impl")
+alias(name = "good_alias", actual = ":good")
+filegroup(name = "other")
+probe(name = "use")
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    for (patterns, expected) in [
+        (vec!["//:all", "-//:bad", "-//:good_alias"], Some("good")),
+        (vec!["-//:bad", "//:bad"], Some("bad")),
+        (vec!["//:bad", "-//:bad"], None),
+        (vec!["//:good", "//:bad", "-//:bad"], Some("good")),
+        (vec!["//:all", "-//:other"], Some("bad")),
+        (vec!["//:good", "-//:good_alias"], Some("good")),
+        (vec!["//:good_alias", "-//:good"], Some("good")),
+        (vec!["//:good_alias", "-//:good_alias"], None),
+        (vec!["//:bad", "-//:bad", "//:bad"], Some("bad")),
+    ] {
+        let mut config = AnalysisConfig::new();
+        config.extra_toolchain_pattern_count = patterns.len();
+        config.toolchain_patterns = patterns.iter().rev().map(|p| p.to_string()).collect();
+        let resolver = TargetResolver::new(loader.clone(), config);
+        let result = resolver.analyze(
+            &Label::parse_canonical("//:use").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        );
+        if let Some(expected) = expected {
+            let target = result.unwrap_or_else(|error| panic!("{patterns:?}: {error}"));
+            let Value::ProviderInstance { fields, .. } = &target.providers["//:defs.bzl%Info"]
+            else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected), "{patterns:?}");
+        } else {
+            let error = result.unwrap_err();
+            assert!(
+                error.contains("No matching toolchains"),
+                "{patterns:?}: {error}"
+            );
+        }
+    }
+    let mut config = AnalysisConfig::new();
+    config.extra_toolchain_pattern_count = 2;
+    config.toolchain_patterns = vec!["-//:missing".into(), "//:good".into()];
+    let resolver = TargetResolver::new(loader, config);
+    let error = resolver
+        .analyze(
+            &Label::parse_canonical("//:use").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        )
+        .unwrap_err();
+    assert!(error.contains("missing"), "{error}");
+}
+
+#[test]
+fn target_execution_properties_reach_actions_by_group() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    a = ctx.actions.declare_file(ctx.label.name + ".a")
+    b = ctx.actions.declare_file(ctx.label.name + ".b")
+    ctx.actions.run_shell(outputs = [a], command = "touch $1", arguments = [a.path], mnemonic = "Main")
+    ctx.actions.run_shell(outputs = [b], command = "touch $1", arguments = [b.path], mnemonic = "Worker", exec_group = "worker")
+    return [DefaultInfo(files = depset([a, b]))]
+probe = rule(implementation = _impl, exec_groups = {"worker": exec_group()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "probe")
+platform(name = "exec", exec_properties = {"shared": "platform", "remove": "yes", "worker.group": "platform-group"})
+probe(name = "good", exec_properties = {"shared": "target", "remove": "", "worker.group": "target-group"})
+probe(name = "bad", exec_properties = {"missing.key": "value"})
+genrule(name = "native", outs = ["native.out"], cmd = "touch $@", exec_properties = {"shared": "native", "remove": ""})
+"#,
+    );
+    let lc = LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    );
+    let mut acfg = AnalysisConfig::new();
+    acfg.extra_execution_platforms = vec![Label::parse_canonical("//:exec").unwrap()];
+    let resolver = TargetResolver::new(PackageLoader::new(lc), acfg);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//:good").unwrap(), &cfg)
+        .unwrap();
+    let main = ct
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Main")
+        .unwrap();
+    let worker = ct
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Worker")
+        .unwrap();
+    assert_eq!(
+        main.exec_properties.get("shared").map(String::as_str),
+        Some("target")
+    );
+    assert!(!main.exec_properties.contains_key("remove"));
+    assert_eq!(
+        worker.exec_properties.get("group").map(String::as_str),
+        Some("target-group")
+    );
+    assert_eq!(
+        worker.exec_properties.get("shared").map(String::as_str),
+        Some("target")
+    );
+    assert!(!worker.exec_properties.contains_key("remove"));
+    let Some(zel_analysis::ActionAnalysisMetadata::SpawnAction { execution_info, .. }) =
+        worker.lower().into_iter().next()
+    else {
+        panic!("expected spawn action");
+    };
+    assert_eq!(
+        execution_info
+            .get("exec-property:group")
+            .map(String::as_str),
+        Some("target-group")
+    );
+    assert!(!execution_info.contains_key("exec-property:remove"));
+    let native = resolver
+        .analyze(&Label::parse_canonical("//:native").unwrap(), &cfg)
+        .unwrap();
+    let action = native
+        .typed_actions
+        .iter()
+        .find(|a| a.mnemonic == "Genrule")
+        .unwrap();
+    assert_eq!(
+        action.exec_properties.get("shared").map(String::as_str),
+        Some("native")
+    );
+    assert!(!action.exec_properties.contains_key("remove"));
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("unknown execution group 'missing'"), "{err}");
+}
+
+#[test]
+fn execution_platforms_enforce_required_settings_and_allowed_toolchains() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _tc)
+def _probe(ctx):
+    return []
+probe = rule(implementation = _probe, toolchains = ["//:tt"])
+simple = rule(implementation = _probe)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "probe", "simple")
+config_setting(name = "on_k8", values = {"cpu": "k8"})
+config_setting(name = "broken", values = {"not_an_option": "x"})
+toolchain_type(name = "tt")
+toolchain_type(name = "other")
+tc_impl(name = "impl")
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl")
+platform(name = "disallowed", check_toolchain_types = True, allowed_toolchain_types = [":other"])
+platform(name = "preferred", required_settings = [":on_k8"], check_toolchain_types = True, allowed_toolchain_types = [":tt"])
+platform(name = "bad", required_settings = [":broken"])
+platform(name = "fallback")
+probe(name = "use")
+simple(name = "simple")
+"#,
+    );
+    let loader = PackageLoader::new(LoaderConfig::new(
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
+    ));
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:tc").unwrap()];
+    acfg.extra_execution_platforms = ["//:disallowed", "//:preferred"]
+        .iter()
+        .map(|s| Label::parse_canonical(s).unwrap())
+        .collect();
+    acfg.host_platform = Some(Label::parse_canonical("//:fallback").unwrap());
+    let resolver = TargetResolver::new(loader.clone(), acfg.clone());
+    let label = Label::parse_canonical("//:use").unwrap();
+    let k8 = resolver
+        .analyze(&label, &BuildConfigurationKey::target("k8", "fastbuild"))
+        .unwrap();
+    assert_eq!(k8.exec_platform.as_deref(), Some("//:preferred"));
+    let arm = resolver
+        .analyze(&label, &BuildConfigurationKey::target("arm", "fastbuild"))
+        .unwrap();
+    assert_eq!(arm.exec_platform.as_deref(), Some("//:fallback"));
+    let mut simple_cfg = acfg.clone();
+    simple_cfg.extra_execution_platforms = vec![Label::parse_canonical("//:preferred").unwrap()];
+    let simple_resolver = TargetResolver::new(loader.clone(), simple_cfg);
+    for cpu in ["arm", "k8"] {
+        let simple = simple_resolver
+            .analyze(
+                &Label::parse_canonical("//:simple").unwrap(),
+                &BuildConfigurationKey::target(cpu, "fastbuild"),
+            )
+            .unwrap();
+        assert_eq!(simple.exec_platform.as_deref(), Some("//:fallback"));
+    }
+    acfg.extra_execution_platforms = vec![Label::parse_canonical("//:bad").unwrap()];
+    let resolver = TargetResolver::new(loader, acfg);
+    let err = resolver
+        .analyze(&label, &BuildConfigurationKey::target("k8", "fastbuild"))
+        .unwrap_err();
+    assert!(err.contains("not_an_option"), "{err}");
+}
+
+#[test]
+fn scoped_build_settings_reject_unsupported_scope_values() {
+    for scope in ["exec:--//:host_flag", "default", "unknown"] {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        write(
+            &fs,
+            &root,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return []
+flag = rule(implementation = _impl, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+"#,
+        );
+        write(
+            &fs,
+            &root,
+            "BUILD",
+            &format!(
+                "load(':defs.bzl', 'flag')\nflag(name = 'flag', scope = '{scope}', build_setting_default = 'default')\nfilegroup(name = 'target')\n"
+            ),
+        );
+        let resolver = resolver_for(fs, root);
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.flag_values.insert("//:flag".into(), "value".into());
+        cfg.flag_types.insert("//:flag".into(), "string".into());
+        let error = resolver
+            .analyze(&Label::parse_canonical("//:target").unwrap(), &cfg)
+            .unwrap_err();
+        assert!(
+            error.contains(&format!("invalid scope '{scope}'")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn project_scoped_flag_transitions_reset_outside_active_directories() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "package_group(name = 'allow', packages = ['//...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+list_flag = rule(implementation = _flag, build_setting = config.string_list(flag = True), attrs = {"scope": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.attr._flag[Info].value)]
+probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
+def _transition(settings, attr):
+    return {"//proj:flag": "changed"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//proj:flag"])
+def _parent(ctx):
+    return [Info(value = ctx.attr.dep[0][Info].value)]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "//:allow"),
+})
+def _list_probe(ctx):
+    value = ctx.attr._flag[Info].value
+    return [Info(value = value[0] + ":" + value[1])]
+list_probe = rule(implementation = _list_probe, attrs = {"_flag": attr.label(default = "//proj:list_flag")})
+def _list_transition(settings, attr):
+    return {"//proj:list_flag": ["changed", "list"]}
+list_trans = transition(implementation = _list_transition, inputs = [], outputs = ["//proj:list_flag"])
+list_parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = list_trans),
+    "_allowlist_function_transition": attr.label(default = "//:allow"),
+})
+def _exec_parent(ctx):
+    return [Info(value = ctx.attr.dep[Info].value)]
+bridge = rule(implementation = _exec_parent, attrs = {"dep": attr.label()})
+exec_parent = rule(implementation = _exec_parent, attrs = {"dep": attr.label(cfg = "exec")})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "proj/BUILD",
+        r#"
+load("//:defs.bzl", "flag", "list_flag", "probe", "parent", "list_parent", "list_probe", "bridge", "exec_parent")
+package(default_visibility = ["//visibility:public"])
+flag(name = "flag", scope = "project", build_setting_default = "default")
+list_flag(name = "list_flag", scope = "project", build_setting_default = [])
+list_probe(name = "list_inside")
+list_parent(name = "list_inside_parent", dep = ":list_inside")
+list_parent(name = "list_outside_parent", dep = "//outside:list_probe")
+probe(name = "inside")
+parent(name = "inside_parent", dep = ":inside")
+parent(name = "outside_parent", dep = "//outside:probe")
+bridge(name = "bridge", dep = "//outside:probe")
+parent(name = "bridge_parent", dep = ":bridge")
+parent(name = "prefix_parent", dep = "//project:probe")
+exec_parent(name = "exec_parent", dep = ":inside")
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "proj/PROJECT.scl",
+        r#"project = {"active_directories": {"default": ["//proj"]}}"#,
+    );
+    write(
+        &fs,
+        &root,
+        "outside/BUILD",
+        "load('//:defs.bzl', 'probe', 'list_probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\nlist_probe(name = 'list_probe')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "project/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    for (baseline, outside) in [(Some("baseline"), "baseline"), (None, "default")] {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        if let Some(value) = baseline {
+            cfg.flag_values.insert("//proj:flag".into(), value.into());
+            cfg.flag_types.insert("//proj:flag".into(), "string".into());
+        }
+        let mut list_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        list_cfg
+            .flag_values
+            .insert("//proj:list_flag".into(), "one,two,three".into());
+        list_cfg.flag_list_values.insert(
+            "//proj:list_flag".into(),
+            vec!["one,two".into(), "three".into()],
+        );
+        list_cfg
+            .flag_types
+            .insert("//proj:list_flag".into(), "string_list".into());
+        for (name, expected) in [
+            ("list_inside_parent", "changed:list"),
+            ("list_outside_parent", "one,two:three"),
+        ] {
+            let ct = resolver
+                .analyze(
+                    &Label::parse_canonical(&format!("//proj:{name}")).unwrap(),
+                    &list_cfg,
+                )
+                .unwrap();
+            let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected));
+        }
+        for (name, expected) in [
+            ("inside_parent", "changed"),
+            ("outside_parent", outside),
+            ("bridge_parent", outside),
+            ("prefix_parent", "changed"),
+        ] {
+            let label = Label::parse_canonical(&format!("//proj:{name}")).unwrap();
+            let ct = resolver.analyze(&label, &cfg).unwrap();
+            let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+                panic!("expected Info");
+            };
+            assert_eq!(fields["value"].as_str(), Some(expected));
+        }
+        let count = resolver.analyzed_count();
+        let outside = resolver
+            .analyze(&Label::parse_canonical("//outside:probe").unwrap(), &cfg)
+            .unwrap();
+        let Value::ProviderInstance { fields, .. } = &outside.providers["//:defs.bzl%Info"] else {
+            panic!("expected Info");
+        };
+        assert_eq!(
+            fields["value"].as_str(),
+            Some(baseline.unwrap_or("default"))
+        );
+        assert_eq!(resolver.analyzed_count(), count);
+    }
+    let defs_path = root.get_relative_str("defs.bzl");
+    let mut defs = fs.read_file(&defs_path).unwrap();
+    defs.extend_from_slice(b"\n# unrelated edit\n");
+    fs.write_file(&defs_path, &defs).unwrap();
+    assert!(!resolver.project_inputs_changed().unwrap());
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.flag_values
+        .insert("//proj:flag".into(), "baseline".into());
+    cfg.flag_types.insert("//proj:flag".into(), "string".into());
+    cfg.options.insert(
+        "incompatible_exclude_starlark_flags_from_exec_config".into(),
+        "true".into(),
+    );
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//proj:exec_parent").unwrap(), &cfg)
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("baseline"));
+
+    write(
+        &fs,
+        &root,
+        "proj/PROJECT.scl",
+        r#"project = {"actual": "//:PROJECT.scl"}"#,
+    );
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = {"active_directories": {"default": ["//proj", "//outside"]}}"#,
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let ct = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("changed"));
+
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = struct(buildable_units = [], project_directories = ["//proj", "//outside"])"#,
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let ct = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("changed"));
+
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = {"active_directories": ["//proj", "//outside"]}"#,
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let ct = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["//:defs.bzl%Info"] else {
+        panic!("expected Info");
+    };
+    assert_eq!(fields["value"].as_str(), Some("changed"));
+
+    write(
+        &fs,
+        &root,
+        "PROJECT.scl",
+        r#"project = {"active_directories": {"other": ["//outside"]}}"#,
+    );
+    let resolver = resolver_for(fs, root);
+    let err = resolver
+        .analyze(
+            &Label::parse_canonical("//proj:outside_parent").unwrap(),
+            &cfg,
+        )
+        .unwrap_err();
+    assert!(err.contains("must contain 'default'"), "{err}");
+}
+
+#[test]
 fn target_identity_repr_and_provider_field_isolation() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
@@ -1869,11 +2446,10 @@ def _tok_impl(ctx):
     exe = ctx.actions.declare_file(ctx.label.name + ".sh")
     ctx.actions.write(exe, "#!/bin/sh\nexit 0\n", is_executable = True)
     rf = ctx.runfiles(files = [exe])
-    env = testing.TestEnvironment({"MY_VAR": "1"}, inherited_environment = ["HOME"])
     return [
         DefaultInfo(executable = exe, runfiles = rf),
         testing.ExecutionInfo({"requires-network": ""}, exec_group = "custom_grp"),
-        env,
+        testing.TestEnvironment({"MY_VAR": "1"}, inherited_environment = ["HOME"]),
     ]
 
 custom_exec_test = rule(
@@ -1881,15 +2457,6 @@ custom_exec_test = rule(
     test = True,
     exec_groups = {"custom_grp": exec_group()},
 )
-
-def _consumer_impl(ctx):
-    if RunEnvironmentInfo not in ctx.attr.dep:
-        fail("missing RunEnvironmentInfo")
-    if ctx.attr.dep[RunEnvironmentInfo].environment["MY_VAR"] != "1":
-        fail("wrong environment")
-    return []
-
-consumer = rule(implementation = _consumer_impl, attrs = {"dep": attr.label()})
 "##,
     );
     write(
@@ -1898,7 +2465,7 @@ consumer = rule(implementation = _consumer_impl, attrs = {"dep": attr.label()})
         "BUILD",
         r#"
 package(default_testonly = False)
-load(":defs.bzl", "check_impl", "custom_exec_test", "consumer")
+load(":defs.bzl", "check_impl", "custom_exec_test")
 
 testing.analysis_test(
     name = "inline_check",
@@ -1914,8 +2481,6 @@ custom_exec_test(
     name = "t_slow",
     tags = ["slow"],
 )
-
-consumer(name = "consumer", dep = ":t_fast", testonly = True)
 
 alias(
     name = "alias_fast",
@@ -1955,8 +2520,6 @@ test_suite(
             .map(String::as_str),
         Some("1")
     );
-    r.analyze(&Label::parse_canonical("//:consumer").unwrap(), &cfg)
-        .unwrap();
 
     let suite = r
         .analyze(&Label::parse_canonical("//:fast_suite").unwrap(), &cfg)

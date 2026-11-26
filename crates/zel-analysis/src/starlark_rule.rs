@@ -48,6 +48,33 @@ use zel_vfs::PathFragment;
 
 /// Resolves dependencies (and `config_setting`s) to analysed configured targets.
 pub trait DepResolver: Send + Sync {
+    /// Applies platform mappings to a newly created configuration.
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
+    fn scope_configuration(
+        &self,
+        _label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
+    /// Resolves execution-platform and target properties for an action's execution group.
+    fn execution_properties(
+        &self,
+        _rule: &RuleInstance,
+        _cfg: &BuildConfigurationKey,
+        _platform: Option<&str>,
+        _group: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(BTreeMap::new())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -476,6 +503,16 @@ impl CtxState {
                 .or(self.inputs.exec_platform.as_ref())
                 .cloned();
         }
+        a.exec_properties = self
+            .inputs
+            .resolver
+            .execution_properties(
+                &self.rule,
+                &self.cfg,
+                a.exec_platform.as_deref(),
+                a.exec_group.as_deref(),
+            )
+            .map_err(StarlarkError)?;
         if self.inputs.allow_tags_propagation && matches!(a.kind, ActionKind::Spawn { .. }) {
             crate::action::propagate_rule_tags(&self.rule, &mut a.execution_requirements);
         }

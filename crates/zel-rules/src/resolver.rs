@@ -57,6 +57,8 @@ pub struct AnalysisConfig {
     /// Execution platform patterns (`--extra_execution_platforms`, then
     /// `register_execution_platforms`), expanded lazily like `toolchain_patterns`.
     pub execution_platform_patterns: Vec<String>,
+    /// Workspace platform mappings, applied after configuration transitions.
+    pub platform_mapping: crate::platform_mapping::PlatformMapping,
     pub expander: Option<Arc<dyn PatternExpander>>,
     pub allow_unresolved_symlinks: bool,
     /// `--noincompatible_compact_repo_mapping_manifest`.
@@ -93,6 +95,26 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
                     })
                     .collect()
             })
+    }
+
+    /// Applies exclusions in registration order, retaining positive-pattern groups for priority.
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<RegisteredToolchain>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_toolchain_pattern(exclusion)?;
+                for group in &mut groups {
+                    group.retain(|tc| !excluded.iter().any(|other| other.label == tc.label));
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_toolchain_pattern(pattern)?);
+            }
+        }
+        Ok(groups)
     }
 
     /// True only for the default [`LoaderExpander`] installed automatically by
@@ -183,9 +205,24 @@ impl AnalysisConfig {
             }
         }
         let mut out = self.registered_toolchains.clone();
-        if self.expander.is_some() && !self.toolchain_patterns.is_empty() {
-            for p in &self.toolchain_patterns {
-                for tc in self.expand_toolchain_pattern(p)? {
+        if let (Some(expander), false) = (&self.expander, self.toolchain_patterns.is_empty()) {
+            let groups = if self.toolchain_patterns.iter().any(|p| p.starts_with('-')) {
+                let count = self
+                    .extra_toolchain_pattern_count
+                    .min(self.toolchain_patterns.len());
+                let mut ordered = self.toolchain_patterns.clone();
+                ordered[..count].reverse();
+                let mut groups = expander.expand_toolchain_patterns(&ordered)?;
+                groups[..count].reverse();
+                groups
+            } else {
+                self.toolchain_patterns
+                    .iter()
+                    .map(|p| self.expand_toolchain_pattern(p))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for group in groups {
+                for tc in group {
                     if !out.contains(&tc.label) {
                         out.push(tc.label);
                     }
@@ -273,6 +310,7 @@ impl AnalysisConfig {
             toolchain_patterns,
             extra_toolchain_pattern_count,
             execution_platform_patterns,
+            platform_mapping,
             expander,
             allow_unresolved_symlinks,
             no_compact_repo_mapping,
@@ -291,6 +329,7 @@ impl AnalysisConfig {
             toolchain_patterns: o_toolchain_patterns,
             extra_toolchain_pattern_count: o_extra_toolchain_pattern_count,
             execution_platform_patterns: o_execution_platform_patterns,
+            platform_mapping: o_platform_mapping,
             expander: o_expander,
             allow_unresolved_symlinks: o_allow_unresolved_symlinks,
             no_compact_repo_mapping: o_no_compact_repo_mapping,
@@ -316,6 +355,7 @@ impl AnalysisConfig {
             && toolchain_patterns == o_toolchain_patterns
             && extra_toolchain_pattern_count == o_extra_toolchain_pattern_count
             && execution_platform_patterns == o_execution_platform_patterns
+            && platform_mapping == o_platform_mapping
             && expander_matches
             && allow_unresolved_symlinks == o_allow_unresolved_symlinks
             && no_compact_repo_mapping == o_no_compact_repo_mapping
@@ -332,6 +372,8 @@ pub struct TargetResolver {
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
+    project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
+    project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
@@ -369,14 +411,23 @@ pub struct TargetResolver {
     me: Weak<TargetResolver>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+enum ProjectInput {
+    Missing,
+    File(Vec<u8>),
+    Other,
+}
+
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
+    // Baselines affect downstream PROJECT scope resets but not Bazel's option checksum.
     (
         label.canonical_form(),
         format!(
-            "{}#{}{}",
+            "{}#{}{}#{:?}",
             cfg.mnemonic(),
             cfg.checksum(),
-            cfg.semantics_cache_key()
+            cfg.semantics_cache_key(),
+            cfg.flag_transition_baseline
         ),
     )
 }
@@ -394,7 +445,12 @@ impl std::fmt::Debug for LoaderExpander {
 }
 
 impl LoaderExpander {
-    fn expand_one(&self, p: &str, rule_class: &str) -> Result<Vec<(Label, Option<Label>)>, String> {
+    fn expand_one(
+        &self,
+        p: &str,
+        rule_class: &str,
+        negative: bool,
+    ) -> Result<Vec<(Label, Label, Option<Label>)>, String> {
         let pr =
             zel_packages::PatternResolver::new(self.loader.clone(), zel_vfs::PathFragment::empty());
         let explicit = !(p.ends_with(":all")
@@ -447,6 +503,11 @@ impl LoaderExpander {
         }
         let mut out = Vec::new();
         for t in outcome.targets {
+            let original = t.label().clone();
+            if negative {
+                out.push((original.clone(), original, None));
+                continue;
+            }
             let mut resolved_rule: Option<RuleInstance> = match &t {
                 Target::Rule(r) => Some(r.clone()),
                 _ => None,
@@ -483,7 +544,7 @@ impl LoaderExpander {
             }
             match resolved_rule {
                 Some(r) if r.rule_class == rule_class => {
-                    if !out.iter().any(|(l, _)| *l == r.label) {
+                    if !out.iter().any(|(l, _, _)| *l == original) {
                         let raw_ty = if rule_class == "toolchain" {
                             match r.attr_or_default("toolchain_type") {
                                 Some(AttrValue::Label(Some(tl))) => Some(tl),
@@ -492,7 +553,7 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((r.label.clone(), raw_ty));
+                        out.push((original, r.label.clone(), raw_ty));
                     }
                 }
                 _ if explicit => {
@@ -517,24 +578,85 @@ impl LoaderExpander {
 
 impl PatternExpander for LoaderExpander {
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
-        let mut out = Vec::new();
+        if rule_class == "toolchain" && patterns.iter().any(|p| p.starts_with('-')) {
+            let mut labels = Vec::new();
+            for tc in self
+                .expand_toolchain_patterns(patterns)?
+                .into_iter()
+                .flatten()
+            {
+                if !labels.contains(&tc.label) {
+                    labels.push(tc.label);
+                }
+            }
+            return Ok(labels);
+        }
+        let mut out: Vec<(Label, Label)> = Vec::new();
         for p in patterns {
-            for (l, _) in self.expand_one(p, rule_class)? {
-                if !out.contains(&l) {
-                    out.push(l);
+            let (negative, pattern) = if rule_class == "platform" {
+                match p.strip_prefix('-') {
+                    Some(pattern) => (true, pattern),
+                    None => (false, p.as_str()),
+                }
+            } else {
+                (false, p.as_str())
+            };
+            for (original, resolved, _) in self.expand_one(pattern, rule_class, negative)? {
+                if negative {
+                    out.retain(|(existing, _)| existing != &original);
+                } else if !out.iter().any(|(existing, _)| existing == &original) {
+                    out.push((original, resolved));
                 }
             }
         }
-        Ok(out)
+        let mut resolved = Vec::new();
+        for (_, label) in out {
+            if !resolved.contains(&label) {
+                resolved.push(label);
+            }
+        }
+        Ok(resolved)
     }
 
     fn expand_toolchain_pattern(&self, pattern: &str) -> Result<Vec<RegisteredToolchain>, String> {
         Ok(self
-            .expand_one(pattern, "toolchain")?
+            .expand_one(pattern, "toolchain", false)?
             .into_iter()
-            .map(|(label, raw_toolchain_type)| RegisteredToolchain {
+            .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
                 label,
                 raw_toolchain_type,
+            })
+            .collect())
+    }
+
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<(Label, Label, Option<Label>)>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_one(exclusion, "toolchain", true)?;
+                for group in &mut groups {
+                    group.retain(|(original, _, _)| {
+                        !excluded.iter().any(|(other, _, _)| other == original)
+                    });
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_one(pattern, "toolchain", false)?);
+            }
+        }
+        Ok(groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
+                        label,
+                        raw_toolchain_type,
+                    })
+                    .collect()
             })
             .collect())
     }
@@ -555,6 +677,8 @@ impl TargetResolver {
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
+            project_inputs: Mutex::new(HashMap::new()),
+            project_directories: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
@@ -614,18 +738,23 @@ impl TargetResolver {
         self.me.upgrade().expect("resolver alive")
     }
 
-    fn apply_platform_flags(&self, cfg: &BuildConfigurationKey) -> Option<BuildConfigurationKey> {
-        let plat_raw = cfg.platforms.first()?;
-        let plat_lbl = Label::parse_canonical(plat_raw).ok()?;
-        let core_cfg = BuildConfigurationKey::target(&cfg.cpu, "fastbuild").to_core_only();
-        let plat_ct = self.analyze(&plat_lbl, &core_cfg).ok()?;
-        let zel_starlark::Value::ProviderInstance { fields, .. } =
-            plat_ct.providers.get("PlatformInfo")?
-        else {
-            return None;
+    fn apply_platform_flags(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<Option<BuildConfigurationKey>, String> {
+        let Some(plat_raw) = cfg.platforms.first() else {
+            return Ok(None);
         };
-        let zel_starlark::Value::List(fl) = fields.get("flags")? else {
-            return None;
+        let resolver: Arc<dyn DepResolver> = self.me();
+        let plat_ct = crate::toolchain::target_platform(cfg, &resolver, &self.config)?
+            .ok_or_else(|| format!("No platform found for {plat_raw}"))?;
+        let Some(zel_starlark::Value::ProviderInstance { fields, .. }) =
+            plat_ct.providers.get("PlatformInfo")
+        else {
+            return Err(format!("Target {plat_raw} does not provide PlatformInfo"));
+        };
+        let Some(zel_starlark::Value::List(fl)) = fields.get("flags") else {
+            return Ok(None);
         };
         let flag_strs: Vec<String> = fl
             .lock()
@@ -635,7 +764,7 @@ impl TargetResolver {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         if flag_strs.is_empty() {
-            return None;
+            return Ok(None);
         }
         let pkg = plat_ct.actual_target_label().package_identifier().clone();
         let mapping = self
@@ -645,78 +774,399 @@ impl TargetResolver {
             .resolver
             .mapping(pkg.repository());
         let mut out = cfg.clone();
-        let mut changed = false;
-        for raw_flag in flag_strs {
-            let trimmed = raw_flag.strip_prefix("--").unwrap_or(&raw_flag);
-            let (fk, fv) = match trimmed.split_once('=') {
-                Some((k, v)) => (k, v.to_string()),
-                None => {
-                    if let Some(rest) = trimmed.strip_prefix("no") {
-                        (rest, "false".to_string())
-                    } else {
-                        (trimmed, "true".to_string())
-                    }
-                }
-            };
-            if fk.starts_with("//") || fk.starts_with('@') || fk.starts_with(':') {
-                if let Ok(flbl) = Label::parse_with_package_context(fk, &pkg, &mapping) {
-                    let cf = flbl.canonical_form();
-                    out.flag_values.entry(cf).or_insert_with(|| {
-                        changed = true;
-                        fv
-                    });
-                }
-            } else if fk == "define" {
-                if let Some((dk, dv)) = fv.split_once('=') {
-                    out.user_defines.entry(dk.to_string()).or_insert_with(|| {
-                        changed = true;
-                        dv.to_string()
-                    });
-                }
-            } else if fk == "compilation_mode" || fk == "c" {
-                if !out.native.contains_key("compilation_mode") {
-                    out.compilation_mode = fv;
-                    changed = true;
-                }
-            } else if fk == "cpu" {
-                if !out.native.contains_key("cpu") {
-                    out.cpu = fv;
-                    changed = true;
-                }
-            } else if !cfg.native.contains_key(fk) && !cfg.options.contains_key(fk) {
-                let repeatable_list =
-                    zel_analysis::build_options::find_option(fk).and_then(|(_, opt)| {
-                        if opt.multiple && zel_analysis::build_options::is_list_option(opt) {
-                            Some(zel_analysis::build_options::splits_commas_in_options_map(
-                                fk, opt,
-                            ))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(splits_commas) = repeatable_list {
-                    let sep = if splits_commas { "," } else { "\x1f" };
-                    match out.options.get_mut(fk) {
-                        Some(existing) => {
-                            existing.push_str(sep);
-                            existing.push_str(&fv);
-                        }
-                        None => {
-                            out.options.insert(fk.to_string(), fv);
-                        }
-                    }
-                    changed = true;
-                } else {
-                    out.options.insert(fk.to_string(), fv);
-                    changed = true;
-                }
+        let canonical = |raw: &str| {
+            Label::parse_with_package_context(raw, &pkg, &mapping)
+                .map(|l| l.canonical_form())
+                .map_err(|e| e.to_string())
+        };
+        let flags = crate::platform_mapping::MappingFlags::parse(
+            &flag_strs,
+            &self.loader,
+            pkg.package_fragment(),
+            &canonical,
+        )?;
+        flags.apply(&mut out)?;
+        Ok(Some(out))
+    }
+
+    fn project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        let fs = &self.loader.config().lookup.fs;
+        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
+            None => Ok(ProjectInput::Missing),
+            Some(status) if status.is_file => fs
+                .read_file(path)
+                .map(ProjectInput::File)
+                .map_err(|e| e.to_string()),
+            Some(_) => Ok(ProjectInput::Other),
+        }
+    }
+
+    fn record_project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        let input = self.project_input(path)?;
+        self.project_inputs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), input.clone());
+        Ok(input)
+    }
+
+    pub fn project_inputs_changed(&self) -> Result<bool, String> {
+        for (path, previous) in self.project_inputs.lock().unwrap().iter() {
+            if self.project_input(path)? != *previous {
+                return Ok(true);
             }
         }
-        if changed {
-            Some(out)
-        } else {
-            None
+        Ok(false)
+    }
+
+    fn project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let mut cached = self.project_directories.lock().unwrap();
+        if let Some(directories) = cached.get(flag) {
+            return Ok(directories.clone());
         }
+        let directories = self.load_project_directories(flag)?;
+        cached.insert(flag.clone(), directories.clone());
+        Ok(directories)
+    }
+
+    fn load_project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let package = flag.package_identifier();
+        let root = self
+            .loader
+            .config()
+            .lookup
+            .resolver
+            .repo_root(package.repository())
+            .ok_or_else(|| format!("Cannot find repository for {}", flag.canonical_form()))?;
+        let mut dir = Some(package.package_fragment().clone());
+        let mut project = None;
+        while let Some(path) = dir {
+            let package_dir = root.get_relative(&path);
+            let has_build = ["BUILD.bazel", "BUILD"]
+                .iter()
+                .try_fold(false, |found, name| {
+                    let is_file = matches!(
+                        self.record_project_input(&package_dir.get_relative_str(name))?,
+                        ProjectInput::File(_)
+                    );
+                    Ok::<_, String>(found || is_file)
+                })?;
+            let file = package_dir.get_relative_str("PROJECT.scl");
+            let project_file = self.record_project_input(&file)?;
+            if has_build && project_file == ProjectInput::Other {
+                return Err(format!("{file} is not a file"));
+            }
+            if has_build && matches!(project_file, ProjectInput::File(_)) {
+                let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                    .map_err(|e| e.to_string())?;
+                project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
+                break;
+            }
+            dir = path.parent_directory();
+        }
+        let Some(mut label) = project else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            if !seen.insert(label.clone()) {
+                return Err(format!(
+                    "PROJECT.scl alias cycle at {}",
+                    label.canonical_form()
+                ));
+            }
+            let root = self
+                .loader
+                .config()
+                .lookup
+                .resolver
+                .repo_root(label.repository())
+                .ok_or_else(|| format!("Cannot find repository for {}", label.canonical_form()))?;
+            let path = root
+                .get_relative(label.package_identifier().package_fragment())
+                .get_relative_str(label.name());
+            self.record_project_input(&path)?;
+            let project = self.loader.load_bzl_export(&label, "project")?;
+            for path in self.loader.bzl_observed_files(&label)? {
+                self.record_project_input(&path)?;
+            }
+            let entries = match project {
+                zel_starlark::Value::Dict(project) => project.lock().unwrap().items(),
+                zel_starlark::Value::Struct(project) => {
+                    let Some(zel_starlark::Value::List(units)) =
+                        project.fields.get("buildable_units")
+                    else {
+                        return Err(format!(
+                            "{}: buildable_units must be a list",
+                            label.canonical_form()
+                        ));
+                    };
+                    let mut names = std::collections::BTreeSet::new();
+                    for unit in &units.lock().unwrap().elements {
+                        let zel_starlark::Value::Struct(unit) = unit else {
+                            return Err(format!(
+                                "{}: buildable_units entries must be structured objects",
+                                label.canonical_form()
+                            ));
+                        };
+                        let Some(name) = unit.fields.get("name").and_then(|v| v.as_str()) else {
+                            return Err(format!(
+                                "{}: buildable_unit names must be strings",
+                                label.canonical_form()
+                            ));
+                        };
+                        if !names.insert(name.to_string()) {
+                            return Err(format!(
+                                "{}: duplicate buildable_unit name '{name}'",
+                                label.canonical_form()
+                            ));
+                        }
+                        if unit
+                            .fields
+                            .get("description")
+                            .is_some_and(|v| v.as_str().is_none())
+                            || unit
+                                .fields
+                                .get("is_default")
+                                .is_some_and(|v| !matches!(v, zel_starlark::Value::Bool(_)))
+                        {
+                            return Err(format!(
+                                "{}: invalid buildable_unit metadata",
+                                label.canonical_form()
+                            ));
+                        }
+                        for key in ["target_patterns", "flags"] {
+                            if let Some(value) = unit.fields.get(key) {
+                                let zel_starlark::Value::List(items) = value else {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                };
+                                if items
+                                    .lock()
+                                    .unwrap()
+                                    .elements
+                                    .iter()
+                                    .any(|v| v.as_str().is_none())
+                                {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    project
+                        .fields
+                        .get("project_directories")
+                        .map(|value| {
+                            vec![(
+                                zel_starlark::Value::String("active_directories".to_string()),
+                                value.clone(),
+                            )]
+                        })
+                        .unwrap_or_default()
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: project must be a dictionary or structured object",
+                        label.canonical_form()
+                    ));
+                }
+            };
+            let find = |name: &str| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(name))
+                    .map(|(_, v)| v)
+            };
+            if entries.iter().any(|(key, _)| key.as_str().is_none()) {
+                return Err(format!(
+                    "{}: project keys must be strings",
+                    label.canonical_form()
+                ));
+            }
+            if let Some(actual) = find("actual") {
+                if entries.len() != 1 {
+                    return Err(format!(
+                        "{}: project alias cannot contain other keys",
+                        label.canonical_form()
+                    ));
+                }
+                let raw = actual.as_str().ok_or_else(|| {
+                    format!(
+                        "{}: project actual must be a string",
+                        label.canonical_form()
+                    )
+                })?;
+                let mapping = self
+                    .loader
+                    .config()
+                    .lookup
+                    .resolver
+                    .mapping(label.repository());
+                label =
+                    Label::parse_with_package_context(raw, label.package_identifier(), &mapping)
+                        .map_err(|e| e.to_string())?;
+                continue;
+            }
+            let Some(directories) = find("active_directories") else {
+                return Ok(None);
+            };
+            if matches!(directories, zel_starlark::Value::None) {
+                return Ok(None);
+            }
+            if let zel_starlark::Value::List(directories) = directories {
+                let mut result = Vec::new();
+                for value in &directories.lock().unwrap().elements {
+                    result.push(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                format!(
+                                    "{}: active_directories must contain strings",
+                                    label.canonical_form()
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                return Ok((!result.is_empty()).then_some(result));
+            }
+            let zel_starlark::Value::Dict(directories) = directories else {
+                return Err(format!(
+                    "{}: active_directories must be a dictionary",
+                    label.canonical_form()
+                ));
+            };
+            let entries = directories.lock().unwrap().items();
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            for (name, value) in &entries {
+                if name.as_str().is_none() {
+                    return Err(format!(
+                        "{}: active_directories keys must be strings",
+                        label.canonical_form()
+                    ));
+                }
+                let zel_starlark::Value::List(dirs) = value else {
+                    return Err(format!(
+                        "{}: active_directories must contain lists of strings",
+                        label.canonical_form()
+                    ));
+                };
+                if dirs
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .any(|item| item.as_str().is_none())
+                {
+                    return Err(format!(
+                        "{}: active_directories must contain strings",
+                        label.canonical_form()
+                    ));
+                }
+            }
+            let Some((_, default)) = entries.iter().find(|(k, _)| k.as_str() == Some("default"))
+            else {
+                return Err(format!(
+                    "{}: active_directories must contain 'default'",
+                    label.canonical_form()
+                ));
+            };
+            let zel_starlark::Value::List(directories) = default else {
+                return Err(format!(
+                    "{}: active_directories must contain lists of strings",
+                    label.canonical_form()
+                ));
+            };
+            let mut result = Vec::new();
+            for value in &directories.lock().unwrap().elements {
+                result.push(
+                    value
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: active_directories must contain strings",
+                                label.canonical_form()
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            return Ok((!result.is_empty()).then_some(result));
+        }
+    }
+
+    fn scoped_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let mut out = cfg.clone();
+        let flags: std::collections::BTreeSet<String> = cfg
+            .flag_values
+            .keys()
+            .chain(cfg.flag_transition_baseline.keys())
+            .cloned()
+            .collect();
+        for key in flags {
+            let flag = Label::parse_canonical(&key).map_err(|e| e.to_string())?;
+            let pkg = self.package(flag.package_identifier())?;
+            let Some(Target::Rule(rule)) = pkg.targets.get(flag.name()) else {
+                return Err(format!("No build setting found for {key}"));
+            };
+            let scope = match rule.extra.attr_values.get("scope") {
+                Some(AttrValue::Str(scope)) => match scope.to_ascii_uppercase().as_str() {
+                    "UNIVERSAL" => "UNIVERSAL",
+                    "TARGET" => "TARGET",
+                    "PROJECT" => "PROJECT",
+                    _ => return Err(format!("{key}: invalid scope '{scope}'")),
+                },
+                _ => continue,
+            };
+            if scope == "PROJECT" {
+                let in_scope = self.project_directories(&flag)?.is_some_and(|dirs| {
+                    let target = label.canonical_form();
+                    dirs.iter().any(|path| target.starts_with(path))
+                });
+                if !in_scope {
+                    if let Some(baseline) = cfg.flag_transition_baseline.get(&key) {
+                        match baseline {
+                            Some((value, ty, items)) => {
+                                out.flag_values.insert(key.clone(), value.clone());
+                                out.flag_types.insert(key.clone(), ty.clone());
+                                if let Some(items) = items {
+                                    out.flag_list_values.insert(key.clone(), items.clone());
+                                } else {
+                                    out.flag_list_values.remove(&key);
+                                }
+                            }
+                            None => {
+                                out.flag_values.remove(&key);
+                                out.flag_list_values.remove(&key);
+                                out.flag_types.remove(&key);
+                            }
+                        }
+                        out.transition_changes.remove(&key);
+                        out.flag_transition_baseline.remove(&key);
+                    }
+                }
+            }
+            if out.flag_values.contains_key(&key) {
+                out.flag_scopes.insert(key, scope.to_string());
+            } else {
+                out.flag_scopes.remove(&key);
+            }
+        }
+        Ok(out)
     }
 
     /// Analyses `label` in `cfg` (memoized).
@@ -754,26 +1204,36 @@ impl TargetResolver {
             _ => false,
         });
         let mut adj_cfg;
-        let plat_adj;
+        let mapped_cfg;
         let cfg = if is_noconfig {
             adj_cfg = cfg.to_core_only();
             &adj_cfg
         } else {
-            let cfg = if !cfg.core_only && !cfg.platforms.is_empty() {
-                if let Some(c) = self.apply_platform_flags(cfg) {
-                    plat_adj = c;
-                    &plat_adj
-                } else {
-                    cfg
-                }
+            mapped_cfg = if cfg.platform_mapping_applied {
+                cfg.clone()
             } else {
-                cfg
+                self.map_platform_configuration(cfg)?
             };
+            let cfg = &mapped_cfg;
+            let scoped = self.scoped_configuration(label, cfg)?;
+            adj_cfg = scoped;
+            let cfg = &adj_cfg;
             if !cfg.is_exec && !cfg.core_only {
                 let keep =
                     loaded_target
                         .map(|t| match t {
                             Target::Rule(r) => r.is_test_rule()
+                                || matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting")
+                                || (r.rule_class == "config_setting"
+                                    && matches!(r.attr_or_default("values"), Some(AttrValue::StrDict(ref values))
+                                        if values.keys().any(|name| {
+                                            zel_analysis::build_options::find_option(name.trim_start_matches("--"))
+                                                .is_some_and(|(fragment, _)| fragment == zel_analysis::build_options::TEST_OPTIONS)
+                                        })))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::StrList(ref values))
+                                    if values.iter().any(|v| v == "//command_line_option/fragment:test"))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::LabelList(ref values))
+                                    if values.iter().any(|v| v.canonical_form() == "//command_line_option/fragment:test"))
                                 || (r.testonly
                                     && cfg.bool_option(
                                         "experimental_retain_test_configuration_across_testonly",
@@ -782,13 +1242,12 @@ impl TargetResolver {
                             _ => false,
                         })
                         .unwrap_or(false);
-                if keep != cfg.keep_test {
-                    adj_cfg = cfg.clone();
-                    adj_cfg.keep_test = keep;
-                    &adj_cfg
-                } else {
-                    cfg
-                }
+                let already_trimmed = cfg.test_options_trimmed;
+                let trimmed =
+                    already_trimmed || (!keep && cfg.bool_option("trim_test_configuration", true));
+                adj_cfg.keep_test = keep && !already_trimmed;
+                adj_cfg.test_options_trimmed = trimmed;
+                &adj_cfg
             } else {
                 cfg
             }
@@ -1758,6 +2217,61 @@ impl TargetResolver {
     }
 }
 
+fn merge_execution_properties(
+    platform: &BTreeMap<String, String>,
+    target: &BTreeMap<String, String>,
+    group: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (properties, scope) in [
+        (platform, None),
+        (platform, group),
+        (target, None),
+        (target, group),
+    ] {
+        for (key, value) in properties {
+            let (entry_group, name) = match key.split_once('.') {
+                Some((prefix, name)) => (Some(prefix), name),
+                None => (None, key.as_str()),
+            };
+            if entry_group == scope {
+                if value.is_empty() {
+                    result.remove(name);
+                } else {
+                    result.insert(name.to_string(), value.clone());
+                }
+            }
+        }
+    }
+    result
+}
+
+pub(crate) fn validate_execution_property_groups(
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+    groups: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let groups: std::collections::BTreeSet<String> = groups.into_iter().collect();
+    if let Some(value) = rule.attr_or_default("exec_properties") {
+        if let AttrValue::StrDict(properties) =
+            zel_analysis::select::resolve_select(&value, "exec_properties", rule, cfg, resolver)?
+        {
+            for (key, _) in properties {
+                if let Some((group, _)) = key.split_once('.') {
+                    if !groups.contains(group) {
+                        return Err(format!(
+                            "in exec_properties attribute of {}: unknown execution group '{group}'",
+                            rule.label.canonical_form()
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Whether `from` matches a package_group `packages` entry; unqualified specs name packages of
 /// the package_group's own repository (`group_repo`), and `@repo//...` uses `mapping`.
 fn package_spec_matches(
@@ -1800,6 +2314,90 @@ fn package_spec_matches(
 }
 
 impl DepResolver for TargetResolver {
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let initial = if cfg.platforms.is_empty() {
+            self.config.platform_mapping.map(cfg)?
+        } else {
+            cfg.clone()
+        };
+        let mut out = match self.apply_platform_flags(&initial)? {
+            Some(with_flags) => with_flags,
+            None => self.config.platform_mapping.map(&initial)?,
+        };
+        out.platform_mapping_applied = true;
+        Ok(out)
+    }
+
+    fn scope_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        self.scoped_configuration(label, cfg)
+    }
+
+    fn execution_properties(
+        &self,
+        rule: &RuleInstance,
+        cfg: &BuildConfigurationKey,
+        platform: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let resolver: Arc<dyn DepResolver> = self.me();
+        let platform = platform
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.default_exec_platform());
+        let default_host = format!(
+            "@@{}//host:host",
+            self.config.platforms_repo.trim_start_matches('@')
+        );
+        let ct = if platform == default_host {
+            crate::toolchain::configured_host_platform(cfg, &resolver, &self.config)?
+        } else {
+            let label = Label::parse_canonical(&platform).map_err(|e| e.to_string())?;
+            resolver.configured_target(&label, &cfg.to_core_only())?
+        };
+        let mut platform_properties = BTreeMap::new();
+        let Some(zel_starlark::Value::ProviderInstance { fields, .. }) =
+            ct.providers.get("PlatformInfo")
+        else {
+            return Err(format!("{platform} does not provide PlatformInfo"));
+        };
+        if let Some(zel_starlark::Value::Dict(properties)) = fields.get("exec_properties") {
+            for (key, value) in properties.lock().unwrap().items() {
+                if let (zel_starlark::Value::String(key), zel_starlark::Value::String(value)) =
+                    (key, value)
+                {
+                    platform_properties.insert(key, value);
+                }
+            }
+        }
+        let target_properties = match rule.attr_or_default("exec_properties") {
+            Some(value) => match zel_analysis::select::resolve_select(
+                &value,
+                "exec_properties",
+                rule,
+                cfg,
+                self,
+            )? {
+                AttrValue::StrDict(properties) => properties.into_iter().collect(),
+                _ => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
+        Ok(merge_execution_properties(
+            &platform_properties,
+            &target_properties,
+            group,
+        ))
+    }
+
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
         Some(self.loader.clone())
     }
@@ -2324,6 +2922,32 @@ pub(crate) fn source_file_target_with_layout(
 #[cfg(test)]
 mod reuse_tests {
     use super::*;
+
+    #[test]
+    fn execution_properties_merge_platform_and_group_overrides() {
+        let platform = BTreeMap::from([
+            ("shared".into(), "platform".into()),
+            ("remove".into(), "platform".into()),
+            ("worker.shared".into(), "platform-group".into()),
+            ("worker.only".into(), "group-only".into()),
+        ]);
+        let target = BTreeMap::from([
+            ("shared".into(), "target".into()),
+            ("remove".into(), "".into()),
+            ("worker.shared".into(), "target-group".into()),
+        ]);
+        assert_eq!(
+            merge_execution_properties(&platform, &target, None),
+            BTreeMap::from([("shared".into(), "target".into())])
+        );
+        assert_eq!(
+            merge_execution_properties(&platform, &target, Some("worker")),
+            BTreeMap::from([
+                ("shared".into(), "target-group".into()),
+                ("only".into(), "group-only".into()),
+            ])
+        );
+    }
 
     #[derive(Debug)]
     struct CustomExpander;
