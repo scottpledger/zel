@@ -54,6 +54,24 @@ fn canonical_cwd() -> String {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        let mut args = std::env::args_os().skip(1);
+        if args.next().as_deref() == Some(std::ffi::OsStr::new("--internal_async_clean")) {
+            let Some(target) = args.next().filter(|_| args.next().is_none()) else {
+                eprintln!("ERROR: --internal_async_clean requires one directory");
+                std::process::exit(2);
+            };
+            if let Err(e) = zel_server::commands::clean::run_async_deletion(Path::new(&target)) {
+                eprintln!(
+                    "ERROR: failed to delete {}: {e}",
+                    Path::new(&target).display()
+                );
+                std::process::exit(36);
+            }
+            return;
+        }
+    }
     maybe_dispatch_embedded_tool();
     if let Ok(exe) = std::env::current_exe() {
         zel_sandbox::sandbox::register_self_dispatch_exe(exe);
