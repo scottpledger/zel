@@ -238,24 +238,30 @@ fn rule_supported_environments(
     Ok(result)
 }
 
-fn provider_value(environments: &EnvironmentMap) -> Value {
-    let map = environments
-        .iter()
-        .map(|(group, labels)| {
-            (
-                Value::Label(group.clone()),
-                zel_analysis::starlark_rule::mk_list(
-                    labels.iter().cloned().map(Value::Label).collect(),
-                ),
-            )
-        })
-        .collect();
+fn provider_value(
+    static_environments: &EnvironmentMap,
+    refined_environments: &EnvironmentMap,
+) -> Value {
+    let to_value = |environments: &EnvironmentMap| {
+        let map = environments
+            .iter()
+            .map(|(group, labels)| {
+                (
+                    Value::Label(group.clone()),
+                    zel_analysis::starlark_rule::mk_list(
+                        labels.iter().cloned().map(Value::Label).collect(),
+                    ),
+                )
+            })
+            .collect();
+        zel_analysis::starlark_rule::mk_dict(map)
+    };
     zel_analysis::starlark_rule::provider_instance(
         "SupportedEnvironmentsProvider",
-        vec![(
-            "static_environments",
-            zel_analysis::starlark_rule::mk_dict(map),
-        )],
+        vec![
+            ("static_environments", to_value(static_environments)),
+            ("refined_environments", to_value(refined_environments)),
+        ],
     )
 }
 
@@ -263,6 +269,7 @@ pub(crate) fn attach_supported_environments(
     rule: &RuleInstance,
     target: &mut ConfiguredTarget,
     loader: &Arc<PackageLoader>,
+    dependencies: &[(String, Arc<ConfiguredTarget>)],
 ) -> Result<(), String> {
     if rule.rule_class == "alias"
         && target
@@ -271,21 +278,29 @@ pub(crate) fn attach_supported_environments(
     {
         return Ok(());
     }
-    let environments = rule_supported_environments(rule, loader)?;
+    let static_environments = rule_supported_environments(rule, loader)?;
+    let refined_environments = if target
+        .configuration
+        .bool_option("enforce_constraints", true)
+    {
+        refine_environments(rule, &static_environments, dependencies, loader)?
+    } else {
+        static_environments.clone()
+    };
     target.providers.insert(
         "SupportedEnvironmentsProvider".into(),
-        provider_value(&environments),
+        provider_value(&static_environments, &refined_environments),
     );
     Ok(())
 }
 
-fn provider_environments(target: &ConfiguredTarget) -> EnvironmentMap {
+fn provider_environments(target: &ConfiguredTarget, field_name: &str) -> EnvironmentMap {
     let Some(Value::ProviderInstance { fields, .. }) =
         target.providers.get("SupportedEnvironmentsProvider")
     else {
         return EnvironmentMap::new();
     };
-    let Some(Value::Dict(map)) = fields.get("static_environments") else {
+    let Some(Value::Dict(map)) = fields.get(field_name) else {
         return EnvironmentMap::new();
     };
     let mut result = EnvironmentMap::new();
@@ -307,6 +322,148 @@ fn provider_environments(target: &ConfiguredTarget) -> EnvironmentMap {
     result
 }
 
+fn refine_environments(
+    rule: &RuleInstance,
+    static_environments: &EnvironmentMap,
+    dependencies: &[(String, Arc<ConfiguredTarget>)],
+    loader: &Arc<PackageLoader>,
+) -> Result<EnvironmentMap, String> {
+    let mut refined = static_environments.clone();
+    let mut removed_groups = BTreeSet::new();
+    for (attr_name, dependency) in dependencies {
+        if !is_constraint_refinement_attribute(rule, attr_name) {
+            continue;
+        }
+        if matches!(
+            dependency.rule_class.as_str(),
+            "config_setting"
+                | "config_setting_group"
+                | "constraint_setting"
+                | "constraint_value"
+                | "environment"
+                | "package_group"
+                | "platform"
+                | "toolchain"
+                | "toolchain_type"
+        ) {
+            continue;
+        }
+        let mut dependency_environments = provider_environments(dependency, "refined_environments");
+        if dependency_environments.is_empty() {
+            dependency_environments = provider_environments(dependency, "static_environments");
+        }
+        let groups: BTreeSet<Label> = refined
+            .keys()
+            .chain(dependency_environments.keys())
+            .cloned()
+            .collect();
+        for group_label in groups {
+            let group = group_by_label(&group_label, loader)?
+                .ok_or_else(|| format!("unknown environment group {}", group_label))?;
+            let defaults = direct_environments(&group.defaults, &group, loader)?;
+            let current = refined
+                .get(&group_label)
+                .cloned()
+                .unwrap_or_else(|| defaults.clone());
+            let dependency_supported = dependency_environments
+                .get(&group_label)
+                .cloned()
+                .unwrap_or(defaults);
+            let mut remaining = BTreeSet::new();
+            for environment in &current {
+                let accepted = dependency_supported.contains(environment)
+                    || !dependency_supported.is_disjoint(&fulfillers(environment, &group, loader)?);
+                if accepted {
+                    remaining.insert(environment.clone());
+                } else {
+                    removed_groups.insert(group_label.clone());
+                }
+            }
+            refined.insert(group_label, remaining);
+        }
+    }
+
+    for group_label in removed_groups {
+        if refined.get(&group_label).is_some_and(BTreeSet::is_empty) {
+            return Err(format!(
+                "the current command line flags disqualify all supported environments because of incompatible select() paths in {} rule {} for environment group {}",
+                rule.rule_class,
+                rule.label.canonical_form(),
+                group_label.canonical_form()
+            ));
+        }
+    }
+    Ok(refined)
+}
+
+fn is_constraint_refinement_attribute(rule: &RuleInstance, name: &str) -> bool {
+    if matches!(
+        name,
+        "compatible_with"
+            | "restricted_to"
+            | "constraint_values"
+            | "constraint_setting"
+            | "refines_constraint_value"
+            | "parents"
+            | "target_settings"
+            | "exec_compatible_with"
+            | "exec_group_compatible_with"
+    ) {
+        return false;
+    }
+    let Some(attribute) = rule
+        .extra
+        .rule_class
+        .as_ref()
+        .and_then(|rule_class| rule_class.attr(name))
+    else {
+        return false;
+    };
+    if attribute.nodep || attribute.cfg_exec || attribute.cfg_exec_group.is_some() {
+        return false;
+    }
+    if attribute.tool_dep.unwrap_or(false) {
+        return false;
+    }
+    matches!(
+        attribute.ty,
+        zel_packages::attr::AttrType::Label
+            | zel_packages::attr::AttrType::LabelList
+            | zel_packages::attr::AttrType::LabelListDict
+            | zel_packages::attr::AttrType::LabelKeyedStringDict
+            | zel_packages::attr::AttrType::StringKeyedLabelDict
+    )
+}
+
+fn is_select_only_dependency(rule: &RuleInstance, attr: &str, dependency: &Label) -> bool {
+    fn collect(value: &AttrValue, plain: &mut BTreeSet<Label>, selected: &mut BTreeSet<Label>) {
+        match value {
+            AttrValue::Select(parts) => {
+                for part in parts {
+                    match part {
+                        zel_packages::attr::SelectPart::Plain(value) => {
+                            collect(value, plain, selected)
+                        }
+                        zel_packages::attr::SelectPart::Select { entries, .. } => {
+                            for (_, value) in entries {
+                                selected.extend(value.labels());
+                            }
+                        }
+                    }
+                }
+            }
+            value => plain.extend(value.labels()),
+        }
+    }
+    let Some(value) = rule.extra.attr_values.get(attr) else {
+        return false;
+    };
+    let mut plain = BTreeSet::new();
+    let mut selected = BTreeSet::new();
+    collect(value, &mut plain, &mut selected);
+    selected.contains(dependency) && !plain.contains(dependency)
+}
+
 pub(crate) fn check_dependency(
     consumer: &RuleInstance,
     attr: &str,
@@ -317,7 +474,7 @@ pub(crate) fn check_dependency(
         return Ok(());
     }
     let consumer_environments = rule_supported_environments(consumer, loader)?;
-    let dependency_environments = provider_environments(dependency);
+    let dependency_environments = provider_environments(dependency, "static_environments");
     let groups: BTreeSet<Label> = consumer_environments
         .keys()
         .chain(dependency_environments.keys())
@@ -337,14 +494,16 @@ pub(crate) fn check_dependency(
                 incompatible.push(expected.clone());
             }
         }
-        if let Some(environment) = incompatible.first() {
-            return Err(format!(
-                "in {attr} attribute of {} rule {}: dependency {} does not support environment {}",
-                consumer.rule_class,
-                consumer.label.canonical_form(),
-                dependency.label.canonical_form(),
-                environment.canonical_form()
-            ));
+        if !is_select_only_dependency(consumer, attr, &dependency.label) {
+            if let Some(environment) = incompatible.first() {
+                return Err(format!(
+                    "in {attr} attribute of {} rule {}: dependency {} does not support environment {}",
+                    consumer.rule_class,
+                    consumer.label.canonical_form(),
+                    dependency.label.canonical_form(),
+                    environment.canonical_form()
+                ));
+            }
         }
     }
     Ok(())
@@ -358,7 +517,10 @@ pub(crate) fn check_target_environment(
     if matches!(target.rule_class.as_str(), "source file" | "generated file") {
         return Ok(());
     }
-    let supported = provider_environments(target);
+    let mut supported = provider_environments(target, "refined_environments");
+    if supported.is_empty() {
+        supported = provider_environments(target, "static_environments");
+    }
     for environment in environments {
         let group = group_for_environment(environment, loader)?.ok_or_else(|| {
             format!(

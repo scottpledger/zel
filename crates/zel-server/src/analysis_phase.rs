@@ -677,6 +677,8 @@ impl BlazeRuntime {
         let mut acfg = AnalysisConfig::new();
         acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
         acfg.workspace_name = self.dirs.execroot_workspace_name();
+        acfg.lazy_macro_expansion_packages =
+            opt_list(parsed, "experimental_lazy_macro_expansion_packages");
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
         // `RegisteredToolchainsFunction`), then the module graph's `register_toolchains`.

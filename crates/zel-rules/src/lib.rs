@@ -541,7 +541,8 @@ fn analyze_rule(
     match analyze_rule_inner(rule, config, resolver.clone(), acfg) {
         Ok(mut ct) => {
             if let Some(loader) = resolver.package_loader() {
-                constraints::attach_supported_environments(rule, &mut ct, &loader)?;
+                let dependencies = resolver.constraint_dependency_targets(&rule.label, config);
+                constraints::attach_supported_environments(rule, &mut ct, &loader, &dependencies)?;
             }
             Ok(ct)
         }

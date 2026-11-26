@@ -1074,6 +1074,63 @@ m = macro(implementation = _impl, attrs = {"deps": attr.label_list(default = [La
 }
 
 #[test]
+fn lazy_macro_expansion_loads_only_requested_package_pieces() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+load(":m.bzl", "make")
+make(name = "wanted")
+make(name = "unused", should_fail = True)
+filegroup(name = "root", srcs = [":wanted_child"])
+"#,
+        ),
+        (
+            "m.bzl",
+            r#"
+def _impl(name, should_fail, visibility):
+    if should_fail:
+        fail("unrequested macro piece was expanded")
+    native.filegroup(name = name + "_child", visibility = visibility)
+
+make = macro(
+    implementation = _impl,
+    attrs = {"should_fail": attr.bool(default = False, configurable = False)},
+)
+"#,
+        ),
+    ]);
+    let loader = ws.loader_with(|config| {
+        config.lazy_macro_expansion_packages = vec!["*".into()];
+    });
+    let package = loader.load_package_for_target(&pid(""), "root").unwrap();
+    assert!(!package.contains_errors, "{:?}", errors(&package));
+    assert!(package.targets.contains_key("wanted_child"));
+    assert!(!package.targets.contains_key("unused_child"));
+    let outcome = PatternResolver::new(loader.clone(), PathFragment::empty())
+        .resolve_patterns(&["//:root".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(outcome
+        .targets
+        .iter()
+        .any(|target| target.label().canonical_form() == "//:root"));
+
+    let eager = ws.load("");
+    assert!(eager.contains_errors);
+    assert!(errors(&eager)
+        .join("\n")
+        .contains("unrequested macro piece was expanded"));
+
+    let unselected_loader = ws.loader_with(|config| {
+        config.lazy_macro_expansion_packages = vec!["another_package".into()];
+    });
+    let unselected = unselected_loader
+        .load_package_for_target(&pid(""), "root")
+        .unwrap();
+    assert!(unselected.contains_errors);
+}
+
+#[test]
 fn symbolic_macro_errors() {
     let bzl = "def _i(name, **kw):\n    native.filegroup(name = name)\nm = macro(implementation=_i, attrs={'x': attr.int(mandatory=True)})\n";
     for (call, want) in [

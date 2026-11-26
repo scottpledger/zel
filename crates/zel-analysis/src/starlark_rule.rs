@@ -80,6 +80,15 @@ pub trait DepResolver: Send + Sync {
         None
     }
 
+    /// Returns configured direct dependencies already analyzed for `label` in `cfg`.
+    fn constraint_dependency_targets(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Vec<(String, Arc<ConfiguredTarget>)> {
+        Vec::new()
+    }
+
     /// Returns the configured target for `label` analysed in `cfg`.
     fn configured_target(
         &self,

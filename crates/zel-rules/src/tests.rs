@@ -4951,6 +4951,126 @@ consumer(name = "incompatible_consumer", dep = ":incompatible")
 }
 
 #[test]
+fn legacy_environment_constraints_refine_selected_dependencies() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    _ = ctx.attr.deps
+    return []
+rule_with_deps = rule(implementation = _impl, attrs = {"deps": attr.label_list()})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "rule_with_deps")
+environment(name = "a")
+environment(name = "b")
+environment_group(name = "envs", environments = [":a", ":b"], defaults = [":a"])
+config_setting(name = "is_k8", values = {"cpu": "k8"})
+config_setting(name = "is_arm", values = {"cpu": "arm"})
+rule_with_deps(name = "dep_a", restricted_to = [":a"])
+rule_with_deps(name = "dep_b", restricted_to = [":b"])
+rule_with_deps(
+    name = "selected",
+    compatible_with = [":b"],
+    deps = select({":is_k8": [":dep_b"], "//conditions:default": [":dep_a"]}),
+)
+rule_with_deps(name = "root", compatible_with = [":b"], deps = [":selected"])
+rule_with_deps(
+    name = "overrefined",
+    restricted_to = [":b"],
+    deps = select({":is_arm": [":dep_b"], "//conditions:default": [":dep_a"]}),
+)
+"#,
+        ),
+    ]);
+    let config = BuildConfigurationKey::target("k8", "fastbuild");
+    let (resolver, config) = ws.resolver_with(config, AnalysisConfig::new());
+    let target = resolver
+        .analyze(&Label::parse_canonical("//:root").unwrap(), &config)
+        .unwrap();
+    let loader = PackageLoader::new(LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    ));
+    assert!(constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:b").unwrap()],
+        &loader,
+    )
+    .is_ok());
+    let error = constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:a").unwrap()],
+        &loader,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("does not support target environment //:a"),
+        "{error}"
+    );
+
+    let error = resolver
+        .analyze(&Label::parse_canonical("//:overrefined").unwrap(), &config)
+        .unwrap_err();
+    assert!(
+        error.contains("disqualify all supported environments"),
+        "{error}"
+    );
+}
+
+#[test]
+fn lazy_macro_expansion_resolves_only_relevant_macro_targets() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _consumer_impl(ctx):
+    _ = ctx.attr.deps
+    return []
+consumer = rule(implementation = _consumer_impl, attrs = {"deps": attr.label_list()})
+
+def _macro_impl(name, should_fail, visibility):
+    if should_fail:
+        fail("unrequested macro piece was expanded")
+    native.filegroup(name = name + "_child", visibility = visibility)
+
+make = macro(
+    implementation = _macro_impl,
+    attrs = {"should_fail": attr.bool(default = False, configurable = False)},
+)
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "consumer", "make")
+make(name = "wanted")
+make(name = "unused", should_fail = True)
+consumer(name = "root", deps = [":wanted_child"])
+"#,
+        ),
+    ]);
+    let mut loader_config = LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    );
+    loader_config.lazy_macro_expansion_packages = vec!["*".into()];
+    let loader = PackageLoader::new(loader_config);
+    let mut analysis_config = AnalysisConfig::new();
+    analysis_config.lazy_macro_expansion_packages = vec!["*".into()];
+    let resolver = TargetResolver::new(loader, analysis_config);
+    let result = resolver.analyze(
+        &Label::parse_canonical("//:root").unwrap(),
+        &BuildConfigurationKey::target("k8", "fastbuild"),
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
 fn package_specification_info_contains_matches_specs_and_includes() {
     let ws = Ws::new(&[
         (
