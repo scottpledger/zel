@@ -57,7 +57,7 @@ fn attr_to_value(
             .has_exec_groups_context
             .then_some(&inputs.exec_group_platforms),
     };
-    let cfgs: Vec<(Option<String>, BuildConfigurationKey)> = if attr.cfg_exec {
+    let mut cfgs: Vec<(Option<String>, BuildConfigurationKey)> = if attr.cfg_exec {
         let plat = exec_ctx.resolve_exec_platform(attr.cfg_exec_group.as_deref())?;
         vec![(
             None,
@@ -77,6 +77,11 @@ fn attr_to_value(
     } else {
         vec![(None, cfg.clone())]
     };
+    if attr.cfg_exec || attr.cfg_transition.is_some() {
+        for (_, transitioned) in &mut cfgs {
+            *transitioned = inputs.resolver.map_platform_configuration(transitioned)?;
+        }
+    }
     if cfgs.len() == 1 && cfgs[0].0.is_none() {
         return attr_to_value_in(attr, av, rule, cfg, &cfgs[0].1, inputs, pkg_dir, out_root, attrs_for_transition, hook);
     }

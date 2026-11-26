@@ -46,6 +46,18 @@ pub(crate) struct Nctx<'a> {
 }
 
 impl Nctx<'_> {
+    fn default_exec_platform(&self) -> Result<String, String> {
+        Ok(crate::resolve_ctx_toolchains(
+            &self.rule.label,
+            &[],
+            &[],
+            self.cfg,
+            self.acfg,
+            self.resolver,
+        )?
+        .exec_platform)
+    }
+
     /// The select-resolved value of an attribute (explicit or default).
     pub fn value(&self, name: &str) -> Result<Option<AttrValue>, String> {
         match self.rule.attr_or_default(name) {
@@ -93,7 +105,7 @@ impl Nctx<'_> {
 
     pub fn deps(&self, name: &str, exec: bool) -> Result<Vec<Arc<ConfiguredTarget>>, String> {
         let cfg = if exec {
-            self.cfg.to_exec_for(&self.acfg.default_exec_platform())
+            self.cfg.to_exec_for(&self.default_exec_platform()?)
         } else {
             self.cfg.clone()
         };
@@ -227,6 +239,15 @@ fn finish(
         .bool_option("incompatible_allow_tags_propagation", true);
     let mut actions = actions;
     for a in &mut actions {
+        if a.exec_platform.is_none() {
+            a.exec_platform = Some(n.default_exec_platform()?);
+        }
+        a.exec_properties = n.resolver.execution_properties(
+            n.rule,
+            n.cfg,
+            a.exec_platform.as_deref(),
+            a.exec_group.as_deref(),
+        )?;
         if allow_tags && matches!(a.kind, ActionKind::Spawn { .. }) {
             zel_analysis::action::propagate_rule_tags(n.rule, &mut a.execution_requirements);
         }
@@ -691,7 +712,7 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
         zel_cmdline::RepositoryName::main(),
     );
     // `:java_plugins` (exec configuration): the labels of `--plugin`.
-    let exec_cfg = n.cfg.to_exec_for(&n.acfg.default_exec_platform());
+    let exec_cfg = n.cfg.to_exec_for(&n.default_exec_platform()?);
     const PLUGIN_INFO: &str = "@@rules_java+//java/private:java_info.bzl%JavaPluginInfo";
     let mut infos: Vec<zel_starlark::Value> = Vec::new();
     for raw in &raw_plugins {
@@ -1011,7 +1032,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             toolchain_tools.push(ct.clone());
         }
     }
-    let mut selected_exec_platform = n.acfg.default_exec_platform();
+    let mut selected_exec_platform = n.default_exec_platform()?;
     let mut resolved_exec_plat: Option<String> = None;
     if !tc_types.is_empty() || !ecw.is_empty() {
         if let Ok(tc) =
@@ -1396,6 +1417,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         wa.outputs.push(art.clone());
         wa.owner_kind = "genrule".to_string();
         wa.owner_config = n.cfg.short_hash();
+        wa.exec_platform = Some(selected_exec_platform.clone());
         extra_actions.push(wa);
         art
     };

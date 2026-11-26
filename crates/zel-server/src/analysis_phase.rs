@@ -258,6 +258,53 @@ thread_local! {
 }
 
 impl BlazeRuntime {
+    fn platform_mapping(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<zel_rules::platform_mapping::PlatformMapping, String> {
+        use zel_rules::platform_mapping::{MappingFlags, PlatformMapping};
+
+        let explicit = parsed.parsed_options.contains_key("platform_mappings");
+        let path = parsed
+            .get_str("platform_mappings")
+            .unwrap_or("platform_mappings");
+        let fragment = zel_vfs::PathFragment::create(path);
+        if fragment.is_absolute() || path.split('/').any(|part| part == "..") {
+            return Err(format!(
+                "--platform_mappings must be relative to the workspace root: {path}"
+            ));
+        }
+        let root = loader
+            .config()
+            .lookup
+            .resolver
+            .repo_root(&RepositoryName::main())
+            .ok_or_else(|| "Unable to locate the main workspace".to_string())?;
+        let file = root.get_relative_str(path);
+        let bytes = match loader.config().lookup.fs.read_file(&file) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !explicit => {
+                return Ok(PlatformMapping::default())
+            }
+            Err(e) => {
+                return Err(format!(
+                    "Cannot read --platform_mappings file '{path}': {e}"
+                ))
+            }
+        };
+        let contents = std::str::from_utf8(&bytes)
+            .map_err(|e| format!("Invalid UTF-8 in --platform_mappings file '{path}': {e}"))?;
+        let root_relative = zel_vfs::PathFragment::empty();
+        let canonical = |raw: &str| {
+            Self::canonical_option_label(loader, raw, &root_relative).map(|l| l.canonical_form())
+        };
+        let parse_flags =
+            |raw: &[String]| MappingFlags::parse(raw, loader, &root_relative, &canonical);
+        PlatformMapping::parse(contents, &canonical, &parse_flags)
+            .map_err(|e| format!("Error parsing platform mappings file '{path}': {e}"))
+    }
+
     pub(crate) fn load_exec_aspects(
         &self,
         parsed: &ParsedCommandOptions,
@@ -608,7 +655,16 @@ impl BlazeRuntime {
                 Some(_) => true,
             },
         };
-        Ok(key)
+        key.keep_test = true;
+        let mut acfg = AnalysisConfig::new();
+        acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
+        let resolver = TargetResolver::new(loader.clone(), acfg);
+        let mut mapped = zel_analysis::starlark_rule::DepResolver::map_platform_configuration(
+            resolver.as_ref(),
+            &key,
+        )?;
+        mapped.keep_test = false;
+        Ok(mapped)
     }
 
     /// Analysis-wide configuration: registered toolchains / execution platforms from the command
@@ -619,6 +675,7 @@ impl BlazeRuntime {
         loader: &Arc<PackageLoader>,
     ) -> Result<AnalysisConfig, String> {
         let mut acfg = AnalysisConfig::new();
+        acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
         acfg.workspace_name = self.dirs.execroot_workspace_name();
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
@@ -829,12 +886,22 @@ impl BlazeRuntime {
                 == self.state_generation.load(Ordering::SeqCst);
         let resolver = if can_reuse_resolver {
             let prev = self.last_resolver.lock().unwrap().clone();
-            match prev {
-                Some(r) if !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg) => {
-                    r.prepare_for_reuse();
-                    r
+            if let Some(r) =
+                prev.filter(|r| !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg))
+            {
+                match r.project_inputs_changed() {
+                    Ok(false) => {
+                        r.prepare_for_reuse();
+                        r
+                    }
+                    Ok(true) => TargetResolver::new(loader.clone(), acfg),
+                    Err(e) => {
+                        writeln_bytes(stderr, &format!("ERROR: {e}"));
+                        return Err(ExitCode::BUILD_FAILURE);
+                    }
                 }
-                _ => TargetResolver::new(loader.clone(), acfg),
+            } else {
+                TargetResolver::new(loader.clone(), acfg)
             }
         } else {
             TargetResolver::new(loader.clone(), acfg)
@@ -1876,22 +1943,9 @@ fn collect_extra_actions(
     Ok(extra_outputs)
 }
 
-pub(crate) struct ValidatedStarlarkOptions {
-    /// Canonical label -> (build setting type, raw value, exact list elements).
-    pub values: BTreeMap<String, (String, String, Option<Vec<String>>)>,
-    /// Canonicalized `--<label>=<value>` lines in sorted label order (for `canonicalize-flags`).
-    pub canonical_flags: Vec<String>,
-}
-
-enum StarlarkAcc {
-    Scalar(String),
-    List(Vec<String>),
-}
+pub(crate) use zel_rules::starlark_options::ValidatedStarlarkOptions;
 
 impl BlazeRuntime {
-    /// Parses and validates all Starlark build settings (`--//...`, `--@...`, `--no//...`,
-    /// `--no@...`, and `--flag_alias`ed flags), matching `StarlarkOptionsParser.java` and
-    /// `BlazeOptionHandler.parseStarlarkOptions`.
     pub(crate) fn parse_and_validate_starlark_options(
         &self,
         parsed: &ParsedCommandOptions,
@@ -1899,450 +1953,12 @@ impl BlazeRuntime {
         rel: &zel_vfs::PathFragment,
         include_default_values: bool,
     ) -> Result<ValidatedStarlarkOptions, String> {
-        let mut out = ValidatedStarlarkOptions {
-            values: BTreeMap::new(),
-            canonical_flags: Vec::new(),
-        };
-        if parsed.raw_starlark_args.is_empty() {
-            return Ok(out);
-        }
-
-        let pr = zel_packages::PatternResolver::new(Arc::clone(loader), rel.clone());
-        let main_mapping = loader
-            .config()
-            .lookup
-            .resolver
-            .mapping(&RepositoryName::main());
-
-        // Cache loaded build-setting target metadata by raw flag name.
-        // Entry: (canonical_label, rule, ty, is_flag, is_repeatable_or_multi)
-        let mut target_cache: HashMap<
-            String,
-            (String, zel_packages::RuleInstance, String, bool, bool),
-        > = HashMap::new();
-        let mut accumulated: BTreeMap<
-            String,
-            (zel_packages::RuleInstance, String, bool, StarlarkAcc),
-        > = BTreeMap::new();
-
-        for occ in &parsed.raw_starlark_args {
-            let (canon_label, rule, ty, is_flag, is_multi) = if let Some(cached) =
-                target_cache.get(&occ.flag_name)
-            {
-                cached.clone()
-            } else {
-                // Load target via target pattern evaluation (must resolve to exactly 1 target).
-                let outcome = pr.resolve_patterns(std::slice::from_ref(&occ.flag_name));
-                if let Some(err) = outcome.errors.first() {
-                    return Err(format!(
-                        "Error loading option {}: {}",
-                        occ.flag_name, err.message
-                    ));
-                }
-                if outcome.targets.len() != 1 {
-                    return Err(format!(
-                        "Error loading option {}: user-defined flags must reference exactly one target",
-                        occ.flag_name
-                    ));
-                }
-                let mut cur_target = outcome.targets.into_iter().next().unwrap();
-                let mut alias_chain: Vec<String> = Vec::new();
-                loop {
-                    let cf = cur_target.label().canonical_form();
-                    if alias_chain.contains(&cf) {
-                        alias_chain.push(cf);
-                        return Err(format!(
-                            "Failed to load build setting '{}' due to a cycle in alias chain: {}",
-                            occ.flag_name,
-                            alias_chain.join(" -> ")
-                        ));
-                    }
-                    alias_chain.push(cf.clone());
-                    let PkgTarget::Rule(ref r) = cur_target else {
-                        return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
-                    };
-                    if r.rule_class == "alias" {
-                        use zel_packages::attr::AttrValue;
-                        let actual_val = r
-                            .extra
-                            .attr_values
-                            .get("actual")
-                            .cloned()
-                            .or_else(|| r.attr_or_default("actual"));
-                        let next_label = match actual_val {
-                            Some(AttrValue::Select(_)) => {
-                                return Err(format!(
-                                    "Failed to load build setting '{}' as it resolves to an alias with an actual value that uses select(): {}. This is not supported as build settings are needed to determine the configuration the select is evaluated in.",
-                                    occ.flag_name,
-                                    alias_chain.join(" -> ")
-                                ));
-                            }
-                            Some(AttrValue::Label(Some(lbl))) => lbl,
-                            Some(AttrValue::Str(s)) => {
-                                let pkg_map = loader
-                                    .config()
-                                    .lookup
-                                    .resolver
-                                    .mapping(r.label.repository());
-                                if let Some(t) = s.strip_prefix(':') {
-                                    Label::create(r.label.package_identifier().clone(), t).map_err(
-                                        |e| format!("Error loading option {}: {e}", occ.flag_name),
-                                    )?
-                                } else {
-                                    Label::parse_with_repo_mapping(&s, &pkg_map).map_err(|e| {
-                                        format!("Error loading option {}: {e}", occ.flag_name)
-                                    })?
-                                }
-                            }
-                            _ => {
-                                return Err(format!(
-                                    "Unrecognized option: {}",
-                                    alias_chain.join(" -> ")
-                                ));
-                            }
-                        };
-                        let pkg = loader
-                            .load_package(next_label.package_identifier())
-                            .map_err(|e| format!("Error loading option {}: {e}", occ.flag_name))?;
-                        cur_target =
-                            pkg.targets.get(next_label.name()).cloned().ok_or_else(|| {
-                                format!(
-                                    "Error loading option {}: no such target '{}'",
-                                    occ.flag_name,
-                                    next_label.canonical_form()
-                                )
-                            })?;
-                        continue;
-                    }
-                    break;
-                }
-
-                let PkgTarget::Rule(r) = cur_target else {
-                    return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
-                };
-                let is_bs = r.rule_class == "label_flag"
-                    || r.rule_class == "label_setting"
-                    || r.extra
-                        .rule_class
-                        .as_ref()
-                        .is_some_and(|rc| rc.build_setting);
-                if !is_bs {
-                    return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
-                }
-                let (ty, is_flag, is_multi) = if r.rule_class == "label_flag" {
-                    ("label".to_string(), true, false)
-                } else if r.rule_class == "label_setting" {
-                    ("label".to_string(), false, false)
-                } else if let Some(zel_starlark::Value::Struct(st)) = r
-                    .extra
-                    .rule_class
-                    .as_ref()
-                    .and_then(|rc| rc.starlark.as_ref())
-                    .and_then(|s| s.kwargs.get("build_setting"))
-                {
-                    let ty = match st.fields.get("_build_setting") {
-                        Some(zel_starlark::Value::String(t)) => t.clone(),
-                        _ => "string".to_string(),
-                    };
-                    let is_flag = st.fields.get("flag") == Some(&zel_starlark::Value::Bool(true));
-                    let is_multi = st.fields.get("repeatable")
-                        == Some(&zel_starlark::Value::Bool(true))
-                        || st.fields.get("allow_multiple")
-                            == Some(&zel_starlark::Value::Bool(true));
-                    (ty, is_flag, is_multi)
-                } else {
-                    ("string".to_string(), false, false)
-                };
-
-                let canon_label = r.label.canonical_form();
-                let entry = (canon_label, r, ty, is_flag, is_multi);
-                target_cache.insert(occ.flag_name.clone(), entry.clone());
-                entry
-            };
-
-            let unparsed_value = match &occ.value {
-                Some(v) => v.clone(),
-                None => {
-                    if ty == "bool" {
-                        if occ.negated {
-                            "false".to_string()
-                        } else {
-                            "true".to_string()
-                        }
-                    } else if occ.negated {
-                        return Err(format!(
-                            "Illegal use of 'no' prefix on non-boolean option: {}",
-                            occ.flag_name
-                        ));
-                    } else {
-                        let mut msg = format!("Expected value after {}", occ.raw_arg);
-                        if let Some(ref nxt) = occ.next_non_flag_token {
-                            msg.push_str(&format!(". Did you mean {}={nxt}?", occ.raw_arg));
-                        }
-                        return Err(msg);
-                    }
-                }
-            };
-
-            if !is_flag {
-                return Err(format!(
-                    "Unrecognized option: {canon_label}={unparsed_value}"
-                ));
-            }
-
-            // Convert & type-check using BUILD_SETTING_CONVERTERS parity.
-            let parse_label_val = |raw_lbl: &str| -> Result<String, String> {
-                let abs = if let Some(rest) = raw_lbl.strip_prefix(':') {
-                    format!("//{}:{rest}", rel.path_string())
-                } else if !raw_lbl.starts_with('@') && !raw_lbl.starts_with("//") {
-                    if raw_lbl.contains(':') {
-                        format!("//{raw_lbl}")
-                    } else {
-                        format!("//{}:{raw_lbl}", rel.path_string())
-                    }
-                } else {
-                    raw_lbl.to_string()
-                };
-                Label::parse_with_repo_mapping(&abs, &main_mapping)
-                    .map(|l| l.canonical_form())
-                    .map_err(|_| format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a label"))
-            };
-
-            match ty.as_str() {
-                "bool" => {
-                    let b = zel_options::convert_boolean(&unparsed_value).map_err(|_| {
-                        format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a boolean")
-                    })?;
-                    let val = if b {
-                        "true".to_string()
-                    } else {
-                        "false".to_string()
-                    };
-                    if is_multi {
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            items.push(val);
-                        }
-                    } else {
-                        accumulated
-                            .insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
-                    }
-                }
-                "int" => {
-                    let n = zel_util::resource_converter::java_decode_long(&unparsed_value).ok_or_else(|| {
-                        format!("While parsing option {canon_label}={unparsed_value}: '{unparsed_value}' is not a int")
-                    })?;
-                    let val = n.to_string();
-                    if is_multi {
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            items.push(val);
-                        }
-                    } else {
-                        accumulated
-                            .insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
-                    }
-                }
-                "label" => {
-                    let val = parse_label_val(&unparsed_value)?;
-                    if is_multi {
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            items.push(val);
-                        }
-                    } else {
-                        accumulated
-                            .insert(canon_label, (rule, ty, is_multi, StarlarkAcc::Scalar(val)));
-                    }
-                }
-                "string_list" | "string_set" => {
-                    let is_set = ty == "string_set";
-                    if is_multi {
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            if !is_set || !items.contains(&unparsed_value) {
-                                items.push(unparsed_value);
-                            }
-                        }
-                    } else {
-                        let mut list: Vec<String> = if unparsed_value.is_empty() {
-                            Vec::new()
-                        } else {
-                            unparsed_value.split(',').map(str::to_string).collect()
-                        };
-                        if is_set {
-                            let mut dedup = Vec::new();
-                            for item in list {
-                                if !dedup.contains(&item) {
-                                    dedup.push(item);
-                                }
-                            }
-                            list = dedup;
-                        }
-                        accumulated
-                            .insert(canon_label, (rule, ty, is_multi, StarlarkAcc::List(list)));
-                    }
-                }
-                "label_list" => {
-                    if is_multi {
-                        let val = parse_label_val(&unparsed_value)?;
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            items.push(val);
-                        }
-                    } else {
-                        let mut list = Vec::new();
-                        for part in unparsed_value.split(',').filter(|s| !s.is_empty()) {
-                            list.push(parse_label_val(part)?);
-                        }
-                        accumulated
-                            .insert(canon_label, (rule, ty, is_multi, StarlarkAcc::List(list)));
-                    }
-                }
-                _ => {
-                    if is_multi {
-                        let entry = accumulated.entry(canon_label).or_insert_with(|| {
-                            (rule, ty.clone(), is_multi, StarlarkAcc::List(Vec::new()))
-                        });
-                        if let StarlarkAcc::List(ref mut items) = entry.3 {
-                            items.push(unparsed_value);
-                        }
-                    } else {
-                        accumulated.insert(
-                            canon_label,
-                            (rule, ty, is_multi, StarlarkAcc::Scalar(unparsed_value)),
-                        );
-                    }
-                }
-            }
-        }
-
-        for (canon, (rule, ty, is_multi, acc)) in accumulated {
-            use zel_packages::attr::AttrValue;
-            let resolve_rule_label = |raw: &str| -> Option<String> {
-                let pkg_map = loader
-                    .config()
-                    .lookup
-                    .resolver
-                    .mapping(rule.label.repository());
-                if let Some(t) = raw.strip_prefix(':') {
-                    Label::create(rule.label.package_identifier().clone(), t)
-                        .ok()
-                        .map(|l| l.canonical_form())
-                } else if !raw.starts_with('@') && !raw.starts_with("//") && !raw.contains(':') {
-                    Label::create(rule.label.package_identifier().clone(), raw)
-                        .ok()
-                        .map(|l| l.canonical_form())
-                } else {
-                    Label::parse_with_repo_mapping(raw, &pkg_map)
-                        .ok()
-                        .map(|l| l.canonical_form())
-                }
-            };
-            let wrap_multi = |s: String| -> String {
-                if is_multi {
-                    format!("[{s}]")
-                } else {
-                    s
-                }
-            };
-            let default_rendered = match rule.attr_or_default("build_setting_default") {
-                Some(AttrValue::Str(d)) => {
-                    if ty == "label" {
-                        Some(wrap_multi(resolve_rule_label(&d).unwrap_or(d)))
-                    } else {
-                        Some(wrap_multi(d))
-                    }
-                }
-                Some(AttrValue::Int(d)) => Some(wrap_multi(d.to_string())),
-                Some(AttrValue::Bool(d)) => Some(wrap_multi(if d {
-                    "true".to_string()
-                } else {
-                    "false".to_string()
-                })),
-                Some(AttrValue::StrList(d)) => {
-                    if ty == "label" || ty == "label_list" {
-                        let resolved: Vec<String> = d
-                            .into_iter()
-                            .map(|item| resolve_rule_label(&item).unwrap_or(item))
-                            .collect();
-                        Some(format!("[{}]", resolved.join(", ")))
-                    } else {
-                        Some(format!("[{}]", d.join(", ")))
-                    }
-                }
-                Some(AttrValue::Label(Some(l))) => Some(wrap_multi(l.canonical_form())),
-                Some(AttrValue::LabelList(ls)) => Some(format!(
-                    "[{}]",
-                    ls.iter()
-                        .map(|l| l.canonical_form())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )),
-                _ => None,
-            };
-
-            match acc {
-                StarlarkAcc::Scalar(v) => {
-                    let rendered = zel_analysis::starlark_rule::render_flag_value(&ty, &v);
-                    if !include_default_values
-                        && default_rendered.as_deref() == Some(rendered.as_str())
-                    {
-                        continue;
-                    }
-                    out.canonical_flags.push(format!("--{canon}={v}"));
-                    out.values.insert(canon, (ty, v, None));
-                }
-                StarlarkAcc::List(items) => {
-                    let default_items = match rule.attr_or_default("build_setting_default") {
-                        Some(AttrValue::Str(d)) if is_multi => Some(vec![if ty == "label" {
-                            resolve_rule_label(&d).unwrap_or(d)
-                        } else {
-                            d
-                        }]),
-                        Some(AttrValue::Int(d)) if is_multi => Some(vec![d.to_string()]),
-                        Some(AttrValue::Bool(d)) if is_multi => Some(vec![d.to_string()]),
-                        Some(AttrValue::StrList(d)) if ty == "label_list" => Some(
-                            d.into_iter()
-                                .map(|s| resolve_rule_label(&s).unwrap_or(s))
-                                .collect(),
-                        ),
-                        Some(AttrValue::StrList(d)) => Some(d),
-                        Some(AttrValue::Label(Some(l))) if is_multi => {
-                            Some(vec![l.canonical_form()])
-                        }
-                        Some(AttrValue::LabelList(ls)) => {
-                            Some(ls.iter().map(|l| l.canonical_form()).collect())
-                        }
-                        _ => None,
-                    };
-                    if !include_default_values && default_items.as_ref() == Some(&items) {
-                        continue;
-                    }
-                    if is_multi {
-                        for item in &items {
-                            out.canonical_flags.push(format!("--{canon}={item}"));
-                        }
-                    } else {
-                        out.canonical_flags
-                            .push(format!("--{canon}={}", items.join(",")));
-                    }
-                    out.values.insert(canon, (ty, items.join(","), Some(items)));
-                }
-            }
-        }
-
-        Ok(out)
+        zel_rules::starlark_options::parse_and_validate_starlark_options(
+            parsed,
+            loader,
+            rel,
+            include_default_values,
+        )
     }
 
     /// Checks `target_compatible_with` constraints for analyzed configured targets against the

@@ -656,6 +656,20 @@ impl PackageLoader {
         self.bzl_cache.lock().unwrap().clear();
     }
 
+    /// Files observed while loading a cached Starlark module and its transitive loads.
+    pub fn bzl_observed_files(&self, label: &Label) -> Result<Vec<PathFragment>, String> {
+        let cache = self.bzl_cache.lock().unwrap();
+        let module = cache
+            .get(&label.canonical_form())
+            .and_then(|result| result.as_ref().ok())
+            .ok_or_else(|| format!("module {} is not loaded", label.canonical_form()))?;
+        Ok(module
+            .observed_files
+            .iter()
+            .map(|(path, _)| path.clone())
+            .collect())
+    }
+
     /// Canonical repository names of all `.bzl` modules loaded so far (excluding `@_builtins`).
     pub fn loaded_bzl_repos(&self) -> Vec<String> {
         let mut repos = std::collections::BTreeSet::new();
