@@ -13,7 +13,7 @@
 // limitations under the License.
 
 use super::WatchView;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_void, CString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
@@ -69,6 +69,24 @@ extern "C" {
 struct Entry {
     path: PathFragment,
     directory: bool,
+    children: BTreeSet<PathFragment>,
+}
+
+fn directory_children(path: &PathFragment) -> Result<BTreeSet<PathFragment>, String> {
+    match std::fs::read_dir(path.path_string()) {
+        Ok(entries) => entries
+            .map(|entry| {
+                let entry = entry.map_err(|error| format!("read {path}: {error}"))?;
+                let name = entry.file_name();
+                let name = name
+                    .to_str()
+                    .ok_or_else(|| format!("non-UTF-8 directory entry in {path}"))?;
+                Ok(path.get_relative_str(name))
+            })
+            .collect(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(BTreeSet::new()),
+        Err(error) => Err(format!("read {path}: {error}")),
+    }
 }
 
 pub(super) struct Queue {
@@ -106,6 +124,11 @@ impl Queue {
             Ok(metadata) => metadata,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("inspect {path}: {error}")),
+        };
+        let children = if metadata.is_dir() {
+            directory_children(path)?
+        } else {
+            BTreeSet::new()
         };
         let name = CString::new(Path::new(path.path_string()).as_os_str().as_bytes())
             .map_err(|error| error.to_string())?;
@@ -157,6 +180,7 @@ impl Queue {
             Entry {
                 path: path.clone(),
                 directory: metadata.is_dir(),
+                children,
             },
         );
         self.by_path.insert(path.clone(), fd);
@@ -197,13 +221,20 @@ impl Queue {
                     return Err(format!("kqueue watch error: {}", event.data));
                 }
                 let fd = event.ident as i32;
-                let Some(entry) = self.by_fd.get(&fd) else {
+                let Some(entry) = self.by_fd.get_mut(&fd) else {
                     return Err("unknown kqueue watch".into());
                 };
                 view.modified_paths.insert(entry.path.clone());
                 if entry.directory {
                     view.dirty_directories.insert(entry.path.clone());
-                    view.reconcile_subtrees.push(entry.path.clone());
+                    if event.fflags & NOTE_WRITE != 0 {
+                        let children = directory_children(&entry.path)?;
+                        // A parent write identifies changed entries, not every cached descendant.
+                        // New entries cover missing descendants created before vnode watches exist.
+                        view.reconcile_subtrees
+                            .extend(entry.children.symmetric_difference(&children).cloned());
+                        entry.children = children;
+                    }
                     if event.fflags & (NOTE_DELETE | NOTE_RENAME | NOTE_REVOKE) != 0 {
                         view.dirty_subtrees.push(entry.path.clone());
                     }
@@ -250,6 +281,60 @@ impl Drop for Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_writes_reconcile_changed_children_including_missing_descendants() {
+        let dir = std::env::temp_dir().join(format!("zel-kqueue-children-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("unchanged/deep")).unwrap();
+        std::fs::write(dir.join("unchanged/deep/input"), "unchanged").unwrap();
+        let root = PathFragment::create(dir.to_str().unwrap());
+        let mut queue = Queue::new().unwrap();
+        queue.watch(&root).unwrap();
+        let missing = root.get_relative_str("new/nested/input");
+        queue.watch(&missing).unwrap();
+
+        std::fs::write(dir.join("unrelated"), "new").unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert_eq!(
+            view.reconcile_subtrees,
+            vec![root.get_relative_str("unrelated")]
+        );
+        assert!(!view
+            .reconcile_subtrees
+            .iter()
+            .any(|p| missing.starts_with(p)));
+
+        std::fs::create_dir_all(dir.join("new/nested")).unwrap();
+        std::fs::write(dir.join("new/nested/input"), "created").unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert_eq!(view.reconcile_subtrees, vec![root.get_relative_str("new")]);
+        assert!(view
+            .reconcile_subtrees
+            .iter()
+            .any(|p| missing.starts_with(p)));
+
+        std::fs::rename(dir.join("new"), dir.join("renamed")).unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert_eq!(
+            view.reconcile_subtrees,
+            vec![
+                root.get_relative_str("new"),
+                root.get_relative_str("renamed")
+            ]
+        );
+        std::fs::remove_dir_all(dir.join("renamed")).unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert_eq!(
+            view.reconcile_subtrees,
+            vec![root.get_relative_str("renamed")]
+        );
+        drop(queue);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn drop_closes_vnode_descriptor() {

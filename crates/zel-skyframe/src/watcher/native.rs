@@ -133,26 +133,37 @@ impl State {
         } else {
             path.parent_directory().unwrap_or_else(|| path.clone())
         };
-        self.prepare(root, &target);
         let boundary = self.boundary(root, &target);
-        let ignore_root =
-            if root.path_string().len() > root.drive_str_length() && starts_with(path, root) {
-                root.clone()
-            } else {
-                boundary.clone()
-            };
-        if !self.ignored.contains_key(&ignore_root) {
-            self.refresh_ignored(&ignore_root);
-            for name in [".bazelignore", "REPO.bazel"] {
-                if let Err(error) = self.backend.watch_node(&ignore_root.get_relative_str(name)) {
-                    eprintln!("watchfs: {error}; falling back to a full rescan");
-                    self.full = true;
-                }
-            }
-            if self.ignored(path) {
-                return;
+        let ignore_root = if root.path_string().len() > root.drive_str_length()
+            && starts_with(path, root)
+            && !self.excluded(root)
+        {
+            root.clone()
+        } else {
+            boundary.clone()
+        };
+        if self.excluded(&ignore_root) || self.excluded(path) {
+            return;
+        }
+        // Keep policy changes observable even when the first graph node is ignored.
+        self.prepare(&ignore_root, &ignore_root);
+        for policy in [
+            ignore_root.clone(),
+            ignore_root.get_relative_str(".bazelignore"),
+            ignore_root.get_relative_str("REPO.bazel"),
+        ] {
+            if let Err(error) = self.backend.watch_node(&policy) {
+                eprintln!("watchfs: {error}; falling back to a full rescan");
+                self.full = true;
             }
         }
+        if !self.ignored.contains_key(&ignore_root) {
+            self.refresh_ignored(&ignore_root);
+        }
+        if self.ignored(path) {
+            return;
+        }
+        self.prepare(root, &target);
         let mut current = Some(path.clone());
         while let Some(path) = current {
             if let Err(error) = self.backend.watch_node(&path) {
@@ -209,7 +220,7 @@ impl State {
         }
     }
 
-    fn ignored(&self, path: &PathFragment) -> bool {
+    fn excluded(&self, path: &PathFragment) -> bool {
         if path
             .path_string()
             .split('/')
@@ -217,13 +228,17 @@ impl State {
         {
             return true;
         }
-        if self.excluded.iter().any(|excluded| {
+        self.excluded.iter().any(|excluded| {
             starts_with(path, excluded)
                 && !self
                     .roots
                     .iter()
                     .any(|root| starts_with(root, excluded) && starts_with(path, root))
-        }) {
+        })
+    }
+
+    fn ignored(&self, path: &PathFragment) -> bool {
+        if self.excluded(path) {
             return true;
         }
         self.ignored
@@ -264,10 +279,11 @@ impl State {
                         .iter()
                         .chain(&view.reconcile_paths)
                         .any(|p| same_path(p, &path))
-                }) || view
-                    .reconcile_subtrees
-                    .iter()
-                    .any(|dir| same_path(dir, root))
+                        || view
+                            .reconcile_subtrees
+                            .iter()
+                            .any(|dir| starts_with(&path, dir))
+                })
             })
             .cloned()
             .collect();
@@ -513,6 +529,137 @@ impl DiffAwareness for WatchFsDiffAwareness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prepare_filters_every_node_before_registering_target_watches() {
+        let dir =
+            std::env::temp_dir().join(format!("zel-watch-native-filter-{}", std::process::id()));
+        for name in ["out/external/repo", ".git", "ignored", "generated/nested"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join(".bazelignore"), "ignored\n").unwrap();
+        std::fs::write(
+            dir.join("REPO.bazel"),
+            "ignore_directories(['generated/**'])\n",
+        )
+        .unwrap();
+        let ws = PathFragment::create(dir.to_str().unwrap());
+        let output = ws.get_relative_str("out");
+        let external = output.get_relative_str("external");
+        let watcher = WatchFsDiffAwareness::with_root_boundaries_and_exclusions(
+            &[ws.clone(), external.clone()],
+            std::slice::from_ref(&output),
+        );
+        {
+            let mut state = watcher.state.lock().unwrap();
+            for _ in 0..2 {
+                state.prepare_node(&output, &output, true);
+                state.prepare_node(&ws, &output.get_relative_str("cache"), false);
+                state.prepare_node(&ws, &ws.get_relative_str(".git/config"), false);
+            }
+            assert!(
+                state.ignored.is_empty(),
+                "excluded nodes must not load policy"
+            );
+            assert!(state.prepared.is_empty());
+            assert!(state.watched.is_empty());
+            assert_eq!(state.backend.count(), 0);
+            assert!(!state.full);
+
+            for _ in 0..2 {
+                for name in ["ignored", "generated/nested"] {
+                    state.prepare_node(&ws, &ws.get_relative_str(name), true);
+                    assert!(!state
+                        .prepared
+                        .contains(&(ws.clone(), ws.get_relative_str(name))));
+                }
+            }
+            assert_eq!(state.watched, BTreeSet::from([ws.clone()]));
+            let source = external.get_relative_str("repo");
+            state.prepare_node(&external, &source, true);
+            assert!(state.watched.contains(&external));
+            assert!(state.prepared.contains(&(external.clone(), source.clone())));
+            state.prepare_node(&output, &source, true);
+            assert!(state.prepared.contains(&(output.clone(), source)));
+            assert!(!state.ignored.contains_key(&output));
+            assert!(!state.watched.contains(&output));
+        }
+        drop(watcher);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ignored_first_node_keeps_policy_watches_and_can_be_unignored() {
+        let dir =
+            std::env::temp_dir().join(format!("zel-watch-native-unignore-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("ignored")).unwrap();
+        std::fs::create_dir_all(dir.join("generated/nested")).unwrap();
+        std::fs::write(dir.join(".bazelignore"), "ignored\n").unwrap();
+        std::fs::write(
+            dir.join("REPO.bazel"),
+            "ignore_directories(['generated/**', '.bazelignore', 'REPO.bazel'])\n",
+        )
+        .unwrap();
+        let ws = PathFragment::create(dir.to_str().unwrap());
+        let watcher = WatchFsDiffAwareness::with_root_boundaries(std::slice::from_ref(&ws));
+        for name in ["ignored", "generated/nested"] {
+            watcher.prepare_watch(&ws, &ws.get_relative_str(name), true);
+        }
+        watcher.get_current_view();
+        for (policy, name) in [
+            (".bazelignore", "ignored"),
+            ("REPO.bazel", "generated/nested"),
+        ] {
+            std::fs::write(dir.join(policy), "").unwrap();
+            assert!(watcher.get_current_view().requires_full_fallback);
+            let path = ws.get_relative_str(name);
+            watcher.prepare_watch(&ws, &path, true);
+            let state = watcher.state.lock().unwrap();
+            assert!(!state.ignored(&path));
+            assert!(state.prepared.contains(&(ws.clone(), path)));
+        }
+        drop(watcher);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn creation_of_absent_policy_files_reloads_ignore_rules() {
+        for (present, contents, absent, new_contents) in [
+            (
+                "REPO.bazel",
+                "ignore_directories(['ignored/**'])\n",
+                ".bazelignore",
+                "newly_ignored\n",
+            ),
+            (
+                ".bazelignore",
+                "ignored\n",
+                "REPO.bazel",
+                "ignore_directories(['newly_ignored/**'])\n",
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "zel-watch-native-policy-create-{present}-{}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(dir.join("ignored/nested")).unwrap();
+            std::fs::write(dir.join(present), contents).unwrap();
+            let ws = PathFragment::create(dir.to_str().unwrap());
+            let watcher = WatchFsDiffAwareness::with_root_boundaries(std::slice::from_ref(&ws));
+            watcher.prepare_watch(&ws, &ws.get_relative_str("ignored/nested"), true);
+            watcher.get_current_view();
+            let newly_ignored = ws.get_relative_str("newly_ignored/nested");
+            assert!(!watcher.state.lock().unwrap().ignored(&newly_ignored));
+            std::fs::write(dir.join(absent), new_contents).unwrap();
+            assert!(watcher.get_current_view().requires_full_fallback);
+            assert!(watcher.state.lock().unwrap().ignored(&newly_ignored));
+            std::fs::remove_file(dir.join(absent)).unwrap();
+            assert!(watcher.get_current_view().requires_full_fallback);
+            assert!(!watcher.state.lock().unwrap().ignored(&newly_ignored));
+            drop(watcher);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
 
     #[test]
     fn excludes_outputs_and_ignored_directories_but_keeps_external_sources() {

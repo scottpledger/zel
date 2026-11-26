@@ -1209,7 +1209,7 @@ impl CountingLocalFs {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn stat_count(&self) -> usize {
         self.stats.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1573,6 +1573,67 @@ fn watchfs_newly_created_subdirectory_and_file_inside_it_are_detected() {
     ));
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn watchfs_top_level_create_only_reconciles_changed_child_subtrees() {
+    let dir = tmpdir("watchfs-child-reconcile");
+    std::fs::create_dir_all(dir.join("unchanged/deep")).unwrap();
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::with_root_boundaries(
+        std::slice::from_ref(&ws),
+    ));
+    exec.set_diff_awareness(watcher.clone());
+    let root_listing = SkyKey::DirectoryListingState(rooted(&ws, ""));
+    let missing = SkyKey::FileState(rooted(&ws, "new/nested/deeper/input"));
+    let mut keys = vec![root_listing.clone(), missing.clone()];
+    for i in 0..32 {
+        let name = format!("unchanged/deep/file-{i}");
+        std::fs::write(dir.join(&name), "unchanged").unwrap();
+        backdate(&dir.join(&name));
+        keys.push(SkyKey::FileState(rooted(&ws, &name)));
+    }
+    assert!(!exec.evaluator.evaluate(&keys).has_error());
+    watcher.get_diff(&exec.evaluator, fs.as_ref());
+
+    std::fs::write(dir.join("unrelated"), "new").unwrap();
+    counting.reset_stats();
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Keys(vec![root_listing.clone()])
+    );
+    assert_eq!(
+        counting.stat_count(),
+        0,
+        "unchanged deep paths must not be statted"
+    );
+
+    std::fs::create_dir_all(dir.join("new/nested/deeper")).unwrap();
+    std::fs::write(dir.join("new/nested/deeper/input"), "created").unwrap();
+    counting.reset_stats();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(
+        diff,
+        ModifiedFileSet::Keys(vec![root_listing, missing.clone()])
+    );
+    assert!(
+        counting.stat_count() <= 1,
+        "only the missing descendant needs a stat"
+    );
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    assert!(matches!(
+        exec.evaluator
+            .evaluate(std::slice::from_ref(&missing))
+            .get::<FileStateValue>(&missing),
+        Some(FileStateValue::RegularFile { size: 7, .. })
+    ));
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
