@@ -38,6 +38,8 @@ use zel_vfs::{FileSystem, PathFragment};
 /// Loader configuration (the relevant subset of Bazel's loading options).
 pub struct LoaderConfig {
     pub lookup: PackageLookupConfig,
+    pub semantics: zel_starlark::StarlarkSemantics,
+    pub default_visibility: Option<Vec<Label>>,
     /// Optional memoizing front for [`PackageLoader::load_package`] (Skyframe-backed in the
     /// server): consulted instead of loading from disk on every call.
     pub package_cache: Option<Arc<dyn PackageCache>>,
@@ -105,13 +107,20 @@ pub fn is_external_host_call(name: &str) -> bool {
 
 impl LoaderConfig {
     pub fn new(fs: Arc<dyn FileSystem>, resolver: Arc<dyn RepoResolver>) -> Self {
+        let semantics = zel_starlark::StarlarkSemantics {
+            incompatible_no_implicit_file_export: false,
+            ..Default::default()
+        };
         Self {
             lookup: PackageLookupConfig {
                 fs,
                 resolver,
                 deleted_packages: BTreeSet::new(),
+                package_roots: Vec::new(),
             },
             package_cache: None,
+            semantics,
+            default_visibility: None,
             allow_empty_glob: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             experimental_dormant_deps: false,
@@ -594,7 +603,12 @@ impl PackageLoader {
             cfg.incompatible_disable_autoloads_in_main_repo,
         );
         // Serve `@_builtins` (Bazel's embedded Starlark builtins) next to the configured repos.
-        if let Ok(root) = crate::builtins::materialize() {
+        let builtins_root = match cfg.semantics.experimental_builtins_bzl_path.as_str() {
+            "" => None,
+            "%bundled%" => crate::builtins::materialize().ok(),
+            path => Some(PathFragment::create(path)),
+        };
+        if let Some(root) = builtins_root {
             cfg.lookup.resolver = Arc::new(crate::builtins::BuiltinsResolver {
                 inner: cfg.lookup.resolver.clone(),
                 root,
@@ -827,7 +841,9 @@ impl PackageLoader {
             .resolver
             .repo_root(id.repository())
             .unwrap_or_else(PathFragment::empty);
-        let pkg_dir = repo_root.get_relative(id.package_fragment());
+        let pkg_dir = build_file
+            .parent_directory()
+            .unwrap_or_else(PathFragment::empty);
         let mapping = self.cfg.lookup.resolver.mapping(id.repository());
         let mut st = PackageState {
             id: id.clone(),
@@ -920,9 +936,14 @@ impl PackageLoader {
                 return (pkg, Some(msg));
             }
         }
+        if st.args.default_visibility.is_none() {
+            st.args.default_visibility = self.cfg.default_visibility.clone();
+        }
         let state = Arc::new(Mutex::new(st));
 
         let mut ctx = EvalContext::new(pkg_dir.clone(), Some(Arc::clone(&self.cfg.lookup.fs)));
+        ctx.semantics = self.cfg.semantics.clone();
+        ctx.thread.semantics = ctx.semantics.clone();
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
@@ -941,7 +962,14 @@ impl PackageLoader {
         ctx.captured_prints = Some(Vec::new());
         self.install_build_globals(&mut ctx);
         self.inject_builtin_toplevels(&mut ctx, true);
-        if let Err(msg) = self.apply_autoloads(&mut ctx, id.repository(), true) {
+        let injection = if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+            self.builtins_error().map_or(Ok(()), Err)
+        } else {
+            Ok(())
+        };
+        if let Err(msg) =
+            injection.and_then(|()| self.apply_autoloads(&mut ctx, id.repository(), true))
+        {
             let mut s = state.lock().unwrap();
             s.error(None, msg.clone());
             let pkg = Package {
@@ -1706,12 +1734,9 @@ impl PackageLoader {
         };
         let lookup = self.cfg.lookup.lookup(pkg);
         let root = match &lookup {
-            PackageLookup::Found { .. } => self
-                .cfg
-                .lookup
-                .resolver
-                .repo_root(pkg.repository())
-                .unwrap(),
+            PackageLookup::Found { build_file } => build_file
+                .parent_directory()
+                .unwrap_or_else(PathFragment::empty),
             PackageLookup::NoBuildFile => {
                 // `BzlLoadFunction.noBuildFile` without a reason.
                 return Err(fail(format!(
@@ -1730,9 +1755,7 @@ impl PackageLoader {
         if let Some(msg) = self.cfg.lookup.label_crossing_subpackage_error(label) {
             return Err(fail(msg));
         }
-        let path = root
-            .get_relative(pkg.package_fragment())
-            .get_relative_str(label.name());
+        let path = root.get_relative_str(label.name());
         match self.fs().stat(&path, true) {
             Ok(st) if st.is_file => {}
             _ => {
@@ -1824,18 +1847,22 @@ impl PackageLoader {
     /// `java_common`, `apple_common`, ...). If the builtins fail to initialise the placeholders
     /// stay in place; the error is available from [`PackageLoader::builtins_error`].
     fn inject_builtin_toplevels(self: &Arc<Self>, ctx: &mut EvalContext, is_build: bool) {
+        if self.cfg.semantics.experimental_builtins_bzl_path.is_empty() {
+            return;
+        }
         {
             let mut st = self.builtin_toplevels.lock().unwrap();
             match &*st {
                 BuiltinToplevels::Ready(m) => {
-                    Self::apply_builtin_map(ctx, m, is_build);
+                    self.apply_builtin_map(ctx, m, is_build);
                     return;
                 }
                 BuiltinToplevels::Failed(_) | BuiltinToplevels::Loading => return,
                 BuiltinToplevels::Unloaded => *st = BuiltinToplevels::Loading,
             }
         }
-        let can_use_cached = self.cfg.incompatible_enable_deprecated_label_apis
+        let can_use_cached = self.cfg.semantics.experimental_builtins_bzl_path == "%bundled%"
+            && self.cfg.incompatible_enable_deprecated_label_apis
             && self.cfg.bzl_override.is_none()
             && self
                 .cfg
@@ -1884,27 +1911,59 @@ impl PackageLoader {
         let mut st = self.builtin_toplevels.lock().unwrap();
         match result {
             Ok(m) => {
-                Self::apply_builtin_map(ctx, &m, is_build);
+                self.apply_builtin_map(ctx, &m, is_build);
                 *st = BuiltinToplevels::Ready(m);
             }
             Err(e) => *st = BuiltinToplevels::Failed(e),
         }
     }
 
-    fn apply_builtin_map(ctx: &mut EvalContext, m: &BTreeMap<String, Value>, is_build: bool) {
+    fn builtin_symbol<'a>(&self, name: &'a str) -> Option<&'a str> {
+        let (default, symbol) = match name.as_bytes().first() {
+            Some(b'+') => (true, &name[1..]),
+            Some(b'-') => (false, &name[1..]),
+            _ => return Some(name),
+        };
+        let enabled = self
+            .cfg
+            .semantics
+            .experimental_builtins_injection_override
+            .iter()
+            .rev()
+            .find_map(|value| {
+                if value.strip_prefix('+') == Some(symbol) {
+                    Some(true)
+                } else if value.strip_prefix('-') == Some(symbol) {
+                    Some(false)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(default);
+        enabled.then_some(symbol)
+    }
+
+    fn apply_builtin_map(
+        &self,
+        ctx: &mut EvalContext,
+        m: &BTreeMap<String, Value>,
+        is_build: bool,
+    ) {
         for (k, v) in m {
             if k == EXPORTED_RULES_KEY {
-                Self::apply_exported_rules(ctx, v, is_build);
+                self.apply_exported_rules(ctx, v, is_build);
             } else if !is_build {
-                // `exported_toplevels` are `.bzl` predeclareds, not BUILD globals.
-                ctx.globals.insert(k.clone(), v.clone());
+                let Some(name) = self.builtin_symbol(k) else {
+                    continue;
+                };
+                ctx.globals.insert(name.to_string(), v.clone());
             }
         }
     }
 
     /// Adds Starlarkified native rules (`exported_rules`: `cc_toolchain_suite`, the "removed rule"
     /// failure stubs, ...) to `native` (in `.bzl`) and as predeclared symbols (in `BUILD`).
-    fn apply_exported_rules(ctx: &mut EvalContext, rules: &Value, is_build: bool) {
+    fn apply_exported_rules(&self, ctx: &mut EvalContext, rules: &Value, is_build: bool) {
         let Value::Dict(d) = rules else { return };
         let mut fields = if is_build {
             BTreeMap::new()
@@ -1916,13 +1975,8 @@ impl PackageLoader {
         };
         for (k, v) in d.lock().unwrap().entries.iter() {
             if let Value::String(name) = k {
-                // Exactly one `+`/`-` prefix is stripped; `-` means disabled by default.
-                let n = if let Some(rest) = name.strip_prefix('+') {
-                    rest
-                } else if name.starts_with('-') {
+                let Some(n) = self.builtin_symbol(name) else {
                     continue;
-                } else {
-                    name.as_str()
                 };
                 if is_build {
                     if matches!(v, Value::None) {
@@ -2282,6 +2336,9 @@ impl PackageLoader {
             path.parent_directory().unwrap_or_else(PathFragment::empty),
             Some(Arc::clone(&self.cfg.lookup.fs)),
         );
+        ctx.semantics = self.cfg.semantics.clone();
+        ctx.semantics.max_computation_steps = 0;
+        ctx.thread.semantics = ctx.semantics.clone();
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
         ctx.thread.semantics.experimental_sibling_repository_layout =
             self.cfg.sibling_repository_layout;
@@ -2294,7 +2351,9 @@ impl PackageLoader {
         ctx.file_name = path.path_string().to_string();
         ctx.strict_names = true;
         let is_scl = !is_prelude && label.name().ends_with(".scl");
-        ctx.allow_type_syntax = !is_scl && is_builtins;
+        ctx.allow_type_syntax =
+            !is_scl && (is_builtins || ctx.semantics.experimental_starlark_type_syntax);
+        ctx.skip_bazel_parser = is_builtins && !is_scl;
         ctx.captured_prints = Some(Vec::new());
         *ctx.module_env.label_ctx.lock().unwrap() = Some((
             label.package_identifier().clone(),
@@ -2328,6 +2387,15 @@ impl PackageLoader {
                     );
                 }
                 self.inject_builtin_toplevels(&mut ctx, false);
+                if self.cfg.semantics.experimental_builtins_bzl_path != "%bundled%" {
+                    if let Some(msg) = self.builtins_error() {
+                        return Err(BzlError {
+                            events: vec![PackageEvent::error(None, msg.clone())],
+                            message: msg,
+                            observed_files: Vec::new(),
+                        });
+                    }
+                }
                 if let Err(msg) =
                     self.apply_autoloads(&mut ctx, label.package_identifier().repository(), false)
                 {

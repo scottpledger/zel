@@ -2,6 +2,28 @@ use std::sync::{Arc, Mutex};
 use zel_starlark::{EvalContext, StarlarkList, Value};
 
 #[test]
+fn nested_set_depth_limit_counts_compacted_transitive_singletons() {
+    let child = "child = depset(transitive = [depset(['x']), depset(['x'])])\n";
+    let parent = format!("{child}parent = depset(['y'], transitive = [child])\n");
+    let grandchild = format!("{parent}grandchild = depset(['z'], transitive = [parent])\n");
+    let mut ctx = EvalContext::default();
+    ctx.semantics.nested_set_depth_limit = 1;
+    ctx.eval_str(child).unwrap();
+    let err = ctx.eval_str(&parent).unwrap_err().0;
+    assert!(err.contains("depset depth 2 exceeds limit (1)"), "{err}");
+
+    let mut ctx = EvalContext::default();
+    ctx.semantics.nested_set_depth_limit = 2;
+    ctx.eval_str(&parent).unwrap();
+    let err = ctx.eval_str(&grandchild).unwrap_err().0;
+    assert!(err.contains("depset depth 3 exceeds limit (2)"), "{err}");
+
+    let mut ctx = EvalContext::default();
+    ctx.semantics.nested_set_depth_limit = 3;
+    ctx.eval_str(&grandchild).unwrap();
+}
+
+#[test]
 fn sorted_min_max_key_and_comparison_errors() {
     let mut ctx = EvalContext::default();
     ctx.eval_str(

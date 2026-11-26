@@ -681,6 +681,9 @@ fn analyze_rule_inner(
             }
         }
         let mut inputs = AnalysisInputs::new(resolver.clone());
+        if let Some(loader) = resolver.package_loader() {
+            inputs.nested_set_depth_limit = loader.config().semantics.nested_set_depth_limit;
+        }
         inputs.workspace_name = acfg.workspace_name().to_string();
         inputs.target_cpu = Some(toolchain::target_cpu(&cfg, &resolver, acfg)?);
         inputs.allow_unresolved_symlinks = acfg.allow_unresolved_symlinks;

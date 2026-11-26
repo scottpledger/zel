@@ -243,6 +243,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         fs: Arc::clone(&fs) as Arc<dyn FileSystem>,
         resolver: Arc::new(SimpleRepoResolver::new(root.clone())),
         deleted_packages: Default::default(),
+        package_roots: Vec::new(),
     };
     let gctx = GlobContext {
         fs: fs.as_ref(),

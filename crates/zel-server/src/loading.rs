@@ -208,15 +208,93 @@ impl BlazeRuntime {
         // `load_package` is served by `PACKAGE_LOAD` nodes across commands.
         let mut cfg = LoaderConfig::new(self.skyframe.recording_fs(), repo_resolver);
         cfg.package_cache = Some(self.skyframe.package_cache());
+        let package_path = parsed
+            .parsed_options
+            .get("package_path")
+            .and_then(|d| d.raw_values.last())
+            .map(String::as_str)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("%workspace%");
+        cfg.lookup.package_roots = package_path
+            .split(if cfg!(windows) { ';' } else { ':' })
+            .filter(|root| !root.is_empty())
+            .map(|root| {
+                if let Some(suffix) = root.strip_prefix("%workspace%") {
+                    self.dirs
+                        .workspace_dir
+                        .get_relative_str(suffix.trim_start_matches('/'))
+                } else {
+                    let path = PathFragment::create(root);
+                    if path.is_absolute() {
+                        path
+                    } else {
+                        self.dirs.workspace_dir.get_relative(&path)
+                    }
+                }
+            })
+            .collect();
         let mut deleted = BTreeSet::new();
         for d in opt_list(parsed, "deleted_packages") {
-            let d = d.trim_start_matches("//").to_string();
-            if let Ok(id) = PackageIdentifier::create_in_main_repo(&d) {
+            let d = if d.starts_with('@') || d.starts_with("//") {
+                d
+            } else {
+                format!("//{d}")
+            };
+            let mapping = cfg.lookup.resolver.mapping(&RepositoryName::main());
+            if let Ok(label) =
+                zel_cmdline::Label::parse_with_repo_mapping(&format!("{d}:__pkg__"), &mapping)
+            {
+                let id = label.package_identifier().clone();
                 deleted.insert(id);
             }
         }
         self.skyframe.set_deleted_packages(deleted.clone());
         cfg.lookup.deleted_packages = deleted;
+        cfg.semantics.experimental_starlark_type_syntax = parsed
+            .get_bool("experimental_starlark_type_syntax")
+            .unwrap_or(true);
+        cfg.semantics.incompatible_no_implicit_file_export = parsed
+            .get_bool("incompatible_no_implicit_file_export")
+            .unwrap_or(false);
+        let max_steps = parsed
+            .parsed_options
+            .get("max_computation_steps")
+            .and_then(|d| d.value.as_long())
+            .unwrap_or(0);
+        // Bazel disables the limit for non-positive values.
+        cfg.semantics.max_computation_steps = u64::try_from(max_steps).unwrap_or(0);
+        cfg.semantics.nested_set_depth_limit =
+            parsed.get_int("nested_set_depth_limit").unwrap_or(3500);
+        let builtins_path = parsed
+            .get_str("experimental_builtins_bzl_path")
+            .unwrap_or("%bundled%");
+        cfg.semantics.experimental_builtins_bzl_path = match builtins_path {
+            "" | "%bundled%" => builtins_path.to_string(),
+            "%workspace%" => self
+                .dirs
+                .workspace_dir
+                .get_relative_str("src/main/starlark/builtins_bzl")
+                .path_string()
+                .to_string(),
+            path => {
+                let path = PathFragment::create(path);
+                if path.is_absolute() {
+                    path
+                } else {
+                    self.dirs.workspace_dir.get_relative(&path)
+                }
+                .path_string()
+                .to_string()
+            }
+        };
+        cfg.semantics.experimental_builtins_injection_override =
+            opt_list(parsed, "experimental_builtins_injection_override");
+        if parsed.get_str("default_visibility") == Some("public") {
+            cfg.default_visibility = Some(vec![zel_cmdline::Label::parse_canonical(
+                "//visibility:public",
+            )
+            .unwrap()]);
+        }
         cfg.allow_empty_glob = !parsed
             .get_bool("incompatible_disallow_empty_glob")
             .unwrap_or(true);
@@ -250,6 +328,25 @@ impl BlazeRuntime {
             .unwrap_or(true);
         cfg.repositories_without_autoloads = opt_list(parsed, "repositories_without_autoloads");
         let mut sig_parts: Vec<String> = vec![
+            format!(
+                "type_syntax={}",
+                cfg.semantics.experimental_starlark_type_syntax
+            ),
+            format!(
+                "implicit_file_export={}",
+                cfg.semantics.incompatible_no_implicit_file_export
+            ),
+            format!("max_steps={}", cfg.semantics.max_computation_steps),
+            format!("depset_depth={}", cfg.semantics.nested_set_depth_limit),
+            format!(
+                "builtins_path={}",
+                cfg.semantics.experimental_builtins_bzl_path
+            ),
+            format!(
+                "builtins_override={:?}",
+                cfg.semantics.experimental_builtins_injection_override
+            ),
+            format!("default_visibility={:?}", cfg.default_visibility),
             format!("allow_empty_glob={}", cfg.allow_empty_glob),
             format!("sibling_repo={}", cfg.sibling_repository_layout),
             format!(
@@ -284,6 +381,7 @@ impl BlazeRuntime {
                 cfg.repositories_without_autoloads
             ),
             format!("deleted={:?}", cfg.lookup.deleted_packages),
+            format!("package_roots={:?}", cfg.lookup.package_roots),
         ];
         sig_parts.extend(
             opt_list(parsed, "override_repository")
@@ -1061,6 +1159,222 @@ mod tests {
             "{}",
             o.stderr
         );
+    }
+
+    #[test]
+    fn issue_85_deleted_packages_preserve_external_repositories() {
+        let rt = runtime(&[("ext/pkg/BUILD", "filegroup(name = 'x')")]);
+        for spelling in ["@ext//pkg", "@@ext//pkg"] {
+            let args = [
+                "--override_repository=ext=/workspace/ext".to_string(),
+                format!("--deleted_packages={spelling}"),
+            ];
+            let opts = ParsedCommandOptions::parse(&args).unwrap();
+            let loader = rt.make_loader(&opts);
+            let pkg = zel_cmdline::PackageIdentifier::create(
+                RepositoryName::create("ext").unwrap(),
+                PathFragment::create("pkg"),
+            )
+            .unwrap();
+            assert!(matches!(
+                loader.config().lookup.lookup(&pkg),
+                zel_packages::lookup::PackageLookup::Deleted(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn issue_85_package_path_resolves_packages_and_bzl_files_in_order() {
+        let rt = runtime(&[
+            ("one/shared/BUILD", "filegroup(name = 'first')"),
+            ("two/shared/BUILD", "filegroup(name = 'second')"),
+            (
+                "two/other/BUILD",
+                "load(':defs.bzl', 'name')\nfilegroup(name = name)",
+            ),
+            ("two/other/defs.bzl", "name = 'target'"),
+        ]);
+        let separator = if cfg!(windows) { ';' } else { ':' };
+        let flag = format!("--package_path=%workspace%/one{separator}%workspace%/two");
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                &flag,
+                "//shared:first",
+                "//other:target",
+            ],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let o = run(&rt, &["build", "--nobuild", &flag, "//shared:second"]);
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        let o = run(&rt, &["query", &flag, "//..."]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(o.stdout.contains("//shared:first"), "{}", o.stdout);
+        assert!(o.stdout.contains("//other:target"), "{}", o.stdout);
+        assert!(!o.stdout.contains("//shared:second"), "{}", o.stdout);
+    }
+
+    #[test]
+    fn issue_85_starlark_loading_flags_take_effect_across_commands() {
+        let rt = runtime(&[
+            ("BUILD", "load(':defs.bzl', 'f')\nfilegroup(name = f('ok'))"),
+            ("defs.bzl", "def f(x: str) -> str:\n    return x\n"),
+        ]);
+        let o = run(&rt, &["build", "--nobuild", "//:ok"]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--noexperimental_starlark_type_syntax",
+                "//:ok",
+            ],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        let o = run(&rt, &["build", "--nobuild", "//:ok"]);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
+        let rt = runtime(&[("BUILD", "x = 1\ny = 2\nfilegroup(name = 'ok')")]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--max_computation_steps=1", "//:ok"],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        assert!(o.stderr.contains("too many steps"), "{}", o.stderr);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--max_computation_steps=0", "//:ok"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
+        let rt = runtime(&[(
+            "BUILD",
+            "a = depset([1])\nb = depset([2], transitive = [a])\nfilegroup(name = 'ok')",
+        )]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=1", "//:ok"],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        assert!(o.stderr.contains("depset depth"), "{}", o.stderr);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=2", "//:ok"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
+        let rt = runtime(&[("BUILD", "flat = depset([1, 2, 3])\nfilegroup(name = 'ok')")]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=1", "//:ok"],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        assert!(
+            o.stderr.contains("depset depth 2 exceeds limit (1)"),
+            "{}",
+            o.stderr
+        );
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=2", "//:ok"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+
+        let rt = runtime(&[
+            ("BUILD", "load(':rule.bzl', 'my_rule')\nmy_rule(name = 'ok')"),
+            ("rule.bzl", "def _impl(ctx):\n    a = depset([1])\n    b = depset([2], transitive = [a])\n    return []\nmy_rule = rule(implementation = _impl)\n"),
+        ]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--nested_set_depth_limit=1", "//:ok"],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        assert!(o.stderr.contains("depset depth"), "{}", o.stderr);
+    }
+
+    #[test]
+    fn issue_85_visibility_flags_apply_to_implicit_files() {
+        let rt = runtime(&[
+            ("a/BUILD", "filegroup(name = 'a', srcs = ['file.txt'])"),
+            ("a/file.txt", ""),
+            ("b/BUILD", "filegroup(name = 'b', srcs = ['//a:file.txt'])"),
+        ]);
+        let o = run(
+            &rt,
+            &["build", "--nobuild", "--default_visibility=public", "//b:b"],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--default_visibility=public",
+                "--incompatible_no_implicit_file_export",
+                "//b:b",
+            ],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--default_visibility=private",
+                "//b:b",
+            ],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
+    }
+
+    #[test]
+    fn issue_85_builtins_path_and_injection_overrides() {
+        let rt = runtime(&[
+            ("BUILD", "load(':defs.bzl', 'name')\nfilegroup(name = name)"),
+            ("defs.bzl", "name = marker\n"),
+            ("custom/BUILD", ""),
+            (
+                "custom/exports.bzl",
+                "exported_toplevels = {'-marker': 'ok'}\nexported_rules = {}\n",
+            ),
+        ]);
+        let args = [
+            "build",
+            "--nobuild",
+            "--experimental_builtins_bzl_path=custom",
+            "//:ok",
+        ];
+        assert_ne!(run(&rt, &args).code, 0);
+        let args = [
+            "build",
+            "--nobuild",
+            "--experimental_builtins_bzl_path=custom",
+            "--experimental_builtins_injection_override=+marker",
+            "//:ok",
+        ];
+        let o = run(&rt, &args);
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        let args = [
+            "build",
+            "--nobuild",
+            "--experimental_builtins_bzl_path=custom",
+            "--experimental_builtins_injection_override=+marker,-marker",
+            "//:ok",
+        ];
+        assert_ne!(run(&rt, &args).code, 0);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "--experimental_builtins_bzl_path=missing",
+                "//:ok",
+            ],
+        );
+        assert_ne!(o.code, 0, "{}", o.stderr);
     }
 
     #[test]

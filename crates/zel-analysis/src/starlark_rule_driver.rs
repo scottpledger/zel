@@ -964,6 +964,8 @@ pub fn analyze_starlark_rule(
 
     // 3. Run the implementation function.
     let mut ectx = EvalContext::new(pkg_dir.clone(), None);
+    ectx.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
+    ectx.thread.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
     ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
     ectx.thread.semantics.experimental_sibling_repository_layout =
         st.inputs.sibling_repository_layout;

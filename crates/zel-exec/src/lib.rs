@@ -52,6 +52,7 @@ pub use digest::DigestFunction;
 
 /// Plants the `$EXECROOT/_main` directory and workspace convenience symlinks
 /// (`bazel-bin`, `bazel-out`, `bazel-testlogs`).
+#[allow(clippy::too_many_arguments)]
 pub fn plant_symlink_forest(
     fs: &dyn FileSystem,
     workspace_dir: &PathFragment,
@@ -60,6 +61,7 @@ pub fn plant_symlink_forest(
     bazel_bin: &PathFragment,
     bazel_testlogs: &PathFragment,
     source_artifacts: &[Artifact],
+    package_roots: &[PathFragment],
 ) -> io::Result<()> {
     fs.create_directory_and_parents(execroot)?;
     // `SymlinkForest`: one symlink per top-level workspace entry (so every source file is
@@ -69,7 +71,30 @@ pub fn plant_symlink_forest(
         let ws = std::path::Path::new(workspace_dir.path_string());
         if ws.is_dir() && er.is_absolute() {
             let ignored = layout::read_bazelignore(ws);
-            layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+            if package_roots.len() > 1
+                || package_roots
+                    .first()
+                    .is_some_and(|root| root != workspace_dir)
+            {
+                let roots: Vec<_> = package_roots
+                    .iter()
+                    .map(|root| std::path::PathBuf::from(root.path_string()))
+                    .collect();
+                let required_sources: Vec<_> = source_artifacts
+                    .iter()
+                    .filter(|artifact| artifact.is_source)
+                    .map(|artifact| std::path::PathBuf::from(artifact.exec_path.path_string()))
+                    .collect();
+                layout::plant_multi_root_symlink_forest(
+                    er,
+                    &roots,
+                    "bazel-",
+                    &ignored,
+                    &required_sources,
+                )?;
+            } else {
+                layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+            }
             if let Some(ob) = er.parent().and_then(|p| p.parent()) {
                 layout::plant_external_repo_links(er, ob)?;
             }
@@ -84,7 +109,13 @@ pub fn plant_symlink_forest(
         if art.is_source {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
-            if !fs.exists(&exec_file, true) && fs.exists(&ws_file, true) {
+            if package_roots.len() <= 1
+                && package_roots
+                    .first()
+                    .is_none_or(|root| root == workspace_dir)
+                && !fs.exists(&exec_file, true)
+                && fs.exists(&ws_file, true)
+            {
                 if let Some(parent) = exec_file.parent_directory() {
                     fs.create_directory_and_parents(&parent)?;
                 }
