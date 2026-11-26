@@ -1209,7 +1209,7 @@ impl CountingLocalFs {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn stat_count(&self) -> usize {
         self.stats.load(std::sync::atomic::Ordering::SeqCst)
     }
