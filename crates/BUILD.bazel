@@ -415,6 +415,7 @@ rust_library(
     deps = [
         ":zel_analysis",
         ":zel_cmdline",
+        ":zel_events",
         ":zel_packages",
         ":zel_rules",
         ":zel_util",
