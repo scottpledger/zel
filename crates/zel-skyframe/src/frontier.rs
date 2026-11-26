@@ -1,5 +1,7 @@
 //! Version fingerprints used to validate serialized Skyframe frontier data.
 
+use crate::{engine::GraphSnapshotEntry, SkyKey};
+use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
 
 /// Client identity attached to a frontier snapshot.
@@ -109,9 +111,79 @@ impl Hash for FrontierNodeVersion {
     }
 }
 
+/// Checks whether a snapshotted node's file dependencies are unchanged at a version horizon.
+#[derive(Debug, Default)]
+pub struct VersionedChangesValidator {
+    changed_at: HashMap<SkyKey, i64>,
+}
+
+impl VersionedChangesValidator {
+    /// Records a file or directory-listing dependency change at graph version `version`.
+    pub fn record_change(&mut self, key: SkyKey, version: i64) {
+        self.changed_at
+            .entry(key)
+            .and_modify(|recorded| *recorded = (*recorded).min(version))
+            .or_insert(version);
+    }
+
+    /// A snapshot is valid at `horizon` only if no reachable file dependency changed at or
+    /// before that horizon. Missing snapshot entries are treated conservatively as invalid.
+    pub fn is_valid_at(
+        &self,
+        key: &SkyKey,
+        snapshot: &HashMap<SkyKey, GraphSnapshotEntry>,
+        horizon: i64,
+    ) -> bool {
+        let mut pending = vec![key.clone()];
+        let mut visited = HashSet::new();
+        while let Some(current) = pending.pop() {
+            if !visited.insert(current.clone()) {
+                continue;
+            }
+            if self
+                .changed_at
+                .get(&current)
+                .is_some_and(|changed| *changed <= horizon)
+            {
+                return false;
+            }
+            let Some(entry) = snapshot.get(&current) else {
+                return false;
+            };
+            pending.extend(
+                entry
+                    .direct_deps
+                    .iter()
+                    .filter(|dep| {
+                        matches!(
+                            dep.function_name().0,
+                            "FILE_STATE" | "FILE" | "DIRECTORY_LISTING"
+                        )
+                    })
+                    .cloned(),
+            );
+            for dep in &entry.direct_deps {
+                if matches!(
+                    dep.function_name().0,
+                    "FILE_STATE" | "FILE" | "DIRECTORY_LISTING"
+                ) {
+                    continue;
+                }
+                if !snapshot.contains_key(dep) {
+                    return false;
+                }
+                pending.push(dep.clone());
+            }
+        }
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{SkyFunctionName, StringSkyValue};
+    use std::sync::Arc;
 
     fn version(client_id: i64) -> FrontierNodeVersion {
         FrontierNodeVersion::new(
@@ -194,5 +266,32 @@ mod tests {
             initial.concat(&[1, 2]),
             [&initial.fingerprint()[..], &[1, 2]].concat()
         );
+    }
+
+    #[test]
+    fn file_changes_are_invalid_at_their_version_horizon() {
+        let parent = SkyKey::Custom {
+            function_name: SkyFunctionName::CONFIGURED_TARGET,
+            argument: "//pkg:target".to_string(),
+        };
+        let file = SkyKey::Custom {
+            function_name: SkyFunctionName::FILE_STATE,
+            argument: "pkg/input.txt".to_string(),
+        };
+        let entry = |deps| GraphSnapshotEntry {
+            value: Arc::new(StringSkyValue(String::new())),
+            direct_deps: deps,
+            reverse_deps: Vec::new(),
+            last_changed: 1,
+        };
+        let snapshot = HashMap::from([
+            (parent.clone(), entry(vec![file.clone()])),
+            (file.clone(), entry(vec![])),
+        ]);
+        let mut validator = VersionedChangesValidator::default();
+        validator.record_change(file, 12);
+
+        assert!(validator.is_valid_at(&parent, &snapshot, 11));
+        assert!(!validator.is_valid_at(&parent, &snapshot, 12));
     }
 }

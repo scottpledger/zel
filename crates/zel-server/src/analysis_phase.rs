@@ -96,6 +96,30 @@ fn trim_run_under(v: Option<&zel_analysis::build_options::ConfigValue>) -> Optio
     }
 }
 
+fn active_directory_for_label(label: &str, active_directories: &[String]) -> bool {
+    let Some(package) = label
+        .strip_prefix("//")
+        .and_then(|label| label.split_once(':').map(|(package, _)| package))
+    else {
+        return false;
+    };
+    let mut matching: Vec<_> = active_directories
+        .iter()
+        .filter_map(|directory| {
+            let (included, path) = match directory.strip_prefix('-') {
+                Some(path) => (false, path),
+                None => (true, directory.as_str()),
+            };
+            if path.is_empty() || !(package == path || package.starts_with(&format!("{path}/"))) {
+                return None;
+            }
+            Some((path.len(), included))
+        })
+        .collect();
+    matching.sort_unstable_by_key(|(length, _)| *length);
+    matching.last().is_some_and(|(_, included)| *included)
+}
+
 /// Native options native options that differ between two `BuildOptions` and that
 /// `TestConfiguration.SHOULD_INVALIDATE_FOR_OPTION_DIFF` lets invalidate the analysis cache.
 fn cache_invalidating_options(
@@ -1819,20 +1843,43 @@ impl BlazeRuntime {
             crate::exec_phase::opt_last(parsed, "experimental_remote_analysis_cache_mode")
                 .is_some_and(|mode| mode.eq_ignore_ascii_case("dump_upload_manifest_only"));
         let frontier_manifest = if dump_frontier_manifest_only {
-            let mut labels: std::collections::BTreeSet<_> = reachable
-                .iter()
-                .map(|target| target.label.canonical_form())
-                .collect();
+            let active_directories: Vec<String> =
+                crate::exec_phase::opt_all(parsed, "experimental_active_directories")
+                    .into_iter()
+                    .flat_map(|directories| {
+                        directories
+                            .split(',')
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+            let mut candidates = std::collections::BTreeSet::new();
+            let mut active = std::collections::BTreeSet::new();
+            for target in &reachable {
+                let label = target.label.canonical_form();
+                if active_directory_for_label(&label, &active_directories) {
+                    active.insert(label);
+                } else {
+                    candidates.insert(label);
+                }
+            }
             for target in &reachable {
                 for action in &target.actions {
                     for input in action.inputs().into_iter().filter(|input| input.is_source) {
-                        labels.insert(input.owner_label.canonical_form());
+                        let label = input.owner_label.canonical_form();
+                        if active_directory_for_label(&label, &active_directories) {
+                            active.insert(label);
+                        } else {
+                            candidates.insert(label);
+                        }
                     }
                 }
             }
-            labels
+            candidates.retain(|label| !active.contains(label));
+            candidates
                 .into_iter()
                 .map(|label| format!("FRONTIER_CANDIDATE: {label}"))
+                .chain(active.into_iter().map(|label| format!("ACTIVE: {label}")))
                 .collect()
         } else {
             Vec::new()

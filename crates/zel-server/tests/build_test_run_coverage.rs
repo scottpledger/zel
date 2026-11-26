@@ -226,6 +226,34 @@ genrule(name = "a_target", srcs = ["input.txt"], outs = ["a.out"], cmd = "cat $(
 }
 
 #[test]
+fn dump_upload_manifest_separates_active_directory_targets() {
+    let w = make_ws("remote-analysis-manifest-active");
+    w.write(
+        "BUILD",
+        "genrule(name = \"outer\", outs = [\"outer.out\"], cmd = \"touch $@\")\n",
+    );
+    w.write(
+        "foo/BUILD",
+        "genrule(name = \"inner\", outs = [\"inner.out\"], cmd = \"touch $@\")\n",
+    );
+
+    let res = w.run(&[
+        "build",
+        "--experimental_active_directories=foo",
+        "--experimental_remote_analysis_cache_mode=dump_upload_manifest_only",
+        "//:outer",
+        "//foo:inner",
+    ]);
+
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.out.contains("FRONTIER_CANDIDATE: //:outer\n"));
+    assert!(res.out.contains("ACTIVE: //foo:inner\n"));
+    assert!(!res.out.contains("FRONTIER_CANDIDATE: //foo:inner\n"));
+    assert!(!w.ws.join("bazel-bin/outer.out").exists());
+    assert!(!w.ws.join("bazel-bin/foo/inner.out").exists());
+}
+
+#[test]
 fn issue84_found_count_excludes_roots_that_failed_analysis() {
     let w = make_ws("analysis-failure-count");
     w.write(
