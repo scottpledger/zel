@@ -285,6 +285,7 @@ impl Backend {
     fn worker(&mut self) -> Result<&mpsc::Sender<Command>, String> {
         if self.worker.is_none() {
             let (sender, receiver) = mpsc::channel();
+            // Windows cancels outstanding directory I/O when its issuing thread exits.
             let thread = thread::Builder::new()
                 .name("zel-watchfs-windows".into())
                 .spawn(move || {

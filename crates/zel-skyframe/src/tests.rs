@@ -1380,6 +1380,39 @@ fn watchfs_detects_edits_even_when_size_and_mtime_are_restored() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn watchfs_untracked_root_entry_does_not_stat_tracked_subtrees() {
+    let dir = tmpdir("watchfs-untracked-root-entry");
+    std::fs::create_dir_all(dir.join("tracked")).unwrap();
+    std::fs::write(dir.join("tracked/input"), "content").unwrap();
+    backdate(&dir.join("tracked/input"));
+    let root = PathFragment::create(dir.to_str().unwrap());
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), root.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+    let key = SkyKey::FileState(rooted(&root, "tracked/input"));
+    assert!(!exec.evaluator.evaluate(&[key]).has_error());
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Nothing
+    );
+
+    std::fs::write(dir.join("untracked"), "new").unwrap();
+    counting.reset_stats();
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Nothing
+    );
+    assert_eq!(counting.stat_count(), 0);
+    assert_eq!(watcher.fallback_count(), 0);
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 #[test]
 fn watchfs_detects_external_source_edits_inside_excluded_output_base() {
