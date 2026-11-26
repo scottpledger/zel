@@ -2809,11 +2809,12 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success());
+            let archive_data = fs::read(&archive).unwrap();
             assert!(
-                fs::read(&archive)
+                parse_tar(&archive_data)
                     .unwrap()
-                    .windows(11)
-                    .any(|s| s == b"GNU.sparse."),
+                    .iter()
+                    .any(|entry| matches!(&entry.data, Data::Sparse { .. })),
                 "{tar} sparse {version}: {allocated} allocated bytes for {} bytes",
                 metadata.len()
             );
