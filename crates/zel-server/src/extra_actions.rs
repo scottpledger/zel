@@ -172,6 +172,7 @@ pub(crate) fn create(
                     arguments: vec![CommandLineArgs {
                         args: vec!["-c".into(), command.clone()],
                         param_file: None,
+                        deferred: None,
                     }],
                     shell_command: Some(command),
                 },
