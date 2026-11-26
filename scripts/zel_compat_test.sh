@@ -18,7 +18,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 WORKSPACE_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 TEST_TMP="$(mktemp -d "${TMPDIR:-/tmp}/zel-pkg-test.XXXXXX")"
-trap 'if [[ -n "${ZEL_BIN:-}" && -x "${ZEL_BIN:-}" ]]; then "${ZEL_BIN}" --output_base="${OB_DIR}" shutdown >/dev/null 2>&1 || true; fi; rm -rf "${TEST_TMP}"' EXIT
+trap 'if [[ -n "${ZEL_BIN:-}" && -x "${ZEL_BIN:-}" ]]; then "${ZEL_BIN}" --output_base="${OB_DIR}" shutdown >/dev/null 2>&1 || true; fi; df -h "${TEST_TMP}" || true; du -sh "${TEST_TMP}" || true; rm -rf "${TEST_TMP}"' EXIT
 
 READ_VERSION="$(cat "${WORKSPACE_ROOT}/.bazelversion" 2>/dev/null | tr -d '[:space:]' || echo "9.3.2")"
 REL_DIR="${TEST_TMP}/release"
