@@ -1295,7 +1295,14 @@ mod tests {
         // 1. Cold build with --watchfs activates WatchFsDiffAwareness.
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a1",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
@@ -1305,7 +1312,14 @@ mod tests {
         // 2. Warm build with --watchfs and no edits -> zero package reloads.
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a1", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a1",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1);
@@ -1318,7 +1332,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a2", "//b:b1"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a2",
+                "//b:b1",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 1);
@@ -1331,7 +1352,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--nowatchfs", "--nobuild", "//a:a2", "//b:b2"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--nowatchfs",
+                "--nobuild",
+                "//a:a2",
+                "//b:b2",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "stat");
@@ -1346,7 +1374,14 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b2"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a3",
+                "//b:b2",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.diff_awareness_name(), "watchfs");
@@ -1360,11 +1395,89 @@ mod tests {
         .unwrap();
         let o = run(
             &rt,
-            &["build", "--watchfs", "--nobuild", "//a:a3", "//b:b3"],
+            &[
+                "build",
+                "--noenable_bzlmod",
+                "--watchfs",
+                "--nobuild",
+                "//a:a3",
+                "//b:b3",
+            ],
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert_eq!(rt.skyframe.package_loads(), loads_1 + 4);
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[test]
+    fn clean_expunge_resets_watchfs_before_removing_external_sources() {
+        use std::sync::atomic::AtomicBool;
+        use zel_skyframe::diff::{DiffAwareness, ModifiedFileSet};
+        use zel_skyframe::{InMemoryMemoizingEvaluator, WatchFsDiffAwareness};
+
+        struct ResetProbe {
+            watcher: WatchFsDiffAwareness,
+            marker: std::path::PathBuf,
+            reset_before_removal: AtomicBool,
+        }
+
+        impl DiffAwareness for ResetProbe {
+            fn name(&self) -> &'static str {
+                "watchfs"
+            }
+
+            fn get_diff(
+                &self,
+                evaluator: &InMemoryMemoizingEvaluator,
+                fs: &dyn FileSystem,
+            ) -> ModifiedFileSet {
+                self.watcher.get_diff(evaluator, fs)
+            }
+
+            fn reset(&self) {
+                let active = self.watcher.is_native_active();
+                let marker_exists = self.marker.exists();
+                self.watcher.reset();
+                self.reset_before_removal.store(
+                    active && marker_exists && !self.watcher.is_native_active(),
+                    Ordering::SeqCst,
+                );
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!("zel-clean-watchfs-{}", std::process::id()));
+        let workspace = base.join("workspace");
+        let output = base.join("output");
+        let external = output.join("external");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+        let marker = external.join("marker");
+        std::fs::write(&marker, "source").unwrap();
+        let fragment = |path: &std::path::Path| PathFragment::create(path.to_str().unwrap());
+        let dirs = BlazeDirectories {
+            workspace_dir: fragment(&workspace),
+            output_base: fragment(&output),
+            install_base: fragment(&base.join("install")),
+            output_user_root: fragment(&base.join("user")),
+        };
+        let rt = BlazeRuntime::new(dirs, Arc::new(zel_vfs::LocalFileSystem::default()), 1);
+        let probe = Arc::new(ResetProbe {
+            watcher: WatchFsDiffAwareness::new(),
+            marker: marker.clone(),
+            reset_before_removal: AtomicBool::new(false),
+        });
+        assert!(probe.watcher.watch_directory(&fragment(&external)));
+        rt.watchfs_enabled.store(true, Ordering::SeqCst);
+        rt.skyframe.set_diff_awareness(probe.clone());
+
+        let result = run(&rt, &["clean", "--watchfs", "--expunge"]);
+        assert_eq!(result.code, 0, "{}", result.stderr);
+        assert!(probe.reset_before_removal.load(Ordering::SeqCst));
+        assert!(!marker.exists());
+        drop(rt);
+        drop(probe);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }
