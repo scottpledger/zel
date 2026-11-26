@@ -2205,11 +2205,13 @@
     "task_id": "f30d1124-aad1-4650-97f2-95ec5bf74a34",
     "event": "issue_labeled",
     "type": "labeled",
-    "status": "in_progress; confirmed by task and session status and issue-aware session events",
+    "status": "completed; PR #210 merged by user; issue #209 verified CLOSED/completed and claim removed",
     "requested_at": "2026-11-26T18:42:31.918131+00:00",
     "scope": "Resolve Ubuntu packaging CI disk exhaustion in separate PR preserving full suite and requiring hosted validation.",
     "session_id": "4d1097b0-d19d-5765-842f-1d064f1f1cb4",
-    "remote_branch": "copilot/task-1452087-1446328862-4fe7b1dd-e23a-5230-a96b-ee2fbf994303"
+    "remote_branch": "copilot/task-1452087-1446328862-4fe7b1dd-e23a-5230-a96b-ee2fbf994303",
+    "pr": 210,
+    "merge_commit": "5979890e71b4efce8110191d057a534c7670a7a5"
   },
   "windows_owner_release_2026_11_26": [
     {
@@ -2234,21 +2236,41 @@
       "issue": 56,
       "pr": 187,
       "task_id": "ece76e74-f05b-41f0-87af-a77f035ad0f0",
-      "status": "in_progress; confirmed task and session status; isolated repository clone initialized",
+      "status": "completed; worker checkpoint documented on issue; see pr_repair_dispatch_after_ubuntu_merge",
       "prior_head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
       "ownership": "original PR owner explicitly released with no unpushed work; known duplicate session relinquished, saved artifacts and unrelated files preserved.",
       "session_id": "7f245dcf-4afe-50f1-9243-2907e385184f",
-      "remote_branch": "copilot/task-1452087-1446328862-5aaac108-7423-549a-86d2-9eedd68d0182"
+      "remote_branch": "copilot/task-1452087-1446328862-5aaac108-7423-549a-86d2-9eedd68d0182",
+      "checkpoint_head": "0804b00e402652d91203e16ea76cf12df4a12431"
     },
     {
       "issue": 61,
       "pr": 186,
       "task_id": "8e4e6669-c613-4de2-926c-eed5e73a99e7",
-      "status": "in_progress; confirmed task and session status; isolated repository clone initialized",
+      "status": "completed; worker checkpoint documented on issue; see pr_repair_dispatch_after_ubuntu_merge",
       "prior_head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17",
       "ownership": "original PR owner explicitly released with no unpushed work; both known duplicate sessions relinquished; saved plans preserved.",
       "session_id": "d2631265-04c9-5a06-9145-efe3f43da6df",
-      "remote_branch": "copilot/task-1452087-1446328862-120248de-96fe-51a7-9576-0891aae2f2f1"
+      "remote_branch": "copilot/task-1452087-1446328862-120248de-96fe-51a7-9576-0891aae2f2f1",
+      "checkpoint_head": "e49f9b4e38414d35ed7c91efd76f2f6225f45285"
     }
-  ]
+  ],
+  "pr_repair_dispatch_after_ubuntu_merge": {
+    "recorded_at": "2026-11-26T20:04:52.524038+00:00",
+    "automation_id": "a7688a00-4dea-41ea-9ea7-6c86f5163a70",
+    "trigger": "pull_request_labeled / cloud-agent-dispatch-pr",
+    "status": "label added once to each PR; no task IDs or new workflow runs visible at first check; worker execution NOT confirmed; preserve claims and do not duplicate or re-trigger unless ownership is confirmed released",
+    "prs": [
+      {
+        "number": 186,
+        "head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17",
+        "scope": "Incorporate main and resolve Windows access denied / all three open review threads, hosted Windows validation."
+      },
+      {
+        "number": 187,
+        "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
+        "scope": "Review and integrate issue 56 checkpoint 0804b00e, incorporate main, address Windows failures and macOS review thread, hosted validation."
+      }
+    ]
+  }
 }
