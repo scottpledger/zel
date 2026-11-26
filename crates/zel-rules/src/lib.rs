@@ -1028,6 +1028,7 @@ fn analyze_output_file(
     ct.output_groups = OutputGroupInfo { groups };
     ct.testonly = generator.testonly;
     ct.visibility = generator.visibility.clone();
+    ct.created_in_symbolic_macro = generator.created_in_symbolic_macro;
     Ok(ct)
 }
 

@@ -23,6 +23,126 @@ fn resolver_for(fs: Arc<InMemoryFileSystem>, root: PathFragment) -> Arc<TargetRe
 }
 
 #[test]
+fn symbolic_macro_visibility_and_namespace() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "defs/BUILD", "");
+    write(&fs, &root, "inner/BUILD", "");
+    write(
+        &fs,
+        &root,
+        "inner/macros.bzl",
+        r#"
+def _inner(name, visibility, dep):
+    native.filegroup(name = name, srcs = [dep], visibility = visibility)
+inner = macro(implementation = _inner, attrs = {"dep": attr.label()})
+def _sibling(name, visibility):
+    native.filegroup(name = name, srcs = [":p_private"], visibility = visibility)
+sibling = macro(implementation = _sibling)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "defs/macros.bzl",
+        r#"
+load("//inner:macros.bzl", "inner")
+def _producer(name, visibility):
+    native.filegroup(name = name + "_private")
+    native.alias(name = name + "_alias", actual = ":" + name + "_private")
+    native.filegroup(name = name + "_exported", visibility = visibility)
+    native.genrule(name = name + "_gen", outs = [name + "_out"], cmd = "touch $@")
+    native.genrule(name = name + "_badgen", outs = ["stray_out"], cmd = "touch $@")
+    native.exports_files([name + "_src"], visibility = ["//visibility:private"])
+    native.filegroup(name = "stray")
+producer = macro(implementation = _producer)
+def _consumer(name, visibility, dep):
+    native.filegroup(name = name, srcs = [dep], visibility = visibility)
+consumer = macro(implementation = _consumer, attrs = {"dep": attr.label()})
+def _nested(name, visibility, dep):
+    inner(name = name, dep = dep, visibility = visibility)
+nested = macro(implementation = _nested, attrs = {"dep": attr.label()})
+def _hardcoded(name, visibility):
+    inner(name = name, dep = "//common:for_pkg", visibility = visibility)
+hardcoded = macro(implementation = _hardcoded)
+def _own_package(name, visibility):
+    native.filegroup(name = name, srcs = ["//common:for_defs"], visibility = visibility)
+own_package = macro(implementation = _own_package)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "common/BUILD",
+        r#"
+filegroup(name = "for_pkg", visibility = ["//pkg:__pkg__"])
+filegroup(name = "for_defs", visibility = ["//defs:__pkg__"])
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        r#"
+load("//defs:macros.bzl", "producer", "consumer", "nested", "hardcoded", "own_package")
+load("//inner:macros.bzl", "sibling")
+producer(name = "p")
+filegroup(name = "bad_rule", srcs = [":p_private"])
+filegroup(name = "bad_alias", srcs = [":p_alias"])
+filegroup(name = "bad_output", srcs = [":p_out"])
+filegroup(name = "bad_source", srcs = [":p_src"])
+filegroup(name = "good_export", srcs = [":p_exported"])
+consumer(name = "delegate", dep = "//common:for_pkg")
+consumer(name = "bad_delegate", dep = "//common:for_defs")
+nested(name = "transitive", dep = "//common:for_pkg")
+hardcoded(name = "gap")
+sibling(name = "sibling")
+own_package(name = "own_package")
+"#,
+    );
+    write(&fs, &root, "pkg/p_src", "data");
+    let resolver = resolver_for(fs, root);
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    for name in ["good_export", "delegate", "transitive", "own_package"] {
+        resolver
+            .analyze(
+                &Label::parse_canonical(&format!("//pkg:{name}")).unwrap(),
+                &cfg,
+            )
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+    for name in [
+        "bad_rule",
+        "bad_alias",
+        "bad_output",
+        "bad_source",
+        "bad_delegate",
+        "gap",
+        "sibling",
+    ] {
+        let err = resolver
+            .analyze(
+                &Label::parse_canonical(&format!("//pkg:{name}")).unwrap(),
+                &cfg,
+            )
+            .unwrap_err();
+        assert!(err.contains("Visibility error"), "{name}: {err}");
+    }
+    for name in ["stray", "stray_out"] {
+        let err = resolver
+            .analyze(
+                &Label::parse_canonical(&format!("//pkg:{name}")).unwrap(),
+                &cfg,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("declared in symbolic macro 'p' violates macro naming rules"),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[test]
 fn execution_platform_exclusions_match_before_alias_resolution() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");

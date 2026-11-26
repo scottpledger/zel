@@ -279,6 +279,7 @@ struct MacroCall {
     /// Converted attribute values incl. defaults (`name` excluded).
     values: BTreeMap<String, AttrValue>,
     parent: Option<String>,
+    visibility_chain: Vec<crate::MacroVisibilityContext>,
     location: String,
 }
 
@@ -352,11 +353,13 @@ struct PackageState {
     active_macro_ids: Vec<(usize, String, PackageIdentifier, String)>,
     /// Stack of `(macro instance name, defining package, is_finalizer)` for the macro being expanded.
     macro_stack: Vec<(String, PackageIdentifier, bool)>,
+    macro_visibility_chain: Vec<crate::MacroVisibilityContext>,
     /// Parallel to `macro_stack`: (BUILD/caller call site, macro symbol name, macro definition location, main_submacro_defined).
     macro_frames: Vec<(String, String, String, bool)>,
     /// Explicit label values passed to top-level symbolic macro instances (for assumed input files).
     top_level_macro_labels: Vec<(Label, String)>,
     macro_violations: BTreeMap<String, String>,
+    macro_created_sources: std::collections::BTreeSet<String>,
     loads: Vec<zel_starlark::LoadStatement>,
 }
 
@@ -876,9 +879,11 @@ impl PackageLoader {
             finalizer_rule_snapshot: None,
             active_macro_ids: Vec::new(),
             macro_stack: Vec::new(),
+            macro_visibility_chain: Vec::new(),
             macro_frames: Vec::new(),
             top_level_macro_labels: Vec::new(),
             macro_violations: BTreeMap::new(),
+            macro_created_sources: Default::default(),
             loads: Vec::new(),
         };
         // Pre-insert the BUILD file InputFile target before evaluation so a later target of the
@@ -902,6 +907,7 @@ impl PackageLoader {
                     target_locations: BTreeMap::new(),
                     environment_groups: BTreeMap::new(),
                     macro_namespace_violating_targets: BTreeMap::new(),
+                    macro_created_sources: Default::default(),
                     events: Vec::new(),
                     contains_errors: true,
                 };
@@ -935,6 +941,7 @@ impl PackageLoader {
                     target_locations: BTreeMap::new(),
                     environment_groups: BTreeMap::new(),
                     macro_namespace_violating_targets: BTreeMap::new(),
+                    macro_created_sources: Default::default(),
                     events: vec![PackageEvent::error(None, msg.clone())],
                     contains_errors: true,
                 };
@@ -989,6 +996,7 @@ impl PackageLoader {
                 target_locations: BTreeMap::new(),
                 environment_groups: BTreeMap::new(),
                 macro_namespace_violating_targets: BTreeMap::new(),
+                macro_created_sources: Default::default(),
                 events: std::mem::take(&mut s.events),
                 contains_errors: true,
             };
@@ -1157,6 +1165,7 @@ impl PackageLoader {
             target_locations: std::mem::take(&mut s.target_locations),
             environment_groups: std::mem::take(&mut s.environment_groups),
             macro_namespace_violating_targets: std::mem::take(&mut s.macro_violations),
+            macro_created_sources: std::mem::take(&mut s.macro_created_sources),
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
         };

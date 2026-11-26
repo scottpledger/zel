@@ -925,6 +925,39 @@ my_macro = macro(
 }
 
 #[test]
+fn symbolic_macro_delegates_defaults_and_select_values_not_keys() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+load(":m.bzl", "m")
+m(name = "defaults")
+m(name = "selected", deps = select({":flag": [":chosen"], "//conditions:default": [":fallback"]}))
+"#,
+        ),
+        (
+            "m.bzl",
+            r#"
+def _impl(name, visibility, deps):
+    native.filegroup(name = name, visibility = visibility)
+m = macro(implementation = _impl, attrs = {"deps": attr.label_list(default = [Label("//:default_dep")])})
+"#,
+        ),
+    ]);
+    let p = ws.load("");
+    assert!(!p.contains_errors, "{:?}", errors(&p));
+    let labels = |name| {
+        rule(&p, name).extra.macro_visibility_chain[0]
+            .delegated_labels
+            .iter()
+            .map(Label::canonical_form)
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(labels("defaults"), vec!["//:default_dep"]);
+    assert_eq!(labels("selected"), vec!["//:chosen", "//:fallback"]);
+}
+
+#[test]
 fn symbolic_macro_errors() {
     let bzl = "def _i(name, **kw):\n    native.filegroup(name = name)\nm = macro(implementation=_i, attrs={'x': attr.int(mandatory=True)})\n";
     for (call, want) in [
