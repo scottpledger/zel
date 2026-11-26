@@ -3079,6 +3079,9 @@ impl PackageLoader {
         if let Some(Value::Bool(true)) = s.fields.get("executable") {
             a.executable = true;
         }
+        if let Some(Value::Bool(true)) = s.fields.get("skip_validations") {
+            a.skip_validations = true;
+        }
         match s.fields.get("cfg") {
             Some(Value::String(c)) if c == "exec" || c == "host" => a.cfg_exec = true,
             Some(Value::String(_)) | Some(Value::None) | None => {}

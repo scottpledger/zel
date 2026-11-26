@@ -1487,7 +1487,35 @@ fn finish_target(
             groups.insert(g.clone(), files);
         }
     }
-    groups.entry("default".to_string()).or_insert_with(|| files_to_build.clone());
+    let mut default_files = files_to_build.clone();
+    if let Some(explicit) = groups.remove("default") {
+        default_files.extend(explicit);
+    }
+    let default_files = dedup(default_files);
+    if normalized_og_fields.contains_key("default") {
+        normalized_og_fields.insert("default".to_string(), files_depset(&default_files));
+    }
+    groups.insert("default".to_string(), default_files);
+    let mut validations = groups.remove("_validation").unwrap_or_default();
+    for (name, deps) in &st.deps {
+        if name.starts_with(['_', '$', ':']) {
+            continue;
+        }
+        let Some(attr) = rc.attrs.get(name) else { continue };
+        if attr.skip_validations || attr.cfg_exec || attr.tool_dep.unwrap_or(false) {
+            continue;
+        }
+        for dep in deps {
+            if let Some(files) = dep.output_groups.groups.get("_validation") {
+                validations.extend(files.iter().cloned());
+            }
+        }
+    }
+    if !validations.is_empty() || normalized_og_fields.contains_key("_validation") {
+        let validations = dedup(validations);
+        normalized_og_fields.insert("_validation".to_string(), files_depset(&validations));
+        groups.insert("_validation".to_string(), validations);
+    }
 
     // `provides`
     if let Some(p) = rc.starlark.as_ref().and_then(|s| s.kwargs.get("provides")) {

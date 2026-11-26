@@ -95,6 +95,287 @@ impl Drop for Ws {
     }
 }
 
+fn shell_flag() -> String {
+    let shell = if cfg!(windows) {
+        zel_exec::windows_env::resolve_bazel_sh(None, &Default::default())
+    } else {
+        "/bin/bash".to_string()
+    };
+    format!("--shell_executable={shell}")
+}
+
+#[test]
+fn transitive_validation_and_explicit_default_outputs_are_built() {
+    let w = Ws::new("validation-output-groups");
+    w.write(
+        "defs.bzl",
+        r#"
+def _leaf(ctx):
+    normal = ctx.actions.declare_file("normal.txt")
+    extra = ctx.actions.declare_file("extra.txt")
+    validation = ctx.actions.declare_file("validation.txt")
+    for f in [normal, extra, validation]:
+        ctx.actions.write(f, f.basename)
+    return [DefaultInfo(files = depset([normal])),
+            OutputGroupInfo(default = depset([extra]), _validation = depset([validation]))]
+leaf = rule(implementation = _leaf)
+def _parent(ctx):
+    return []
+parent = rule(implementation = _parent, attrs = {"deps": attr.label_list()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "leaf", "parent")
+leaf(name = "leaf")
+parent(name = "parent", deps = [":leaf"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&["build", "--norun_validations", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:leaf"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("normal.txt").exists());
+    assert!(w.bin_dir().join("extra.txt").exists());
+}
+
+#[test]
+fn action_listener_executes_extra_actions_and_writes_protobufs() {
+    let w = Ws::new("extra-action");
+    w.write(
+        "defs.bzl",
+        r#"
+def _gen(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.run_shell(
+        inputs = ctx.files.srcs,
+        outputs = [out],
+        command = "echo generated > " + out.path,
+        mnemonic = "MyGen",
+    )
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _gen, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "deps": attr.label_list(),
+})
+"#,
+    );
+    w.write("source.txt", "input");
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "leaf", srcs = ["source.txt"])
+gen(name = "root", deps = [":leaf"])
+extra_action(
+    name = "inspect",
+    tools = ["processor.sh"],
+    cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
+    out_templates = ["$(ACTION_ID).pb"],
+    requires_action_output = True,
+)
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+extra_action(name = "fail", cmd = "false")
+action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
+"#,
+    );
+    let shell = shell_flag();
+    let (code, _, _, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:bad",
+        "//:root",
+    ]);
+    assert_ne!(code, 0, "a failing extra action must fail the build");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:listener",
+        "--experimental_extra_action_top_level_only",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let dir = w.bin_dir().join("extra_actions/inspect");
+    assert_eq!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "pb"))
+            .count(),
+        1
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let protos: Vec<_> = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(protos.len(), 2);
+    let mut owners = Vec::new();
+    for path in protos {
+        let bytes = std::fs::read(path).unwrap();
+        let mut pos = 0;
+        let mut mnemonic = String::new();
+        let mut has_spawn = false;
+        while pos < bytes.len() {
+            let (field, wire_type) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+            assert_eq!(wire_type, zel_proto::wire::WIRE_TYPE_LENGTH_DELIMITED);
+            let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+            match field {
+                1 => owners.push(String::from_utf8(value.to_vec()).unwrap()),
+                5 => mnemonic = String::from_utf8(value.to_vec()).unwrap(),
+                1003 => has_spawn = !value.is_empty(),
+                _ => {}
+            }
+        }
+        assert_eq!(mnemonic, "MyGen");
+        assert!(has_spawn);
+    }
+    owners.sort();
+    assert_eq!(owners, ["//:leaf", "//:root"]);
+    assert!(w.bin_dir().join("leaf.txt").exists());
+    assert!(w.bin_dir().join("root.txt").exists());
+}
+
+#[test]
+fn action_listener_shadows_top_level_aspect_actions() {
+    let w = Ws::new("extra-action-aspect");
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _aspect(target, ctx):
+    out = ctx.actions.declare_file(target.label.name + ".aspect.txt")
+    ctx.actions.run_shell(outputs = [out], command = "echo aspect > " + out.path, mnemonic = "AspectGen")
+    return [OutputGroupInfo(aspect_out = depset([out]))]
+observe = aspect(implementation = _aspect)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+exports_files(["defs.bzl"])
+filegroup(name = "root")
+extra_action(name = "aspect_inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actions = [":aspect_inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--action_env=PATH=",
+        "--aspects=//:defs.bzl%observe",
+        "--experimental_action_listener=//:aspect_listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(w.bin_dir().join("extra_actions/aspect_inspect"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(files.len(), 1, "top-level aspect action must be shadowed");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    let mut pos = 0;
+    let mut has_aspect = false;
+    while pos < bytes.len() {
+        let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+        let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+        if field == 6 {
+            has_aspect = !value.is_empty();
+        }
+    }
+    assert!(has_aspect);
+}
+
+#[test]
+fn action_listener_keeps_healthy_roots_after_action_conflicts() {
+    let w = Ws::new("extra-action-conflicts");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.path)
+    ctx.actions.run_shell(outputs = [out], command = "echo " + ctx.label.name + " > " + out.path, mnemonic = "MyGen")
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _impl, attrs = {"path": attr.string()})
+"#,
+    );
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "a", path = "shared.txt")
+gen(name = "b", path = "shared.txt")
+gen(name = "healthy", path = "healthy.txt")
+extra_action(name = "inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--action_env=PATH=",
+        "--keep_going",
+        "--experimental_action_listener=//:listener",
+        "//:a",
+        "//:b",
+        "//:healthy",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("conflicting actions"), "{err}");
+    assert!(w.bin_dir().join("healthy.txt").exists(), "{err}");
+    let has_healthy_proto = std::fs::read_dir(w.bin_dir().join("extra_actions/inspect"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pb"))
+        .any(|path| {
+            let bytes = std::fs::read(path).unwrap();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+                let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+                if field == 1 && value == b"//:healthy" {
+                    return true;
+                }
+            }
+            false
+        });
+    assert!(has_healthy_proto, "healthy root's listener did not run");
+}
+
 #[test]
 fn extra_toolchains_subtract_in_command_line_order() {
     let w = Ws::new("toolchain-subtraction");
