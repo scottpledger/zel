@@ -2217,14 +2217,16 @@
       "pr": 186,
       "owner_session": "45923e29-d95b-4e58-a2e2-4d11840475ba",
       "release": "Original owner explicitly released, reported clean worktree and no unpushed work; could not confirm any newer owner. Await former coordinator before assigning cloud replacement.",
-      "head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17"
+      "head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17",
+      "additional_evidence": "Duplicate session a8dd6eea-d54f-4cf7-9b52-adc91b2dc623 confirms no ownership or running workers, clean worktree, no unpushed commits; preserved plan."
     },
     {
       "issue": 56,
       "pr": 187,
       "owner_session": "38a38d85-ddcf-4760-aeea-968814f21912",
       "release": "Original owner explicitly released, reported clean worktree and no unpushed work; could not confirm any newer owner. Await former coordinator before assigning cloud replacement.",
-      "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b"
+      "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
+      "additional_evidence": "Duplicate session 365f3ecc-ce32-4ff0-a5a5-71aa60374f02 confirms cancelled assignment, no issue implementation/commits, relinquished ownership. Preserve its pre-existing unrelated modified BCR JSON files and saved plan."
     }
   ]
 }
