@@ -1727,6 +1727,476 @@
     "open_pr_count": 32,
     "current_pr_heads_and_check_contexts_refreshed": true,
     "merge_eligible_prs": [],
-    "note": "No open PR has all six required checks SUCCESS; drafts and incomplete issue work remain unmergeable."
+    "note": "As observed 2026-11-26 no open PR has all six required checks SUCCESS; see ci_investigation_2026_11_26. Earlier ownership and check snapshots may be stale."
+  },
+  "ci_investigation_2026_11_26": {
+    "observed_at": "2026-11-26T18:37:55.851513+00:00",
+    "current_main": "a3f3cf65e1d5125d78bac29c7241f411a4e1e919",
+    "open_prs": 32,
+    "draft_prs": 17,
+    "six_required_checks_all_success": 0,
+    "checks": [
+      {
+        "pr": 2,
+        "head": "7c1cf83642b19f74e17e5d8b3c010181ba0bc949",
+        "draft": false,
+        "merge_state": "DIRTY",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "SUCCESS",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "NEUTRAL"
+        }
+      },
+      {
+        "pr": 163,
+        "head": "910f9fc6045e0705b2e6c473877e1a67495b74d9",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 168,
+        "head": "34126696578bd35f9fff3bf8288aae430c3b40fe",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 175,
+        "head": "437286eb1a51492f8e6a3eb6b10721a5d0bf7a9a",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 177,
+        "head": "aa031666b74e21e525c528386724685e96ef767d",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 181,
+        "head": "61f06d3e9366e581ff1b50aba043acbf125bda37",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "FAILURE",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "FAILURE",
+          "Build & Test via Bazel (@rules_rs)": "FAILURE",
+          "Cursor Bugbot": "SUCCESS"
+        }
+      },
+      {
+        "pr": 182,
+        "head": "5ce9dded0cf512616b953bbcbe56c8f5598c03fa",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 183,
+        "head": "0ced71f26ed16a55f1a1f4881e4c18a08bdc7dd3",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 184,
+        "head": "e542211ab6f51ad33b6a2dce727f224d108feea9",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 186,
+        "head": "846e31ea3f68730e1d7dc58e2056eb60a8b97a17",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "FAILURE",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 187,
+        "head": "285eb5c223bd53328fddc4e5bcc38b6c8d9b917b",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "FAILURE",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 188,
+        "head": "72c7c9c92bc6e55ec07b8ce56bbb7a7f37287f58",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "SUCCESS"
+        }
+      },
+      {
+        "pr": 189,
+        "head": "c9362a95d53816dce2d4e38735bed47c66a43cf0",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 190,
+        "head": "4fa7bb56a7abcde98d5a05ee36cf88850f3006cb",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 191,
+        "head": "63a44028c5241649e13238b81abd788bf8be2d9e",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 192,
+        "head": "d463df0220a580c5155ed9e469ee4cf08bdcad7a",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 193,
+        "head": "9a62275971ff41d25fedb1b9cb8e96715e6f8f9f",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 194,
+        "head": "8bc61fb7e0d6068cd321d8c39968b91362a8ef2c",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 195,
+        "head": "8942f7fadf08426baa9adb24986f0351d397164b",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 196,
+        "head": "3964f00e9d62daa839a81d5825f31c5e4f3cccac",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 197,
+        "head": "4969a407a788aa605a0ada75ba1da054b4e106ac",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 198,
+        "head": "7de76b4d39d7e328c731ace138327dccc775cc83",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 199,
+        "head": "3d1953758acdd8dbff608201c0fe0ff1519570d9",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 200,
+        "head": "f4d54c990a8ed053fcab1e054f0ce5a39b80ec03",
+        "draft": false,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 201,
+        "head": "f364a807f003dbee60740defb0fc1ddd0f949667",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 202,
+        "head": "723f90dc0a11058d1b08ce7c576c83ec3a3ef32b",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 203,
+        "head": "3476426222933ec3c1ba93eab0eaf5ac66bea4b5",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 204,
+        "head": "355e35fda4c5133007de55cbebd1ba04c1e537d2",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 205,
+        "head": "cb9c7d7d78cf9bf7f9bc7e288696997afeb2b0ad",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 206,
+        "head": "e80805cc849bd603068a7f48b09b16b9333a1d35",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "FAILURE",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 207,
+        "head": "bb006cdd81a62eafc8ba2d0b7e8b52ac0af8cab7",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      },
+      {
+        "pr": 208,
+        "head": "a9821b500df96a7c1f4875a900b73c32027f2d1c",
+        "draft": true,
+        "merge_state": "UNSTABLE",
+        "checks": {
+          "Format & Clippy": "SUCCESS",
+          "Test & Self-Host (ubuntu-latest)": "FAILURE",
+          "Test & Self-Host (macos-latest)": "SUCCESS",
+          "Test & Self-Host (windows-latest)": "SUCCESS",
+          "Build & Test via Bazel (@rules_rs)": "SUCCESS",
+          "Cursor Bugbot": "ABSENT"
+        }
+      }
+    ],
+    "findings": [
+      "31 of 32 open PRs have an Ubuntu failure; four sampled recent jobs failed during packaging because copying the debug binary exhausted runner disk space; do not assume all 31 share this cause.",
+      "Job 138906928580 on PR 181 and several older macOS jobs did not start: GitHub reports failed payments or a spending limit. This is historical job evidence, not proof that billing is still locked.",
+      "PR 186 Windows clean test failed with access denied; PR 187 Windows watchfs tests failed after ReadDirectoryChanges returned os error 995. PR 184 macOS git fixture failed; PR 204 macOS self-host failed with os error 2.",
+      "29 PR heads lack a Cursor Bugbot check; one is neutral and two succeeded. Draft status and issue completeness remain separate merge blockers.",
+      "No currently verified active cloud task or live billing test is established by this PR status snapshot; preserve unknown owners."
+    ],
+    "evidence": [
+      "https://github.com/scottpledger/zel/actions/runs/45560253531/job/139021978826",
+      "https://github.com/scottpledger/zel/actions/runs/45525233852/job/138906928580",
+      "https://github.com/scottpledger/zel/actions/runs/45552221105/job/138995815539",
+      "https://github.com/scottpledger/zel/actions/runs/45552236813/job/138995864633"
+    ]
   }
 }
