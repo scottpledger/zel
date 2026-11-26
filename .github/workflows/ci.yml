@@ -68,6 +68,10 @@ jobs:
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
 
+      - name: Free test artifacts before packaging checks (Unix)
+        if: runner.os != 'Windows'
+        run: cargo clean
+
       - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
         if: runner.os != 'Windows'
         run: ./scripts/zel_compat_test.sh
