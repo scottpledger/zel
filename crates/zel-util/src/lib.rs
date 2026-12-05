@@ -602,6 +602,34 @@ pub mod sha256 {
         super::to_hex(&digest(data))
     }
 
+    /// REAPI SHA256TREE: SHA-256 leaves and domain-separated, unpadded parent blocks.
+    pub fn tree_digest(data: &[u8]) -> [u8; 32] {
+        if data.len() <= 1024 {
+            return digest(data);
+        }
+        let split = 1usize << (usize::BITS - 1 - (data.len() - 1).leading_zeros());
+        let mut block = [0u8; 64];
+        block[..32].copy_from_slice(&tree_digest(&data[..split]));
+        block[32..].copy_from_slice(&tree_digest(&data[split..]));
+        let initial = [
+            0xcbbb9d5du32,
+            0x629a292a,
+            0x9159015a,
+            0x152fecd8,
+            0x67332667,
+            0x8eb44a87,
+            0xdb0c2e0d,
+            0x47b5481d,
+        ];
+        let mut state = initial;
+        compress_block(&mut state, &block);
+        let mut out = [0u8; 32];
+        for (i, word) in state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&word.wrapping_sub(initial[i]).to_be_bytes());
+        }
+        out
+    }
+
     /// Streams a regular file on disk in 64 KiB chunks, returning `(byte_length, sha256_hex)`.
     /// Rejects directories and non-regular files.
     pub fn hash_file(path: &std::path::Path) -> std::io::Result<(u64, String)> {

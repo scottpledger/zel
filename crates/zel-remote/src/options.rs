@@ -506,6 +506,8 @@ pub fn normalize_path_option(raw: &str) -> Option<String> {
 pub struct RemoteOptions {
     pub remote_cache: Option<String>,
     pub remote_executor: Option<String>,
+    pub remote_output_service: Option<String>,
+    pub remote_output_service_output_path_prefix: String,
     pub remote_instance_name: String,
     pub disk_cache: Option<String>,
     /// `--experimental_disk_cache_gc_max_size`; `0` means unlimited.
@@ -530,6 +532,8 @@ pub struct RemoteOptions {
     pub local_fallback: bool,
     pub local_fallback_for_remote_cache: bool,
     pub cache_compression: bool,
+    pub cache_chunking: bool,
+    pub cache_chunking_function: crate::chunking::ChunkingFunction,
     pub cache_compression_threshold: usize,
     pub google_credentials: Option<String>,
     pub google_default_credentials: bool,
@@ -566,6 +570,8 @@ impl Default for RemoteOptions {
         Self {
             remote_cache: None,
             remote_executor: None,
+            remote_output_service: None,
+            remote_output_service_output_path_prefix: String::new(),
             remote_instance_name: String::new(),
             disk_cache: None,
             disk_cache_gc_max_size: 0,
@@ -585,6 +591,8 @@ impl Default for RemoteOptions {
             local_fallback: false,
             local_fallback_for_remote_cache: false,
             cache_compression: false,
+            cache_chunking: false,
+            cache_chunking_function: crate::chunking::ChunkingFunction::Auto,
             cache_compression_threshold: 100,
             google_credentials: None,
             google_default_credentials: false,
@@ -831,6 +839,16 @@ impl RemoteOptions {
             };
         }
         o.download_mode = mode;
+        o.remote_output_service = src
+            .last("experimental_remote_output_service")
+            .filter(|s| !s.is_empty());
+        o.remote_output_service_output_path_prefix = src
+            .last("experimental_remote_output_service_output_path_prefix")
+            .unwrap_or_default();
+        o.cache_chunking = b("experimental_remote_cache_chunking", false)?;
+        if let Some(v) = src.last("experimental_remote_cache_chunking_function") {
+            o.cache_chunking_function = crate::chunking::ChunkingFunction::parse(&v)?;
+        }
 
         if let Some(v) = src
             .last("remote_build_event_upload")
@@ -1051,6 +1069,8 @@ impl RemoteOptions {
                 .clone()
                 .unwrap_or_else(|| tool_invocation_id.to_string()),
             cache_compression: self.cache_compression,
+            cache_chunking: self.cache_chunking,
+            cache_chunking_function: self.cache_chunking_function,
             compression_threshold: self.cache_compression_threshold,
             verify_downloads: self.verify_downloads,
             execution_priority: self.execution_priority,
@@ -1166,6 +1186,21 @@ impl RemoteOptions {
             }
             None => Ok(None),
         }
+    }
+
+    pub fn build_output_service(
+        &self,
+    ) -> Result<Option<crate::output_service::BazelOutputService>, String> {
+        self.remote_output_service
+            .as_ref()
+            .map(|endpoint| {
+                Ok(crate::output_service::BazelOutputService::new(
+                    self.channel_for(endpoint, &[])?,
+                    self.retry_policy(),
+                    self.timeout,
+                ))
+            })
+            .transpose()
     }
 
     fn channel_for(&self, endpoint: &str, extra: &[Header]) -> Result<Arc<Channel>, String> {

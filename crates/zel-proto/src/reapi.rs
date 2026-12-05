@@ -264,7 +264,14 @@ message!(Command {
     6 working_directory: String,
     7 output_paths: Vec<String>,
     8 output_node_properties: Vec<String>,
+    9 output_directory_format: i32,
 });
+/// `Command.OutputDirectoryFormat`.
+pub mod output_directory_format {
+    pub const TREE_ONLY: i32 = 0;
+    pub const DIRECTORY_ONLY: i32 = 1;
+    pub const TREE_AND_DIRECTORY: i32 = 2;
+}
 message!(Action {
     1 command_digest: Option<Digest>,
     2 input_root_digest: Option<Digest>,
@@ -373,6 +380,23 @@ message!(GetTreeRequest {
     5 digest_function: i32,
 });
 message!(GetTreeResponse { 1 directories: Vec<Directory>, 2 next_page_token: String });
+message!(SplitBlobRequest {
+    1 instance_name: String, 2 blob_digest: Option<Digest>, 3 digest_function: i32,
+    4 chunking_function: i32,
+});
+message!(SplitBlobResponse { 1 chunk_digests: Vec<Digest>, 2 chunking_function: i32 });
+message!(SpliceBlobRequest {
+    1 instance_name: String, 2 blob_digest: Option<Digest>, 3 chunk_digests: Vec<Digest>,
+    4 digest_function: i32, 5 chunking_function: i32,
+});
+message!(SpliceBlobResponse { 1 blob_digest: Option<Digest> });
+message!(FastCdc2020Params { 1 avg_chunk_size_bytes: u64, 2 seed: u32 });
+message!(RepMaxCdcParams { 1 min_chunk_size_bytes: u64, 2 horizon_size_bytes: u64 });
+pub mod chunking_function {
+    pub const UNKNOWN: i32 = 0;
+    pub const FAST_CDC_2020: i32 = 1;
+    pub const REP_MAX_CDC: i32 = 2;
+}
 message!(GetCapabilitiesRequest { 1 instance_name: String });
 message!(SemVer { 1 major: i32, 2 minor: i32, 3 patch: i32, 4 prerelease: String });
 message!(ActionCacheUpdateCapabilities { 1 update_enabled: bool });
@@ -386,6 +410,11 @@ message!(CacheCapabilities {
     5 symlink_absolute_path_strategy: i32,
     6 supported_compressors: Vec<i32>,
     7 supported_batch_update_compressors: Vec<i32>,
+    8 max_cas_blob_size_bytes: i64,
+    9 split_blob_support: bool,
+    10 splice_blob_support: bool,
+    11 fast_cdc_2020_params: Option<FastCdc2020Params>,
+    12 rep_max_cdc_params: Option<RepMaxCdcParams>,
 });
 message!(ExecutionCapabilities {
     1 digest_function: i32,
@@ -493,6 +522,24 @@ pub mod code {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_output_directory_format_wire_compatibility() {
+        assert!(Command::default().encode_to_vec().is_empty());
+        for format in [
+            output_directory_format::DIRECTORY_ONLY,
+            output_directory_format::TREE_AND_DIRECTORY,
+            99,
+        ] {
+            let command = Command {
+                output_directory_format: format,
+                ..Default::default()
+            };
+            let bytes = command.encode_to_vec();
+            assert_eq!(bytes, vec![0x48, format as u8]);
+            assert_eq!(Command::decode(&bytes).unwrap(), command);
+        }
+    }
 
     #[test]
     fn digest_roundtrip_and_canonical_bytes() {
