@@ -610,8 +610,9 @@ fn expand_replacement(repl: &str, caps: &[Option<String>]) -> String {
 
     while !rest.is_empty() {
         if rest.starts_with('\\') && rest.len() >= 2 {
-            out.push(rest.chars().nth(1).unwrap());
-            rest = &rest[2..];
+            let ch = rest.chars().nth(1).unwrap();
+            out.push(ch);
+            rest = &rest[1 + ch.len_utf8()..];
         } else if let Some(after) = rest.strip_prefix("${urlencode($") {
             if let Some(end) = after.find(")}") {
                 let num_str = &after[..end];
@@ -655,14 +656,23 @@ fn expand_replacement(repl: &str, caps: &[Option<String>]) -> String {
                 rest = &rest[1..];
             }
         } else if rest.starts_with('$') && rest.len() >= 2 && rest.as_bytes()[1].is_ascii_digit() {
-            let mut end = 1;
+            let mut end = 2;
+            let mut n = usize::from(rest.as_bytes()[1] - b'0');
             while end < rest.len() && rest.as_bytes()[end].is_ascii_digit() {
+                let Some(next) = n
+                    .checked_mul(10)
+                    .and_then(|n| n.checked_add(usize::from(rest.as_bytes()[end] - b'0')))
+                else {
+                    break;
+                };
+                if next >= caps.len() {
+                    break;
+                }
+                n = next;
                 end += 1;
             }
-            if let Ok(n) = rest[1..end].parse::<usize>() {
-                if let Some(Some(g)) = caps.get(n) {
-                    out.push_str(g);
-                }
+            if let Some(Some(g)) = caps.get(n) {
+                out.push_str(g);
             }
             rest = &rest[end..];
         } else {
@@ -725,7 +735,10 @@ impl UrlRewriter {
     /// share the allow/block/rewrite lists and the single `all_blocked_message`.
     pub fn parse_into(&mut self, path: &str, contents: &str) -> Result<(), String> {
         let r = self;
-        for (n, line) in contents.lines().enumerate() {
+        let lines = contents
+            .split_terminator('\n')
+            .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
+        for (n, line) in lines.enumerate() {
             // `Location.toString` omits a zero column.
             let loc = format!("{}:{}", path, n + 1);
             let parts: Vec<&str> = line.split_whitespace().collect();
@@ -740,7 +753,7 @@ impl UrlRewriter {
                             loc, parts[0], line
                         ));
                     }
-                    let h = parts[1].to_ascii_lowercase();
+                    let h = parts[1].to_string();
                     if parts[0] == "allow" {
                         r.allow.push(h);
                     } else {
@@ -835,7 +848,7 @@ impl UrlRewriter {
     }
 
     fn host_matches(url: &Url, host: &str) -> bool {
-        let h = url.host.to_ascii_lowercase();
+        let h = url.host.as_str();
         h == host || h.ends_with(&format!(".{}", host))
     }
 
@@ -854,18 +867,11 @@ impl UrlRewriter {
                 out.push(u.clone());
                 continue;
             }
-            let mut without_scheme = u[parsed.scheme.len() + 3..].to_string();
-            // lower-case host
-            if let Some(pos) = without_scheme.find(&parsed.host) {
-                if pos == parsed.userinfo.as_ref().map(|x| x.len() + 1).unwrap_or(0) {
-                    let lower = parsed.host.to_ascii_lowercase();
-                    without_scheme.replace_range(pos..pos + parsed.host.len(), &lower);
-                }
-            }
+            let without_scheme = &u[parsed.scheme.len() + 3..];
             let mut candidates: Vec<String> = Vec::new();
             let mut matched = false;
             for (_, re, repl) in &self.rewrites {
-                if let Some(caps) = re.full_match(&without_scheme) {
+                if let Some(caps) = re.full_match(without_scheme) {
                     matched = true;
                     let expanded = expand_replacement(repl, &caps);
                     let lower_exp = expanded.to_ascii_lowercase();
@@ -973,6 +979,11 @@ impl RepositoryCache {
         if !canonical_id.is_empty() && !self.id_file(c, canonical_id).exists() {
             return Ok(None);
         }
+        open_for_mtime(&f)
+            .and_then(|file| {
+                file.set_times(fs::FileTimes::new().set_modified(std::time::SystemTime::now()))
+            })
+            .map_err(|e| format!("Failed to touch {}: {}", f.display(), e))?;
         Ok(Some(f))
     }
 
@@ -985,10 +996,26 @@ impl RepositoryCache {
         fs::rename(&tmp, dir.join("file"))
             .map_err(|e| format!("Failed to store cache entry {}: {}", dir.display(), e))?;
         if !canonical_id.is_empty() {
-            let _ = fs::write(self.id_file(c, canonical_id), b"");
+            let id_file = self.id_file(c, canonical_id);
+            fs::write(&id_file, b"")
+                .map_err(|e| format!("Failed to write {}: {}", id_file.display(), e))?;
         }
         Ok(())
     }
+}
+
+#[cfg(windows)]
+fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+    fs::OpenOptions::new()
+        .access_mode(FILE_WRITE_ATTRIBUTES)
+        .open(path)
+}
+
+#[cfg(not(windows))]
+fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
+    fs::File::open(path)
 }
 
 fn next_counter() -> u64 {
@@ -1084,7 +1111,7 @@ impl Default for Downloader {
             retry_wait: Duration::from_millis(100),
             rewriter: None,
             timeout: Duration::from_secs(60),
-            max_redirects: 20,
+            max_redirects: 40,
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
             #[cfg(test)]
@@ -1564,7 +1591,7 @@ impl Downloader {
                     .find(|(n, _)| n == k)
                     .map(|(_, v)| v.clone())
             };
-            if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
+            if matches!(resp.code, 301 | 302 | 303 | 307) {
                 let loc = get("location").filter(|s| !s.is_empty()).ok_or_else(|| {
                     fe(
                         format!("Redirect {} without Location header", resp.code),
@@ -1974,28 +2001,21 @@ fn http_single_hop_direct_or_http_proxy(
             r.read_exact(&mut crlf)
                 .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
         }
-    } else if let Some(cl) = get("content-length") {
-        let n: usize = cl
-            .parse()
-            .map_err(|_| fe(format!("Invalid Content-Length '{}'", cl), false))?;
-        let mut got = Vec::new();
-        r.take(n as u64)
-            .read_to_end(&mut got)
-            .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
-        if got.len() != n {
-            return Err(fe(
-                format!(
-                    "Download size mismatch: Content-Length was {} but got {} bytes",
-                    n,
-                    got.len()
-                ),
-                true,
-            ));
-        }
-        body = got;
     } else {
         r.read_to_end(&mut body)
             .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
+        if let Some(n) = get("content-length").and_then(|cl| cl.parse::<u64>().ok()) {
+            if body.len() as u64 != n {
+                return Err(fe(
+                    format!(
+                        "Download size mismatch: Content-Length was {} but got {} bytes",
+                        n,
+                        body.len()
+                    ),
+                    true,
+                ));
+            }
+        }
     }
     Ok(SingleHopResponse {
         code,
@@ -2509,6 +2529,37 @@ mod tests {
     }
 
     #[test]
+    fn repository_cache_touches_hits_and_reports_marker_errors() {
+        let d = tmpdir("cache-touch");
+        let cache = RepositoryCache::new(d.join("cache"));
+        let c = Checksum::sha256_hex(&sha256_hex(b"x")).unwrap();
+        cache.put(&c, b"x", "id").unwrap();
+        let entry = cache.entry_file(&c);
+        let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        open_for_mtime(&entry)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert!(cache.get(&c, "missing").unwrap().is_none());
+        assert_eq!(fs::metadata(&entry).unwrap().modified().unwrap(), old);
+        assert!(cache.get(&c, "id").unwrap().is_some());
+        assert!(fs::metadata(&entry).unwrap().modified().unwrap() > old);
+        assert_eq!(fs::read(&entry).unwrap(), b"x");
+        open_for_mtime(&entry)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(old))
+            .unwrap();
+        assert!(cache.get(&c, "").unwrap().is_some());
+        assert!(fs::metadata(&entry).unwrap().modified().unwrap() > old);
+        let marker = cache.id_file(&c, "other");
+        fs::create_dir(&marker).unwrap();
+        assert!(cache
+            .put(&c, b"x", "other")
+            .unwrap_err()
+            .contains("Failed to write"));
+    }
+
+    #[test]
     fn sha1_cache_dir() {
         let d = tmpdir("sha1");
         fs::write(d.join("s"), b"one").unwrap();
@@ -2806,6 +2857,79 @@ mod tests {
     }
 
     #[test]
+    fn http_rejects_308_and_allows_40_redirects() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-redirect-cap");
+        let (port, seen) = serve(83, |path, _| {
+            if path == "/308" {
+                return b"HTTP/1.1 308 Permanent Redirect\r\nLocation: /0\r\n\r\n".to_vec();
+            }
+            let n: usize = path[1..].parse().unwrap();
+            if n == 40 {
+                ok(b"done")
+            } else {
+                format!("HTTP/1.1 302 Found\r\nLocation: /{}\r\n\r\n", n + 1).into_bytes()
+            }
+        });
+        let base = format!("http://127.0.0.1:{port}");
+        let e = quick()
+            .download(&req(vec![format!("{base}/308")], d.join("308")))
+            .unwrap_err();
+        assert!(e.contains("308"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        quick()
+            .download(&req(vec![format!("{base}/0")], d.join("ok")))
+            .unwrap();
+        assert_eq!(fs::read(d.join("ok")).unwrap(), b"done");
+        let dl = Downloader {
+            max_redirects: 39,
+            ..quick()
+        };
+        assert!(dl
+            .download(&req(vec![format!("{base}/0")], d.join("too-many")))
+            .unwrap_err()
+            .contains("Too many redirects"));
+    }
+
+    #[test]
+    fn http_content_length_checks_complete_body() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-content-length");
+        let (port, _) = serve(4, |path, _| {
+            let length = match path {
+                "/invalid" => "invalid",
+                "/short" => "4",
+                "/long" => "2",
+                _ => "3",
+            };
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\nabc").into_bytes()
+        });
+        for path in ["invalid", "exact"] {
+            quick()
+                .download(&req(
+                    vec![format!("http://127.0.0.1:{port}/{path}")],
+                    d.join(path),
+                ))
+                .unwrap();
+            assert_eq!(fs::read(d.join(path)).unwrap(), b"abc");
+        }
+        for path in ["short", "long"] {
+            let error = quick()
+                .download(&req(
+                    vec![format!("http://127.0.0.1:{port}/{path}")],
+                    d.join(path),
+                ))
+                .unwrap_err();
+            assert!(error.contains("Download size mismatch"), "{error}");
+            assert!(!d.join(path).exists());
+        }
+    }
+
+    #[test]
     fn https_unknown_host_is_clear_error() {
         let d = tmpdir("https");
         let dl = quick();
@@ -2907,6 +3031,41 @@ mod tests {
         assert!(UrlRewriter::parse("c", "all_blocked_message\n").is_err());
         assert!(UrlRewriter::parse("c", "all_blocked_message a\nall_blocked_message b\n").is_err());
         assert!(UrlRewriter::parse("c", "").is_ok());
+    }
+
+    #[test]
+    fn downloader_config_preserves_case_and_line_endings() {
+        let r = UrlRewriter::parse(
+            "c",
+            "block Example.com\rallow good.Example.com\r\nrewrite Source/(.*) Target/\\é$10\n",
+        )
+        .unwrap();
+        assert_eq!(
+            r.amend(&[
+                "http://Example.com/a".into(),
+                "http://example.com/a".into(),
+                "http://good.Example.com/a".into(),
+                "http://Source/x".into(),
+                "http://source/x".into(),
+            ]),
+            vec![
+                "http://example.com/a",
+                "http://good.Example.com/a",
+                "http://Target/éx0",
+                "http://source/x",
+            ]
+        );
+        assert!(UrlRewriter::parse("c", "block a\r\nallow b\rbogus\n")
+            .unwrap_err()
+            .starts_with("c:3:"));
+    }
+
+    #[test]
+    fn downloader_config_rejects_non_utf8() {
+        let d = tmpdir("config-non-utf8");
+        fs::write(d.join("bad.cfg"), b"allow example.com\xff").unwrap();
+        assert!(UrlRewriter::from_config_paths(&d, &["bad.cfg".into()]).is_err());
+        assert!(UrlRewriter::parse_file(&d.join("bad.cfg")).is_err());
     }
 
     #[test]
