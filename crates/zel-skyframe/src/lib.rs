@@ -34,7 +34,7 @@ pub mod watcher;
 
 pub use cycles::{CycleInfo, CyclesReporter};
 pub use engine::{
-    Environment, ErrorInfo, EvaluationOptions, EvaluationResult, EvaluationStats,
+    Environment, ErrorInfo, EvaluationChange, EvaluationOptions, EvaluationResult, EvaluationStats,
     InMemoryMemoizingEvaluator, Version,
 };
 pub use executor::{loading_signature, SkyframeExecutor, SyncReport};

@@ -192,6 +192,52 @@ fn names(keys: &[SkyKey]) -> Vec<String> {
 }
 
 #[test]
+fn evaluation_changes_distinguish_origins_dependencies_and_pruned_values() {
+    let w = World::new(vec![
+        ("leaf", Def::Leaf(1)),
+        ("parity", Def::Parity("leaf")),
+        ("top", Def::Sum(vec!["parity"])),
+    ]);
+    let e = evaluator(&w);
+    let first = e.evaluate(&[key("top")]);
+    let change = |stats: &EvaluationStats, name: &str| {
+        stats
+            .changed
+            .iter()
+            .find(|change| change.key == key(name))
+            .cloned()
+    };
+    assert_eq!(change(&first.stats, "leaf").unwrap().changed_deps, vec![]);
+    assert_eq!(
+        change(&first.stats, "top").unwrap().changed_deps,
+        vec![key("parity")]
+    );
+
+    w.set("leaf", Def::Leaf(3));
+    e.invalidate(&[key("leaf")]);
+    let same_parity = e.evaluate(&[key("top")]);
+    assert_eq!(
+        change(&same_parity.stats, "leaf").unwrap().changed_deps,
+        vec![]
+    );
+    assert!(same_parity.stats.pruned.contains(&key("parity")));
+    assert!(change(&same_parity.stats, "top").is_none());
+
+    w.set("leaf", Def::Leaf(4));
+    e.invalidate(&[key("leaf")]);
+    let changed = e.evaluate(&[key("top")]);
+    assert_eq!(
+        change(&changed.stats, "parity").unwrap().changed_deps,
+        vec![key("leaf")]
+    );
+    assert_eq!(
+        change(&changed.stats, "top").unwrap().changed_deps,
+        vec![key("parity")]
+    );
+    assert!(e.evaluate(&[key("top")]).stats.changed.is_empty());
+}
+
+#[test]
 fn evaluates_a_dag_with_batches_and_sequential_restarts() {
     let w = World::new(vec![
         ("a", Def::Leaf(1)),
