@@ -66,12 +66,16 @@ pub fn run_query(
     fmt: &FormatOpts,
 ) -> QueryOutcome {
     let mut outcome = QueryOutcome::default();
+    if fmt.graph_conditional_edges_limit < -1 {
+        outcome
+            .stderr
+            .push("ERROR: --graph:conditional_edges_limit must be at least -1".to_string());
+        outcome.exit_code = exit::COMMAND_LINE_ERROR;
+        return outcome;
+    }
     let mut opts = opts.clone();
     let streamed = format::is_streamed(&fmt.output)
-        && matches!(
-            fmt.order,
-            format::OrderOutput::No | format::OrderOutput::Auto
-        );
+        && (fmt.order == format::OrderOutput::No || format::lexicographically_sort(fmt));
     opts.sky = streamed && (!opts.universe_scope.is_empty() || opts.infer_universe_scope);
     // `QueryEnvironmentBasedCommand`: YES requires a streaming formatter and ordering.
     if opts.graphless_query == Some(true) && !streamed {
@@ -343,6 +347,16 @@ pub fn run_genquery(
             "--noxml:line_numbers" => fmt.xml_line_numbers = false,
             "--xml:default_values" => fmt.xml_default_values = true,
             "--noxml:default_values" => fmt.xml_default_values = false,
+            "--incompatible_lexicographical_output" => {
+                fmt.incompatible_lexicographical_output = true
+            }
+            "--noincompatible_lexicographical_output" => {
+                fmt.incompatible_lexicographical_output = false
+            }
+            _ if o.starts_with("--incompatible_lexicographical_output=") => {
+                fmt.incompatible_lexicographical_output =
+                    parse_bool_opt(o, &o["--incompatible_lexicographical_output=".len()..])?;
+            }
             "--graph:factored" => fmt.graph_factored = true,
             "--nograph:factored" => fmt.graph_factored = false,
             _ if o.starts_with("--graph:factored=") => {
@@ -361,9 +375,16 @@ pub fn run_genquery(
                 }
             }
             _ if o.starts_with("--graph:conditional_edges_limit=") => {
-                if let Ok(v) = o["--graph:conditional_edges_limit=".len()..].parse::<i32>() {
-                    fmt.graph_conditional_edges_limit = v;
+                let value = &o["--graph:conditional_edges_limit=".len()..];
+                let v = value.parse::<i32>().map_err(|_| {
+                    format!(
+                        "error while parsing query options: '{o}': Not a valid integer: '{value}'"
+                    )
+                })?;
+                if v < -1 {
+                    return Err("--graph:conditional_edges_limit must be at least -1".to_string());
                 }
+                fmt.graph_conditional_edges_limit = v;
             }
             _ if o.starts_with("--universe_scope") => {
                 return Err("option --universe_scope is not allowed".to_string())
@@ -402,12 +423,7 @@ pub fn run_genquery(
     fmt.implicit_deps = qopts.implicit_deps;
     fmt.tool_deps = qopts.tool_deps;
     fmt.nodep_deps = qopts.nodep_deps;
-    let graphless = format::is_streamed(&fmt.output);
-    fmt.order = if graphless {
-        format::OrderOutput::Auto
-    } else {
-        format::OrderOutput::Full
-    };
+    let graphless = format::lexicographically_sort(&fmt);
 
     let resolver = PatternResolver::new(loader.clone(), zel_vfs::PathFragment::empty());
     let scope_probe = TargetEnv::new(&resolver, QueryOpts::default());
