@@ -1209,7 +1209,7 @@ impl CountingLocalFs {
         }
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn stat_count(&self) -> usize {
         self.stats.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -1309,6 +1309,12 @@ fn watchfs_detects_file_edit_incrementally_without_full_stat_scan() {
         assert_eq!(counting.stat_count(), 0, "warm no-op diff must not stat");
         assert_eq!(watcher.fallback_count(), 0);
     }
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        assert!(watcher.is_native_active());
+        assert_eq!(watcher.fallback_count(), 0);
+        assert!(watcher.incremental_diff_count() >= 1);
+    }
 
     // Edit only a.txt: only a.txt is invalidated, without statting tracked files.
     std::fs::write(dir.join("a.txt"), "updated-content-a").unwrap();
@@ -1339,6 +1345,86 @@ fn watchfs_detects_file_edit_incrementally_without_full_stat_scan() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn watchfs_detects_edits_even_when_size_and_mtime_are_restored() {
+    let dir = tmpdir("watchfs-restored-mtime");
+    let path = dir.join("input.txt");
+    std::fs::write(&path, "original").unwrap();
+    backdate(&path);
+    let old_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+    let root = PathFragment::create(dir.to_str().unwrap());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), root.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::new());
+    exec.set_diff_awareness(watcher.clone());
+    let key = SkyKey::FileState(rooted(&root, "input.txt"));
+    assert!(!exec
+        .evaluator
+        .evaluate(std::slice::from_ref(&key))
+        .has_error());
+    std::fs::write(&path, "modified").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(old_mtime)
+        .unwrap();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(diff, ModifiedFileSet::Keys(vec![key]));
+    assert_eq!(watcher.fallback_count(), 0);
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[test]
+fn watchfs_detects_external_source_edits_inside_excluded_output_base() {
+    let dir = tmpdir("watchfs-external-source");
+    let workspace = dir.join("workspace");
+    let output = dir.join("output");
+    let external = output.join("external");
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::create_dir_all(external.join("repo")).unwrap();
+    std::fs::write(external.join("repo/input"), "original").unwrap();
+    std::fs::write(output.join("cache"), "original").unwrap();
+    let ws = PathFragment::create(workspace.to_str().unwrap());
+    let output = PathFragment::create(output.to_str().unwrap());
+    let external = PathFragment::create(external.to_str().unwrap());
+    let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::with_root_boundaries_and_exclusions(
+        &[ws, external.clone()],
+        std::slice::from_ref(&output),
+    ));
+    exec.set_diff_awareness(watcher.clone());
+    let source = SkyKey::FileState(rooted(&external, "repo/input"));
+    let cache = SkyKey::FileState(rooted(&output, "cache"));
+    assert!(!exec
+        .evaluator
+        .evaluate(&[source.clone(), cache.clone()])
+        .has_error());
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Nothing
+    );
+    std::fs::write(output.get_relative_str("cache").path_string(), "changed").unwrap();
+    std::fs::write(
+        external.get_relative_str("repo/input").path_string(),
+        "updated",
+    )
+    .unwrap();
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Keys(vec![source])
+    );
+    assert_eq!(watcher.fallback_count(), 0);
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -1489,6 +1575,67 @@ fn watchfs_newly_created_subdirectory_and_file_inside_it_are_detected() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn watchfs_top_level_create_only_reconciles_changed_child_subtrees() {
+    let dir = tmpdir("watchfs-child-reconcile");
+    std::fs::create_dir_all(dir.join("unchanged/deep")).unwrap();
+    let ws = PathFragment::create(dir.to_str().unwrap());
+    let counting = Arc::new(CountingLocalFs::new());
+    let fs: Arc<dyn FileSystem> = counting.clone();
+    let exec = SkyframeExecutor::new(Arc::clone(&fs), ws.clone());
+    let watcher = Arc::new(WatchFsDiffAwareness::with_root_boundaries(
+        std::slice::from_ref(&ws),
+    ));
+    exec.set_diff_awareness(watcher.clone());
+    let root_listing = SkyKey::DirectoryListingState(rooted(&ws, ""));
+    let missing = SkyKey::FileState(rooted(&ws, "new/nested/deeper/input"));
+    let mut keys = vec![root_listing.clone(), missing.clone()];
+    for i in 0..32 {
+        let name = format!("unchanged/deep/file-{i}");
+        std::fs::write(dir.join(&name), "unchanged").unwrap();
+        backdate(&dir.join(&name));
+        keys.push(SkyKey::FileState(rooted(&ws, &name)));
+    }
+    assert!(!exec.evaluator.evaluate(&keys).has_error());
+    watcher.get_diff(&exec.evaluator, fs.as_ref());
+
+    std::fs::write(dir.join("unrelated"), "new").unwrap();
+    counting.reset_stats();
+    assert_eq!(
+        watcher.get_diff(&exec.evaluator, fs.as_ref()),
+        ModifiedFileSet::Keys(vec![root_listing.clone()])
+    );
+    assert_eq!(
+        counting.stat_count(),
+        0,
+        "unchanged deep paths must not be statted"
+    );
+
+    std::fs::create_dir_all(dir.join("new/nested/deeper")).unwrap();
+    std::fs::write(dir.join("new/nested/deeper/input"), "created").unwrap();
+    counting.reset_stats();
+    let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    assert_eq!(
+        diff,
+        ModifiedFileSet::Keys(vec![root_listing, missing.clone()])
+    );
+    assert!(
+        counting.stat_count() <= 1,
+        "only the missing descendant needs a stat"
+    );
+    crate::diff::apply_diff(&exec.evaluator, &diff);
+    assert!(matches!(
+        exec.evaluator
+            .evaluate(std::slice::from_ref(&missing))
+            .get::<FileStateValue>(&missing),
+        Some(FileStateValue::RegularFile { size: 7, .. })
+    ));
+    drop(exec);
+    drop(watcher);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn watchfs_file_rename_invalidates_both_old_and_new_paths() {
     let dir = tmpdir("watchfs-rename");
@@ -1578,6 +1725,9 @@ fn watchfs_overflow_and_fallback_trigger_safe_full_stat_reconciliation() {
 
     let fallbacks_before = watcher.fallback_count();
     let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    assert_eq!(diff, ModifiedFileSet::EverythingModified);
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     assert_eq!(diff, ModifiedFileSet::Keys(vec![ka.clone()]));
     assert_eq!(
         watcher.fallback_count(),
@@ -1803,10 +1953,13 @@ fn watchfs_get_current_view_and_directory_rename_fallback() {
     assert!(keys.contains(&k_root), "{keys:?}");
     assert!(keys.contains(&k_old_item), "{keys:?}");
     assert!(keys.contains(&k_new_item), "{keys:?}");
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     assert!(
         watcher.fallback_count() > fb_before,
         "directory move must reconcile via fallback"
     );
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let _ = fb_before;
 
     crate::diff::apply_diff(&exec.evaluator, &diff);
     let r = exec.evaluator.evaluate(&roots);

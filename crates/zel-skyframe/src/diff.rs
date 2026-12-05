@@ -22,9 +22,9 @@
 //!   to change pruning.
 //! * [`ExplicitDiffAwareness`] takes the modified paths from the caller (a file-watching
 //!   service, `--watchfs`-style integration, or tests).
-//! * [`crate::WatchFsDiffAwareness`] uses the host OS file watcher (Linux `inotify` via direct
-//!   libc FFI syscalls) to detect edits incrementally without statting every tracked file, falling
-//!   back safely to [`StatDiffAwareness`] on queue overflow, watch limits, or non-Linux platforms.
+//! * [`crate::WatchFsDiffAwareness`] uses native Linux, macOS, or Windows watchers to detect
+//!   edits incrementally. Incomplete events trigger reconciliation; unsupported or virtual
+//!   filesystems use [`StatDiffAwareness`].
 
 use crate::engine::InMemoryMemoizingEvaluator;
 use crate::{
