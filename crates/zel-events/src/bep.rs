@@ -344,7 +344,11 @@ pub fn serialize_event_with_options(
     let ev = &rewritten;
     match format {
         BepFormat::Json => {
-            let mut s = ev.to_json();
+            let mut s = if ev.has_unresolvable_any() {
+                r#"{"id":"unknown","exception":"InvalidProtocolBufferException"}"#.to_string()
+            } else {
+                ev.to_json()
+            };
             s.push('\n');
             s.into_bytes()
         }
@@ -621,7 +625,7 @@ pub struct FileTransport {
     label: String,
     path_conversion: bool,
     bytestream_prefix: Option<String>,
-    sink: Mutex<Box<dyn Write + Send>>,
+    sink: Mutex<Option<Box<dyn Write + Send>>>,
     error: Mutex<Option<String>>,
 }
 
@@ -651,7 +655,7 @@ impl FileTransport {
             label: label.into(),
             path_conversion,
             bytestream_prefix,
-            sink: Mutex::new(sink),
+            sink: Mutex::new(Some(sink)),
             error: Mutex::new(None),
         }
     }
@@ -709,14 +713,32 @@ impl BuildEventTransport for FileTransport {
             self.bytestream_prefix.as_deref(),
         );
         let mut sink = self.sink.lock().unwrap();
-        if let Err(e) = sink.write_all(&bytes).and_then(|_| sink.flush()) {
-            *self.error.lock().unwrap() = Some(format!("{}: {e}", self.label));
+        let result = match sink.as_mut() {
+            Some(sink) => sink.write_all(&bytes).and_then(|_| sink.flush()),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "transport is closed",
+            )),
+        };
+        if let Err(e) = result {
+            self.error
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| format!("{}: {e}", self.label));
         }
     }
 
     fn close(&self) -> Result<(), String> {
-        let _ = self.sink.lock().unwrap().flush();
-        match self.error.lock().unwrap().take() {
+        let mut sink = self.sink.lock().unwrap();
+        if let Some(mut writer) = sink.take() {
+            if let Err(e) = writer.flush() {
+                self.error
+                    .lock()
+                    .unwrap()
+                    .get_or_insert_with(|| format!("{}: {e}", self.label));
+            }
+        }
+        match self.error.lock().unwrap().clone() {
             Some(e) => Err(e),
             None => Ok(()),
         }
@@ -877,11 +899,7 @@ impl BuildEventStreamer {
         if st.final_events_to_come.is_some() {
             return;
         }
-        let progress_count = st.progress_count;
-        let posted: Vec<bool> = ids
-            .iter()
-            .map(|i| Self::is_posted(st, i, progress_count))
-            .collect();
+        let posted: Vec<bool> = ids.iter().map(|i| Self::is_posted(st, i)).collect();
         if let Some(f) = st.frontier.as_mut() {
             for (i, p) in ids.iter().zip(posted) {
                 if !p {
@@ -891,22 +909,15 @@ impl BuildEventStreamer {
         }
     }
 
-    fn is_posted(st: &State, id: &Msg, progress_count: i32) -> bool {
-        if id.has("progress") {
-            id.get_msg("progress")
-                .map(|p| p.get_i64("opaque_count") < progress_count as i64)
-                .unwrap_or(false)
-        } else {
-            st.posted.contains(&key(id))
-        }
+    fn is_posted(st: &State, id: &Msg) -> bool {
+        st.posted.contains(&key(id))
     }
 
     fn record_posted(st: &mut State, id: &Msg) {
         if id.has("progress") {
             st.progress_count += 1;
-        } else {
-            st.posted.insert(key(id));
         }
+        st.posted.insert(key(id));
     }
 
     /// Core of `BuildEventStreamer.post`. Returns events to send (links first, then main).
@@ -927,14 +938,14 @@ impl BuildEventStreamer {
             });
             if !is_initial && !announces_initial {
                 let p = Self::progress_node(st.progress_count, "", "", Some(id), true);
-                st.progress_count += 1;
+                Self::record_posted(st, &p.id);
                 Self::register(st, &p.children);
                 link.push(p);
             }
             if let Some(buf) = st.buffered_pairs.take() {
                 for (o, e) in buf {
                     let n = Self::progress_node(st.progress_count, &o, &e, None, true);
-                    st.progress_count += 1;
+                    Self::record_posted(st, &n.id);
                     Self::register(st, &n.children);
                     if let Some(f) = st.frontier.as_mut() {
                         f.remove(&key(&n.id));
@@ -950,7 +961,7 @@ impl BuildEventStreamer {
                 .as_ref()
                 .map(|f| f.contains(&k))
                 .unwrap_or(false);
-            if !announced && !Self::is_posted(st, id, st.progress_count) {
+            if !announced && !Self::is_posted(st, id) {
                 // `consumeAsPairs`: with nothing buffered the last consumer still runs once with
                 // (null, null), so an unannounced event is always chained in via a progress event.
                 let mut chain = Self::take_out_err(st);
@@ -965,7 +976,7 @@ impl BuildEventStreamer {
                 }
                 for (o, e) in chain {
                     let n = Self::progress_node(st.progress_count, &o, &e, Some(id), true);
-                    st.progress_count += 1;
+                    Self::record_posted(st, &n.id);
                     Self::register(st, &n.children);
                     if let Some(f) = st.frontier.as_mut() {
                         f.remove(&key(&n.id));
@@ -1088,7 +1099,7 @@ impl BuildEventStreamer {
         }
         // Buffer until prerequisites have been posted.
         for after in &node.posted_after {
-            if !Self::is_posted(st, after, st.progress_count) {
+            if !Self::is_posted(st, after) {
                 st.pending.push((key(after), node));
                 return;
             }
@@ -1246,7 +1257,7 @@ impl BuildEventStreamer {
         if st.frontier.is_some() {
             for (o, e) in ps {
                 let n = Self::progress_node(st.progress_count, &o, &e, None, true);
-                st.progress_count += 1;
+                Self::record_posted(&mut st, &n.id);
                 Self::register(&mut st, &n.children);
                 if let Some(f) = st.frontier.as_mut() {
                     f.remove(&key(&n.id));
@@ -2604,6 +2615,76 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_transport_closes_and_preserves_first_error() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct FailingWriter(Arc<AtomicBool>);
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("write failed"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::other("flush failed"))
+            }
+        }
+        impl Drop for FailingWriter {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let dropped = Arc::new(AtomicBool::new(false));
+        let t = FileTransport::new(
+            BepFormat::Json,
+            "events",
+            Box::new(FailingWriter(dropped.clone())),
+        );
+        t.send(&Msg::new("build_event_stream.BuildEvent"));
+        assert_eq!(t.close(), Err("events: write failed".into()));
+        assert!(dropped.load(Ordering::SeqCst));
+        t.send(&Msg::new("build_event_stream.BuildEvent"));
+        assert_eq!(t.close(), Err("events: write failed".into()));
+
+        let t = FileTransport::new(BepFormat::Json, "events", Box::new(Vec::new()));
+        assert_eq!(t.close(), Ok(()));
+        t.send(&Msg::new("build_event_stream.BuildEvent"));
+        assert_eq!(t.close(), Err("events: transport is closed".into()));
+
+        let t = FileTransport::new(
+            BepFormat::Json,
+            "events",
+            Box::new(FailingWriter(Arc::new(AtomicBool::new(false)))),
+        );
+        assert_eq!(t.close(), Err("events: flush failed".into()));
+    }
+
+    #[test]
+    fn posted_progress_uses_exact_ids() {
+        let mut state = State::default();
+        BuildEventStreamer::record_posted(&mut state, &ids::progress(10));
+        assert!(BuildEventStreamer::is_posted(&state, &ids::progress(10)));
+        assert!(!BuildEventStreamer::is_posted(&state, &ids::progress(0)));
+        assert!(!BuildEventStreamer::is_posted(&state, &ids::progress(-1)));
+    }
+
+    #[test]
+    fn json_transport_falls_back_for_unresolvable_any() {
+        let mut any = Msg::new("google.protobuf.Any");
+        any.set_str("type_url", "type.googleapis.com/unknown.Message");
+        let mut action = Msg::new("build_event_stream.ActionExecuted");
+        action.set_msg("strategy_details", any);
+        let mut event = Msg::new("build_event_stream.BuildEvent");
+        event.set_msg("action", action);
+        assert_eq!(
+            serialize_event(BepFormat::Json, &event),
+            b"{\"id\":\"unknown\",\"exception\":\"InvalidProtocolBufferException\"}\n"
+        );
+        assert!(!serialize_event(BepFormat::Binary, &event).is_empty());
+        assert!(String::from_utf8(serialize_event(BepFormat::Text, &event))
+            .unwrap()
+            .contains("type.googleapis.com/unknown.Message"));
+    }
 
     fn streamer() -> (BuildEventStreamer, Arc<MemoryTransport>) {
         let mem = Arc::new(MemoryTransport::default());

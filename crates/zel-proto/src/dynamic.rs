@@ -446,6 +446,30 @@ impl Msg {
         out
     }
 
+    /// Returns whether JSON serialization encounters an Any that cannot be decoded.
+    pub fn has_unresolvable_any(&self) -> bool {
+        if self.type_name() == "google.protobuf.Any" {
+            let url = self.get_str("type_url");
+            let raw = self.get_bytes("value");
+            if url.is_empty() && raw.is_empty() {
+                return false;
+            }
+            let name = url.rsplit_once('/').map(|(_, n)| n).unwrap_or(url);
+            return match Msg::decode(name, raw) {
+                Ok(inner) => inner.has_unresolvable_any(),
+                Err(_) => true,
+            };
+        }
+        fn invalid_value(value: &Value) -> bool {
+            match value {
+                Value::Msg(m) => m.has_unresolvable_any(),
+                Value::MapEntry(k, v) => invalid_value(k) || invalid_value(v),
+                _ => false,
+            }
+        }
+        self.fields.values().flatten().any(invalid_value)
+    }
+
     fn write_json(&self, out: &mut String, indent: Option<usize>, depth: usize) {
         match self.desc.full_name.as_str() {
             "google.protobuf.Timestamp" => {
@@ -617,7 +641,20 @@ impl Msg {
                     }
                 }
             }
-            for v in vals {
+            let mut ordered: Vec<_> = vals.iter().collect();
+            if f.map.is_some() {
+                ordered.sort_by(|a, b| match (a, b) {
+                    (Value::MapEntry(a, _), Value::MapEntry(b, _)) => match (&**a, &**b) {
+                        (Value::Int(a), Value::Int(b)) => a.cmp(b),
+                        (Value::UInt(a), Value::UInt(b)) => a.cmp(b),
+                        (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
+                        (Value::Str(a), Value::Str(b)) => a.encode_utf16().cmp(b.encode_utf16()),
+                        _ => std::cmp::Ordering::Equal,
+                    },
+                    _ => std::cmp::Ordering::Equal,
+                });
+            }
+            for v in ordered {
                 match v {
                     Value::MapEntry(k, val) => {
                         let (kt, vt) = f.map.as_ref().unwrap();
@@ -667,7 +704,7 @@ fn json_str(s: &str, out: &mut String) {
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            // JsonFormat escapes <, >, & and ' ? No: it only escapes control chars + U+2028/9.
+            '<' | '>' | '&' | '=' | '\'' => out.push_str(&format!("\\u{:04x}", c as u32)),
             '\u{2028}' => out.push_str("\\u2028"),
             '\u{2029}' => out.push_str("\\u2029"),
             c => out.push(c),
@@ -755,6 +792,10 @@ fn text_escape(bytes: &[u8]) -> String {
     let mut s = String::new();
     for &b in bytes {
         match b {
+            0x07 => s.push_str("\\a"),
+            0x08 => s.push_str("\\b"),
+            0x0b => s.push_str("\\v"),
+            0x0c => s.push_str("\\f"),
             b'\n' => s.push_str("\\n"),
             b'\r' => s.push_str("\\r"),
             b'\t' => s.push_str("\\t"),
@@ -1075,6 +1116,33 @@ pub fn format_duration(secs: i64, nanos: i32) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_control_and_html_characters() {
+        assert_eq!(text_escape(&[7, 8, 11, 12, 0]), "\\a\\b\\v\\f\\000");
+        let mut out = String::new();
+        json_str("<>&='\"\n\u{2028}", &mut out);
+        assert_eq!(out, r#""\u003c\u003e\u0026\u003d\u0027\"\n\u2028""#);
+    }
+
+    #[test]
+    fn text_format_sorts_map_keys() {
+        let mut md = Msg::new("build_event_stream.BuildMetadata");
+        md.put_map(
+            "metadata",
+            Value::Str("z".into()),
+            Value::Str("last".into()),
+        );
+        md.put_map(
+            "metadata",
+            Value::Str("a".into()),
+            Value::Str("first".into()),
+        );
+        assert_eq!(
+            md.to_text(),
+            "metadata {\n  key: \"a\"\n  value: \"first\"\n}\nmetadata {\n  key: \"z\"\n  value: \"last\"\n}\n"
+        );
+    }
 
     #[test]
     fn roundtrip_and_formats() {

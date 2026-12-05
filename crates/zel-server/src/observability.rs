@@ -3241,7 +3241,7 @@ mod tests {
         );
         let all = events.join("\n");
         assert!(
-            all.contains("x-buildbuddy-api-key=remote-secret"),
+            all.contains("x-buildbuddy-api-key\\u003dremote-secret"),
             "OptionsParsed/StructuredCommandLine should carry --remote_header: {all}"
         );
         assert!(
@@ -3300,7 +3300,7 @@ mod tests {
         );
         let all = events.join("\n");
         assert!(
-            all.contains("x-buildbuddy-api-key=pre-begin-secret"),
+            all.contains("x-buildbuddy-api-key\\u003dpre-begin-secret"),
             "OptionsParsed/StructuredCommandLine should carry --remote_header: {all}"
         );
         assert!(

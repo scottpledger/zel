@@ -618,7 +618,7 @@ impl Term {
     }
     fn set_title(&mut self, t: &str) {
         if self.cursor {
-            self.raw(&format!("\x1b]0;{t}\x1b\\"));
+            self.raw(&format!("\x1b]0;{t}\x07"));
         }
     }
     fn nl(&mut self) {
@@ -1166,7 +1166,7 @@ impl UiStateTracker {
         out
     }
 
-    /// `describeAction`: `[Prepa] Compiling foo.cc; 5s (sandbox)` shortened to `desired` columns
+    /// `describeAction`: `[Prepa] Compiling foo.cc; 5s sandbox` shortened to `desired` columns
     /// (0 = unlimited).
     fn describe_action(
         &self,
@@ -1206,7 +1206,7 @@ impl UiStateTracker {
             postfix = format!("; {secs}s");
         }
         if let Some(s) = &strategy {
-            postfix.push_str(&format!(" ({s})"));
+            postfix.push_str(&format!(" {s}"));
         }
         let message = a.message.clone();
         let progress = Self::describe_action_progress(a, 0);
@@ -2360,6 +2360,7 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
                 message: rest.to_string(),
                 message_bytes: None,
                 tag: None,
+                detailed_exit_code: None,
             }),
             _ => out.push(Event::stderr(line)),
         }
@@ -2385,6 +2386,17 @@ mod tests {
             terminal_columns: 80,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn terminal_title_uses_bel() {
+        let mut term = Term {
+            buf: Vec::new(),
+            color: false,
+            cursor: true,
+        };
+        term.set_title("build");
+        assert_eq!(term.buf, b"\x1b]0;build\x07");
     }
 
     #[test]
@@ -2516,11 +2528,11 @@ mod tests {
         h.action_phase("a1", ActionPhase::Running, "sandbox");
         clock.advance(Duration::from_secs(5));
         let t = h.progress_text(false);
-        assert_eq!(t, "[0 / 10] Compiling foo.cc; 5s (sandbox)");
+        assert_eq!(t, "[0 / 10] Compiling foo.cc; 5s sandbox");
         h.action_started("a2", "Linking bar", Some("//x:y"), "CppLink");
         h.action_phase("a2", ActionPhase::Scheduling, "local");
         let t = h.progress_text(false);
-        assert!(t.starts_with("[0 / 10] 2 actions, 1 running\n    Compiling foo.cc; 5s (sandbox)\n    [Sched] Linking bar; 0s (local)"), "{t}");
+        assert!(t.starts_with("[0 / 10] 2 actions, 1 running\n    Compiling foo.cc; 5s sandbox\n    [Sched] Linking bar; 0s local"), "{t}");
         h.action_completed("a1");
         h.action_completed("a2");
         let t = h.progress_text(true);
