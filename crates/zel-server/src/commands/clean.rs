@@ -85,12 +85,53 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(parent.join("async-clean.log"))?;
+    Command::new(std::env::current_exe()?)
+        .arg("--internal_async_clean")
+        .arg(parent.join(name))
+        .current_dir(parent.parent().unwrap_or(parent))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+        .spawn()
+        .map(|_| ())
+}
+
+#[cfg(windows)]
+pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        make_writable_tree(target);
+        match std::fs::remove_dir_all(target) {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
     let target = parent.join(name);
     std::thread::spawn(move || {
         make_writable_tree(&target);
-        let _ = std::fs::remove_dir_all(&target);
+        if let Err(e) = std::fs::remove_dir_all(&target) {
+            eprintln!("Failed to delete {}: {e}", target.display());
+        }
     });
     Ok(())
 }
@@ -118,6 +159,9 @@ fn delete_trees_below(dir: &Path) -> std::io::Result<()> {
 /// Output trees may be read-only (`chmod -w` on artifacts); make directories writable first.
 fn make_writable_tree(p: &Path) {
     if let Ok(md) = std::fs::symlink_metadata(p) {
+        if zel_vfs::is_junction_or_symlink(p) {
+            return;
+        }
         #[cfg(unix)]
         if md.is_dir() {
             use std::os::unix::fs::PermissionsExt;
@@ -232,8 +276,7 @@ impl BlazeRuntime {
         let expunge =
             parsed.expunge || parsed.expunge_async || parsed.get_bool("expunge").unwrap_or(false);
         let r#async = parsed.get_bool("async").unwrap_or(false) || parsed.expunge_async;
-        // `canUseAsync`: asynchronous deletion is unavailable on Windows.
-        let async_ok = !cfg!(windows);
+        let async_ok = cfg!(any(unix, windows));
         let r#async = if r#async && !async_ok {
             let fallback = if expunge {
                 "--expunge"

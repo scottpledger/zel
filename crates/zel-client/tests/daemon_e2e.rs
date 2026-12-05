@@ -129,6 +129,12 @@ fn server_persists_across_commands_and_is_detached() {
     assert!(s(&o.stdout).contains("Build label:"));
     let pid = e.pid().expect("server.pid.txt written");
     assert!(alive(pid));
+    let server_info = zel_proto::command_server::ServerInfo::decode(
+        &fs::read(e.ob.join("server/server_info.rawproto")).unwrap(),
+    )
+    .unwrap();
+    let address: std::net::SocketAddr = server_info.address.parse().unwrap();
+    assert!(address.ip().is_loopback());
     for f in [
         "request_cookie",
         "response_cookie",
@@ -354,6 +360,97 @@ fn output_base_lock_noblock_for_lock_exits_9() {
         "{}",
         s(&o.stderr)
     );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_output_base_lock_serializes_clients() {
+    let e = Env::new("windows-lock");
+    let first = e.run(&[], &["version"]);
+    assert_eq!(first.status.code(), Some(0), "{}", s(&first.stderr));
+    let pid = e.pid().unwrap();
+    let mut errors = Vec::new();
+    let (lock, _) = zel_client::daemon_client::acquire_lock(
+        "output base",
+        &e.ob.join("lock"),
+        true,
+        false,
+        true,
+        &mut errors,
+    )
+    .unwrap();
+    let blocked = e.run(&["--noblock_for_lock"], &["version"]);
+    assert_eq!(blocked.status.code(), Some(9), "{}", s(&blocked.stderr));
+    let mut child = e.cmd(&[], &["version"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_millis(1200));
+    assert!(child.try_wait().unwrap().is_none(), "client did not wait");
+    drop(lock);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(e.pid(), Some(pid));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_async_expunge_deletes_after_server_exit_without_following_junctions() {
+    let e = Env::new("windows-async-expunge");
+    let first = e.run(&[], &["version"]);
+    assert_eq!(first.status.code(), Some(0), "{}", s(&first.stderr));
+    let pid = e.pid().unwrap();
+    let outside = e.root.join("outside with spaces");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    zel_vfs::create_directory_junction_or_symlink(&outside, &e.ob.join("outside-link")).unwrap();
+    let tree = e.ob.join("execroot").join("read only");
+    fs::create_dir_all(&tree).unwrap();
+    let file = tree.join("artifact.txt");
+    fs::write(&file, "artifact").unwrap();
+    let mut permissions = fs::metadata(&file).unwrap().permissions();
+    permissions.set_readonly(true);
+    fs::set_permissions(&file, permissions).unwrap();
+
+    let clean = e.run(&[], &["clean", "--async"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", s(&clean.stderr));
+    assert!(s(&clean.stderr).contains("Output tree moved to "));
+    assert_eq!(e.pid(), Some(pid));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while fs::read_dir(&e.ob)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("execroot_tmp_")
+        })
+    {
+        assert!(
+            Instant::now() < deadline,
+            "async tree deletion did not finish"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    fs::create_dir_all(&tree).unwrap();
+    fs::write(&file, "artifact").unwrap();
+    let clean = e.run(&[], &["clean", "--expunge", "--async"]);
+    assert_eq!(clean.status.code(), Some(0), "{}", s(&clean.stderr));
+    assert!(s(&clean.stderr).contains("Output base moved to "));
+    assert!(wait_dead(pid, 10), "server did not stop");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let remaining: Vec<_> = fs::read_dir(&e.root)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with("ob_tmp_"))
+            .collect();
+        if remaining.is_empty() {
+            break;
+        }
+        assert!(Instant::now() < deadline, "async deletion did not finish");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
+    assert!(!e.ob.exists());
 }
 
 #[test]
