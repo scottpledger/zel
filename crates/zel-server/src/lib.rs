@@ -1012,6 +1012,7 @@ impl BlazeRuntime {
             env_inv_id.as_deref(),
             &self.client_env(),
         );
+        obs.set_skyframe_executor(self.skyframe.clone());
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),

@@ -15,6 +15,7 @@
 //! Native POSIX and Windows process, signal, rlimit, and OS inspection helpers
 //! shared by the client and the daemon (zero external crates).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
@@ -609,6 +610,159 @@ pub fn cpu_seconds() -> f64 {
         }
     }
     0.0
+}
+
+/// Cumulative host CPU ticks as `(total, idle)` on Linux.
+pub fn system_cpu_ticks() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/stat").ok()?;
+        let line = text.lines().find(|line| line.starts_with("cpu "))?;
+        let values: Vec<u64> = line
+            .split_whitespace()
+            .skip(1)
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if values.len() < 4 {
+            return None;
+        }
+        let total = values.iter().take(8).copied().sum();
+        let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+        Some((total, idle))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Current host memory use in bytes on Linux.
+pub fn system_memory_used_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let values: BTreeMap<&str, u64> = text
+            .lines()
+            .filter_map(|line| {
+                let (key, value) = line.split_once(':')?;
+                let kb = value.split_whitespace().next()?.parse().ok()?;
+                Some((key, kb))
+            })
+            .collect();
+        let total = values.get("MemTotal")?;
+        let available = values.get("MemAvailable")?;
+        Some(total.saturating_sub(*available).saturating_mul(1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Cumulative received/transmitted bytes over non-loopback interfaces on Linux.
+pub fn system_network_bytes() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string("/proc/net/dev").ok()?;
+        let mut rx = 0u64;
+        let mut tx = 0u64;
+        let mut found = false;
+        for line in text.lines().skip(2) {
+            let (iface, values) = line.split_once(':')?;
+            if iface.trim() == "lo" {
+                continue;
+            }
+            let values: Vec<u64> = values
+                .split_whitespace()
+                .filter_map(|v| v.parse().ok())
+                .collect();
+            if values.len() < 9 {
+                continue;
+            }
+            rx = rx.saturating_add(values[0]);
+            tx = tx.saturating_add(values[8]);
+            found = true;
+        }
+        found.then_some((rx, tx))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Current resident set size in bytes for a process on Linux.
+pub fn process_resident_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+        let kb = text.lines().find_map(|line| {
+            let rest = line.strip_prefix("VmRSS:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })?;
+        Some(kb.saturating_mul(1024))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Current aggregate resident size of live persistent workers on supported platforms.
+pub fn worker_resident_bytes() -> Option<u64> {
+    let pids = zel_sandbox::worker::live_worker_pids();
+    if pids.is_empty() {
+        return Some(0);
+    }
+    let (total, count) =
+        pids.into_iter().fold(
+            (0u64, 0usize),
+            |(sum, count), pid| match process_resident_bytes(pid) {
+                Some(bytes) => (sum.saturating_add(bytes), count + 1),
+                None => (sum, count),
+            },
+        );
+    (count > 0).then_some(total)
+}
+
+/// CPU, memory and I/O `some avg10` pressure values on Linux.
+pub fn pressure_stall_percentages() -> Option<BTreeMap<String, f64>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut values = BTreeMap::new();
+        for resource in ["cpu", "memory", "io"] {
+            let text = std::fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+            for metric in ["some", "full"] {
+                if resource == "cpu" && metric == "full" {
+                    continue;
+                }
+                let Some(line) = text
+                    .lines()
+                    .find(|line| line.starts_with(&format!("{metric} ")))
+                else {
+                    continue;
+                };
+                let Some(avg10) = line.split_whitespace().find_map(|item| {
+                    let value = item.strip_prefix("avg10=")?;
+                    value.parse::<f64>().ok()
+                }) else {
+                    continue;
+                };
+                let key = if resource == "cpu" {
+                    "cpu".to_string()
+                } else {
+                    format!("{resource}-{metric}")
+                };
+                values.insert(key, avg10);
+            }
+        }
+        Some(values)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 /// Lifts soft `RLIMIT_NOFILE` and `RLIMIT_NPROC` up to their hard limits (`UnlimitResources` in

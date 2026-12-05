@@ -577,6 +577,24 @@ impl InMemoryMemoizingEvaluator {
             .collect()
     }
 
+    /// Returns total and completed node counts by SkyFunction in one graph traversal.
+    pub fn function_counts(
+        &self,
+        names: &[SkyFunctionName],
+    ) -> HashMap<SkyFunctionName, (usize, usize)> {
+        let core = self.core.lock().unwrap();
+        let mut counts: HashMap<_, _> = names.iter().map(|name| (*name, (0, 0))).collect();
+        for (key, node) in &core.graph.nodes {
+            if let Some((total, done)) = counts.get_mut(&key.function_name()) {
+                *total += 1;
+                if node.is_done() {
+                    *done += 1;
+                }
+            }
+        }
+        counts
+    }
+
     /// Direct dependencies recorded for `key` (flattened, request order).
     pub fn direct_deps(&self, key: &SkyKey) -> Vec<SkyKey> {
         self.core

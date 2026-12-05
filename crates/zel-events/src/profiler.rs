@@ -270,6 +270,7 @@ pub const CRITICAL_PATH_THREAD_ID: u64 = 0;
 #[derive(Debug, Clone)]
 pub struct ProfilerOptions {
     pub profiled_tasks: HashSet<ProfilerTask>,
+    pub collect_task_histograms: bool,
     pub compress: bool,
     pub slim: SlimProfile,
     pub include_primary_output: bool,
@@ -303,6 +304,7 @@ impl ProfilerOptions {
     pub fn new(build_id: &str, output_base: &str) -> Self {
         Self {
             profiled_tasks: Self::default_tasks(&[], false),
+            collect_task_histograms: true,
             compress: true,
             slim: SlimProfile::ALWAYS,
             include_primary_output: false,
@@ -418,11 +420,54 @@ enum Rec {
     },
 }
 
+/// Aggregated duration histogram for one profiler task, with durations measured in milliseconds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TaskHistogram {
+    pub task: ProfilerTask,
+    pub buckets: Vec<u64>,
+    pub count: u64,
+    pub sum_ms: u64,
+    pub sum_squared_ms: u64,
+    pub max_ms: u64,
+}
+
+impl TaskHistogram {
+    fn new(task: ProfilerTask) -> Self {
+        Self {
+            task,
+            buckets: vec![0; 20],
+            count: 0,
+            sum_ms: 0,
+            sum_squared_ms: 0,
+            max_ms: 0,
+        }
+    }
+
+    fn add(&mut self, duration_ns: i64) {
+        let duration_ms = duration_ns.max(0) as u64 / 1_000_000;
+        let bucket = if duration_ms == 0 {
+            0
+        } else {
+            (u64::BITS - duration_ms.leading_zeros()) as usize
+        }
+        .min(self.buckets.len() - 1);
+        self.buckets[bucket] += 1;
+        self.count += 1;
+        self.sum_ms = self.sum_ms.saturating_add(duration_ms);
+        self.sum_squared_ms = self
+            .sum_squared_ms
+            .saturating_add(duration_ms.saturating_mul(duration_ms));
+        self.max_ms = self.max_ms.max(duration_ms);
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     recs: Vec<Rec>,
     threads: HashMap<std::thread::ThreadId, u64>,
     next_tid: u64,
+    stopped: bool,
+    histograms: HashMap<ProfilerTask, TaskHistogram>,
 }
 
 /// A recording profiler. Cheap to call from many threads.
@@ -500,6 +545,14 @@ impl Profiler {
         &self.opts
     }
 
+    /// Returns per-task duration histograms accumulated from logged tasks.
+    pub fn task_histograms(&self) -> Vec<TaskHistogram> {
+        let inner = self.inner.lock().unwrap();
+        let mut histograms: Vec<_> = inner.histograms.values().cloned().collect();
+        histograms.sort_by_key(|h| h.task.enum_name());
+        histograms
+    }
+
     pub fn is_profiling(&self, t: ProfilerTask) -> bool {
         self.opts.profiled_tasks.contains(&t)
     }
@@ -558,6 +611,14 @@ impl Profiler {
         desc: &str,
         action: Option<ActionData>,
     ) {
+        let mut inner = self.inner.lock().unwrap();
+        if self.opts.collect_task_histograms {
+            inner
+                .histograms
+                .entry(task)
+                .or_insert_with(|| TaskHistogram::new(task))
+                .add(dur_ns);
+        }
         if !self.is_profiling(task) {
             return;
         }
@@ -567,7 +628,6 @@ impl Profiler {
                 return;
             }
         }
-        let mut inner = self.inner.lock().unwrap();
         let tid = self.tid(&mut inner);
         inner.recs.push(Rec::Task {
             tid,
@@ -587,6 +647,33 @@ impl Profiler {
     /// Records an instantaneous event (`logEvent`).
     pub fn log_event(&self, task: ProfilerTask, desc: &str) {
         self.push_task(task, self.now_ns(), 0, desc, None);
+    }
+
+    /// Marks the end of the profile once before it is written.
+    pub fn stop(&self) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.stopped {
+            return;
+        }
+        inner.stopped = true;
+        if self.opts.collect_task_histograms {
+            inner
+                .histograms
+                .entry(ProfilerTask::INFO)
+                .or_insert_with(|| TaskHistogram::new(ProfilerTask::INFO))
+                .add(0);
+        }
+        if self.is_profiling(ProfilerTask::INFO) {
+            let tid = self.tid(&mut inner);
+            inner.recs.push(Rec::Task {
+                tid,
+                start_ns: self.now_ns(),
+                dur_ns: 0,
+                task: ProfilerTask::INFO,
+                desc: "Finishing".to_string(),
+                action: None,
+            });
+        }
     }
 
     /// Starts a scoped task that is recorded when the guard drops (`Profiler.profile`).
@@ -701,25 +788,64 @@ impl Profiler {
     }
 
     /// `action count` counter lane from `(start_ns, end_ns)` pairs using fractional bucket overlap.
-    pub fn add_action_count_series(&self, actions: &[(i64, i64)], bucket_ns: i64) {
-        if actions.is_empty() || bucket_ns <= 0 {
+    pub fn add_action_count_series(
+        &self,
+        actions: &[(i64, i64)],
+        local_actions: &[(i64, i64)],
+        local_cache_hits: &[(i64, i64)],
+        bucket_ns: i64,
+    ) {
+        if bucket_ns <= 0 {
             return;
         }
-        let mut ts = TimeSeries::new(0, bucket_ns);
-        for &(s, e) in actions {
-            ts.add_range(s, e, 1.0);
+        if !actions.is_empty() {
+            let mut ts = TimeSeries::new(0, bucket_ns);
+            for &(s, e) in actions {
+                ts.add_range(s, e, 1.0);
+            }
+            let values = ts.into_values();
+            if !values.is_empty() {
+                self.add_counter_series(
+                    "action count",
+                    None,
+                    0,
+                    bucket_ns,
+                    &[("action".to_string(), values)],
+                );
+            }
         }
-        let v = ts.into_values();
-        if v.is_empty() {
-            return;
+        if !local_actions.is_empty() {
+            let mut local_ts = TimeSeries::new(0, bucket_ns);
+            for &(s, e) in local_actions {
+                local_ts.add_range(s, e, 1.0);
+            }
+            let values = local_ts.into_values();
+            if !values.is_empty() {
+                self.add_counter_series(
+                    "action count (local)",
+                    Some("detailed_memory_dump"),
+                    0,
+                    bucket_ns,
+                    &[("local action".to_string(), values)],
+                );
+            }
         }
-        self.add_counter_series(
-            "action count",
-            None,
-            0,
-            bucket_ns,
-            &[("action".to_string(), v)],
-        );
+        if !local_cache_hits.is_empty() {
+            let mut cache_ts = TimeSeries::new(0, bucket_ns);
+            for &(s, e) in local_cache_hits {
+                cache_ts.add_range(s, e, 1.0);
+            }
+            let values = cache_ts.into_values();
+            if !values.is_empty() {
+                self.add_counter_series(
+                    "action cache count",
+                    None,
+                    0,
+                    bucket_ns,
+                    &[("local action cache".to_string(), values)],
+                );
+            }
+        }
     }
 
     /// Legacy API: records a pre-timed coarse event (`category` is looked up as a task
@@ -758,7 +884,7 @@ impl Profiler {
         else {
             return String::new();
         };
-        let ph = if *dur_ns == 0 { "i" } else { "X" };
+        let ph = if *dur_ns <= 0 { "i" } else { "X" };
         let mut s = String::from("{");
         s.push_str(&format!("\"cat\":{},", json::escape(task.description())));
         s.push_str(&format!(
@@ -766,7 +892,7 @@ impl Profiler {
             json::escape(desc),
             start_ns / 1000
         ));
-        if *dur_ns != 0 {
+        if *dur_ns > 0 {
             s.push_str(&format!(",\"dur\":{}", dur_ns / 1000));
         }
         s.push_str(",\"pid\":1");
@@ -1581,6 +1707,38 @@ mod tests {
     }
 
     #[test]
+    fn stop_records_finishing_once_and_negative_duration_is_instant() {
+        let p = Profiler::with_options(opts(SlimProfile::DISABLED));
+        p.log_simple_task(1_000, -1_000, ProfilerTask::INFO, "negative");
+        p.stop();
+        p.stop();
+        let j = p.to_json();
+        assert!(
+            j.contains("\"name\":\"negative\",\"ph\":\"i\",\"ts\":1,\"pid\":1"),
+            "{j}"
+        );
+        assert!(
+            j.contains("\"cat\":\"general information\",\"name\":\"Finishing\",\"ph\":\"i\""),
+            "{j}"
+        );
+        assert_eq!(j.matches("\"name\":\"Finishing\"").count(), 1);
+    }
+
+    #[test]
+    fn task_histograms_include_filtered_task_durations() {
+        let p = Profiler::with_options(opts(SlimProfile::DISABLED));
+        p.log_simple_task(0, 1_000, ProfilerTask::ACTION_CHECK, "filtered");
+        let histogram = p
+            .task_histograms()
+            .into_iter()
+            .find(|histogram| histogram.task == ProfilerTask::ACTION_CHECK)
+            .unwrap();
+        assert_eq!(histogram.count, 1);
+        assert_eq!(histogram.buckets[0], 1);
+        assert_eq!(histogram.sum_ms, 0);
+    }
+
+    #[test]
     fn include_flags_add_fields() {
         let mut o = opts(SlimProfile::DISABLED);
         o.include_primary_output = true;
@@ -1648,6 +1806,38 @@ mod tests {
             j.contains("\"ts\":2000000,\"args\":{\"action\":0.0}}"),
             "{j}"
         );
+    }
+
+    #[test]
+    fn action_count_series_uses_bazel_counter_names() {
+        let p = Profiler::with_options(opts(SlimProfile::DISABLED));
+        p.add_action_count_series(
+            &[(0, 1_000_000_000)],
+            &[(0, 500_000_000)],
+            &[(0, 500_000_000)],
+            1_000_000_000,
+        );
+        let parsed = json::parse(p.to_json().as_bytes()).unwrap();
+        let events = parsed.get("traceEvents").unwrap().as_array().unwrap();
+        let counter = events
+            .iter()
+            .find(|e| e.get("name").and_then(Json::as_str) == Some("action count"))
+            .unwrap();
+        let args = counter.get("args").unwrap();
+        assert!(args.get("action").is_some());
+        assert!(events.iter().any(|e| {
+            e.get("name").and_then(Json::as_str) == Some("action cache count")
+                && e.get("args")
+                    .and_then(|args| args.get("local action cache"))
+                    .is_some()
+        }));
+        assert!(events.iter().any(|e| {
+            e.get("name").and_then(Json::as_str) == Some("action count (local)")
+                && e.get("cname").and_then(Json::as_str) == Some("detailed_memory_dump")
+                && e.get("args")
+                    .and_then(|args| args.get("local action"))
+                    .is_some()
+        }));
     }
 
     #[test]
