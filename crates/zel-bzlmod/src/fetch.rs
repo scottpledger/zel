@@ -1107,11 +1107,13 @@ impl Rt {
         let r = {
             let _ctx_guard = ActiveCtxGuard { rt: self, idx };
             let _phase = crate::rt::EvalPhaseGuard::enter(crate::rt::EvalPhase::RepoRuleImpl);
-            c.call_value(
+            let result = c.call_value(
                 def.implementation.clone(),
                 vec![Value::Host("repository_ctx".into(), idx.to_string())],
                 BTreeMap::new(),
-            )
+            );
+            let downloads = crate::ctx::finish_pending_downloads(self, idx);
+            result.and_then(|value| downloads.map(|()| value))
         };
         if let Err(e) = r.clone() {
             let prefix = {
@@ -1167,10 +1169,11 @@ impl Rt {
             ));
         }
         let rep = match &r {
-            Ok(Value::Struct(sv)) => sv
-                .fields
-                .get("reproducible")
-                .is_some_and(|v| matches!(v, Value::Bool(true))),
+            Ok(Value::Host(kind, id)) if kind == "repo_metadata" => id
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.state.lock().unwrap().repo_metadata.get(i).cloned())
+                .is_some_and(|(reproducible, _)| reproducible),
             _ => false,
         };
         if let Ok(ret) = &r {
@@ -1704,6 +1707,7 @@ impl Rt {
                     .map(|(k, v)| (k.as_str(), list_value(v.clone())))
                     .collect(),
             );
+            tags_struct.freeze();
             modules.push(crate::rt::opaque_struct_value(
                 vec![
                     ("name", str_value(&m.name)),
@@ -1972,6 +1976,8 @@ impl Rt {
                     BTreeMap::new(),
                 )
             };
+            let downloads = crate::ctx::finish_pending_downloads(self, idx);
+            let r = r.and_then(|value| downloads.map(|()| value));
             (r, collector_guard.finish())
         };
         // `shouldDeleteWorkingDirectoryOnClose`: the extension's working directory is ephemeral.
@@ -2541,10 +2547,13 @@ impl Rt {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            Value::Struct(sv)
-                if sv.fields.contains_key("attrs_for_reproducibility") && !reproducible =>
-            {
-                match sv.fields.get("attrs_for_reproducibility") {
+            Value::Host(kind, id) if kind == "repo_metadata" && !reproducible => {
+                let attrs = id
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.state.lock().unwrap().repo_metadata.get(i).cloned())
+                    .map(|(_, attrs)| attrs);
+                match attrs {
                     Some(Value::Dict(d)) => d
                         .lock()
                         .unwrap()

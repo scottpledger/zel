@@ -659,6 +659,7 @@ impl BzlmodConfig {
             nofetch: self.nofetch,
             verbose: false,
             experimental_repository_ctx_execute_wasm: self.experimental_repository_ctx_execute_wasm,
+            isolated_extension_usages: self.isolated_extension_usages,
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis: self
                 .incompatible_enable_deprecated_label_apis,
