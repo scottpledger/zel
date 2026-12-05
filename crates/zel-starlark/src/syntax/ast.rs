@@ -326,6 +326,7 @@ pub enum AssignTarget {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParamDef {
     pub name: String,
+    pub type_annotation: Option<Expr>,
     pub default: Option<Expr>,
     pub is_args: bool,
     pub is_kwargs: bool,
@@ -405,6 +406,7 @@ impl PartialEq for ClosureEnv {
 pub struct UserFunctionDef {
     pub name: String,
     pub params: Vec<ParamDef>,
+    pub return_type: Option<Expr>,
     pub body: Vec<Stmt>,
     pub location: Location,
     /// Module in which this function was defined (`None` for synthetic functions).
