@@ -788,7 +788,7 @@ pub fn check_strict_java_deps(
     if !missing_labels.is_empty() {
         if let Some(target) = target_label {
             messages.push(format!(
-                " ** Please add the following dependencies:\n  {fix_deps_tool} {} {target}",
+                " ** Please add the following dependencies:\n ** You can use the following buildozer command:\n  buildozer 'add deps {}' {target}",
                 missing_labels.join(" ")
             ));
         }
@@ -2454,17 +2454,37 @@ mod tests {
         let err = check_strict_java_deps(
             StrictDepsMode::Error,
             Some("//app:main"),
-            "add_dep",
+            "custom_tool",
             &[],
-            &[(indirect_jar, DependencyKind::Explicit)],
+            &[(indirect_jar.clone(), DependencyKind::Explicit)],
         )
         .unwrap_err();
         assert!(err.iter().any(|m| m.contains("//dep:indirect")), "{err:?}");
         assert!(
             err.iter()
-                .any(|m| m.contains("add_dep //dep:indirect //app:main")),
+                .any(|m| m.contains("buildozer 'add deps //dep:indirect' //app:main")),
             "{err:?}"
         );
+        let warning = check_strict_java_deps(
+            StrictDepsMode::Warn,
+            Some("//app:main"),
+            "custom_tool",
+            &[],
+            &[(indirect_jar.clone(), DependencyKind::Explicit)],
+        )
+        .unwrap();
+        assert!(warning
+            .iter()
+            .any(|m| m.contains("buildozer 'add deps //dep:indirect' //app:main")));
+        assert!(check_strict_java_deps(
+            StrictDepsMode::Off,
+            Some("//app:main"),
+            "custom_tool",
+            &[],
+            &[(indirect_jar, DependencyKind::Explicit)],
+        )
+        .unwrap()
+        .is_empty());
 
         let _ = std::fs::remove_dir_all(&d);
     }
@@ -2769,7 +2789,9 @@ mod tests {
         assert!(!bad_res.is_ok(), "expected strict deps failure");
         assert!(
             bad_res.output.contains("[error] [strict]")
-                && bad_res.output.contains("add_dep //ind:base //app:bad"),
+                && bad_res
+                    .output
+                    .contains("buildozer 'add deps //ind:base' //app:bad"),
             "{}",
             bad_res.output
         );
@@ -2814,7 +2836,10 @@ mod tests {
         let warn_res = run_bazel_java_builder("javac", &warn_req).unwrap();
         assert!(warn_res.is_ok(), "{}", warn_res.output);
         assert!(
-            warn_res.output.contains("[warning] [strict]"),
+            warn_res.output.contains("[warning] [strict]")
+                && warn_res
+                    .output
+                    .contains("buildozer 'add deps //ind:base' //app:bad"),
             "{}",
             warn_res.output
         );
