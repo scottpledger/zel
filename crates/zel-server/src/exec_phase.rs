@@ -170,6 +170,16 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
         parsed,
         digest_function: uses_remote.then(|| server_digest_function().name().replace('-', "")),
     })?;
+    if let Some(mode) = opt_last(parsed, "experimental_remote_analysis_cache_mode") {
+        if !matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "off" | "dump_upload_manifest_only"
+        ) {
+            return Err(format!(
+                "--experimental_remote_analysis_cache_mode={mode} is not supported yet; only off and dump_upload_manifest_only are available"
+            ));
+        }
+    }
 
     let mut av = StrategyAvailability::detect();
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
@@ -5163,5 +5173,34 @@ mod remote_setup_error_tests {
 
         clear_disk_cache_gc_config(&ob_str);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod remote_analysis_cache_mode_tests {
+    use super::exec_config;
+    use zel_options::ParsedCommandOptions;
+
+    #[test]
+    fn unsupported_remote_analysis_cache_modes_fail_explicitly() {
+        for mode in ["upload", "download"] {
+            let parsed = ParsedCommandOptions::parse_for_command(
+                "build",
+                &[format!("--experimental_remote_analysis_cache_mode={mode}")],
+            )
+            .unwrap();
+            let error = match exec_config(&parsed) {
+                Ok(_) => panic!("mode {mode} should be rejected"),
+                Err(error) => error,
+            };
+            assert!(error.contains("is not supported yet"), "{error}");
+        }
+
+        let dump = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=dump_upload_manifest_only".into()],
+        )
+        .unwrap();
+        assert!(exec_config(&dump).is_ok());
     }
 }
