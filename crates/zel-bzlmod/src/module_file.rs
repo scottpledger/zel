@@ -1275,10 +1275,8 @@ fn dispatch_inner(
                     return tb_err(&loc, fname, format!("invalid version argument '{c}': valid argument must 1) start with (<,<=,>,>=,-); 2) contain a version number in form of X.X.X where X is a number"));
                 }
             }
-            if !version.is_empty() {
-                s.version = Version::parse(&version)
-                    .map_err(|_| tb(&loc, fname, "Invalid version in module()"))?;
-            }
+            s.version = Version::parse(&version)
+                .map_err(|_| tb(&loc, fname, "Invalid version in module()"))?;
             s.name = mname;
             s.compatibility_level = compat_level;
             s.repo_name = Some(rn);
@@ -1316,13 +1314,6 @@ fn dispatch_inner(
             if let Some(ref r) = repo_name {
                 add_repo_name_usage(&mut s, r, "by a bazel_dep", &loc)
                     .map_err(|e| tb(&loc, fname, e.0))?;
-            }
-            if dname == s.name {
-                return tb_err(
-                    &loc,
-                    fname,
-                    format!("module '{dname}' cannot depend on itself"),
-                );
             }
             if !(s.ignore_dev_deps && dev) {
                 match &repo_name {
@@ -1594,10 +1585,11 @@ fn dispatch_inner(
                 Some((p, t)) => (p, t),
                 None => stripped.rsplit_once('/').unwrap_or(("", stripped)),
             };
-            if !target.ends_with(".MODULE.bazel") {
+            let basename = target.rsplit('/').next().unwrap_or(target);
+            if !basename.ends_with(".MODULE.bazel") {
                 return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the file to be included must have a name ending in '.MODULE.bazel'")));
             }
-            if target.starts_with('.') {
+            if basename.starts_with('.') {
                 return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the name of the file to be included must not start with '.'")));
             }
             if s.include_stack.contains(&label) {
@@ -1971,6 +1963,9 @@ fn add_override(
     module_name: String,
     o: ModuleOverride,
 ) -> Result<Value, StarlarkError> {
+    if !s.opts_key.is_root() {
+        return Ok(Value::None);
+    }
     if s.overrides.iter().any(|(n, _)| *n == module_name) {
         return err(format!("multiple overrides for dep {module_name} found"));
     }
@@ -2133,6 +2128,59 @@ local_path_override(module_name = "devonly", path = "../x")
         assert!(e.contains("The repo name 'y' cannot be defined"), "{e}");
         let e = eval_module_file("bazel_dep(name='Bad')", opts(true)).unwrap_err();
         assert!(e.contains("invalid module name 'Bad'"), "{e}");
+    }
+
+    #[test]
+    fn module_version_self_dep_and_ignored_overrides() {
+        for directive in ["module(name='foo')", "module(name='foo', version='')"] {
+            let result = eval_module_file(directive, opts(false)).unwrap();
+            assert!(result.module.version.is_empty());
+        }
+        let result = eval_module_file(
+            "module(name='foo')\nbazel_dep(name='foo', version='1', repo_name='other')",
+            opts(true),
+        )
+        .unwrap();
+        assert_eq!(result.module.deps[0].0, "other");
+        let result = eval_module_file(
+            "module(name='foo')\nlocal_path_override(module_name='x', path='a')\nlocal_path_override(module_name='x', path='b')",
+            opts(false),
+        )
+        .unwrap();
+        assert!(result.overrides.is_empty());
+    }
+
+    #[test]
+    fn overrides_depend_on_root_not_ignore_dev_deps() {
+        let single = "module(name='foo')\nlocal_path_override(module_name='x', path='a')";
+        let duplicate = format!("{single}\nlocal_path_override(module_name='x', path='b')");
+
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        assert_eq!(eval_module_file(single, root).unwrap().overrides.len(), 1);
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        let error = eval_module_file(&duplicate, root).unwrap_err();
+        assert!(error.contains("multiple overrides for dep x"), "{error}");
+
+        let mut non_root = opts(false);
+        non_root.ignore_dev_deps = false;
+        assert!(eval_module_file(&duplicate, non_root)
+            .unwrap()
+            .overrides
+            .is_empty());
+    }
+
+    #[test]
+    fn include_rejects_hidden_basename() {
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|_| Ok(String::new())));
+        let error = eval_module_file("include('//:dir/.hidden.MODULE.bazel')", o).unwrap_err();
+        assert!(error.contains("must not start with '.'"), "{error}");
+
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|_| Ok(String::new())));
+        eval_module_file("include('//:.dir/valid.MODULE.bazel')", o).unwrap();
     }
 
     #[test]
