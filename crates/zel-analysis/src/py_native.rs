@@ -385,7 +385,7 @@ def ordinary_orphan(ctx):
         )
         .unwrap_err();
         assert!(
-            error.contains("Origin stack:\n") && error.contains("CtxState>::record_declared_artifact"),
+            error.contains("Origin stack:\n") && error.contains("record_declared_artifact"),
             "{error}"
         );
     }

@@ -337,14 +337,18 @@ pub fn resolve_package_targets(pkg: &Package, policy: &FilteringPolicy) -> Vec<T
         .collect()
 }
 
+type PackagePieceKey = (PackageIdentifier, String);
+type PackagePieceResult = Result<Arc<Package>, PackageLoadError>;
+type PackagePieceCache = HashMap<PackagePieceKey, PackagePieceResult>;
+
 /// Resolves target patterns against a [`PackageLoader`], caching loaded packages for the lifetime
 /// of the resolver (one command invocation).
 pub struct PatternResolver {
     loader: Arc<PackageLoader>,
     cache: Mutex<HashMap<PackageIdentifier, Result<Arc<Package>, PackageLoadError>>>,
-    pieces: Mutex<HashMap<(PackageIdentifier, String), Result<Arc<Package>, PackageLoadError>>>,
+    pieces: Mutex<PackagePieceCache>,
     reported: Mutex<HashSet<PackageIdentifier>>,
-    reported_pieces: Mutex<HashSet<(PackageIdentifier, String)>>,
+    reported_pieces: Mutex<HashSet<PackagePieceKey>>,
     reported_load_errors: Mutex<Vec<PackageEvent>>,
     /// Client working directory relative to the workspace root.
     pub relative_dir: PathFragment,

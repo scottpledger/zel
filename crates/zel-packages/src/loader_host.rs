@@ -4642,19 +4642,17 @@ impl PackageLoader {
                     ));
                 }
             }
-            if s.macro_stack.is_empty() {
-                if s.lazy_target.is_none() {
-                    for (k, v) in &values {
-                        if k == "visibility"
-                            || k == "compatible_with"
-                            || k == "restricted_to"
-                            || k == "package_metadata"
-                        {
-                            continue;
-                        }
-                        for l in v.labels() {
-                            s.top_level_macro_labels.push((l, loc.clone()));
-                        }
+            if s.macro_stack.is_empty() && s.lazy_target.is_none() {
+                for (k, v) in &values {
+                    if k == "visibility"
+                        || k == "compatible_with"
+                        || k == "restricted_to"
+                        || k == "package_metadata"
+                    {
+                        continue;
+                    }
+                    for l in v.labels() {
+                        s.top_level_macro_labels.push((l, loc.clone()));
                     }
                 }
             }

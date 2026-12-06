@@ -92,6 +92,7 @@ jobs:
         run: |
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
+          chmod -R u+w /tmp/zel-ci-selfhost
           rm -rf /tmp/zel-ci-selfhost
 
       - name: Run Cargo workspace unit & integration tests
