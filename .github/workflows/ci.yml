@@ -76,16 +76,6 @@ jobs:
         with:
           key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || '' }}
 
-      - name: Run Cargo workspace unit & integration tests
-        run: cargo test --workspace --locked
-
-      - name: Report Ubuntu disk usage after tests
-        if: always() && runner.os == 'Linux'
-        shell: bash
-        run: |
-          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-          if [ -d target ]; then du -sh target; fi
-
       - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
         if: runner.os != 'Windows'
         run: ./scripts/zel_compat_test.sh
@@ -102,6 +92,18 @@ jobs:
         run: |
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
           ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
+          chmod -R u+w /tmp/zel-ci-selfhost
+          rm -rf /tmp/zel-ci-selfhost
+
+      - name: Run Cargo workspace unit & integration tests
+        run: cargo test --workspace --locked
+
+      - name: Report Ubuntu disk usage after tests
+        if: always() && runner.os == 'Linux'
+        shell: bash
+        run: |
+          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          if [ -d target ]; then du -sh target; fi
 
       - name: Verify zel CLI smoke tests (Windows)
         if: runner.os == 'Windows'

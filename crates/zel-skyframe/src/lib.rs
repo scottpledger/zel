@@ -59,6 +59,7 @@ impl SkyFunctionName {
     pub const BZL_LOAD: Self = Self("BZL_LOAD");
     pub const PACKAGE: Self = Self("PACKAGE");
     pub const PACKAGE_LOAD: Self = Self("PACKAGE_LOAD");
+    pub const PACKAGE_PIECE: Self = Self("PACKAGE_PIECE");
     pub const PACKAGE_ERROR: Self = Self("PACKAGE_ERROR");
     pub const PACKAGE_ERROR_MESSAGE: Self = Self("PACKAGE_ERROR_MESSAGE");
     pub const CONFIGURED_TARGET: Self = Self("CONFIGURED_TARGET");
@@ -94,6 +95,8 @@ pub enum SkyKey {
     /// Loads a package through the server's `PackageLoader`, yielding the loader's exact
     /// `Result<Package, PackageLoadError>` (see [`PackageLoadValue`]).
     PackageLoad(PackageIdentifier),
+    /// Loads one target-scoped symbolic macro piece through the server's `PackageLoader`.
+    PackagePiece(PackageIdentifier, String),
     PackageError(PackageIdentifier),
     PackageErrorMessage(PackageIdentifier),
     ConfiguredTarget {
@@ -122,6 +125,7 @@ impl SkyKey {
             Self::ContainingPackageLookup(_) => SkyFunctionName::CONTAINING_PACKAGE_LOOKUP,
             Self::Package(_) => SkyFunctionName::PACKAGE,
             Self::PackageLoad(_) => SkyFunctionName::PACKAGE_LOAD,
+            Self::PackagePiece(_, _) => SkyFunctionName::PACKAGE_PIECE,
             Self::PackageError(_) => SkyFunctionName::PACKAGE_ERROR,
             Self::PackageErrorMessage(_) => SkyFunctionName::PACKAGE_ERROR_MESSAGE,
             Self::ConfiguredTarget { .. } => SkyFunctionName::CONFIGURED_TARGET,
@@ -145,6 +149,7 @@ impl SkyKey {
             | Self::PackageLoad(pkg)
             | Self::PackageError(pkg)
             | Self::PackageErrorMessage(pkg) => pkg.to_string(),
+            Self::PackagePiece(pkg, target) => format!("{pkg}:{target}"),
             Self::ConfiguredTarget { label, config_hash } => format!("{label}@{config_hash}"),
             Self::Precomputed(name) => name.clone(),
             Self::RepositoryDirectory(repo) => format!("@@{}", repo.name()),
@@ -169,6 +174,7 @@ impl fmt::Display for SkyKey {
             }
             Self::Package(pkg) => write!(f, "PACKAGE:[{pkg}]"),
             Self::PackageLoad(pkg) => write!(f, "PACKAGE_LOAD:[{pkg}]"),
+            Self::PackagePiece(pkg, target) => write!(f, "PACKAGE_PIECE:[{pkg}:{target}]"),
             Self::PackageError(pkg) => write!(f, "PACKAGE_ERROR:[{pkg}]"),
             Self::PackageErrorMessage(pkg) => write!(f, "PACKAGE_ERROR_MESSAGE:[{pkg}]"),
             Self::ConfiguredTarget { label, config_hash } => {
@@ -1508,6 +1514,70 @@ impl SkyFunction for PackageLoadFunction {
             PackageLoadValue(loader.load_package_uncached(pkg_id))
         });
         Ok(out.map(|v| Arc::new(v) as Arc<dyn SkyValue>))
+    }
+}
+
+/// Value of a `PACKAGE_PIECE` node: the result of one target-scoped package evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackagePieceValue(pub Result<Package, zel_packages::PackageLoadError>);
+
+impl SkyValue for PackagePieceValue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn eq_value(&self, other: &dyn SkyValue) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+}
+
+/// Evaluates and records the file dependencies of one lazy macro package piece.
+pub struct PackagePieceFunction {
+    pub ctx: Arc<PackageLoadContext>,
+    pending: std::sync::Mutex<std::collections::HashMap<SkyKey, Discovered<PackagePieceValue>>>,
+}
+
+impl PackagePieceFunction {
+    pub fn new(ctx: Arc<PackageLoadContext>) -> Self {
+        Self {
+            ctx,
+            pending: Default::default(),
+        }
+    }
+}
+
+impl SkyFunction for PackagePieceFunction {
+    fn compute(
+        &self,
+        key: &SkyKey,
+        env: &mut Environment<'_>,
+    ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError> {
+        let SkyKey::PackagePiece(pkg_id, target_name) = key else {
+            return Err(SkyFunctionError::persistent("Expected PackagePiece SkyKey"));
+        };
+        if env
+            .get_value(&SkyKey::Precomputed(LOADING_OPTIONS_KEY.to_string()))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let loader = self
+            .ctx
+            .loader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .ok_or_else(|| {
+                SkyFunctionError::persistent("no PackageLoader installed for PACKAGE_PIECE")
+            })?;
+        let out = load_with_recording(&self.pending, key, env, || {
+            self.ctx
+                .loads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            PackagePieceValue(loader.load_package_piece_uncached(pkg_id, target_name))
+        });
+        Ok(out.map(|value| Arc::new(value) as Arc<dyn SkyValue>))
     }
 }
 

@@ -75,6 +75,8 @@ pub struct AnalysisConfig {
     pub sibling_repository_layout: bool,
     /// Main repository name used for runfiles location expansion.
     pub workspace_name: String,
+    /// Packages selected by `--experimental_lazy_macro_expansion_packages`.
+    pub lazy_macro_expansion_packages: Vec<String>,
     expansion_cache: Arc<Mutex<ExpansionCache>>,
 }
 
@@ -320,6 +322,7 @@ impl AnalysisConfig {
             shell_executable,
             sibling_repository_layout,
             workspace_name,
+            lazy_macro_expansion_packages,
             // Derived memoization cache invalidated via `state_generation` whenever inputs change.
             expansion_cache: _,
         } = self;
@@ -339,6 +342,7 @@ impl AnalysisConfig {
             shell_executable: o_shell_executable,
             sibling_repository_layout: o_sibling_repository_layout,
             workspace_name: o_workspace_name,
+            lazy_macro_expansion_packages: o_lazy_macro_expansion_packages,
             expansion_cache: _,
         } = other;
         let expander_matches = match (expander, o_expander) {
@@ -365,6 +369,7 @@ impl AnalysisConfig {
             && shell_executable == o_shell_executable
             && sibling_repository_layout == o_sibling_repository_layout
             && workspace_name == o_workspace_name
+            && lazy_macro_expansion_packages == o_lazy_macro_expansion_packages
     }
 }
 
@@ -374,6 +379,7 @@ pub struct TargetResolver {
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
     project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
     project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
+    package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
@@ -402,6 +408,9 @@ pub struct TargetResolver {
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
     edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    /// Direct dependency edges with their attribute names for environment refinement.
+    #[allow(clippy::type_complexity)]
+    constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -679,6 +688,7 @@ impl TargetResolver {
             packages: Mutex::new(HashMap::new()),
             project_inputs: Mutex::new(HashMap::new()),
             project_directories: Mutex::new(HashMap::new()),
+            package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
@@ -692,6 +702,7 @@ impl TargetResolver {
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
+            constraint_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             me: me.clone(),
@@ -732,6 +743,53 @@ impl TargetResolver {
             .unwrap()
             .insert(id.clone(), pkg.clone());
         Ok(pkg)
+    }
+
+    fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
+        if let Some(package) = self
+            .packages
+            .lock()
+            .unwrap()
+            .get(label.package_identifier())
+        {
+            return Ok(package.clone());
+        }
+        let piece_key = (label.package_identifier().clone(), label.name().to_string());
+        if let Some(package) = self.package_pieces.lock().unwrap().get(&piece_key) {
+            return Ok(package.clone());
+        }
+        let package = self
+            .loader
+            .load_package_for_target(label.package_identifier(), label.name())
+            .map_err(|error| {
+                let mut lines: Vec<String> = error
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                    .map(|event| event.render())
+                    .collect();
+                lines.push(error.message.clone());
+                lines.join("\n")
+            })?;
+        if package.contains_errors {
+            let messages: Vec<String> = package
+                .events
+                .iter()
+                .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                .map(|event| event.render())
+                .collect();
+            return Err(format!(
+                "error loading package '{}': {}",
+                label.package_identifier().package_fragment(),
+                messages.join("\n")
+            ));
+        }
+        let package = Arc::new(package);
+        self.package_pieces
+            .lock()
+            .unwrap()
+            .insert(piece_key, package.clone());
+        Ok(package)
     }
 
     fn me(&self) -> Arc<TargetResolver> {
@@ -1471,6 +1529,7 @@ impl TargetResolver {
     pub fn prepare_for_reuse(&self) {
         self.stack.lock().unwrap().clear();
         self.stack_cfg.lock().unwrap().clear();
+        self.package_pieces.lock().unwrap().clear();
         self.aspect_owners.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
@@ -1680,6 +1739,7 @@ impl TargetResolver {
         let mut cache = self.cache.lock().unwrap();
         let mut order = self.order.lock().unwrap();
         let mut edges = self.edges.lock().unwrap();
+        let mut constraint_edges = self.constraint_edges.lock().unwrap();
         let mut all_deps = self.all_deps.lock().unwrap();
         let mut pkg_sets = self.pkg_sets.lock().unwrap();
         for (k, ct) in other.cache.lock().unwrap().iter() {
@@ -1690,6 +1750,9 @@ impl TargetResolver {
                 order.push(ct.clone());
                 if let Some(e) = other.edges.lock().unwrap().get(k) {
                     edges.insert(k.clone(), e.clone());
+                }
+                if let Some(e) = other.constraint_edges.lock().unwrap().get(k) {
+                    constraint_edges.insert(k.clone(), e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
                 let other_all_deps = other.all_deps.lock().unwrap();
@@ -1726,6 +1789,10 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.constraint_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
         self.all_deps
             .lock()
             .unwrap()
@@ -1753,6 +1820,10 @@ impl TargetResolver {
                 || ct.configuration.core_only
         });
         self.edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
+        self.constraint_edges
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
@@ -1821,7 +1892,7 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<ConfiguredTarget, String> {
-        let pkg = match self.package(label.package_identifier()) {
+        let pkg = match self.package_for_target(label) {
             Ok(p) => p,
             Err(e) => {
                 // `NoSuchPackageException` for a dependency: reported plain and once more at the
@@ -2352,6 +2423,30 @@ impl DepResolver for TargetResolver {
         Some(self.loader.clone())
     }
 
+    fn constraint_dependency_targets(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Vec<(String, Arc<ConfiguredTarget>)> {
+        let dependencies = self
+            .constraint_edges
+            .lock()
+            .unwrap()
+            .get(&key(label, cfg))
+            .cloned()
+            .unwrap_or_default();
+        let cache = self.cache.lock().unwrap();
+        dependencies
+            .iter()
+            .filter_map(|(attr, dep_label, dep_cfg)| {
+                cache
+                    .get(&key(dep_label, dep_cfg))
+                    .cloned()
+                    .map(|dependency| (attr.clone(), dependency))
+            })
+            .collect()
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()
@@ -2600,13 +2695,27 @@ impl DepResolver for TargetResolver {
         private_attr_visibility_origin: Option<&Label>,
     ) -> Result<(), String> {
         if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
-            let mut e = self.edges.lock().unwrap();
+            {
+                let mut e = self.edges.lock().unwrap();
+                let v = e.entry(owner.clone()).or_default();
+                if !v
+                    .iter()
+                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                {
+                    v.push((dep.label.clone(), dep.configuration.clone()));
+                }
+            }
+            let mut e = self.constraint_edges.lock().unwrap();
             let v = e.entry(owner).or_default();
             if !v
                 .iter()
-                .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                .any(|(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration)
             {
-                v.push((dep.label.clone(), dep.configuration.clone()));
+                v.push((
+                    attr.to_string(),
+                    dep.label.clone(),
+                    dep.configuration.clone(),
+                ));
             }
         }
         let prefix = || {
@@ -2879,6 +2988,31 @@ impl DepResolver for TargetResolver {
                 dep.describe_with_aliases(false)
             ));
         }
+        let enforce_constraints = self
+            .stack_cfg
+            .lock()
+            .unwrap()
+            .last()
+            .map(|config| config.bool_option("enforce_constraints", true))
+            .unwrap_or_else(|| dep.configuration.bool_option("enforce_constraints", true));
+        if enforce_constraints
+            && !matches!(
+                attr,
+                "compatible_with"
+                    | "restricted_to"
+                    | "fulfills"
+                    | "visibility"
+                    | "includes"
+                    | "transitive_visibility"
+                    | "target_compatible_with"
+                    | "exec_compatible_with"
+                    | "exec_group_compatible_with"
+            )
+            && !attr.starts_with('$')
+            && !attr.starts_with("[toolchain dependency:")
+        {
+            crate::constraints::check_dependency(consumer, attr, dep, &self.loader)?;
+        }
         if errors.is_empty() {
             Ok(())
         } else {
@@ -3080,6 +3214,10 @@ mod reuse_tests {
 
         let mut c = base.clone();
         c.sibling_repository_layout = true;
+        assert!(!base.matches_for_reuse(&c));
+
+        let mut c = base.clone();
+        c.lazy_macro_expansion_packages.push("*".to_string());
         assert!(!base.matches_for_reuse(&c));
     }
 }

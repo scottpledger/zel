@@ -677,6 +677,8 @@ impl BlazeRuntime {
         let mut acfg = AnalysisConfig::new();
         acfg.platform_mapping = self.platform_mapping(parsed, loader)?;
         acfg.workspace_name = self.dirs.execroot_workspace_name();
+        acfg.lazy_macro_expansion_packages =
+            opt_list(parsed, "experimental_lazy_macro_expansion_packages");
         let rel = self.command_relative_dir(parsed);
         // --extra_toolchains first (deduplicated keeping last, then priority-reversed per
         // `RegisteredToolchainsFunction`), then the module graph's `register_toolchains`.
@@ -1155,6 +1157,7 @@ impl BlazeRuntime {
                 }
             }
         }
+        let mut target_environment_labels = Vec::new();
         for tc in crate::exec_phase::opt_all(parsed, "target_environment")
             .into_iter()
             .chain(opt_list(parsed, "target_environment"))
@@ -1167,6 +1170,9 @@ impl BlazeRuntime {
             if let Ok(tc_label) = Label::parse_with_repo_mapping(&tc, &main_map)
                 .or_else(|_| Label::parse_canonical(&tc))
             {
+                if !target_environment_labels.contains(&tc_label) {
+                    target_environment_labels.push(tc_label.clone());
+                }
                 if let Ok(pkg) = loader.load_package(tc_label.package_identifier()) {
                     if let Err(msg) = pkg.get_target(tc_label.name(), &*loader.config().lookup.fs) {
                         let on = root_labels
@@ -1287,6 +1293,28 @@ impl BlazeRuntime {
             };
             match resolver.analyze_with_aspects(&effective_label, key, &aspects, &aspect_params) {
                 Ok(ct) => {
+                    if parsed.get_bool("enforce_constraints").unwrap_or(true)
+                        && !target_environment_labels.is_empty()
+                    {
+                        if let Err(error) = zel_rules::check_target_environment(
+                            &ct,
+                            &target_environment_labels,
+                            loader,
+                        ) {
+                            let label = effective_label.canonical_form();
+                            writeln_bytes(
+                                stderr,
+                                &format!("ERROR: Analysis of target '{label}' failed: {error}"),
+                            );
+                            if parsed.keep_going {
+                                failed.push(label);
+                                out_roots.push(None);
+                                continue;
+                            }
+                            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                            return Err(ExitCode::BUILD_FAILURE);
+                        }
+                    }
                     if let Some(inc) = &ct.incompatible {
                         let skip_explicit = parsed
                             .get_bool("skip_incompatible_explicit_targets")

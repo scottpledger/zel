@@ -233,6 +233,8 @@ impl BlazeRuntime {
                 }
             })
             .collect();
+        cfg.lazy_macro_expansion_packages =
+            opt_list(parsed, "experimental_lazy_macro_expansion_packages");
         let mut deleted = BTreeSet::new();
         for d in opt_list(parsed, "deleted_packages") {
             let d = if d.starts_with('@') || d.starts_with("//") {
@@ -393,6 +395,10 @@ impl BlazeRuntime {
             ),
             format!("deleted={:?}", cfg.lookup.deleted_packages),
             format!("package_roots={:?}", cfg.lookup.package_roots),
+            format!(
+                "lazy_macro_expansion_packages={:?}",
+                cfg.lazy_macro_expansion_packages
+            ),
         ];
         sig_parts.extend(
             opt_list(parsed, "override_repository")

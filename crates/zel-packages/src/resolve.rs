@@ -337,12 +337,18 @@ pub fn resolve_package_targets(pkg: &Package, policy: &FilteringPolicy) -> Vec<T
         .collect()
 }
 
+type PackagePieceKey = (PackageIdentifier, String);
+type PackagePieceResult = Result<Arc<Package>, PackageLoadError>;
+type PackagePieceCache = HashMap<PackagePieceKey, PackagePieceResult>;
+
 /// Resolves target patterns against a [`PackageLoader`], caching loaded packages for the lifetime
 /// of the resolver (one command invocation).
 pub struct PatternResolver {
     loader: Arc<PackageLoader>,
     cache: Mutex<HashMap<PackageIdentifier, Result<Arc<Package>, PackageLoadError>>>,
+    pieces: Mutex<PackagePieceCache>,
     reported: Mutex<HashSet<PackageIdentifier>>,
+    reported_pieces: Mutex<HashSet<PackagePieceKey>>,
     reported_load_errors: Mutex<Vec<PackageEvent>>,
     /// Client working directory relative to the workspace root.
     pub relative_dir: PathFragment,
@@ -359,7 +365,9 @@ impl PatternResolver {
         Self {
             loader,
             cache: Mutex::new(HashMap::new()),
+            pieces: Mutex::new(HashMap::new()),
             reported: Mutex::new(HashSet::new()),
+            reported_pieces: Mutex::new(HashSet::new()),
             reported_load_errors: Mutex::new(Vec::new()),
             relative_dir,
             main_mapping,
@@ -380,9 +388,43 @@ impl PatternResolver {
         r
     }
 
+    fn package_for_target(
+        &self,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> (Result<Arc<Package>, PackageLoadError>, bool) {
+        if let Some(result) = self.cache.lock().unwrap().get(id) {
+            return (result.clone(), false);
+        }
+        if !self.loader.lazy_macro_expansion_enabled(id) {
+            return (self.package(id), false);
+        }
+        let key = (id.clone(), target_name.to_string());
+        if let Some(result) = self.pieces.lock().unwrap().get(&key) {
+            return (result.clone(), true);
+        }
+        let result = self
+            .loader
+            .load_package_for_target(id, target_name)
+            .map(Arc::new);
+        self.pieces.lock().unwrap().insert(key, result.clone());
+        (result, true)
+    }
+
     /// Takes the not-yet-reported events of `pkg` (each package's events are reported once).
     fn take_events(&self, pkg: &Package, out: &mut Vec<PackageEvent>) {
         if self.reported.lock().unwrap().insert(pkg.id.clone()) {
+            out.extend(pkg.events.iter().cloned());
+        }
+    }
+
+    fn take_piece_events(&self, pkg: &Package, target_name: &str, out: &mut Vec<PackageEvent>) {
+        if self
+            .reported_pieces
+            .lock()
+            .unwrap()
+            .insert((pkg.id.clone(), target_name.to_string()))
+        {
             out.extend(pkg.events.iter().cloned());
         }
     }
@@ -406,6 +448,33 @@ impl PatternResolver {
                     }
                 } else {
                     out.push(ev.clone());
+                }
+            }
+        }
+    }
+
+    fn take_piece_error_events(
+        &self,
+        id: &PackageIdentifier,
+        target_name: &str,
+        err: &PackageLoadError,
+        out: &mut Vec<PackageEvent>,
+    ) {
+        if self
+            .reported_pieces
+            .lock()
+            .unwrap()
+            .insert((id.clone(), target_name.to_string()))
+        {
+            let mut seen = self.reported_load_errors.lock().unwrap();
+            for event in &err.events {
+                if event.kind == EventKind::Error {
+                    if !seen.contains(event) {
+                        seen.push(event.clone());
+                        out.push(event.clone());
+                    }
+                } else {
+                    out.push(event.clone());
                 }
             }
         }
@@ -454,14 +523,29 @@ impl PatternResolver {
     ) -> Result<Vec<Target>, ExpandError> {
         match pattern {
             TargetPattern::SingleTarget(label) => {
-                let pkg = self.package(label.package_identifier()).map_err(|e| {
-                    self.take_error_events(label.package_identifier(), &e, events);
+                let (package, is_piece) =
+                    self.package_for_target(label.package_identifier(), label.name());
+                let pkg = package.map_err(|error| {
+                    if is_piece {
+                        self.take_piece_error_events(
+                            label.package_identifier(),
+                            label.name(),
+                            &error,
+                            events,
+                        );
+                    } else {
+                        self.take_error_events(label.package_identifier(), &error, events);
+                    }
                     ExpandError {
-                        message: e.message,
-                        repo_fetch_error: e.repo_fetch_error,
+                        message: error.message,
+                        repo_fetch_error: error.repo_fetch_error,
                     }
                 })?;
-                self.take_events(&pkg, events);
+                if is_piece {
+                    self.take_piece_events(&pkg, label.name(), events);
+                } else {
+                    self.take_events(&pkg, events);
+                }
                 // A target missing from a package that contains errors is a plain
                 // `NoSuchTargetException` (`no such target ...: not declared in package ...`).
                 let t = pkg

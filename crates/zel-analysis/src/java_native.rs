@@ -1571,6 +1571,7 @@ mod java_compile_lowering_tests {
             declared_trees: Mutex::new(BTreeSet::new()),
             declared_files: Mutex::new(BTreeSet::new()),
             declared_artifacts: Mutex::new(Vec::new()),
+            artifact_origins: Mutex::new(BTreeMap::new()),
             rule_errors: Mutex::new(Vec::new()),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),

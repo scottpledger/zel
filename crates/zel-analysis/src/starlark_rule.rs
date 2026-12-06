@@ -80,6 +80,15 @@ pub trait DepResolver: Send + Sync {
         None
     }
 
+    /// Returns configured direct dependencies already analyzed for `label` in `cfg`.
+    fn constraint_dependency_targets(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Vec<(String, Arc<ConfiguredTarget>)> {
+        Vec::new()
+    }
+
     /// Returns the configured target for `label` analysed in `cfg`.
     fn configured_target(
         &self,
@@ -401,6 +410,7 @@ struct CtxState {
     declared_trees: Mutex<BTreeSet<String>>,
     declared_files: Mutex<BTreeSet<String>>,
     declared_artifacts: Mutex<Vec<Artifact>>,
+    artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
@@ -545,6 +555,21 @@ impl CtxState {
         Ok(())
     }
 
+    fn record_declared_artifact(&self, artifact: Artifact) {
+        let exec_path = artifact.exec_path.path_string().to_string();
+        self.declared_artifacts.lock().unwrap().push(artifact);
+        if self
+            .cfg
+            .bool_option("experimental_extended_sanity_checks", false)
+        {
+            self.artifact_origins
+                .lock()
+                .unwrap()
+                .entry(exec_path)
+                .or_insert_with(|| std::backtrace::Backtrace::force_capture().to_string());
+        }
+    }
+
     /// `StarlarkProviderValidationUtil.validateArtifacts`: checks for tree/file conflicts and
     /// declared non-source artifacts with no generating action.
     fn validate_artifacts(&self) -> Result<(), String> {
@@ -568,13 +593,30 @@ impl CtxState {
         drop(files);
 
         let graph = self.graph.lock().unwrap();
+        let extended_sanity_checks = self
+            .cfg
+            .bool_option("experimental_extended_sanity_checks", false);
+        let artifact_origins = self.artifact_origins.lock().unwrap().clone();
         let mut orphans: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut check_art = |a: &Artifact| {
             let ep = a.exec_path.path_string();
             if !a.is_source && seen.insert(ep.to_string()) && graph.generating_action(ep).is_none()
             {
-                orphans.push(a.root_relative_path.path_string().to_string());
+                let mut orphan = a.root_relative_path.path_string().to_string();
+                if extended_sanity_checks {
+                    let origin = artifact_origins.get(ep).cloned().unwrap_or_else(|| {
+                        self.rule
+                            .extra
+                            .location
+                            .as_ref()
+                            .map(|location| format!("Declared while analyzing {location}"))
+                            .unwrap_or_else(|| "Origin stack unavailable".to_string())
+                    });
+                    orphan.push_str("\nOrigin stack:\n");
+                    orphan.push_str(&origin);
+                }
+                orphans.push(orphan);
             }
         };
         for a in self.declared_artifacts.lock().unwrap().iter() {

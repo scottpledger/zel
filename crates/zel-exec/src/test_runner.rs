@@ -4,7 +4,7 @@
 //! `TerminalTestResultNotifier`).
 
 use crate::test_status::{self, TestResultData};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zel_sandbox::{Spawn, SpawnStatus};
 use zel_vfs::PathFragment;
@@ -65,6 +65,14 @@ pub fn default_timeout_for_size(size: &str) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CancelConcurrentTests {
+    #[default]
+    Never,
+    OnFailed,
+    OnPassed,
+}
+
 #[derive(Debug, Clone)]
 pub struct TestSpec {
     pub label: String,
@@ -83,6 +91,7 @@ pub struct TestSpec {
     pub runs_per_test: u32,
     pub flaky_attempts: u32,
     pub runs_per_test_detects_flakes: bool,
+    pub cancel_concurrent_tests: CancelConcurrentTests,
     pub run_under: Option<String>,
     pub args: Vec<String>,
     /// The rule-specified test environment, already resolved against the client environment
@@ -1093,6 +1102,19 @@ fn run_attempt(
                     .unwrap_or_else(|| format!("Test spawn failed ({:?})", r.status));
                 return Err(std::io::Error::other(msg));
             }
+            if spec.coverage {
+                if let Some(e) = exec {
+                    let coverage_paths: Vec<String> =
+                        [dir.join("coverage.dat"), dir.join("_coverage")]
+                            .iter()
+                            .filter_map(|path| path.strip_prefix(&spec.exec_root).ok())
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .collect();
+                    e.runtime
+                        .materialize_remote_outputs(&coverage_paths, &s(&spec.exec_root))
+                        .map_err(std::io::Error::other)?;
+                }
+            }
             let mut log = r.stdout.clone();
             log.extend_from_slice(&r.stderr);
             let timed_out = r.status == SpawnStatus::Timeout;
@@ -1347,8 +1369,12 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let mut coverage_files: Vec<PathBuf> = Vec::new();
+    let mut cancelled_shards = BTreeSet::new();
     for run in 0..runs {
         for shard in 0..shards {
+            if cancelled_shards.contains(&shard) {
+                continue;
+            }
             let base = if runs > 1 {
                 spec.test_log_dir
                     .join(format!("run_{}_of_{}", run + 1, runs))
@@ -1525,6 +1551,18 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 // First failing status wins; timeout stays timeout.
                 if overall == TestStatus::Passed || overall == TestStatus::Flaky {
                     overall = unit_status;
+                }
+            }
+            if spec.runs_per_test_detects_flakes {
+                let cancel = match spec.cancel_concurrent_tests {
+                    CancelConcurrentTests::Never => false,
+                    CancelConcurrentTests::OnFailed => {
+                        matches!(unit_status, TestStatus::Failed | TestStatus::Timeout)
+                    }
+                    CancelConcurrentTests::OnPassed => unit_status.is_passed(),
+                };
+                if cancel {
+                    cancelled_shards.insert(shard);
                 }
             }
         }
@@ -2036,6 +2074,7 @@ mod tests {
             runs_per_test: 1,
             flaky_attempts: 1,
             runs_per_test_detects_flakes: false,
+            cancel_concurrent_tests: CancelConcurrentTests::Never,
             run_under: None,
             args: vec![],
             env: BTreeMap::new(),
@@ -2055,6 +2094,26 @@ mod tests {
             check_sharding_support: false,
             test_runner_fail_fast: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_later_runs_after_matching_result() {
+        let mut failed = setup("cancel_on_failed", "#!/bin/sh\nexit 1\n");
+        failed.runs_per_test = 3;
+        failed.runs_per_test_detects_flakes = true;
+        failed.cancel_concurrent_tests = CancelConcurrentTests::OnFailed;
+        let failed_result = run_test(&failed).unwrap();
+        assert_eq!(failed_result.status, TestStatus::Failed);
+        assert_eq!(failed_result.attempts.len(), 1);
+
+        let mut passed = setup("cancel_on_passed", "#!/bin/sh\nexit 0\n");
+        passed.runs_per_test = 3;
+        passed.runs_per_test_detects_flakes = true;
+        passed.cancel_concurrent_tests = CancelConcurrentTests::OnPassed;
+        let passed_result = run_test(&passed).unwrap();
+        assert_eq!(passed_result.status, TestStatus::Passed);
+        assert_eq!(passed_result.attempts.len(), 1);
     }
 
     #[cfg(unix)]

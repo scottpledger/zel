@@ -100,7 +100,7 @@ fn py_native(
                 return Some(err(format!("'{fname}' has already been declared as a directory, not a regular file.")));
             }
             st.declared_files.lock().unwrap().insert(artifact.exec_path.path_string().to_string());
-            st.declared_artifacts.lock().unwrap().push(artifact.clone());
+            st.record_declared_artifact(artifact.clone());
             Ok(file_value(&artifact))
         }
         "copy_without_caching" => (|| {
@@ -373,5 +373,20 @@ def ordinary_orphan(ctx):
             let error = analyze(name).unwrap_err();
             assert!(error.contains("have no generating action") && error.contains(filename), "{error}");
         }
+
+        let mut extended_cfg = state.cfg.clone();
+        extended_cfg
+            .options
+            .insert("experimental_extended_sanity_checks".into(), "true".into());
+        let error = analyze_starlark_rule(
+            &make_rule("ordinary_orphan"),
+            &extended_cfg,
+            state.inputs.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Origin stack:\n") && error.contains("record_declared_artifact"),
+            "{error}"
+        );
     }
 }

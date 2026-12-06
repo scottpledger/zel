@@ -56,6 +56,8 @@ pub struct PendingDownload {
     pub extract_opts: Option<ExtractOptions>,
     pub deferred: Option<String>,
     pub canonical: String,
+    pub urls: Vec<String>,
+    pub report_cache_hit: bool,
 }
 
 fn register_pending_download(rt: &Arc<Rt>, pd: PendingDownload) -> usize {
@@ -123,10 +125,13 @@ fn finish_download(
             return err(e);
         }
     };
-    if res.from_cache {
-        let url = res.url.clone();
-        let hit_url = if url.is_empty() { String::new() } else { url };
-        CTX_CACHE_HITS.with(|h| h.borrow_mut().push((res.sha256.clone(), hit_url)));
+    if res.from_cache && pd.report_cache_hit {
+        let hit_url = if res.url.is_empty() {
+            pd.urls.first().cloned().unwrap_or_default()
+        } else {
+            res.url.clone()
+        };
+        record_cache_hit(res.sha256.clone(), hit_url);
     }
     if let Some(m) = pd.deferred {
         return err(m);
@@ -157,6 +162,15 @@ thread_local! {
     /// Repository-cache hits of downloads done by repository rules of the repo currently being fetched
     /// (`CacheHitReportingModule`): `(hash, url)`.
     pub(crate) static CTX_CACHE_HITS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_cache_hit(hash: String, url: String) {
+    CTX_CACHE_HITS.with(|hits| {
+        let mut hits = hits.borrow_mut();
+        if !hits.iter().any(|hit| hit.0 == hash && hit.1 == url) {
+            hits.push((hash, url));
+        }
+    });
 }
 
 /// Frames an archive extraction failure the way Bazel's `DecompressorValue` reports it.
@@ -2035,6 +2049,8 @@ fn dispatch_object_inner(
                 Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
                 _ => 600,
             };
+            let timeout =
+                crate::rt::scale_timeout_seconds(timeout, rt.opts.experimental_scale_timeouts);
             let envm = arg(args, kwr, 2, "environment");
             let quiet = bool_arg(args, kwr, 3, "quiet", true);
             let wd = match arg(args, kwr, 4, "working_directory") {
@@ -2213,6 +2229,8 @@ fn dispatch_object_inner(
                 extract_opts,
                 deferred,
                 canonical: data.canonical.clone(),
+                urls: urls.clone(),
+                report_cache_hit: data.kind == CtxKind::Repository,
             };
             if !block {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -3152,6 +3170,7 @@ impl Rt {
         let mut d = Downloader::new();
         d.distdirs = self.opts.distdirs.clone();
         d.disable_download = self.opts.disable_download;
+        d.timeout = crate::rt::scale_timeout(d.timeout, self.opts.experimental_scale_timeouts);
         if let Some(c) = &self.opts.repository_cache {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }
@@ -3178,6 +3197,22 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_hit_reports_are_deduplicated_by_hash_and_url() {
+        CTX_CACHE_HITS.with(|hits| hits.borrow_mut().clear());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/b".into());
+        let hits = CTX_CACHE_HITS.with(|hits| hits.borrow().clone());
+        assert_eq!(
+            hits,
+            vec![
+                ("abc".into(), "https://example.test/a".into()),
+                ("abc".into(), "https://example.test/b".into())
+            ]
+        );
+    }
 
     #[test]
     fn test_repo_metadata_rules() {
