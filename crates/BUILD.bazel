@@ -443,6 +443,7 @@ rust_library(
         ":zel_cmdline",
         ":zel_events",
         ":zel_exec",
+        ":zel_ffi_bridge",
         ":zel_options",
         ":zel_packages",
         ":zel_proto",
