@@ -27,3 +27,6 @@ zel-starlark = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+zel-ffi-bridge = { workspace = true }
+

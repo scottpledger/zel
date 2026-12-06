@@ -303,6 +303,70 @@ fn command_checks_downloader_config(command: &str) -> bool {
     )
 }
 
+fn filter_prevent_sleep_flag(
+    command: &str,
+    args: &[String],
+) -> (Vec<String>, bool, Option<String>) {
+    if !matches!(command, "build" | "test" | "run") {
+        return (args.to_vec(), false, None);
+    }
+
+    let mut filtered = Vec::with_capacity(args.len());
+    let mut enabled = false;
+    let mut error = None;
+    let mut after_double_dash = false;
+    for arg in args {
+        if after_double_dash {
+            filtered.push(arg.clone());
+            continue;
+        }
+        if arg == "--" {
+            after_double_dash = true;
+            filtered.push(arg.clone());
+        } else if arg == "--experimental_prevent_sleep" {
+            enabled = true;
+        } else if arg == "--noexperimental_prevent_sleep" {
+            enabled = false;
+        } else if let Some(value) = arg.strip_prefix("--experimental_prevent_sleep=") {
+            match zel_options::convert_boolean(value) {
+                Ok(value) => enabled = value,
+                Err(message) => {
+                    error.get_or_insert_with(|| {
+                        format!(
+                            "Invalid value '{value}' for --experimental_prevent_sleep: {message}"
+                        )
+                    });
+                }
+            }
+        } else {
+            filtered.push(arg.clone());
+        }
+    }
+    (filtered, enabled, error)
+}
+
+#[cfg(target_os = "macos")]
+type SleepPreventionGuard = zel_ffi_bridge::native::system::SleepPreventionGuard;
+#[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
+struct SleepPreventionGuard;
+
+fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard>, String> {
+    if !enabled {
+        return Ok(None);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        zel_ffi_bridge::native::system::prevent_sleep()
+            .map(Some)
+            .map_err(|error| format!("Cannot prevent host sleep: {error}"))
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        Err("--experimental_prevent_sleep is only supported on macOS".to_string())
+    }
+}
+
 impl BlazeRuntime {
     pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         // The `genquery` rule evaluates its query with the query engine.
@@ -439,9 +503,8 @@ impl BlazeRuntime {
             command
         };
         let raw_cmd_args = if args.len() > 1 { &args[1..] } else { &[] };
-        let mut augmented_args: Vec<String>;
-        let cmd_args: &[String] = if req.quiet || !req.invocation_policy.is_empty() {
-            augmented_args = Vec::with_capacity(raw_cmd_args.len() + 3);
+        let mut cmd_args = if req.quiet || !req.invocation_policy.is_empty() {
+            let mut augmented_args = Vec::with_capacity(raw_cmd_args.len() + 3);
             if req.quiet {
                 augmented_args.push("--noshow_progress".to_string());
                 augmented_args.push("--ui_event_filters=-info,-debug,-progress".to_string());
@@ -450,10 +513,19 @@ impl BlazeRuntime {
                 augmented_args.push(format!("--invocation_policy={}", req.invocation_policy));
             }
             augmented_args.extend(raw_cmd_args.iter().cloned());
-            &augmented_args
+            augmented_args
         } else {
-            raw_cmd_args
+            raw_cmd_args.to_vec()
         };
+        let (filtered_args, prevent_sleep, sleep_flag_error) =
+            filter_prevent_sleep_flag(command, &cmd_args);
+        cmd_args = filtered_args;
+        let cmd_args = cmd_args.as_slice();
+        let (sleep_guard, sleep_prevention_error) = match acquire_sleep_prevention(prevent_sleep) {
+            Ok(guard) => (guard, sleep_flag_error),
+            Err(error) => (None, sleep_flag_error.or(Some(error))),
+        };
+        let _sleep_guard = sleep_guard;
         // `ClientOptions.clientEnv` / `CommandEnvironment`: only the parsed `--client_env`
         // assignments (both `--client_env=K=V` and `--client_env K=V` forms, last value wins).
         // When omitted, the client environment map is empty (never copies server process env).
@@ -718,6 +790,16 @@ impl BlazeRuntime {
             }
         }
         let exit_code = match command {
+            _ if sleep_prevention_error.is_some() => {
+                writeln_bytes(
+                    &mut stderr,
+                    &format!(
+                        "ERROR: {}",
+                        sleep_prevention_error.as_deref().unwrap_or_default()
+                    ),
+                );
+                ExitCode::COMMAND_LINE_ERROR
+            }
             _ if downloader_config_error.is_some() => {
                 crate::query_cmd::emit_deprecation_warnings(command, cmd_args, &mut stderr);
                 writeln_bytes(
@@ -5389,6 +5471,37 @@ fn shell_escape_word(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn prevent_sleep_flag_is_filtered_and_command_scoped() {
+        let args = [
+            "--experimental_prevent_sleep".to_string(),
+            "--noexperimental_prevent_sleep".to_string(),
+            "--experimental_prevent_sleep=true".to_string(),
+            "//:target".to_string(),
+        ];
+        let (filtered, enabled, error) = super::filter_prevent_sleep_flag("build", &args);
+        assert_eq!(filtered, ["//:target"]);
+        assert!(enabled);
+        assert_eq!(error, None);
+
+        let args = ["--".to_string(), "--experimental_prevent_sleep".to_string()];
+        let (filtered, enabled, error) = super::filter_prevent_sleep_flag("build", &args);
+        assert_eq!(filtered, args);
+        assert!(!enabled);
+        assert_eq!(error, None);
+
+        let (filtered, enabled, error) = super::filter_prevent_sleep_flag("info", &args);
+        assert_eq!(filtered, args);
+        assert!(!enabled);
+        assert_eq!(error, None);
+
+        let args = ["--experimental_prevent_sleep=maybe".to_string()];
+        let (filtered, enabled, error) = super::filter_prevent_sleep_flag("build", &args);
+        assert!(filtered.is_empty());
+        assert!(!enabled);
+        assert!(error.is_some());
+    }
+
     #[test]
     fn default_instrumentation_prefixes() {
         assert_eq!(

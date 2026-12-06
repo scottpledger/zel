@@ -23,13 +23,13 @@
 //! | `darwin/system_load_advisory_monitor_jni.cc` | [`system::load_average`]                   |
 //! | `darwin/system_disk_space_monitor_jni.cc`  | [`system::disk_space`]                       |
 //! | `darwin/system_cpu_speed_monitor_jni.cc`   | [`system::cpu_speed_mhz`]                    |
-//! | `unix_jni_linux.cc` network stats          | [`system::net_io_counters`] (Linux)          |
+//! | `unix_jni_linux.cc` network stats          | [`system::net_io_counters`]                  |
 //! | `unix_jni.cc` process helpers              | [`process`]                                  |
 //!
-//! Not implemented (documented gaps): sleep prevention, suspension and thermal monitors
-//! (macOS IOKit/CoreFoundation notification APIs), FSEvents proper (the kqueue watcher gives the
-//! same "what changed" answers for the sizes of trees Zel watches, without a CF run loop),
-//! Windows, and BLAKE3 (`blake3_jni.cc`).
+//! Not implemented (documented gaps): suspension and thermal monitors (macOS
+//! IOKit/CoreFoundation notification APIs), FSEvents proper (the kqueue watcher gives the same
+//! "what changed" answers for the sizes of trees Zel watches, without a CF run loop), Windows,
+//! and BLAKE3 (`blake3_jni.cc`).
 
 #[cfg(unix)]
 mod unix_impl {
@@ -476,6 +476,89 @@ mod unix_impl {
                 newp: *mut c_void,
                 newlen: usize,
             ) -> c_int;
+            fn sysctl(
+                name: *mut c_int,
+                namelen: c_uint,
+                oldp: *mut c_void,
+                oldlenp: *mut usize,
+                newp: *mut c_void,
+                newlen: usize,
+            ) -> c_int;
+        }
+
+        #[cfg(target_os = "macos")]
+        type CfStringRef = *const c_void;
+
+        #[cfg(target_os = "macos")]
+        #[link(name = "CoreFoundation", kind = "framework")]
+        extern "C" {
+            fn CFStringCreateWithCString(
+                allocator: *const c_void,
+                c_str: *const c_char,
+                encoding: u32,
+            ) -> CfStringRef;
+            fn CFRelease(value: *const c_void);
+        }
+
+        #[cfg(target_os = "macos")]
+        #[link(name = "IOKit", kind = "framework")]
+        extern "C" {
+            fn IOPMAssertionCreateWithName(
+                assertion_type: CfStringRef,
+                level: u32,
+                name: CfStringRef,
+                assertion_id: *mut u32,
+            ) -> c_int;
+            fn IOPMAssertionRelease(assertion_id: u32) -> c_int;
+        }
+
+        #[cfg(target_os = "macos")]
+        pub struct SleepPreventionGuard(u32);
+
+        #[cfg(target_os = "macos")]
+        impl Drop for SleepPreventionGuard {
+            fn drop(&mut self) {
+                // SAFETY: this assertion ID was created successfully by IOPMAssertionCreateWithName.
+                unsafe { IOPMAssertionRelease(self.0) };
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        pub fn prevent_sleep() -> io::Result<SleepPreventionGuard> {
+            let assertion_type = CString::new("NoIdleSleep").expect("static string has no NUL");
+            let name = CString::new("Zel command execution").expect("static string has no NUL");
+            // SAFETY: both strings are NUL terminated and the encoding is kCFStringEncodingUTF8.
+            let cf_assertion_type = unsafe {
+                CFStringCreateWithCString(std::ptr::null(), assertion_type.as_ptr(), 0x0800_0100)
+            };
+            if cf_assertion_type.is_null() {
+                return Err(io::Error::other(
+                    "CoreFoundation could not create the sleep assertion type",
+                ));
+            }
+            let cf_name =
+                unsafe { CFStringCreateWithCString(std::ptr::null(), name.as_ptr(), 0x0800_0100) };
+            if cf_name.is_null() {
+                // SAFETY: `cf_assertion_type` is a retained CoreFoundation string created above.
+                unsafe { CFRelease(cf_assertion_type) };
+                return Err(io::Error::other(
+                    "CoreFoundation could not create the sleep assertion name",
+                ));
+            }
+            let mut assertion_id = 0;
+            // SAFETY: both CF strings are valid and the output pointer is writable.
+            let status = unsafe {
+                IOPMAssertionCreateWithName(cf_assertion_type, 255, cf_name, &mut assertion_id)
+            };
+            // SAFETY: both values are retained CoreFoundation strings created above.
+            unsafe {
+                CFRelease(cf_assertion_type);
+                CFRelease(cf_name);
+            }
+            if status != 0 {
+                return Err(io::Error::from_raw_os_error(status));
+            }
+            Ok(SleepPreventionGuard(assertion_id))
         }
 
         #[cfg(target_os = "macos")]
@@ -590,24 +673,169 @@ mod unix_impl {
             }
         }
 
-        /// Per-interface `(name, bytes_received, bytes_sent)` (Linux: `/proc/net/dev`). Returns an
-        /// empty list where the OS offers no cheap source (macOS needs `sysctl NET_RT_IFLIST2`).
+        /// Per-interface `(name, bytes_received, bytes_sent)` counters.
         pub fn net_io_counters() -> Vec<(String, u64, u64)> {
-            let Ok(s) = std::fs::read_to_string("/proc/net/dev") else {
-                return Vec::new();
-            };
-            s.lines()
-                .skip(2)
-                .filter_map(|l| {
-                    let (name, rest) = l.split_once(':')?;
-                    let f: Vec<&str> = rest.split_whitespace().collect();
-                    Some((
-                        name.trim().to_string(),
-                        f.first()?.parse().ok()?,
-                        f.get(8)?.parse().ok()?,
-                    ))
-                })
-                .collect()
+            #[cfg(target_os = "macos")]
+            {
+                let mut mib = [4, 17, 0, 18, 6, 0];
+                let mut len = 0usize;
+                // SAFETY: the MIB has six valid entries and the null output buffer requests its size.
+                if unsafe {
+                    sysctl(
+                        mib.as_mut_ptr(),
+                        mib.len() as c_uint,
+                        std::ptr::null_mut(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                } != 0
+                {
+                    return Vec::new();
+                }
+                let mut bytes = vec![0u8; len];
+                // SAFETY: `bytes` is writable for `len` bytes; sysctl updates `len` with bytes written.
+                if unsafe {
+                    sysctl(
+                        mib.as_mut_ptr(),
+                        mib.len() as c_uint,
+                        bytes.as_mut_ptr().cast(),
+                        &mut len,
+                        std::ptr::null_mut(),
+                        0,
+                    )
+                } != 0
+                {
+                    return Vec::new();
+                }
+                bytes.truncate(len);
+                return parse_iflist2(&bytes);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let Ok(s) = std::fs::read_to_string("/proc/net/dev") else {
+                    return Vec::new();
+                };
+                s.lines()
+                    .skip(2)
+                    .filter_map(|l| {
+                        let (name, rest) = l.split_once(':')?;
+                        let f: Vec<&str> = rest.split_whitespace().collect();
+                        Some((
+                            name.trim().to_string(),
+                            f.first()?.parse().ok()?,
+                            f.get(8)?.parse().ok()?,
+                        ))
+                    })
+                    .collect()
+            }
+        }
+
+        #[cfg(any(target_os = "macos", test))]
+        fn parse_iflist2(mut bytes: &[u8]) -> Vec<(String, u64, u64)> {
+            const IFINFO2: u8 = 0x12;
+            const HEADER_LEN: usize = 160;
+            const ADDRS_OFFSET: usize = 4;
+            const I_BYTES_OFFSET: usize = 96;
+            const O_BYTES_OFFSET: usize = 104;
+            const IFNAME_ADDR_BIT: u32 = 1 << 4;
+            const SOCKADDR_DL_HEADER_LEN: usize = 8;
+
+            fn u16_at(bytes: &[u8], offset: usize) -> Option<u16> {
+                Some(u16::from_ne_bytes(
+                    bytes.get(offset..offset + 2)?.try_into().ok()?,
+                ))
+            }
+            fn u32_at(bytes: &[u8], offset: usize) -> Option<u32> {
+                Some(u32::from_ne_bytes(
+                    bytes.get(offset..offset + 4)?.try_into().ok()?,
+                ))
+            }
+            fn u64_at(bytes: &[u8], offset: usize) -> Option<u64> {
+                Some(u64::from_ne_bytes(
+                    bytes.get(offset..offset + 8)?.try_into().ok()?,
+                ))
+            }
+
+            let mut result = Vec::new();
+            while bytes.len() >= 4 {
+                let Some(message_len) = u16_at(bytes, 0).map(usize::from) else {
+                    break;
+                };
+                if message_len < HEADER_LEN || message_len > bytes.len() {
+                    break;
+                }
+                let message = &bytes[..message_len];
+                if message[3] == IFINFO2 {
+                    let addrs = u32_at(message, ADDRS_OFFSET).unwrap_or_default();
+                    let name = if addrs & IFNAME_ADDR_BIT != 0 {
+                        let mut address_offset = HEADER_LEN;
+                        let mut name = None;
+                        for bit in 0..32 {
+                            if addrs & (1 << bit) == 0 {
+                                continue;
+                            }
+                            let Some(address_len) = message
+                                .get(address_offset)
+                                .map(|length| usize::from(*length))
+                            else {
+                                break;
+                            };
+                            if bit == 4 && address_len >= SOCKADDR_DL_HEADER_LEN {
+                                let name_len = usize::from(message[address_offset + 5]);
+                                let name_start = address_offset + SOCKADDR_DL_HEADER_LEN;
+                                let name_end = name_start.saturating_add(name_len);
+                                if name_len <= address_len - SOCKADDR_DL_HEADER_LEN {
+                                    name = message
+                                        .get(name_start..name_end)
+                                        .and_then(|b| std::str::from_utf8(b).ok())
+                                        .filter(|s| !s.is_empty())
+                                        .map(str::to_owned);
+                                }
+                                break;
+                            }
+                            address_offset = address_offset.saturating_add((address_len + 3) & !3);
+                        }
+                        name
+                    } else {
+                        None
+                    };
+                    if let (Some(name), Some(received), Some(sent)) = (
+                        name,
+                        u64_at(message, I_BYTES_OFFSET),
+                        u64_at(message, O_BYTES_OFFSET),
+                    ) {
+                        result.push((name, received, sent));
+                    }
+                }
+                bytes = &bytes[message_len..];
+            }
+            result
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+
+            #[test]
+            fn parses_iflist2_interface_byte_counters() {
+                let mut message = vec![0u8; 172];
+                let message_len = message.len() as u16;
+                message[0..2].copy_from_slice(&message_len.to_ne_bytes());
+                message[3] = 0x12;
+                message[4..8].copy_from_slice(&(1u32 << 4).to_ne_bytes());
+                message[96..104].copy_from_slice(&1234u64.to_ne_bytes());
+                message[104..112].copy_from_slice(&5678u64.to_ne_bytes());
+                message[160] = 11;
+                message[161] = 18;
+                message[165] = 3;
+                message[168..171].copy_from_slice(b"en0");
+
+                assert_eq!(
+                    parse_iflist2(&message),
+                    vec![("en0".to_string(), 1234, 5678)]
+                );
+            }
         }
     }
 

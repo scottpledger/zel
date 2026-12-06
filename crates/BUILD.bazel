@@ -443,6 +443,7 @@ rust_library(
         ":zel_cmdline",
         ":zel_events",
         ":zel_exec",
+        ":zel_ffi_bridge_rlib",
         ":zel_options",
         ":zel_packages",
         ":zel_proto",
@@ -527,6 +528,19 @@ copy_file(
 
 rust_shared_library(
     name = "zel_ffi_bridge",
+    srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
+    crate_name = "zel_ffi_bridge",
+    edition = "2021",
+    deps = [
+        ":zel_cmdline",
+        ":zel_skyframe",
+        ":zel_util",
+        ":zel_vfs",
+    ],
+)
+
+rust_library(
+    name = "zel_ffi_bridge_rlib",
     srcs = glob(["zel-ffi-bridge/src/**/*.rs"]),
     crate_name = "zel_ffi_bridge",
     edition = "2021",
