@@ -80,8 +80,15 @@ fn main() {
     };
 
     let mut pending = None;
-    let mut exit_code =
-        execute_cli_with_exec(&args, &cwd, fs, &env, &mut stdout, &mut stderr, &mut pending);
+    let mut exit_code = execute_cli_with_exec(
+        &args,
+        &cwd,
+        fs,
+        &env,
+        &mut stdout,
+        &mut stderr,
+        &mut pending,
+    );
     if exit_code == 0 {
         if let Some(p) = pending {
             use std::io::Write;
