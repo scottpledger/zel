@@ -149,6 +149,9 @@ jobs:
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:bin/llvm-cov.exe" --output=build
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:all" --output=label_kind
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@@llvm+//tools:llvm-cov' --output=build
+            $llvmDir = Get-ChildItem (Join-Path $selfOb "external") -Directory -Filter '*llvm-toolchain-minimal-windows-amd64' | Select-Object -First 1
+            Get-ChildItem (Join-Path $llvmDir.FullName "bin") -Filter 'llvm-cov*' | ForEach-Object { "bin file: " + $_.Name }
+            Select-String -Path (Join-Path $llvmDir.FullName "BUILD.bazel") -Pattern 'exports_files|default_visibility|llvm-cov' -Context 1,1 | ForEach-Object { $_.ToString() }
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
