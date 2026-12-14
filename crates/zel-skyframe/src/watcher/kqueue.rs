@@ -125,13 +125,26 @@ impl Queue {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("inspect {path}: {error}")),
         };
-        // A symlink to a directory is watched through its target so edits inside it surface
-        // synchronously; replacing the link itself is reported by the parent directory's watch.
-        let follow = metadata.file_type().is_symlink()
+        // The link itself is always watched so repointing it is noticed. A link to a directory
+        // is also watched through its target so edits inside it surface synchronously.
+        let symlink = metadata.file_type().is_symlink();
+        self.register(path, symlink, metadata.is_dir())?;
+        if symlink
             && std::fs::metadata(path.path_string())
                 .map(|target| target.is_dir())
-                .unwrap_or(false);
-        let is_dir = metadata.is_dir() || follow;
+                .unwrap_or(false)
+        {
+            self.register(path, false, true)?;
+        }
+        Ok(())
+    }
+
+    fn register(
+        &mut self,
+        path: &PathFragment,
+        no_follow: bool,
+        is_dir: bool,
+    ) -> Result<(), String> {
         let children = if is_dir {
             directory_children(path)?
         } else {
@@ -139,13 +152,7 @@ impl Queue {
         };
         let name = CString::new(Path::new(path.path_string()).as_os_str().as_bytes())
             .map_err(|error| error.to_string())?;
-        let flags = O_EVTONLY
-            | O_CLOEXEC
-            | if metadata.file_type().is_symlink() && !follow {
-                O_SYMLINK
-            } else {
-                0
-            };
+        let flags = O_EVTONLY | O_CLOEXEC | if no_follow { O_SYMLINK } else { 0 };
         let fd = unsafe { open(name.as_ptr(), flags) };
         if fd < 0 {
             return Err(format!(
@@ -190,7 +197,7 @@ impl Queue {
                 children,
             },
         );
-        self.by_path.insert(path.clone(), fd);
+        self.by_path.entry(path.clone()).or_insert(fd);
         Ok(())
     }
 
