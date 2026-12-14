@@ -450,7 +450,16 @@ fn windows_async_expunge_deletes_after_server_exit_without_following_junctions()
         std::thread::sleep(Duration::from_millis(100));
     }
     assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep");
-    assert!(!e.ob.exists());
+    // The server's own directory and the lock file cannot move while the server runs; a second
+    // detached helper deletes them after the server exits and then removes the output base.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while e.ob.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "output base was not removed after the server exited"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
