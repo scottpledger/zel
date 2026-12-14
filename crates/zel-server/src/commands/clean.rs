@@ -71,9 +71,11 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
 }
 
 /// Windows refuses to rename a directory while any file below it is open, and during the
-/// command the server (`server/jvm.out`) and the client (`lock`) hold handles inside the output
-/// base. Move every entry that can be moved into a fresh temp directory now, and leave the rest to a
-/// detached helper that renames the output base away once those handles close after shutdown.
+/// command the server (`server/jvm.out`) holds handles inside the output base. Move every entry
+/// that can be moved into a fresh sibling temp directory now and leave `lock` (the client's
+/// output-base lock; renaming it would let another command lock a new file) and whatever is still
+/// open for a detached helper. The helper takes the output-base lock once this client exits, so
+/// no other command runs while it deletes the remainder.
 #[cfg(windows)]
 fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
     match move_to_temp(output_base) {
@@ -92,15 +94,35 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
         random_uuid_string()
     ));
     std::fs::create_dir(&temp)?;
-    for entry in std::fs::read_dir(output_base)?.flatten() {
-        // Entries with open handles below them (`server`, `lock`) stay for the helper.
-        let _ = std::fs::rename(entry.path(), temp.join(entry.file_name()));
+    let mut moved = Vec::new();
+    let entries = match std::fs::read_dir(output_base) {
+        Ok(rd) => rd.flatten().collect::<Vec<_>>(),
+        Err(e) => {
+            let _ = std::fs::remove_dir(&temp);
+            return Err(e);
+        }
+    };
+    for entry in entries {
+        if entry.file_name() == "lock" {
+            continue;
+        }
+        let to = temp.join(entry.file_name());
+        if std::fs::rename(entry.path(), &to).is_ok() {
+            moved.push((entry.path(), to));
+        }
     }
-    spawn_helper(
+    if let Err(e) = spawn_helper(
         "--internal_async_expunge_leftover",
         output_base,
         &parent.join("async-clean.log"),
-    )?;
+    ) {
+        // Put everything back so a failed command leaves the output base as it found it.
+        for (from, to) in moved.into_iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+        let _ = std::fs::remove_dir(&temp);
+        return Err(e);
+    }
     Ok(temp)
 }
 
@@ -151,16 +173,17 @@ fn spawn_helper(flag: &str, target: &Path, log: &Path) -> std::io::Result<()> {
         .and_then(Path::parent)
         .or_else(|| target.parent())
         .unwrap_or(target);
-    Command::new(std::env::current_exe()?)
-        .arg(flag)
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(flag)
         .arg(target)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
-        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
-        .spawn()
-        .map(|_| ())
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    // The server's own stdout/stderr are `server/jvm.out`; the helper must not inherit them or it
+    // would keep the log open and block the deletion it exists to perform.
+    crate::sys::spawn_without_inherited_stdio(&mut cmd).map(|_| ())
 }
 
 #[cfg(windows)]
@@ -168,27 +191,16 @@ pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
         make_writable_tree(target);
-        match std::fs::remove_dir_all(target) {
+        let is_dir = std::fs::symlink_metadata(target)
+            .map(|m| m.is_dir())
+            .unwrap_or(true);
+        let res = if is_dir {
+            std::fs::remove_dir_all(target)
+        } else {
+            std::fs::remove_file(target)
+        };
+        match res {
             Ok(()) => return Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if std::time::Instant::now() < deadline => {
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            Err(e) => return Err(e),
-        }
-    }
-}
-
-/// Finishes `--expunge_async` on Windows: waits until the server and client have closed their
-/// handles below `output_base`, then renames it away and deletes it. Renaming first means a
-/// server started by a later command (which holds handles there again) makes this give up
-/// instead of deleting files out from under it.
-#[cfg(windows)]
-pub fn run_async_expunge_leftover(output_base: &Path) -> std::io::Result<()> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    loop {
-        match move_to_temp(output_base) {
-            Ok(tmp) => return run_async_deletion(&tmp),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));

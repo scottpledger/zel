@@ -553,6 +553,35 @@ pub fn acquire_lock(
     }
 }
 
+/// Finishes `--expunge_async` on Windows (see `zel_server::commands::clean`): waits for the clean
+/// client to exit and release the output-base lock, then holds that lock while deleting what the
+/// command could not move (`server/`, once the old server has exited). Holding the lock means no
+/// other command can be using, or recreate, the output base meanwhile.
+#[cfg(windows)]
+pub fn run_async_expunge_leftover(output_base: &Path) -> io::Result<()> {
+    let (lock, _) =
+        acquire_output_base_lock(output_base, false, true, &mut io::sink()).map_err(|code| {
+            io::Error::other(format!(
+                "cannot lock {} (exit code {code})",
+                output_base.display()
+            ))
+        })?;
+    for entry in fs::read_dir(output_base)?.flatten() {
+        if entry.file_name() == "lock" {
+            continue;
+        }
+        zel_server::commands::clean::run_async_deletion(&entry.path())?;
+    }
+    // The lock file may be removed while we hold it (it is opened with FILE_SHARE_DELETE).
+    let _ = fs::remove_file(output_base.join("lock"));
+    drop(lock);
+    match fs::remove_dir(output_base) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn acquire_output_base_lock(
     output_base: &Path,
     batch_mode: bool,
@@ -1217,57 +1246,7 @@ fn random_cookie() -> String {
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_without_inherited_stdio(cmd: &mut Command) -> io::Result<std::process::Child> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
-        fn GetHandleInformation(h_object: *mut core::ffi::c_void, lpdw_flags: *mut u32) -> i32;
-        fn SetHandleInformation(
-            h_object: *mut core::ffi::c_void,
-            dw_mask: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-    let invalid = (-1isize) as *mut core::ffi::c_void;
-
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    struct Restore([(*mut core::ffi::c_void, u32); 3]);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for &(h, old) in &self.0 {
-                if !h.is_null() {
-                    unsafe {
-                        let _ =
-                            SetHandleInformation(h, HANDLE_FLAG_INHERIT, old & HANDLE_FLAG_INHERIT);
-                    }
-                }
-            }
-        }
-    }
-    let mut saved = [(std::ptr::null_mut(), 0u32); 3];
-    for (i, id) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-        .into_iter()
-        .enumerate()
-    {
-        let h = unsafe { GetStdHandle(id) };
-        if !h.is_null() && h != invalid {
-            let mut flags = 0u32;
-            if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
-                saved[i] = (h, flags);
-                unsafe {
-                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-                }
-            }
-        }
-    }
-    let _restore = Restore(saved);
-    cmd.spawn()
-}
+pub(crate) use zel_server::sys::spawn_without_inherited_stdio;
 
 fn start_server(
     spec: &ServerSpec<'_>,

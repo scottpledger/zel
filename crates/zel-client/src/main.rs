@@ -56,7 +56,8 @@ fn canonical_cwd() -> String {
 fn main() {
     #[cfg(windows)]
     {
-        use zel_server::commands::clean::{run_async_deletion, run_async_expunge_leftover};
+        use zel_client::daemon_client::run_async_expunge_leftover;
+        use zel_server::commands::clean::run_async_deletion;
         let mut args = std::env::args_os().skip(1);
         let flag = args.next();
         let run: Option<fn(&Path) -> std::io::Result<()>> = match flag.as_deref() {
