@@ -118,24 +118,40 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
     }
     let token = random_uuid_string();
     let marker = leftover_marker_name(&token);
-    for dir in &left_behind {
-        if dir.is_dir() {
-            let _ = std::fs::write(dir.join(&marker), b"");
+    // Only the server's own directory (it holds the open `jvm.out`) may stay behind, and only as a
+    // real directory: anything else (another entry, a file, a junction) cannot be tracked safely.
+    let mut result = Ok(());
+    for path in &left_behind {
+        let is_server_dir = path.file_name().is_some_and(|n| n == "server")
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        result = if is_server_dir {
+            std::fs::write(path.join(&marker), b"")
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("cannot move {} out of the output base", path.display()),
+            ))
+        };
+        if result.is_err() {
+            break;
         }
     }
-    let spawned = spawn_helper(
-        "--internal_async_expunge_leftover",
-        &[
-            output_base.as_os_str(),
-            std::ffi::OsStr::new(&std::process::id().to_string()),
-            std::ffi::OsStr::new(&token),
-        ],
-        &parent.join("async-clean.log"),
-    );
-    if let Err(e) = spawned {
+    if result.is_ok() {
+        result = spawn_helper(
+            "--internal_async_expunge_leftover",
+            &[
+                output_base.as_os_str(),
+                std::ffi::OsStr::new(&std::process::id().to_string()),
+                std::ffi::OsStr::new(&token),
+            ],
+            &parent.join("async-clean.log"),
+        );
+    }
+    if let Err(e) = result {
         // Put everything back so a failed command leaves the output base as it found it.
-        for dir in &left_behind {
-            let _ = std::fs::remove_file(dir.join(&marker));
+        for path in &left_behind {
+            let _ = std::fs::remove_file(path.join(&marker));
         }
         for (from, to) in moved.into_iter().rev() {
             let _ = std::fs::rename(to, from);
@@ -146,10 +162,14 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
     Ok(temp)
 }
 
-/// Name of the marker file stamped into a directory that `--expunge_async` left behind.
+/// Prefix of the marker file stamped into the `server` directory that `--expunge_async` left
+/// behind. `start_server` removes stale markers, so a marker means the directory was not reused.
+pub const LEFTOVER_MARKER_PREFIX: &str = ".zel_expunge_leftover_";
+
+/// Name of the marker file for one expunge.
 #[cfg(windows)]
 pub fn leftover_marker_name(token: &str) -> String {
-    format!(".zel_expunge_leftover_{token}")
+    format!("{LEFTOVER_MARKER_PREFIX}{token}")
 }
 
 /// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: a detached

@@ -584,7 +584,10 @@ pub fn run_async_expunge_leftover(
     let marker = zel_server::commands::clean::leftover_marker_name(token);
     for entry in fs::read_dir(output_base)?.flatten() {
         let path = entry.path();
-        if path.join(&marker).exists() {
+        let is_plain_dir = entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink());
+        if is_plain_dir && path.join(&marker).exists() {
             zel_server::commands::clean::run_async_deletion(&path)?;
         }
     }
@@ -1279,6 +1282,18 @@ fn start_server(
     let env_err = |m: String| (ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code(), m);
     fs::create_dir_all(&server_dir)
         .map_err(|e| env_err(format!("cannot create {}: {e}", server_dir.display())))?;
+    // This directory is now in use again: tell a pending `--expunge_async` helper (Windows) not to
+    // delete it.
+    if let Ok(rd) = fs::read_dir(&server_dir) {
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(zel_server::commands::clean::LEFTOVER_MARKER_PREFIX)
+            {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     // Minimal install base: marker with the key (the binary's digest).
     let ib = Path::new(spec.install_base);
     let _ = fs::create_dir_all(ib);
