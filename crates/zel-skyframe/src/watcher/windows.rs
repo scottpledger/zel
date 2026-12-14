@@ -208,6 +208,16 @@ impl Watch {
                     }
                     view.dirty_subtrees.push(path.clone());
                 }
+                // NTFS reports FILE_ACTION_MODIFIED (3) on a directory itself whenever a child's
+                // metadata changes (e.g. a write inside `sub` yields a `sub` event). That does not
+                // change the directory's listing: adds, removes and renames arrive as other
+                // actions and already dirty the parent. Recording it would spuriously invalidate
+                // `DirectoryListingState(sub)`.
+                if change.action == 3
+                    && std::fs::metadata(path.path_string()).is_ok_and(|m| m.is_dir())
+                {
+                    continue;
+                }
                 view.modified_paths.insert(path);
             }
         }
