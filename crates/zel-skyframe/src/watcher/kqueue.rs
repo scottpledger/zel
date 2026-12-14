@@ -125,7 +125,14 @@ impl Queue {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(format!("inspect {path}: {error}")),
         };
-        let children = if metadata.is_dir() {
+        // A symlink to a directory is watched through its target so edits inside it surface
+        // synchronously; replacing the link itself is reported by the parent directory's watch.
+        let follow = metadata.file_type().is_symlink()
+            && std::fs::metadata(path.path_string())
+                .map(|target| target.is_dir())
+                .unwrap_or(false);
+        let is_dir = metadata.is_dir() || follow;
+        let children = if is_dir {
             directory_children(path)?
         } else {
             BTreeSet::new()
@@ -134,7 +141,7 @@ impl Queue {
             .map_err(|error| error.to_string())?;
         let flags = O_EVTONLY
             | O_CLOEXEC
-            | if metadata.file_type().is_symlink() {
+            | if metadata.file_type().is_symlink() && !follow {
                 O_SYMLINK
             } else {
                 0
@@ -179,7 +186,7 @@ impl Queue {
             fd,
             Entry {
                 path: path.clone(),
-                directory: metadata.is_dir(),
+                directory: is_dir,
                 children,
             },
         );
@@ -281,6 +288,26 @@ impl Drop for Queue {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symlinked_directories_report_edits_inside_the_target() {
+        let dir = std::env::temp_dir().join(format!("zel-kqueue-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(dir.join("real"), dir.join("link")).unwrap();
+        let link = PathFragment::create(dir.join("link").to_str().unwrap());
+        let mut queue = Queue::new().unwrap();
+        queue.watch(&link).unwrap();
+
+        std::fs::write(dir.join("real/input"), "new").unwrap();
+        let mut view = WatchView::default();
+        queue.drain(&mut view).unwrap();
+        assert_eq!(
+            view.reconcile_subtrees,
+            vec![link.get_relative_str("input")]
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn directory_writes_reconcile_changed_children_including_missing_descendants() {

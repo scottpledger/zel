@@ -282,6 +282,7 @@ impl State {
                         || view
                             .reconcile_subtrees
                             .iter()
+                            .chain(&view.dirty_subtrees)
                             .any(|dir| starts_with(&path, dir))
                 })
             })
