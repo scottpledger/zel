@@ -144,11 +144,11 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
             $env:USE_BAZEL_VERSION = $zel
-            # Temporary diagnostics for the rules_rust toolchain that does not match the Windows host.
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@platforms//host:host' --output=build
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@default_rust_toolchains//rustc:default_target_triples' --output=build
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@rules_rs//rs/toolchains:non_bpf_targets' --output=build
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build '@default_rust_toolchains//rustc:default_windows_x86_64_1_85_0_rust_toolchain'
+            # Temporary diagnostics for the llvm-cov.exe visibility error on Windows.
+            $llvm = '@@llvm++llvm_toolchain_minimal+llvm-toolchain-minimal-windows-amd64'
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:bin/llvm-cov.exe" --output=build
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:all" --output=label_kind
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@@llvm+//tools:llvm-cov' --output=build
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
