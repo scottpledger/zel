@@ -104,8 +104,16 @@ impl State {
         }
         let boundary = self.boundary(root, target);
         if !std::path::Path::new(boundary.path_string()).is_dir() {
-            eprintln!("watchfs: root {boundary} is unavailable; falling back to a full rescan");
-            self.full = true;
+            // An absent directory is a normal lookup result. Watch its nearest existing ancestor
+            // so creation is reported, and leave the pair unprepared so it is retried later.
+            let mut ancestor = boundary.parent_directory();
+            while let Some(dir) = ancestor {
+                if std::path::Path::new(dir.path_string()).is_dir() {
+                    self.watch(&dir);
+                    break;
+                }
+                ancestor = dir.parent_directory();
+            }
             return;
         }
         let existing = boundary.clone();
@@ -114,13 +122,13 @@ impl State {
         }
         // Recursive OS watches do not follow directory symlinks. Cover the resolved target too.
         if starts_with(target, &existing) {
-            if let (Ok(base), Ok(actual), Ok(relative)) = (
+            if let (Ok(base), Ok(actual), Some(relative)) = (
                 std::fs::canonicalize(existing.path_string()),
                 std::fs::canonicalize(target.path_string()),
-                target.relative_to(&existing),
+                relative_to(target, &existing),
             ) {
-                if base.join(relative.path_string()) != actual {
-                    self.watch(target);
+                if base.join(relative.path_string()) != actual && !self.watch(target) {
+                    return;
                 }
             }
         }
@@ -306,7 +314,7 @@ impl State {
             !view
                 .dirty_subtrees
                 .iter()
-                .any(|path| target.starts_with(path))
+                .any(|path| starts_with(target, path))
         });
         view.requires_full_fallback |= std::mem::take(&mut self.full);
         view
