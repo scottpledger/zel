@@ -118,6 +118,18 @@ fn alive(pid: i32) -> bool {
     zel_server::sys::process_alive(pid)
 }
 
+#[cfg(any(unix, windows))]
+fn wait_gone(p: &std::path::Path, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while p.exists() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 fn wait_dead(pid: i32, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -648,8 +660,10 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
         s(&o.stderr)
     );
     assert!(wait_dead(pid2, 10));
+    // On Windows the server's and client's own files stay until they exit; a detached helper
+    // removes them right after.
     #[cfg(any(unix, windows))]
-    assert!(!e2.ob.exists());
+    assert!(wait_gone(&e2.ob, 10), "output base deleted");
 
     let bad = e2.run(&["--batch"], &["clean", "foo"]);
     assert_eq!(bad.status.code(), Some(2));

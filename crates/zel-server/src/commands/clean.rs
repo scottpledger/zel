@@ -64,6 +64,46 @@ fn move_to_temp(path: &Path) -> std::io::Result<PathBuf> {
     Ok(temp)
 }
 
+/// `--expunge_async` on the output base.
+#[cfg(not(windows))]
+fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
+    move_to_temp(output_base)
+}
+
+/// Windows refuses to rename a directory while any file below it is open, and during the
+/// command the server (`server/jvm.out`) and the client (`lock`) hold handles inside the output
+/// base. Move every entry that can be moved into a fresh temp directory now, and leave the rest to a
+/// detached helper that renames the output base away once those handles close after shutdown.
+#[cfg(windows)]
+fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
+    match move_to_temp(output_base) {
+        Ok(tmp) => return Ok(tmp),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return Err(e),
+        Err(_) => {}
+    }
+    let parent = output_base.parent().unwrap_or(Path::new("/"));
+    let base = output_base
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = parent.join(format!(
+        "{base}_tmp_{}_{}",
+        std::process::id(),
+        random_uuid_string()
+    ));
+    std::fs::create_dir(&temp)?;
+    for entry in std::fs::read_dir(output_base)?.flatten() {
+        // Entries with open handles below them (`server`, `lock`) stay for the helper.
+        let _ = std::fs::rename(entry.path(), temp.join(entry.file_name()));
+    }
+    spawn_helper(
+        "--internal_async_expunge_leftover",
+        output_base,
+        &parent.join("async-clean.log"),
+    )?;
+    Ok(temp)
+}
+
 /// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: a detached
 /// shell (own process group) that makes directories writable and removes the tree.
 #[cfg(unix)]
@@ -87,6 +127,16 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
 
 #[cfg(windows)]
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
+    spawn_helper(
+        "--internal_async_clean",
+        &parent.join(name),
+        &parent.join("async-clean.log"),
+    )
+}
+
+/// Runs this binary detached with `<flag> <target>` (see `zel-client`'s `main`).
+#[cfg(windows)]
+fn spawn_helper(flag: &str, target: &Path, log: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -95,11 +145,16 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(parent.join("async-clean.log"))?;
+        .open(log)?;
+    let cwd = target
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| target.parent())
+        .unwrap_or(target);
     Command::new(std::env::current_exe()?)
-        .arg("--internal_async_clean")
-        .arg(parent.join(name))
-        .current_dir(parent.parent().unwrap_or(parent))
+        .arg(flag)
+        .arg(target)
+        .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::from(log))
@@ -115,6 +170,25 @@ pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
         make_writable_tree(target);
         match std::fs::remove_dir_all(target) {
             Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Finishes `--expunge_async` on Windows: waits until the server and client have closed their
+/// handles below `output_base`, then renames it away and deletes it. Renaming first means a
+/// server started by a later command (which holds handles there again) makes this give up
+/// instead of deleting files out from under it.
+#[cfg(windows)]
+pub fn run_async_expunge_leftover(output_base: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        match move_to_temp(output_base) {
+            Ok(tmp) => return run_async_deletion(&tmp),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(_) if std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
@@ -359,7 +433,7 @@ impl BlazeRuntime {
         } else if expunge {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
-            match move_to_temp(&output_base) {
+            match move_output_base_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
                     writeln_bytes(

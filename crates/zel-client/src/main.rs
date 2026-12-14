@@ -56,13 +56,23 @@ fn canonical_cwd() -> String {
 fn main() {
     #[cfg(windows)]
     {
+        use zel_server::commands::clean::{run_async_deletion, run_async_expunge_leftover};
         let mut args = std::env::args_os().skip(1);
-        if args.next().as_deref() == Some(std::ffi::OsStr::new("--internal_async_clean")) {
+        let flag = args.next();
+        let run: Option<fn(&Path) -> std::io::Result<()>> = match flag.as_deref() {
+            Some(f) if f == "--internal_async_clean" => Some(run_async_deletion),
+            Some(f) if f == "--internal_async_expunge_leftover" => Some(run_async_expunge_leftover),
+            _ => None,
+        };
+        if let Some(run) = run {
             let Some(target) = args.next().filter(|_| args.next().is_none()) else {
-                eprintln!("ERROR: --internal_async_clean requires one directory");
+                eprintln!(
+                    "ERROR: {} requires one directory",
+                    flag.unwrap_or_default().to_string_lossy()
+                );
                 std::process::exit(2);
             };
-            if let Err(e) = zel_server::commands::clean::run_async_deletion(Path::new(&target)) {
+            if let Err(e) = run(Path::new(&target)) {
                 eprintln!(
                     "ERROR: failed to delete {}: {e}",
                     Path::new(&target).display()
