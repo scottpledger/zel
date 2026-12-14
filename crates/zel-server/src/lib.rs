@@ -396,7 +396,10 @@ impl BlazeRuntime {
                 roots.push(ext);
             }
             self.skyframe.set_diff_awareness(Arc::new(
-                zel_skyframe::WatchFsDiffAwareness::with_root_boundaries(&roots),
+                zel_skyframe::WatchFsDiffAwareness::with_root_boundaries_and_exclusions(
+                    &roots,
+                    std::slice::from_ref(&self.dirs.output_base),
+                ),
             ));
         } else {
             self.skyframe
