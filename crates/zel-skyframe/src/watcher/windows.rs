@@ -212,9 +212,10 @@ impl Watch {
                 // metadata changes (e.g. a write inside `sub` yields a `sub` event). That does not
                 // change the directory's listing: adds, removes and renames arrive as other
                 // actions and already dirty the parent. Recording it would spuriously invalidate
-                // `DirectoryListingState(sub)`.
+                // `DirectoryListingState(sub)`. `symlink_metadata` keeps symlinks and junctions to
+                // directories, whose own state can change, from being treated as plain directories.
                 if change.action == 3
-                    && std::fs::metadata(path.path_string()).is_ok_and(|m| m.is_dir())
+                    && std::fs::symlink_metadata(path.path_string()).is_ok_and(|m| m.is_dir())
                 {
                     continue;
                 }
