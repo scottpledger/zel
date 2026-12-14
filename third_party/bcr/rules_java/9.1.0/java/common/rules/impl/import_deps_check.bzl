@@ -38,9 +38,13 @@ def import_deps_check(
       (File) Output file of the created action.
     """
     java_toolchain = semantics.find_java_toolchain(ctx)
+    checking_mode = ctx.fragments.java.experimental_import_deps_checking
+    if checking_mode == "off":
+        return None
+
     deps_checker = java_toolchain._deps_checker
     if deps_checker == None:
-        return None
+        fail("--experimental_import_deps_checking requires a Java toolchain with deps_checker configured")
 
     jdeps_output = ctx.actions.declare_file("_%s/%s/jdeps.proto" % (rule_class, ctx.label.name))
 
@@ -53,7 +57,7 @@ def import_deps_check(
         before_each = "--classpath_entry",
     )
     args.add_all(java_toolchain.bootclasspath, before_each = "--bootclasspath_entry")
-    args.add("--checking_mode=error")
+    args.add("--checking_mode=" + checking_mode)
     args.add("--jdeps_output", jdeps_output)
     args.add("--rule_label", ctx.label)
 
