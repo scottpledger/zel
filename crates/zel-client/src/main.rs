@@ -60,27 +60,34 @@ fn main() {
         use zel_server::commands::clean::run_async_deletion;
         let mut args = std::env::args_os().skip(1);
         let flag = args.next();
-        let run: Option<fn(&Path) -> std::io::Result<()>> = match flag.as_deref() {
-            Some(f) if f == "--internal_async_clean" => Some(run_async_deletion),
-            Some(f) if f == "--internal_async_expunge_leftover" => Some(run_async_expunge_leftover),
-            _ => None,
+        let rest: Vec<_> = args.collect();
+        let fail = |what: &str, e: std::io::Error| -> ! {
+            eprintln!("ERROR: failed to delete {what}: {e}");
+            std::process::exit(36);
         };
-        if let Some(run) = run {
-            let Some(target) = args.next().filter(|_| args.next().is_none()) else {
-                eprintln!(
-                    "ERROR: {} requires one directory",
-                    flag.unwrap_or_default().to_string_lossy()
-                );
-                std::process::exit(2);
-            };
-            if let Err(e) = run(Path::new(&target)) {
-                eprintln!(
-                    "ERROR: failed to delete {}: {e}",
-                    Path::new(&target).display()
-                );
-                std::process::exit(36);
+        match (flag.as_deref().and_then(|f| f.to_str()), rest.as_slice()) {
+            (Some("--internal_async_clean"), [target]) => {
+                if let Err(e) = run_async_deletion(Path::new(target)) {
+                    fail(&Path::new(target).display().to_string(), e);
+                }
+                return;
             }
-            return;
+            (Some("--internal_async_expunge_leftover"), [target, pid, token]) => {
+                let pid = pid.to_str().and_then(|p| p.parse::<i32>().ok());
+                let (Some(pid), Some(token)) = (pid, token.to_str()) else {
+                    eprintln!("ERROR: --internal_async_expunge_leftover: bad arguments");
+                    std::process::exit(2);
+                };
+                if let Err(e) = run_async_expunge_leftover(Path::new(target), pid, token) {
+                    fail(&Path::new(target).display().to_string(), e);
+                }
+                return;
+            }
+            (Some("--internal_async_clean" | "--internal_async_expunge_leftover"), _) => {
+                eprintln!("ERROR: wrong number of arguments for internal helper");
+                std::process::exit(2);
+            }
+            _ => {}
         }
     }
     maybe_dispatch_embedded_tool();

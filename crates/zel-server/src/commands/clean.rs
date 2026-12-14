@@ -74,8 +74,10 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
 /// command the server (`server/jvm.out`) holds handles inside the output base. Move every entry
 /// that can be moved into a fresh sibling temp directory now and leave `lock` (the client's
 /// output-base lock; renaming it would let another command lock a new file) and whatever is still
-/// open for a detached helper. The helper takes the output-base lock once this client exits, so
-/// no other command runs while it deletes the remainder.
+/// open for a detached helper. Each directory left behind is stamped with a one-off marker file;
+/// the helper waits for this process (the old server) to exit, takes the output-base lock, and
+/// deletes only the directories that carry the marker, so it can never remove files that a later
+/// command created at the same paths.
 #[cfg(windows)]
 fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
     match move_to_temp(output_base) {
@@ -95,6 +97,7 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
     ));
     std::fs::create_dir(&temp)?;
     let mut moved = Vec::new();
+    let mut left_behind = Vec::new();
     let entries = match std::fs::read_dir(output_base) {
         Ok(rd) => rd.flatten().collect::<Vec<_>>(),
         Err(e) => {
@@ -109,14 +112,31 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
         let to = temp.join(entry.file_name());
         if std::fs::rename(entry.path(), &to).is_ok() {
             moved.push((entry.path(), to));
+        } else {
+            left_behind.push(entry.path());
         }
     }
-    if let Err(e) = spawn_helper(
+    let token = random_uuid_string();
+    let marker = leftover_marker_name(&token);
+    for dir in &left_behind {
+        if dir.is_dir() {
+            let _ = std::fs::write(dir.join(&marker), b"");
+        }
+    }
+    let spawned = spawn_helper(
         "--internal_async_expunge_leftover",
-        output_base,
+        &[
+            output_base.as_os_str(),
+            std::ffi::OsStr::new(&std::process::id().to_string()),
+            std::ffi::OsStr::new(&token),
+        ],
         &parent.join("async-clean.log"),
-    ) {
+    );
+    if let Err(e) = spawned {
         // Put everything back so a failed command leaves the output base as it found it.
+        for dir in &left_behind {
+            let _ = std::fs::remove_file(dir.join(&marker));
+        }
         for (from, to) in moved.into_iter().rev() {
             let _ = std::fs::rename(to, from);
         }
@@ -124,6 +144,12 @@ fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
         return Err(e);
     }
     Ok(temp)
+}
+
+/// Name of the marker file stamped into a directory that `--expunge_async` left behind.
+#[cfg(windows)]
+pub fn leftover_marker_name(token: &str) -> String {
+    format!(".zel_expunge_leftover_{token}")
 }
 
 /// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: a detached
@@ -151,14 +177,14 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
     spawn_helper(
         "--internal_async_clean",
-        &parent.join(name),
+        &[parent.join(name).as_os_str()],
         &parent.join("async-clean.log"),
     )
 }
 
-/// Runs this binary detached with `<flag> <target>` (see `zel-client`'s `main`).
+/// Runs this binary detached with `<flag> <args...>` (see `zel-client`'s `main`).
 #[cfg(windows)]
-fn spawn_helper(flag: &str, target: &Path, log: &Path) -> std::io::Result<()> {
+fn spawn_helper(flag: &str, args: &[&std::ffi::OsStr], log: &Path) -> std::io::Result<()> {
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
 
@@ -168,14 +194,15 @@ fn spawn_helper(flag: &str, target: &Path, log: &Path) -> std::io::Result<()> {
         .create(true)
         .append(true)
         .open(log)?;
-    let cwd = target
+    // Never start inside the directories being deleted: a working directory is an open handle.
+    let cwd = Path::new(args[0])
         .parent()
         .and_then(Path::parent)
-        .or_else(|| target.parent())
-        .unwrap_or(target);
+        .or_else(|| Path::new(args[0]).parent())
+        .unwrap_or(Path::new(args[0]));
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg(flag)
-        .arg(target)
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

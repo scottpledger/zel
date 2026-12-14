@@ -553,12 +553,27 @@ pub fn acquire_lock(
     }
 }
 
-/// Finishes `--expunge_async` on Windows (see `zel_server::commands::clean`): waits for the clean
-/// client to exit and release the output-base lock, then holds that lock while deleting what the
-/// command could not move (`server/`, once the old server has exited). Holding the lock means no
-/// other command can be using, or recreate, the output base meanwhile.
+/// Finishes `--expunge_async` on Windows (see `zel_server::commands::clean`).
+///
+/// Waits for the old server (`server_pid`, the process that ran the clean) to exit, so it can no
+/// longer write below the output base, then takes the output-base lock so no command is starting
+/// up there, and deletes only the directories stamped with this expunge's marker. Anything a
+/// later command created at the same paths has no marker and is left alone.
 #[cfg(windows)]
-pub fn run_async_expunge_leftover(output_base: &Path) -> io::Result<()> {
+pub fn run_async_expunge_leftover(
+    output_base: &Path,
+    server_pid: i32,
+    token: &str,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while zel_server::sys::process_alive(server_pid) {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "server {server_pid} is still running"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     let (lock, _) =
         acquire_output_base_lock(output_base, false, true, &mut io::sink()).map_err(|code| {
             io::Error::other(format!(
@@ -566,19 +581,26 @@ pub fn run_async_expunge_leftover(output_base: &Path) -> io::Result<()> {
                 output_base.display()
             ))
         })?;
+    let marker = zel_server::commands::clean::leftover_marker_name(token);
     for entry in fs::read_dir(output_base)?.flatten() {
-        if entry.file_name() == "lock" {
-            continue;
+        let path = entry.path();
+        if path.join(&marker).exists() {
+            zel_server::commands::clean::run_async_deletion(&path)?;
         }
-        zel_server::commands::clean::run_async_deletion(&entry.path())?;
     }
-    // The lock file may be removed while we hold it (it is opened with FILE_SHARE_DELETE).
-    let _ = fs::remove_file(output_base.join("lock"));
+    // Remove the lock file and the output base only if nothing else lives there now. The lock file
+    // may be removed while held (it is opened with FILE_SHARE_DELETE).
+    let only_lock_left = fs::read_dir(output_base)?
+        .flatten()
+        .all(|e| e.file_name() == "lock");
+    if only_lock_left {
+        let _ = fs::remove_file(output_base.join("lock"));
+    }
     drop(lock);
     match fs::remove_dir(output_base) {
         Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        // Not empty (a later command is using it) or already gone: nothing more to do.
+        Err(_) => Ok(()),
     }
 }
 
