@@ -1306,17 +1306,38 @@ fn extract_entries(
         windows_pending.push((link, target));
     }
     #[cfg(not(unix))]
-    materialize_symlinks_as_copies(windows_pending);
+    materialize_symlinks_as_copies(root, windows_pending);
     let _ = archive;
     Ok(())
 }
 
 /// Windows cannot create symlinks without a privilege, and silently dropping them loses files
 /// that archives such as the LLVM toolchain rely on (`bin/llvm-cov.exe` -> `llvm.exe`). Make each
-/// link a copy of its target instead. A link to another link is retried until its target exists;
-/// links whose target is missing are left out, as a dangling symlink would be unusable anyway.
+/// link a copy of its target instead.
+///
+/// Only targets that resolve to a path strictly inside `root` and outside the link itself are
+/// copied: absolute or drive-relative targets, targets that climb out of `root`, and targets that
+/// are the link's own directory or one of its ancestors are skipped. A link to another link is
+/// retried until its target exists, and a directory is not copied while links inside it are still
+/// pending, so the copy sees the finished tree. Links whose target is missing are left out, as a
+/// dangling symlink would be unusable anyway.
 #[cfg(any(not(unix), test))]
-fn materialize_symlinks_as_copies(mut pending: Vec<(PathBuf, String)>) {
+fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String)>) {
+    use std::path::Component;
+
+    fn lexical(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
     fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
         if src.is_dir() {
             fs::create_dir_all(dst)?;
@@ -1329,25 +1350,62 @@ fn materialize_symlinks_as_copies(mut pending: Vec<(PathBuf, String)>) {
             fs::copy(src, dst).map(|_| ())
         }
     }
+
+    let root = lexical(root);
+    // Resolve every link's source up front; unsafe ones are dropped for good.
+    let mut resolved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (link, target) in pending.drain(..) {
+        let target_path = Path::new(&target);
+        let escapes_syntax = target_path.has_root()
+            || target_path
+                .components()
+                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
+        if escapes_syntax {
+            continue;
+        }
+        let Some(parent) = link.parent() else {
+            continue;
+        };
+        let src = lexical(&parent.join(target_path));
+        let link = lexical(&link);
+        if src == root
+            || !src.starts_with(&root)
+            || link.starts_with(&src)
+            || src.starts_with(&link)
+        {
+            continue;
+        }
+        resolved.push((link, src));
+    }
+
+    let mut force = false;
     loop {
-        let before = pending.len();
-        pending.retain(|(link, target)| {
-            let src = match link.parent() {
-                Some(parent) => parent.join(target),
-                None => PathBuf::from(target),
-            };
+        let before = resolved.len();
+        let snapshot: Vec<PathBuf> = resolved.iter().map(|(l, _)| l.clone()).collect();
+        resolved.retain(|(link, src)| {
             if !src.exists() {
+                return true;
+            }
+            if !force && src.is_dir() && snapshot.iter().any(|l| l != link && l.starts_with(src)) {
                 return true;
             }
             if let Some(parent) = link.parent() {
                 let _ = fs::create_dir_all(parent);
             }
             // A failed copy leaves the link out, the same as before this fallback existed.
-            let _ = copy_tree(&src, link);
+            let _ = copy_tree(src, link);
             false
         });
-        if pending.is_empty() || pending.len() == before {
+        if resolved.is_empty() {
             return;
+        }
+        if resolved.len() == before {
+            if force {
+                return;
+            }
+            force = true;
+        } else {
+            force = false;
         }
     }
 }
@@ -4651,21 +4709,48 @@ mod corrupt_tests {
     #[test]
     fn symlinks_become_copies_when_symlinks_are_unavailable() {
         let d = tmpdir("symlink-copies");
+        let outside = tmpdir("symlink-copies-outside");
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        // `bin/../../<name>` really exists, so only the confinement check keeps it out.
+        let sibling = d.parent().unwrap().join("symlink-copies-sibling.txt");
+        fs::write(&sibling, "sibling").unwrap();
         fs::create_dir_all(d.join("bin")).unwrap();
         fs::write(d.join("bin/llvm.exe"), "tool").unwrap();
         fs::create_dir_all(d.join("lib/real")).unwrap();
         fs::write(d.join("lib/real/a.txt"), "a").unwrap();
-        materialize_symlinks_as_copies(vec![
-            // A link to another link is only resolvable on a later pass.
-            (d.join("bin/llvm-cov.exe"), "llvm-ar.exe".to_string()),
-            (d.join("bin/llvm-ar.exe"), "llvm.exe".to_string()),
-            (d.join("lib/dirlink"), "real".to_string()),
-            (d.join("bin/dangling.exe"), "missing.exe".to_string()),
-        ]);
+        fs::write(d.join("lib/real/b.txt"), "b").unwrap();
+        // A link inside a linked directory, whose own target only exists after the first pass.
+        let abs_secret = outside.join("secret.txt").to_string_lossy().into_owned();
+        materialize_symlinks_as_copies(
+            &d,
+            vec![
+                // A link to another link is only resolvable on a later pass.
+                (d.join("bin/llvm-cov.exe"), "llvm-ar.exe".to_string()),
+                (d.join("bin/llvm-ar.exe"), "llvm.exe".to_string()),
+                // The directory link must wait for the link inside it.
+                (d.join("lib/dirlink"), "real".to_string()),
+                (d.join("lib/real/c.txt"), "b.txt".to_string()),
+                (d.join("bin/dangling.exe"), "missing.exe".to_string()),
+                // Unsafe targets are never copied.
+                (
+                    d.join("bin/escape.txt"),
+                    "../../symlink-copies-sibling.txt".to_string(),
+                ),
+                (d.join("bin/absolute.txt"), abs_secret),
+                (d.join("lib/self"), ".".to_string()),
+                (d.join("lib/up"), "..".to_string()),
+            ],
+        );
         assert_eq!(fs::read(d.join("bin/llvm-ar.exe")).unwrap(), b"tool");
         assert_eq!(fs::read(d.join("bin/llvm-cov.exe")).unwrap(), b"tool");
         assert_eq!(fs::read(d.join("lib/dirlink/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(d.join("lib/dirlink/c.txt")).unwrap(), b"b");
         assert!(!d.join("bin/dangling.exe").exists());
+        assert!(!d.join("bin/escape.txt").exists());
+        assert!(!d.join("bin/absolute.txt").exists());
+        assert!(!d.join("lib/self").exists());
+        assert!(!d.join("lib/up").exists());
+        let _ = fs::remove_file(&sibling);
     }
 
     #[test]
