@@ -201,6 +201,7 @@ impl DotBazelChecker {
 
     fn expr(&mut self, e: &Expr) {
         match e {
+            Expr::Cast { value, .. } | Expr::IsInstance { value, .. } => self.expr(value),
             Expr::Lambda { location, .. } => {
                 let m = self.functions_msg();
                 self.err(location, m);
@@ -631,6 +632,7 @@ impl NameWalker<'_> {
                     self.expr(x);
                 }
             }
+            Expr::Cast { value, .. } | Expr::IsInstance { value, .. } => self.expr(value),
             Expr::Lambda { params, body, .. } => {
                 for p in params {
                     if let Some(d) = &p.default {

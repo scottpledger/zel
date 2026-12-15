@@ -147,6 +147,25 @@ pub fn extract_doc_comments(
                 }
             }
             block.push(c.clone());
+        } else if c.has_doc_comment_prefix() && !is_standalone {
+            // Trailing `#:` comment: documents the assignment on the same line.
+            flush_block(
+                &mut block,
+                None,
+                &mut attached,
+                &mut attached_names,
+                &mut unused,
+            );
+            let attached_here = assign_by_line.get(&c.location.line).and_then(|name| {
+                let doc = DocComments::new(vec![c.clone()])?;
+                attached_names
+                    .insert(name.clone())
+                    .then(|| (name.clone(), doc))
+            });
+            match attached_here {
+                Some(pair) => attached.push(pair),
+                None => unused.extend(DocComments::new(vec![c.clone()])),
+            }
         } else {
             let plain_line = if is_standalone {
                 Some(c.location.line)
@@ -488,6 +507,18 @@ pub enum Expr {
         body: Box<Expr>,
         location: Location,
     },
+    /// `cast(T, x)` (`CastExpression.java`); only produced when type syntax is enabled.
+    Cast {
+        type_expr: Box<Expr>,
+        value: Box<Expr>,
+        location: Location,
+    },
+    /// `isinstance(x, T)` (`IsInstanceExpression.java`); only produced when type syntax is enabled.
+    IsInstance {
+        value: Box<Expr>,
+        type_expr: Box<Expr>,
+        location: Location,
+    },
 }
 
 impl Expr {
@@ -508,7 +539,9 @@ impl Expr {
             | Self::Attr { location: loc, .. }
             | Self::Index { location: loc, .. }
             | Self::Slice { location: loc, .. }
-            | Self::Lambda { location: loc, .. } => loc.clone(),
+            | Self::Lambda { location: loc, .. }
+            | Self::Cast { location: loc, .. }
+            | Self::IsInstance { location: loc, .. } => loc.clone(),
         }
     }
 }
@@ -522,6 +555,20 @@ pub enum Stmt {
         location: Location,
         /// Position of the `=` (or augmented operator) token: where Bazel reports errors of the statement.
         op_location: Location,
+        /// Annotation of `name: T = value` (the declaration part of Bazel's `VarStatement`).
+        type_annotation: Option<Expr>,
+    },
+    /// `name: T` without a value (`VarStatement.java`).
+    Var {
+        name: String,
+        type_annotation: Expr,
+        location: Location,
+    },
+    /// `type Name = T` (`TypeAliasStatement.java`).
+    TypeAlias {
+        name: String,
+        value: Expr,
+        location: Location,
     },
     Def(Arc<UserFunctionDef>),
     If {
@@ -551,6 +598,8 @@ impl Stmt {
             | Self::For { location, .. }
             | Self::Return(_, location)
             | Self::Pass(location)
+            | Self::Var { location, .. }
+            | Self::TypeAlias { location, .. }
             | Self::Break(location)
             | Self::Continue(location)
             | Self::Load(_, location) => location.clone(),

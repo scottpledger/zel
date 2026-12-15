@@ -253,6 +253,14 @@ impl BlazeRuntime {
         cfg.semantics.experimental_starlark_type_syntax = parsed
             .get_bool("experimental_starlark_type_syntax")
             .unwrap_or(true);
+        cfg.semantics.experimental_starlark_type_checking = if parsed
+            .get_bool("experimental_starlark_type_checking")
+            .unwrap_or(false)
+        {
+            "on".to_string()
+        } else {
+            "off".to_string()
+        };
         cfg.semantics.incompatible_no_implicit_file_export = parsed
             .get_bool("incompatible_no_implicit_file_export")
             .unwrap_or(false);
@@ -337,6 +345,10 @@ impl BlazeRuntime {
             format!(
                 "type_syntax={}",
                 cfg.semantics.experimental_starlark_type_syntax
+            ),
+            format!(
+                "type_checking={}",
+                cfg.semantics.experimental_starlark_type_checking
             ),
             format!(
                 "implicit_file_export={}",

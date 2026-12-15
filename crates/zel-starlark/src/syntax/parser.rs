@@ -43,11 +43,23 @@ fn token_desc(k: &TokenKind) -> String {
 pub struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// Recognize `cast(T, x)` / `isinstance(x, T)` as type-syntax expressions.
+    type_syntax: bool,
 }
 
 impl Parser {
     pub fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            type_syntax: false,
+        }
+    }
+
+    /// Enables `--experimental_starlark_type_syntax` expressions (`cast`, `isinstance`).
+    pub fn with_type_syntax(mut self, enabled: bool) -> Self {
+        self.type_syntax = enabled;
+        self
     }
 
     fn peek(&self) -> &TokenKind {
@@ -432,22 +444,37 @@ impl Parser {
                         Some(TokenKind::Assign)
                     ) =>
             {
-                // Type alias statement (`type T = struct[...]`): types are not checked; skip.
+                // Type alias statement (`type T = ...`).
                 self.next();
+                let TokenKind::Ident(name) = self.next().kind else {
+                    unreachable!("checked by the match guard");
+                };
                 self.next();
-                self.next();
-                let _ = self.parse_expr()?;
-                Ok(Stmt::Pass(loc))
+                let value = self.parse_expr()?;
+                Ok(Stmt::TypeAlias {
+                    name,
+                    value,
+                    location: loc,
+                })
             }
             _ => {
                 let expr = self.parse_expr_or_tuple()?;
 
                 // Variable annotation: `name: Type` or `name: Type = value`.
-                if matches!(self.peek(), TokenKind::Colon) && matches!(expr, Expr::Ident(..)) {
-                    self.next();
-                    let _ty = self.parse_expr()?;
-                    if !matches!(self.peek(), TokenKind::Assign) {
-                        return Ok(Stmt::Pass(loc));
+                let mut var_annotation = None;
+                if matches!(self.peek(), TokenKind::Colon) {
+                    if let Expr::Ident(name, _) = &expr {
+                        let name = name.clone();
+                        self.next();
+                        let ty = self.parse_expr()?;
+                        if !matches!(self.peek(), TokenKind::Assign) {
+                            return Ok(Stmt::Var {
+                                name,
+                                type_annotation: ty,
+                                location: loc,
+                            });
+                        }
+                        var_annotation = Some(ty);
                     }
                 }
 
@@ -495,6 +522,7 @@ impl Parser {
                         value: rhs,
                         location: loc,
                         op_location,
+                        type_annotation: var_annotation,
                     });
                 }
 
@@ -1020,6 +1048,34 @@ impl Parser {
                         }
                     }
                     self.eat(&TokenKind::RParen)?;
+                    if self.type_syntax
+                        && kw_args.is_empty()
+                        && var_args.is_none()
+                        && kw_var_args.is_none()
+                        && pos_args.len() == 2
+                    {
+                        if let Expr::Ident(name, _) = &expr {
+                            if name == "cast" || name == "isinstance" {
+                                let is_cast = name == "cast";
+                                let second = pos_args.pop().unwrap();
+                                let first = pos_args.pop().unwrap();
+                                expr = if is_cast {
+                                    Expr::Cast {
+                                        type_expr: Box::new(first),
+                                        value: Box::new(second),
+                                        location: loc,
+                                    }
+                                } else {
+                                    Expr::IsInstance {
+                                        value: Box::new(first),
+                                        type_expr: Box::new(second),
+                                        location: loc,
+                                    }
+                                };
+                                continue;
+                            }
+                        }
+                    }
                     expr = Expr::Call {
                         callee: Box::new(expr),
                         pos_args,
@@ -1120,6 +1176,23 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, StarlarkError> {
         let loc = self.loc();
+        if self.type_syntax
+            && matches!(self.peek(), TokenKind::Dot)
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+        {
+            // `...` in `tuple[T, ...]`.
+            self.next();
+            self.next();
+            self.next();
+            return Ok(Expr::Ident("...".to_string(), loc));
+        }
         match self.next().kind {
             TokenKind::Int(i) => Ok(Expr::Literal(Value::Int(i))),
             TokenKind::Float(f) => Ok(Expr::Literal(Value::Float(f))),
