@@ -1287,12 +1287,19 @@ mod tests {
         let live_addr = listener.local_addr().unwrap();
 
         let accept_handle = std::thread::spawn(move || {
-            for _ in 0..3 {
+            // Tolerate stray or reset connections (e.g. a probe that lands on a recycled
+            // ephemeral port): only count exchanges that complete a full ping/pong.
+            let mut served = 0;
+            while served < 3 {
                 let (mut s, _) = listener.accept().unwrap();
                 let mut got = [0u8; 4];
-                s.read_exact(&mut got).unwrap();
+                if s.read_exact(&mut got).is_err() {
+                    continue;
+                }
                 assert_eq!(&got, b"ping");
-                s.write_all(b"pong").unwrap();
+                if s.write_all(b"pong").is_ok() {
+                    served += 1;
+                }
             }
         });
 
@@ -1331,14 +1338,21 @@ mod tests {
         assert_eq!(&reply, b"pong");
         (tr.shutdown)();
 
-        let closed_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let closed_addr = closed_listener.local_addr().unwrap();
-        drop(closed_listener);
-
-        let mut tr2 = connect_addrs(
+        // Simulate a refused first address instead of binding and dropping a real listener:
+        // on macOS the freed ephemeral port can be recycled by a parallel test's listener, so
+        // the "closed" dial would succeed and later be reset (ECONNRESET), making the test flaky.
+        let closed_addr: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        let mut tr2 = connect_addrs_with(
             [closed_addr, live_addr],
             Duration::from_millis(500),
             Some(Duration::from_millis(500)),
+            |addr, timeout| {
+                if *addr == closed_addr {
+                    Err(io::Error::from(io::ErrorKind::ConnectionRefused))
+                } else {
+                    TcpStream::connect_timeout(addr, timeout.unwrap())
+                }
+            },
         )
         .unwrap();
         tr2.writer.write_all(b"ping").unwrap();
