@@ -14,20 +14,24 @@
 
 //! OS-native filesystem change detection (`WatchFsDiffAwareness`).
 //!
-//! On Linux, [`WatchFsDiffAwareness`] uses `inotify` directly via libc FFI syscalls
-//! (`inotify_init1`, `inotify_add_watch`, `inotify_rm_watch`, `read`, `close`) with no external
-//! crates. Directories referenced by Skyframe `FILE_STATE` and `DIRECTORY_LISTING_STATE` nodes
-//! (plus newly created subdirectories) are watched incrementally so warm commands only drain
-//! kernel events instead of statting every tracked file.
-//!
-//! Any condition where kernel events may be incomplete — queue overflow (`IN_Q_OVERFLOW`),
-//! filesystem unmount (`IN_UNMOUNT`), unexpected watch removal (`IN_IGNORED`), directory moves
-//! (`IN_MOVE_SELF` / directory `IN_MOVED_FROM` / `IN_MOVED_TO`), watch-limit exhaustion
-//! (`ENOSPC`), non-OS virtual filesystems, or non-Linux platforms — automatically falls back to
-//! [`StatDiffAwareness`] so incremental correctness is never compromised.
+//! Linux uses inotify, macOS uses FSEvents with kqueue to cover immediate vnode changes,
+//! and Windows uses overlapped `ReadDirectoryChangesW`. Watches are installed before filesystem
+//! nodes are read. Incomplete event streams trigger full reconciliation; non-OS filesystems and
+//! unsupported platforms use the stat checker.
 
 use std::collections::BTreeSet;
 use zel_vfs::PathFragment;
+
+#[cfg(target_os = "macos")]
+mod kqueue;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod native;
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(any(target_os = "windows", test))]
+mod windows_events;
 
 /// Snapshot of filesystem events drained by [`WatchFsDiffAwareness::get_current_view`],
 /// analogous to Bazel's `DiffAwareness.View`.
@@ -39,6 +43,10 @@ pub struct WatchView {
     pub dirty_directories: BTreeSet<PathFragment>,
     /// Newly created or structurally changed directory subtrees; all descendants are affected.
     pub dirty_subtrees: Vec<PathFragment>,
+    /// Directories whose entries changed without identifying the affected names.
+    pub reconcile_subtrees: Vec<PathFragment>,
+    /// Paths reported asynchronously that require reconciliation.
+    pub reconcile_paths: BTreeSet<PathFragment>,
     /// Set when the watcher could not guarantee completeness (overflow, unmount, watch limit,
     /// directory move, unexpected watch removal, or unsupported platform) and a full stat-based
     /// reconciliation must run.
@@ -50,7 +58,38 @@ impl WatchView {
         self.modified_paths.is_empty()
             && self.dirty_directories.is_empty()
             && self.dirty_subtrees.is_empty()
+            && self.reconcile_subtrees.is_empty()
+            && self.reconcile_paths.is_empty()
             && !self.requires_full_fallback
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows", test))]
+    fn affects_path(&self, path: &PathFragment, directory_listing: bool) -> bool {
+        let matches = |paths: &BTreeSet<PathFragment>| {
+            #[cfg(target_os = "windows")]
+            {
+                paths.iter().any(|candidate| {
+                    path.starts_with_ignoring_case(candidate)
+                        && candidate.starts_with_ignoring_case(path)
+                })
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                paths.contains(path)
+            }
+        };
+        matches(&self.modified_paths)
+            || (directory_listing && matches(&self.dirty_directories))
+            || self.dirty_subtrees.iter().any(|subtree| {
+                #[cfg(target_os = "windows")]
+                {
+                    path.starts_with_ignoring_case(subtree)
+                }
+                #[cfg(not(target_os = "windows"))]
+                {
+                    path.starts_with(subtree)
+                }
+            })
     }
 }
 
@@ -738,6 +777,13 @@ mod linux {
             watcher
         }
 
+        pub fn with_root_boundaries_and_exclusions(
+            roots: &[PathFragment],
+            _excluded: &[PathFragment],
+        ) -> Self {
+            Self::with_root_boundaries(roots)
+        }
+
         /// Creates a watcher and recursively watches every existing directory under `roots`.
         pub fn with_roots(roots: &[PathFragment]) -> Self {
             let watcher = Self::with_root_boundaries(roots);
@@ -951,18 +997,13 @@ mod linux {
                     match k {
                         SkyKey::FileState(rp) => {
                             let p = rp.as_path();
-                            if view.modified_paths.contains(&p)
-                                || view.dirty_subtrees.iter().any(|st| p.starts_with(st))
-                            {
+                            if view.affects_path(&p, false) {
                                 dirty_keys.push(k.clone());
                             }
                         }
                         SkyKey::DirectoryListingState(rp) => {
                             let d = rp.as_path();
-                            if view.dirty_directories.contains(&d)
-                                || view.modified_paths.contains(&d)
-                                || view.dirty_subtrees.iter().any(|st| d.starts_with(st))
-                            {
+                            if view.affects_path(&d, true) {
                                 dirty_keys.push(k.clone());
                             }
                         }
@@ -976,7 +1017,7 @@ mod linux {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod fallback {
     use super::WatchView;
     use crate::diff::{DiffAwareness, ModifiedFileSet, StatDiffAwareness};
@@ -1011,6 +1052,13 @@ mod fallback {
 
         pub fn with_root_boundaries(_roots: &[PathFragment]) -> Self {
             Self::new()
+        }
+
+        pub fn with_root_boundaries_and_exclusions(
+            roots: &[PathFragment],
+            _excluded: &[PathFragment],
+        ) -> Self {
+            Self::with_root_boundaries(roots)
         }
 
         pub fn with_roots(_roots: &[PathFragment]) -> Self {
@@ -1073,13 +1121,36 @@ mod fallback {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 pub use fallback::WatchFsDiffAwareness;
 #[cfg(target_os = "linux")]
 pub use linux::WatchFsDiffAwareness;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub use native::WatchFsDiffAwareness;
 
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use linux::{
     parse_inotify_buffer, RawInotifyEvent, IN_IGNORED, IN_ISDIR, IN_MOVED_FROM, IN_MOVED_TO,
     IN_MOVE_SELF, IN_Q_OVERFLOW, IN_UNMOUNT,
 };
+
+#[cfg(test)]
+mod view_tests {
+    use super::*;
+
+    #[test]
+    fn directory_events_and_subtrees_only_affect_their_relevant_nodes() {
+        let mut view = WatchView::default();
+        view.dirty_directories
+            .insert(PathFragment::create("/ws/pkg"));
+        view.dirty_subtrees.push(PathFragment::create("/ws/moved"));
+        view.modified_paths.insert(PathFragment::create("/ws/file"));
+
+        assert!(view.affects_path(&PathFragment::create("/ws/pkg"), true));
+        assert!(!view.affects_path(&PathFragment::create("/ws/pkg"), false));
+        assert!(view.affects_path(&PathFragment::create("/ws/moved/child"), false));
+        assert!(!view.affects_path(&PathFragment::create("/ws/moved-other"), false));
+        assert!(view.affects_path(&PathFragment::create("/ws/file"), false));
+        assert!(view.affects_path(&PathFragment::create("/ws/file"), true));
+    }
+}

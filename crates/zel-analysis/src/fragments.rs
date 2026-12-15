@@ -910,6 +910,14 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
             let reduce_cp = o
                 .s("experimental_java_classpath", "bazel")
                 .to_ascii_uppercase();
+            let import_deps_checking = o
+                .s("experimental_import_deps_checking", "off")
+                .to_ascii_lowercase();
+            if !matches!(import_deps_checking.as_str(), "off" | "warning" | "error") {
+                return Err(format!(
+                    "--experimental_import_deps_checking must be one of off, warning, or error; got '{import_deps_checking}'"
+                ));
+            }
             let gen_java_deps = o.b("java_deps", true) || reduce_cp != "OFF";
             let root_pkg = zel_cmdline::PackageIdentifier::create_in_main_repo("")
                 .map_err(|e| e.to_string())?;
@@ -944,6 +952,10 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                     sv(&o
                         .s("experimental_strict_java_deps", "default")
                         .to_lowercase()),
+                ),
+                f(
+                    "experimental_import_deps_checking",
+                    sv(&import_deps_checking),
                 ),
                 f(
                     "one_version_enforcement_level",
@@ -1615,6 +1627,10 @@ mod tests {
 
         let java = fragment_checked("java", &cfg).unwrap().unwrap();
         assert_eq!(
+            struct_field(&java, "experimental_import_deps_checking"),
+            &sv("off")
+        );
+        assert_eq!(
             struct_field(&java, "default_javac_flags"),
             &mk_list(vec![sv("-Xlint:all,serial"), sv("-Werror")])
         );
@@ -1637,6 +1653,17 @@ mod tests {
             late_bound_label("java", "launcher", &cfg),
             Some(Label::parse_canonical("@@//tools/jdk:custom_launcher").unwrap())
         );
+
+        set_scalar(&mut cfg, "experimental_import_deps_checking", "WARNING");
+        let java = fragment_checked("java", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&java, "experimental_import_deps_checking"),
+            &sv("warning")
+        );
+        set_scalar(&mut cfg, "experimental_import_deps_checking", "invalid");
+        assert!(fragment_checked("java", &cfg)
+            .unwrap_err()
+            .contains("must be one of off, warning, or error"));
 
         // `JavaUtilTest.testDetokenization` + `JavaHelper.tokenizeJavaOptions` (`JavaHelper.java:58-74`):
         // `--arg=val` is single-quoted by `ShellUtils.shellEscape`, and untokenizable `--javacopt`

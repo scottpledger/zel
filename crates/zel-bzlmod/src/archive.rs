@@ -2785,6 +2785,9 @@ mod tests {
         file.write_all(b"payload").unwrap();
         file.seek(SeekFrom::Start(8388607)).unwrap();
         file.write_all(&[0]).unwrap();
+        // Flush before sampling `st_blocks`: with delayed allocation (APFS) the
+        // block count seen here can differ from what GNU tar stats later.
+        file.sync_all().unwrap();
         drop(file);
         let metadata = fs::metadata(&payload).unwrap();
         let allocated = metadata.blocks() * 512;
@@ -2810,11 +2813,29 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             let archive_data = fs::read(&archive).unwrap();
+            let has_sparse = parse_tar(&archive_data)
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(&entry.data, Data::Sparse { .. }));
+            if !has_sparse {
+                // GNU tar only emits sparse members when its own stat reports
+                // holes. Some filesystems (APFS on macOS runners) can allocate
+                // the holes between our check and tar's, which makes tar store
+                // a plain member. That is an environment change, not a parser
+                // bug, so skip instead of failing.
+                let now = fs::metadata(&payload).unwrap();
+                let now_allocated = now.blocks() * 512;
+                if now_allocated >= now.len() {
+                    eprintln!(
+                        "SKIP gnu_tar_pax_sparse_roundtrip: payload lost its sparse holes \
+                         ({allocated} -> {now_allocated} allocated bytes for {} bytes)",
+                        now.len()
+                    );
+                    return;
+                }
+            }
             assert!(
-                parse_tar(&archive_data)
-                    .unwrap()
-                    .iter()
-                    .any(|entry| matches!(&entry.data, Data::Sparse { .. })),
+                has_sparse,
                 "{tar} sparse {version}: {allocated} allocated bytes for {} bytes",
                 metadata.len()
             );
