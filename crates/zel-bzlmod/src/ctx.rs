@@ -3110,13 +3110,20 @@ pub fn run_process(
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let prog = if argv[0].contains('/') || argv[0].contains('\\') {
+        let has_sep = argv[0].contains('/') || argv[0].contains('\\');
+        let mut prog = std::path::PathBuf::from(if has_sep {
             argv[0].replace('/', "\\")
         } else {
             argv[0].clone()
-        };
+        });
+        // CreateProcess resolves a relative program path against *this* process's directory, not
+        // the child's `current_dir`, but POSIX (and Bazel) resolve it against the working
+        // directory: rules_cc runs `./get_env.bat` in the repository directory.
+        if has_sep && prog.is_relative() {
+            prog = wd.join(prog);
+        }
         let mut c = Command::new(&prog);
-        if prog == "cmd.exe" {
+        if argv[0] == "cmd.exe" {
             for arg in &argv[1..] {
                 c.raw_arg(arg);
             }

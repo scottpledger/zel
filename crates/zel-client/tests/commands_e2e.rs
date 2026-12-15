@@ -118,6 +118,18 @@ fn alive(pid: i32) -> bool {
     zel_server::sys::process_alive(pid)
 }
 
+#[cfg(any(unix, windows))]
+fn wait_gone(p: &std::path::Path, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while p.exists() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 fn wait_dead(pid: i32, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -620,14 +632,14 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let o = e.run(&[], &["clean", "--async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let err = s(&o.stderr);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         err.contains("INFO: Starting clean.\n")
             && err.contains("INFO: Output tree moved to ")
             && err.contains("for deletion"),
         "{err}"
     );
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     assert!(
         err.contains("INFO: --async cannot be used on non-Linux platforms"),
         "{err}"
@@ -648,15 +660,17 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let pid2 = e2.pid().unwrap();
     let o = e2.run(&[], &["clean", "--expunge_async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         s(&o.stderr).contains("INFO: Output base moved to "),
         "{}",
         s(&o.stderr)
     );
     assert!(wait_dead(pid2, 10));
-    #[cfg(unix)]
-    assert!(!e2.ob.exists());
+    // On Windows the server's and client's own files stay until they exit; a detached helper
+    // removes them right after.
+    #[cfg(any(unix, windows))]
+    assert!(wait_gone(&e2.ob, 10), "output base deleted");
 
     let bad = e2.run(&["--batch"], &["clean", "foo"]);
     assert_eq!(bad.status.code(), Some(2));
