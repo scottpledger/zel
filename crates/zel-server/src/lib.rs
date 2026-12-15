@@ -27,6 +27,7 @@ mod observability;
 mod post_analysis_query;
 mod query_cmd;
 pub mod sys;
+pub mod system_monitors;
 
 use std::collections::BTreeMap;
 use std::io::{self, BufReader, BufWriter};
@@ -529,6 +530,20 @@ impl BlazeRuntime {
             Err(error) => (None, sleep_flag_error.or(Some(error))),
         };
         let _sleep_guard = sleep_guard;
+        let _system_monitoring = {
+            let monitors = system_monitors::SystemMonitors::global();
+            let ob = self.dirs.output_base.path_string().to_string();
+            let pid = self.server_pid;
+            monitors.set_log_sink(Box::new(move |line| {
+                let _ = zel_exec::layout::append_server_log(
+                    std::path::Path::new(&ob),
+                    pid,
+                    zel_exec::layout::server_start_secs(),
+                    line,
+                );
+            }));
+            system_monitors::CommandMonitoring::start(monitors)
+        };
         // `ClientOptions.clientEnv` / `CommandEnvironment`: only the parsed `--client_env`
         // assignments (both `--client_env=K=V` and `--client_env K=V` forms, last value wins).
         // When omitted, the client environment map is empty (never copies server process env).

@@ -16,6 +16,7 @@
 //! (`src/main/java/com/google/devtools/build/lib/...`) into Rust crates (`zel-vfs`,
 //! `zel-cmdline`, `zel-skyframe`, `zel-util`).
 
+pub mod monitors;
 pub mod native;
 
 use std::ffi::{CStr, CString};

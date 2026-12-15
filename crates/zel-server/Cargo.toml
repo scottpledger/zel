@@ -13,6 +13,7 @@ zel-analysis = { workspace = true }
 zel-bazel-tools = { workspace = true }
 zel-bzlmod = { workspace = true }
 zel-cmdline = { workspace = true }
+zel-ffi-bridge = { workspace = true }
 zel-events = { workspace = true }
 zel-exec = { workspace = true }
 zel-options = { workspace = true }
@@ -26,7 +27,4 @@ zel-skyframe = { workspace = true }
 zel-starlark = { workspace = true }
 zel-util = { workspace = true }
 zel-vfs = { workspace = true }
-
-[target.'cfg(target_os = "macos")'.dependencies]
-zel-ffi-bridge = { workspace = true }
 
