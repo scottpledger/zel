@@ -332,7 +332,10 @@ pub fn resolve_posix_shell_argv0(argv: &mut [String], client_env: &BTreeMap<Stri
     if let Some(arg0) = argv.first_mut() {
         if arg0 == "/bin/bash" || arg0 == "/bin/sh" {
             let sh = resolve_bazel_sh_with(None, client_env, None, |p| Path::new(p).is_file());
-            if sh != "bash.exe" {
+            // A bare `bash.exe` is only the "nothing found" fallback unless `BAZEL_SH` asked for it.
+            let explicit =
+                lookup_env_ci(client_env, "BAZEL_SH").is_some_and(|(_, v)| !v.trim().is_empty());
+            if sh != "bash.exe" || explicit {
                 *arg0 = sh;
             }
         }

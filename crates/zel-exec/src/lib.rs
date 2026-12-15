@@ -3614,7 +3614,12 @@ fn execute_action_with_rewind(
                                 ))
                             }
                         },
-                        None => execute_spawn_local(&spawn, execroot, fs),
+                        None => {
+                            let mut local = spawn.clone();
+                            let client_env = local.client_env.clone().unwrap_or_default();
+                            windows_env::resolve_posix_shell_argv0(&mut local.argv, &client_env);
+                            execute_spawn_local(&local, execroot, fs)
+                        }
                     }
                 };
                 let res = match run {
