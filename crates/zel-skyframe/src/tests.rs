@@ -1421,7 +1421,10 @@ fn watchfs_detects_external_source_edits_inside_excluded_output_base() {
             .has_error());
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    assert!(settled, "watcher kept reporting changes for untouched files");
+    assert!(
+        settled,
+        "watcher kept reporting changes for untouched files"
+    );
     std::fs::write(output.get_relative_str("cache").path_string(), "changed").unwrap();
     std::fs::write(
         external.get_relative_str("repo/input").path_string(),

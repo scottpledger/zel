@@ -482,7 +482,9 @@ fn toolchain_debug_enabled() -> bool {
 
 fn toolchain_debug(msg: impl FnOnce() -> String) {
     if toolchain_debug_enabled() {
-        let mut log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        let mut log = TOOLCHAIN_DEBUG_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if log.len() < 400 {
             log.push(msg());
         }
@@ -808,8 +810,14 @@ pub(crate) fn resolve_toolchains_lazy(
     };
     let mut missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
     if toolchain_debug_enabled() {
-        let log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        missing_descriptions.push_str(&format!("\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}", log.len(), log.join("\n")));
+        let log = TOOLCHAIN_DEBUG_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        missing_descriptions.push_str(&format!(
+            "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
+            log.len(),
+            log.join("\n")
+        ));
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
@@ -976,8 +984,14 @@ pub fn resolve_toolchains(
     };
     let mut missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
     if toolchain_debug_enabled() {
-        let log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
-        missing_descriptions.push_str(&format!("\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}", log.len(), log.join("\n")));
+        let log = TOOLCHAIN_DEBUG_LOG
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        missing_descriptions.push_str(&format!(
+            "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
+            log.len(),
+            log.join("\n")
+        ));
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
