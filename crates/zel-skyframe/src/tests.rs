@@ -1612,7 +1612,29 @@ fn watchfs_top_level_create_only_reconciles_changed_child_subtrees() {
         keys.push(SkyKey::FileState(rooted(&ws, &name)));
     }
     assert!(!exec.evaluator.evaluate(&keys).has_error());
-    watcher.get_diff(&exec.evaluator, fs.as_ref());
+    // FSEvents can still report the fixture writes and `backdate` calls made just before the
+    // stream started, and it may do so after the first reconcile. Drain until the watcher has
+    // been quiet for several consecutive polls so those stale reports cannot reach the measured
+    // diff below.
+    let mut quiet = 0;
+    for _ in 0..100 {
+        match watcher.get_diff(&exec.evaluator, fs.as_ref()) {
+            ModifiedFileSet::Nothing => quiet += 1,
+            diff => {
+                quiet = 0;
+                crate::diff::apply_diff(&exec.evaluator, &diff);
+                assert!(!exec.evaluator.evaluate(&keys).has_error());
+            }
+        }
+        if quiet >= 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        quiet >= 5,
+        "watcher kept reporting changes for untouched files"
+    );
 
     std::fs::write(dir.join("unrelated"), "new").unwrap();
     counting.reset_stats();
