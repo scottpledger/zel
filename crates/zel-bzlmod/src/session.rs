@@ -133,6 +133,25 @@ fn lexically_normalize_cli_path(p: &Path) -> PathBuf {
     }
 }
 
+/// Resolves `--repository_cache` the way `zel info repository_cache` reports it: `None` for an
+/// explicitly empty value (cache disabled), the expanded path for a given value, and `default`
+/// when the flag is absent.
+pub fn info_repository_cache(
+    parsed: &ParsedCommandOptions,
+    workspace: &Path,
+    client_env: &BTreeMap<String, String>,
+    default: PathBuf,
+) -> Option<PathBuf> {
+    match raw(parsed, "repository_cache").last() {
+        Some(s) if s.is_empty() => None,
+        Some(s) => {
+            let user_home = resolve_user_home(client_env);
+            Some(expand_option_path(s, workspace, user_home.as_deref(), cfg!(windows)))
+        }
+        None => Some(default),
+    }
+}
+
 fn resolve_user_home(client_env: &BTreeMap<String, String>) -> Option<String> {
     let non_empty = |v: Option<&String>| v.filter(|s| !s.is_empty()).cloned();
     let non_empty_env = |k: &str| std::env::var(k).ok().filter(|s| !s.is_empty());
@@ -2430,5 +2449,31 @@ mod repo_env_tests {
         let mut c = base.clone();
         c.force = true;
         assert!(!base.matches_for_reuse(&c));
+    }
+}
+
+#[cfg(test)]
+mod info_repository_cache_tests {
+    use super::*;
+
+    fn run(args: &[&str]) -> Option<PathBuf> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let parsed = ParsedCommandOptions::parse_for_command("info", &args).unwrap();
+        info_repository_cache(
+            &parsed,
+            Path::new("/ws"),
+            &BTreeMap::new(),
+            PathBuf::from("/default"),
+        )
+    }
+
+    #[test]
+    fn honors_repository_cache_flag() {
+        assert_eq!(run(&[]), Some(PathBuf::from("/default")));
+        assert_eq!(run(&["--repository_cache="]), None);
+        assert_eq!(
+            run(&["--repository_cache=/custom/cache"]),
+            Some(PathBuf::from("/custom/cache"))
+        );
     }
 }
