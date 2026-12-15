@@ -1820,7 +1820,13 @@ fn dispatch_object_inner(
             })
         }
         "report_progress" => {
-            let _m = str_arg(args, kwr, 0, "status", "")?;
+            let status = str_arg(args, kwr, 0, "status", "")?;
+            let what = if kind == "module_ctx" {
+                "Evaluating module extension"
+            } else {
+                "Fetching repository"
+            };
+            rt.report_progress(format!("{what} {}; {status}", data.name));
             Ok(Value::None)
         }
         "watch" => {

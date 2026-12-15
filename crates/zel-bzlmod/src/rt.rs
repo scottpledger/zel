@@ -73,6 +73,9 @@ impl Default for ExternalOptions {
     }
 }
 
+/// Most `report_progress` events retained per runtime until drained by `Rt::take_progress`.
+const MAX_PROGRESS_EVENTS: usize = 64;
+
 impl ExternalOptions {
     /// Whether `--incompatible_require_repo_extension_metadata` requires metadata from a repo
     /// rule / extension defined in the root module (`in_root`) or elsewhere.
@@ -292,6 +295,8 @@ pub struct Rt {
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
     pub(crate) log: Mutex<Vec<String>>,
+    /// `report_progress` status events (UI-only; not part of the command log).
+    pub(crate) progress: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -568,6 +573,7 @@ impl Rt {
                 ..Default::default()
             }),
             log: Mutex::new(vec![]),
+            progress: Mutex::new(vec![]),
         })
     }
 
@@ -584,6 +590,21 @@ impl Rt {
 
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    /// Drains the progress events emitted by `report_progress` since the last call.
+    pub fn take_progress(&self) -> Vec<String> {
+        std::mem::take(&mut *self.progress.lock().unwrap())
+    }
+
+    pub(crate) fn report_progress(&self, msg: impl Into<String>) {
+        // Progress is advisory UI state: keep only the most recent events so that an unread queue
+        // on a long-lived runtime cannot grow without bound.
+        let mut q = self.progress.lock().unwrap();
+        if q.len() >= MAX_PROGRESS_EVENTS {
+            q.remove(0);
+        }
+        q.push(msg.into());
     }
 
     pub(crate) fn info(&self, msg: impl Into<String>) {
