@@ -38,6 +38,8 @@ pub struct ExternalOptions {
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
+    /// `--incompatible_require_repo_extension_metadata`: `false`, `all` or `root`.
+    pub require_repo_extension_metadata: String,
     pub credential_helpers: Vec<(String, PathBuf)>,
 }
 
@@ -65,7 +67,20 @@ impl Default for ExternalOptions {
             incompatible_enable_deprecated_label_apis: true,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
+            require_repo_extension_metadata: "false".to_string(),
             credential_helpers: Vec::new(),
+        }
+    }
+}
+
+impl ExternalOptions {
+    /// Whether `--incompatible_require_repo_extension_metadata` requires metadata from a repo
+    /// rule / extension defined in the root module (`in_root`) or elsewhere.
+    pub fn requires_repo_extension_metadata(&self, in_root: bool) -> bool {
+        match self.require_repo_extension_metadata.as_str() {
+            "all" => true,
+            "root" => in_root,
+            _ => false,
         }
     }
 }

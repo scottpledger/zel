@@ -6,6 +6,18 @@ use crate::model::*;
 use crate::session::Session;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Identifies a `use_repo` target: the proxy variable name, or `use_extension@<line>` for an
+/// unnamed `use_repo(use_extension(...), ...)` usage whose call starts at that line.
+pub(crate) fn proxy_target(p: &Proxy) -> String {
+    if !p.proxy_name.is_empty() {
+        return p.proxy_name.clone();
+    }
+    let line = p.location.rsplit(':').nth(1).unwrap_or("0");
+    format!("{UNNAMED_PREFIX}{line}")
+}
+
+const UNNAMED_PREFIX: &str = "use_extension@";
+
 pub(crate) struct Fixup {
     /// module file (workspace-relative) -> commands (cmd, proxy name, repos)
     pub(crate) commands: Vec<(String, &'static str, String, Vec<String>)>,
@@ -127,7 +139,7 @@ pub(crate) fn fixup_for(
         commands.push((
             p.containing_module_file.clone(),
             "use_repo_add",
-            p.proxy_name.clone(),
+            proxy_target(p),
             add.into_iter().collect(),
         ));
     }
@@ -136,7 +148,7 @@ pub(crate) fn fixup_for(
         commands.push((
             p.containing_module_file.clone(),
             "use_repo_add",
-            p.proxy_name.clone(),
+            proxy_target(p),
             dev_add.into_iter().collect(),
         ));
     }
@@ -156,7 +168,7 @@ pub(crate) fn fixup_for(
             commands.push((
                 p.containing_module_file.clone(),
                 "use_repo_remove",
-                p.proxy_name.clone(),
+                proxy_target(p),
                 to_remove.into_iter().collect(),
             ));
         }
@@ -229,13 +241,74 @@ fn find_use_repo_calls(src: &str, proxy: &str) -> Vec<(usize, usize)> {
         }
         let Some(end) = end else { break };
         let inner = &src[start + 9..end - 1];
-        let first = inner.split(',').next().unwrap_or("").trim();
-        if first == proxy {
+        let args = split_args(inner);
+        let first = args.first().map(|a| a.as_str()).unwrap_or("");
+        let matched = match proxy.strip_prefix(UNNAMED_PREFIX) {
+            Some(line) => {
+                let line: usize = line.parse().unwrap_or(0);
+                let first_line = src[..start].matches('\n').count() + 1;
+                let last_line = src[..end].matches('\n').count() + 1;
+                first.starts_with("use_extension(") && (first_line..=last_line).contains(&line)
+            }
+            None => first == proxy,
+        };
+        if matched {
             out.push((start, end));
         }
         i = end;
     }
     out
+}
+
+/// Byte offset just past the `<proxy> = use_extension(...)` statement, if there is one.
+fn find_use_extension_assignment_end(src: &str, proxy: &str) -> Option<usize> {
+    let mut search = 0;
+    while let Some(p) = src[search..].find(proxy) {
+        let at = search + p;
+        search = at + proxy.len();
+        let at_line_start = src[..at]
+            .rsplit('\n')
+            .next()
+            .is_some_and(|l| l.trim().is_empty());
+        let rest = src[search..].trim_start();
+        if !at_line_start || !rest.starts_with('=') {
+            continue;
+        }
+        let rest = rest[1..].trim_start();
+        if !rest.starts_with("use_extension(") {
+            continue;
+        }
+        let open = src.len() - rest.len() + "use_extension".len();
+        let b = src.as_bytes();
+        let (mut depth, mut j, mut in_str) = (0i32, open, None);
+        while j < b.len() {
+            let c = b[j];
+            if let Some(q) = in_str {
+                if c == b'\\' {
+                    j += 1;
+                } else if c == q {
+                    in_str = None;
+                }
+            } else if c == b'"' || c == b'\'' {
+                in_str = Some(c);
+            } else if c == b'#' {
+                while j < b.len() && b[j] != b'\n' {
+                    j += 1;
+                }
+                continue;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(j + 1);
+                }
+            }
+            j += 1;
+        }
+        return None;
+    }
+    None
 }
 
 fn split_args(inner: &str) -> Vec<String> {
@@ -314,11 +387,6 @@ fn render_call(args: &[String], multiline: bool) -> String {
 }
 
 fn apply_command(src: &str, cmd: &str, proxy: &str, repos: &[String]) -> Result<String, String> {
-    let proxy = if proxy.is_empty() {
-        "_unnamed_usage"
-    } else {
-        proxy
-    };
     let calls = find_use_repo_calls(src, proxy);
     let q = |r: &String| format!("\"{r}\"");
     match cmd {
@@ -339,9 +407,19 @@ fn apply_command(src: &str, cmd: &str, proxy: &str, repos: &[String]) -> Result<
                 new_src.push_str(&render_call(&args, multiline));
                 new_src.push_str(&src[e..]);
                 Ok(new_src)
+            } else if let Some(end) = find_use_extension_assignment_end(src, proxy) {
+                let args: Vec<String> = std::iter::once(proxy.to_string())
+                    .chain(repos.iter().map(q))
+                    .collect();
+                let mut new_src = String::new();
+                new_src.push_str(&src[..end]);
+                new_src.push('\n');
+                new_src.push_str(&render_call(&args, false));
+                new_src.push_str(&src[end..]);
+                Ok(new_src)
             } else {
                 Err(format!(
-                    "buildozer-style use_repo_add: no use_repo call found for '{proxy}'"
+                    "use_repo_add: no use_repo call or use_extension assignment found for '{proxy}'"
                 ))
             }
         }
@@ -406,19 +484,6 @@ pub fn run_tidy(session: &Session) -> Result<String, (i32, String)> {
             Ok(None) => {}
             Err(e) => errors.push(e),
         }
-    }
-    if errors.is_empty() {
-        let buildozer = rt
-            .external_dir()
-            .join("buildozer++buildozer_binary+buildozer_binary/buildozer.exe");
-        return Err((
-            2,
-            format!(
-                "Unexpected error while running buildozer: java.io.IOException: Cannot run program \"{}\" (in directory \"{}\"): Exec failed, error: 2 (No such file or directory) ",
-                buildozer.display(),
-                session.cfg.workspace.display()
-            ),
-        ));
     }
     let mut by_file: BTreeMap<String, String> = BTreeMap::new();
     let mut changed_fixups = Vec::new();
@@ -500,6 +565,24 @@ mod tests {
     }
 
     #[test]
+    fn unnamed_use_extension_and_missing_use_repo() {
+        let src = "use_repo(\n    use_extension(\"//:e.bzl\", \"e\"),\n    \"a\",\n)\n";
+        let out = apply_command(src, "use_repo_add", "use_extension@1", &["b".into()]).unwrap();
+        assert_eq!(
+            out,
+            "use_repo(\n    use_extension(\"//:e.bzl\", \"e\"),\n    \"a\",\n    \"b\",\n)\n"
+        );
+        let out = apply_command(&out, "use_repo_remove", "use_extension@2", &["a".into()]).unwrap();
+        assert!(!out.contains("\"a\""), "{out}");
+        let bare = "ext = use_extension(\"//:e.bzl\", \"e\")\nfoo()\n";
+        let out = apply_command(bare, "use_repo_add", "ext", &["x".into()]).unwrap();
+        assert_eq!(
+            out,
+            "ext = use_extension(\"//:e.bzl\", \"e\")\nuse_repo(ext, \"x\")\nfoo()\n"
+        );
+    }
+
+    #[test]
     fn test_tidy_removes_invalid_use_repo() {
         use crate::commands::run_bzlmod_command;
         let _hermetic = crate::resolve::scoped_hermetic_bazel_tools();
@@ -520,6 +603,7 @@ r = repository_rule(implementation = _repo_impl)
 
 def _ext_impl(ctx):
     r(name = "valid_repo")
+    return ctx.extension_metadata(root_module_direct_deps = ["valid_repo"], root_module_direct_dev_deps = [])
 ext = module_extension(implementation = _ext_impl)
 "#,
         )
@@ -541,18 +625,11 @@ use_repo(ext, "valid_repo", "invalid_unused")
             "tidy".to_string(),
         ];
         let out = run_bzlmod_command("mod", &a, &ws, &ob);
-        assert_eq!(out.exit_code, 2);
-        assert!(
-            out.stderr
-                .contains("Unexpected error while running buildozer"),
-            "{}",
-            out.stderr
-        );
-
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
         let module_content = std::fs::read_to_string(ws.join("MODULE.bazel")).unwrap();
         assert!(
-            module_content.contains("invalid_unused"),
-            "MODULE.bazel must remain unchanged when buildozer is unavailable: {module_content}"
+            !module_content.contains("invalid_unused"),
+            "invalid import must be removed: {module_content}"
         );
         assert!(
             module_content.contains("valid_repo"),
