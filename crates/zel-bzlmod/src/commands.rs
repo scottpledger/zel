@@ -113,8 +113,11 @@ pub fn run_bzlmod_command_with_env(
     let cfg = match BzlmodConfig::from_parsed(&parsed, workspace, output_base, env) {
         Ok(c) => c,
         Err(e) => {
-            let code = if e.contains("Parsing command line flag --allow_yanked_versions") {
-                37
+            let code = if e.starts_with(crate::session::YANKED_PARSE_ERROR_PREFIX)
+                && (e.contains("command line flag --allow_yanked_versions")
+                    || e.contains("environment variable BZLMOD_ALLOW_YANKED_VERSIONS"))
+            {
+                48
             } else {
                 2
             };

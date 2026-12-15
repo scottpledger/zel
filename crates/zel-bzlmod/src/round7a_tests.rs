@@ -199,6 +199,7 @@ fn isolated_extension_usages_flag_gates_isolate() {
         key: ModuleKey::root(),
         ignore_dev_deps: false,
         isolated_extension_usages: flag,
+        single_package_toolchain_binding: false,
         registry_url: None,
         file_name: "MODULE.bazel".into(),
         include_reader: None,
