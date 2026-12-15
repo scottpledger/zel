@@ -1352,9 +1352,12 @@ fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String
     }
 
     // Windows paths are case-insensitive, so compare them lowercased there.
-    fn norm(p: &Path) -> PathBuf {
+    fn clean(p: &Path) -> PathBuf {
         let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let p = lexical(&p);
+        lexical(&p)
+    }
+    fn norm(p: &Path) -> PathBuf {
+        let p = clean(p);
         if cfg!(windows) {
             PathBuf::from(p.to_string_lossy().to_lowercase())
         } else {
@@ -1371,7 +1374,9 @@ fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String
         let Some(parent) = link.parent() else {
             continue;
         };
-        let src = parent.join(Path::new(&target));
+        // Use the lexically cleaned source for every later filesystem access too, so a `..`
+        // cannot resolve through an existing reparse point to somewhere outside `root`.
+        let src = clean(&parent.join(Path::new(&target)));
         let (src_key, link_key) = (norm(&src), norm(&link));
         if src_key == root_key
             || !src_key.starts_with(&root_key)
