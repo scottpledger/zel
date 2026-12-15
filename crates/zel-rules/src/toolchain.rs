@@ -471,7 +471,6 @@ fn satisfies(p: &ConfiguredTarget, cvs: &[Arc<ConfiguredTarget>]) -> bool {
     cvs.iter().all(|cv| platform_has_value(p, cv))
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Rejection reasons recorded while `ZEL_TOOLCHAIN_DEBUG` is set, appended to the "No matching
 /// toolchains" error to explain why each candidate was skipped.
 static TOOLCHAIN_DEBUG_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -499,6 +498,7 @@ fn constraint_summary(ct: &ConfiguredTarget) -> String {
         .join(",")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_toolchain_candidate(
     tc: &crate::RegisteredToolchain,
     wanted_ty: &Label,
