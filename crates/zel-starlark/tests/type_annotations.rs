@@ -77,3 +77,80 @@ fn unannotated_functions_and_lambdas_have_no_types() {
         assert!(function.return_type.is_none());
     }
 }
+
+fn parse_with_types(source: &str) -> Vec<Stmt> {
+    let tokens = Lexer::new("types.bzl", source).lex_all().unwrap();
+    Parser::new(tokens)
+        .with_type_syntax(true)
+        .parse_module()
+        .unwrap()
+}
+
+#[test]
+fn var_alias_cast_and_isinstance_nodes_are_preserved() {
+    let stmts = parse_with_types(
+        "type Num = int | float\nx: Num\ny: int = 1\nz = cast(int, y)\nb = isinstance(y, int)\n",
+    );
+    assert!(matches!(&stmts[0], Stmt::TypeAlias { name, .. } if name == "Num"));
+    assert!(matches!(&stmts[1], Stmt::Var { name, .. } if name == "x"));
+    assert!(matches!(
+        &stmts[2],
+        Stmt::Assign {
+            type_annotation: Some(_),
+            ..
+        }
+    ));
+    assert!(matches!(
+        &stmts[3],
+        Stmt::Assign {
+            value: Expr::Cast { .. },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &stmts[4],
+        Stmt::Assign {
+            value: Expr::IsInstance { .. },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn isinstance_evaluates_dynamically() {
+    let mut ctx = EvalContext {
+        file_name: "types.bzl".into(),
+        allow_type_syntax: true,
+        ..Default::default()
+    };
+    ctx.eval_str(
+        "a = isinstance(1, int)\nb = isinstance('s', int | str)\nc = isinstance([1, 'x'], list[int])\nd = cast(int, 5)\n",
+    )
+    .unwrap();
+    assert_eq!(ctx.globals.get("a"), Some(&Value::Bool(true)));
+    assert_eq!(ctx.globals.get("b"), Some(&Value::Bool(true)));
+    assert_eq!(ctx.globals.get("c"), Some(&Value::Bool(false)));
+    assert!(matches!(ctx.globals.get("d"), Some(Value::Int(_))));
+}
+
+#[test]
+fn type_checker_is_gated_on_the_flag() {
+    let source = "x: int = 'a'\n";
+    let mut off = EvalContext {
+        file_name: "types.bzl".into(),
+        allow_type_syntax: true,
+        ..Default::default()
+    };
+    assert!(off.eval_file_checked(source, None).is_ok());
+
+    let mut on = EvalContext {
+        file_name: "types.bzl".into(),
+        allow_type_syntax: true,
+        ..Default::default()
+    };
+    on.semantics.experimental_starlark_type_checking = "on".into();
+    let errs = on.eval_file_checked(source, None).unwrap_err();
+    assert_eq!(errs.len(), 1, "{errs:?}");
+    assert!(errs[0].starts_with("types.bzl:1:"), "{errs:?}");
+    assert!(errs[0].contains("cannot assign value of type 'str'"));
+}
