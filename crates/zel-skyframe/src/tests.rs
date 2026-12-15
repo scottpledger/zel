@@ -1407,9 +1407,23 @@ fn watchfs_detects_external_source_edits_inside_excluded_output_base() {
         .evaluator
         .evaluate(&[source.clone(), cache.clone()])
         .has_error());
-    assert_eq!(
-        watcher.get_diff(&exec.evaluator, fs.as_ref()),
-        ModifiedFileSet::Nothing
+    // FSEvents can still report the fixture writes made just before the stream started. Let
+    // those settle (re-evaluating after each report) before asserting that nothing changed.
+    let mut settled = false;
+    for _ in 0..40 {
+        if watcher.get_diff(&exec.evaluator, fs.as_ref()) == ModifiedFileSet::Nothing {
+            settled = true;
+            break;
+        }
+        assert!(!exec
+            .evaluator
+            .evaluate(&[source.clone(), cache.clone()])
+            .has_error());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        settled,
+        "watcher kept reporting changes for untouched files"
     );
     std::fs::write(output.get_relative_str("cache").path_string(), "changed").unwrap();
     std::fs::write(
@@ -1598,7 +1612,29 @@ fn watchfs_top_level_create_only_reconciles_changed_child_subtrees() {
         keys.push(SkyKey::FileState(rooted(&ws, &name)));
     }
     assert!(!exec.evaluator.evaluate(&keys).has_error());
-    watcher.get_diff(&exec.evaluator, fs.as_ref());
+    // FSEvents can still report the fixture writes and `backdate` calls made just before the
+    // stream started, and it may do so after the first reconcile. Drain until the watcher has
+    // been quiet for several consecutive polls so those stale reports cannot reach the measured
+    // diff below.
+    let mut quiet = 0;
+    for _ in 0..100 {
+        match watcher.get_diff(&exec.evaluator, fs.as_ref()) {
+            ModifiedFileSet::Nothing => quiet += 1,
+            diff => {
+                quiet = 0;
+                crate::diff::apply_diff(&exec.evaluator, &diff);
+                assert!(!exec.evaluator.evaluate(&keys).has_error());
+            }
+        }
+        if quiet >= 5 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        quiet >= 5,
+        "watcher kept reporting changes for untouched files"
+    );
 
     std::fs::write(dir.join("unrelated"), "new").unwrap();
     counting.reset_stats();
