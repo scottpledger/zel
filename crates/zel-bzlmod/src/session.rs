@@ -146,7 +146,12 @@ pub fn info_repository_cache(
         Some(s) if s.is_empty() => None,
         Some(s) => {
             let user_home = resolve_user_home(client_env);
-            Some(expand_option_path(s, workspace, user_home.as_deref(), cfg!(windows)))
+            Some(expand_option_path(
+                s,
+                workspace,
+                user_home.as_deref(),
+                cfg!(windows),
+            ))
         }
         None => Some(default),
     }
