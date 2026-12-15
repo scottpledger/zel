@@ -12,7 +12,7 @@ pub(crate) fn proxy_target(p: &Proxy) -> String {
     if !p.proxy_name.is_empty() {
         return p.proxy_name.clone();
     }
-    let line = p.location.rsplitn(3, ':').nth(1).unwrap_or("0");
+    let line = p.location.rsplit(':').nth(1).unwrap_or("0");
     format!("{UNNAMED_PREFIX}{line}")
 }
 
