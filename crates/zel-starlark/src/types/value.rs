@@ -1120,7 +1120,19 @@ impl fmt::Display for Value {
             Self::Int(i) => write!(f, "{i}"),
             Self::Float(fl) => write!(f, "{}", format_float(*fl)),
             Self::String(s) => f.write_str(s),
-            Self::Label(l) => write!(f, "{}", l.unambiguous_canonical_form()),
+            Self::Label(l) => {
+                if AMBIGUOUS_LABEL_STR.with(|c| c.get()) {
+                    // `--noincompatible_unambiguous_label_stringification`: the main repository
+                    // has no prefix.
+                    if l.repository().is_main() {
+                        write!(f, "//{}:{}", l.package_name(), l.name())
+                    } else {
+                        write!(f, "{}", l.unambiguous_canonical_form())
+                    }
+                } else {
+                    write!(f, "{}", l.unambiguous_canonical_form())
+                }
+            }
             Self::List(_) | Self::Tuple(_) | Self::Dict(_) | Self::Set(_) => {
                 f.write_str(&self.repr())
             }
@@ -1201,4 +1213,14 @@ mod tests {
         wrapped.freeze();
         assert!(wrapped.is_immutable());
     }
+}
+
+thread_local! {
+    static AMBIGUOUS_LABEL_STR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Selects `--noincompatible_unambiguous_label_stringification` stringification of labels for
+/// the current thread (used by `cquery --output=starlark`).
+pub fn set_ambiguous_label_stringification(ambiguous: bool) {
+    AMBIGUOUS_LABEL_STR.with(|c| c.set(ambiguous));
 }

@@ -58,7 +58,10 @@ pub use types::range::RangeList;
 pub use types::select::{SelectorElement, SelectorList};
 pub use types::set::StarlarkSet;
 pub use types::struct_value::StructValue;
-pub use types::value::{format_float, int_equals_float, Value, HOST_IS_IMMUTABLE, HOST_REPR};
+pub use types::value::{
+    format_float, int_equals_float, set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE,
+    HOST_REPR,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
