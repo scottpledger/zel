@@ -15,6 +15,7 @@
 //! Native POSIX and Windows process, signal, rlimit, and OS inspection helpers
 //! shared by the client and the daemon (zero external crates).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 
@@ -611,6 +612,89 @@ pub fn cpu_seconds() -> f64 {
     0.0
 }
 
+/// Cumulative host CPU ticks as `(total, idle)` on Linux.
+pub fn system_cpu_ticks() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_proc_stat_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Current host memory use in bytes on Linux.
+pub fn system_memory_used_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_meminfo_used(&std::fs::read_to_string("/proc/meminfo").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Cumulative received/transmitted bytes over non-loopback interfaces on Linux.
+pub fn system_network_bytes() -> Option<(u64, u64)> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_net_dev(&std::fs::read_to_string("/proc/net/dev").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+/// Current resident set size in bytes for a process on Linux.
+pub fn process_resident_bytes(pid: u32) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_vmrss(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Current aggregate resident size of live persistent workers on supported platforms.
+pub fn worker_resident_bytes() -> Option<u64> {
+    let pids = zel_sandbox::worker::live_worker_pids();
+    if pids.is_empty() {
+        return Some(0);
+    }
+    let (total, count) =
+        pids.into_iter().fold(
+            (0u64, 0usize),
+            |(sum, count), pid| match process_resident_bytes(pid) {
+                Some(bytes) => (sum.saturating_add(bytes), count + 1),
+                None => (sum, count),
+            },
+        );
+    (count > 0).then_some(total)
+}
+
+/// CPU, memory and I/O `some avg10` pressure values on Linux.
+pub fn pressure_stall_percentages() -> Option<BTreeMap<String, f64>> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut values = BTreeMap::new();
+        for resource in ["cpu", "memory", "io"] {
+            let text = std::fs::read_to_string(format!("/proc/pressure/{resource}")).ok()?;
+            parse_pressure(resource, &text, &mut values);
+        }
+        Some(values)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// Lifts soft `RLIMIT_NOFILE` and `RLIMIT_NPROC` up to their hard limits (`UnlimitResources` in
 /// `blaze_util_posix.cc`, capped on macOS by `kern.maxfilesperproc` and `kern.maxprocperuid`).
 pub fn unlimit_resources() {
@@ -881,5 +965,151 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(!process_alive(pid));
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
+    let line = text.lines().find(|line| line.starts_with("cpu "))?;
+    let values: Vec<u64> = line
+        .split_whitespace()
+        .skip(1)
+        .filter_map(|v| v.parse().ok())
+        .collect();
+    if values.len() < 4 {
+        return None;
+    }
+    let total = values.iter().take(8).copied().sum();
+    let idle = values[3].saturating_add(values.get(4).copied().unwrap_or(0));
+    Some((total, idle))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_meminfo_used(text: &str) -> Option<u64> {
+    let values: BTreeMap<&str, u64> = text
+        .lines()
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            let kb = value.split_whitespace().next()?.parse().ok()?;
+            Some((key, kb))
+        })
+        .collect();
+    let total = values.get("MemTotal")?;
+    let available = values.get("MemAvailable")?;
+    Some(total.saturating_sub(*available).saturating_mul(1024))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_net_dev(text: &str) -> Option<(u64, u64)> {
+    let mut rx = 0u64;
+    let mut tx = 0u64;
+    let mut found = false;
+    for line in text.lines().skip(2) {
+        let Some((iface, values)) = line.split_once(':') else {
+            continue;
+        };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let values: Vec<u64> = values
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if values.len() < 9 {
+            continue;
+        }
+        rx = rx.saturating_add(values[0]);
+        tx = tx.saturating_add(values[8]);
+        found = true;
+    }
+    found.then_some((rx, tx))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_vmrss(text: &str) -> Option<u64> {
+    let kb = text.lines().find_map(|line| {
+        let rest = line.strip_prefix("VmRSS:")?;
+        rest.split_whitespace().next()?.parse::<u64>().ok()
+    })?;
+    Some(kb.saturating_mul(1024))
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_pressure(resource: &str, text: &str, values: &mut BTreeMap<String, f64>) {
+    for metric in ["some", "full"] {
+        if resource == "cpu" && metric == "full" {
+            continue;
+        }
+        let Some(line) = text
+            .lines()
+            .find(|line| line.starts_with(&format!("{metric} ")))
+        else {
+            continue;
+        };
+        let Some(avg10) = line.split_whitespace().find_map(|item| {
+            let value = item.strip_prefix("avg10=")?;
+            value.parse::<f64>().ok()
+        }) else {
+            continue;
+        };
+        let key = if resource == "cpu" {
+            "cpu".to_string()
+        } else {
+            format!("{resource}-{metric}")
+        };
+        values.insert(key, avg10);
+    }
+}
+
+#[cfg(test)]
+mod proc_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_stat_cpu() {
+        let text = "cpu  100 10 50 800 40 0 0 0 0 0\ncpu0 1 1 1 1 1\n";
+        // total sums the first eight fields; idle is idle + iowait.
+        assert_eq!(parse_proc_stat_cpu(text), Some((1000, 840)));
+        assert_eq!(parse_proc_stat_cpu("cpu  1 2\n"), None);
+        assert_eq!(parse_proc_stat_cpu(""), None);
+    }
+
+    #[test]
+    fn parses_meminfo_used() {
+        let text = "MemTotal:       1000 kB\nMemFree: 10 kB\nMemAvailable:    400 kB\n";
+        assert_eq!(parse_meminfo_used(text), Some(600 * 1024));
+        assert_eq!(parse_meminfo_used("MemTotal: 1 kB\n"), None);
+    }
+
+    #[test]
+    fn parses_net_dev_excluding_loopback() {
+        let text = "Inter-|   Receive\n face |bytes\n    lo: 999 1 0 0 0 0 0 0 999 1 0 0 0 0 0 0\n  eth0: 100 1 0 0 0 0 0 0 200 1 0 0 0 0 0 0\n  eth1: 5 1 0 0 0 0 0 0 7 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(text), Some((105, 207)));
+        let only_lo = "h\nh\n    lo: 1 1 0 0 0 0 0 0 1 1 0 0 0 0 0 0\n";
+        assert_eq!(parse_net_dev(only_lo), None);
+    }
+
+    #[test]
+    fn parses_worker_rss_and_aggregates() {
+        let a = parse_vmrss("Name: x\nVmRSS:\t   2048 kB\n").unwrap();
+        let b = parse_vmrss("VmRSS: 1 kB\n").unwrap();
+        assert_eq!(a, 2048 * 1024);
+        assert_eq!(a + b, 2049 * 1024);
+        assert_eq!(parse_vmrss("Name: x\n"), None);
+    }
+
+    #[test]
+    fn parses_pressure_lines() {
+        let mut v = BTreeMap::new();
+        parse_pressure("cpu", "some avg10=1.50 avg60=0 avg300=0 total=1\n", &mut v);
+        parse_pressure(
+            "io",
+            "some avg10=2.25 avg60=0 avg300=0 total=1\nfull avg10=0.75 avg60=0 avg300=0 total=1\n",
+            &mut v,
+        );
+        assert_eq!(v.get("cpu"), Some(&1.5));
+        assert_eq!(v.get("io-some"), Some(&2.25));
+        assert_eq!(v.get("io-full"), Some(&0.75));
+        assert_eq!(v.len(), 3);
     }
 }

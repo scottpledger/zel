@@ -26,8 +26,9 @@ use crate::engine::{EvaluationOptions, EvaluationResult, InMemoryMemoizingEvalua
 use crate::recording_fs::RecordingFileSystem;
 use crate::{
     DirectoryListingStateFunction, Environment, FileStateFunction, PackageFunction,
-    PackageLoadContext, PackageLoadFunction, PackageLoadValue, PackageLookupFunction, SkyFunction,
-    SkyFunctionError, SkyFunctionName, SkyKey, SkyValue, StringSkyValue, LOADING_OPTIONS_KEY,
+    PackageLoadContext, PackageLoadFunction, PackageLoadValue, PackageLookupFunction, ProfilerSlot,
+    SkyFunction, SkyFunctionError, SkyFunctionName, SkyKey, SkyValue, StringSkyValue,
+    LOADING_OPTIONS_KEY,
 };
 use std::any::Any;
 use std::sync::atomic::Ordering;
@@ -61,6 +62,7 @@ pub struct SkyframeExecutor {
     analysis_cache_discarded: std::sync::atomic::AtomicBool,
     package_load_keep_going: std::sync::atomic::AtomicBool,
     package_load_threads: std::sync::atomic::AtomicUsize,
+    profiler: ProfilerSlot,
 }
 
 impl SkyframeExecutor {
@@ -86,6 +88,7 @@ impl SkyframeExecutor {
         repo_resolver: zel_packages::lookup::RepoResolverSlot,
     ) -> Arc<Self> {
         let mut evaluator = InMemoryMemoizingEvaluator::new();
+        let profiler = Arc::new(RwLock::new(None));
         let pkg_ctx = Arc::new(PackageLoadContext::default());
         let deleted_packages = Arc::new(RwLock::new(std::collections::BTreeSet::new()));
         let diff = Arc::new(RwLock::new(default_awareness()));
@@ -99,17 +102,19 @@ impl SkyframeExecutor {
         evaluator
             .register_function(
                 SkyFunctionName::FILE_STATE,
-                Arc::new(FileStateFunction::with_watch_hook(
+                Arc::new(FileStateFunction::with_watch_hook_and_profiler(
                     Arc::clone(&raw_fs),
                     Arc::clone(&watch_hook),
+                    Arc::clone(&profiler),
                 )),
             )
             .register_function(SkyFunctionName::FILE, Arc::new(crate::FileFunction))
             .register_function(
                 SkyFunctionName::DIRECTORY_LISTING,
-                Arc::new(DirectoryListingStateFunction::with_watch_hook(
+                Arc::new(DirectoryListingStateFunction::with_watch_hook_and_profiler(
                     Arc::clone(&raw_fs),
                     watch_hook,
+                    Arc::clone(&profiler),
                 )),
             )
             .register_function(
@@ -159,6 +164,7 @@ impl SkyframeExecutor {
             analysis_cache_discarded: std::sync::atomic::AtomicBool::new(false),
             package_load_keep_going: std::sync::atomic::AtomicBool::new(true),
             package_load_threads: std::sync::atomic::AtomicUsize::new(4),
+            profiler,
         })
     }
 
@@ -178,6 +184,10 @@ impl SkyframeExecutor {
     /// into dependencies.
     pub fn recording_fs(&self) -> Arc<dyn FileSystem> {
         Arc::clone(&self.recording_fs)
+    }
+
+    pub fn set_profiler(&self, profiler: Option<Arc<zel_events::profiler::Profiler>>) {
+        *self.profiler.write().unwrap() = profiler;
     }
 
     pub fn set_diff_awareness(&self, d: Arc<dyn DiffAwareness>) {
