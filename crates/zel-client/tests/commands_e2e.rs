@@ -521,10 +521,17 @@ fn help_topics() {
     assert!(comp.starts_with("BAZEL_COMMAND_LIST=\""), "{comp}");
     let compb = s(&e.run(&["--batch"], &["help", "completion", "bash"]).stdout);
     assert!(compb.contains("BAZEL_COMMAND_BUILD_FLAGS=\""));
-    let bad = e.run(&["--batch"], &["help", "completion", "zsh"]);
+    let compf = s(&e.run(&["--batch"], &["help", "completion", "fish"]).stdout);
+    assert!(compf.contains("complete -c zel"));
+    assert!(compf.contains("complete -c bazel"));
+    let compz = s(&e.run(&["--batch"], &["help", "completion", "zsh"]).stdout);
+    assert!(compz.starts_with("#compdef zel bazel"));
+    assert!(compz.contains("query --output=label //..."));
+    let bad = e.run(&["--batch"], &["help", "completion", "fishy"]);
     assert_eq!(bad.status.code(), Some(2));
-    assert!(s(&bad.stderr)
-        .contains("The completion command only supports 'bash' as an argument, got 'zsh'"));
+    assert!(s(&bad.stderr).contains(
+        "The completion command only supports 'bash', 'fish', or 'zsh' as an argument, got 'fishy'"
+    ));
     let nc = e.run(&["--batch"], &["help", "nosuch"]);
     assert_eq!(nc.status.code(), Some(2));
     assert!(s(&nc.stderr).contains("ERROR: 'nosuch' is not a known command"));
