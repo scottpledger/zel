@@ -2859,6 +2859,28 @@ mod tests {
     }
 
     #[test]
+    fn report_progress_emits_progress_events() {
+        let e = setup(
+            "report_progress_events",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='p')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.report_progress('working hard')\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
+        );
+        e.rt.fetch_repo("+r+p").unwrap();
+        let events = e.rt.take_progress();
+        assert_eq!(
+            events,
+            vec!["Fetching repository +r+p; working hard"],
+            "{events:?}"
+        );
+        assert!(e.rt.take_log().iter().all(|l| !l.contains("working hard")));
+    }
+
+    #[test]
     fn require_repo_extension_metadata_flag_and_private_innate_rules() {
         let e = setup(
             "require_metadata_flag",

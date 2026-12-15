@@ -292,6 +292,8 @@ pub struct Rt {
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
     pub(crate) log: Mutex<Vec<String>>,
+    /// `report_progress` status events (UI-only; not part of the command log).
+    pub(crate) progress: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -568,6 +570,7 @@ impl Rt {
                 ..Default::default()
             }),
             log: Mutex::new(vec![]),
+            progress: Mutex::new(vec![]),
         })
     }
 
@@ -584,6 +587,15 @@ impl Rt {
 
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    /// Drains the progress events emitted by `report_progress` since the last call.
+    pub fn take_progress(&self) -> Vec<String> {
+        std::mem::take(&mut *self.progress.lock().unwrap())
+    }
+
+    pub(crate) fn report_progress(&self, msg: impl Into<String>) {
+        self.progress.lock().unwrap().push(msg.into());
     }
 
     pub(crate) fn info(&self, msg: impl Into<String>) {
