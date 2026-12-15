@@ -56,6 +56,18 @@ pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> b
     }
 }
 
+pub(crate) fn runfiles_enabled(p: &ParsedCommandOptions) -> bool {
+    match opt_last(p, "enable_runfiles").as_deref() {
+        None | Some("auto") => !cfg!(windows),
+        Some("0") | Some("false") | Some("no") => false,
+        Some(_) => true,
+    }
+}
+
+fn check_build_up_to_date(p: &ParsedCommandOptions) -> bool {
+    opt_bool(p, "check_up_to_date", false) || opt_bool(p, "check_tests_up_to_date", false)
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
@@ -798,7 +810,8 @@ pub(crate) fn run_build_actions(
         Vec::new()
     };
     zel_exec::PRETTY_SUBCOMMANDS.store(
-        opt_last(parsed, "subcommands").as_deref() == Some("pretty_print"),
+        opt_last(parsed, "subcommands")
+            .is_some_and(|value| value.eq_ignore_ascii_case("pretty_print")),
         std::sync::atomic::Ordering::Relaxed,
     );
     let invocation_id = reporter.invocation_id();
@@ -903,7 +916,7 @@ pub(crate) fn run_build_actions(
         workspace_dir: Some(workspace_dir.clone()),
         runtime: runtime.clone(),
         digest: server_digest_function(),
-        check_up_to_date: opt_bool(parsed, "check_up_to_date", false),
+        check_up_to_date: check_build_up_to_date(parsed),
         client_env: client_env.clone(),
         explain: explain_path,
         output_filter,
@@ -966,7 +979,7 @@ pub(crate) fn run_build_actions(
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
         tool_runfiles: {
             let mut tr = BTreeMap::new();
-            let enable_rf = opt_bool(parsed, "enable_runfiles", true);
+            let enable_rf = runfiles_enabled(parsed);
             let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
             for ct in targets {
                 if let Some(rs) = &ct.runfiles_support {
@@ -1665,7 +1678,7 @@ pub(crate) fn build_target_runfiles(
     }
     let exe_abs = execroot.join(exe.exec_path.path_string());
     let opts = RunfilesTreeOptions {
-        enable_runfiles: opt_bool(parsed, "enable_runfiles", true),
+        enable_runfiles: runfiles_enabled(parsed),
         legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
         repo_mapping: ct
             .runfiles_support
@@ -2456,7 +2469,7 @@ pub(crate) fn run_tests(
             });
         {
             let opts = RunfilesTreeOptions {
-                enable_runfiles: opt_bool(parsed, "enable_runfiles", true),
+                enable_runfiles: runfiles_enabled(parsed),
                 legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
                 repo_mapping: ct
                     .runfiles_support
@@ -4207,6 +4220,29 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 mod tests {
     use super::*;
     use zel_exec::test_runner::{AttemptResult, TestResult, TestSpec, TestStatus};
+
+    #[test]
+    fn runfiles_auto_and_explicit_values() {
+        for (args, expected) in [
+            (vec![], !cfg!(windows)),
+            (vec!["--enable_runfiles=auto"], !cfg!(windows)),
+            (vec!["--enable_runfiles=yes"], true),
+            (vec!["--enable_runfiles=no"], false),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
+            assert_eq!(runfiles_enabled(&parsed), expected);
+        }
+    }
+
+    #[test]
+    fn checking_tests_also_checks_build_actions() {
+        let args = ["--check_tests_up_to_date", "--nocheck_up_to_date"].map(String::from);
+        let parsed = ParsedCommandOptions::parse_for_command("test", &args).unwrap();
+        assert!(check_build_up_to_date(&parsed));
+        let parsed = ParsedCommandOptions::parse_for_command("test", &[]).unwrap();
+        assert!(!check_build_up_to_date(&parsed));
+    }
 
     #[test]
     fn runs_per_test_detects_flakes_per_shard_and_incomplete() {

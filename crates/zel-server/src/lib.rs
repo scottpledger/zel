@@ -396,7 +396,10 @@ impl BlazeRuntime {
                 roots.push(ext);
             }
             self.skyframe.set_diff_awareness(Arc::new(
-                zel_skyframe::WatchFsDiffAwareness::with_root_boundaries(&roots),
+                zel_skyframe::WatchFsDiffAwareness::with_root_boundaries_and_exclusions(
+                    &roots,
+                    std::slice::from_ref(&self.dirs.output_base),
+                ),
             ));
         } else {
             self.skyframe
@@ -1012,6 +1015,7 @@ impl BlazeRuntime {
             env_inv_id.as_deref(),
             &self.client_env(),
         );
+        obs.set_skyframe_executor(self.skyframe.clone());
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
