@@ -1212,7 +1212,15 @@ pub fn execute_spawn_local_with(
         if attempts >= retries || !local_exit_crashed(result.exit_code) || hooks.is_cancelled() {
             return Ok(result);
         }
-        std::thread::sleep(std::time::Duration::from_secs(u64::from(attempts)));
+        // Sleep in short slices so a cancelled dynamic-execution branch stops promptly.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_secs(u64::from(attempts));
+        while std::time::Instant::now() < deadline {
+            if hooks.is_cancelled() {
+                return Err(cancelled_error());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
         attempts += 1;
     }
 }

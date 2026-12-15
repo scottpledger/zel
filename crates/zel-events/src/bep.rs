@@ -1015,9 +1015,25 @@ impl BuildEventStreamer {
                 } else if chain.len() > 1 {
                     // The UI writes its buffered output as one chunk per stream, so everything
                     // pending is carried by a single progress event.
+                    // `--bes_outerr_chunk_size` still bounds each piece.
+                    let max = if st.outerr_chunk_size == 0 {
+                        DEFAULT_OUTERR_CHUNK_SIZE
+                    } else {
+                        st.outerr_chunk_size
+                    };
                     let o: String = chain.iter().map(|p| p.0.as_str()).collect();
                     let e: String = chain.iter().map(|p| p.1.as_str()).collect();
-                    chain = vec![(o, e)];
+                    let o = if o.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::split_chunks(o, max)
+                    };
+                    let e = if e.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::split_chunks(e, max)
+                    };
+                    chain = pairs(&o, &e);
                 }
                 for (o, e) in chain {
                     let n = Self::progress_node(st.progress_count, &o, &e, Some(id), true);
@@ -2778,6 +2794,43 @@ mod tests {
                 id.which_oneof("id").unwrap().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn progress_events_respect_outerr_chunk_size() {
+        let (s, mem) = streamer();
+        s.set_outerr_chunk_size(4);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0), ids::build_finished()],
+        ));
+        s.report_stderr("abcdefghij");
+        s.post(BepBuilder::build_finished(
+            "SUCCESS",
+            0,
+            1_700_000_001_000,
+            None,
+        ));
+        let evs = mem.events.lock().unwrap();
+        let pieces: Vec<String> = evs
+            .iter()
+            .filter_map(|e| {
+                e.get_msg("progress")
+                    .map(|p| p.get_str("stderr").to_string())
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert!(pieces.iter().all(|p| p.len() <= 4), "{pieces:?}");
+        assert_eq!(pieces.concat(), "abcdefghij");
     }
 
     #[test]
