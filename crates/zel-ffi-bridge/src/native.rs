@@ -525,7 +525,10 @@ mod unix_impl {
 
         #[cfg(target_os = "macos")]
         pub fn prevent_sleep() -> io::Result<SleepPreventionGuard> {
-            let assertion_type = CString::new("NoIdleSleep").expect("static string has no NUL");
+            // `kIOPMAssertionTypeNoIdleSleep`; the bare "NoIdleSleep" is rejected with
+            // kIOReturnBadArgument.
+            let assertion_type =
+                CString::new("NoIdleSleepAssertion").expect("static string has no NUL");
             let name = CString::new("Zel command execution").expect("static string has no NUL");
             // SAFETY: both strings are NUL terminated and the encoding is kCFStringEncodingUTF8.
             let cf_assertion_type = unsafe {
@@ -709,7 +712,15 @@ mod unix_impl {
                     return Vec::new();
                 }
                 bytes.truncate(len);
-                return parse_iflist2(&bytes);
+                // `NET_RT_IFLIST2` counters wrap at 32 bits on current macOS, so prefer the
+                // 64-bit `ifmibdata` counters (what `netstat -ib` reports) when available.
+                return parse_iflist2(&bytes)
+                    .into_iter()
+                    .map(|(name, received, sent)| match ifmib_byte_counters(&name) {
+                        Some((received, sent)) => (name, received, sent),
+                        None => (name, received, sent),
+                    })
+                    .collect();
             }
             #[cfg(not(target_os = "macos"))]
             {
@@ -729,6 +740,50 @@ mod unix_impl {
                     })
                     .collect()
             }
+        }
+
+        /// 64-bit `(received, sent)` byte counters from `net.link.generic.ifdata.<index>.general`.
+        #[cfg(target_os = "macos")]
+        fn ifmib_byte_counters(name: &str) -> Option<(u64, u64)> {
+            extern "C" {
+                fn if_nametoindex(name: *const c_char) -> c_uint;
+            }
+            // `struct ifmibdata` is `ifmd_name[16]`, 9 `u32` fields, then a packed `if_data64`
+            // that starts at byte 52; `ifi_ibytes`/`ifi_obytes` sit at 64/72 bytes into it.
+            const IF_DATA_OFFSET: usize = 52;
+            const IBYTES_OFFSET: usize = IF_DATA_OFFSET + 64;
+            const OBYTES_OFFSET: usize = IF_DATA_OFFSET + 72;
+            let name = CString::new(name).ok()?;
+            // SAFETY: `name` is NUL terminated.
+            let index = unsafe { if_nametoindex(name.as_ptr()) };
+            if index == 0 {
+                return None;
+            }
+            // CTL_NET, PF_LINK, NETLINK_GENERIC, IFMIB_IFDATA, <index>, IFDATA_GENERAL
+            let mut mib = [4, 18, 0, 2, index as c_int, 1];
+            let mut data = [0u8; 256];
+            let mut len = data.len();
+            // SAFETY: `data` is writable for `len` bytes and the MIB has six entries.
+            if unsafe {
+                sysctl(
+                    mib.as_mut_ptr(),
+                    mib.len() as c_uint,
+                    data.as_mut_ptr().cast(),
+                    &mut len,
+                    std::ptr::null_mut(),
+                    0,
+                )
+            } != 0
+                || len < OBYTES_OFFSET + 8
+            {
+                return None;
+            }
+            let u64_at = |offset: usize| {
+                data.get(offset..offset + 8)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u64::from_ne_bytes)
+            };
+            Some((u64_at(IBYTES_OFFSET)?, u64_at(OBYTES_OFFSET)?))
         }
 
         #[cfg(any(target_os = "macos", test))]
@@ -762,11 +817,13 @@ mod unix_impl {
                 let Some(message_len) = u16_at(bytes, 0).map(usize::from) else {
                     break;
                 };
-                if message_len < HEADER_LEN || message_len > bytes.len() {
+                // Interface messages are interleaved with shorter ones (for example
+                // `RTM_NEWMADDR2`), so only the interface info messages need `HEADER_LEN`.
+                if message_len < 4 || message_len > bytes.len() {
                     break;
                 }
                 let message = &bytes[..message_len];
-                if message[3] == IFINFO2 {
+                if message[3] == IFINFO2 && message_len >= HEADER_LEN {
                     let addrs = u32_at(message, ADDRS_OFFSET).unwrap_or_default();
                     let name = if addrs & IFNAME_ADDR_BIT != 0 {
                         let mut address_offset = HEADER_LEN;
@@ -816,6 +873,27 @@ mod unix_impl {
         #[cfg(test)]
         mod tests {
             use super::*;
+
+            #[test]
+            fn parse_iflist2_skips_short_interleaved_messages() {
+                let mut short = vec![0u8; 20];
+                short[0..2].copy_from_slice(&20u16.to_ne_bytes());
+                short[3] = 0x14;
+                let mut message = vec![0u8; 172];
+                message[0..2].copy_from_slice(&172u16.to_ne_bytes());
+                message[3] = 0x12;
+                message[4..8].copy_from_slice(&(1u32 << 4).to_ne_bytes());
+                message[96..104].copy_from_slice(&7u64.to_ne_bytes());
+                message[160] = 11;
+                message[161] = 18;
+                message[165] = 3;
+                message[168..171].copy_from_slice(b"en1");
+                let mut bytes = short.clone();
+                bytes.extend(&message);
+                bytes.extend(&short);
+                bytes.extend(&message);
+                assert_eq!(parse_iflist2(&bytes).len(), 2);
+            }
 
             #[test]
             fn parses_iflist2_interface_byte_counters() {
