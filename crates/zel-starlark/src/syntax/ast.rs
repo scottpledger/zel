@@ -147,6 +147,25 @@ pub fn extract_doc_comments(
                 }
             }
             block.push(c.clone());
+        } else if c.has_doc_comment_prefix() && !is_standalone {
+            // Trailing `#:` comment: documents the assignment on the same line.
+            flush_block(
+                &mut block,
+                None,
+                &mut attached,
+                &mut attached_names,
+                &mut unused,
+            );
+            let attached_here = assign_by_line.get(&c.location.line).and_then(|name| {
+                let doc = DocComments::new(vec![c.clone()])?;
+                attached_names
+                    .insert(name.clone())
+                    .then(|| (name.clone(), doc))
+            });
+            match attached_here {
+                Some(pair) => attached.push(pair),
+                None => unused.extend(DocComments::new(vec![c.clone()])),
+            }
         } else {
             let plain_line = if is_standalone {
                 Some(c.location.line)

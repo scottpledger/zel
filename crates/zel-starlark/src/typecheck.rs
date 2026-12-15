@@ -45,6 +45,8 @@ pub enum StarlarkType {
     Set(Box<StarlarkType>),
     /// A fixed-length tuple.
     Tuple(Vec<StarlarkType>),
+    /// A variable-length homogeneous tuple, `tuple[T, ...]`.
+    VarTuple(Box<StarlarkType>),
     Collection(Box<StarlarkType>),
     Sequence(Box<StarlarkType>),
     Mapping(Box<StarlarkType>, Box<StarlarkType>),
@@ -102,9 +104,12 @@ impl StarlarkType {
             | (T::Set(a), T::Collection(b))
             | (T::Sequence(a), T::Collection(b))
             | (T::Collection(a), T::Collection(b)) => a.is_assignable_to(b),
-            (T::Tuple(items), T::Sequence(b)) | (T::Tuple(items), T::Collection(b)) => {
-                items.iter().all(|i| i.is_assignable_to(b))
-            }
+            (T::Tuple(items), T::Sequence(b))
+            | (T::Tuple(items), T::Collection(b))
+            | (T::Tuple(items), T::VarTuple(b)) => items.iter().all(|i| i.is_assignable_to(b)),
+            (T::VarTuple(a), T::VarTuple(b))
+            | (T::VarTuple(a), T::Sequence(b))
+            | (T::VarTuple(a), T::Collection(b)) => a.is_assignable_to(b),
             (T::Dict(k, _), T::Collection(b)) | (T::Mapping(k, _), T::Collection(b)) => {
                 k.is_assignable_to(b)
             }
@@ -136,6 +141,10 @@ impl StarlarkType {
                 Value::Tuple(vs) => {
                     vs.len() == items.len() && items.iter().zip(vs).all(|(t, v)| t.matches(v))
                 }
+                _ => false,
+            },
+            T::VarTuple(e) => match value {
+                Value::Tuple(vs) => vs.iter().all(|v| e.matches(v)),
                 _ => false,
             },
             T::Sequence(e) => match value {
@@ -180,6 +189,7 @@ impl fmt::Display for StarlarkType {
                 }
                 f.write_str("]")
             }
+            T::VarTuple(e) => write!(f, "tuple[{e}, ...]"),
             T::Collection(e) => write!(f, "Collection[{e}]"),
             T::Sequence(e) => write!(f, "Sequence[{e}]"),
             T::Mapping(k, v) => write!(f, "Mapping[{k}, {v}]"),
@@ -235,7 +245,7 @@ pub fn resolve_type(expr: &Expr, aliases: &Aliases) -> Result<StarlarkType, Type
                 "list" => T::List(any()),
                 "set" => T::Set(any()),
                 "dict" => T::Dict(any(), any()),
-                "tuple" => T::Sequence(any()),
+                "tuple" => T::VarTuple(any()),
                 "Collection" => T::Collection(any()),
                 "Sequence" => T::Sequence(any()),
                 "Mapping" => T::Mapping(any(), any()),
@@ -286,6 +296,11 @@ pub fn resolve_type(expr: &Expr, aliases: &Aliases) -> Result<StarlarkType, Type
                 "Sequence" => arity(1).and_then(|_| Ok(T::Sequence(arg(0)?))),
                 "dict" => arity(2).and_then(|_| Ok(T::Dict(arg(0)?, arg(1)?))),
                 "Mapping" => arity(2).and_then(|_| Ok(T::Mapping(arg(0)?, arg(1)?))),
+                "tuple"
+                    if args.len() == 2 && matches!(args[1], Expr::Ident(n, _) if n == "...") =>
+                {
+                    Ok(T::VarTuple(arg(0)?))
+                }
                 "tuple" => {
                     let items: Result<Vec<_>, _> =
                         args.iter().map(|a| resolve_type(a, aliases)).collect();
@@ -406,7 +421,7 @@ impl Checker {
                 self.shadows.push(Default::default());
                 for (p, t) in def.params.iter().zip(&sig.param_types) {
                     let declared = match (t, p.is_args, p.is_kwargs) {
-                        (Some(t), true, _) => Some(StarlarkType::Sequence(Box::new(t.clone()))),
+                        (Some(t), true, _) => Some(StarlarkType::VarTuple(Box::new(t.clone()))),
                         (Some(t), _, true) => Some(StarlarkType::Dict(
                             Box::new(StarlarkType::Str),
                             Box::new(t.clone()),
@@ -431,6 +446,17 @@ impl Checker {
                 }
                 self.ret_stack.push(sig.ret.clone());
                 self.stmts(&def.body);
+                if let Some(want) = &sig.ret {
+                    if !StarlarkType::None.is_assignable_to(want) && !terminates(&def.body) {
+                        self.error(
+                            &def.location,
+                            format!(
+                                "function '{}' may reach its end without returning a value, want '{want}'",
+                                def.name
+                            ),
+                        );
+                    }
+                }
                 self.ret_stack.pop();
                 self.shadows.pop();
                 self.scopes.pop();
@@ -661,7 +687,7 @@ impl Checker {
                 let t = self.infer(target);
                 self.infer(index);
                 match t {
-                    T::List(e) | T::Sequence(e) => *e,
+                    T::List(e) | T::Sequence(e) | T::VarTuple(e) => *e,
                     T::Dict(_, v) | T::Mapping(_, v) => *v,
                     T::Str => T::Str,
                     _ => T::Any,
@@ -830,6 +856,26 @@ impl Checker {
     }
 }
 
+/// Whether control can never fall off the end of `stmts`.
+fn terminates(stmts: &[Stmt]) -> bool {
+    stmts.iter().any(|s| match s {
+        Stmt::Return(..) => true,
+        Stmt::Expr(Expr::Call { callee, .. }) => {
+            matches!(&**callee, Expr::Ident(n, _) if n == "fail")
+        }
+        Stmt::If {
+            branches,
+            else_body,
+            ..
+        } => {
+            !else_body.is_empty()
+                && terminates(else_body)
+                && branches.iter().all(|(_, b)| terminates(b))
+        }
+        _ => false,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -901,6 +947,26 @@ mod tests {
         assert!(check("x: int = cast(int, 'a')\nb: bool = isinstance(1, int)\n").is_empty());
         let errs = check("x: str = cast(int, 'a')\n");
         assert_eq!(errs.len(), 1, "{errs:?}");
+    }
+
+    #[test]
+    fn variadic_tuples() {
+        assert!(check("x: tuple[int, ...] = (1, 2, 3)\ny: tuple[int, ...] = ()\n").is_empty());
+        let errs = check("x: tuple[int, ...] = (1, 'a')\n");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("tuple[int, ...]"));
+    }
+
+    #[test]
+    fn missing_return_is_reported() {
+        let errs = check("def f(x) -> int:\n    if x:\n        return 1\n");
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].contains("may reach its end"));
+        assert!(check(
+            "def g(x) -> int:\n    if x:\n        return 1\n    else:\n        fail('no')\n"
+        )
+        .is_empty());
+        assert!(check("def h(x) -> int | None:\n    pass\n").is_empty());
     }
 
     #[test]

@@ -154,3 +154,29 @@ fn type_checker_is_gated_on_the_flag() {
     assert!(errs[0].starts_with("types.bzl:1:"), "{errs:?}");
     assert!(errs[0].contains("cannot assign value of type 'str'"));
 }
+
+#[test]
+fn trailing_doc_comments_attach_to_assignments() {
+    let mut ctx = EvalContext {
+        file_name: "docs.bzl".into(),
+        ..Default::default()
+    };
+    ctx.eval_file_checked("A = 1  #: trailing doc\n#: block doc\nB = 2\n", None)
+        .unwrap();
+    let docs = ctx.module_env.doc_comments.lock().unwrap();
+    let find = |n: &str| docs.iter().find(|(k, _)| k == n).map(|(_, d)| d.text());
+    assert_eq!(find("A").as_deref(), Some("trailing doc"));
+    assert_eq!(find("B").as_deref(), Some("block doc"));
+}
+
+#[test]
+fn variadic_tuple_annotation_parses() {
+    let stmts = parse_with_types("x: tuple[int, ...] = (1,)\n");
+    assert!(matches!(
+        &stmts[0],
+        Stmt::Assign {
+            type_annotation: Some(_),
+            ..
+        }
+    ));
+}

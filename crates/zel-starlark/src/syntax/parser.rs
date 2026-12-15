@@ -1176,6 +1176,23 @@ impl Parser {
 
     fn parse_primary(&mut self) -> Result<Expr, StarlarkError> {
         let loc = self.loc();
+        if self.type_syntax
+            && matches!(self.peek(), TokenKind::Dot)
+            && matches!(
+                self.tokens.get(self.pos + 1).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+            && matches!(
+                self.tokens.get(self.pos + 2).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+        {
+            // `...` in `tuple[T, ...]`.
+            self.next();
+            self.next();
+            self.next();
+            return Ok(Expr::Ident("...".to_string(), loc));
+        }
         match self.next().kind {
             TokenKind::Int(i) => Ok(Expr::Literal(Value::Int(i))),
             TokenKind::Float(f) => Ok(Expr::Literal(Value::Float(f))),
