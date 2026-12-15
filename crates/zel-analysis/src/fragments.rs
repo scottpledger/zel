@@ -19,6 +19,7 @@ fn m(name: &str, v: Value) -> (String, Value) {
     let loc = Location::new("<fragment>", 0, 0);
     let param = |n: &str, is_args: bool, is_kwargs: bool| ParamDef {
         name: n.to_string(),
+        type_annotation: None,
         default: None,
         is_args,
         is_kwargs,
@@ -27,6 +28,7 @@ fn m(name: &str, v: Value) -> (String, Value) {
     let f = Value::UserFunction(Arc::new(UserFunctionDef {
         name: name.to_string(),
         params: vec![param("args", true, false), param("kwargs", false, true)],
+        return_type: None,
         body: vec![Stmt::Return(Some(Expr::Literal(v)), loc.clone())],
         location: loc,
         module: None,
