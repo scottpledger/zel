@@ -64,6 +64,7 @@ fn fetch_all_repos_from_vendored_registry() {
         incompatible_no_implicit_watch_label: true,
         incompatible_use_cc_configure_from_rules_cc: false,
         isolated_extension_usages: false,
+        single_package_toolchain_binding: false,
         main_mapping_errors: false,
         nofetch: false,
         credential_helpers: vec![],

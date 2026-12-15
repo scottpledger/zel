@@ -196,6 +196,7 @@ toolchain(
         incompatible_enable_deprecated_label_apis: true,
         incompatible_no_implicit_watch_label: true,
         isolated_extension_usages: false,
+        single_package_toolchain_binding: false,
         main_mapping_errors: false,
         nofetch: false,
         credential_helpers: vec![],

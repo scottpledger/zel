@@ -1360,6 +1360,7 @@ dependencies = [
  "zel-cmdline",
  "zel-events",
  "zel-exec",
+ "zel-ffi-bridge",
  "zel-options",
  "zel-packages",
  "zel-proto",
