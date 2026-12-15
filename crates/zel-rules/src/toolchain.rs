@@ -472,6 +472,31 @@ fn satisfies(p: &ConfiguredTarget, cvs: &[Arc<ConfiguredTarget>]) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Rejection reasons recorded while `ZEL_TOOLCHAIN_DEBUG` is set, appended to the "No matching
+/// toolchains" error to explain why each candidate was skipped.
+static TOOLCHAIN_DEBUG_LOG: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn toolchain_debug_enabled() -> bool {
+    std::env::var_os("ZEL_TOOLCHAIN_DEBUG").is_some()
+}
+
+fn toolchain_debug(msg: impl FnOnce() -> String) {
+    if toolchain_debug_enabled() {
+        let mut log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        if log.len() < 400 {
+            log.push(msg());
+        }
+    }
+}
+
+fn constraint_summary(ct: &ConfiguredTarget) -> String {
+    platform_constraints(ct)
+        .iter()
+        .map(|(k, v)| format!("{k:?}={v:?}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn check_toolchain_candidate(
     tc: &crate::RegisteredToolchain,
     wanted_ty: &Label,
@@ -517,6 +542,18 @@ fn check_toolchain_candidate(
         satisfies(ep, &exec_cv)
     };
     if !exec_ok {
+        toolchain_debug(|| {
+            format!(
+                "  rejected {}: exec constraints {:?} (use_target_platform_constraints={}) not satisfied by exec platform [{}]",
+                tc.label.canonical_form(),
+                list_labels(f.get("exec_compatible_with"))
+                    .iter()
+                    .map(|l| l.canonical_form())
+                    .collect::<Vec<_>>(),
+                use_target_exec,
+                constraint_summary(ep)
+            )
+        });
         return Ok(None);
     }
     let target_cv: Vec<Arc<ConfiguredTarget>> = list_labels(f.get("target_compatible_with"))
@@ -524,6 +561,17 @@ fn check_toolchain_candidate(
         .map(|l| resolver.configured_target(l, cfg))
         .collect::<Result<_, _>>()?;
     if !satisfies(target, &target_cv) {
+        toolchain_debug(|| {
+            format!(
+                "  rejected {}: target constraints {:?} not satisfied by target platform [{}]",
+                tc.label.canonical_form(),
+                list_labels(f.get("target_compatible_with"))
+                    .iter()
+                    .map(|l| l.canonical_form())
+                    .collect::<Vec<_>>(),
+                constraint_summary(target)
+            )
+        });
         return Ok(None);
     }
     for s in list_labels(f.get("target_settings")) {
@@ -555,6 +603,13 @@ fn check_toolchain_candidate(
             .map(|(m, _)| m)
             .unwrap_or(false);
         if !matched {
+            toolchain_debug(|| {
+                format!(
+                    "  rejected {}: target_settings {} did not match",
+                    tc.label.canonical_form(),
+                    s.canonical_form()
+                )
+            });
             return Ok(None);
         }
     }
@@ -751,7 +806,11 @@ pub(crate) fn resolve_toolchains_lazy(
         },
         _ => String::new(),
     };
-    let missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
+    let mut missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
+    if toolchain_debug_enabled() {
+        let log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        missing_descriptions.push_str(&format!("\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}", log.len(), log.join("\n")));
+    }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
@@ -915,7 +974,11 @@ pub fn resolve_toolchains(
         },
         _ => String::new(),
     };
-    let missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
+    let mut missing_descriptions = toolchain_type_errors(&missing_for_all, &core_cfg, resolver)?;
+    if toolchain_debug_enabled() {
+        let log = TOOLCHAIN_DEBUG_LOG.lock().unwrap_or_else(|e| e.into_inner());
+        missing_descriptions.push_str(&format!("\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}", log.len(), log.join("\n")));
+    }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),

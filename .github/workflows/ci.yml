@@ -143,6 +143,7 @@ jobs:
             go install github.com/bazelbuild/bazelisk@v1.27.0
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
+            $env:ZEL_TOOLCHAIN_DEBUG = "1"
             $env:USE_BAZEL_VERSION = $zel
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
