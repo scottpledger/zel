@@ -763,8 +763,13 @@ impl BuildEventTransport for MemoryTransport {
     }
 }
 
+/// `--bes_outerr_chunk_size` default (2^20).
+pub const DEFAULT_OUTERR_CHUNK_SIZE: usize = 1 << 20;
+
 #[derive(Default)]
 struct State {
+    /// `--bes_outerr_chunk_size`; `0` means the default.
+    outerr_chunk_size: usize,
     frontier: Option<HashSet<Vec<u8>>>,
     posted: HashSet<Vec<u8>>,
     progress_count: i32,
@@ -862,9 +867,49 @@ impl BuildEventStreamer {
         }
     }
 
+    /// Sets `--bes_outerr_chunk_size`.
+    pub fn set_outerr_chunk_size(&self, size: usize) {
+        self.state.lock().unwrap().outerr_chunk_size = size;
+    }
+
+    /// Splits `s` into pieces of at most `max` bytes, never inside a UTF-8 character.
+    fn split_chunks(s: String, max: usize) -> Vec<String> {
+        if s.len() <= max {
+            return vec![s];
+        }
+        let mut out = Vec::new();
+        let mut rest = s.as_str();
+        while !rest.is_empty() {
+            let mut end = max.min(rest.len());
+            while end < rest.len() && !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            if end == 0 {
+                end = rest.chars().next().map_or(rest.len(), char::len_utf8);
+            }
+            out.push(rest[..end].to_string());
+            rest = &rest[end..];
+        }
+        out
+    }
+
     fn take_out_err(st: &mut State) -> Vec<(String, String)> {
-        // The UI's buffered output reaches the streamer as one chunk per stream.
-        let join = |v: Vec<String>| if v.len() > 1 { vec![v.concat()] } else { v };
+        // The UI's buffered output reaches the streamer as one chunk per stream, which is then
+        // split to at most `--bes_outerr_chunk_size` bytes per progress event.
+        let max = if st.outerr_chunk_size == 0 {
+            DEFAULT_OUTERR_CHUNK_SIZE
+        } else {
+            st.outerr_chunk_size
+        };
+        let join = |v: Vec<String>| {
+            if v.len() > 1 {
+                Self::split_chunks(v.concat(), max)
+            } else {
+                v.into_iter()
+                    .flat_map(|s| Self::split_chunks(s, max))
+                    .collect()
+            }
+        };
         let out = join(std::mem::take(&mut st.out_chunks));
         let err = join(std::mem::take(&mut st.err_chunks));
         st.saw_stdout_after_stderr = false;
@@ -970,12 +1015,32 @@ impl BuildEventStreamer {
                 } else if chain.len() > 1 {
                     // The UI writes its buffered output as one chunk per stream, so everything
                     // pending is carried by a single progress event.
+                    // `--bes_outerr_chunk_size` still bounds each piece.
+                    let max = if st.outerr_chunk_size == 0 {
+                        DEFAULT_OUTERR_CHUNK_SIZE
+                    } else {
+                        st.outerr_chunk_size
+                    };
                     let o: String = chain.iter().map(|p| p.0.as_str()).collect();
                     let e: String = chain.iter().map(|p| p.1.as_str()).collect();
-                    chain = vec![(o, e)];
+                    let o = if o.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::split_chunks(o, max)
+                    };
+                    let e = if e.is_empty() {
+                        Vec::new()
+                    } else {
+                        Self::split_chunks(e, max)
+                    };
+                    chain = pairs(&o, &e);
                 }
-                for (o, e) in chain {
-                    let n = Self::progress_node(st.progress_count, &o, &e, Some(id), true);
+                let last_pair = chain.len() - 1;
+                for (i, (o, e)) in chain.into_iter().enumerate() {
+                    // Only the last progress event announces the chained event; the earlier
+                    // ones just link to the next progress event.
+                    let chained = (i == last_pair).then_some(id);
+                    let n = Self::progress_node(st.progress_count, &o, &e, chained, true);
                     Self::record_posted(st, &n.id);
                     Self::register(st, &n.children);
                     if let Some(f) = st.frontier.as_mut() {
@@ -2336,6 +2401,8 @@ pub struct BepOptions {
     pub bes_system_keywords: Vec<String>,
     pub bes_lifecycle_events: bool,
     pub bes_check_preceding_lifecycle_events: bool,
+    /// `--bes_outerr_chunk_size`: maximal size of stdout or stderr in a single progress event.
+    pub bes_outerr_chunk_size: usize,
     pub project_id: Option<String>,
     /// Remote ByteStream URI prefix (`<authority>[/<instance>]`) used when
     /// `--build_event_*_file_path_conversion` is enabled (`ByteStreamBuildEventArtifactUploader`).
@@ -2509,6 +2576,10 @@ impl BepOptions {
             bes_system_keywords: split_comma_keywords(get_all("bes_system_keywords")),
             bes_lifecycle_events: b("bes_lifecycle_events", true),
             bes_check_preceding_lifecycle_events: b("bes_check_preceding_lifecycle_events", false),
+            bes_outerr_chunk_size: get("bes_outerr_chunk_size")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|n| *n > 0)
+                .map_or(DEFAULT_OUTERR_CHUNK_SIZE, |n| n as usize),
             project_id: nonempty(get("project_id")),
             remote_bytestream_uri_prefix: compute_remote_bytestream_prefix(get),
             tls_certificate: nonempty(get("tls_certificate")),
@@ -2686,6 +2757,32 @@ mod tests {
             .contains("type.googleapis.com/unknown.Message"));
     }
 
+    #[test]
+    fn outerr_is_split_into_chunk_size_pieces_on_char_boundaries() {
+        let mut st = State {
+            outerr_chunk_size: 4,
+            ..State::default()
+        };
+        st.out_chunks.push("abcdefghij".to_string());
+        st.err_chunks.push("é€".to_string());
+        let pairs = BuildEventStreamer::take_out_err(&mut st);
+        let expected: Vec<(String, String)> = vec![
+            ("abcd".into(), "".into()),
+            ("efgh".into(), "".into()),
+            ("ij".into(), "é".into()),
+            ("".into(), "€".into()),
+        ];
+        assert_eq!(pairs, expected);
+
+        // The default chunk size leaves ordinary output alone.
+        let mut st = State::default();
+        st.out_chunks.push("hello".to_string());
+        assert_eq!(
+            BuildEventStreamer::take_out_err(&mut st),
+            vec![("hello".to_string(), String::new())]
+        );
+    }
+
     fn streamer() -> (BuildEventStreamer, Arc<MemoryTransport>) {
         let mem = Arc::new(MemoryTransport::default());
         (BuildEventStreamer::new(vec![mem.clone()], false), mem)
@@ -2701,6 +2798,96 @@ mod tests {
                 id.which_oneof("id").unwrap().to_string()
             })
             .collect()
+    }
+
+    #[test]
+    fn progress_events_respect_outerr_chunk_size() {
+        let (s, mem) = streamer();
+        s.set_outerr_chunk_size(4);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0), ids::build_finished()],
+        ));
+        s.report_stderr("abcdefghij");
+        s.post(BepBuilder::build_finished(
+            "SUCCESS",
+            0,
+            1_700_000_001_000,
+            None,
+        ));
+        let evs = mem.events.lock().unwrap();
+        let pieces: Vec<String> = evs
+            .iter()
+            .filter_map(|e| {
+                e.get_msg("progress")
+                    .map(|p| p.get_str("stderr").to_string())
+            })
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert!(pieces.iter().all(|p| p.len() <= 4), "{pieces:?}");
+        assert_eq!(pieces.concat(), "abcdefghij");
+    }
+
+    #[test]
+    fn unannounced_event_is_chained_only_after_the_last_output_chunk() {
+        let (s, mem) = streamer();
+        s.set_outerr_chunk_size(4);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        s.report_stderr("abcdefghij");
+        // `build_finished` was not announced, so it is chained in through progress events.
+        s.post(BepBuilder::build_finished(
+            "SUCCESS",
+            0,
+            1_700_000_001_000,
+            None,
+        ));
+        let evs = mem.events.lock().unwrap();
+        let progress: Vec<&Msg> = evs
+            .iter()
+            .filter(|e| e.get_msg("progress").is_some())
+            .collect();
+        let pieces: Vec<String> = progress
+            .iter()
+            .map(|e| e.get_msg("progress").unwrap().get_str("stderr").to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert!(
+            pieces.len() > 1 && pieces.iter().all(|p| p.len() <= 4),
+            "{pieces:?}"
+        );
+        assert_eq!(pieces.concat(), "abcdefghij");
+        let chaining: Vec<usize> = progress
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.get_msgs("children")
+                    .iter()
+                    .any(|c| c.has("build_finished"))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(chaining.len(), 1, "only one progress event may chain it in");
     }
 
     #[test]
