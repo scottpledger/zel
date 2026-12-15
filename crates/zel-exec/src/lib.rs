@@ -26,6 +26,7 @@ pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
 pub mod file_cache;
+pub mod include_scanning;
 pub mod input_expander;
 pub mod java_compile;
 pub mod junit_runner;
@@ -1902,6 +1903,78 @@ pub fn parse_depfile(text: &str) -> Vec<String> {
     out
 }
 
+fn cpp_compile_roots(spawn: &zel_sandbox::Spawn) -> Vec<PathFragment> {
+    let include_header = spawn.mnemonic == "CppCompileHeader";
+    spawn
+        .inputs
+        .iter()
+        .filter(|path| !spawn.tool_inputs.contains(path))
+        .filter(|path| {
+            let name = path.base_name();
+            let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "c" | "cc" | "cpp" | "cxx" | "c++" | "m" | "mm" | "i"
+            ) || (include_header
+                && matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "h" | "hh" | "hpp" | "hxx"
+                ))
+        })
+        .cloned()
+        .collect()
+}
+
+fn scan_compile_inputs(
+    mnemonic: &str,
+    argv: &[String],
+    execution_info: &BTreeMap<String, String>,
+    inputs: &[Artifact],
+    tools: &[Artifact],
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+) -> Option<std::collections::HashSet<PathFragment>> {
+    if !execution_info.contains_key("zel-include-scanning") {
+        return None;
+    }
+    let spawn = zel_sandbox::Spawn {
+        mnemonic: mnemonic.to_string(),
+        argv: argv.to_vec(),
+        inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
+        tool_inputs: tools.iter().map(|tool| tool.exec_path.clone()).collect(),
+        execution_info: execution_info.clone(),
+        ..Default::default()
+    };
+    let roots = cpp_compile_roots(&spawn);
+    if roots.is_empty() {
+        return None;
+    }
+    let Ok(reachable) = include_scanning::scan_transitive_includes(
+        fs,
+        execroot,
+        &spawn.argv,
+        &roots,
+        &spawn.inputs,
+    ) else {
+        return None;
+    };
+    Some(reachable)
+}
+
+fn prune_scanned_include_inputs(
+    spawn: &mut zel_sandbox::Spawn,
+    reachable: Option<&std::collections::HashSet<PathFragment>>,
+) {
+    let Some(reachable) = reachable else {
+        return;
+    };
+    spawn.inputs.retain(|path| {
+        !include_scanning::is_prunable_header(path)
+            || reachable.contains(path)
+            || spawn.tool_inputs.contains(path)
+    });
+}
+
 /// The parts of `action` that define it for the action cache key.
 pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
     let mut p = ActionKeyParts {
@@ -2352,6 +2425,23 @@ fn execute_action_with_rewind(
         .filter(|a| a.is_source && !a.is_tree_artifact && !a.is_unresolved_symlink)
         .map(|a| (a.exec_path.path_string(), a))
         .collect();
+    let include_scan_reachable = match action {
+        ActionAnalysisMetadata::SpawnAction {
+            mnemonic,
+            argv,
+            execution_info,
+            ..
+        } => scan_compile_inputs(
+            mnemonic,
+            argv,
+            execution_info,
+            &action_inputs,
+            action_tools,
+            execroot,
+            fs,
+        ),
+        _ => None,
+    };
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
     let builtin_ijar_exe = match action {
         ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
@@ -2425,13 +2515,35 @@ fn execute_action_with_rewind(
         }
     );
     let md_digest_with = |discovered: &[String], check_ttl: bool| -> String {
+        if let Some(reachable) = &include_scan_reachable {
+            let current_headers: std::collections::HashSet<String> = reachable
+                .iter()
+                .filter(|path| include_scanning::is_prunable_header(path))
+                .map(|path| path.path_string().to_string())
+                .collect();
+            let cached_headers: std::collections::HashSet<String> = discovered
+                .iter()
+                .filter(|path| include_scanning::is_prunable_header(&PathFragment::create(path)))
+                .cloned()
+                .collect();
+            if current_headers != cached_headers {
+                return action_cache.compute_md_digest(&[(
+                    "__zel_include_scan_dependencies_changed__".to_string(),
+                    Some("changed".to_string()),
+                )]);
+            }
+        }
         let mut all: Vec<(String, Option<String>)> = Vec::new();
-        let base_inputs: &[String] = if has_unused_inputs_list {
-            &[]
-        } else {
-            &declared_inputs
-        };
-        for p in base_inputs.iter().chain(discovered.iter()) {
+        let base_inputs = declared_inputs.iter().filter(|path| {
+            if has_unused_inputs_list {
+                return false;
+            }
+            include_scan_reachable.as_ref().is_none_or(|reachable| {
+                !include_scanning::is_prunable_header(&PathFragment::create(path))
+                    || reachable.contains(&PathFragment::create(path))
+            })
+        });
+        for p in base_inputs.chain(discovered.iter()) {
             all.push((p.clone(), input_digest_with(p, check_ttl)));
         }
         all.extend(tool_rf_entries.iter().cloned());
@@ -3368,7 +3480,7 @@ fn execute_action_with_rewind(
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
                 }
-                let spawn = Spawn {
+                let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
                     argv: argv_expanded.clone(),
@@ -3388,6 +3500,7 @@ fn execute_action_with_rewind(
                     client_env: Some(opts.client_env.clone()),
                     ..Default::default()
                 };
+                prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
                 if let Err(err_msg) = spawn.parse_timeout() {
                     return Ok(fail(
                         vec![format!("ERROR: {loc}: {progress} failed: {err_msg}")],
@@ -4259,6 +4372,14 @@ fn execute_action_with_rewind(
     // the metadata digest over declared + discovered inputs (from `.d` depfiles and `/showIncludes`).
     if let Some(primary) = outputs.first() {
         let mut discovered: Vec<String> = Vec::new();
+        if let Some(reachable) = &include_scan_reachable {
+            discovered.extend(
+                reachable
+                    .iter()
+                    .filter(|path| include_scanning::is_prunable_header(path))
+                    .map(|path| path.path_string().to_string()),
+            );
+        }
         if let ActionAnalysisMetadata::SpawnAction {
             unused_inputs_list, ..
         } = action
@@ -4314,6 +4435,11 @@ fn execute_action_with_rewind(
             } else {
                 let mut base: Vec<(String, Option<String>)> = pre_exec_inputs
                     .iter()
+                    .filter(|(path, _)| {
+                        include_scan_reachable.as_ref().is_none_or(|_| {
+                            !include_scanning::is_prunable_header(&PathFragment::create(path))
+                        })
+                    })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if declared_inputs
@@ -4647,6 +4773,53 @@ mod tests {
     use super::*;
     use zel_cmdline::Label;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn include_scanning_prunes_only_unreferenced_header_inputs() {
+        let fs = InMemoryFileSystem::default();
+        let execroot = PathFragment::create("/execroot");
+        fs.create_directory_and_parents(&execroot).unwrap();
+        for (path, content) in [
+            ("src.cc", b"#include \"used.h\"\n".as_slice()),
+            ("used.h", b"".as_slice()),
+            ("unused.h", b"".as_slice()),
+            ("tool.h", b"".as_slice()),
+        ] {
+            fs.write_file(&execroot.get_relative_str(path), content)
+                .unwrap();
+        }
+        let owner = Label::parse_canonical("//pkg:compile").unwrap();
+        let source = Artifact::source(PathFragment::create("src.cc"), owner.clone());
+        let used = Artifact::source(PathFragment::create("used.h"), owner.clone());
+        let unused = Artifact::source(PathFragment::create("unused.h"), owner.clone());
+        let tool = Artifact::source(PathFragment::create("tool.h"), owner);
+        let inputs = vec![source, used, unused, tool.clone()];
+        let tools = vec![tool.clone()];
+        let execution_info = BTreeMap::from([("zel-include-scanning".to_string(), String::new())]);
+        let argv = vec!["cc".into(), "-I.".into()];
+        let reachable = scan_compile_inputs(
+            "CppCompile",
+            &argv,
+            &execution_info,
+            &inputs,
+            &tools,
+            &execroot,
+            &fs,
+        )
+        .unwrap();
+        let mut spawn = Spawn {
+            argv,
+            mnemonic: "CppCompile".into(),
+            inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
+            tool_inputs: vec![tool.exec_path.clone()],
+            ..Default::default()
+        };
+        prune_scanned_include_inputs(&mut spawn, Some(&reachable));
+        assert!(spawn.inputs.contains(&PathFragment::create("src.cc")));
+        assert!(spawn.inputs.contains(&PathFragment::create("used.h")));
+        assert!(spawn.inputs.contains(&PathFragment::create("tool.h")));
+        assert!(!spawn.inputs.contains(&PathFragment::create("unused.h")));
+    }
 
     #[test]
     fn test_incremental_action_cache_hit() {
