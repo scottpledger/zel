@@ -521,9 +521,19 @@ impl BlazeRuntime {
                 "repository_cache",
                 false,
                 false,
-                text(logical_path(
-                    &dirs.output_user_root.get_relative_str("cache/repos/v1"),
-                )),
+                match zel_bzlmod::session::info_repository_cache(
+                    parsed,
+                    std::path::Path::new(dirs.workspace_dir.path_string()),
+                    &client_env,
+                    std::path::PathBuf::from(
+                        dirs.output_user_root
+                            .get_relative_str("cache/repos/v1")
+                            .path_string(),
+                    ),
+                ) {
+                    Some(p) => text(p.to_string_lossy().as_ref()),
+                    None => text("null"),
+                },
             ),
             mk("peak-heap-size", true, false, text("unknown")),
         ];

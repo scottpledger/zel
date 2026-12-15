@@ -1428,8 +1428,8 @@ impl ReapiClient {
         let req = GetActionResultRequest {
             instance_name: self.cfg.instance_name.clone(),
             action_digest: Some(action.clone()),
-            inline_stdout: false,
-            inline_stderr: false,
+            inline_stdout: true,
+            inline_stderr: true,
             inline_output_files: inline_output_files.to_vec(),
             digest_function: self.cfg.digest_fn.proto_value(),
         };
@@ -1699,6 +1699,23 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn action_cache_requests_inline_stdout_and_stderr() {
+        let s = FakeReapiServer::new();
+        let c = client_for(&s, false);
+        let action = c.cfg.digest_fn.digest(b"action");
+        s.put_action_result(&action, ActionResult::default());
+        let files = vec!["out.txt".to_string()];
+        assert!(c
+            .get_action_result_inlined(&action, &files, &meta())
+            .unwrap()
+            .is_some());
+        let request = s.last_get_action_result_request().unwrap();
+        assert!(request.inline_stdout);
+        assert!(request.inline_stderr);
+        assert_eq!(request.inline_output_files, files);
     }
 
     #[test]

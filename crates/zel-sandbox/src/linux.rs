@@ -423,6 +423,26 @@ mod tests {
     }
 
     #[test]
+    fn bind_mount_builder_preserves_repeated_targets_in_order() {
+        let mut b = LinuxSandboxCommandLineBuilder::new("/ls");
+        b.bind_mounts = vec![
+            ("/z".into(), "/first".into()),
+            ("/a".into(), "/middle".into()),
+            ("/z".into(), "/last".into()),
+        ];
+        let command = b.build_for_command(&["true".into()]).unwrap();
+        let parsed = crate::linux_sandbox::parse_linux_sandbox_args("/ls", &command[1..]).unwrap();
+        assert_eq!(
+            parsed.bind_mounts,
+            vec![
+                ("/first".into(), "/z".into()),
+                ("/middle".into(), "/a".into()),
+                ("/last".into(), "/z".into()),
+            ]
+        );
+    }
+
+    #[test]
     fn unsupported_off_linux() {
         if !cfg!(target_os = "linux") {
             assert!(get_unsupported_reason(Some("/x"))
