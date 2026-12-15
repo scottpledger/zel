@@ -55,3 +55,16 @@ sh_test(
     ],
     tags = ["local"],
 )
+
+# rules_rs declares its Windows rust toolchains against the Rust target triple, whose constraints
+# include the LLVM Windows ABI (`@llvm//constraints/windows/abi:msvc`). The auto-detected host
+# platform only carries the OS and CPU, so on Windows pass `--platforms=//:windows_x86_64_msvc`
+# to resolve those toolchains.
+platform(
+    name = "windows_x86_64_msvc",
+    constraint_values = [
+        "@@llvm+//constraints/windows/abi:msvc",
+        "@platforms//cpu:x86_64",
+        "@platforms//os:windows",
+    ],
+)

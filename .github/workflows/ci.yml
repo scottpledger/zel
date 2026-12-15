@@ -145,7 +145,7 @@ jobs:
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
             $env:ZEL_TOOLCHAIN_DEBUG = "1"
             $env:USE_BAZEL_VERSION = $zel
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) {
               $code = $LASTEXITCODE
               Write-Host "=== TEMP DIAGNOSTIC 4 ==="
@@ -163,7 +163,7 @@ jobs:
               exit $code
             }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ((Get-Content (Join-Path $selfOb "server\server.pid.txt")) -ne $selfPid) {
               throw "Self-host daemon was not reused"
