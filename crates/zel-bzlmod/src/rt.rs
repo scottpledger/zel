@@ -33,6 +33,7 @@ pub struct ExternalOptions {
     pub nofetch: bool,
     pub verbose: bool,
     pub experimental_repository_ctx_execute_wasm: bool,
+    pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
@@ -59,6 +60,7 @@ impl Default for ExternalOptions {
             nofetch: false,
             verbose: false,
             experimental_repository_ctx_execute_wasm: false,
+            isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
             incompatible_no_implicit_watch_label: true,
@@ -358,6 +360,7 @@ pub(crate) struct RtState {
     pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
     pub exec_results: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    pub repo_metadata: Vec<(bool, Value)>,
     /// bzl key -> (sha256 of source, keys of directly loaded bzl files)
     pub bzl_deps: HashMap<String, (String, Vec<String>)>,
     /// Memoized transitive `.bzl` digests, parsed load lists, load-graph repo mappings, and
