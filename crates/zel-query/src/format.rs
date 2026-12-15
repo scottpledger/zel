@@ -1440,16 +1440,38 @@ fn xml_output(
                         if a.disc == crate::target_env::disc::LICENSE {
                             // `XmlOutputFormatter`: `<license>` with exception and type lists.
                             let mut le = XmlEl::new("license");
+                            if a.configurable {
+                                le.set("configurable", "yes");
+                            }
                             let mut ex = XmlEl::new("list");
                             ex.set("name", "exceptions");
                             let mut lt_ = XmlEl::new("list");
                             lt_.set("name", "license-types");
-                            let types: Vec<String> = match vals.first() {
-                                Some(AttrValue::StrList(t)) if !t.is_empty() => {
-                                    t.iter().map(|x| x.to_ascii_uppercase()).collect()
+                            let mut types: Vec<String> = Vec::new();
+                            if let Some(AttrValue::StrList(t)) = vals.first() {
+                                for item in t {
+                                    // `License.parseLicense`: `exception=<label>` entries are
+                                    // exceptions (relative to the rule's package), the rest types.
+                                    if let Some(rest) = item.strip_prefix("exception=") {
+                                        let lbl = match Label::parse_with_package_context(
+                                            rest,
+                                            r.label.package_identifier(),
+                                            &zel_cmdline::RepositoryMapping::always_fallback(),
+                                        ) {
+                                            Ok(l) => lp(&l),
+                                            Err(_) => rest.to_string(),
+                                        };
+                                        let mut x = XmlEl::new("label");
+                                        x.set("value", lbl);
+                                        ex.children.push(x);
+                                    } else {
+                                        types.push(item.to_ascii_uppercase());
+                                    }
                                 }
-                                _ => vec!["NONE".to_string()],
-                            };
+                            }
+                            if types.is_empty() {
+                                types.push("NONE".to_string());
+                            }
                             for t in types {
                                 lt_.children.push(xml_scalar("string", Some(t), false));
                             }

@@ -1165,9 +1165,13 @@ pub(crate) fn run(
         return Err(format!("{prefix}file does not define 'format'"));
     };
     let mut out = String::new();
+    zel_starlark::set_ambiguous_label_stringification(!popts.unambiguous_label_stringification);
     for (idx, n) in nodes.iter().enumerate() {
         let target = node_data[idx].target_value.clone();
         ctx.thread.frames.clear();
+        // `StarlarkOutputFormatterCallback`: at most 500,000 computation steps per target.
+        ctx.thread.steps = 0;
+        ctx.thread.set_step_limit(500_000);
         let r = match ctx.call_value(func.clone(), vec![target], BTreeMap::new()) {
             Ok(val) => val,
             Err(e) => {
@@ -1223,5 +1227,6 @@ pub(crate) fn run(
         out.push_str(&s);
         out.push_str(&popts.line_terminator);
     }
+    zel_starlark::set_ambiguous_label_stringification(false);
     Ok(out.into_bytes())
 }
