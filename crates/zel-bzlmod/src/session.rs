@@ -29,6 +29,7 @@ pub struct BzlmodConfig {
     pub vendor_dir: Option<PathBuf>,
     pub ignore_dev_dependency: bool,
     pub isolated_extension_usages: bool,
+    pub single_package_toolchain_binding: bool,
     pub allow_yanked: Vec<String>,
     pub override_modules: Vec<(String, String)>,
     pub inject_modules: Vec<(String, String)>,
@@ -260,6 +261,66 @@ fn expand_option_path_ex(
     }
 }
 
+/// Error prefix shared with `commands.rs`, which maps these failures to `VERSION_RESOLUTION_ERROR`
+/// (exit code 48).
+pub(crate) const YANKED_PARSE_ERROR_PREFIX: &str = "Parsing ";
+
+/// Parses `BZLMOD_ALLOW_YANKED_VERSIONS` and `--allow_yanked_versions` values (comma-separated
+/// `<module name>@<version>` entries or `all`). Returns `["all"]` when `all` appears, otherwise the
+/// canonical `name@version` strings (build metadata dropped, as `Version` equality ignores it).
+pub(crate) fn parse_allowed_yanked_versions(
+    env_value: Option<&str>,
+    flag_values: &[String],
+) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    if let Some(env_value) = env_value {
+        let context = format!("environment variable BZLMOD_ALLOW_YANKED_VERSIONS={env_value}");
+        if parse_module_keys(env_value, &mut out, &context)? {
+            return Ok(vec!["all".to_string()]);
+        }
+    }
+    for value in flag_values {
+        let context = format!("command line flag --allow_yanked_versions={value}");
+        if parse_module_keys(value, &mut out, &context)? {
+            return Ok(vec!["all".to_string()]);
+        }
+    }
+    Ok(out)
+}
+
+/// Returns `Ok(true)` if `all` is present. Entries are not trimmed, matching Bazel.
+fn parse_module_keys(input: &str, out: &mut Vec<String>, context: &str) -> Result<bool, String> {
+    for entry in input.split(',') {
+        if entry == "all" {
+            return Ok(true);
+        }
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((name, version)) = entry.split_once('@') else {
+            return Err(format!(
+                "Parsing {context} failed, module versions must be of the form '<module name>@<version>'"
+            ));
+        };
+        if crate::module_file::validate_module_name(name).is_err() {
+            return Err(format!(
+                "Parsing {context} failed, invalid module name '{name}': valid names must 1) only contain lowercase letters (a-z), digits (0-9), dots (.), hyphens (-), and underscores (_); 2) begin with a lowercase letter; 3) end with a lowercase letter or digit."
+            ));
+        }
+        let version = crate::version::Version::parse(version).map_err(|e| {
+            format!(
+                "Parsing {context} failed, invalid version specified for module: {version}: {e}"
+            )
+        })?;
+        let key = crate::model::ModuleKey::new(name, version);
+        let key = key.to_string();
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    Ok(false)
+}
+
 #[cfg(test)]
 fn expand_workspace_path(p: &str, workspace: &Path, cwd: &Path) -> PathBuf {
     if p == "%workspace%"
@@ -401,33 +462,14 @@ impl BzlmodConfig {
             }
             Ok(out)
         };
-        let allow_yanked: Vec<String> = raw(parsed, "allow_yanked_versions")
-            .iter()
-            .flat_map(|s| {
-                s.split(',')
-                    .map(|x| x.trim().to_string())
-                    .collect::<Vec<_>>()
-            })
-            .filter(|s| !s.is_empty())
-            .collect();
-        let env_allowed = client_env
-            .get("BZLMOD_ALLOW_YANKED_VERSIONS")
-            .cloned()
-            .unwrap_or_default();
-        let mut allow_yanked = allow_yanked;
-        allow_yanked.extend(
-            env_allowed
-                .split(',')
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
-        );
-        for y in &allow_yanked {
-            if y != "all" && !y.contains('@') {
-                return Err(format!(
-                    "Parsing command line flag --allow_yanked_versions={y} failed, module versions must be of the form '<module name>@<version>'"
-                ));
-            }
-        }
+        // `YankedVersionsUtil.parseAllowedYankedVersions`: the env var is parsed first, then each
+        // flag value; `all` short-circuits everything after it.
+        let allow_yanked = parse_allowed_yanked_versions(
+            client_env
+                .get("BZLMOD_ALLOW_YANKED_VERSIONS")
+                .map(String::as_str),
+            &raw(parsed, "allow_yanked_versions"),
+        )?;
         let credential_helpers: Vec<(String, PathBuf)> = raw(parsed, "credential_helper")
             .into_iter()
             .filter_map(|v| {
@@ -499,6 +541,9 @@ impl BzlmodConfig {
             ignore_dev_dependency: parsed.get_bool("ignore_dev_dependency").unwrap_or(false),
             isolated_extension_usages: parsed
                 .get_bool("experimental_isolated_extension_usages")
+                .unwrap_or(false),
+            single_package_toolchain_binding: parsed
+                .get_bool("experimental_single_package_toolchain_binding")
                 .unwrap_or(false),
             allow_yanked,
             override_modules: parse_map_flag("override_module", false)?,
@@ -572,6 +617,7 @@ impl BzlmodConfig {
             vendor_dir,
             ignore_dev_dependency,
             isolated_extension_usages,
+            single_package_toolchain_binding,
             allow_yanked,
             override_modules,
             inject_modules,
@@ -607,6 +653,7 @@ impl BzlmodConfig {
             vendor_dir: o_vendor_dir,
             ignore_dev_dependency: o_ignore_dev_dependency,
             isolated_extension_usages: o_isolated_extension_usages,
+            single_package_toolchain_binding: o_single_package_toolchain_binding,
             allow_yanked: o_allow_yanked,
             override_modules: o_override_modules,
             inject_modules: o_inject_modules,
@@ -642,6 +689,7 @@ impl BzlmodConfig {
             && vendor_dir == o_vendor_dir
             && ignore_dev_dependency == o_ignore_dev_dependency
             && isolated_extension_usages == o_isolated_extension_usages
+            && single_package_toolchain_binding == o_single_package_toolchain_binding
             && allow_yanked == o_allow_yanked
             && override_modules == o_override_modules
             && inject_modules == o_inject_modules
@@ -940,6 +988,7 @@ impl Session {
         ro.bazel_version = cfg.bazel_version.clone();
         ro.ignore_dev_dependency = cfg.ignore_dev_dependency;
         ro.isolated_extension_usages = cfg.isolated_extension_usages;
+        ro.single_package_toolchain_binding = cfg.single_package_toolchain_binding;
         ro.allow_all_yanked = cfg.allow_yanked.iter().any(|a| a == "all");
         ro.allowed_yanked = Some(cfg.allow_yanked.clone());
         ro.override_modules = cfg.override_modules.clone();
@@ -2481,5 +2530,46 @@ mod info_repository_cache_tests {
             run(&["--repository_cache=/custom/cache"]),
             Some(PathBuf::from("/custom/cache"))
         );
+    }
+}
+
+#[cfg(test)]
+mod allow_yanked_tests {
+    use super::parse_allowed_yanked_versions as parse;
+
+    fn flags(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parses_env_then_flags_and_strips_build_metadata() {
+        assert_eq!(
+            parse(Some("a@1.0+build,b@2.0"), &flags(&["c@3.0", ",,"])).unwrap(),
+            ["a@1.0", "b@2.0", "c@3.0"]
+        );
+    }
+
+    #[test]
+    fn all_short_circuits_before_later_invalid_entries() {
+        assert_eq!(
+            parse(None, &flags(&["a@1.0,all,Bad@x", "worse"])).unwrap(),
+            ["all"]
+        );
+        assert_eq!(parse(Some("all"), &flags(&["Bad"])).unwrap(), ["all"]);
+    }
+
+    #[test]
+    fn rejects_invalid_entries_with_the_right_context() {
+        let e = parse(None, &flags(&["Foo@1.0"])).unwrap_err();
+        assert!(e.starts_with("Parsing command line flag --allow_yanked_versions=Foo@1.0 failed, invalid module name 'Foo'"), "{e}");
+        let e = parse(Some("a@1..0"), &[]).unwrap_err();
+        assert!(e.starts_with("Parsing environment variable BZLMOD_ALLOW_YANKED_VERSIONS=a@1..0 failed, invalid version specified for module: 1..0"), "{e}");
+        assert!(parse(None, &flags(&["a@_"])).is_err());
+        assert!(parse(None, &flags(&["a"]))
+            .unwrap_err()
+            .contains("must be of the form"));
+        // Whitespace is not trimmed.
+        assert!(parse(None, &flags(&["a@1.0, b@2.0"])).is_err());
+        assert!(parse(None, &flags(&[" a@1.0"])).is_err());
     }
 }

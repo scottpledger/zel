@@ -128,6 +128,8 @@ pub struct ResolveOptions {
     pub bazel_version: String,
     pub ignore_dev_dependency: bool,
     pub isolated_extension_usages: bool,
+    /// `--experimental_single_package_toolchain_binding`.
+    pub single_package_toolchain_binding: bool,
     /// `--allow_yanked_versions` (`all` or `name@version,...`). `None` = nothing allowed.
     pub allowed_yanked: Option<Vec<String>>,
     pub allow_all_yanked: bool,
@@ -167,6 +169,7 @@ impl ResolveOptions {
             bazel_version: default_bazel_version(),
             ignore_dev_dependency: false,
             isolated_extension_usages: false,
+            single_package_toolchain_binding: false,
             allowed_yanked: None,
             allow_all_yanked: false,
             override_modules: vec![],
@@ -300,6 +303,12 @@ fn re<T>(m: impl Into<String>) -> Result<T, ResolveError> {
         message: m.into(),
         warnings: vec![],
     })
+}
+
+/// True for the placeholder override added for a builtin module that the root module did not
+/// override (it carries no attributes, unlike a real `local_path_override` / `archive_override`).
+fn is_builtin_default_override(ov: &ModuleOverride) -> bool {
+    matches!(ov, ModuleOverride::NonRegistry(spec) if spec.attrs.is_empty())
 }
 
 pub fn builtin_modules() -> Vec<String> {
@@ -441,6 +450,7 @@ impl Ctx<'_> {
             key: ModuleKey::new("bazel_tools".to_string(), Version::empty()),
             ignore_dev_deps: true,
             isolated_extension_usages: self.opts.isolated_extension_usages,
+            single_package_toolchain_binding: self.opts.single_package_toolchain_binding,
             registry_url: None,
             file_name: "<bazel_tools>/MODULE.bazel".into(),
             include_reader: None,
@@ -498,18 +508,17 @@ impl Ctx<'_> {
 
     /// Fetches and evaluates the MODULE.bazel of `key` (non-root).
     fn load_module(&mut self, key: &ModuleKey) -> Result<InterimModule, String> {
-        if key.name == "bazel_tools" {
-            return self.load_bazel_tools_module(key);
-        }
         let ov = self
             .root_overrides
             .iter()
             .find(|(n, _)| *n == key.name)
             .map(|(_, o)| o.clone());
+        // `bazel_tools` is a builtin non-registry module; any override of it in the root module
+        // (or via `--override_module`) takes precedence over the builtin one.
+        if key.name == "bazel_tools" && ov.as_ref().is_none_or(is_builtin_default_override) {
+            return self.load_bazel_tools_module(key);
+        }
         if let Some(ModuleOverride::NonRegistry(spec)) = &ov {
-            if key.name == "bazel_tools" {
-                return Ok(synthetic_module(key));
-            }
             let dir = self.non_registry_module_dir(&key.name, spec)?;
             let mf = dir.join("MODULE.bazel");
             let content = match read_file(&mf) {
@@ -536,6 +545,7 @@ impl Ctx<'_> {
                 key: key.clone(),
                 ignore_dev_deps: true,
                 isolated_extension_usages: self.opts.isolated_extension_usages,
+                single_package_toolchain_binding: self.opts.single_package_toolchain_binding,
                 registry_url: None,
                 file_name: mf.display().to_string(),
                 include_reader: Some(Arc::new(move |label: &str| {
@@ -624,6 +634,7 @@ impl Ctx<'_> {
             key: key.clone(),
             ignore_dev_deps: true,
             isolated_extension_usages: self.opts.isolated_extension_usages,
+            single_package_toolchain_binding: self.opts.single_package_toolchain_binding,
             registry_url: Some(reg_url.clone()),
             file_name: format!(
                 "{reg_url}/modules/{}/{}/MODULE.bazel",
@@ -743,6 +754,7 @@ fn eval_root(
         key: ModuleKey::root(),
         ignore_dev_deps: opts.ignore_dev_dependency,
         isolated_extension_usages: opts.isolated_extension_usages,
+        single_package_toolchain_binding: opts.single_package_toolchain_binding,
         registry_url: None,
         file_name: path.display().to_string(),
         include_reader: Some(Arc::new(move |label: &str| {
@@ -1444,6 +1456,66 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
     }
     let sel = select(&disc.graph, &overrides).map_err(|e| fail(&ctx, e))?;
 
+    // check_direct_dependencies
+    if opts.check_direct_dependencies != CheckMode::Off {
+        let discovered_root = disc.graph.get(&ModuleKey::root()).unwrap();
+        let resolved_root = sel.resolved.get(&ModuleKey::root()).unwrap();
+        let mut failure = false;
+        for (rn, dk) in &discovered_root.deps {
+            let resolved = resolved_root.dep(rn);
+            if Some(dk) != resolved {
+                let msg = format!(
+                    "For repository '{}', the root module requires module version {}, but got {} in the resolved dependency graph. Please update the version in your MODULE.bazel or set --check_direct_dependencies=off",
+                    rn,
+                    dk,
+                    resolved.map(|k| k.to_string()).unwrap_or_else(|| "null".into())
+                );
+                if opts.check_direct_dependencies == CheckMode::Warning {
+                    ctx.warnings.push(msg);
+                } else {
+                    ctx.warnings.push(format!("ERROR: {msg}"));
+                    failure = true;
+                }
+            }
+        }
+        if failure {
+            return Err(fail(
+                &ctx,
+                ResolveError {
+                    message: "Direct dependency check failed.".into(),
+                    warnings: vec![],
+                },
+            ));
+        }
+    }
+    // bazel compatibility
+    if opts.bazel_compatibility_mode != CheckMode::Off && !opts.bazel_version.is_empty() {
+        for m in sel.resolved.values() {
+            for c in &m.bazel_compatibility {
+                if !bazel_version_satisfies(&opts.bazel_version, c) {
+                    let msg = format!(
+                        "Bazel version {} is not compatible with module \"{}\" (bazel_compatibility: [{}])",
+                        opts.bazel_version,
+                        m.key,
+                        m.bazel_compatibility.join(", ")
+                    );
+                    if opts.bazel_compatibility_mode == CheckMode::Warning {
+                        ctx.warnings.push(msg);
+                    } else {
+                        ctx.warnings.push(format!("ERROR: {msg}"));
+                        return Err(fail(
+                            &ctx,
+                            ResolveError {
+                                message: "Bazel compatibility check failed".into(),
+                                warnings: vec![],
+                            },
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
     // yanked versions (`YankedVersionsFunction`: I/O and parse failures fail open with a warning,
     // and lockfile modes `Error` / `Update` reuse locked yanked state without re-fetching metadata.json).
     let mut selected_yanked = BTreeMap::new();
@@ -1537,66 +1609,6 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         }
     }
 
-    // check_direct_dependencies
-    if opts.check_direct_dependencies != CheckMode::Off {
-        let discovered_root = disc.graph.get(&ModuleKey::root()).unwrap();
-        let resolved_root = sel.resolved.get(&ModuleKey::root()).unwrap();
-        let mut failure = false;
-        for (rn, dk) in &discovered_root.deps {
-            let resolved = resolved_root.dep(rn);
-            if Some(dk) != resolved {
-                let msg = format!(
-                    "For repository '{}', the root module requires module version {}, but got {} in the resolved dependency graph. Please update the version in your MODULE.bazel or set --check_direct_dependencies=off",
-                    rn,
-                    dk,
-                    resolved.map(|k| k.to_string()).unwrap_or_else(|| "null".into())
-                );
-                if opts.check_direct_dependencies == CheckMode::Warning {
-                    ctx.warnings.push(msg);
-                } else {
-                    ctx.warnings.push(format!("ERROR: {msg}"));
-                    failure = true;
-                }
-            }
-        }
-        if failure {
-            return Err(fail(
-                &ctx,
-                ResolveError {
-                    message: "Direct dependency check failed.".into(),
-                    warnings: vec![],
-                },
-            ));
-        }
-    }
-    // bazel compatibility
-    if opts.bazel_compatibility_mode != CheckMode::Off && !opts.bazel_version.is_empty() {
-        for m in sel.resolved.values() {
-            for c in &m.bazel_compatibility {
-                if !bazel_version_satisfies(&opts.bazel_version, c) {
-                    let msg = format!(
-                        "Bazel version {} is not compatible with module \"{}\" (bazel_compatibility: [{}])",
-                        opts.bazel_version,
-                        m.key,
-                        m.bazel_compatibility.join(", ")
-                    );
-                    if opts.bazel_compatibility_mode == CheckMode::Warning {
-                        ctx.warnings.push(msg);
-                    } else {
-                        ctx.warnings.push(format!("ERROR: {msg}"));
-                        return Err(fail(
-                            &ctx,
-                            ResolveError {
-                                message: "Bazel compatibility check failed".into(),
-                                warnings: vec![],
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-    }
-
     // Repo specs for registry modules.
     let mut dep_graph: OrderedMap<ModuleKey, Module> = OrderedMap::new();
     let module_hashes = ctx.hashes.clone();
@@ -1626,7 +1638,9 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         } else if let Some((_, ModuleOverride::NonRegistry(s))) =
             overrides.iter().find(|(n, _)| *n == k.name)
         {
-            if k.name != "bazel_tools" {
+            if !(k.name == "bazel_tools"
+                && is_builtin_default_override(&ModuleOverride::NonRegistry(s.clone())))
+            {
                 spec = Some(s.clone());
             }
         }
@@ -2378,6 +2392,63 @@ mod tests {
                 .contains("in module dependency chain <root> -> nope@1.0"),
             "{}",
             e.message
+        );
+    }
+
+    #[test]
+    fn validation_order_is_direct_deps_then_compatibility_then_yanked() {
+        let (r, url) = reg("order1");
+        add(&r, "a", "1.0", "");
+        write(
+            &r,
+            "modules/a/1.0/MODULE.bazel",
+            "module(name='a', version='1.0', bazel_compatibility=['>=99.0.0'])\n",
+        );
+        write(
+            &r,
+            "modules/a/metadata.json",
+            r#"{"yanked_versions":{"1.0":"CVE-1234"}}"#,
+        );
+        let ws = tmpdir("order1_ws");
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\nbazel_dep(name='a', version='1.0')\n",
+        );
+        let mut o = opts(&ws, &url);
+        o.bazel_compatibility_mode = CheckMode::Error;
+        o.bazel_version = "7.0.0".into();
+        let e = resolve(&o).err().unwrap();
+        assert!(
+            e.message.contains("Bazel compatibility check failed"),
+            "compatibility must be reported before the yanked version: {}",
+            e.message
+        );
+    }
+
+    #[test]
+    fn bazel_tools_can_be_overridden_by_the_root_module() {
+        let (r, url) = reg("bt_override");
+        let ws = tmpdir("bt_override_ws");
+        write(&ws, "my_tools/MODULE.bazel", "module(name='bazel_tools')\n");
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\nlocal_path_override(module_name='bazel_tools', path='my_tools')\n",
+        );
+        let _ = &r;
+        let res = resolve(&opts(&ws, &url)).unwrap_or_else(|e| panic!("{e}"));
+        let bt = res
+            .dep_graph
+            .keys
+            .iter()
+            .find(|k| k.name == "bazel_tools")
+            .unwrap();
+        let spec = res.dep_graph.get(bt).unwrap().repo_spec.as_ref().unwrap();
+        assert_eq!(spec.rule_name, "local_repository");
+        assert!(
+            spec.attrs.iter().any(|(k, _)| k == "path"),
+            "the override's path must be used"
         );
     }
 
