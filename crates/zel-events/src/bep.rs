@@ -1035,8 +1035,12 @@ impl BuildEventStreamer {
                     };
                     chain = pairs(&o, &e);
                 }
-                for (o, e) in chain {
-                    let n = Self::progress_node(st.progress_count, &o, &e, Some(id), true);
+                let last_pair = chain.len() - 1;
+                for (i, (o, e)) in chain.into_iter().enumerate() {
+                    // Only the last progress event announces the chained event; the earlier
+                    // ones just link to the next progress event.
+                    let chained = (i == last_pair).then_some(id);
+                    let n = Self::progress_node(st.progress_count, &o, &e, chained, true);
                     Self::record_posted(st, &n.id);
                     Self::register(st, &n.children);
                     if let Some(f) = st.frontier.as_mut() {
@@ -2831,6 +2835,59 @@ mod tests {
             .collect();
         assert!(pieces.iter().all(|p| p.len() <= 4), "{pieces:?}");
         assert_eq!(pieces.concat(), "abcdefghij");
+    }
+
+    #[test]
+    fn unannounced_event_is_chained_only_after_the_last_output_chunk() {
+        let (s, mem) = streamer();
+        s.set_outerr_chunk_size(4);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        s.report_stderr("abcdefghij");
+        // `build_finished` was not announced, so it is chained in through progress events.
+        s.post(BepBuilder::build_finished(
+            "SUCCESS",
+            0,
+            1_700_000_001_000,
+            None,
+        ));
+        let evs = mem.events.lock().unwrap();
+        let progress: Vec<&Msg> = evs
+            .iter()
+            .filter(|e| e.get_msg("progress").is_some())
+            .collect();
+        let pieces: Vec<String> = progress
+            .iter()
+            .map(|e| e.get_msg("progress").unwrap().get_str("stderr").to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        assert!(
+            pieces.len() > 1 && pieces.iter().all(|p| p.len() <= 4),
+            "{pieces:?}"
+        );
+        assert_eq!(pieces.concat(), "abcdefghij");
+        let chaining: Vec<usize> = progress
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                e.get_msgs("children")
+                    .iter()
+                    .any(|c| c.has("build_finished"))
+            })
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(chaining.len(), 1, "only one progress event may chain it in");
     }
 
     #[test]
