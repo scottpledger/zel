@@ -263,6 +263,30 @@ impl std::fmt::Debug for ExecRuntime {
     }
 }
 
+/// Race statistics of dynamically executed spawns (`DynamicExecutionFinishedEvent`), keyed by
+/// `(mnemonic, local runner, remote runner)`, valued `(local wins, remote wins)`.
+static DYNAMIC_RACES: Mutex<BTreeMap<(String, String, String), (i32, i32)>> =
+    Mutex::new(BTreeMap::new());
+
+/// Drains the race statistics recorded since the last call
+/// (`BuildMetrics.DynamicExecutionMetrics.race_statistics`).
+pub fn take_dynamic_race_stats() -> Vec<((String, String, String), (i32, i32))> {
+    std::mem::take(&mut *DYNAMIC_RACES.lock().unwrap())
+        .into_iter()
+        .collect()
+}
+
+fn record_dynamic_race(mnemonic: &str, local: &str, remote: &str, winner: Branch) {
+    let mut m = DYNAMIC_RACES.lock().unwrap();
+    let e = m
+        .entry((mnemonic.into(), local.into(), remote.into()))
+        .or_default();
+    match winner {
+        Branch::Local => e.0 += 1,
+        Branch::Remote => e.1 += 1,
+    }
+}
+
 /// Which branch of a dynamic execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Branch {
@@ -848,7 +872,9 @@ impl ExecRuntime {
                     if race2.is_cancelled(Branch::Local) {
                         return Err(zel_sandbox::cancelled_error());
                     }
-                    match self.run_strategy(local, spawn, execroot, fs, &hooks) {
+                    // `LocalBranch`: the speculative local branch never consults or populates
+                    // the caches; only the remote branch does.
+                    match self.run_local_kind(local, spawn, execroot, fs, &hooks) {
                         Ok(r) => r,
                         Err(m) => Err(io::Error::other(m)),
                     }
@@ -877,7 +903,10 @@ impl ExecRuntime {
                 return Ok(Err(zel_sandbox::cancelled_error()));
             }
             let res = match o.result.take() {
-                Some((_, r)) => Ok(r),
+                Some((winner, r)) => {
+                    record_dynamic_race(&spawn.mnemonic, local.name(), remote.name(), winner);
+                    Ok(r)
+                }
                 None => Err(format!("Neither branch of {} completed.", spawn.mnemonic)),
             };
             drop(o);
@@ -5480,5 +5509,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_race_stats_tests {
+    use super::*;
+
+    #[test]
+    fn race_wins_are_grouped_by_mnemonic_and_runners() {
+        let _ = take_dynamic_race_stats();
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Local);
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Remote);
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Remote);
+        record_dynamic_race("Genrule", "sandboxed", "remote", Branch::Local);
+        let stats = take_dynamic_race_stats();
+        assert_eq!(
+            stats,
+            vec![
+                (
+                    ("CppCompile".into(), "worker".into(), "remote".into()),
+                    (1, 2)
+                ),
+                (
+                    ("Genrule".into(), "sandboxed".into(), "remote".into()),
+                    (1, 0)
+                ),
+            ]
+        );
+        assert!(take_dynamic_race_stats().is_empty());
     }
 }
