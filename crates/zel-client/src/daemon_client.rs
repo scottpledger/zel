@@ -436,6 +436,7 @@ pub fn acquire_lock(
     let start = Instant::now();
     let mut multiple_attempts = false;
     let mut owner: Option<String> = None;
+    let mut missing_parent_retries = 0;
     loop {
         let mut oo = OpenOptions::new();
         oo.read(true).write(true).create(true).truncate(false);
@@ -455,6 +456,16 @@ pub fn acquire_lock(
         let mut file = match oo.open(path) {
             Ok(f) => f,
             Err(e) => {
+                // The directory can vanish between its creation and this open, e.g. when an
+                // `--expunge_async` leftover helper removes the empty output base. Recreate it.
+                if e.kind() == io::ErrorKind::NotFound && missing_parent_retries < 5 {
+                    if let Some(parent) = path.parent() {
+                        if fs::create_dir_all(parent).is_ok() {
+                            missing_parent_retries += 1;
+                            continue;
+                        }
+                    }
+                }
                 let _ = writeln!(
                     err,
                     "FATAL: open failed for {name} lock: {}",
