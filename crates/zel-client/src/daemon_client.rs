@@ -1675,7 +1675,9 @@ pub fn await_server_exit(server_dir: &Path, pid: i32) {
 /// Environment passed to the server in `RunRequest` is the daemon's own; we only need this to
 /// keep the signature tidy for callers.
 pub fn client_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    std::env::vars()
+        .filter(|(k, _)| crate::is_forwardable_env_name(k))
+        .collect()
 }
 
 #[cfg(test)]
