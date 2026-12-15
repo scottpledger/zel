@@ -19,7 +19,6 @@
 //! counted while a command is running. Counting starts in [`SystemMonitors::before_command`]
 //! and stops in [`SystemMonitors::after_command`], which returns the command's [`CommandStats`].
 
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use zel_ffi_bridge::monitors::{self, DiskSpaceLevel, SuspensionReason, SystemEvent};
 use zel_ffi_bridge::native::system::MemoryPressure;
@@ -85,7 +84,6 @@ impl Default for CommandStats {
 struct State {
     monitoring_active: bool,
     stats: CommandStats,
-    log_dir: Option<PathBuf>,
 }
 
 type LogSink = Box<dyn Fn(&str) + Send + Sync>;
