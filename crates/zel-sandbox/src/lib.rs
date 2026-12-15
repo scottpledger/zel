@@ -1200,6 +1200,43 @@ pub fn execute_spawn_local_with(
     fs: &dyn FileSystem,
     hooks: &ExecHooks,
 ) -> io::Result<SpawnResult> {
+    let retries = LOCAL_RETRIES_ON_CRASH.load(std::sync::atomic::Ordering::Relaxed);
+    if retries == 0 {
+        return execute_spawn_local_once(spawn, execroot, fs, hooks);
+    }
+    // `LocalSpawnRunner.SubprocessHandler.run`: re-run a subprocess that crashed (SIGABRT or
+    // SIGBUS) up to `--experimental_local_retries_on_crash` times, sleeping `attempt` seconds.
+    let mut attempts = 0u32;
+    loop {
+        let result = execute_spawn_local_once(spawn, execroot, fs, hooks)?;
+        if attempts >= retries || !local_exit_crashed(result.exit_code) || hooks.is_cancelled() {
+            return Ok(result);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(u64::from(attempts)));
+        attempts += 1;
+    }
+}
+
+/// `--experimental_local_retries_on_crash` of the running command.
+static LOCAL_RETRIES_ON_CRASH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sets `--experimental_local_retries_on_crash` for local spawns of the current command.
+pub fn set_local_retries_on_crash(retries: u32) {
+    LOCAL_RETRIES_ON_CRASH.store(retries, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `TerminationStatus.crashed`: exit codes of a process killed by SIGABRT or SIGBUS (as Bazel
+/// numbers them, `128 + 6` and `128 + 10`).
+pub fn local_exit_crashed(exit_code: i32) -> bool {
+    exit_code == 134 || exit_code == 138
+}
+
+fn execute_spawn_local_once(
+    spawn: &Spawn,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    hooks: &ExecHooks,
+) -> io::Result<SpawnResult> {
     let clock = JavaClock;
     let start_ms = clock.current_time_millis();
     let mk = |status, exit_code, stdout: Vec<u8>, stderr: Vec<u8>| SpawnResult {
@@ -1488,6 +1525,26 @@ mod tests {
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn crashed_subprocess_is_retried_when_configured() {
+        let script = "if [ -f marker ]; then echo ok; exit 0; fi; touch marker; kill -ABRT $$";
+        let fs = zel_vfs::LocalFileSystem::default();
+
+        set_local_retries_on_crash(0);
+        let root = tmp("crash0");
+        let r = execute_spawn_local(&sh(script, &[], &[]), &root, &fs).unwrap();
+        assert_eq!(r.exit_code, 134, "SIGABRT is not retried by default");
+
+        set_local_retries_on_crash(1);
+        let root = tmp("crash1");
+        let r = execute_spawn_local(&sh(script, &[], &[]), &root, &fs).unwrap();
+        set_local_retries_on_crash(0);
+        assert_eq!(r.exit_code, 0);
+        assert_eq!(r.stdout, b"ok\n");
+        assert!(local_exit_crashed(134) && local_exit_crashed(138) && !local_exit_crashed(1));
     }
 
     #[cfg(unix)]

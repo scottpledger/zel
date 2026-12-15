@@ -225,6 +225,11 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
     );
     dynamic.local_lockfree_output = opt_bool(parsed, "experimental_local_lockfree_output", false);
     dynamic.debug = opt_bool(parsed, "debug_spawn_scheduler", false);
+    zel_sandbox::set_local_retries_on_crash(
+        opt_last(parsed, "experimental_local_retries_on_crash")
+            .and_then(|v| v.parse::<i32>().ok())
+            .map_or(0, |n| n.max(0) as u32),
+    );
     let allowed_local_actions = opt_last(parsed, "allowed_local_actions_regex");
     if let Some(v) = &allowed_local_actions {
         zel_util::java_regex::Regex::new(v).map_err(|e| {
