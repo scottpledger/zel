@@ -151,8 +151,8 @@ jobs:
               Write-Host "=== TEMP DIAGNOSTIC: target_triples definitions ==="
               Get-ChildItem -Recurse -File -Path $selfOb -Include *.bzl,BUILD.bazel,BUILD -ErrorAction SilentlyContinue |
                 Where-Object { $_.FullName -match 'rules_rs|default_rust_toolchains' } |
-                Select-String -Pattern 'target_triples' -Context 4,10 |
-                Select-Object -First 12 | ForEach-Object { Write-Host $_.Path; Write-Host $_.ToString() }
+                Select-String -Pattern 'default_target_triples' -Context 12,25 |
+                Select-Object -First 4 | ForEach-Object { Write-Host ($_.Path -replace '.*external','external'); Write-Host ($_.ToString() -replace '[A-Za-z]:\\[^ ]*?external','external') }
               exit $code
             }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
