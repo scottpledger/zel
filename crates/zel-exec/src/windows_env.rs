@@ -321,6 +321,20 @@ pub fn resolve_bazel_sh_with(
     "bash.exe".to_string()
 }
 
+/// Windows has no `/bin/bash`: genrules and `run_shell` actions are analyzed with that default
+/// shell path, so swap it for the resolved Windows Bash (`BAZEL_SH` / `PATH` / Git Bash) at spawn
+/// time. Other argv[0] values are left alone.
+pub fn resolve_posix_shell_argv0(argv: &mut [String], client_env: &BTreeMap<String, String>) {
+    if !cfg!(windows) {
+        return;
+    }
+    if let Some(arg0) = argv.first_mut() {
+        if arg0 == "/bin/bash" || arg0 == "/bin/sh" {
+            *arg0 = resolve_bazel_sh(None, client_env);
+        }
+    }
+}
+
 /// Resolves the Windows Bash executable on the local filesystem.
 pub fn resolve_bazel_sh(
     explicit_shell: Option<&str>,

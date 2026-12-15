@@ -3480,10 +3480,12 @@ fn execute_action_with_rewind(
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
                 }
+                let mut spawn_argv = argv_expanded.clone();
+                windows_env::resolve_posix_shell_argv0(&mut spawn_argv, &opts.client_env);
                 let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
-                    argv: argv_expanded.clone(),
+                    argv: spawn_argv,
                     env: env.clone(),
                     inputs: attempt_inputs,
                     optional_outputs,
