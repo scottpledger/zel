@@ -73,6 +73,9 @@ impl Default for ExternalOptions {
     }
 }
 
+/// Most `report_progress` events retained per runtime until drained by `Rt::take_progress`.
+const MAX_PROGRESS_EVENTS: usize = 64;
+
 impl ExternalOptions {
     /// Whether `--incompatible_require_repo_extension_metadata` requires metadata from a repo
     /// rule / extension defined in the root module (`in_root`) or elsewhere.
@@ -595,7 +598,13 @@ impl Rt {
     }
 
     pub(crate) fn report_progress(&self, msg: impl Into<String>) {
-        self.progress.lock().unwrap().push(msg.into());
+        // Progress is advisory UI state: keep only the most recent events so that an unread queue
+        // on a long-lived runtime cannot grow without bound.
+        let mut q = self.progress.lock().unwrap();
+        if q.len() >= MAX_PROGRESS_EVENTS {
+            q.remove(0);
+        }
+        q.push(msg.into());
     }
 
     pub(crate) fn info(&self, msg: impl Into<String>) {

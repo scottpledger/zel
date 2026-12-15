@@ -2878,6 +2878,12 @@ mod tests {
             "{events:?}"
         );
         assert!(e.rt.take_log().iter().all(|l| !l.contains("working hard")));
+        for i in 0..100 {
+            e.rt.report_progress(format!("event {i}"));
+        }
+        let events = e.rt.take_progress();
+        assert_eq!(events.len(), 64);
+        assert_eq!(events.last().unwrap(), "event 99");
     }
 
     #[test]
