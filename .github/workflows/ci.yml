@@ -114,9 +114,12 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP ("zel-ci-" + [guid]::NewGuid())
           $ws = Join-Path $root "ws"
           $ob = Join-Path $root "ob"
-          $selfOb = Join-Path $root "self-ob"
+          # Keep the self-host output base short: MSVC tools cannot open paths over 260 characters
+          # and the bazel-out paths below rules_rust are already about 200 characters long.
+          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\zs"
+          $selfOb = Join-Path $short "o"
           $install = Join-Path $root "install"
-          $selfInstall = Join-Path $root "self-install"
+          $selfInstall = Join-Path $short "i"
           New-Item -ItemType Directory -Force -Path $ws | Out-Null
           Set-Content -Path (Join-Path $ws "WORKSPACE") -Value 'workspace(name = "smoke")'
           Set-Content -Path (Join-Path $ws "hello.txt") -Value 'hello'
@@ -143,25 +146,9 @@ jobs:
             go install github.com/bazelbuild/bazelisk@v1.27.0
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
-            $env:ZEL_TOOLCHAIN_DEBUG = "1"
             $env:USE_BAZEL_VERSION = $zel
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
-            if ($LASTEXITCODE -ne 0) {
-              $code = $LASTEXITCODE
-              Write-Host "=== TEMP DIAGNOSTIC 4 ==="
-              $rr = Join-Path $selfOb "external\rules_rs+"
-              if (Test-Path $rr) {
-                $f = Join-Path $rr "rs\toolchains\declare_rustc_toolchains.bzl"
-                Get-Content $f | Select-Object -Skip 84 -First 45 | ForEach-Object { Write-Host $_ }
-                Write-Host "--- triples.bzl (constraint helpers) ---"
-                $t = Join-Path $rr "rs\platforms\triples.bzl"
-                Select-String -Path $t -Pattern 'def triple_to_rust_constraint_set|def triple_to_constraint_set|windows' -Context 0,6 | Select-Object -First 8 | ForEach-Object { Write-Host $_.ToString() }
-                Write-Host "--- generated rustc BUILD (windows msvc) ---"
-                $b = Join-Path $selfOb "external\rules_rs++toolchains+default_rust_toolchains\rustc\BUILD.bazel"
-                Select-String -Path $b -Pattern 'default_target_triples' -Context 6,6 | Select-Object -First 3 | ForEach-Object { Write-Host $_.ToString() }
-              }
-              exit $code
-            }
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -173,7 +160,7 @@ jobs:
               & $zel --output_base=$selfOb --install_base=$selfInstall shutdown
             }
             Remove-Item Env:USE_BAZEL_VERSION -ErrorAction SilentlyContinue
-            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
 
   bazel-rules-rs:
