@@ -265,12 +265,14 @@ impl std::fmt::Debug for ExecRuntime {
 
 /// Race statistics of dynamically executed spawns (`DynamicExecutionFinishedEvent`), keyed by
 /// `(mnemonic, local runner, remote runner)`, valued `(local wins, remote wins)`.
-static DYNAMIC_RACES: Mutex<BTreeMap<(String, String, String), (i32, i32)>> =
-    Mutex::new(BTreeMap::new());
+static DYNAMIC_RACES: Mutex<BTreeMap<RaceKey, (i32, i32)>> = Mutex::new(BTreeMap::new());
+
+/// `(mnemonic, local runner, remote runner)`.
+pub type RaceKey = (String, String, String);
 
 /// Drains the race statistics recorded since the last call
 /// (`BuildMetrics.DynamicExecutionMetrics.race_statistics`).
-pub fn take_dynamic_race_stats() -> Vec<((String, String, String), (i32, i32))> {
+pub fn take_dynamic_race_stats() -> Vec<(RaceKey, (i32, i32))> {
     std::mem::take(&mut *DYNAMIC_RACES.lock().unwrap())
         .into_iter()
         .collect()
