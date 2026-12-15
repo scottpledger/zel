@@ -146,7 +146,15 @@ jobs:
             $env:ZEL_TOOLCHAIN_DEBUG = "1"
             $env:USE_BAZEL_VERSION = $zel
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($LASTEXITCODE -ne 0) {
+              $code = $LASTEXITCODE
+              Write-Host "=== TEMP DIAGNOSTIC: target_triples definitions ==="
+              Get-ChildItem -Recurse -File -Path $selfOb -Include *.bzl,BUILD.bazel,BUILD -ErrorAction SilentlyContinue |
+                Where-Object { $_.FullName -match 'rules_rs|default_rust_toolchains' } |
+                Select-String -Pattern 'target_triples' -Context 4,10 |
+                Select-Object -First 12 | ForEach-Object { Write-Host $_.Path; Write-Host $_.ToString() }
+              exit $code
+            }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
