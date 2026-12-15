@@ -1144,6 +1144,8 @@ fn extract_entries(
 
     let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
     let mut hardlinks: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    #[cfg(not(unix))]
+    let mut windows_pending: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in &entries {
         let name = opts
@@ -1301,10 +1303,53 @@ fn extract_entries(
         std::os::unix::fs::symlink(&target, &link)
             .map_err(|e| io_err("Failed to create symlink", &link, e))?;
         #[cfg(not(unix))]
-        let _ = (&target, &link);
+        windows_pending.push((link, target));
     }
+    #[cfg(not(unix))]
+    materialize_symlinks_as_copies(windows_pending);
     let _ = archive;
     Ok(())
+}
+
+/// Windows cannot create symlinks without a privilege, and silently dropping them loses files
+/// that archives such as the LLVM toolchain rely on (`bin/llvm-cov.exe` -> `llvm.exe`). Make each
+/// link a copy of its target instead. A link to another link is retried until its target exists;
+/// links whose target is missing are left out, as a dangling symlink would be unusable anyway.
+#[cfg(any(not(unix), test))]
+fn materialize_symlinks_as_copies(mut pending: Vec<(PathBuf, String)>) {
+    fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+        if src.is_dir() {
+            fs::create_dir_all(dst)?;
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            }
+            Ok(())
+        } else {
+            fs::copy(src, dst).map(|_| ())
+        }
+    }
+    loop {
+        let before = pending.len();
+        pending.retain(|(link, target)| {
+            let src = match link.parent() {
+                Some(parent) => parent.join(target),
+                None => PathBuf::from(target),
+            };
+            if !src.exists() {
+                return true;
+            }
+            if let Some(parent) = link.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            // A failed copy leaves the link out, the same as before this fallback existed.
+            let _ = copy_tree(&src, link);
+            false
+        });
+        if pending.is_empty() || pending.len() == before {
+            return;
+        }
+    }
 }
 
 // ===========================================================================
@@ -4601,6 +4646,26 @@ mod corrupt_tests {
         )
         .unwrap();
         assert_eq!(fs::read(d.join("out2/f")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn symlinks_become_copies_when_symlinks_are_unavailable() {
+        let d = tmpdir("symlink-copies");
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::write(d.join("bin/llvm.exe"), "tool").unwrap();
+        fs::create_dir_all(d.join("lib/real")).unwrap();
+        fs::write(d.join("lib/real/a.txt"), "a").unwrap();
+        materialize_symlinks_as_copies(vec![
+            // A link to another link is only resolvable on a later pass.
+            (d.join("bin/llvm-cov.exe"), "llvm-ar.exe".to_string()),
+            (d.join("bin/llvm-ar.exe"), "llvm.exe".to_string()),
+            (d.join("lib/dirlink"), "real".to_string()),
+            (d.join("bin/dangling.exe"), "missing.exe".to_string()),
+        ]);
+        assert_eq!(fs::read(d.join("bin/llvm-ar.exe")).unwrap(), b"tool");
+        assert_eq!(fs::read(d.join("bin/llvm-cov.exe")).unwrap(), b"tool");
+        assert_eq!(fs::read(d.join("lib/dirlink/a.txt")).unwrap(), b"a");
+        assert!(!d.join("bin/dangling.exe").exists());
     }
 
     #[test]

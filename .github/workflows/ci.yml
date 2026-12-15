@@ -144,22 +144,6 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
             $env:USE_BAZEL_VERSION = $zel
-            # Temporary diagnostics for the llvm-cov.exe visibility error on Windows.
-            $llvm = '@@llvm++llvm_toolchain_minimal+llvm-toolchain-minimal-windows-amd64'
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:bin/llvm-cov.exe" --output=build
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query "$llvm//:all" --output=label_kind
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall query '@@llvm+//tools:llvm-cov' --output=build
-            try {
-              $llvmDir = Get-ChildItem (Join-Path $selfOb "external") -Directory -Filter '*llvm-toolchain-minimal-windows-amd64' | Select-Object -First 1
-              "llvm repo dir: $($llvmDir.FullName)"
-              "top level: " + ((Get-ChildItem $llvmDir.FullName | ForEach-Object { $_.Name }) -join ', ')
-              "bin entries: " + ((Get-ChildItem (Join-Path $llvmDir.FullName "bin") | Measure-Object).Count)
-              "bin *cov*: " + ((Get-ChildItem (Join-Path $llvmDir.FullName "bin") -Filter '*cov*' | ForEach-Object { $_.Name }) -join ', ')
-              foreach ($b in 'BUILD.bazel', 'BUILD') {
-                $f = Join-Path $llvmDir.FullName $b
-                if (Test-Path $f) { "== $b (first 40 lines)"; Get-Content $f -TotalCount 40 }
-              }
-            } catch { "diagnostic failed: $_" }
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
