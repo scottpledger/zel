@@ -1351,27 +1351,32 @@ fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String
         }
     }
 
-    let root = lexical(root);
-    // Resolve every link's source up front; unsafe ones are dropped for good.
+    // Windows paths are case-insensitive, so compare them lowercased there.
+    fn norm(p: &Path) -> PathBuf {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let p = lexical(&p);
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p
+        }
+    }
+
+    let root_key = norm(root);
+    // Resolve every link's source up front; unsafe ones are dropped for good. Absolute targets
+    // (the extractor rewrites absolute symlink targets to paths under `root`) are fine as long as
+    // they land inside `root`; `join` lets an absolute target replace the link's directory.
     let mut resolved: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (link, target) in pending.drain(..) {
-        let target_path = Path::new(&target);
-        let escapes_syntax = target_path.has_root()
-            || target_path
-                .components()
-                .any(|c| matches!(c, Component::Prefix(_) | Component::RootDir));
-        if escapes_syntax {
-            continue;
-        }
         let Some(parent) = link.parent() else {
             continue;
         };
-        let src = lexical(&parent.join(target_path));
-        let link = lexical(&link);
-        if src == root
-            || !src.starts_with(&root)
-            || link.starts_with(&src)
-            || src.starts_with(&link)
+        let src = parent.join(Path::new(&target));
+        let (src_key, link_key) = (norm(&src), norm(&link));
+        if src_key == root_key
+            || !src_key.starts_with(&root_key)
+            || link_key.starts_with(&src_key)
+            || src_key.starts_with(&link_key)
         {
             continue;
         }
@@ -1381,12 +1386,18 @@ fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String
     let mut force = false;
     loop {
         let before = resolved.len();
-        let snapshot: Vec<PathBuf> = resolved.iter().map(|(l, _)| l.clone()).collect();
+        let snapshot: Vec<PathBuf> = resolved.iter().map(|(l, _)| norm(l)).collect();
         resolved.retain(|(link, src)| {
             if !src.exists() {
                 return true;
             }
-            if !force && src.is_dir() && snapshot.iter().any(|l| l != link && l.starts_with(src)) {
+            let (link_key, src_key) = (norm(link), norm(src));
+            if !force
+                && src.is_dir()
+                && snapshot
+                    .iter()
+                    .any(|l| *l != link_key && l.starts_with(&src_key))
+            {
                 return true;
             }
             if let Some(parent) = link.parent() {
@@ -4750,6 +4761,15 @@ mod corrupt_tests {
         assert!(!d.join("bin/absolute.txt").exists());
         assert!(!d.join("lib/self").exists());
         assert!(!d.join("lib/up").exists());
+        // An absolute target is fine when it lies inside the extraction root.
+        materialize_symlinks_as_copies(
+            &d,
+            vec![(
+                d.join("bin/abs-inside.exe"),
+                d.join("bin/llvm.exe").to_string_lossy().into_owned(),
+            )],
+        );
+        assert_eq!(fs::read(d.join("bin/abs-inside.exe")).unwrap(), b"tool");
         let _ = fs::remove_file(&sibling);
     }
 
