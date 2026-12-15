@@ -49,6 +49,8 @@ pub struct BzlmodConfig {
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
+    /// `--incompatible_require_repo_extension_metadata` (`false`, `all` or `root`).
+    pub incompatible_require_repo_extension_metadata: String,
     pub credential_helpers: Vec<(String, PathBuf)>,
 }
 
@@ -590,6 +592,11 @@ impl BzlmodConfig {
             incompatible_use_cc_configure_from_rules_cc: parsed
                 .get_bool("incompatible_use_cc_configure_from_rules_cc")
                 .unwrap_or(false),
+            incompatible_require_repo_extension_metadata: parsed
+                .get_str("incompatible_require_repo_extension_metadata")
+                .filter(|v| matches!(*v, "all" | "root"))
+                .unwrap_or("false")
+                .to_string(),
             credential_helpers,
         })
     }
@@ -635,6 +642,7 @@ impl BzlmodConfig {
             incompatible_enable_deprecated_label_apis,
             incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc,
+            incompatible_require_repo_extension_metadata,
             credential_helpers,
         } = self;
         let Self {
@@ -672,6 +680,8 @@ impl BzlmodConfig {
             incompatible_no_implicit_watch_label: o_incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc:
                 o_incompatible_use_cc_configure_from_rules_cc,
+            incompatible_require_repo_extension_metadata:
+                o_incompatible_require_repo_extension_metadata,
             credential_helpers: o_credential_helpers,
         } = other;
         workspace == o_workspace
@@ -710,6 +720,8 @@ impl BzlmodConfig {
             && incompatible_no_implicit_watch_label == o_incompatible_no_implicit_watch_label
             && incompatible_use_cc_configure_from_rules_cc
                 == o_incompatible_use_cc_configure_from_rules_cc
+            && incompatible_require_repo_extension_metadata
+                == o_incompatible_require_repo_extension_metadata
             && credential_helpers == o_credential_helpers
     }
 
@@ -738,6 +750,9 @@ impl BzlmodConfig {
             incompatible_no_implicit_watch_label: self.incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc: self
                 .incompatible_use_cc_configure_from_rules_cc,
+            require_repo_extension_metadata: self
+                .incompatible_require_repo_extension_metadata
+                .clone(),
             credential_helpers: self.credential_helpers.clone(),
         }
     }

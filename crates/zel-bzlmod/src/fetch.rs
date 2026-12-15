@@ -285,6 +285,12 @@ impl Rt {
             .add_string(&attrs_json)
             .add_string(os)
             .add_string(arch);
+        if self.opts.require_repo_extension_metadata != "false" {
+            fp.add_string(&format!(
+                "REQUIRE_METADATA:{}",
+                self.opts.require_repo_extension_metadata
+            ));
+        }
         fp.add_int(env_inputs.len() as i32);
         for (k, v) in &env_inputs {
             fp.add_string(&format!("ENV:{}", crate::ctx::escape_input(k)))
@@ -1168,6 +1174,18 @@ impl Rt {
                 self.format_rule_error(&e, canonical, &mut c)
             ));
         }
+        if let Ok(ret) = &r {
+            if self.opts.requires_repo_extension_metadata(repo.is_empty())
+                && !matches!(ret, Value::Host(k, _) if k == "repo_metadata")
+            {
+                return Err(format!(
+                    "ERROR: Repository rule '{}' defined in {key} must return repo_metadata() when --incompatible_require_repo_extension_metadata={} (repository '{canonical}' returned {})",
+                    def.name,
+                    self.opts.require_repo_extension_metadata,
+                    ret.type_name()
+                ));
+            }
+        }
         let rep = match &r {
             Ok(Value::Host(kind, id)) if kind == "repo_metadata" => id
                 .parse::<usize>()
@@ -1380,6 +1398,12 @@ impl Rt {
             } else {
                 key.clone()
             };
+            // Private (`_`-prefixed) symbols are never exported: reject before loading the .bzl file.
+            if rule.starts_with('_') {
+                return Err(format!(
+                    "ERROR: {shown} does not export a repository_rule called {rule}, yet its use is requested at {loc}"
+                ));
+            }
             let opt_def = match self.eval_bzl_fresh(&key, &r, &p, &n) {
                 Ok(c) => match c.globals.get(rule) {
                     Some(Value::Host(k, id_str)) if k == "repository_rule" => Some(
@@ -1857,6 +1881,16 @@ impl Rt {
                         "the usages of the extension '{ext_display}' have changed"
                     ));
                 }
+                if le.metadata.is_none()
+                    && self
+                        .opts
+                        .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
+                {
+                    diffs.push(format!(
+                        "the extension '{ext_display}' did not return extension_metadata, which --incompatible_require_repo_extension_metadata={} now requires",
+                        self.opts.require_repo_extension_metadata
+                    ));
+                }
                 let lookup = |src: &str| self.try_repo_mapping_of(src);
                 if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
                     &le.recorded_inputs,
@@ -2069,6 +2103,17 @@ impl Rt {
             };
             format!("{located}\nERROR: error evaluating module extension {ext_label}")
         })?;
+        if self
+            .opts
+            .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
+            && !matches!(ret, Value::Host(ref k, _) if k == "extension_metadata")
+        {
+            return Err(format!(
+                "expected module extension {ext_label} to return extension_metadata when --incompatible_require_repo_extension_metadata={}, got {}",
+                self.opts.require_repo_extension_metadata,
+                ret.type_name()
+            ));
+        }
         if !matches!(ret, Value::None)
             && !matches!(ret, Value::Host(ref k, _) if k == "extension_metadata")
         {
@@ -2811,6 +2856,62 @@ mod tests {
             ws,
             ob,
         }
+    }
+
+    #[test]
+    fn require_repo_extension_metadata_flag_and_private_innate_rules() {
+        let e = setup(
+            "require_metadata_flag",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='plain', meta=False)\nr(name='with_meta', meta=True)\npriv = use_repo_rule('//:defs.bzl', '_p')\npriv(name='priv')\nx = use_extension('//:defs.bzl', 'x')\nuse_repo(x, 'gen')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    ctx.file("BUILD.bazel", "")
+    if ctx.attr.meta:
+        return ctx.repo_metadata(reproducible = True)
+r = repository_rule(implementation = _impl, attrs = {"meta": attr.bool()})
+_p = repository_rule(implementation = _impl, attrs = {"meta": attr.bool()})
+def _x(mctx):
+    r(name = "gen")
+x = module_extension(implementation = _x)
+"#,
+        );
+        // Default (`false`): everything is accepted.
+        e.rt.fetch_repo("+r+plain").unwrap();
+        let with_flag = |mode: &str| {
+            let mut opts = e.rt.opts.clone();
+            opts.require_repo_extension_metadata = mode.to_string();
+            Rt::new(opts, e.rt.resolution.clone())
+        };
+        for mode in ["all", "root"] {
+            let rt = with_flag(mode);
+            let err = rt.fetch_repo("+r+plain").unwrap_err();
+            assert!(
+                err.contains("must return repo_metadata()")
+                    && err.contains(&format!(
+                        "--incompatible_require_repo_extension_metadata={mode}"
+                    )),
+                "{err}"
+            );
+            rt.fetch_repo("+r+with_meta").unwrap();
+        }
+        // Module extensions must return `extension_metadata()` as well.
+        e.rt.fetch_repo("+x+gen").unwrap();
+        let err = with_flag("root").fetch_repo("+x+gen").unwrap_err();
+        assert!(err.contains("to return extension_metadata when"), "{err}");
+        // Switching the flag invalidates the marker of an already-fetched repo.
+        let rt = with_flag("all");
+        assert!(rt.fetch_repo("+r+plain").is_err());
+        // A private rule name is rejected before the .bzl file is loaded.
+        let err = e.rt.fetch_repo("+_p+priv").unwrap_err();
+        assert!(
+            err.contains("does not export a repository_rule called _p"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -4835,6 +4936,7 @@ inspect_repo(name = "via_use_repo_rule")
                 "    rctx.file('BUILD.bazel', '')\n",
                 "    rctx.file('orig.txt', rctx.original_name)\n",
                 "_tool = repository_rule(implementation = _r)\n",
+                "tool_rule = _tool\n",
                 "def _tool_ext(mctx):\n",
                 "    _tool(name = 'artifact')\n",
                 "tool = module_extension(implementation = _tool_ext)\n",
@@ -4846,15 +4948,15 @@ inspect_repo(name = "via_use_repo_rule")
                 "maven_install = module_extension(implementation = _maven_install_ext)\n",
             ),
         );
-        // `use_repo_rule('//:defs.bzl', '_tool')` receives unique name `+_tool` (prefix `+_tool+`),
-        // which is a prefix of isolated `use_extension('//:defs.bzl', 'tool', isolate = True)`
+        // `use_repo_rule('//:defs.bzl', 'tool_rule')` receives unique name `+tool_rule`; private (`_`-prefixed) rules are rejected,
+        // so it can never collide with the `+_<ext>` names of isolated `use_extension('//:defs.bzl', 'tool', isolate = True)`
         // whose unique name in the root module is `+_tool+++iso_ext` (prefix `+_tool+++iso_ext+`).
         write(
             &ws,
             "MODULE.bazel",
             concat!(
                 "module(name = 'root')\n",
-                "proxy = use_repo_rule('//:defs.bzl', '_tool')\n",
+                "proxy = use_repo_rule('//:defs.bzl', 'tool_rule')\n",
                 "proxy(name = 'direct_repo')\n",
                 "iso_ext = use_extension('//:defs.bzl', 'tool', isolate = True)\n",
                 "use_repo(iso_ext, 'artifact')\n",
@@ -4876,7 +4978,10 @@ inspect_repo(name = "via_use_repo_rule")
             .repo_mapping_ordered(&crate::model::ModuleKey::root())
             .into_iter()
             .collect();
-        assert_eq!(root_map.get("direct_repo").unwrap(), "+_tool+direct_repo");
+        assert_eq!(
+            root_map.get("direct_repo").unwrap(),
+            "+tool_rule+direct_repo"
+        );
         assert_eq!(
             root_map.get("artifact").unwrap(),
             "+_tool+++iso_ext+artifact"
@@ -4890,7 +4995,7 @@ inspect_repo(name = "via_use_repo_rule")
             },
             res,
         );
-        let direct_dir = rt.fetch_repo("+_tool+direct_repo").unwrap();
+        let direct_dir = rt.fetch_repo("+tool_rule+direct_repo").unwrap();
         assert_eq!(
             std::fs::read_to_string(direct_dir.join("orig.txt")).unwrap(),
             "direct_repo"
