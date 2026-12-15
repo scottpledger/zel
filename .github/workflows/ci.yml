@@ -148,15 +148,18 @@ jobs:
             & $bazelisk --output_base=$selfOb --install_base=$selfInstall build //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) {
               $code = $LASTEXITCODE
-              Write-Host "=== TEMP DIAGNOSTIC 3 ==="
-              Get-ChildItem -Path (Join-Path $selfOb "external") -Directory | ForEach-Object { $_.Name } | Where-Object { $_ -match 'rules_rs|toolchains' } | ForEach-Object { Write-Host "dir: $_" }
-              Get-ChildItem -Recurse -File -Path (Join-Path $selfOb "external") -Include *.bzl,BUILD.bazel,BUILD -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match 'rules_rs[^\\]*\\rs\\toolchains|default_rust_toolchains' } |
-                ForEach-Object { Write-Host ("file: " + ($_.FullName -replace '.*external','external')) }
-              Get-ChildItem -Recurse -File -Path (Join-Path $selfOb "external") -Include *.bzl,BUILD.bazel,BUILD -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -match 'rules_rs[^\\]*\\rs\\toolchains|default_rust_toolchains' } |
-                Select-String -Pattern 'target_triples' |
-                Select-Object -First 30 | ForEach-Object { Write-Host (($_.Path -replace '.*external','external') + ":" + $_.LineNumber + ": " + $_.Line.Trim()) }
+              Write-Host "=== TEMP DIAGNOSTIC 4 ==="
+              $rr = Join-Path $selfOb "external\rules_rs+"
+              if (Test-Path $rr) {
+                $f = Join-Path $rr "rs\toolchains\declare_rustc_toolchains.bzl"
+                Get-Content $f | Select-Object -Skip 84 -First 45 | ForEach-Object { Write-Host $_ }
+                Write-Host "--- triples.bzl (constraint helpers) ---"
+                $t = Join-Path $rr "rs\platforms\triples.bzl"
+                Select-String -Path $t -Pattern 'def triple_to_rust_constraint_set|def triple_to_constraint_set|windows' -Context 0,6 | Select-Object -First 8 | ForEach-Object { Write-Host $_.ToString() }
+                Write-Host "--- generated rustc BUILD (windows msvc) ---"
+                $b = Join-Path $selfOb "external\rules_rs++toolchains+default_rust_toolchains\rustc\BUILD.bazel"
+                Select-String -Path $b -Pattern 'default_target_triples' -Context 6,6 | Select-Object -First 3 | ForEach-Object { Write-Host $_.ToString() }
+              }
               exit $code
             }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
