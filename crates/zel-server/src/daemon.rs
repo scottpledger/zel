@@ -560,7 +560,14 @@ fn run_locked(
                     {
                         panic!("test forced command panic");
                     }
-                    d2.rt.dispatch_command(&req2, &d2.cfg.response_cookie)
+                    let resp = d2.rt.dispatch_command(&req2, &d2.cfg.response_cookie);
+                    // Early failures return before the command writes its log: record their
+                    // output now (no-op once the log was finished normally).
+                    let _ = crate::live::finish_command_log(
+                        &resp.standard_error,
+                        &resp.standard_output,
+                    );
+                    resp
                 }));
                 crate::live::set_current(None);
                 match panic_res {

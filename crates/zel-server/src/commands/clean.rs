@@ -549,6 +549,8 @@ impl BlazeRuntime {
             // The move takes `server/server.pid.txt` with it: tell the PidFileWatcher this is an
             // intentional shutdown before it can notice the file is gone.
             self.shutdown_requested.store(true, Ordering::SeqCst);
+            // The output base is going away: the daemon must not recreate it on shutdown.
+            self.skip_action_cache_save.store(true, Ordering::SeqCst);
             match move_output_base_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
@@ -570,6 +572,7 @@ impl BlazeRuntime {
                 Err(e) => {
                     // Nothing moved: the server keeps running.
                     self.shutdown_requested.store(false, Ordering::SeqCst);
+                    self.skip_action_cache_save.store(false, Ordering::SeqCst);
                     return fail(stderr, format!("{}: {e}", output_base.display()));
                 }
             }

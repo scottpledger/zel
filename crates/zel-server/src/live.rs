@@ -159,12 +159,17 @@ pub fn finish_command_log(stderr: &[u8], stdout: &[u8]) -> bool {
             return false;
         }
         use std::io::Write;
-        if let Some(f) = guard.file() {
-            let _ = f.write_all(stderr);
-            let _ = f.write_all(stdout);
-        }
+        let wrote = match guard.file() {
+            Some(f) => {
+                let _ = f.write_all(stderr);
+                let _ = f.write_all(stdout);
+                true
+            }
+            // Could not create the log: let the caller fall back to the plain writer.
+            None => false,
+        };
         *guard = CommandLog::Off;
-        true
+        wrote
     })
 }
 
