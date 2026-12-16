@@ -862,7 +862,8 @@ fn pid_file_watcher_exits_37_without_touching_status_files() {
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let pid = e.pid().unwrap();
     // Another server "took over" the output base: the pid file now names somebody else.
-    fs::write(e.ob.join("server/server.pid.txt"), b"1").unwrap();
+    // `0` is never signalled by the cleanup paths (unlike a real pid such as 1).
+    fs::write(e.ob.join("server/server.pid.txt"), b"0").unwrap();
     assert!(
         wait_dead(pid, 15),
         "server must exit when the pid file mismatches"

@@ -98,9 +98,10 @@ impl Daemon {
     /// Interrupts the running command if it is preemptible (a new command arrived).
     fn preempt_eligible_commands(&self) {
         if let Some(flag) = self.preemptible.lock().unwrap().as_ref() {
-            if !flag.swap(true, Ordering::SeqCst) {
-                zel_sandbox::process_wrapper::request_global_cancel();
-            }
+            flag.store(true, Ordering::SeqCst);
+            // Even when the flag was already set (e.g. the client disconnected), the command's
+            // spawns may still be in flight.
+            zel_sandbox::process_wrapper::request_global_cancel();
         }
     }
 }
@@ -428,6 +429,11 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
     let (final_resp, shut) = match result {
         Ok(v) => v,
         Err(e) => {
+            // A requested shutdown (e.g. async expunge) completes even if the response cannot be
+            // delivered.
+            if d.rt.shutdown_requested.load(Ordering::SeqCst) {
+                d.shutdown.store(true, Ordering::SeqCst);
+            }
             let _ = finish_err(st, 13, &e.to_string());
             return Err(e);
         }
@@ -520,6 +526,22 @@ fn run_locked(
                 announced = other;
             }
             cur = d.cv.wait_timeout(cur, wait).unwrap().0;
+        }
+        // A reset / cancel that arrived while we waited must not claim the lock.
+        if cancel.load(Ordering::SeqCst) {
+            return Ok((interrupted(d), false));
+        }
+        match st.recv(Some(Instant::now())) {
+            Ok(Event::Reset(_)) => {
+                cancel.store(true, Ordering::SeqCst);
+                return Ok((interrupted(d), false));
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => {
+                cancel.store(true, Ordering::SeqCst);
+                return Ok((interrupted(d), false));
+            }
+            _ => {}
         }
         *cur = Some(desc);
         *d.preemptible.lock().unwrap() = req.preemptible.then(|| Arc::clone(cancel));
@@ -913,16 +935,20 @@ pub fn serve_grpc(
         // `PidFileWatcher`: every few seconds, `server.pid.txt` must still name this server.
         if last_pid_check.elapsed() >= PID_FILE_CHECK_INTERVAL {
             last_pid_check = Instant::now();
-            let shutting_down = d.shutdown.load(Ordering::SeqCst)
-                || d.rt.shutdown_requested.load(Ordering::SeqCst)
-                || d.rt.expunge_requested.load(Ordering::SeqCst);
-            if !shutting_down && !pid_file_matches(&d, &pid_file) {
+            let shutting_down = |d: &Daemon| {
+                d.shutdown.load(Ordering::SeqCst)
+                    || d.rt.shutdown_requested.load(Ordering::SeqCst)
+                    || d.rt.expunge_requested.load(Ordering::SeqCst)
+            };
+            // Re-check the shutdown flags after the pid read: an async expunge sets them before
+            // it moves the output base (and the pid file) away.
+            if !pid_file_matches(&d, &pid_file) && !shutting_down(&d) {
                 pid_file_lost = true;
-                let _ = zel_exec::layout::append_server_log(
-                    std::path::Path::new(d.rt.dirs.output_base.path_string()),
-                    d.rt.server_pid,
-                    zel_exec::layout::server_start_secs(),
-                    "E server.pid.txt is missing or does not match this server's pid; exiting.",
+                // Another server may own the output base now: report on stderr only, never
+                // touch its log files.
+                eprintln!(
+                    "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
+                    d.rt.server_pid
                 );
                 break;
             }

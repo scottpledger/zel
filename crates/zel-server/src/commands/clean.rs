@@ -509,7 +509,14 @@ impl BlazeRuntime {
             let mut failures: Vec<String> = Vec::new();
             match std::fs::read_dir(&output_base) {
                 Ok(rd) => {
-                    for entry in rd.flatten() {
+                    for entry in rd {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                failures.push(format!("{}: {e}", output_base.display()));
+                                continue;
+                            }
+                        };
                         let p = entry.path();
                         if p.file_name().map(|n| n == "server").unwrap_or(false) {
                             continue;
