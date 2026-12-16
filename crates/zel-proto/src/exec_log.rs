@@ -47,7 +47,8 @@ pub fn read_each<R: Read>(
 
 /// Writes to a sibling temp file and copies it over `path` only on success, so the
 /// output is never truncated while the input (which may alias it) is read, and a
-/// failed conversion leaves any existing output untouched. The final copy writes
+/// failed read, parse or conversion leaves any existing output untouched (only an
+/// I/O error during the final copy itself, e.g. a full disk, can leave it partial). The final copy writes
 /// through the destination (not a rename), preserving symlinks, permissions and
 /// ownership, and avoids replacing a file that may still be open on Windows.
 pub fn write_atomic(
