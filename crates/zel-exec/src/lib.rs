@@ -983,6 +983,9 @@ pub struct ExecOptions {
     /// Pre-compiled / lazily cached `--output_filter` shared across actions in a build.
     pub compiled_output_filter: CompiledOutputFilter,
     pub bust_action_caches: Option<String>,
+    /// `--experimental_remote_include_extraction_size_threshold`: files larger than this many bytes
+    /// are include-scanned with `grep-includes` (0 = all files).
+    pub include_extraction_threshold: Option<u64>,
     pub materialize_param_files: bool,
     pub expand_param_files: bool,
     pub rewind_lost_inputs: bool,
@@ -1981,6 +1984,19 @@ fn cpp_compile_roots(spawn: &zel_sandbox::Spawn) -> Vec<PathFragment> {
         .collect()
 }
 
+/// Adds the command-line extraction threshold unless the action already carries one.
+fn with_include_extraction_threshold(
+    execution_info: &BTreeMap<String, String>,
+    threshold: Option<u64>,
+) -> BTreeMap<String, String> {
+    let mut info = execution_info.clone();
+    if let Some(threshold) = threshold {
+        info.entry("zel-include-extraction-threshold".to_string())
+            .or_insert_with(|| threshold.to_string());
+    }
+    info
+}
+
 fn scan_compile_inputs(
     mnemonic: &str,
     argv: &[String],
@@ -2543,7 +2559,7 @@ fn execute_action_with_rewind(
         } => scan_compile_inputs(
             mnemonic,
             argv,
-            execution_info,
+            &with_include_extraction_threshold(execution_info, opts.include_extraction_threshold),
             &action_inputs,
             action_tools,
             execroot,

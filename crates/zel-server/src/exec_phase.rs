@@ -972,6 +972,11 @@ pub(crate) fn run_build_actions(
         output_filter,
         compiled_output_filter,
         bust_action_caches: opt_last(parsed, "bust_action_caches"),
+        include_extraction_threshold: opt_last(
+            parsed,
+            "experimental_remote_include_extraction_size_threshold",
+        )
+        .and_then(|value| value.parse().ok()),
         materialize_param_files: opt_bool(parsed, "materialize_param_files", false),
         expand_param_files: opt_bool(parsed, "expand_param_files", false),
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
