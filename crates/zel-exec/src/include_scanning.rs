@@ -869,11 +869,23 @@ impl IncludeHints {
         execroot: &PathFragment,
         search_paths: &[SearchPath],
     ) -> Result<Vec<PathFragment>, IncludeScanError> {
-        let strings: Vec<&str> = search_paths
+        // Absolute search directories under the exec root are matched by their exec-relative path.
+        let strings: Vec<String> = search_paths
             .iter()
-            .map(|search| search.path.path_string())
+            .filter_map(|search| {
+                if search.path.is_absolute() {
+                    search
+                        .path
+                        .relative_to(execroot)
+                        .ok()
+                        .map(|path| path.path_string().to_string())
+                } else {
+                    Some(search.path.path_string().to_string())
+                }
+            })
             .filter(|path| path.starts_with(HINTS_ALLOWED_PREFIX))
             .collect();
+        let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
         self.expand(fs, execroot, HintKind::Path, &strings)
     }
 
@@ -1454,5 +1466,23 @@ mod tests {
             &LocalIncludeExtractor,
         )
         .is_err());
+    }
+
+    #[test]
+    fn path_hints_match_absolute_search_dirs_under_execroot() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib/impl"))
+            .unwrap();
+        fs.write_file(&PathFragment::create("/w/third_party/lib/impl/a.h"), b"")
+            .unwrap();
+        let hints = IncludeHints::parse("path (third_party/lib) \\1/impl *.h\n").unwrap();
+        let paths = compiler_search_paths(&["cc".into(), "-I/w/third_party/lib".into()]).unwrap();
+        let found = hints
+            .path_hints(&fs, &PathFragment::create("/w"), &paths)
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![PathFragment::create("third_party/lib/impl/a.h")]
+        );
     }
 }
