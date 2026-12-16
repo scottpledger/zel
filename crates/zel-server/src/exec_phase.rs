@@ -812,6 +812,30 @@ pub(crate) struct BuildOutcome {
     pub proc: ProcStats,
 }
 
+/// `RemoteModule.getActionExecutionSalt` / `computeActionExecutionSalt`: `None` unless the
+/// remote module is active (remote cache, executor or disk cache configured). Otherwise a salt
+/// covering whether the remote cache is enabled (cache or executor) and the sorted
+/// `--remote_default_exec_properties`, so changing either invalidates persistent local
+/// action-cache entries.
+pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
+    let nonempty = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
+    let cache_enabled = nonempty("remote_cache") || nonempty("remote_executor");
+    if !cache_enabled && !nonempty("disk_cache") {
+        return String::new();
+    }
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    for v in opt_list(parsed, "remote_default_exec_properties") {
+        if let Some((k, val)) = v.split_once('=') {
+            props.insert(k.to_string(), val.to_string());
+        }
+    }
+    let mut salt = format!("remote_cache_enabled={cache_enabled}");
+    for (k, v) in &props {
+        salt.push_str(&format!(";{k}={v}"));
+    }
+    salt
+}
+
 /// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
 /// Bazel's format, and reports which targets failed to build.
 #[allow(clippy::too_many_arguments)]
@@ -1025,7 +1049,7 @@ pub(crate) fn run_build_actions(
             }
             tr
         },
-        action_execution_salt: String::new(),
+        action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 execroot.clone(),
@@ -4280,6 +4304,41 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 mod tests {
     use super::*;
     use zel_exec::test_runner::{AttemptResult, TestResult, TestSpec, TestStatus};
+
+    #[test]
+    fn action_execution_salt_tracks_remote_config() {
+        let salt = |args: &[&str]| {
+            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
+            action_execution_salt(&parsed)
+        };
+        assert_eq!(salt(&[]), "");
+        let cache = salt(&["--remote_cache=grpc://h:1"]);
+        assert_ne!(cache, "");
+        // Bazel does not distinguish cache from executor.
+        assert_eq!(cache, salt(&["--remote_executor=grpc://h:1"]));
+        assert_ne!(cache, salt(&["--disk_cache=/tmp/dc"]));
+        let p1 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=1",
+        ]);
+        let p2 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=2",
+        ]);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, "");
+        assert_eq!(
+            salt(&[
+                "--remote_default_exec_properties=a=1",
+                "--remote_default_exec_properties=b=2"
+            ]),
+            salt(&[
+                "--remote_default_exec_properties=b=2",
+                "--remote_default_exec_properties=a=1"
+            ]),
+        );
+    }
 
     #[test]
     fn runfiles_auto_and_explicit_values() {
