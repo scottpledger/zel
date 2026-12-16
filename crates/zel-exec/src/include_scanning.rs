@@ -859,8 +859,12 @@ impl IncludeHints {
                     )));
                 }
             }
-            let find_root = tokens[2].replace('\\', "$");
             // Include hints use the third column as a literal inclusion, not a replacement.
+            let find_root = if is_include {
+                tokens[2].to_string()
+            } else {
+                tokens[2].replace('\\', "$")
+            };
             if !is_include {
                 validate_group_references(tokens[1], &find_root).map_err(|error| {
                     IncludeScanError(format!("Invalid hint replacement on: {line}\n  {error}"))
@@ -1703,6 +1707,11 @@ mod tests {
         assert!(IncludeHints::parse("path (third_party/lib) third_party/\\2/impl *.h\n").is_err());
         assert!(IncludeHints::parse("path (third_party/lib) \\1/impl *.h\n").is_ok());
         assert!(IncludeHints::parse("include_quote src\\.cc weird$name.h\n").is_ok());
+        let literal = IncludeHints::parse("include_quote src\\.cc a\\b.h\n").unwrap();
+        assert_eq!(
+            literal.inclusion_hints(&PathFragment::create("src.cc"))[0].path,
+            "a\\b.h"
+        );
         assert!(IncludeHints::parse("path third_party/(?:a|b) third_party *.h\n").is_ok());
         assert_eq!(capture_group_count("(a)(?:b)(?<n>c)[(]\\(x"), 2);
         assert!(is_under_third_party("third_party"));
