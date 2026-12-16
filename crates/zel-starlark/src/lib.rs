@@ -20,6 +20,7 @@ pub mod bigint;
 pub mod eval;
 pub mod profiler;
 pub mod semantics;
+mod serialization;
 pub mod syntax;
 pub mod typecheck;
 pub mod types;

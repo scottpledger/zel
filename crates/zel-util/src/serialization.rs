@@ -13,6 +13,10 @@ use std::sync::Arc;
 /// folded into the frontier fingerprint so old cache entries become unreachable.
 pub const FORMAT_VERSION: u32 = 1;
 
+/// Maximum nesting of memoized (`Arc`) values. Deeper structures, including cyclic ones, fail with
+/// [`SerializationError::NoCodec`] instead of overflowing the stack.
+pub const MAX_NESTING: usize = 2048;
+
 /// Failure to serialize or deserialize a value (`SerializationException`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SerializationError {
@@ -64,6 +68,7 @@ pub struct Writer {
     memo: HashMap<usize, u64>,
     /// Keeps memoized allocations alive so their addresses cannot be reused mid-serialization.
     keep_alive: Vec<Arc<dyn Any + Send + Sync>>,
+    depth: usize,
 }
 
 impl Writer {
@@ -138,8 +143,16 @@ impl Writer {
             self.write_u64(index);
             return Ok(());
         }
+        if self.depth >= MAX_NESTING {
+            return Err(SerializationError::no_codec(
+                "value nested too deeply (or cyclic)",
+            ));
+        }
         self.write_u8(0);
-        encode(value, self)?;
+        self.depth += 1;
+        let encoded = encode(value, self);
+        self.depth -= 1;
+        encoded?;
         let index = self.memo.len() as u64;
         self.memo.insert(ptr, index);
         self.keep_alive.push(value.clone());
@@ -152,6 +165,7 @@ pub struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
     memo: Vec<Arc<dyn Any + Send + Sync>>,
+    depth: usize,
 }
 
 impl<'a> Reader<'a> {
@@ -160,6 +174,7 @@ impl<'a> Reader<'a> {
             data,
             pos: 0,
             memo: Vec::new(),
+            depth: 0,
         }
     }
 
@@ -264,7 +279,13 @@ impl<'a> Reader<'a> {
     {
         match self.read_u8()? {
             0 => {
-                let value = Arc::new(decode(self)?);
+                if self.depth >= MAX_NESTING {
+                    return Err(SerializationError::malformed("nesting too deep"));
+                }
+                self.depth += 1;
+                let decoded = decode(self);
+                self.depth -= 1;
+                let value = Arc::new(decoded?);
                 self.memo.push(value.clone());
                 Ok(value)
             }
@@ -404,10 +425,16 @@ impl<T: Decode> Decode for Box<T> {
     }
 }
 
-impl<T: Encode> Encode for Vec<T> {
+impl<T: Encode> Encode for [T] {
     fn encode(&self, w: &mut Writer) -> Result<()> {
         w.write_usize(self.len());
         self.iter().try_for_each(|v| v.encode(w))
+    }
+}
+
+impl<T: Encode> Encode for Vec<T> {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.as_slice().encode(w)
     }
 }
 
