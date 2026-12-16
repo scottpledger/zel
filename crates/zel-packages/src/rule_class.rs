@@ -459,7 +459,7 @@ pub fn native_rule_classes() -> BTreeMap<String, Arc<RuleClass>> {
     );
     v.push(
         Builder::new("test_suite")
-            .attr(a("tests", ll()).nonconfigurable())
+            .attr(a("tests", ll()).nonconfigurable().no_files())
             .attr(a("tests_to_run", ll()).nonconfigurable())
             .build(),
     );
@@ -478,7 +478,7 @@ pub fn native_rule_classes() -> BTreeMap<String, Arc<RuleClass>> {
                     .mandatory()
                     .nonconfigurable(),
             )
-            .attr(a("scope", ll()).mandatory().non_empty().nonconfigurable())
+            .attr(a("scope", ll()).mandatory().nonconfigurable())
             .attr(
                 a("strict", AttrType::Bool)
                     .default(AttrValue::Bool(true))
@@ -596,6 +596,21 @@ pub fn native_rule_classes() -> BTreeMap<String, Arc<RuleClass>> {
                 }
             } else if let Some(defs) = generated_defs(&rc.name) {
                 apply_gen(&mut rc, defs, Vec::new());
+            }
+            // `StarlarkDocExtractRule`: `src` is a single `.bzl`/`.scl` file; `deps` are `.bzl`/`.scl` files.
+            if rc.name == "starlark_doc_extract" {
+                for attr in ["src", "deps"] {
+                    if let Some(at) = rc.attrs.get_mut(attr) {
+                        at.allowed_files = crate::attr::FileTypes::Extensions(vec![
+                            ".bzl".to_string(),
+                            ".scl".to_string(),
+                        ]);
+                        at.files_unspecified = false;
+                        if attr == "src" {
+                            at.allow_single_file = true;
+                        }
+                    }
+                }
             }
             (rc.name.clone(), Arc::new(rc))
         })
