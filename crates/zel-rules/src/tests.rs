@@ -9314,3 +9314,69 @@ ORIG_CONST = 42
     assert_eq!(others[0].get_str("name"), "ALIASED_CONST");
     assert_eq!(others[0].get_str("doc"), "Original documented constant.");
 }
+
+/// The `<name>.repo_mapping` manifest of a target must depend only on the target's own
+/// transitive packages, not on which unrelated packages happen to have been loaded so far;
+/// otherwise the same output written by two analyses differs ("conflicting actions for
+/// python3.repo_mapping").
+#[test]
+fn repo_mapping_manifest_is_independent_of_unrelated_loaded_packages() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _i(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(exe, "echo hi\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = ctx.files.data))]
+r = rule(implementation = _i, executable = True, attrs = {"data": attr.label_list(allow_files = True)})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", data = [\"d.txt\"])\n",
+        ),
+        ("d.txt", "d"),
+        ("other/BUILD", "filegroup(name = \"x\")\n"),
+    ]);
+    let mut repo = SimpleRepoResolver::new(ws.root.clone());
+    repo.external
+        .insert("other+".into(), ws.root.get_relative_str("other"));
+    repo.apparent
+        .insert("other".into(), RepositoryName::create_unvalidated("other+"));
+    // A repo mapping that points back at the main repository makes `other+` a visible source line.
+    repo.apparent
+        .insert("mainrepo".into(), RepositoryName::main());
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+    let manifest = |ct: &ConfiguredTarget| -> String {
+        let a = ct
+            .typed_actions
+            .iter()
+            .find(|a| a.mnemonic == "RepoMappingManifest")
+            .expect("RepoMappingManifest action");
+        let ActionKind::FileWrite { content, .. } = &a.kind else {
+            panic!()
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let r = Label::parse_canonical("//:r").unwrap();
+    let before = manifest(
+        &resolver
+            .analyze(&r, &BuildConfigurationKey::target("k8", "fastbuild"))
+            .unwrap(),
+    );
+    // Load an unrelated package from another repository.
+    resolver
+        .analyze(
+            &Label::parse_canonical("@@other+//:x").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        )
+        .unwrap();
+    let after = manifest(
+        &resolver
+            .analyze(&r, &BuildConfigurationKey::target("k8", "opt"))
+            .unwrap(),
+    );
+    assert_eq!(before, after);
+}
