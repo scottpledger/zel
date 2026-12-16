@@ -622,7 +622,11 @@ pub fn system_cpu_ticks() -> Option<(u64, u64)> {
     {
         macos_cpu_ticks()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -644,7 +648,11 @@ pub fn system_memory_used_bytes() -> Option<u64> {
         let available = free.saturating_add(spec).saturating_add(purgeable);
         Some(total.saturating_sub(available.saturating_mul(page)))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_memory_used_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -664,7 +672,11 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
             .ok()?;
         parse_netstat_ib(&String::from_utf8_lossy(&out.stdout))
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        windows_network_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -685,7 +697,11 @@ pub fn process_resident_bytes(pid: u32) -> Option<u64> {
             .ok()?;
         parse_ps_rss(&String::from_utf8_lossy(&out.stdout))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        windows_process_resident_bytes(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -1081,6 +1097,131 @@ fn macos_cpu_ticks() -> Option<(u64, u64)> {
     Some((t.iter().sum(), t[2]))
 }
 
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    #[repr(C)]
+    pub struct MemoryStatusEx {
+        pub length: u32,
+        pub memory_load: u32,
+        pub total_phys: u64,
+        pub avail_phys: u64,
+        pub total_page_file: u64,
+        pub avail_page_file: u64,
+        pub total_virtual: u64,
+        pub avail_virtual: u64,
+        pub avail_extended_virtual: u64,
+    }
+    #[repr(C)]
+    pub struct ProcessMemoryCounters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        pub fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        pub fn GetIfTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+    }
+}
+
+/// Cumulative host CPU ticks (100ns units) as `(total, idle)`.
+#[cfg(windows)]
+fn windows_cpu_ticks() -> Option<(u64, u64)> {
+    let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
+    if unsafe { win::GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    // Kernel time already includes idle time.
+    Some((kernel.saturating_add(user), idle))
+}
+
+#[cfg(windows)]
+fn windows_memory_used_bytes() -> Option<u64> {
+    let mut status: win::MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.length = std::mem::size_of::<win::MemoryStatusEx>() as u32;
+    if unsafe { win::GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.total_phys.saturating_sub(status.avail_phys))
+}
+
+#[cfg(windows)]
+fn windows_process_resident_bytes(pid: u32) -> Option<u64> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { win::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut counters: win::ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<win::ProcessMemoryCounters>() as u32;
+    let ok = unsafe { win::K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) } != 0;
+    unsafe { win::CloseHandle(handle) };
+    ok.then_some(counters.working_set_size as u64)
+}
+
+#[cfg(windows)]
+fn windows_network_bytes() -> Option<(u64, u64)> {
+    let mut size = 0u32;
+    // The first call reports the required size (ERROR_INSUFFICIENT_BUFFER).
+    unsafe { win::GetIfTable(std::ptr::null_mut(), &mut size, 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { win::GetIfTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
+        return None;
+    }
+    parse_if_table(&buf)
+}
+
+/// Sums in/out octets over the rows of a `MIB_IFTABLE`, skipping software loopback interfaces.
+/// Row layout (`MIB_IFROW`, 860 bytes): type at 516, `dwInOctets` at 552, `dwOutOctets` at 576.
+/// The counters are 32-bit and wrap, so consumers treat a decrease as no traffic.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_if_table(buf: &[u8]) -> Option<(u64, u64)> {
+    const ROW: usize = 860;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    };
+    let count = u32_at(0)? as usize;
+    let (mut rx, mut tx, mut found) = (0u64, 0u64, false);
+    for i in 0..count {
+        let base = 4 + i * ROW;
+        let (Some(kind), Some(rx_row), Some(tx_row)) =
+            (u32_at(base + 516), u32_at(base + 552), u32_at(base + 576))
+        else {
+            break;
+        };
+        if kind == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        rx += rx_row as u64;
+        tx += tx_row as u64;
+        found = true;
+    }
+    found.then_some((rx, tx))
+}
+
 /// Parses `ps -o rss=` output (kibibytes) into bytes.
 #[cfg_attr(not(any(all(unix, not(target_os = "linux")), test)), allow(dead_code))]
 fn parse_ps_rss(text: &str) -> Option<u64> {
@@ -1247,6 +1388,24 @@ mod proc_parser_tests {
         assert_eq!(a, 2048 * 1024);
         assert_eq!(a + b, 2049 * 1024);
         assert_eq!(parse_vmrss("Name: x\n"), None);
+    }
+
+    #[test]
+    fn parses_windows_if_table_excluding_loopback() {
+        let mut buf = vec![0u8; 4 + 3 * 860];
+        buf[..4].copy_from_slice(&3u32.to_le_bytes());
+        for (i, (kind, rx, tx)) in [(24u32, 999u32, 999u32), (6, 100, 200), (71, 5, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 4 + i * 860;
+            buf[base + 516..base + 520].copy_from_slice(&kind.to_le_bytes());
+            buf[base + 552..base + 556].copy_from_slice(&rx.to_le_bytes());
+            buf[base + 576..base + 580].copy_from_slice(&tx.to_le_bytes());
+        }
+        assert_eq!(parse_if_table(&buf), Some((105, 207)));
+        assert_eq!(parse_if_table(&buf[..4 + 100]), None);
+        assert_eq!(parse_if_table(&[]), None);
     }
 
     #[test]

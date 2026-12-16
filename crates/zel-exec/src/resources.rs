@@ -17,7 +17,22 @@
 //! local-test slots with Bazel's "allow one action when resources are unavailable" rule).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Condvar, Mutex};
+
+/// Process-wide predicted usage (thousandths of a CPU / of an MB) summed over every live
+/// `ResourceHandle`; the profiler samples it like Bazel's `ResourceEstimator`
+/// (`getUsedCPU` / `getUsedMemoryInMb`) without depending on a particular manager.
+static GLOBAL_CPU_MILLI: AtomicI64 = AtomicI64::new(0);
+static GLOBAL_MEM_MILLI_MB: AtomicI64 = AtomicI64::new(0);
+
+/// `(estimated CPUs, estimated memory in MB)` currently reserved by running local actions.
+pub fn estimated_usage() -> (f64, f64) {
+    (
+        GLOBAL_CPU_MILLI.load(Ordering::Relaxed) as f64 / 1000.0,
+        GLOBAL_MEM_MILLI_MB.load(Ordering::Relaxed) as f64 / 1000.0,
+    )
+}
 
 use zel_util::resource_converter::{self as rc, IntegerSpec};
 pub use zel_util::resource_converter::{HostResources, FLAG_SYNTAX};
@@ -219,6 +234,8 @@ impl ResourceManager {
             *u.extra.entry(k.clone()).or_insert(0.0) += v;
         }
         u.active += 1;
+        GLOBAL_CPU_MILLI.fetch_add((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
+        GLOBAL_MEM_MILLI_MB.fetch_add((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
         ResourceHandle {
             mgr: self,
             rs: rs.clone(),
@@ -236,6 +253,8 @@ impl ResourceManager {
             }
         }
         u.active -= 1;
+        GLOBAL_CPU_MILLI.fetch_sub((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
+        GLOBAL_MEM_MILLI_MB.fetch_sub((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
         self.cv.notify_all();
     }
 
@@ -247,6 +266,21 @@ impl ResourceManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn estimated_usage_tracks_live_handles() {
+        let m = ResourceManager::new(8.0, 4096.0, BTreeMap::new(), 0);
+        let (c0, m0) = estimated_usage();
+        let h = m.acquire(&ResourceSet {
+            cpu: 2.0,
+            memory_mb: 100.0,
+            ..Default::default()
+        });
+        let (c1, m1) = estimated_usage();
+        assert!(c1 >= c0 + 2.0 - 1e-6 && m1 >= m0 + 100.0 - 1e-6);
+        drop(h);
+        assert_eq!(m.in_use().0, 0.0);
+    }
+
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
