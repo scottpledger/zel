@@ -1082,7 +1082,7 @@ fn macos_cpu_ticks() -> Option<(u64, u64)> {
 }
 
 /// Parses `ps -o rss=` output (kibibytes) into bytes.
-#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+#[cfg_attr(not(any(all(unix, not(target_os = "linux")), test)), allow(dead_code))]
 fn parse_ps_rss(text: &str) -> Option<u64> {
     let kb: u64 = text.split_whitespace().next()?.parse().ok()?;
     Some(kb.saturating_mul(1024))
