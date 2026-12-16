@@ -890,7 +890,10 @@ impl IncludeHints {
             HintKind::File => {
                 path.starts_with(HINTS_ALLOWED_PREFIX)
                     && rule.pattern.full_match(path)
-                    && is_under_third_party(&rule.pattern.replace_all(path, &rule.find_root))
+                    && is_under_third_party(
+                        PathFragment::create(&rule.pattern.replace_all(path, &rule.find_root))
+                            .path_string(),
+                    )
             }
         })
     }
@@ -1688,6 +1691,8 @@ mod tests {
         let hints = IncludeHints::parse("file third_party/lib/.* third_party/dir *.h\n").unwrap();
         assert!(hints.covers(&PathFragment::create("third_party/lib/a.h")));
         assert!(!hints.covers(&PathFragment::create("other/a.h")));
+        let hints = IncludeHints::parse("file third_party/lib/.* third_party/../x *.h\n").unwrap();
+        assert!(!hints.covers(&PathFragment::create("third_party/lib/a.h")));
     }
 
     #[test]
