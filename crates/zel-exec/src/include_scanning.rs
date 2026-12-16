@@ -756,11 +756,13 @@ impl IncludeExtractor for GrepIncludesExtractor<'_> {
             output.path_string().to_string(),
             self.file_type.to_string(),
         ];
-        (self.run)(&command).map_err(|error| {
-            IncludeScanError(format!("grep-includes failed on {path}: {error}"))
-        })?;
-        let bytes = fs.read_file(&output_abs).map_err(|error| {
-            IncludeScanError(format!("Error reading include file {output}: {error}"))
+        // The scratch file is removed on every path, including a failed tool run.
+        let ran = (self.run)(&command)
+            .map_err(|error| IncludeScanError(format!("grep-includes failed on {path}: {error}")));
+        let bytes = ran.and_then(|()| {
+            fs.read_file(&output_abs).map_err(|error| {
+                IncludeScanError(format!("Error reading include file {output}: {error}"))
+            })
         });
         let _ = fs.delete(&output_abs);
         let bytes = bytes?;
@@ -1540,6 +1542,11 @@ mod tests {
         assert!(extractor
             .extract(&fs, &root, &PathFragment::create("gen.h"))
             .is_err());
+        // No scratch file is left behind after a successful or failed run.
+        let leftovers = fs
+            .readdir(&root.get_relative_str("zel-grepped_includes_c++"))
+            .unwrap();
+        assert!(leftovers.is_empty());
     }
 
     #[test]
