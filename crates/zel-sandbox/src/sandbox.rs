@@ -557,15 +557,31 @@ pub fn windows_sandbox_supported(binary: &Path) -> bool {
     if !cfg!(windows) || !binary.is_file() {
         return false;
     }
-    // A corrupt or incompatible helper must not be selected: it has to answer `-h` with exit 0.
-    std::process::Command::new(binary)
+    // A corrupt or incompatible helper must not be selected: it has to answer `-h` with exit 0
+    // within a few seconds.
+    let Ok(mut child) = std::process::Command::new(binary)
         .arg("-h")
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()
-        .map(|st| st.success())
-        .unwrap_or(false)
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
 }
 
 /// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):

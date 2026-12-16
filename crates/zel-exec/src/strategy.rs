@@ -139,6 +139,10 @@ pub fn should_use_windows_sandbox(
     mode: WindowsSandboxMode,
     binary: &std::path::Path,
 ) -> Result<bool, String> {
+    // Never execute the helper when the sandbox is disabled.
+    if mode == WindowsSandboxMode::No {
+        return Ok(false);
+    }
     let valid = sandbox::windows_sandbox_supported(binary);
     match mode {
         WindowsSandboxMode::No => Ok(false),
