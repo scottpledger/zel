@@ -291,6 +291,15 @@ pub(crate) enum RevalidateOutcome {
     MustReopen,
 }
 
+/// A module loaded by `repository_ctx.load_wasm` (`StarlarkWasmModule`).
+#[derive(Clone)]
+pub struct WasmModuleEntry {
+    /// The `path` argument as given (`wasm_module.path`).
+    pub path: Value,
+    pub module: std::sync::Arc<crate::wasm::Module>,
+    pub allocate_fn: String,
+}
+
 pub struct Rt {
     pub opts: ExternalOptions,
     pub lock: Mutex<LockState>,
@@ -382,6 +391,12 @@ pub(crate) struct RtState {
     pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
     pub exec_results: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    /// `repository_ctx.load_wasm` modules (`wasm_module`): parsed once, then reused by every
+    /// `execute_wasm` call that receives the module.
+    pub wasm_modules: Vec<WasmModuleEntry>,
+    /// `repository_ctx.execute_wasm` results (`wasm_exec_result`):
+    /// `(return_code, output, error_message)`.
+    pub wasm_results: Vec<(i64, String, String)>,
     pub repo_metadata: Vec<(bool, Value)>,
     /// bzl key -> (sha256 of source, keys of directly loaded bzl files)
     pub bzl_deps: HashMap<String, (String, Vec<String>)>,
@@ -876,6 +891,26 @@ impl Rt {
             Ok(l) => Value::Label(l),
             Err(_) => Value::String(s),
         }
+    }
+
+    pub fn register_wasm_module(&self, entry: WasmModuleEntry) -> usize {
+        let mut st = self.state.lock().unwrap();
+        st.wasm_modules.push(entry);
+        st.wasm_modules.len() - 1
+    }
+
+    pub fn get_wasm_module(&self, idx: usize) -> Option<WasmModuleEntry> {
+        self.state.lock().unwrap().wasm_modules.get(idx).cloned()
+    }
+
+    pub fn register_wasm_result(&self, result: (i64, String, String)) -> usize {
+        let mut st = self.state.lock().unwrap();
+        st.wasm_results.push(result);
+        st.wasm_results.len() - 1
+    }
+
+    pub fn get_wasm_result(&self, idx: usize) -> Option<(i64, String, String)> {
+        self.state.lock().unwrap().wasm_results.get(idx).cloned()
     }
 
     pub fn register_exec_result(&self, code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> usize {
