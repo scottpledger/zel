@@ -315,7 +315,18 @@ pub struct ActionResultInfo {
 /// Observes action execution (UI progress, BEP `ActionExecuted`, execution logs, profiling).
 pub trait ActionListener: Send + Sync {
     fn action_started(&self, _action: &ActionInfo) {}
+    /// A spawn of the action moved to a new phase (`SpawnCheckingCacheEvent`,
+    /// `SpawnSchedulingEvent`, `SpawnExecutingEvent`); `strategy` may be empty if not yet known.
+    fn action_phase(&self, _action_id: &str, _phase: SpawnPhase, _strategy: &str) {}
     fn action_finished(&self, _action: &ActionInfo, _result: &ActionResultInfo) {}
+}
+
+/// Phases a spawn goes through, in order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnPhase {
+    CheckingCache,
+    Scheduling,
+    Running,
 }
 
 /// Receives events as they are reported (`EventHandler`).
@@ -400,6 +411,13 @@ impl Reporter {
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_started(a);
+        }
+    }
+
+    pub fn action_phase(&self, action_id: &str, phase: SpawnPhase, strategy: &str) {
+        let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
+        for l in ls {
+            l.action_phase(action_id, phase, strategy);
         }
     }
 

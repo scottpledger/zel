@@ -734,6 +734,13 @@ impl ExecRuntime {
             reporter.handle(Event::progress(p));
         }
         let chosen = strategies.remove(0);
+        if let Some(id) = spawn.outputs.first() {
+            reporter.action_phase(
+                id.path_string(),
+                zel_events::SpawnPhase::Running,
+                chosen.name(),
+            );
+        }
         if chosen == strategy::StrategyKind::Dynamic {
             return self.exec_dynamic_with_hooks(spawn, execroot, fs, hooks);
         }
@@ -3591,11 +3598,32 @@ fn execute_action_with_rewind(
                         }
                     )));
                 }
+                // Live phases (`SpawnCheckingCacheEvent`, `SpawnSchedulingEvent`): the action id is
+                // its primary output.
+                let phase_id = spawn_outputs
+                    .first()
+                    .map(|o| o.exec_path.path_string().to_string());
+                let announce = |phase: zel_events::SpawnPhase, strategy: &str| {
+                    if let Some(id) = &phase_id {
+                        reporter.action_phase(id, phase, strategy);
+                    }
+                };
+                if opts
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.remote.as_ref().is_some_and(|x| x.has_cache()))
+                {
+                    announce(zel_events::SpawnPhase::CheckingCache, "");
+                }
+                announce(zel_events::SpawnPhase::Scheduling, "");
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 let _held = opts.runtime.as_ref().map(|r| {
                     r.resources
                         .acquire(&resources::ResourceSet::default_action())
                 });
+                if builtin_ijar || opts.runtime.is_none() {
+                    announce(zel_events::SpawnPhase::Running, "local");
+                }
                 let run = if builtin_ijar {
                     if let Some(rr) = remote_runner {
                         let need_paths: Vec<String> = spawn
@@ -3978,6 +4006,27 @@ fn execute_action_with_rewind(
                         ));
                     }
                     SpawnStatus::NonZeroExit | SpawnStatus::ExecutionFailed => {
+                        // `JavaCompileAction`: JavaBuilder exits non-zero when the reduced classpath
+                        // misses transitive jars, but it still writes `.jdeps` with
+                        // `requires_reduced_classpath_fallback = true`; that retry must win over
+                        // reporting the failure.
+                        if res.status == SpawnStatus::NonZeroExit && !java_fallback {
+                            if let Some(spec) = jc {
+                                let jdeps_path = execroot.get_relative_str(&spec.deps_proto);
+                                let wants_fallback = fs
+                                    .read_file(&jdeps_path)
+                                    .ok()
+                                    .and_then(|b| java_compile::parse_jdeps(&b).ok())
+                                    .is_some_and(|d| d.requires_reduced_classpath_fallback);
+                                if wants_fallback {
+                                    for o in spawn_outputs {
+                                        let _ = fs.delete(&execroot.get_relative(&o.exec_path));
+                                    }
+                                    java_fallback = true;
+                                    continue;
+                                }
+                            }
+                        }
                         if res.status == SpawnStatus::ExecutionFailed {
                             if let Some(fm) =
                                 res.failure_message.as_deref().filter(|s| !s.is_empty())
@@ -4053,31 +4102,44 @@ fn execute_action_with_rewind(
                         }
                         Err(e) => Err(e),
                     };
-                    if !java_fallback {
-                        match jdeps {
-                            Ok(d) if d.requires_reduced_classpath_fallback => {
-                                // Delete the outputs of the reduced attempt and re-run with the full classpath.
-                                for o in spawn_outputs {
-                                    let _ = fs.delete(&execroot.get_relative(&o.exec_path));
-                                }
-                                outcome.stdout.clear();
-                                outcome.stderr.clear();
-                                java_fallback = true;
-                                continue;
+                    match jdeps {
+                        Ok(d) if !java_fallback && d.requires_reduced_classpath_fallback => {
+                            // Delete the outputs of the reduced attempt and re-run with the full classpath.
+                            for o in spawn_outputs {
+                                let _ = fs.delete(&execroot.get_relative(&o.exec_path));
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                return Ok(fail(
-                                    vec![format!(
+                            outcome.stdout.clear();
+                            outcome.stderr.clear();
+                            java_fallback = true;
+                            continue;
+                        }
+                        // `JavaCompileAction.readFullOutputDeps`: a `.jdeps` with `success = false`
+                        // fails the action even when JavaBuilder exited 0.
+                        Ok(d) if d.success == Some(false) => {
+                            return Ok(fail(
+                                vec![format!(
+                                    "ERROR: {loc}: {progress} failed: JavaBuilder reported compilation failure in {}",
+                                    spec.deps_proto
+                                )],
+                                1,
+                                outcome.stdout.clone(),
+                                outcome.stderr.clone(),
+                                outcome.runner.clone(),
+                            ))
+                        }
+                        Ok(_) => {}
+                        Err(e) if !java_fallback => {
+                            return Ok(fail(
+                                vec![format!(
                                     "ERROR: {loc}: {progress} failed: .jdeps read IOException: {e}"
                                 )],
-                                    1,
-                                    Vec::new(),
-                                    Vec::new(),
-                                    outcome.runner.clone(),
-                                ))
-                            }
+                                1,
+                                Vec::new(),
+                                Vec::new(),
+                                outcome.runner.clone(),
+                            ))
                         }
+                        Err(_) => {}
                     }
                 }
                 break;
