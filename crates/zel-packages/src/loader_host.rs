@@ -1013,6 +1013,9 @@ impl PackageLoader {
             "exports_files" => self.native_exports_files(ctx, st, &pos, &kw),
             "package_group" => self.native_package_group(ctx, st, &pos, &kw),
             "licenses" => {
+                if !st.lock().unwrap().macro_stack.is_empty() {
+                    return Err(herr(ctx, "licenses() cannot be used inside a symbolic macro"));
+                }
                 check_kwargs("licenses", &kw, &["license_strings", "license_types"])
                     .map_err(|e| herr(ctx, e))?;
                 if pos.len() > 1 {
@@ -1034,10 +1037,10 @@ impl PackageLoader {
                             "licenses() missing 1 required positional argument: license_strings",
                         )
                     })?;
-                let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
-                let loc = fmt_loc(&ctx.last_call_loc);
-                let mut s = st.lock().unwrap();
-                let id = s.id.clone();
+                        let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
+                        let loc = fmt_loc(&ctx.last_call_loc);
+                        let mut s = st.lock().unwrap();
+                        let id = s.id.clone();
                 let mapping = s.mapping.clone();
                 let cctx = ConvertCtx {
                     pkg: &id,
@@ -1889,6 +1892,9 @@ impl PackageLoader {
         check_kwargs("environment_group", kw, &["name", "environments", "defaults"])
             .map_err(|e| herr(ctx, e))?;
         let mut s = st.lock().unwrap();
+        if !s.macro_stack.is_empty() {
+            return Err(herr(ctx, "environment_group() cannot be used inside a symbolic macro"));
+        }
         let id = s.id.clone();
         let mapping = s.mapping.clone();
         let cctx = ConvertCtx {
@@ -1917,6 +1923,18 @@ impl PackageLoader {
         };
         let environments = get_labels("environments")?;
         let defaults = get_labels("defaults")?;
+        if environments.is_empty() {
+            return Err(herr(ctx, "environment_group() requires at least one environment"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for environment in &environments {
+            if !seen.insert(environment) {
+                return Err(herr(
+                    ctx,
+                    format!("duplicate environment '{}' in environment group '{name}'", environment.canonical_form()),
+                ));
+            }
+        }
         for d in &defaults {
             if !environments.contains(d) {
                 return Err(herr(
@@ -4059,6 +4077,15 @@ impl PackageLoader {
                 other => return Err(herr(ctx, type_mismatch("outputs", other, "dict or function", "rule"))),
             }
         }
+        if attrs.len() > 200 {
+            return Err(herr(
+                ctx,
+                format!(
+                    "rule() may not declare more than 200 attributes (got {})",
+                    attrs.len()
+                ),
+            ));
+        }
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
         if build_setting {
@@ -4615,7 +4642,7 @@ impl PackageLoader {
                     ));
                 }
             }
-            if s.macro_stack.is_empty() {
+            if s.macro_stack.is_empty() && s.lazy_target.is_none() {
                 for (k, v) in &values {
                     if k == "visibility"
                         || k == "compatible_with"
@@ -4727,6 +4754,10 @@ impl PackageLoader {
             let top = s.macro_stack.is_empty();
             if defer {
                 s.finalizer_queue.push_back(call);
+                return Ok(Value::None);
+            }
+            if top && s.lazy_target.is_some() {
+                s.macro_queue.push_back(call);
                 return Ok(Value::None);
             }
             (call, top)
@@ -4844,6 +4875,157 @@ impl PackageLoader {
         }
     }
 
+    fn run_macro_queue_for_target(
+        self: &Arc<Self>,
+        ctx: &mut EvalContext,
+        st: &Arc<Mutex<PackageState>>,
+        target_name: &str,
+    ) -> bool {
+        fn needs_full_expansion(state: &PackageState) -> bool {
+            !state.finalizer_queue.is_empty()
+                || !state.environment_groups.is_empty()
+                || state.targets.values().any(
+                    |target| matches!(target, Target::Rule(rule) if rule.rule_class == "test_suite"),
+                )
+        }
+
+        fn add_references(
+            state: &PackageState,
+            target_name: &str,
+            needed_names: &mut BTreeSet<String>,
+        ) {
+            let Some(Target::Rule(rule)) = state.targets.get(target_name) else {
+                return;
+            };
+            for (attr_name, value) in &rule.extra.attr_values {
+                let output = rule
+                    .extra
+                    .rule_class
+                    .as_ref()
+                    .and_then(|class| class.attr(attr_name))
+                    .is_some_and(|attr| {
+                        matches!(
+                            attr.ty,
+                            AttrType::Output | AttrType::OutputList
+                        )
+                    });
+                if !output {
+                    for label in value.labels() {
+                        if label.package_identifier() == &state.id {
+                            needed_names.insert(label.name().to_string());
+                        }
+                    }
+                }
+            }
+            for cases in rule.extra.computed_defaults.values() {
+                for (_, value) in cases {
+                    for label in value.labels() {
+                        if label.package_identifier() == &state.id {
+                            needed_names.insert(label.name().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let state = st.lock().unwrap();
+            if needs_full_expansion(&state) {
+                drop(state);
+                return self.run_macro_queue(ctx, st);
+            }
+        }
+
+        let mut needed_names = BTreeSet::from([target_name.to_string()]);
+        {
+            let state = st.lock().unwrap();
+            add_references(&state, target_name, &mut needed_names);
+        }
+
+        let mut all_ok = true;
+        loop {
+            let calls = {
+                let mut state = st.lock().unwrap();
+                std::mem::take(&mut state.macro_queue)
+            };
+            if calls.is_empty() {
+                return all_ok;
+            }
+
+            let mut pending = std::collections::VecDeque::new();
+            let mut expanded = false;
+            for call in calls {
+                if !needed_names
+                    .iter()
+                    .any(|target| name_within_macro_namespace(target, &call.name))
+                {
+                    pending.push_back(call);
+                    continue;
+                }
+
+                {
+                    let mut state = st.lock().unwrap();
+                    for (name, value) in &call.values {
+                        if matches!(
+                            name.as_str(),
+                            "visibility" | "compatible_with" | "restricted_to" | "package_metadata"
+                        ) {
+                            continue;
+                        }
+                        for label in value.labels() {
+                            if label.package_identifier() == &state.id {
+                                needed_names.insert(label.name().to_string());
+                            }
+                            state
+                                .top_level_macro_labels
+                                .push((label, call.location.clone()));
+                        }
+                    }
+                }
+
+                let previous_targets: BTreeSet<String> = st
+                    .lock()
+                    .unwrap()
+                    .targets
+                    .keys()
+                    .cloned()
+                    .collect();
+                if let Err(error) = self.invoke_macro_call(ctx, st, call) {
+                    let (location, message) = split_location(&dedup_location(&error.0));
+                    st.lock().unwrap().error(location, message);
+                    all_ok = false;
+                }
+                {
+                    let state = st.lock().unwrap();
+                    let new_targets: Vec<String> = state
+                        .targets
+                        .keys()
+                        .filter(|name| !previous_targets.contains(*name))
+                        .cloned()
+                        .collect();
+                    for name in new_targets {
+                        add_references(&state, &name, &mut needed_names);
+                    }
+                    if needs_full_expansion(&state) {
+                        drop(state);
+                        let mut state = st.lock().unwrap();
+                        state.macro_queue = pending;
+                        drop(state);
+                        return all_ok && self.run_macro_queue(ctx, st);
+                    }
+                }
+                expanded = true;
+            }
+
+            let mut state = st.lock().unwrap();
+            state.macro_queue = pending;
+            if !expanded {
+                state.macro_queue.clear();
+                return all_ok;
+            }
+        }
+    }
+
     /// Final checks after all BUILD/macro code ran (`Package.Builder.beforeBuild`).
     fn finish_package(&self, st: &Arc<Mutex<PackageState>>, run_checks: bool) {
         let mut s = st.lock().unwrap();
@@ -4899,8 +5081,14 @@ impl PackageLoader {
         // Collect in-package label references from non-symbolic-macro rules and top-level macro
         // explicit attributes (`Package.java` / `TargetRecorder.java`).
         let mut refs: Vec<(Label, String)> = Vec::new();
-        for (_, t) in s.targets.iter() {
+        for (target_name, t) in s.targets.iter() {
             if let Target::Rule(r) = t {
+                if s.lazy_target
+                    .as_deref()
+                    .is_some_and(|lazy_target| lazy_target != target_name)
+                {
+                    continue;
+                }
                 if r.extra.macro_instance.is_some() {
                     continue;
                 }

@@ -15,6 +15,8 @@
 //! Remote Execution API v2 (REAPI) client, Disk Cache (`--disk_cache`), and Chrome Trace Profiler (`--profile`).
 //! Mirrors `src/main/java/com/google/devtools/build/lib/remote` and `profiler`.
 
+pub mod action_filesystem;
+pub mod chunking;
 pub mod credentials;
 pub mod digest;
 pub mod disk_cache;
@@ -25,6 +27,7 @@ pub mod http2;
 pub mod http_cache;
 pub mod merkle;
 pub mod options;
+pub mod output_service;
 pub mod reapi_client;
 pub mod spawn_runner;
 #[cfg(test)]

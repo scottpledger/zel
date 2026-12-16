@@ -16,6 +16,7 @@
 //! through the disk cache, the remote action cache (gRPC REAPI or HTTP/1.1 REST) and/or a remote
 //! executor, falling back to a local [`SpawnRunner`].
 
+use crate::action_filesystem::{RemoteActionFileSystem, RemoteOutput, SubtreeMaterializer};
 use crate::disk_cache::{set_executable, DiskCache};
 use crate::http_cache::HttpCacheClient;
 use crate::merkle::{
@@ -39,8 +40,6 @@ use zel_vfs::{FileSystem, PathFragment};
 pub const REMOTE_ERROR_EXIT_CODE: i32 = 34;
 /// POSIX `128 + SIGALRM` timeout exit code returned for timed-out spawns.
 pub const TIMEOUT_EXIT_CODE: i32 = 142;
-/// Maximum symlink dereference hops during BwoB output materialization (`32` in Bazel).
-const MAX_SYMLINK_HOPS: usize = 32;
 
 /// A strategy that can execute spawns (`SpawnRunner` in Bazel).
 pub trait SpawnRunner: Send + Sync {
@@ -559,13 +558,6 @@ impl RemoteStats {
     }
 }
 
-#[derive(Debug, Clone)]
-struct RemoteOutput {
-    digest: Digest,
-    executable: bool,
-    expires_at: Instant,
-}
-
 #[derive(Debug)]
 pub struct MaterializeError {
     pub message: String,
@@ -616,7 +608,8 @@ pub struct RemoteSpawnRunner {
     scrubber: Scrubber,
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
-    lazy: Mutex<HashMap<String, RemoteOutput>>,
+    lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
     command_mode: Mutex<Option<String>>,
@@ -700,13 +693,89 @@ impl RemoteSpawnRunner {
             scrubber,
             download_regexes,
             fallback,
-            lazy: Mutex::new(HashMap::new()),
+            lazy: Arc::new(Mutex::new(HashMap::new())),
+            output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
             command_mode: Mutex::new(None),
             warnings: Mutex::new(warnings),
             stats: RemoteStats::default(),
         })
+    }
+
+    /// `StartBuild` on the configured output service (no-op without
+    /// `--experimental_remote_output_service`): mounts the service's output tree at
+    /// `<execroot>/bazel-out` and drops remote-output metadata the service reports as modified.
+    /// Returns the mounted directory.
+    pub fn start_output_service(
+        &self,
+        execroot: &Path,
+        invocation_id: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(service) = self.opts.build_output_service()? else {
+            return Ok(None);
+        };
+        let output_base_id = execroot
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(execroot)
+            .to_string_lossy()
+            .into_owned();
+        let output_base_id = self.opts.digest_fn.hash(output_base_id.as_bytes());
+        let (session, modified) = crate::output_service::OutputServiceSession::start(
+            service,
+            &self.opts,
+            invocation_id,
+            &output_base_id,
+        )
+        .map_err(|e| format!("Bazel output service StartBuild failed: {e}"))?;
+        crate::output_service::mount_output_tree(execroot, session.output_path())?;
+        {
+            let mut lazy = self.lazy.lock().unwrap();
+            for prefix in modified {
+                let prefix = format!(
+                    "{}/{}",
+                    crate::output_service::OUTPUT_TREE_LINK,
+                    prefix.trim_matches('/')
+                );
+                let prefix = prefix.trim_end_matches('/').to_string();
+                let children = format!("{prefix}/");
+                lazy.retain(|key, _| *key != prefix && !key.starts_with(&children));
+            }
+        }
+        let path = session.output_path().to_path_buf();
+        self.output_service
+            .set(session)
+            .map_err(|_| "Output service already started".to_string())?;
+        Ok(Some(path))
+    }
+
+    /// Whether an output-service session is mounted for this build.
+    pub fn output_service_active(&self) -> bool {
+        self.output_service.get().is_some()
+    }
+
+    /// Stages and finalizes every output known only by digest, then `FinalizeBuild`.
+    /// No-op unless [`Self::start_output_service`] started a session.
+    pub fn finalize_output_service(&self, build_successful: bool) -> Result<(), String> {
+        let Some(session) = self.output_service.get() else {
+            return Ok(());
+        };
+        let prefix = format!("{}/", crate::output_service::OUTPUT_TREE_LINK);
+        let mut files: Vec<(String, Digest)> = self
+            .lazy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, output)| {
+                key.strip_prefix(&prefix)
+                    .map(|rel| (rel.to_string(), output.digest.clone()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        session
+            .finalize(&files, build_successful)
+            .map_err(|e| format!("Bazel output service finalization failed: {e}"))
     }
 
     pub fn client(&self) -> Option<&Arc<ReapiClient>> {
@@ -1618,65 +1687,64 @@ impl RemoteSpawnRunner {
         paths: &[String],
         execroot: &Path,
     ) -> Result<usize, MaterializeError> {
-        let mut n = 0;
         let meta = ActionMeta::default();
-        for p in paths {
-            n += self.materialize_one(p, execroot, &meta, 0)?;
-        }
-        Ok(n)
+        let fetch = |d: &Digest| {
+            self.fetch_blob(d, &meta).map_err(|e| {
+                io::Error::new(
+                    if e.is_cache_not_found() {
+                        io::ErrorKind::NotFound
+                    } else {
+                        io::ErrorKind::Other
+                    },
+                    e.to_string(),
+                )
+            })
+        };
+        self.materialize_subtree(paths, execroot, fetch)
     }
 
-    fn materialize_one(
+    fn materialize_subtree(
         &self,
-        p: &str,
+        paths: &[String],
         execroot: &Path,
-        meta: &ActionMeta,
-        hops: usize,
+        fetch: impl Fn(&Digest) -> io::Result<Vec<u8>> + Send + Sync,
     ) -> Result<usize, MaterializeError> {
-        if hops > MAX_SYMLINK_HOPS {
-            return Err(MaterializeError {
-                message: format!(
-                    "Too many levels of symbolic links while materializing {p} (> {MAX_SYMLINK_HOPS})"
-                ),
-                lost_path: None,
-            });
-        }
-        let mut n = 0;
-        let pre = format!("{p}/");
-        let items: Vec<(String, RemoteOutput)> = self
-            .lazy
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|(k, _)| *k == p || k.starts_with(&pre))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        for (k, v) in items {
-            let b = self
-                .fetch_blob(&v.digest, meta)
-                .map_err(|e| MaterializeError {
-                    message: format!("Failed to download {k}: {e}"),
-                    lost_path: e.is_cache_not_found().then(|| k.clone()),
-                })?;
-            write_atomic_output(&execroot.join(&k), &b, v.executable).map_err(|e| {
-                MaterializeError {
-                    message: format!("Failed to write {k}: {e}"),
-                    lost_path: None,
-                }
-            })?;
-            self.lazy.lock().unwrap().remove(&k);
-            n += 1;
-        }
-        // If `execroot/p` is a symlink or NTFS junction on disk, follow its target within `execroot` up to 32 hops.
-        let full = execroot.join(p);
-        if zel_vfs::is_junction_or_symlink(&full) {
-            if let Ok(target) = std::fs::read_link(&full) {
-                if let Some(next_rel) = resolve_execroot_symlink(p, &target, execroot) {
-                    n += self.materialize_one(&next_rel, execroot, meta, hops + 1)?;
-                }
-            }
-        }
-        Ok(n)
+        SubtreeMaterializer::new(
+            PathFragment::create(&execroot.to_string_lossy()),
+            self.lazy.clone(),
+            &fetch,
+        )
+        .materialize(paths)
+    }
+
+    pub fn action_filesystem(
+        self: &Arc<Self>,
+        root: PathFragment,
+        local: Arc<dyn FileSystem>,
+    ) -> RemoteActionFileSystem {
+        let runner = Arc::downgrade(self);
+        RemoteActionFileSystem::new(
+            local,
+            root,
+            self.lazy.clone(),
+            Arc::new(move |digest| {
+                let runner = runner
+                    .upgrade()
+                    .ok_or_else(|| io::Error::other("Remote runner closed"))?;
+                runner
+                    .fetch_blob(digest, &ActionMeta::default())
+                    .map_err(|e| {
+                        io::Error::new(
+                            if e.is_cache_not_found() {
+                                io::ErrorKind::NotFound
+                            } else {
+                                io::ErrorKind::Other
+                            },
+                            e.to_string(),
+                        )
+                    })
+            }),
+        )
     }
 
     fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {
@@ -2536,7 +2604,7 @@ fn expand_dir(
 static ATOMIC_OUT_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Writes `dest` atomically via a sibling temporary file + permissions + `rename`.
-fn write_atomic_output(dest: &Path, data: &[u8], executable: bool) -> io::Result<()> {
+pub(crate) fn write_atomic_output(dest: &Path, data: &[u8], executable: bool) -> io::Result<()> {
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     std::fs::create_dir_all(parent)?;
     let n = ATOMIC_OUT_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -2557,7 +2625,11 @@ fn write_atomic_output(dest: &Path, data: &[u8], executable: bool) -> io::Result
 
 /// Resolves `target` relative to `link_rel`'s parent directory, returning an execroot-relative
 /// `/`-separated path if it remains inside `execroot`.
-fn resolve_execroot_symlink(link_rel: &str, target: &Path, execroot: &Path) -> Option<String> {
+pub(crate) fn resolve_execroot_symlink(
+    link_rel: &str,
+    target: &Path,
+    execroot: &Path,
+) -> Option<String> {
     #[cfg(windows)]
     {
         let target_s = crate::merkle::strip_windows_device_prefix(&target.to_string_lossy());

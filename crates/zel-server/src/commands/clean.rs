@@ -381,6 +381,30 @@ impl BlazeRuntime {
         }
     }
 
+    /// Sends `Clean` to the configured output service, if any.
+    fn clean_remote_output_service(
+        &self,
+        parsed: &ParsedCommandOptions,
+        output_base: &Path,
+    ) -> Result<(), String> {
+        if parsed
+            .get_str("experimental_remote_output_service")
+            .is_none_or(|v| v.is_empty())
+        {
+            return Ok(());
+        }
+        let remote = crate::exec_phase::exec_config(parsed)?.remote;
+        let Some(service) = remote.build_output_service()? else {
+            return Ok(());
+        };
+        let output_base_id = remote
+            .digest_fn
+            .hash(output_base.to_string_lossy().as_bytes());
+        let result = service.clean(&zel_proto::output_service::CleanRequest { output_base_id });
+        service.close();
+        result.map_err(|e| format!("Bazel output service Clean failed: {e}"))
+    }
+
     /// `CleanCommand.exec`.
     pub(crate) fn cmd_clean(
         &self,
@@ -463,6 +487,12 @@ impl BlazeRuntime {
         self.invalidate_analysis_cache();
         *self.eval_memo.lock().unwrap_or_else(|e| e.into_inner()) =
             (String::new(), Default::default(), false);
+
+        // `--experimental_remote_output_service`: the service owns the output tree, so it must be
+        // told to drop it (`BazelOutputService.Clean`) before local state is removed.
+        if let Err(msg) = self.clean_remote_output_service(&parsed, &output_base) {
+            return fail(stderr, msg);
+        }
 
         let symlink_prefix = match parsed.get_str("symlink_prefix") {
             Some(p) => p.to_string(),

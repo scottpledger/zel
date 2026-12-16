@@ -13,7 +13,7 @@ use zel_exec::runfiles_tree::{build_runfiles_tree, RunfilesTreeOptions};
 use zel_exec::strategy::{SpawnStrategyRegistry, StrategyAvailability, StrategyOptions};
 use zel_exec::test_runner::{
     default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
-    read_cache_status, run_test, TestResult, TestSpec, TestStatus,
+    read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
     execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
@@ -668,7 +668,15 @@ pub(crate) fn build_runtime(
             effective_invocation_id,
             Arc::new(LocalSpawnRunner),
         ) {
-            Ok(runner) => Some(Arc::new(runner)),
+            Ok(runner) => {
+                if let Err(msg) = runner.start_output_service(
+                    Path::new(execroot.path_string()),
+                    effective_invocation_id,
+                ) {
+                    return Err(RuntimeError::Remote(msg));
+                }
+                Some(Arc::new(runner))
+            }
             Err(msg)
                 if msg.contains("connection failed")
                     || msg.contains("UNAVAILABLE")
@@ -812,7 +820,7 @@ pub(crate) fn run_build_actions(
     parsed: &ParsedCommandOptions,
     execroot: &PathFragment,
     workspace_dir: &PathFragment,
-    fs: &dyn FileSystem,
+    base_fs: &Arc<dyn FileSystem>,
     cache: &CompactPersistentActionCache,
     reporter: &Reporter,
     top_level: &HashSet<String>,
@@ -820,6 +828,7 @@ pub(crate) fn run_build_actions(
     client_env: &BTreeMap<String, String>,
 ) -> BuildOutcome {
     let started = std::time::Instant::now();
+    let mut fs: &dyn FileSystem = base_fs.as_ref();
     // `--nobuild` (`--build=false`): analysis only, no execution phase.
     let actions: Vec<&zel_analysis::ActionAnalysisMetadata> = if opt_bool(parsed, "build", true) {
         targets.iter().flat_map(|ct| ct.actions.iter()).collect()
@@ -1032,6 +1041,17 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
+    // With an output service the union of local and remote-only outputs is the filesystem that
+    // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
+    let union_fs;
+    if let Some(remote) = runtime
+        .as_ref()
+        .and_then(|rt| rt.remote.as_ref())
+        .filter(|remote| remote.output_service_active())
+    {
+        union_fs = remote.action_filesystem(execroot.clone(), base_fs.clone());
+        fs = &union_fs;
+    }
     let mut requested_remote_outputs = Vec::new();
     if runtime
         .as_ref()
@@ -1071,6 +1091,17 @@ pub(crate) fn run_build_actions(
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
+        }
+    }
+    if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
+        let build_successful = sched.actions.iter().all(|a| {
+            a.io_error.is_none() && a.outcome.as_ref().is_none_or(|o| o.failure.is_none())
+        });
+        if let Err(msg) = remote.finalize_output_service(build_successful) {
+            writeln(stderr, &format!("ERROR: {msg}"));
+            if fatal.is_none() {
+                fatal = Some(34);
+            }
         }
     }
     if let Some(rt) = &runtime {
@@ -2604,6 +2635,15 @@ pub(crate) fn run_tests(
             runs_per_test,
             flaky_attempts,
             runs_per_test_detects_flakes: opt_bool(parsed, "runs_per_test_detects_flakes", false),
+            cancel_concurrent_tests: match opt_last(parsed, "experimental_cancel_concurrent_tests")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("on_failed") => CancelConcurrentTests::OnFailed,
+                Some("on_passed") => CancelConcurrentTests::OnPassed,
+                _ => CancelConcurrentTests::Never,
+            },
             run_under: opt_last(parsed, "run_under").map(|ru| resolve_run_under(&ru, input)),
             args,
             env,
@@ -2638,6 +2678,9 @@ pub(crate) fn run_tests(
                 spec.timeout_secs,
                 spec.shard_count,
                 spec.runs_per_test,
+                spec.flaky_attempts,
+                spec.runs_per_test_detects_flakes,
+                spec.cancel_concurrent_tests,
                 &spec.test_filter,
                 spec.test_runner_fail_fast,
                 spec.coverage,
@@ -4277,6 +4320,7 @@ mod tests {
             runs_per_test: 2,
             flaky_attempts: 1,
             runs_per_test_detects_flakes: true,
+            cancel_concurrent_tests: CancelConcurrentTests::Never,
             run_under: None,
             args: vec![],
             env: BTreeMap::new(),
