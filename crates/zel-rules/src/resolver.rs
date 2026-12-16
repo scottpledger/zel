@@ -2468,7 +2468,27 @@ impl DepResolver for TargetResolver {
         // Do not go through `transitive_packages(label, cfg)` itself: the target is mid-analysis,
         // so its own entry in `pkg_sets` must not be cached from a partial edge list. Its direct
         // dependencies are fully analysed.
-        let mut deps = self.direct_deps(label, cfg);
+        // While `label` is being analyzed, its direct dependencies are recorded under its lookup
+        // key at the top of the analysis stack. Incoming rule-level transitions change the
+        // configuration after that key was recorded, so `cfg` may not match it; an entry under
+        // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
+        let top = self.stack.lock().unwrap().last().cloned();
+        let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
+        // Only a transitioned configuration (differing from the one the stack entry was pushed
+        // with) needs the stack lookup; otherwise `cfg` is the recorded key.
+        let transitioned = top_cfg
+            .as_ref()
+            .is_some_and(|c| key(label, c) != key(label, cfg));
+        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
+            Some(top) => self
+                .edges
+                .lock()
+                .unwrap()
+                .get(&top)
+                .cloned()
+                .unwrap_or_default(),
+            None => self.direct_deps(label, cfg),
+        };
         deps.retain(|(l, _)| !self.is_platform_like(l, 0));
         for (l, c) in deps {
             for m in self.transitive_packages(&l, &c).to_vec() {
