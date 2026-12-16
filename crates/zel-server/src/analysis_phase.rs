@@ -646,14 +646,7 @@ impl BlazeRuntime {
             action_env: env_vars("action_env"),
             host_action_env: env_vars("host_action_env"),
             test_env: env_vars("test_env"),
-            // `--enable_runfiles=auto` is on everywhere but Windows.
-            runfiles_enabled: match crate::exec_phase::opt_last(parsed, "enable_runfiles")
-                .as_deref()
-            {
-                None | Some("auto") => !cfg!(windows),
-                Some("0") | Some("false") | Some("no") => false,
-                Some(_) => true,
-            },
+            runfiles_enabled: crate::exec_phase::runfiles_enabled(parsed),
         };
         key.keep_test = true;
         let mut acfg = AnalysisConfig::new();
@@ -1499,7 +1492,7 @@ impl BlazeRuntime {
                                 parsed,
                                 &execroot,
                                 &self.dirs.workspace_dir,
-                                self.fs.as_ref(),
+                                &self.fs,
                                 &cache_guard,
                                 &reporter,
                                 &top_level,

@@ -120,6 +120,11 @@ impl StructValue {
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, StarlarkError> {
+        if self.is_attr || other.is_attr {
+            return Err(StarlarkError(
+                "unsupported binary operation: + on repository attributes".to_string(),
+            ));
+        }
         let mut fields = self.fields.clone();
         for (k, v) in &other.fields {
             if fields.contains_key(k) {

@@ -190,6 +190,7 @@ impl Value {
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
                 "pending_download" => "PendingDownload",
+                "repo_metadata" => "repo_metadata",
                 "exec_result" => "exec_result",
                 "module_extension" => "ModuleExtension",
                 "tag_class" => "TagClass",
@@ -257,7 +258,9 @@ impl Value {
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
             Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_hashable()),
-            Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
+            Self::Host(k, id) => {
+                k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+            }
             Self::List(_)
             | Self::Dict(_)
             | Self::Set(_)
@@ -755,6 +758,8 @@ impl Value {
             Self::Host(k, id) => {
                 if k == "Facts" {
                     out.push_str("Facts(<opaque, inspect with print()>)");
+                } else if k == "repo_metadata" {
+                    out.push_str("<repo_metadata>");
                 } else if k == "path" {
                     quote_starlark_string(id, out);
                 } else if k == "pending_download" {
@@ -1115,7 +1120,19 @@ impl fmt::Display for Value {
             Self::Int(i) => write!(f, "{i}"),
             Self::Float(fl) => write!(f, "{}", format_float(*fl)),
             Self::String(s) => f.write_str(s),
-            Self::Label(l) => write!(f, "{}", l.unambiguous_canonical_form()),
+            Self::Label(l) => {
+                if AMBIGUOUS_LABEL_STR.with(|c| c.get()) {
+                    // `--noincompatible_unambiguous_label_stringification`: the main repository
+                    // has no prefix.
+                    if l.repository().is_main() {
+                        write!(f, "//{}:{}", l.package_name(), l.name())
+                    } else {
+                        write!(f, "{}", l.unambiguous_canonical_form())
+                    }
+                } else {
+                    write!(f, "{}", l.unambiguous_canonical_form())
+                }
+            }
             Self::List(_) | Self::Tuple(_) | Self::Dict(_) | Self::Set(_) => {
                 f.write_str(&self.repr())
             }
@@ -1144,6 +1161,8 @@ impl fmt::Display for Value {
             Self::Host(k, id) => {
                 if k == "Facts" {
                     write!(f, "Facts(<opaque, inspect with print()>)")
+                } else if k == "repo_metadata" {
+                    write!(f, "<repo_metadata>")
                 } else if k == "path" || k == "dotted_version" || k == "obj" {
                     write!(f, "{id}")
                 } else if k == "pending_download" {
@@ -1194,4 +1213,14 @@ mod tests {
         wrapped.freeze();
         assert!(wrapped.is_immutable());
     }
+}
+
+thread_local! {
+    static AMBIGUOUS_LABEL_STR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Selects `--noincompatible_unambiguous_label_stringification` stringification of labels for
+/// the current thread (used by `cquery --output=starlark`).
+pub fn set_ambiguous_label_stringification(ambiguous: bool) {
+    AMBIGUOUS_LABEL_STR.with(|c| c.set(ambiguous));
 }

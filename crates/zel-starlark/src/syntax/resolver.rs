@@ -309,7 +309,7 @@ impl Resolver {
                 }
                 Ok(())
             }
-            Stmt::Pass(_) => Ok(()),
+            Stmt::Pass(_) | Stmt::Var { .. } | Stmt::TypeAlias { .. } => Ok(()),
             Stmt::Expr(e) => self.resolve_expr(e, scope, bound_vars),
             Stmt::Assign {
                 target,
@@ -576,6 +576,8 @@ impl Resolver {
                 }
                 Ok(())
             }
+            Expr::Cast { value, .. } => self.resolve_expr(value, scope, bound_vars),
+            Expr::IsInstance { value, .. } => self.resolve_expr(value, scope, bound_vars),
             Expr::Lambda { params, body, .. } => {
                 let mut lambda_bound = bound_vars.clone();
                 for p in params {

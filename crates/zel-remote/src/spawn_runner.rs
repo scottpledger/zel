@@ -609,6 +609,7 @@ pub struct RemoteSpawnRunner {
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
     lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
     command_mode: Mutex<Option<String>>,
@@ -693,12 +694,88 @@ impl RemoteSpawnRunner {
             download_regexes,
             fallback,
             lazy: Arc::new(Mutex::new(HashMap::new())),
+            output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
             command_mode: Mutex::new(None),
             warnings: Mutex::new(warnings),
             stats: RemoteStats::default(),
         })
+    }
+
+    /// `StartBuild` on the configured output service (no-op without
+    /// `--experimental_remote_output_service`): mounts the service's output tree at
+    /// `<execroot>/bazel-out` and drops remote-output metadata the service reports as modified.
+    /// Returns the mounted directory.
+    pub fn start_output_service(
+        &self,
+        execroot: &Path,
+        invocation_id: &str,
+    ) -> Result<Option<PathBuf>, String> {
+        let Some(service) = self.opts.build_output_service()? else {
+            return Ok(None);
+        };
+        let output_base_id = execroot
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or(execroot)
+            .to_string_lossy()
+            .into_owned();
+        let output_base_id = self.opts.digest_fn.hash(output_base_id.as_bytes());
+        let (session, modified) = crate::output_service::OutputServiceSession::start(
+            service,
+            &self.opts,
+            invocation_id,
+            &output_base_id,
+        )
+        .map_err(|e| format!("Bazel output service StartBuild failed: {e}"))?;
+        crate::output_service::mount_output_tree(execroot, session.output_path())?;
+        {
+            let mut lazy = self.lazy.lock().unwrap();
+            for prefix in modified {
+                let prefix = format!(
+                    "{}/{}",
+                    crate::output_service::OUTPUT_TREE_LINK,
+                    prefix.trim_matches('/')
+                );
+                let prefix = prefix.trim_end_matches('/').to_string();
+                let children = format!("{prefix}/");
+                lazy.retain(|key, _| *key != prefix && !key.starts_with(&children));
+            }
+        }
+        let path = session.output_path().to_path_buf();
+        self.output_service
+            .set(session)
+            .map_err(|_| "Output service already started".to_string())?;
+        Ok(Some(path))
+    }
+
+    /// Whether an output-service session is mounted for this build.
+    pub fn output_service_active(&self) -> bool {
+        self.output_service.get().is_some()
+    }
+
+    /// Stages and finalizes every output known only by digest, then `FinalizeBuild`.
+    /// No-op unless [`Self::start_output_service`] started a session.
+    pub fn finalize_output_service(&self, build_successful: bool) -> Result<(), String> {
+        let Some(session) = self.output_service.get() else {
+            return Ok(());
+        };
+        let prefix = format!("{}/", crate::output_service::OUTPUT_TREE_LINK);
+        let mut files: Vec<(String, Digest)> = self
+            .lazy
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(key, output)| {
+                key.strip_prefix(&prefix)
+                    .map(|rel| (rel.to_string(), output.digest.clone()))
+            })
+            .collect();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        session
+            .finalize(&files, build_successful)
+            .map_err(|e| format!("Bazel output service finalization failed: {e}"))
     }
 
     pub fn client(&self) -> Option<&Arc<ReapiClient>> {

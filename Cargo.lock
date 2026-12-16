@@ -1360,6 +1360,7 @@ dependencies = [
  "zel-cmdline",
  "zel-events",
  "zel-exec",
+ "zel-ffi-bridge",
  "zel-options",
  "zel-packages",
  "zel-proto",
@@ -1379,6 +1380,7 @@ version = "0.0.1"
 dependencies = [
  "zel-analysis",
  "zel-cmdline",
+ "zel-events",
  "zel-packages",
  "zel-rules",
  "zel-util",
