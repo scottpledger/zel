@@ -881,8 +881,8 @@ fn server_listens_on_loopback() {
     let o = e.run(&[], &["version"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let port = fs::read_to_string(e.ob.join("server/command_port")).unwrap();
-    assert!(
-        port.starts_with("127.0.0.1:") || port.starts_with("[::1]:"),
-        "{port}"
-    );
+    // Prefer IPv6 loopback when the host has it, otherwise IPv4.
+    let ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    let want = if ipv6 { "[::1]:" } else { "127.0.0.1:" };
+    assert!(port.starts_with(want), "{port} (expected prefix {want})");
 }
