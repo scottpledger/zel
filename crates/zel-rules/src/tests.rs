@@ -6250,6 +6250,47 @@ shell = rule(implementation = _shell_impl)
 }
 
 #[test]
+fn configuration_test_env_is_empty_for_non_test_rules_under_trim_test_configuration() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("env.txt")
+    ctx.actions.write(out, ",".join(["%s=%s" % kv for kv in sorted(ctx.configuration.test_env.items())]))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.env.test_env = vec![zel_util::action_env::EnvVar::Set("FOO".into(), "bar".into())];
+    // `--trim_test_configuration` (default): non-test rules do not see `--test_env`.
+    assert_eq!(analyze(&cfg), "");
+    cfg.options
+        .insert("trim_test_configuration".into(), "false".into());
+    assert_eq!(analyze(&cfg), "FOO=bar");
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (
