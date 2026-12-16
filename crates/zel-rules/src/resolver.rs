@@ -368,7 +368,14 @@ impl AnalysisConfig {
     }
 }
 
+mod analysis_cache;
+pub use analysis_cache::{
+    AnalysisCache, AnalysisKey, AnalysisNode, AnalysisNodeExport, RestoredAnalysis,
+};
+
 pub struct TargetResolver {
+    /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
+    analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
@@ -674,6 +681,7 @@ impl TargetResolver {
             }));
         }
         Arc::new_cyclic(|me| Self {
+            analysis_cache: Mutex::new(None),
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
@@ -1270,6 +1278,9 @@ impl TargetResolver {
         }
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
             return Ok(c.clone());
+        }
+        if let Some(restored) = self.try_restore(&k) {
+            return Ok(restored);
         }
         {
             let mut st = self.stack.lock().unwrap();
