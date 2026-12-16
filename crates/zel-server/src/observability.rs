@@ -2076,6 +2076,24 @@ impl BuildObserver {
         }
         m.set_msg("action_summary", action_summary);
 
+        // DynamicExecutionMetrics (`DynamicExecutionFinishedEvent`)
+        let races = zel_exec::take_dynamic_race_stats();
+        if !races.is_empty() {
+            let mut dm = Msg::new("build_event_stream.BuildMetrics.DynamicExecutionMetrics");
+            for ((mnemonic, local, remote), (lw, rw)) in races {
+                let mut rs = Msg::new(
+                    "build_event_stream.BuildMetrics.DynamicExecutionMetrics.RaceStatistics",
+                );
+                rs.set_str("mnemonic", mnemonic);
+                rs.set_str("local_runner", local);
+                rs.set_str("remote_runner", remote);
+                rs.set_int("local_wins", lw as i64);
+                rs.set_int("remote_wins", rw as i64);
+                dm.set_msg("race_statistics", rs);
+            }
+            m.set_msg("dynamic_execution_metrics", dm);
+        }
+
         // MemoryMetrics
         let mut mem = Msg::new("build_event_stream.BuildMetrics.MemoryMetrics");
         if self.memory_profile {
