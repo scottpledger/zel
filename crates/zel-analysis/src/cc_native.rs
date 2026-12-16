@@ -217,7 +217,7 @@ fn cc_native(
     Some(match n {
         // The wrapped factory only changes how link outputs are rooted; the plain factory serves.
         "wrap_link_actions" => Ok(pos.first().cloned().unwrap_or(Value::Host("actions".into(), "0".into()))),
-        "actions2ctx_cheat" => Ok(Value::Host("ctx".into(), "0".into())),
+        "actions2ctx_cheat" => Ok(Value::Host("ctx".into(), st.ctx_id.clone())),
         "rule_class" => Ok(Value::String(st.rule.rule_class.clone())),
         "aspect_class" => {
             if st.rule_struct.is_none() {

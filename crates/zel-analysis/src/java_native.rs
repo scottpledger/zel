@@ -1884,7 +1884,7 @@ mod java_compile_lowering_tests {
             ),
         ]))));
         let st = Arc::new(st_inner);
-        let ctx_val = Value::Host("ctx".into(), "0".into());
+        let ctx_val = Value::Host("ctx".into(), st.ctx_id.clone());
 
         // 1. Runfiles mode (`exec_paths = False`): `withDataLocations()`.
         let expanded_rf = java_native(

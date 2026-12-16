@@ -14,7 +14,7 @@ fn host_method(
     match kind {
         "actions" => actions_method(st, ctx, method, pos, kw),
         "ctx" => {
-            if matches!(recv, Value::Host(_, id) if id != "0" && *id != st.ctx_id) {
+            if matches!(recv, Value::Host(_, id) if *id != st.ctx_id) {
                 return err(format!(
                     "cannot call {method}() on a rule context from outside of its own rule implementation function"
                 ));
@@ -386,7 +386,7 @@ fn ctx_method(
             }
             let result = _ctx.call_value(
                 parents[depth].clone(),
-                vec![Value::Host("ctx".into(), "0".into())],
+                vec![Value::Host("ctx".into(), st.ctx_id.clone())],
                 BTreeMap::new(),
             );
             let parent_called = {

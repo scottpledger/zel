@@ -5392,11 +5392,21 @@ fn construct_native_provider(
                             k.type_name()
                         )));
                     };
-                    out.insert(fix(ks), v.clone());
+                    if out.insert(fix(ks), v.clone()).is_some() {
+                        return Err(StarlarkError(format!(
+                            "ToolchainInfo() got multiple values for field '{}'",
+                            fix(ks)
+                        )));
+                    }
                 }
             }
             for (k, v) in eval_kw {
-                out.insert(fix(&k), v);
+                let fk = fix(&k);
+                if out.insert(fk.clone(), v).is_some() {
+                    return Err(StarlarkError(format!(
+                        "ToolchainInfo() got multiple values for field '{fk}'"
+                    )));
+                }
             }
             Ok(out)
         }

@@ -366,7 +366,7 @@ fn call_subrule(
             }
         }
     }
-    let mut args = vec![Value::Host("ctx".into(), "0".into())];
+    let mut args = vec![Value::Host("ctx".into(), st.ctx_id.clone())];
     args.extend(pos);
     let prev = st.in_subrule.swap(true, std::sync::atomic::Ordering::Relaxed);
     let res = ctx.call_value(def.implementation.clone(), args, kw);
@@ -856,7 +856,7 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             }
         }
         "ctx" => {
-            let foreign = matches!(&pos[0], Value::Host(_, id) if id != "0" && *id != st.ctx_id);
+            let foreign = matches!(&pos[0], Value::Host(_, id) if *id != st.ctx_id);
             if foreign || *st.frozen.lock().unwrap() {
                 return err(format!(
                     "cannot access field or method '{attr}' of rule context for '{}' outside of its own rule implementation function",
