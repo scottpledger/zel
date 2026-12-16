@@ -161,15 +161,6 @@ impl AnalysisConfig {
         Ok(expanded)
     }
 
-    /// Whether pattern `idx` in `toolchain_patterns` should be validated upfront (CLI
-    /// `--extra_toolchains` and main-repository patterns) rather than expanded only on demand.
-    pub(crate) fn is_eager_toolchain_pattern(&self, idx: usize, pattern: &str) -> bool {
-        if idx < self.extra_toolchain_pattern_count {
-            return true;
-        }
-        !pattern.starts_with('@') || pattern.starts_with("@@//")
-    }
-
     pub(crate) fn cached_toolchain_type(&self, raw: &Label) -> Option<Label> {
         self.expansion_cache
             .lock()
