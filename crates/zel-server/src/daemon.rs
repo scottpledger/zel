@@ -426,14 +426,14 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
     d.sinks.lock().unwrap().remove(&id);
     *d.running.lock().unwrap() -= 1;
     d.touch();
+    // A requested shutdown (e.g. async expunge) completes whether or not the response (or the
+    // stream) survives.
+    if d.rt.shutdown_requested.load(Ordering::SeqCst) {
+        d.shutdown.store(true, Ordering::SeqCst);
+    }
     let (final_resp, shut) = match result {
         Ok(v) => v,
         Err(e) => {
-            // A requested shutdown (e.g. async expunge) completes even if the response cannot be
-            // delivered.
-            if d.rt.shutdown_requested.load(Ordering::SeqCst) {
-                d.shutdown.store(true, Ordering::SeqCst);
-            }
             let _ = finish_err(st, 13, &e.to_string());
             return Err(e);
         }
@@ -954,6 +954,18 @@ pub fn serve_grpc(
             }
         }
     }
+    // Idle/signal exits must not clean up after a successor either: re-validate ownership.
+    if !pid_file_lost
+        && !d.rt.expunge_requested.load(Ordering::SeqCst)
+        && !d.rt.shutdown_requested.load(Ordering::SeqCst)
+        && !pid_file_matches(&d, &pid_file)
+    {
+        pid_file_lost = true;
+        eprintln!(
+            "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
+            d.rt.server_pid
+        );
+    }
     d.cancel_disk_cache_gc();
     if let Some(gc) = active_disk_cache_gc.take() {
         gc.cancel.store(true, Ordering::SeqCst);
@@ -962,19 +974,8 @@ pub fn serve_grpc(
     *d.active_gc_cancel.lock().unwrap() = None;
     crate::exec_phase::clear_disk_cache_gc_config(d.rt.dirs.output_base.path_string());
     if pid_file_lost {
-        // Exit like `PidFileWatcher` (halt): leave every status file alone, and do not wait on
-        // (possibly stalled) workers first.
-        // Workers live in their own process groups: stop them, but never let a stalled worker
-        // hold up the exit (bounded wait on a helper thread).
-        let ob = d.rt.dirs.output_base.path_string().to_string();
-        let (tx, rx) = mpsc::channel::<()>();
-        let _ = std::thread::Builder::new()
-            .name("zel-worker-teardown".into())
-            .spawn(move || {
-                crate::exec_phase::shutdown_worker_pools(&ob);
-                let _ = tx.send(());
-            });
-        let _ = rx.recv_timeout(Duration::from_secs(3));
+        // Exit like `PidFileWatcher` (halt): leave every status file alone, and do not touch
+        // workers or sandboxes (Bazel halts without teardown; a successor may own them now).
         return Err(io::Error::other(PidFileLost));
     }
     crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
