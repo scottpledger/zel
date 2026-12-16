@@ -1183,6 +1183,15 @@ impl Downloader {
                 })
             };
 
+        // `DownloadManager.download` amends the URLs with the rewriter before looking in the
+        // caches: the "main" URL (the first rewritten one) names the cache-hit event and the
+        // distdir candidates, and a request whose URLs are all blocked cannot be downloaded.
+        let urls: Vec<String> = match &self.rewriter {
+            Some(r) => r.amend(&req.urls),
+            None => req.urls.clone(),
+        };
+        let main_url = urls.first().cloned().unwrap_or_default();
+
         // 1. Already present with the right checksum.
         let mut cache_err: Option<String> = None;
         if let Some(c) = &checksum {
@@ -1199,11 +1208,7 @@ impl Downloader {
                         if let Ok(data) = fs::read(&f) {
                             self.write_output(&req.output, &data, req.executable)?;
                             // `DownloadCacheHitEvent(context, cacheKey, mainUrl)`.
-                            return finish(
-                                &data,
-                                req.urls.first().cloned().unwrap_or_default(),
-                                true,
-                            );
+                            return finish(&data, main_url.clone(), true);
                         }
                     }
                     Ok(None) => {}
@@ -1212,8 +1217,18 @@ impl Downloader {
                     }
                 }
             }
+            if urls.is_empty() {
+                let mut message = String::from("Cache miss and no url specified");
+                if !req.urls.is_empty() {
+                    if let Some(r) = &self.rewriter {
+                        message.push_str(" - ");
+                        message.push_str(&r.blocked_message(&req.urls));
+                    }
+                }
+                return Err(message);
+            }
             // 3. distdir.
-            let names = candidate_file_names(&req.urls, &req.output);
+            let names = candidate_file_names(&main_url, &req.output);
             for dir in &self.distdirs {
                 for n in &names {
                     let cand = dir.join(n);
@@ -1249,16 +1264,11 @@ impl Downloader {
             ));
         }
 
-        let urls: Vec<String> = match &self.rewriter {
-            Some(r) => {
-                let u = r.amend(&req.urls);
-                if u.is_empty() && !req.urls.is_empty() {
-                    return Err(r.blocked_message(&req.urls));
-                }
-                u
+        if urls.is_empty() && !req.urls.is_empty() {
+            if let Some(r) = &self.rewriter {
+                return Err(r.blocked_message(&req.urls));
             }
-            None => req.urls.clone(),
-        };
+        }
         if urls.is_empty() {
             return Err(format!(
                 "Error downloading [] to {}: no URLs given",
@@ -2191,24 +2201,24 @@ impl Url {
     }
 }
 
-/// File names to look for in distdirs: basenames of each URL's path, and of the output.
-fn candidate_file_names(urls: &[String], output: &Path) -> Vec<String> {
+/// File names to look for in distdirs (`DownloadManager.getCandidateFileNames`): the base name of
+/// the main URL's path (when it differs from the output's) and the output's base name.
+fn candidate_file_names(main_url: &str, output: &Path) -> Vec<String> {
     let mut v: Vec<String> = Vec::new();
-    for u in urls {
-        if let Ok(p) = Url::parse(u) {
-            if let Some(b) = p.path().rsplit('/').next() {
-                let b = percent_decode(b);
-                if !b.is_empty() && !v.contains(&b) {
-                    v.push(b);
-                }
+    let out_name = output
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if let Ok(p) = Url::parse(main_url) {
+        if let Some(b) = p.path().rsplit('/').next() {
+            let b = percent_decode(b);
+            if !b.is_empty() && b != out_name {
+                v.push(b);
             }
         }
     }
-    if let Some(n) = output.file_name() {
-        let n = n.to_string_lossy().to_string();
-        if !v.contains(&n) {
-            v.push(n);
-        }
+    if !out_name.is_empty() {
+        v.push(out_name);
     }
     v
 }
@@ -3098,6 +3108,62 @@ mod tests {
             e.starts_with("Configured URL rewriter blocked all URLs"),
             "{}",
             e
+        );
+    }
+
+    #[test]
+    fn rewriter_runs_before_cache_and_distdir_lookups() {
+        let d = tmpdir("rewrite_before_cache");
+        fs::create_dir_all(d.join("dist")).unwrap();
+        // Only the rewritten URL's base name is a distdir candidate.
+        fs::write(d.join("dist/mirrored.tar.gz"), b"from distdir").unwrap();
+        fs::write(d.join("dist/original.tar.gz"), b"wrong file").unwrap();
+        let dl = Downloader {
+            distdirs: vec![d.join("dist")],
+            disable_download: true,
+            rewriter: Some(
+                UrlRewriter::parse("c", "rewrite original.example/(.*)/original.tar.gz mirror.example/$1/mirrored.tar.gz\n")
+                    .unwrap(),
+            ),
+            repo_cache: Some(RepositoryCache::new(d.join("cache"))),
+            ..quick()
+        };
+        let mut r = req(
+            vec!["http://original.example/p/original.tar.gz".into()],
+            d.join("out"),
+        );
+        r.sha256 = sha256_hex(b"from distdir");
+        let res = dl.download(&r).unwrap();
+        assert!(res.from_cache);
+        assert_eq!(fs::read(d.join("out")).unwrap(), b"from distdir");
+
+        // A repository cache hit reports the rewritten main URL.
+        let mut r = req(
+            vec!["http://original.example/p/original.tar.gz".into()],
+            d.join("out2"),
+        );
+        r.sha256 = sha256_hex(b"from distdir");
+        let res = dl.download(&r).unwrap();
+        assert!(res.from_cache);
+        assert_eq!(res.url, "http://mirror.example/p/mirrored.tar.gz");
+
+        // With a checksum, a cache miss with every URL blocked fails before the distdir and the
+        // `--repository_disable_download` check.
+        let dl = Downloader {
+            distdirs: vec![d.join("dist")],
+            disable_download: true,
+            rewriter: Some(UrlRewriter::parse("c", "block *\n").unwrap()),
+            repo_cache: Some(RepositoryCache::new(d.join("cache"))),
+            ..quick()
+        };
+        let mut r = req(vec!["http://x.example/f".into()], d.join("out3"));
+        r.sha256 = sha256_hex(b"not cached anywhere");
+        let e = dl.download(&r).unwrap_err();
+        assert!(
+            e.starts_with(
+                "Cache miss and no url specified - Configured URL rewriter blocked all URLs"
+            ),
+            "{e}"
         );
     }
 
