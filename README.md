@@ -43,6 +43,22 @@ cargo test --workspace
 ./scripts/zel_compat_test.sh
 ```
 
+The experimental standalone Starlark interpreter is available with
+`cargo run -p zel-starlark --features cli --bin zel-starlark`. Pass `-- -c 'print(1)'`
+to execute a command, a file path to execute a file, or omit both for the REPL. The REPL
+accepts multiline input (open brackets, triple-quoted strings, `\` continuations); compound
+statements such as `def` and `for` are terminated by a blank line.
+
+Pass `--debug_port=PORT` (`0` picks a free port) to start the Starlark debugger server: the
+interpreter waits for a client speaking Bazel's length-delimited `starlark_debugging.proto`
+(breakpoints with optional conditions, stepping, pause, frame listing, value inspection and
+expression evaluation) to connect and send `StartDebugging`. The hook is the
+`zel_starlark::debug` module (`DebugServer`, `Debugger`). `zel build --experimental_skylark_debug`
+opens the same server on `--experimental_skylark_debug_server_port` (default 7300), waits for a
+debugger to attach before running the build, and with `--experimental_skylark_debug_reset_analysis`
+discards the analysis cache first so rules re-evaluate under the debugger;
+`--experimental_skylark_debug_verbose_logging` logs requests to stderr.
+
 ### With Bazel (`@rules_rs`) or Zel (Self-Hosted)
 
 ```bash
