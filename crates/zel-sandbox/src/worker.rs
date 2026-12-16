@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Duration;
 use zel_proto::wire;
 use zel_proto::worker_protocol::{Input, WorkRequest, WorkResponse};
@@ -195,6 +195,30 @@ const REASON_EXCESS_FLAGFILE: &str =
     "because the command-line arguments has a @flagfile or --flagfile= argument before the end";
 const REASON_NO_FINAL_FLAGFILE: &str =
     "because the command-line arguments does not end with a @flagfile or --flagfile= argument";
+
+static LIVE_WORKERS: OnceLock<Mutex<Vec<std::sync::Weak<WorkerProcess>>>> = OnceLock::new();
+
+fn live_worker_set() -> &'static Mutex<Vec<std::sync::Weak<WorkerProcess>>> {
+    LIVE_WORKERS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Process IDs of persistent workers currently owned by the worker pools.
+pub fn live_worker_pids() -> Vec<u32> {
+    let mut workers = live_worker_set().lock().unwrap();
+    let mut pids = Vec::new();
+    workers.retain(|worker| {
+        let Some(worker) = worker.upgrade() else {
+            return false;
+        };
+        if worker.is_alive() {
+            pids.push(worker.pid());
+            true
+        } else {
+            false
+        }
+    });
+    pids
+}
 
 /// `(?:@|--?flagfile=)(.+)` full match.
 fn flag_file_arg(arg: &str) -> bool {
@@ -1312,6 +1336,7 @@ impl WorkerProcess {
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
         });
+        live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
         if key.multiplex {
             // Dedicated FIFO writer thread + reader thread (`WorkerMultiplexer`).
             let io = w.io.lock().unwrap().take().unwrap();

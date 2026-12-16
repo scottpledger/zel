@@ -135,6 +135,10 @@ impl BlazeRuntime {
                 false,
             ),
             sibling_repository_layout: flag("experimental_sibling_repository_layout", false),
+            unambiguous_label_stringification: flag(
+                "incompatible_unambiguous_label_stringification",
+                true,
+            ),
             ..Default::default()
         };
         let has_cli_aspects = !crate::loading::opt_list(parsed, "aspects").is_empty()
