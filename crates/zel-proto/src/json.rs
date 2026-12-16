@@ -29,6 +29,55 @@ pub enum Json {
     Obj(Vec<(String, Json)>),
 }
 
+/// Parses `[-]digits[.digits][e[+-]digits]` exactly; `None` unless the value is an
+/// integer that fits in `i64`.
+fn exact_i64(t: &str) -> Option<i64> {
+    let (neg, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (mantissa, exp) = match rest.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (rest, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if (int.is_empty() && frac.is_empty())
+        || !int.bytes().chain(frac.bytes()).all(|c| c.is_ascii_digit())
+    {
+        return None;
+    }
+    let mut digits: Vec<u8> = int.bytes().chain(frac.bytes()).collect();
+    let scale = exp.checked_sub(frac.len() as i64)?;
+    if scale >= 0 {
+        if digits.iter().all(|&c| c == b'0') {
+            return Some(0);
+        }
+        if scale > 25 {
+            return None;
+        }
+        digits.extend(std::iter::repeat_n(b'0', scale as usize));
+    } else {
+        let cut = usize::try_from(scale.unsigned_abs()).ok()?;
+        if cut > digits.len() {
+            return digits.iter().all(|&c| c == b'0').then_some(0);
+        }
+        let (keep, drop) = digits.split_at(digits.len() - cut);
+        if drop.iter().any(|&c| c != b'0') {
+            return None;
+        }
+        digits = keep.to_vec();
+    }
+    let text = std::str::from_utf8(&digits).ok()?.trim_start_matches('0');
+    if text.is_empty() {
+        return Some(0);
+    }
+    if text.len() > 19 {
+        return None;
+    }
+    let magnitude: i128 = text.parse().ok()?;
+    i64::try_from(if neg { -magnitude } else { magnitude }).ok()
+}
+
 impl Json {
     pub fn get(&self, key: &str) -> Option<&Json> {
         match self {
@@ -252,6 +301,11 @@ impl P<'_> {
         if let Ok(i) = t.parse::<i64>() {
             return Ok(Json::Int(i));
         }
+        // Integral decimal/exponent forms (`1e3`, `9007199254740993e0`) that fit in
+        // `i64` keep full precision rather than being rounded through `f64`.
+        if let Some(i) = exact_i64(t) {
+            return Ok(Json::Int(i));
+        }
         t.parse::<f64>()
             .map(Json::Num)
             .or_else(|_| self.err("bad number"))
@@ -346,6 +400,24 @@ pub fn parse_stream(s: &[u8]) -> Result<Vec<Json>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn integral_exponent_numbers_stay_exact() {
+        assert_eq!(
+            parse("9007199254740993e0".as_bytes()).unwrap(),
+            Json::Int(9007199254740993)
+        );
+        assert_eq!(parse("1.5e3".as_bytes()).unwrap(), Json::Int(1500));
+        assert_eq!(
+            parse("-9.223372036854775808e18".as_bytes()).unwrap(),
+            Json::Int(i64::MIN)
+        );
+        assert_eq!(parse("0.5".as_bytes()).unwrap(), Json::Num(0.5));
+        assert!(matches!(
+            parse("-9223372036854775809".as_bytes()).unwrap(),
+            Json::Num(_)
+        ));
+    }
+
     use super::*;
 
     #[test]

@@ -125,9 +125,9 @@ impl Reconstructor {
             } else if self.sibling && parts.len() == 4 && ROOTS.contains(&parts[2]) {
                 // Sibling layout: <repo>/<config>/<root>/<path>
                 return Ok((false, format!("{}/{}", parts[0], parts[3])));
-            } else {
-                return Err("invalid generated runfiles path".into());
             }
+            // Otherwise (e.g. `bazel-out/stable-status.txt` from `ctx.info_file`) the
+            // path is treated like a source path, as Bazel's reconstructor does.
         }
         if self.sibling {
             if let Some(path) = path.strip_prefix("../") {
@@ -507,6 +507,13 @@ mod tests {
         assert_eq!(
             sibling.runfiles_path("../repo+/source.txt").unwrap(),
             (false, "repo+/source.txt".into())
+        );
+
+        assert_eq!(
+            sibling
+                .runfiles_path("bazel-out/stable-status.txt")
+                .unwrap(),
+            (true, "_main/bazel-out/stable-status.txt".into())
         );
 
         let legacy = Reconstructor {

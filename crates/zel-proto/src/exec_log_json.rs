@@ -173,14 +173,8 @@ fn message(name: &str, value: &Json) -> Result<Msg, String> {
                     let number = match value {
                         Json::Int(value) => *value,
                         Json::Str(value) => value.parse::<i64>().map_err(|e| e.to_string())?,
-                        Json::Num(value)
-                            if value.is_finite()
-                                && value.fract() == 0.0
-                                && *value >= i64::MIN as f64
-                                && *value < -(i64::MIN as f64) =>
-                        {
-                            *value as i64
-                        }
+                        // Non-integral or out-of-range numbers (the shared parser keeps
+                        // every integral `i64` value exact as `Json::Int`).
                         _ => return Err("expected integer".into()),
                     };
                     if field.ty == FieldType::Int32 && i32::try_from(number).is_err() {
