@@ -192,6 +192,99 @@ fn names(keys: &[SkyKey]) -> Vec<String> {
 }
 
 #[test]
+fn change_log_accumulates_until_reset() {
+    let w = World::new(vec![
+        ("leaf", Def::Leaf(1)),
+        ("top", Def::Sum(vec!["leaf"])),
+    ]);
+    let e = evaluator(&w);
+    e.evaluate(&[key("top")]);
+    assert_eq!(e.change_log().changed.len(), 2);
+    e.reset_change_log();
+    assert_eq!(e.change_log(), ChangeLog::default());
+    w.set("leaf", Def::Leaf(2));
+    e.invalidate(&[key("leaf")]);
+    e.evaluate(&[key("top")]);
+    e.evaluate(&[key("top")]);
+    assert_eq!(e.change_log().changed.len(), 2);
+}
+
+#[test]
+fn focus_keeps_working_set_and_frontier_and_sweeps_the_rest() {
+    let w = World::new(vec![
+        ("active", Def::Leaf(1)),
+        ("lib", Def::Leaf(10)),
+        ("lib_dep", Def::Leaf(100)),
+        ("libtop", Def::Sum(vec!["lib_dep"])),
+        ("mid", Def::Sum(vec!["active", "libtop"])),
+        ("top", Def::Sum(vec!["mid"])),
+        ("unrelated", Def::Sum(vec!["lib"])),
+    ]);
+    let e = evaluator(&w);
+    e.evaluate(&[key("top"), key("unrelated")]);
+    let r = e.focus(|k| *k == key("active"));
+    assert_eq!(r.working_set, vec![key("active"), key("mid"), key("top")]);
+    assert_eq!(r.frontier, vec![key("libtop")]);
+    assert_eq!(r.removed, 3); // lib, lib_dep, unrelated
+    assert!(!e.contains(&key("lib_dep")));
+    assert!(!e.contains(&key("unrelated")));
+    assert!(e.direct_deps(&key("libtop")).is_empty());
+    // The focused graph still builds incrementally: change the active leaf.
+    w.set("active", Def::Leaf(5));
+    e.invalidate(&[key("active")]);
+    let again = e.evaluate(&[key("top")]);
+    assert!(again.stats.evaluated.contains(&key("mid")));
+    assert!(!again.stats.evaluated.contains(&key("libtop")));
+    assert_eq!(again.get::<Num>(&key("top")).map(|v| v.0), Some(5 + 100));
+}
+
+#[test]
+fn evaluation_changes_distinguish_origins_dependencies_and_pruned_values() {
+    let w = World::new(vec![
+        ("leaf", Def::Leaf(1)),
+        ("parity", Def::Parity("leaf")),
+        ("top", Def::Sum(vec!["parity"])),
+    ]);
+    let e = evaluator(&w);
+    let first = e.evaluate(&[key("top")]);
+    let change = |stats: &EvaluationStats, name: &str| {
+        stats
+            .changed
+            .iter()
+            .find(|change| change.key == key(name))
+            .cloned()
+    };
+    assert_eq!(change(&first.stats, "leaf").unwrap().changed_deps, vec![]);
+    assert_eq!(
+        change(&first.stats, "top").unwrap().changed_deps,
+        vec![key("parity")]
+    );
+
+    w.set("leaf", Def::Leaf(3));
+    e.invalidate(&[key("leaf")]);
+    let same_parity = e.evaluate(&[key("top")]);
+    assert_eq!(
+        change(&same_parity.stats, "leaf").unwrap().changed_deps,
+        vec![]
+    );
+    assert!(same_parity.stats.pruned.contains(&key("parity")));
+    assert!(change(&same_parity.stats, "top").is_none());
+
+    w.set("leaf", Def::Leaf(4));
+    e.invalidate(&[key("leaf")]);
+    let changed = e.evaluate(&[key("top")]);
+    assert_eq!(
+        change(&changed.stats, "parity").unwrap().changed_deps,
+        vec![key("leaf")]
+    );
+    assert_eq!(
+        change(&changed.stats, "top").unwrap().changed_deps,
+        vec![key("parity")]
+    );
+    assert!(e.evaluate(&[key("top")]).stats.changed.is_empty());
+}
+
+#[test]
 fn evaluates_a_dag_with_batches_and_sequential_restarts() {
     let w = World::new(vec![
         ("a", Def::Leaf(1)),

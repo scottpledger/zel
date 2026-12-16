@@ -21,6 +21,7 @@ pub mod daemon;
 mod exec_phase;
 mod extra_actions;
 mod failure;
+mod introspection;
 pub mod live;
 mod loading;
 mod observability;
@@ -270,6 +271,9 @@ pub struct BlazeRuntime {
     /// The previous analysis' top-level `BuildOptions` (`SkyframeBuildView.originalConfigurationOptions`)
     /// and whether it asked to discard the analysis cache (`skyframeAnalysisWasDiscarded`).
     pub last_build_options: Mutex<Option<analysis_phase::AnalysisCacheState>>,
+    /// Skyfocus state kept between commands (`SkyfocusState`).
+    pub(crate) focus_state: Mutex<introspection::FocusState>,
+    pub(crate) thread_dumper: introspection::ThreadDumper,
     /// Most recent `UpdateTerminalSize` applied by the daemon.
     pub last_terminal_size: Mutex<Option<TerminalSizeUpdate>>,
     /// Skyframe's in-memory action nodes: the configuration fingerprint of the last execution
@@ -422,6 +426,8 @@ impl BlazeRuntime {
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
+            focus_state: Mutex::new(introspection::FocusState::default()),
+            thread_dumper: introspection::ThreadDumper::new(),
             last_terminal_size: Mutex::new(None),
             eval_memo: Mutex::new((String::new(), Default::default(), false)),
         }
@@ -625,6 +631,7 @@ impl BlazeRuntime {
 
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
+        self.begin_introspection(command, cmd_args);
         let mut exec_request: Option<ExecRequest> = None;
         let mut termination_expected = false;
         let mut failure_detail: Option<FailureDetail> = None;
@@ -960,6 +967,8 @@ impl BlazeRuntime {
             }
         }
 
+        let exit_code = self.end_introspection(command, cmd_args, exit_code, &mut stderr);
+
         // `--nokeep_state_after_build`: discard in-memory Skyframe/analysis state after the command.
         let mut keep_state = true;
         for a in cmd_args {
@@ -1038,6 +1047,138 @@ impl BlazeRuntime {
             failure_detail,
             command_extensions,
         }
+    }
+
+    /// Per-command setup of the Skyframe introspection features.
+    fn begin_introspection(&self, command: &str, cmd_args: &[String]) {
+        if !matches!(
+            command,
+            "build"
+                | "test"
+                | "coverage"
+                | "run"
+                | "query"
+                | "cquery"
+                | "aquery"
+                | "mobile-install"
+        ) {
+            return;
+        }
+        self.skyframe.evaluator.reset_change_log();
+        let parsed = ParsedCommandOptions::parse_for_command(command, cmd_args).ok();
+        let val = |n: &str| {
+            parsed
+                .as_ref()
+                .and_then(|p| p.parsed_options.get(n))
+                .and_then(|d| d.raw_values.last().cloned())
+        };
+        let duration = |n: &str| {
+            val(n)
+                .and_then(|v| zel_options::convert_duration(&v).ok())
+                .unwrap_or_default()
+        };
+        let enabled = parsed
+            .as_ref()
+            .and_then(|p| p.get_bool("experimental_enable_thread_dump"))
+            .unwrap_or(false);
+        self.thread_dumper.configure(
+            enabled,
+            duration("experimental_thread_dump_interval"),
+            duration("experimental_thread_dump_action_execution_inactivity_duration"),
+            std::path::Path::new(self.dirs.server_dir().path_string()).join("thread_dumps"),
+        );
+    }
+
+    /// Post-command Skyfocus (`SkyfocusExecutor`): checks for changes beyond the frontier of the
+    /// previous focus, then focuses on the active directories, and writes the Skyframe memory dump.
+    fn end_introspection(
+        &self,
+        command: &str,
+        cmd_args: &[String],
+        exit_code: ExitCode,
+        stderr: &mut Vec<u8>,
+    ) -> ExitCode {
+        self.thread_dumper.shutdown();
+        if !matches!(command, "build" | "test" | "coverage" | "run") {
+            return exit_code;
+        }
+        let Ok(parsed) = ParsedCommandOptions::parse_for_command(command, cmd_args) else {
+            return exit_code;
+        };
+        let val = |n: &str| {
+            parsed
+                .parsed_options
+                .get(n)
+                .and_then(|d| d.raw_values.last().cloned())
+        };
+        let workspace = self.dirs.workspace_dir.path_string().to_string();
+        let ev = &self.skyframe.evaluator;
+        let mut exit_code = exit_code;
+        let enable = parsed
+            .get_bool("experimental_enable_skyfocus")
+            .unwrap_or(false);
+        // `--experimental_active_directories` is stateful: it persists until redefined.
+        let mut state = self.focus_state.lock().unwrap();
+        if let Some(raw) = val("experimental_active_directories") {
+            let dirs = introspection::parse_active_directories(&raw);
+            if dirs != state.active_directories {
+                state.active_directories = dirs;
+                state.focused = false;
+            }
+        }
+        if enable && state.focused {
+            let changed: Vec<zel_skyframe::SkyKey> =
+                ev.change_log().changed.into_iter().map(|c| c.key).collect();
+            let violations = introspection::frontier_violations(
+                &changed,
+                &workspace,
+                &state.active_directories,
+                &state.frontier,
+            );
+            let mode = introspection::parse_violation_check(
+                val("experimental_frontier_violation_check").as_deref(),
+            );
+            let (err, warn) = introspection::check_frontier_violations(mode, &violations);
+            if let Some(w) = warn {
+                writeln_bytes(stderr, &format!("WARNING: {w}"));
+            }
+            if let Some(e) = err {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                if exit_code == ExitCode::SUCCESS {
+                    exit_code = ExitCode::BUILD_FAILURE;
+                }
+            }
+        }
+        if enable && exit_code == ExitCode::SUCCESS && !state.active_directories.is_empty() {
+            let dump =
+                introspection::parse_focus_dump(val("experimental_skyfocus_dump_keys").as_deref());
+            let dirs = state.active_directories.clone();
+            let mut fs = std::mem::take(&mut *state);
+            fs.active_directories = dirs;
+            let lines = introspection::run_skyfocus(ev, &workspace, &mut fs, dump);
+            *state = fs;
+            for l in lines {
+                writeln_bytes(stderr, &l);
+            }
+        } else if enable && state.active_directories.is_empty() {
+            writeln_bytes(
+                stderr,
+                "INFO: Skyfocus is enabled but no --experimental_active_directories are set; the graph is not pruned.",
+            );
+        }
+        drop(state);
+        if let Some(words) = val("experimental_skyframe_memory_dump") {
+            let opts = introspection::parse_memory_words(&words);
+            let rows = introspection::memory_stats(ev, commands::dump::SKY_FUNCTIONS, &opts);
+            let ob = std::path::Path::new(self.dirs.output_base.path_string());
+            if let Err(e) = introspection::write_memory_json(ob, &rows) {
+                writeln_bytes(
+                    stderr,
+                    &format!("ERROR: Cannot write skyframe_memory.json: {e}"),
+                );
+            }
+        }
+        exit_code
     }
 
     /// `mod`, `fetch` and `vendor` are handled by `zel-bzlmod` (they never reach the build engine).
@@ -5695,6 +5836,73 @@ genrule(
         };
         let rt = BlazeRuntime::new(dirs, Arc::clone(&fs) as Arc<dyn FileSystem>, 9999);
         (fs, rt)
+    }
+
+    fn run(rt: &BlazeRuntime, args: &[&str]) -> (i32, String, String) {
+        let req = RunRequest {
+            cookie: "req".to_string(),
+            arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+            client_description: "test".to_string(),
+            ..Default::default()
+        };
+        let r = rt.dispatch_command(&req, "resp");
+        (
+            r.exit_code,
+            String::from_utf8_lossy(&r.standard_output).into_owned(),
+            String::from_utf8_lossy(&r.standard_error).into_owned(),
+        )
+    }
+
+    #[test]
+    fn skyfocus_prunes_to_active_directories_and_dump_reports_it() {
+        let (_fs, rt) = test_runtime();
+        let build = [
+            "build",
+            "--nobuild",
+            "--experimental_enable_skyfocus",
+            "--experimental_active_directories=//src",
+            "--experimental_skyfocus_dump_keys=count",
+            "//src:zel",
+        ];
+        let (code, _, err) = run(&rt, &build);
+        assert_eq!(code, 0, "{err}");
+        assert!(err.contains("INFO: Skyfocus:"), "{err}");
+        assert!(err.contains("Working set:"), "{err}");
+
+        let (_, out, _) = run(&rt, &["dump", "--skyframe=active_directories"]);
+        assert_eq!(out.trim(), "src");
+        let (_, out, _) = run(
+            &rt,
+            &["dump", "--skyframe=active_directories_frontier_deps"],
+        );
+        let (_, changed, _) = run(&rt, &["dump", "--skyframe=changed"]);
+        assert!(
+            changed.contains("Values created or changed by the last command:"),
+            "{changed}"
+        );
+        assert!(changed.contains("PACKAGE"), "{changed}");
+        assert!(!out.contains("/workspace/src/BUILD"), "{out}");
+    }
+
+    #[test]
+    fn memory_dump_modes_and_needle() {
+        let (_fs, rt) = test_runtime();
+        let (code, _, err) = run(&rt, &["build", "--nobuild", "//src:zel"]);
+        assert_eq!(code, 0, "{err}");
+        let (code, out, _) = run(&rt, &["dump", "--memory=full,count"]);
+        assert_eq!(code, 0);
+        assert!(
+            out.lines().any(|l| l
+                .trim_start()
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_digit())),
+            "{out}"
+        );
+        let (_, needle, _) = run(&rt, &["dump", "--memory=full,count,needle=no-such-key"]);
+        assert!(needle.trim().is_empty(), "{needle}");
+        let (_, bytes, _) = run(&rt, &["dump", "--memory=full,bytes"]);
+        assert!(!bytes.trim().is_empty());
     }
 
     #[test]
