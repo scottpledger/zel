@@ -375,6 +375,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
 
 impl BlazeRuntime {
     pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
+        crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
         zel_rules::set_genquery_hook(Box::new(|loader, expr, scope, strict, opts| {
             zel_query::run_genquery(loader, expr, scope, strict, opts)
