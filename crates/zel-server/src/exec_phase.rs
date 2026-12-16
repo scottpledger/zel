@@ -800,25 +800,26 @@ pub(crate) struct BuildOutcome {
     pub proc: ProcStats,
 }
 
-/// `RemoteModule` action-execution salt: derived from whether a remote cache / executor is
-/// active and the sorted `--remote_default_exec_properties`, so toggling them invalidates
-/// persistent local action-cache entries. Empty when none of them is configured.
+/// `RemoteModule.getActionExecutionSalt` / `computeActionExecutionSalt`: `None` unless the
+/// remote module is active (remote cache, executor or disk cache configured). Otherwise a salt
+/// covering whether the remote cache is enabled (cache or executor) and the sorted
+/// `--remote_default_exec_properties`, so changing either invalidates persistent local
+/// action-cache entries.
 pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
     let nonempty = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
-    let cache = nonempty("remote_cache");
-    let executor = nonempty("remote_executor");
+    let cache_enabled = nonempty("remote_cache") || nonempty("remote_executor");
+    if !cache_enabled && !nonempty("disk_cache") {
+        return String::new();
+    }
     let mut props: BTreeMap<String, String> = BTreeMap::new();
     for v in opt_list(parsed, "remote_default_exec_properties") {
         if let Some((k, val)) = v.split_once('=') {
             props.insert(k.to_string(), val.to_string());
         }
     }
-    if !cache && !executor && props.is_empty() {
-        return String::new();
-    }
-    let mut salt = format!("remote_cache={cache};remote_executor={executor}");
+    let mut salt = format!("remote_cache_enabled={cache_enabled}");
     for (k, v) in &props {
-        salt.push_str(&format!(";prop:{k}={v}"));
+        salt.push_str(&format!(";{k}={v}"));
     }
     salt
 }
@@ -4302,9 +4303,17 @@ mod tests {
         assert_eq!(salt(&[]), "");
         let cache = salt(&["--remote_cache=grpc://h:1"]);
         assert_ne!(cache, "");
-        assert_ne!(cache, salt(&["--remote_executor=grpc://h:1"]));
-        let p1 = salt(&["--remote_default_exec_properties=a=1"]);
-        let p2 = salt(&["--remote_default_exec_properties=a=2"]);
+        // Bazel does not distinguish cache from executor.
+        assert_eq!(cache, salt(&["--remote_executor=grpc://h:1"]));
+        assert_ne!(cache, salt(&["--disk_cache=/tmp/dc"]));
+        let p1 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=1",
+        ]);
+        let p2 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=2",
+        ]);
         assert_ne!(p1, p2);
         assert_ne!(p1, "");
         assert_eq!(
