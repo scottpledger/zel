@@ -289,6 +289,8 @@ pub struct DataDef {
     pub mem_idx: u32,
     pub offset_code: Vec<u8>,
     pub data: Vec<u8>,
+    /// Passive segments are only copied by `memory.init`.
+    pub passive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -619,14 +621,27 @@ impl<'a> Parser<'a> {
                     // Data section
                     let count = self.read_u32_leb128()?;
                     for _ in 0..count {
-                        let mem_idx = self.read_u32_leb128()?;
-                        let offset_code = self.read_init_expr()?;
+                        // Segment flags: 0 = active (memory 0), 1 = passive, 2 = active with an
+                        // explicit memory index.
+                        let flags = self.read_u32_leb128()?;
+                        let passive = flags == 1;
+                        let mem_idx = if flags == 2 {
+                            self.read_u32_leb128()?
+                        } else {
+                            0
+                        };
+                        let offset_code = if passive {
+                            Vec::new()
+                        } else {
+                            self.read_init_expr()?
+                        };
                         let data_len = self.read_u32_leb128()? as usize;
                         let bytes = self.read_bytes(data_len)?.to_vec();
                         module.data.push(DataDef {
                             mem_idx,
                             offset_code,
                             data: bytes,
+                            passive,
                         });
                     }
                 }
@@ -652,6 +667,8 @@ pub struct Instance {
     /// Execution deadline (`execute_wasm(timeout = ...)`); checked every 1024 instructions.
     pub deadline: Option<std::time::Instant>,
     ticks: u32,
+    /// Data segments dropped by `data.drop` (and by `memory.init` of an active segment).
+    dropped_data: std::collections::HashSet<usize>,
 }
 
 impl Instance {
@@ -701,6 +718,7 @@ impl Instance {
             imported_funcs,
             deadline: None,
             ticks: 0,
+            dropped_data: Default::default(),
         };
 
         // Initialize globals
@@ -723,7 +741,16 @@ impl Instance {
         }
 
         // Initialize data
-        for data in &instance.module.data.clone() {
+        for (idx, data) in instance
+            .module
+            .data
+            .clone()
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.passive)
+        {
+            // Active segments are dropped once they have been copied in.
+            instance.dropped_data.insert(idx);
             let offset = instance.eval_init_expr(&data.offset_code)?.as_i32()? as usize;
             if offset + data.data.len() > instance.memory.len() {
                 instance.memory.resize(offset + data.data.len(), 0);
@@ -1757,6 +1784,41 @@ impl Instance {
                                 _ => WasmVal::I64(x as u64 as i64),
                             });
                         }
+                        8 => {
+                            // memory.init <data index> <memory index>
+                            let mut p = Parser::new(&code[pc..]);
+                            let idx = p.read_u32_leb128()? as usize;
+                            pc += p.pos + 1;
+                            let n = stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let src =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let dst =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let segment = self
+                                .module
+                                .data
+                                .get(idx)
+                                .ok_or("Unknown data segment")?
+                                .data
+                                .clone();
+                            let available = if self.dropped_data.contains(&idx) {
+                                0
+                            } else {
+                                segment.len()
+                            };
+                            if src.checked_add(n).is_none_or(|end| end > available) {
+                                return Err("Out of bounds memory access".into());
+                            }
+                            self.check_mem(dst, n)?;
+                            self.memory[dst..dst + n].copy_from_slice(&segment[src..src + n]);
+                        }
+                        9 => {
+                            // data.drop <data index>
+                            let mut p = Parser::new(&code[pc..]);
+                            let idx = p.read_u32_leb128()? as usize;
+                            pc += p.pos;
+                            self.dropped_data.insert(idx);
+                        }
                         10 => {
                             // memory.copy (destination and source memory indices follow)
                             pc += 2;
@@ -2178,6 +2240,28 @@ mod tests {
             &[0x41, 0xFF, 0xFF, 0x03, 0x41, 0, 0x41, 4, 0xFC, 0x0A, 0, 0]
         )
         .is_err());
+    }
+
+    #[test]
+    fn test_memory_init_and_data_drop_use_passive_segments() {
+        let module = Module {
+            data: vec![DataDef {
+                mem_idx: 0,
+                offset_code: vec![],
+                data: vec![1, 2, 3, 4],
+                passive: true,
+            }],
+            ..Module::default()
+        };
+        let mut i = Instance::new(module, 65536).unwrap();
+        // memory.init: dst 8, src 1, len 2 from data segment 0.
+        exec(&mut i, &[0x41, 8, 0x41, 1, 0x41, 2, 0xFC, 0x08, 0x00, 0x00]).unwrap();
+        assert_eq!(&i.memory[8..10], &[2, 3]);
+        assert!(exec(&mut i, &[0x41, 8, 0x41, 3, 0x41, 2, 0xFC, 0x08, 0x00, 0x00]).is_err());
+        exec(&mut i, &[0xFC, 0x09, 0x00]).unwrap(); // data.drop 0
+        assert!(exec(&mut i, &[0x41, 8, 0x41, 0, 0x41, 1, 0xFC, 0x08, 0x00, 0x00]).is_err());
+        // A zero-length init from a dropped segment is still valid.
+        exec(&mut i, &[0x41, 8, 0x41, 0, 0x41, 0, 0xFC, 0x08, 0x00, 0x00]).unwrap();
     }
 
     #[test]
