@@ -4783,6 +4783,75 @@ inspect_repo(name = "via_use_repo_rule")
         );
     }
 
+    /// `load_wasm` returns a `wasm_module` (with `.path`, also for paths containing `|`), and
+    /// `execute_wasm` returns a `wasm_exec_result` with `return_code`/`output`/`error_message`.
+    #[cfg(unix)]
+    #[test]
+    fn rctx_load_and_execute_wasm_return_typed_values() {
+        let base = tmpdir("rctx_wasm_types");
+        let ws = base.join("ws");
+        let wasm: &[u8] = &[
+            0x0, 0x61, 0x73, 0x6d, 0x1, 0x0, 0x0, 0x0, 0x1, 0xf, 0x2, 0x60, 0x2, 0x7f, 0x7f, 0x1,
+            0x7f, 0x60, 0x4, 0x7f, 0x7f, 0x7f, 0x7f, 0x1, 0x7f, 0x3, 0x3, 0x2, 0x0, 0x1, 0x5, 0x3,
+            0x1, 0x0, 0x1, 0x7, 0x12, 0x2, 0x8, 0x61, 0x6c, 0x6c, 0x6f, 0x63, 0x61, 0x74, 0x65,
+            0x0, 0x0, 0x3, 0x72, 0x75, 0x6e, 0x0, 0x1, 0xa, 0xb, 0x2, 0x4, 0x0, 0x41, 0x8, 0xb,
+            0x4, 0x0, 0x41, 0x2a, 0xb,
+        ];
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a|b.wasm"), wasm).unwrap();
+        write(
+            &ws,
+            "defs.bzl",
+            concat!(
+                "def _impl(rctx):\n",
+                "    p = rctx.workspace_root.get_child('a|b.wasm')\n",
+                "    m = rctx.load_wasm(p)\n",
+                "    r = rctx.execute_wasm(m, 'run', input = '')\n",
+                "    r2 = rctx.execute_wasm(p, 'run', input = '', timeout = 5)\n",
+                "    r3 = rctx.execute_wasm(m, 'missing', input = '')\n",
+                "    rctx.file('BUILD.bazel', '')\n",
+                "    rctx.file('info.txt', ';'.join([str(m.path), type(m), type(r), str(r.return_code), repr(r.output), repr(r.error_message), str(r2.return_code), str(r3.return_code), str('missing' in r3.error_message)]))\n",
+                "\n",
+                "my_rule = repository_rule(implementation = _impl)\n",
+                "\n",
+                "def _ext(mctx):\n",
+                "    my_rule(name = 'w')\n",
+                "\n",
+                "ext = module_extension(implementation = _ext)\n",
+            ),
+        );
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\next = use_extension('//:defs.bzl', 'ext')\nuse_repo(ext, 'w')\n",
+        );
+        write(&ws, "BUILD.bazel", "");
+        let reg = base.join("reg");
+        std::fs::create_dir_all(&reg).unwrap();
+        let mut o = ResolveOptions::new(&ws);
+        o.registries = vec![crate::file_url_for_path(&reg)];
+        o.check_direct_dependencies = CheckMode::Off;
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws.clone(),
+            client_env: std::env::vars().collect(),
+            experimental_repository_ctx_execute_wasm: true,
+            ..Default::default()
+        };
+        let rt = Rt::new(opts, res);
+        let dir = rt.fetch_repo("+ext+w").unwrap();
+        let info = std::fs::read_to_string(dir.join("info.txt")).unwrap();
+        let path = ws.join("a|b.wasm");
+        assert_eq!(
+            info,
+            format!(
+                "{};wasm_module;wasm_exec_result;42;\"\";\"\";42;-1;True",
+                path.display()
+            )
+        );
+    }
+
     #[test]
     fn tag_validation_override_inject_repo_and_cli_override_rules() {
         let base = tmpdir("tag_ov_inject");
