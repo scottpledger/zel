@@ -2150,3 +2150,28 @@ fn extension_ids_sort_by_whole_package_string() {
     // '-' (0x2d) sorts before '/' (0x2f) as a whole string.
     assert_eq!(sorted, vec![id("foo-bar"), id("foo/bar")]);
 }
+
+#[test]
+fn show_repo_proto_label_list_dict_uses_label_discriminator() {
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![(
+                "d".into(),
+                AttrVal::Dict(vec![(
+                    "k".into(),
+                    AttrVal::List(vec![AttrVal::Label("@@//a:b".into())]),
+                )]),
+            )],
+        ),
+    };
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    assert!(json.contains("LABEL_LIST_DICT"), "{json}");
+    assert!(
+        json.contains("labelListDictValue") || json.contains("label_list_dict_value"),
+        "{json}"
+    );
+}

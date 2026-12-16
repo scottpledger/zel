@@ -195,17 +195,38 @@ pub fn serialize_repo_definition_as_proto(
                             && d.iter()
                                 .all(|(_, dv)| matches!(dv, crate::model::AttrVal::List(_)));
                         if list_valued {
-                            attr_pb.set_enum("type", "STRING_LIST_DICT");
+                            // A dict whose lists hold labels is a `label_list_dict`.
+                            let label_lists = d.iter().all(|(_, dv)| match dv {
+                                crate::model::AttrVal::List(items) => items
+                                    .iter()
+                                    .all(|i| matches!(i, crate::model::AttrVal::Label(_))),
+                                _ => false,
+                            }) && d.iter().any(|(_, dv)| {
+                                matches!(dv, crate::model::AttrVal::List(i) if !i.is_empty())
+                            });
+                            let (ty, msg, field) = if label_lists {
+                                (
+                                    "LABEL_LIST_DICT",
+                                    "blaze_query.LabelListDictEntry",
+                                    "label_list_dict_value",
+                                )
+                            } else {
+                                (
+                                    "STRING_LIST_DICT",
+                                    "blaze_query.StringListDictEntry",
+                                    "string_list_dict_value",
+                                )
+                            };
+                            attr_pb.set_enum("type", ty);
                             for (dk, dv) in d {
-                                let mut entry =
-                                    zel_proto::dynamic::Msg::new("blaze_query.StringListDictEntry");
+                                let mut entry = zel_proto::dynamic::Msg::new(msg);
                                 entry.set_str("key", dk);
                                 if let crate::model::AttrVal::List(items) = dv {
                                     for item in items {
                                         entry.set_str("value", item.as_str().unwrap_or(""));
                                     }
                                 }
-                                attr_pb.set_msg("string_list_dict_value", entry);
+                                attr_pb.set_msg(field, entry);
                             }
                         } else {
                             let (ty, msg, field) = if label_keyed {
