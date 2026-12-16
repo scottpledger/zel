@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
-use std::io::{BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter};
 use zel_proto::exec_log;
 
 fn format_path(value: &str) -> Result<(&str, &str), String> {
