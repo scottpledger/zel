@@ -51,7 +51,8 @@ pub fn read_each<R: Read>(
 /// failed read, parse or conversion leaves any existing output untouched.
 ///
 /// The commit renames the staged file over the destination, first copying the
-/// destination's permissions onto it; since the rename targets the resolved path,
+/// destination's permissions onto it (ACLs and extended attributes are not carried
+/// over; a destination owned by another user is written through instead); since the rename targets the resolved path,
 /// symlinks stay in place. If the rename is refused (e.g. the destination is still
 /// open on Windows) the bytes are copied through the destination instead. If that
 /// also fails, the staged file is kept and named in the error so nothing is lost.
@@ -73,7 +74,9 @@ pub fn write_atomic(
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        // Same as a normally created file (0666 & !umask); `create_new` already
+        // guarantees we never follow or truncate a pre-existing path.
+        options.mode(0o666);
     }
     // If creation fails we do not own `tmp`, so return without touching it.
     let file = options
@@ -90,7 +93,20 @@ pub fn write_atomic(
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
-    if std::fs::rename(&tmp, &target).is_ok() {
+    // A rename would give the output our uid/gid, so when the existing destination
+    // belongs to someone else (or its metadata is unreadable) write through it instead.
+    #[cfg(unix)]
+    let same_owner = {
+        use std::os::unix::fs::MetadataExt;
+        match (std::fs::metadata(&target), std::fs::metadata(&tmp)) {
+            (Ok(old), Ok(new)) => old.uid() == new.uid() && old.gid() == new.gid(),
+            (Err(_), _) => true, // new output: nothing to preserve
+            _ => false,
+        }
+    };
+    #[cfg(not(unix))]
+    let same_owner = true;
+    if same_owner && std::fs::rename(&tmp, &target).is_ok() {
         return Ok(());
     }
     let copied = (|| {
