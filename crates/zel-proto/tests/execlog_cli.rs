@@ -474,3 +474,45 @@ fn converter_output_preserves_symlink_and_mode() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn compact_tools_listed_only_in_tool_set_are_still_inputs() {
+    use zel_proto::dynamic::Msg;
+
+    let mut raw = Vec::new();
+    let mut add = |id, kind: &str, payload: Msg| {
+        let mut entry = Msg::new("tools.protos.ExecLogEntry");
+        entry.set_int("id", id).set_msg(kind, payload);
+        zel_proto::delimited::write(&mut raw, &entry.encode_to_vec()).unwrap();
+    };
+    let mut invocation = Msg::new("tools.protos.ExecLogEntry.Invocation");
+    invocation
+        .set_str("hash_function_name", "SHA-256")
+        .set_str("workspace_runfiles_directory", "_main");
+    add(0, "invocation", invocation);
+    let mut file = Msg::new("tools.protos.ExecLogEntry.File");
+    file.set_str("path", "tool");
+    add(1, "file", file);
+    let mut file = Msg::new("tools.protos.ExecLogEntry.File");
+    file.set_str("path", "src");
+    add(2, "file", file);
+    let mut set = Msg::new("tools.protos.ExecLogEntry.InputSet");
+    set.set_int("input_ids", 1);
+    add(3, "input_set", set);
+    let mut set = Msg::new("tools.protos.ExecLogEntry.InputSet");
+    set.set_int("input_ids", 2);
+    add(4, "input_set", set);
+    let mut spawn = Msg::new("tools.protos.ExecLogEntry.Spawn");
+    spawn
+        .set_str("target_label", "//:t")
+        .set_int("input_set_id", 4)
+        .set_int("tool_set_id", 3);
+    add(0, "spawn", spawn);
+    let compressed =
+        ruzstd::encoding::compress_to_vec(&raw[..], ruzstd::encoding::CompressionLevel::Fastest);
+    let records = exec_log::read_compact(&mut Cursor::new(&compressed[..])).unwrap();
+    let inputs = records[0].get_msgs("inputs");
+    let find = |p: &str| inputs.iter().find(|f| f.get_str("path") == p).unwrap();
+    assert!(find("tool").get_bool("is_tool"));
+    assert!(!find("src").get_bool("is_tool"));
+}

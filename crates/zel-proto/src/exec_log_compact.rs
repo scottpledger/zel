@@ -301,7 +301,13 @@ impl Reconstructor {
         let mut tools = HashSet::new();
         for input in self.inputs(spawn.get_i64("tool_set_id"))? {
             for file in &input.files {
-                tools.insert(file.get_str("path"));
+                let path = file.get_str("path");
+                tools.insert(path);
+                // Bazel's tool set is a subset of the input set, but Zel's writer
+                // lists tools only in `tool_set_id`; include them either way.
+                inputs
+                    .entry(path.to_owned())
+                    .or_insert_with(|| file.clone());
             }
         }
         for (path, mut file) in inputs {
