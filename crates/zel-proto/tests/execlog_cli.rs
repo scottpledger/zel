@@ -516,3 +516,35 @@ fn compact_tools_listed_only_in_tool_set_are_still_inputs() {
     assert!(find("tool").get_bool("is_tool"));
     assert!(!find("src").get_bool("is_tool"));
 }
+
+#[cfg(unix)]
+#[test]
+fn converter_follows_dangling_output_symlink() {
+    use std::os::unix::fs::symlink;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".execlog-dangling-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.log");
+    std::fs::write(&input, BAZEL_LOG).unwrap();
+    let target = dir.join("made-later.json");
+    let link = dir.join("link.json");
+    symlink("made-later.json", &link).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zel-execlog-converter"))
+        .args([
+            format!("--input=binary:{}", input.display()),
+            format!("--output=json:{}", link.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(target.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -51,17 +51,38 @@ pub fn read_each<R: Read>(
 /// failed read, parse or conversion leaves any existing output untouched.
 ///
 /// The commit renames the staged file over the destination, first copying the
-/// destination's permissions onto it (ACLs and extended attributes are not carried
+/// destination's permissions onto it (a new output gets a normal umask-default mode; ACLs and extended attributes are not carried
 /// over; a destination owned by another user is written through instead); since the rename targets the resolved path,
 /// symlinks stay in place. If the rename is refused (e.g. the destination is still
 /// open on Windows) the bytes are copied through the destination instead. If that
 /// also fails, the staged file is kept and named in the error so nothing is lost.
+/// Follows output symlinks, including dangling ones, so the link itself is kept and
+/// its (possibly not yet existing) target is what gets written.
+fn resolve_output_path(path: &str) -> std::path::PathBuf {
+    let mut current = std::path::PathBuf::from(path);
+    for _ in 0..40 {
+        match std::fs::symlink_metadata(&current) {
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::read_link(&current) {
+                Ok(link) => {
+                    current = match current.parent() {
+                        Some(parent) => parent.join(link),
+                        None => link,
+                    };
+                }
+                Err(_) => break,
+            },
+            _ => break,
+        }
+    }
+    std::fs::canonicalize(&current).unwrap_or(current)
+}
+
 pub fn write_atomic(
     path: &str,
     body: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
 ) -> Result<(), String> {
     use std::time::{SystemTime, UNIX_EPOCH};
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let target = resolve_output_path(path);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
@@ -73,11 +94,10 @@ pub fn write_atomic(
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-        // Never wider than the final file: reuse an existing destination's mode from
-        // the moment of creation, otherwise a normal new file's 0666 & !umask.
-        let mode = std::fs::metadata(&target).map_or(0o666, |m| m.mode() & 0o7777);
-        options.mode(mode);
+        use std::os::unix::fs::OpenOptionsExt;
+        // Owner-only while the (possibly sensitive) log is being written; the final
+        // mode is applied just before the commit.
+        options.mode(0o600);
     }
     // If creation fails we do not own `tmp`, so return without touching it.
     let file = options
@@ -91,8 +111,23 @@ pub fn write_atomic(
     }
     drop(writer);
 
-    if let Ok(meta) = std::fs::metadata(&target) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    match std::fs::metadata(&target) {
+        Ok(meta) => {
+            let _ = std::fs::set_permissions(&tmp, meta.permissions());
+        }
+        Err(_) => {
+            // New output: take the mode a normally created file would get (umask
+            // applied) by creating the destination first, without needing libc.
+            if let Ok(placeholder) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&target)
+            {
+                if let Ok(meta) = placeholder.metadata() {
+                    let _ = std::fs::set_permissions(&tmp, meta.permissions());
+                }
+            }
+        }
     }
     // A rename would give the output our uid, so when the existing destination belongs
     // to someone else (or its metadata is unreadable) write through it instead. Only
