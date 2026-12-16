@@ -533,7 +533,7 @@ impl ReapiClient {
         let rm = RequestMetadata {
             tool_details: Some(ToolDetails {
                 tool_name: "bazel".into(),
-                tool_version: env!("CARGO_PKG_VERSION").into(),
+                tool_version: zel_util::BAZEL_COMPAT_VERSION.into(),
             }),
             action_id: meta.action_id.clone(),
             tool_invocation_id: self.cfg.tool_invocation_id.clone(),
@@ -884,9 +884,10 @@ impl ReapiClient {
             let r: FindMissingBlobsResponse =
                 self.unary(&self.cache, &format!("{CAS}FindMissingBlobs"), &req, meta)?;
             // Only trust responses naming digests that were actually queried in this chunk.
-            let queried: HashSet<&Digest> = chunk.iter().collect();
+            let mut queried: HashSet<&Digest> = chunk.iter().collect();
             for d in r.missing_blob_digests {
-                if queried.contains(&d) && !missing.contains(&d) {
+                // `remove` also drops duplicate entries in the response.
+                if queried.remove(&d) {
                     missing.push(d);
                 }
             }
@@ -1060,9 +1061,18 @@ impl ReapiClient {
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
                 match self.query_write_status(&resource, &opts) {
-                    Ok(st) if st.complete => return Ok(()),
+                    Ok(st) if st.complete && st.committed_size == d.size_bytes => return Ok(()),
+                    Ok(st) if st.complete => {
+                        return Err(GrpcStatus::new(
+                            code::INTERNAL,
+                            format!(
+                                "ByteStream upload reported complete with committed_size {} but expected {}",
+                                st.committed_size, d.size_bytes
+                            ),
+                        ))
+                    }
                     Ok(st) => resume_from = st.committed_size.clamp(0, d.size_bytes),
-                    Err(e) => {
+                    Err(e) if e.code == code::UNIMPLEMENTED || e.code == code::NOT_FOUND => {
                         if e.code == code::UNIMPLEMENTED {
                             self.query_write_status_disabled
                                 .store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1071,6 +1081,8 @@ impl ReapiClient {
                         uuid = zel_util::uuid_v4();
                         resource = self.write_resource_name_ext(&uuid, d, compress);
                     }
+                    // Transient failure: keep the upload id and let the retry policy decide.
+                    Err(e) => return Err(e),
                 }
             } else if attempt > 1 {
                 uuid = zel_util::uuid_v4();
