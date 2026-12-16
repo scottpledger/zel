@@ -518,7 +518,10 @@ impl BlazeRuntime {
                         let is_dir = std::fs::symlink_metadata(&p)
                             .map(|m| m.is_dir())
                             .unwrap_or(false);
-                        let res = if is_dir {
+                        // Symlinks / junctions (e.g. `install`) are removed, never traversed.
+                        let res = if zel_vfs::is_junction_or_symlink(&p) {
+                            std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p))
+                        } else if is_dir {
                             std::fs::remove_dir_all(&p)
                         } else {
                             std::fs::remove_file(&p)
