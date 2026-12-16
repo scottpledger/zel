@@ -2242,3 +2242,30 @@ fn show_repo_proto_uses_rule_schema_for_defaults_empties_and_label_types() {
         "{json}"
     );
 }
+
+#[test]
+fn show_repo_proto_schema_label_list_dict_with_empty_lists() {
+    use super::RepoRuleAttr;
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![(
+                "d".into(),
+                AttrVal::Dict(vec![("k".into(), AttrVal::List(vec![]))]),
+            )],
+        ),
+    };
+    let schema = vec![RepoRuleAttr {
+        name: "d".into(),
+        kind: "label_list_dict".into(),
+        default: None,
+    }];
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
+        Some(schema.clone())
+    });
+    assert!(json.contains("LABEL_LIST_DICT"), "{json}");
+    assert!(!json.contains("STRING_LIST_DICT"), "{json}");
+}

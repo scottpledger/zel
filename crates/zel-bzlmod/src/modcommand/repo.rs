@@ -321,6 +321,20 @@ fn build_attr(
         None => {
             attr_pb.set_enum("type", disc?);
         }
+        Some(AttrVal::Dict(d)) if kind == Some("label_list_dict") => {
+            // The declared kind decides the field even when every list is empty.
+            attr_pb.set_enum("type", "LABEL_LIST_DICT");
+            for (dk, dv) in &d {
+                let mut entry = zel_proto::dynamic::Msg::new("blaze_query.LabelListDictEntry");
+                entry.set_str("key", dk);
+                if let AttrVal::List(items) = dv {
+                    for item in items {
+                        entry.set_str("value", item.as_str().unwrap_or(""));
+                    }
+                }
+                attr_pb.set_msg("label_list_dict_value", entry);
+            }
+        }
         Some(v) => {
             if !fill_attr(&mut attr_pb, &v) {
                 return None;
