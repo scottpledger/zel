@@ -613,8 +613,20 @@ pub fn run_mod(
     repo_provider: &dyn RepoSpecProvider,
     ext_info: &dyn ExtensionInfoProvider,
 ) -> Result<String, ModError> {
-    run_mod_inner(resolution, subcommand, args, opts, repo_provider, ext_info)
-        .map_err(ModError::finalize)
+    let out = run_mod_inner(resolution, subcommand, args, opts, repo_provider, ext_info)
+        .map_err(ModError::finalize)?;
+    if opts.charset == Charset::Ascii && !out.starts_with(crate::session::RAW_BYTES_MARK) {
+        return Ok(ascii_encode(&out));
+    }
+    Ok(out)
+}
+
+/// Encodes `s` as US-ASCII like Java's `OutputStreamWriter`: every unmappable
+/// character (one per code point) becomes `?`.
+fn ascii_encode(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect()
 }
 
 /// The checks `ModCommand` does before it evaluates anything: option values, subcommand, `validateArgs`.

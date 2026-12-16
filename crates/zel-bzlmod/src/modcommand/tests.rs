@@ -2132,3 +2132,64 @@ fn show_repo_proto_serializes_i32_ints_and_int_lists_without_truncating_bigint()
     assert!(!json.contains("\"too_wide_i64\""), "{json}");
     assert!(!json.contains("\"too_wide_big\""), "{json}");
 }
+
+#[test]
+fn ascii_encode_replaces_non_ascii_per_code_point() {
+    assert_eq!(super::ascii_encode("a\u{e4}\u{1f331}b"), "a??b");
+}
+
+#[test]
+fn extension_ids_sort_by_whole_package_string() {
+    use crate::resolve::ExtensionId;
+    let id = |p: &str| ExtensionId {
+        bzl_file: format!("@@m+//{p}:e.bzl"),
+        name: "x".into(),
+        isolation_key: None,
+    };
+    let sorted = super::inspector::sorted_unique_ext_ids(vec![id("foo/bar"), id("foo-bar")]);
+    // '-' (0x2d) sorts before '/' (0x2f) as a whole string.
+    assert_eq!(sorted, vec![id("foo-bar"), id("foo/bar")]);
+}
+
+#[test]
+fn show_repo_proto_label_list_dict_uses_label_discriminator() {
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![(
+                "d".into(),
+                AttrVal::Dict(vec![(
+                    "k".into(),
+                    AttrVal::List(vec![AttrVal::Label("@@//a:b".into())]),
+                )]),
+            )],
+        ),
+    };
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    assert!(json.contains("LABEL_LIST_DICT"), "{json}");
+    assert!(
+        json.contains("labelListDictValue") || json.contains("label_list_dict_value"),
+        "{json}"
+    );
+}
+
+#[test]
+fn show_repo_proto_label_valued_dict_keeps_label_type() {
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![(
+                "d".into(),
+                AttrVal::Dict(vec![("k".into(), AttrVal::Label("@@//a:b".into()))]),
+            )],
+        ),
+    };
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    assert!(json.contains("LABEL_DICT_UNARY"), "{json}");
+}
