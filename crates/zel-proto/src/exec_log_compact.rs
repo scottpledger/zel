@@ -109,19 +109,24 @@ impl Reconstructor {
     }
 
     fn runfiles_path(&self, exec: &str) -> Result<(bool, String), String> {
+        const ROOTS: [&str; 4] = ["bin", "genfiles", "testlogs", "coverage-metadata"];
         let mut path = exec;
         if let Some(rest) = path
             .strip_prefix("bazel-out/")
             .or_else(|| path.strip_prefix("blaze-out/"))
         {
-            path = rest
-                .splitn(3, '/')
-                .nth(2)
-                .ok_or("invalid generated runfiles path")?;
-            if self.sibling {
-                if let Some(external) = path.strip_prefix("external/") {
-                    return Ok((false, external.to_owned()));
-                }
+            let parts: Vec<&str> = rest.splitn(4, '/').collect();
+            if parts.len() >= 3 && ROOTS.contains(&parts[1]) {
+                // <config>/<root>/<path>
+                path = rest
+                    .splitn(3, '/')
+                    .nth(2)
+                    .ok_or("invalid generated runfiles path")?;
+            } else if self.sibling && parts.len() == 4 && ROOTS.contains(&parts[2]) {
+                // Sibling layout: <repo>/<config>/<root>/<path>
+                return Ok((false, format!("{}/{}", parts[0], parts[3])));
+            } else {
+                return Err("invalid generated runfiles path".into());
             }
         }
         if self.sibling {
@@ -131,6 +136,8 @@ impl Reconstructor {
                     .ok_or("invalid external runfiles path")?;
                 return Ok((false, format!("{repo}/{relative}")));
             }
+        } else if let Some(external) = path.strip_prefix("external/") {
+            return Ok((false, external.to_owned()));
         }
         Ok((true, format!("{}/{path}", self.workspace)))
     }
@@ -476,9 +483,9 @@ mod tests {
         );
         assert_eq!(
             sibling
-                .runfiles_path("bazel-out/k8-fastbuild/bin/external/repo+/generated.txt")
+                .runfiles_path("bazel-out/repo+/k8-fastbuild/bin/pkg/generated.txt")
                 .unwrap(),
-            (false, "repo+/generated.txt".into())
+            (false, "repo+/pkg/generated.txt".into())
         );
         assert_eq!(
             sibling.runfiles_path("../repo+/source.txt").unwrap(),
@@ -493,11 +500,11 @@ mod tests {
             legacy
                 .runfiles_path("bazel-out/k8-fastbuild/bin/external/repo+/generated.txt")
                 .unwrap(),
-            (true, "workspace/external/repo+/generated.txt".into())
+            (false, "repo+/generated.txt".into())
         );
         assert_eq!(
             legacy.runfiles_path("external/repo+/source.txt").unwrap(),
-            (true, "workspace/external/repo+/source.txt".into())
+            (false, "repo+/source.txt".into())
         );
     }
 }

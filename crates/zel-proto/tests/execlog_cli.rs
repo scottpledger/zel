@@ -294,7 +294,7 @@ fn compact_runfiles_reconstructs_collisions_empty_files_and_sibling_paths() {
         "file",
         file(
             "generated",
-            "bazel-out/k8-fastbuild/bin/external/repo+/generated.txt",
+            "bazel-out/repo+/k8-fastbuild/bin/generated.txt",
         ),
     );
 
@@ -377,4 +377,39 @@ fn compact_runfiles_reconstructs_collisions_empty_files_and_sibling_paths() {
     assert!(files.contains_key("bazel-out/k8-fastbuild/bin/app.runfiles/_repo_mapping"));
     assert!(files.contains_key("bazel-out/k8-fastbuild/bin/empty.runfiles/_main/empty.txt"));
     assert!(!files.contains_key("bazel-out/k8-fastbuild/bin/empty.runfiles/_main/.runfile"));
+}
+
+#[test]
+fn parser_reads_binary_log_whose_first_byte_is_an_open_brace() {
+    use zel_proto::dynamic::Msg;
+    let mut spawn = Msg::new("tools.protos.SpawnExec");
+    // A 121-byte argument makes the delimited payload 123 bytes (0x7b == '{').
+    spawn.set_str("target_label", "//:brace");
+    spawn.set_str("mnemonic", "m");
+    let mut records = Vec::new();
+    for pad in 0..200 {
+        let mut s = spawn.clone();
+        s.set_str("runner", "x".repeat(pad));
+        let mut bytes = Vec::new();
+        exec_log::write_binary(&mut bytes, std::slice::from_ref(&s)).unwrap();
+        if bytes[0] == b'{' {
+            records.push((s, bytes));
+            break;
+        }
+    }
+    let (_, bytes) = records.pop().expect("found a payload starting with 0x7b");
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".execlog-brace-{}", std::process::id()));
+    std::fs::write(&path, &bytes).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zel-execlog-parser"))
+        .arg(format!("--log_path={}", path.display()))
+        .output()
+        .unwrap();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("//:brace"));
 }
