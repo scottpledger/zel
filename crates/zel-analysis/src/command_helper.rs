@@ -21,7 +21,8 @@ pub fn needs_script(command: &str, exec_is_windows: bool) -> bool {
     } else {
         max_command_length_for_os("linux")
     };
-    command.chars().count() > max
+    // Java `String.length()` counts UTF-16 code units, which is what Bazel compares.
+    command.encode_utf16().count() > max
 }
 
 /// `CommandHelper` shell selection: `requires-darwin` forces `/bin/bash` (the command runs on a
@@ -66,6 +67,8 @@ mod tests {
         let cmd = "x".repeat(9_000);
         assert!(needs_script(&cmd, true));
         assert!(!needs_script(&cmd, false));
+        // 40,000 emoji are 40,000 scalars but 80,000 UTF-16 units.
+        assert!(needs_script(&"\u{1F600}".repeat(40_000), false));
     }
 
     #[test]
