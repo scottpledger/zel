@@ -316,7 +316,7 @@ mod tests {
             &dir,
             "bash",
             &format!(
-                "binary_type=Bash\nworkspace_name=zel_launcher_test\nbash_bin_path={}\nbash_file_rlocationpath=echo_args.sh\n",
+                "binary_type=Bash\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\nbash_bin_path={}\nbash_file_rlocationpath=echo_args.sh\n",
                 bash.display()
             ),
         );
@@ -345,7 +345,7 @@ mod tests {
             &dir,
             "python",
             &format!(
-                "binary_type=Python\nworkspace_name=zel_launcher_test\npython_bin_path={}\npython_file_short_path=echo_args.py\n",
+                "binary_type=Python\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\npython_bin_path={}\npython_file_short_path=echo_args.py\n",
                 python.display()
             ),
         );
@@ -389,7 +389,7 @@ mod tests {
             &dir,
             "java",
             &format!(
-                "binary_type=Java\nworkspace_name=zel_launcher_test\njava_bin_path={}\nclasspath={}\njava_start_class=EchoArgs\n",
+                "binary_type=Java\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\njava_bin_path={}\nclasspath={}\njava_start_class=EchoArgs\n",
                 java.display(),
                 java_classes.display()
             ),
