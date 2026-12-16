@@ -618,7 +618,15 @@ pub fn system_cpu_ticks() -> Option<(u64, u64)> {
     {
         parse_proc_stat_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_cpu_ticks()
+    }
+    #[cfg(windows)]
+    {
+        windows_cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -630,7 +638,21 @@ pub fn system_memory_used_bytes() -> Option<u64> {
     {
         parse_meminfo_used(&std::fs::read_to_string("/proc/meminfo").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let total = sysctl_u64("hw.memsize")?;
+        let page = sysctl_u64("hw.pagesize").unwrap_or(4096);
+        let free = sysctl_u64("vm.page_free_count")?;
+        let spec = sysctl_u64("vm.page_speculative_count").unwrap_or(0);
+        let purgeable = sysctl_u64("vm.page_purgeable_count").unwrap_or(0);
+        let available = free.saturating_add(spec).saturating_add(purgeable);
+        Some(total.saturating_sub(available.saturating_mul(page)))
+    }
+    #[cfg(windows)]
+    {
+        windows_memory_used_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -642,7 +664,19 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
     {
         parse_net_dev(&std::fs::read_to_string("/proc/net/dev").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("netstat")
+            .arg("-ib")
+            .output()
+            .ok()?;
+        parse_netstat_ib(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(windows)]
+    {
+        windows_network_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     {
         None
     }
@@ -654,7 +688,20 @@ pub fn process_resident_bytes(pid: u32) -> Option<u64> {
     {
         parse_vmrss(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // Bazel's `PsInfoCollector` reads worker memory from `ps` on non-Linux Unix.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        parse_ps_rss(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(windows)]
+    {
+        windows_process_resident_bytes(pid)
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = pid;
         None
@@ -667,15 +714,28 @@ pub fn worker_resident_bytes() -> Option<u64> {
     if pids.is_empty() {
         return Some(0);
     }
-    let (total, count) =
-        pids.into_iter().fold(
-            (0u64, 0usize),
-            |(sum, count), pid| match process_resident_bytes(pid) {
-                Some(bytes) => (sum.saturating_add(bytes), count + 1),
-                None => (sum, count),
-            },
-        );
-    (count > 0).then_some(total)
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // One `ps` invocation covers every worker, so overhead does not grow with their count.
+        let list: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &list.join(",")])
+            .output()
+            .ok()?;
+        return parse_ps_rss_sum(&String::from_utf8_lossy(&out.stdout));
+    }
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    {
+        let (total, count) =
+            pids.into_iter().fold(
+                (0u64, 0usize),
+                |(sum, count), pid| match process_resident_bytes(pid) {
+                    Some(bytes) => (sum.saturating_add(bytes), count + 1),
+                    None => (sum, count),
+                },
+            );
+        (count > 0).then_some(total)
+    }
 }
 
 /// CPU, memory and I/O `some avg10` pressure values on Linux.
@@ -1025,6 +1085,253 @@ pub fn spawn_without_inherited_stdio(
     cmd.spawn()
 }
 
+#[cfg(target_os = "macos")]
+fn macos_cpu_ticks() -> Option<(u64, u64)> {
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    // Ticks are ordered user, system, idle, nice.
+    let mut ticks = [0i32; 4];
+    let mut count = 4u32;
+    // `mach_host_self` hands out a new send right on every call; take it once.
+    static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    let rc = unsafe { host_statistics(host, HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut count) };
+    if rc != 0 {
+        return None;
+    }
+    let t: Vec<u64> = ticks.iter().map(|v| *v as u32 as u64).collect();
+    Some((t.iter().sum(), t[2]))
+}
+
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    #[repr(C)]
+    pub struct MemoryStatusEx {
+        pub length: u32,
+        pub memory_load: u32,
+        pub total_phys: u64,
+        pub avail_phys: u64,
+        pub total_page_file: u64,
+        pub avail_page_file: u64,
+        pub total_virtual: u64,
+        pub avail_virtual: u64,
+        pub avail_extended_virtual: u64,
+    }
+    #[repr(C)]
+    pub struct ProcessMemoryCounters {
+        pub cb: u32,
+        pub page_fault_count: u32,
+        pub peak_working_set_size: usize,
+        pub working_set_size: usize,
+        pub quota_peak_paged_pool_usage: usize,
+        pub quota_paged_pool_usage: usize,
+        pub quota_peak_non_paged_pool_usage: usize,
+        pub quota_non_paged_pool_usage: usize,
+        pub pagefile_usage: usize,
+        pub peak_pagefile_usage: usize,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        pub fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+        pub fn GlobalMemoryStatusEx(status: *mut MemoryStatusEx) -> i32;
+        pub fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
+        pub fn CloseHandle(handle: *mut c_void) -> i32;
+        pub fn K32GetProcessMemoryInfo(
+            process: *mut c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        pub fn GetIfTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+    }
+}
+
+/// Cumulative host CPU ticks (100ns units) as `(total, idle)`.
+#[cfg(windows)]
+fn windows_cpu_ticks() -> Option<(u64, u64)> {
+    let (mut idle, mut kernel, mut user) = (0u64, 0u64, 0u64);
+    if unsafe { win::GetSystemTimes(&mut idle, &mut kernel, &mut user) } == 0 {
+        return None;
+    }
+    // Kernel time already includes idle time.
+    Some((kernel.saturating_add(user), idle))
+}
+
+#[cfg(windows)]
+fn windows_memory_used_bytes() -> Option<u64> {
+    let mut status: win::MemoryStatusEx = unsafe { std::mem::zeroed() };
+    status.length = std::mem::size_of::<win::MemoryStatusEx>() as u32;
+    if unsafe { win::GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some(status.total_phys.saturating_sub(status.avail_phys))
+}
+
+#[cfg(windows)]
+fn windows_process_resident_bytes(pid: u32) -> Option<u64> {
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    let handle = unsafe { win::OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut counters: win::ProcessMemoryCounters = unsafe { std::mem::zeroed() };
+    counters.cb = std::mem::size_of::<win::ProcessMemoryCounters>() as u32;
+    let ok = unsafe { win::K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) } != 0;
+    unsafe { win::CloseHandle(handle) };
+    ok.then_some(counters.working_set_size as u64)
+}
+
+#[cfg(windows)]
+fn windows_network_bytes() -> Option<(u64, u64)> {
+    static TOTALS: std::sync::Mutex<Option<IfTotals>> = std::sync::Mutex::new(None);
+    let mut size = 0u32;
+    // The first call reports the required size (ERROR_INSUFFICIENT_BUFFER).
+    unsafe { win::GetIfTable(std::ptr::null_mut(), &mut size, 0) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    if unsafe { win::GetIfTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
+        return None;
+    }
+    let rows = parse_if_table(&buf)?;
+    let mut guard = TOTALS.lock().ok()?;
+    Some(guard.get_or_insert_with(IfTotals::default).add(&rows))
+}
+
+/// Growth of a 32-bit octet counter between two samples. A decrease is a rollover only when the
+/// previous value was near `u32::MAX` and the wrapped growth is plausible for one sampling
+/// interval (under 1 GiB); any other decrease is an adapter reset and adds nothing.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn counter_delta(last: u32, now: u32) -> u64 {
+    if now >= last {
+        return (now - last) as u64;
+    }
+    let wrapped = now.wrapping_sub(last);
+    if last > u32::MAX / 4 * 3 && wrapped < (1 << 30) {
+        wrapped as u64
+    } else {
+        0
+    }
+}
+
+/// Per-interface 64-bit running totals built from the 32-bit `MIB_IFROW` octet counters.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+#[derive(Default)]
+struct IfTotals {
+    last: std::collections::HashMap<u32, (u32, u32)>,
+    rx: u64,
+    tx: u64,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl IfTotals {
+    /// Adds each interface's growth since the previous call and returns the cumulative
+    /// `(rx, tx)`. Deltas are per interface so one adapter's counter never masks another's. A
+    /// counter that went backwards is either a 32-bit rollover or an adapter reset (see
+    /// `counter_delta`). Interfaces missing from the table are forgotten, so a reused interface index
+    /// is never differenced against another adapter's old counters.
+    fn add(&mut self, rows: &[(u32, u32, u32)]) -> (u64, u64) {
+        let mut seen = std::collections::HashMap::with_capacity(rows.len());
+        for &(index, rx, tx) in rows {
+            if let Some(&(last_rx, last_tx)) = self.last.get(&index) {
+                self.rx += counter_delta(last_rx, rx);
+                self.tx += counter_delta(last_tx, tx);
+            }
+            seen.insert(index, (rx, tx));
+        }
+        self.last = seen;
+        (self.rx, self.tx)
+    }
+}
+
+/// Parses a `MIB_IFTABLE` into `(interface index, in octets, out octets)` rows, skipping
+/// software loopback interfaces. Row layout (`MIB_IFROW`, 860 bytes): index at 512, type at
+/// 516, `dwInOctets` at 552, `dwOutOctets` at 576. The counters are 32-bit and wrap.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_if_table(buf: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
+    const ROW: usize = 860;
+    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
+    let u32_at = |off: usize| -> Option<u32> {
+        Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    };
+    let count = u32_at(0)? as usize;
+    let mut rows = Vec::new();
+    for i in 0..count {
+        let base = 4 + i * ROW;
+        let (Some(index), Some(kind), Some(rx), Some(tx)) = (
+            u32_at(base + 512),
+            u32_at(base + 516),
+            u32_at(base + 552),
+            u32_at(base + 576),
+        ) else {
+            break;
+        };
+        if kind != IF_TYPE_SOFTWARE_LOOPBACK {
+            rows.push((index, rx, tx));
+        }
+    }
+    (!rows.is_empty()).then_some(rows)
+}
+
+/// Parses `ps -o rss=` output (kibibytes) into bytes.
+#[cfg_attr(not(any(all(unix, not(target_os = "linux")), test)), allow(dead_code))]
+fn parse_ps_rss(text: &str) -> Option<u64> {
+    let kb: u64 = text.split_whitespace().next()?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// Sums the kibibyte values of `ps -o rss=` output with one line per process, as bytes.
+#[cfg_attr(not(any(all(unix, not(target_os = "linux")), test)), allow(dead_code))]
+fn parse_ps_rss_sum(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for line in text.lines() {
+        if let Ok(kb) = line.trim().parse::<u64>() {
+            total = total.saturating_add(kb.saturating_mul(1024));
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
+/// Sums `Ibytes`/`Obytes` over the `<Link#N>` row of every non-loopback interface in
+/// `netstat -ib` output. Columns are indexed from the end because `Address` can be empty.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_netstat_ib(text: &str) -> Option<(u64, u64)> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next()?.split_whitespace().collect();
+    let ib_from_end = header.len() - header.iter().position(|h| *h == "Ibytes")?;
+    let ob_from_end = header.len() - header.iter().position(|h| *h == "Obytes")?;
+    let (mut rx, mut tx, mut found) = (0u64, 0u64, false);
+    for line in lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(name) = cols.first() else { continue };
+        if name.starts_with("lo") || !cols.iter().any(|c| c.starts_with("<Link#")) {
+            continue;
+        }
+        let n = cols.len();
+        if n < ib_from_end.max(ob_from_end) {
+            continue;
+        }
+        if let (Ok(r), Ok(t)) = (
+            cols[n - ib_from_end].parse::<u64>(),
+            cols[n - ob_from_end].parse::<u64>(),
+        ) {
+            rx = rx.saturating_add(r);
+            tx = tx.saturating_add(t);
+            found = true;
+        }
+    }
+    found.then_some((rx, tx))
+}
+
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().find(|line| line.starts_with("cpu "))?;
@@ -1153,6 +1460,66 @@ mod proc_parser_tests {
         assert_eq!(a, 2048 * 1024);
         assert_eq!(a + b, 2049 * 1024);
         assert_eq!(parse_vmrss("Name: x\n"), None);
+    }
+
+    #[test]
+    fn parses_windows_if_table_excluding_loopback() {
+        let mut buf = vec![0u8; 4 + 3 * 860];
+        buf[..4].copy_from_slice(&3u32.to_le_bytes());
+        for (i, (kind, rx, tx)) in [(24u32, 999u32, 999u32), (6, 100, 200), (71, 5, 7)]
+            .into_iter()
+            .enumerate()
+        {
+            let base = 4 + i * 860;
+            buf[base + 512..base + 516].copy_from_slice(&(i as u32 + 1).to_le_bytes());
+            buf[base + 516..base + 520].copy_from_slice(&kind.to_le_bytes());
+            buf[base + 552..base + 556].copy_from_slice(&rx.to_le_bytes());
+            buf[base + 576..base + 580].copy_from_slice(&tx.to_le_bytes());
+        }
+        assert_eq!(parse_if_table(&buf), Some(vec![(2, 100, 200), (3, 5, 7)]));
+        assert_eq!(parse_if_table(&buf[..4 + 100]), None);
+        assert_eq!(parse_if_table(&[]), None);
+    }
+
+    #[test]
+    fn counter_delta_distinguishes_rollover_from_reset() {
+        assert_eq!(counter_delta(100, 160), 60);
+        // Crossing 2^32: 4,284,967,296 -> 15,000,000 transferred 25,000,000 bytes.
+        assert_eq!(counter_delta(4_284_967_296, 15_000_000), 25_000_000);
+        // Reset from a mid-range value, or to zero from a large one, adds nothing.
+        assert_eq!(counter_delta(1_000_000, 10), 0);
+        assert_eq!(counter_delta(2_000_000_000, 5), 0);
+    }
+
+    #[test]
+    fn if_totals_are_per_interface_and_ignore_resets_and_reused_indexes() {
+        let mut t = IfTotals::default();
+        assert_eq!(t.add(&[(1, 100, 0), (2, 50, 50)]), (0, 0));
+        // Interface 1 reset (counter went backwards); interface 2 advanced normally.
+        assert_eq!(t.add(&[(1, 10, 5), (2, 60, 70)]), (10, 25));
+        // Interface 2 disappears and index 2 comes back as a different adapter.
+        assert_eq!(t.add(&[(1, 20, 5)]), (20, 25));
+        assert_eq!(t.add(&[(1, 20, 5), (2, 9_000, 9_000)]), (20, 25));
+    }
+
+    #[test]
+    fn parses_ps_rss_kib() {
+        assert_eq!(parse_ps_rss("  2048\n"), Some(2048 * 1024));
+        assert_eq!(parse_ps_rss(""), None);
+        assert_eq!(parse_ps_rss_sum("  10\n 5\n"), Some(15 * 1024));
+        assert_eq!(parse_ps_rss_sum("\n"), None);
+    }
+
+    #[test]
+    fn parses_netstat_ib_excluding_loopback() {
+        let text = "Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n\
+lo0        16384 <Link#1>                          10     0        999       10     0        999     0\n\
+lo0        16384 127           127.0.0.1           10     -        999       10     -        999     -\n\
+en0        1500  <Link#6>    aa:bb:cc:dd:ee:ff     50     0        100       40     0        200     0\n\
+en0        1500  192.168.1     192.168.1.5         50     -        100       40     -        200     -\n\
+utun0      1380  <Link#9>                           5     0          7        6     0          9     0\n";
+        assert_eq!(parse_netstat_ib(text), Some((107, 209)));
+        assert_eq!(parse_netstat_ib("Name Ibytes Obytes\n"), None);
     }
 
     #[test]

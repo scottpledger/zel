@@ -63,6 +63,7 @@ struct ResourceSample {
     system_memory_mb: Option<f64>,
     network_bytes: Option<(u64, u64)>,
     worker_memory_mb: Option<f64>,
+    estimated_usage: Option<(f64, f64)>,
     pressure: Option<[f64; 5]>,
     skyframe_counts: Option<[(usize, usize); 7]>,
 }
@@ -117,6 +118,7 @@ struct ResourceSamplingOptions {
     load_average: bool,
     network: bool,
     workers: bool,
+    resource_estimation: bool,
     pressure: bool,
     skyframe_counts: bool,
 }
@@ -160,6 +162,9 @@ impl ResourceSample {
                 .flatten()
                 .map(|bytes| bytes as f64 / (1024.0 * 1024.0)),
             pressure,
+            estimated_usage: options
+                .resource_estimation
+                .then(zel_exec::resources::estimated_usage),
             skyframe_counts: if options.skyframe_counts {
                 skyframe.map(|executor| {
                     let names: Vec<_> = SKYFRAME_METRICS.iter().map(|m| m.0).collect();
@@ -780,6 +785,7 @@ impl BuildObserver {
             load_average: parse_bool("experimental_collect_load_average_in_profiler", true),
             network: parse_bool("experimental_collect_system_network_usage", true),
             workers: parse_bool("experimental_collect_worker_data_in_profiler", true),
+            resource_estimation: parse_bool("experimental_collect_resource_estimation", false),
             pressure: parse_bool("experimental_collect_pressure_stall_indicators", false),
             skyframe_counts: parse_bool("experimental_collect_skyframe_counts_in_profiler", false),
         };
@@ -1541,6 +1547,8 @@ impl BuildObserver {
             let mut network_up = profiler::TimeSeries::new(0, bucket);
             let mut load = profiler::TimeSeries::new(0, bucket);
             let mut workers = profiler::TimeSeries::new(0, bucket);
+            let mut estimated_cpu = profiler::TimeSeries::new(0, bucket);
+            let mut estimated_memory = profiler::TimeSeries::new(0, bucket);
             let mut pressure_cpu = profiler::TimeSeries::new(0, bucket);
             let mut pressure_memory = profiler::TimeSeries::new(0, bucket);
             let mut pressure_io = profiler::TimeSeries::new(0, bucket);
@@ -1609,6 +1617,10 @@ impl BuildObserver {
                 }
                 if let Some(value) = end.worker_memory_mb {
                     workers.add_range(start.rel_ns, end.rel_ns, value);
+                }
+                if let Some((cpu, memory_mb)) = end.estimated_usage {
+                    estimated_cpu.add_range(start.rel_ns, end.rel_ns, cpu);
+                    estimated_memory.add_range(start.rel_ns, end.rel_ns, memory_mb);
                 }
                 if let Some(values) = end.pressure {
                     pressure_cpu.add_range(start.rel_ns, end.rel_ns, values[0]);
@@ -1680,6 +1692,20 @@ impl BuildObserver {
                     "workers memory",
                     Some("rail_animation"),
                     workers,
+                );
+            }
+            if self.resource_options.resource_estimation {
+                add(
+                    "CPU usage estimation",
+                    "cpu estimation",
+                    Some("cq_build_running"),
+                    estimated_cpu,
+                );
+                add(
+                    "Memory usage estimation",
+                    "memory estimation",
+                    Some("cq_build_passed"),
+                    estimated_memory,
                 );
             }
             if self.resource_options.pressure {
@@ -2546,6 +2572,37 @@ mod tests {
         // Profile: gzip, analyzable.
         let prof = std::fs::read(root.join("prof.gz")).unwrap();
         assert_eq!(&prof[..2], &[0x1f, 0x8b]);
+        // Counter lanes use Bazel's series names and Catapult colors; flag-gated lanes that are
+        // off by default (pressure stall, Skyframe counts) are absent.
+        let trace = String::from_utf8(zel_util::deflate::gunzip(&prof).unwrap()).unwrap();
+        for (lane, series, cname) in [
+            ("CPU usage (Bazel)", "cpu", "good"),
+            ("Memory usage (Bazel)", "memory", "olive"),
+            ("System load average", "load", "generic_work"),
+            (
+                "Total worker memory usage",
+                "workers memory",
+                "rail_animation",
+            ),
+        ] {
+            let event = trace
+                .lines()
+                .find(|e| e.contains(&format!("\"name\":\"{lane}\"")))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing counter lane {lane}: {}",
+                        &trace[..trace.len().min(3000)]
+                    )
+                });
+            assert!(
+                event.contains(&format!("\"cname\":\"{cname}\""))
+                    // Zero-valued buckets before the first non-zero sample have empty `args`.
+                    && (series != "memory" || event.contains(&format!("\"{series}\":"))),
+                "{lane}: {event}"
+            );
+        }
+        assert!(!trace.contains("pressure stall level"), "{trace}");
+        assert!(!trace.contains("SkyFunction ("), "{trace}");
         let (code, err, _) = run(&rt, &["analyze-profile", &r("prof.gz")]);
         assert_eq!(code, 2);
         assert!(err.contains("Command 'analyze-profile' not found"), "{err}");
