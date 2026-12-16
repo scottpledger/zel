@@ -83,6 +83,22 @@ pub fn write_atomic(
 ) -> Result<(), String> {
     use std::time::{SystemTime, UNIX_EPOCH};
     let target = resolve_output_path(path);
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!("{path}: too many levels of symbolic links"));
+    }
+    // FIFOs, devices and other special files cannot be replaced by a staged regular
+    // file; write straight through them.
+    if std::fs::metadata(&target).is_ok_and(|m| !m.is_file()) {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&target)
+            .map_err(|e| format!("{}: {e}", target.display()))?;
+        let mut writer = std::io::BufWriter::new(file);
+        body(&mut writer)?;
+        return writer
+            .flush()
+            .map_err(|e| format!("{}: {e}", target.display()));
+    }
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());

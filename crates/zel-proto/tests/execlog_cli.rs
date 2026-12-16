@@ -548,3 +548,29 @@ fn converter_follows_dangling_output_symlink() {
     assert!(target.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn converter_rejects_cyclic_output_symlink_and_leaves_it_alone() {
+    use std::os::unix::fs::symlink;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".execlog-cycle-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.log");
+    std::fs::write(&input, BAZEL_LOG).unwrap();
+    let link = dir.join("out");
+    symlink("out", &link).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zel-execlog-converter"))
+        .args([
+            format!("--input=binary:{}", input.display()),
+            format!("--output=json:{}", link.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(!result.status.success());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    let _ = std::fs::remove_dir_all(&dir);
+}
