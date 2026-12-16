@@ -93,6 +93,27 @@ pub fn lease_managed(output_base: &Path) -> bool {
         .is_ok_and(|m| m.contains(output_base))
 }
 
+/// Leases every repo contents cache that `external_dir`'s repository symlinks still point into
+/// (a cache switched away from by `--repo_contents_cache` keeps backing reused repositories).
+pub fn acquire_leases_for_linked_caches(output_base: &Path, external_dir: &Path) {
+    let Ok(rd) = fs::read_dir(external_dir) else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for e in rd.flatten() {
+        let Ok(target) = fs::read_link(e.path()) else {
+            continue;
+        };
+        // `<cache>/<predeclared hash>/<repo dir>`
+        let Some(cache) = target.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if cache.join(LOCK_PATH).is_file() && seen.insert(cache.to_path_buf()) {
+            let _ = acquire_gc_lease(output_base, cache);
+        }
+    }
+}
+
 /// Releases every cache lease of `output_base` (end of its command).
 pub fn release_gc_lease(output_base: &Path) {
     if let Ok(mut m) = gc_leases().lock() {

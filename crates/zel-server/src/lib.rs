@@ -587,6 +587,11 @@ impl BlazeRuntime {
             if let Some(prev) = zel_bzlmod::repo_contents_cache::idle_gc_config(ob) {
                 let _ = zel_bzlmod::repo_contents_cache::acquire_gc_lease(ob, &prev.cache_path);
             }
+            // ... and every cache the existing `external/*` links still point into.
+            zel_bzlmod::repo_contents_cache::acquire_leases_for_linked_caches(
+                ob,
+                &ob.join("external"),
+            );
             zel_bzlmod::repo_contents_cache::register_idle_gc(ob, None);
         }
         // The shared cache lease taken by this command's registration ends with the command.

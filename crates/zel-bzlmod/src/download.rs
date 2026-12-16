@@ -1085,6 +1085,11 @@ pub(crate) fn resume_partial(
             tot.trim().parse().ok(),
         ))
     };
+    // A continuation that names a different strong validator is another entity version.
+    let same_entity = |h: &[(String, String)]| match (&etag, header(h, "etag")) {
+        (Some(e), Some(n)) => *e == n,
+        _ => true,
+    };
     let mut finished_cleanly = false;
     let mut last_err = err;
     // Only failed continuations are charged, and they come out of the budget the outer retry
@@ -1118,7 +1123,8 @@ pub(crate) fn resume_partial(
                 if let Some((start, end, tot)) = parse_range(&r) {
                     // A complete continuation covers exactly its advertised span, and its
                     // total must agree with what is already known.
-                    let consistent = start == body.len()
+                    let consistent = same_entity(&r.headers)
+                        && start == body.len()
                         && end
                             .checked_add(1)
                             .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
@@ -1150,17 +1156,18 @@ pub(crate) fn resume_partial(
             Err(mut e) => {
                 if let Some(p) = e.partial.take() {
                     // A truncated continuation must still lie within its advertised span.
-                    let valid = parse_range(&p).is_some_and(|(start, end, tot)| {
-                        start == body.len()
-                            && end.checked_add(1).is_some_and(|e| {
-                                start.checked_add(p.body.len()).is_some_and(|got| got <= e)
-                            })
-                            && tot.is_none_or(|t| total.is_none_or(|k| k == t))
-                            && tot
-                                .or(total)
-                                .is_none_or(|t| t >= (end as u64).saturating_add(1))
-                            && (tot.is_some() || total.is_some() || checksum.is_some())
-                    });
+                    let valid = same_entity(&p.headers)
+                        && parse_range(&p).is_some_and(|(start, end, tot)| {
+                            start == body.len()
+                                && end.checked_add(1).is_some_and(|e| {
+                                    start.checked_add(p.body.len()).is_some_and(|got| got <= e)
+                                })
+                                && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                                && tot
+                                    .or(total)
+                                    .is_none_or(|t| t >= (end as u64).saturating_add(1))
+                                && (tot.is_some() || total.is_some() || checksum.is_some())
+                        });
                     if valid {
                         if total.is_none() {
                             total = parse_range(&p).and_then(|(_, _, t)| t);
