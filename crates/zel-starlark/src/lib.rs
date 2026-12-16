@@ -5715,9 +5715,7 @@ fn construct_native_provider(
         | "ConstraintSettingInfo"
         | "ConstraintValueInfo"
         | "AnalysisFailureInfo"
-        | "InstrumentedFilesInfo" => Err(StarlarkError(format!(
-            "'{name}' object is not callable"
-        ))),
+        | "InstrumentedFilesInfo" => Err(StarlarkError(format!("'{name}' object is not callable"))),
         _ => Ok(eval_kw),
     }
 }
