@@ -653,12 +653,11 @@ impl BlazeRuntime {
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
         // `CommandLogModule`: tee the command's output into `command.log` while it runs.
+        // The log file itself is created lazily (output base layout is ensured at the end of the
+        // command, as before): creating `execroot` & co. before the command ran changes how the
+        // build sets up its output tree.
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
-            let _ = zel_exec::layout::ensure_output_base_layout(
-                ob,
-                Some(std::path::Path::new(self.dirs.install_base.path_string())),
-            );
             live::start_command_log(&ob.join("command.log"));
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
