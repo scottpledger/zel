@@ -9327,6 +9327,16 @@ ORIG_CONST = 42
     assert_eq!(others[0].get_str("doc"), "Original documented constant.");
 }
 
+#[test]
+fn analysis_config_fingerprint_is_stable_and_tracks_settings() {
+    let base = AnalysisConfig::default();
+    assert_eq!(base.fingerprint(), AnalysisConfig::default().fingerprint());
+    let mut changed = AnalysisConfig::default();
+    changed
+        .registered_toolchains
+        .push(Label::parse_canonical("@@//tc:tc").unwrap());
+}
+
 /// The `<name>.repo_mapping` manifest of a target must depend only on the target's own
 /// transitive packages, not on which unrelated packages happen to have been loaded so far;
 /// otherwise the same output written by two analyses differs ("conflicting actions for
@@ -9391,4 +9401,60 @@ r = rule(implementation = _i, executable = True, attrs = {"data": attr.label_lis
             .unwrap(),
     );
     assert_eq!(before, after);
+}
+
+#[test]
+fn repo_mapping_manifest_includes_dependency_repos_of_transitioned_targets() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _t(settings, attr):
+    return {"//command_line_option:compilation_mode": "opt"}
+t = transition(implementation = _t, inputs = [], outputs = ["//command_line_option:compilation_mode"])
+
+def _i(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(exe, "echo hi\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = ctx.files.data))]
+plain = rule(implementation = _i, executable = True, attrs = {"data": attr.label_list(allow_files = True)})
+moved = rule(implementation = _i, executable = True, cfg = t, attrs = {"data": attr.label_list(allow_files = True)})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"plain\", \"moved\")\nplain(name = \"plain\", data = [\"@other//:x\"])\nmoved(name = \"moved\", data = [\"@other//:x\"])\n",
+        ),
+        ("other/BUILD", "filegroup(name = \"x\", visibility = [\"//visibility:public\"])\n"),
+    ]);
+    let mut repo = SimpleRepoResolver::new(ws.root.clone());
+    repo.external
+        .insert("other+".into(), ws.root.get_relative_str("other"));
+    repo.apparent
+        .insert("other".into(), RepositoryName::create_unvalidated("other+"));
+    repo.apparent
+        .insert("mainrepo".into(), RepositoryName::main());
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+    let manifest = |name: &str| -> String {
+        let ct = resolver
+            .analyze(
+                &Label::parse_canonical(&format!("//:{name}")).unwrap(),
+                &BuildConfigurationKey::target("k8", "fastbuild"),
+            )
+            .unwrap();
+        let a = ct
+            .typed_actions
+            .iter()
+            .find(|a| a.mnemonic == "RepoMappingManifest")
+            .expect("RepoMappingManifest action");
+        let ActionKind::FileWrite { content, .. } = &a.kind else {
+            panic!()
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let plain = manifest("plain");
+    let moved = manifest("moved");
+    assert!(plain.contains("other+"), "plain manifest: {plain:?}");
+    assert_eq!(plain, moved);
 }
