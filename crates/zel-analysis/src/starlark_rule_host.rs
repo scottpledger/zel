@@ -856,7 +856,8 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             }
         }
         "ctx" => {
-            if *st.frozen.lock().unwrap() {
+            let foreign = matches!(&pos[0], Value::Host(_, id) if id != "0" && *id != st.ctx_id);
+            if foreign || *st.frozen.lock().unwrap() {
                 return err(format!(
                     "cannot access field or method '{attr}' of rule context for '{}' outside of its own rule implementation function",
                     st.label.canonical_form()

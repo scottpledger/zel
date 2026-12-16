@@ -5435,6 +5435,7 @@ fn construct_native_provider(
                     )));
                 }
             }
+            eval_kw.entry("error".to_string()).or_insert(Value::None);
             Ok(eval_kw)
         }
         "ExecutionInfo" => {

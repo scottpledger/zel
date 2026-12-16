@@ -1730,6 +1730,7 @@ mod cc_native_tests {
             rule_errors: Mutex::new(Vec::new()),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),
+            ctx_id: crate::starlark_rule::next_ctx_id(),
             rule_struct: None,
             aspect_ids: Vec::new(),
             aspect_fragments: Vec::new(),

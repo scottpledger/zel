@@ -862,6 +862,7 @@ fn apply_aspect_path(
             ),
             make_vars,
             frozen: Mutex::new(false),
+            ctx_id: crate::starlark_rule::next_ctx_id(),
             rule_struct: Some(rule_struct),
             aspect_ids,
             aspect_fragments: def.fragments.clone(),
@@ -902,7 +903,7 @@ fn apply_aspect_path(
         let ret = ectx
             .call_value(
                 def.implementation.clone(),
-                vec![target_v, Value::Host("ctx".into(), "0".into())],
+                vec![target_v, Value::Host("ctx".into(), st.ctx_id.clone())],
                 BTreeMap::new(),
             )
             .map_err(|e| wrap(format!("\n{}", e.0)));
