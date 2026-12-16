@@ -3148,7 +3148,8 @@ impl QueryEnv for TargetEnv<'_> {
                         pkgs.push(i.pkg.clone());
                     }
                 }
-                for d in self.direct_deps(expr, &r, diag)? {
+                // SkyQuery's universe is the unfiltered closure.
+                for d in self.unfiltered_direct_deps(&r).unwrap_or_default() {
                     if visited.insert(d.clone()) {
                         queue.push(d);
                     }
