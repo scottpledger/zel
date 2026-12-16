@@ -618,7 +618,11 @@ pub fn system_cpu_ticks() -> Option<(u64, u64)> {
     {
         parse_proc_stat_cpu(&std::fs::read_to_string("/proc/stat").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_cpu_ticks()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -630,7 +634,17 @@ pub fn system_memory_used_bytes() -> Option<u64> {
     {
         parse_meminfo_used(&std::fs::read_to_string("/proc/meminfo").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let total = sysctl_u64("hw.memsize")?;
+        let page = sysctl_u64("hw.pagesize").unwrap_or(4096);
+        let free = sysctl_u64("vm.page_free_count")?;
+        let spec = sysctl_u64("vm.page_speculative_count").unwrap_or(0);
+        let purgeable = sysctl_u64("vm.page_purgeable_count").unwrap_or(0);
+        let available = free.saturating_add(spec).saturating_add(purgeable);
+        Some(total.saturating_sub(available.saturating_mul(page)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -642,7 +656,15 @@ pub fn system_network_bytes() -> Option<(u64, u64)> {
     {
         parse_net_dev(&std::fs::read_to_string("/proc/net/dev").ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("netstat")
+            .arg("-ib")
+            .output()
+            .ok()?;
+        parse_netstat_ib(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
         None
     }
@@ -654,7 +676,16 @@ pub fn process_resident_bytes(pid: u32) -> Option<u64> {
     {
         parse_vmrss(&std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?)
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // Bazel's `PsInfoCollector` reads worker memory from `ps` on non-Linux Unix.
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &pid.to_string()])
+            .output()
+            .ok()?;
+        parse_ps_rss(&String::from_utf8_lossy(&out.stdout))
+    }
+    #[cfg(not(unix))]
     {
         let _ = pid;
         None
@@ -1025,6 +1056,69 @@ pub fn spawn_without_inherited_stdio(
     cmd.spawn()
 }
 
+#[cfg(target_os = "macos")]
+fn macos_cpu_ticks() -> Option<(u64, u64)> {
+    extern "C" {
+        fn mach_host_self() -> u32;
+        fn host_statistics(host: u32, flavor: i32, info: *mut i32, count: *mut u32) -> i32;
+    }
+    const HOST_CPU_LOAD_INFO: i32 = 3;
+    // Ticks are ordered user, system, idle, nice.
+    let mut ticks = [0i32; 4];
+    let mut count = 4u32;
+    let rc = unsafe {
+        host_statistics(
+            mach_host_self(),
+            HOST_CPU_LOAD_INFO,
+            ticks.as_mut_ptr(),
+            &mut count,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let t: Vec<u64> = ticks.iter().map(|v| *v as u32 as u64).collect();
+    Some((t.iter().sum(), t[2]))
+}
+
+/// Parses `ps -o rss=` output (kibibytes) into bytes.
+#[cfg_attr(not(any(unix, test)), allow(dead_code))]
+fn parse_ps_rss(text: &str) -> Option<u64> {
+    let kb: u64 = text.split_whitespace().next()?.parse().ok()?;
+    Some(kb.saturating_mul(1024))
+}
+
+/// Sums `Ibytes`/`Obytes` over the `<Link#N>` row of every non-loopback interface in
+/// `netstat -ib` output. Columns are indexed from the end because `Address` can be empty.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn parse_netstat_ib(text: &str) -> Option<(u64, u64)> {
+    let mut lines = text.lines();
+    let header: Vec<&str> = lines.next()?.split_whitespace().collect();
+    let ib_from_end = header.len() - header.iter().position(|h| *h == "Ibytes")?;
+    let ob_from_end = header.len() - header.iter().position(|h| *h == "Obytes")?;
+    let (mut rx, mut tx, mut found) = (0u64, 0u64, false);
+    for line in lines {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        let Some(name) = cols.first() else { continue };
+        if name.starts_with("lo") || !cols.iter().any(|c| c.starts_with("<Link#")) {
+            continue;
+        }
+        let n = cols.len();
+        if n < ib_from_end.max(ob_from_end) {
+            continue;
+        }
+        if let (Ok(r), Ok(t)) = (
+            cols[n - ib_from_end].parse::<u64>(),
+            cols[n - ob_from_end].parse::<u64>(),
+        ) {
+            rx = rx.saturating_add(r);
+            tx = tx.saturating_add(t);
+            found = true;
+        }
+    }
+    found.then_some((rx, tx))
+}
+
 #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
 fn parse_proc_stat_cpu(text: &str) -> Option<(u64, u64)> {
     let line = text.lines().find(|line| line.starts_with("cpu "))?;
@@ -1153,6 +1247,24 @@ mod proc_parser_tests {
         assert_eq!(a, 2048 * 1024);
         assert_eq!(a + b, 2049 * 1024);
         assert_eq!(parse_vmrss("Name: x\n"), None);
+    }
+
+    #[test]
+    fn parses_ps_rss_kib() {
+        assert_eq!(parse_ps_rss("  2048\n"), Some(2048 * 1024));
+        assert_eq!(parse_ps_rss(""), None);
+    }
+
+    #[test]
+    fn parses_netstat_ib_excluding_loopback() {
+        let text = "Name       Mtu   Network       Address            Ipkts Ierrs     Ibytes    Opkts Oerrs     Obytes  Coll\n\
+lo0        16384 <Link#1>                          10     0        999       10     0        999     0\n\
+lo0        16384 127           127.0.0.1           10     -        999       10     -        999     -\n\
+en0        1500  <Link#6>    aa:bb:cc:dd:ee:ff     50     0        100       40     0        200     0\n\
+en0        1500  192.168.1     192.168.1.5         50     -        100       40     -        200     -\n\
+utun0      1380  <Link#9>                           5     0          7        6     0          9     0\n";
+        assert_eq!(parse_netstat_ib(text), Some((107, 209)));
+        assert_eq!(parse_netstat_ib("Name Ibytes Obytes\n"), None);
     }
 
     #[test]

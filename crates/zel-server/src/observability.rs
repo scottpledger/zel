@@ -2546,6 +2546,37 @@ mod tests {
         // Profile: gzip, analyzable.
         let prof = std::fs::read(root.join("prof.gz")).unwrap();
         assert_eq!(&prof[..2], &[0x1f, 0x8b]);
+        // Counter lanes use Bazel's series names and Catapult colors; flag-gated lanes that are
+        // off by default (pressure stall, Skyframe counts) are absent.
+        let trace = String::from_utf8(zel_util::deflate::gunzip(&prof).unwrap()).unwrap();
+        for (lane, series, cname) in [
+            ("CPU usage (Bazel)", "cpu", "good"),
+            ("Memory usage (Bazel)", "memory", "olive"),
+            ("System load average", "load", "generic_work"),
+            (
+                "Total worker memory usage",
+                "workers memory",
+                "rail_animation",
+            ),
+        ] {
+            let event = trace
+                .lines()
+                .find(|e| e.contains(&format!("\"name\":\"{lane}\"")))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing counter lane {lane}: {}",
+                        &trace[..trace.len().min(3000)]
+                    )
+                });
+            assert!(
+                event.contains(&format!("\"cname\":\"{cname}\""))
+                    // Zero-valued buckets before the first non-zero sample have empty `args`.
+                    && (series != "memory" || event.contains(&format!("\"{series}\":"))),
+                "{lane}: {event}"
+            );
+        }
+        assert!(!trace.contains("pressure stall level"), "{trace}");
+        assert!(!trace.contains("SkyFunction ("), "{trace}");
         let (code, err, _) = run(&rt, &["analyze-profile", &r("prof.gz")]);
         assert_eq!(code, 2);
         assert!(err.contains("Command 'analyze-profile' not found"), "{err}");
