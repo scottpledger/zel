@@ -2161,14 +2161,22 @@ impl SandboxRunner {
                 #[cfg(windows)]
                 {
                     let target = Path::new(symlink_dest.path_string());
-                    let linked = if target.is_dir() {
+                    // A relative link target is relative to the directory containing the link.
+                    let resolved = if target.is_relative() {
+                        dest.parent()
+                            .map(|p| p.join(target))
+                            .unwrap_or_else(|| target.to_path_buf())
+                    } else {
+                        target.to_path_buf()
+                    };
+                    let linked = if resolved.is_dir() {
                         std::os::windows::fs::symlink_dir(target, &dest).is_ok()
                     } else {
                         std::os::windows::fs::symlink_file(target, &dest).is_ok()
                     };
                     if !linked {
-                        if target.is_file() {
-                            std::fs::copy(target, &dest)?;
+                        if resolved.is_file() {
+                            std::fs::copy(&resolved, &dest)?;
                         } else {
                             // Never silently replace an unresolved symlink input with an empty file.
                             return Err(io::Error::new(
