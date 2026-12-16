@@ -421,14 +421,17 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
 
     *d.running.lock().unwrap() += 1;
     d.cancel_disk_cache_gc();
-    let result = run_locked(d, st, &req, &id, &cancel, &sink);
+    let ran = AtomicBool::new(false);
+    let result = run_locked(d, st, &req, &id, &cancel, &sink, &ran);
     d.cancels.lock().unwrap().remove(&id);
     d.sinks.lock().unwrap().remove(&id);
     *d.running.lock().unwrap() -= 1;
     d.touch();
     // A requested shutdown (e.g. async expunge) completes whether or not the response (or the
     // stream) survives.
-    if d.rt.shutdown_requested.load(Ordering::SeqCst) {
+    // Only the handler that actually ran the command (it holds the lock, so it is the one that
+    // requested the shutdown) completes it.
+    if ran.load(Ordering::SeqCst) && d.rt.shutdown_requested.load(Ordering::SeqCst) {
         d.shutdown.store(true, Ordering::SeqCst);
     }
     let (final_resp, shut) = match result {
@@ -455,6 +458,7 @@ fn run_locked(
     id: &str,
     cancel: &Arc<AtomicBool>,
     sink: &Arc<crate::live::LiveSink>,
+    ran: &AtomicBool,
 ) -> io::Result<(RunResponse, bool)> {
     let desc = if req.client_description.is_empty() {
         "unknown".to_string()
@@ -546,6 +550,7 @@ fn run_locked(
         *cur = Some(desc);
         *d.preemptible.lock().unwrap() = req.preemptible.then(|| Arc::clone(cancel));
         zel_sandbox::process_wrapper::clear_global_cancel();
+        ran.store(true, Ordering::SeqCst);
     }
 
     // ---- run
