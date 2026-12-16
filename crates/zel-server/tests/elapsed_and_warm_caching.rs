@@ -1920,3 +1920,34 @@ lib(name = "app")
         .unwrap_or(0);
     assert_eq!(n, 1, "aspect-only repository must be fetched: {err}");
 }
+
+/// `PlatformOptions.getNormalized`: only the first `--platforms` entry is part of the
+/// configuration, so changing trailing entries must not discard the analysis cache.
+#[test]
+fn trailing_platforms_entries_do_not_discard_the_analysis_cache() {
+    let w = Ws::new("trailing-platforms");
+    w.write(
+        "BUILD",
+        r#"
+platform(name = "a")
+platform(name = "b")
+platform(name = "c")
+filegroup(name = "t")
+"#,
+    );
+    let discards = |err: &str| err.contains("discarding analysis cache");
+    let (code, _, err) = w.run(&["build", "--platforms=//:a,//:b", "//:t"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = w.run(&["build", "--platforms=//:a,//:c", "//:t"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !discards(&err),
+        "changing only trailing --platforms entries must keep the analysis cache: {err}"
+    );
+    let (code, _, err) = w.run(&["build", "--platforms=//:b,//:c", "//:t"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        discards(&err),
+        "changing the effective (first) target platform must discard the analysis cache: {err}"
+    );
+}

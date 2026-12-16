@@ -562,6 +562,10 @@ impl BlazeRuntime {
         for p in opt_list(parsed, "platforms") {
             platforms.push(Self::canonical_option_label(loader, &p, &rel)?.canonical_form());
         }
+        // `PlatformOptions.getNormalized`: only the first entry is ever used (it should have been a
+        // `Label`, not a `List<Label>`), so trailing entries are not part of the configuration and
+        // changing them must neither discard the analysis cache nor change configuration keys.
+        platforms.truncate(1);
         key.platforms = platforms;
         for name in CONFIG_OPTIONS {
             if let Some(d) = parsed.parsed_options.get(*name) {
