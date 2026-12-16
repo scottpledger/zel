@@ -33,10 +33,16 @@ fn host_exec_os() -> &'static str {
 /// in core configuration and falls back to `OS.getCurrent()` (`host_exec_os()`) when no
 /// `@platforms//os:os` constraint is present.
 fn exec_os_for_ctx(st: &CtxState) -> &'static str {
-    let ep = st
-        .inputs
-        .exec_platform
-        .as_deref()
+    exec_os_for_group(st, None)
+}
+
+/// Like [`exec_os_for_ctx`], but for an action declared in `exec_group` (whose platform may differ
+/// from the rule's default execution platform).
+fn exec_os_for_group(st: &CtxState, exec_group: Option<&str>) -> &'static str {
+    let ep = exec_group
+        .and_then(|g| st.inputs.exec_group_platforms.get(g))
+        .map(String::as_str)
+        .or(st.inputs.exec_platform.as_deref())
         .or_else(|| st.cfg.options.get("host_platform").map(String::as_str));
     if let Some(raw) = ep {
         if let Ok(lbl) = Label::parse_canonical(raw) {

@@ -1688,7 +1688,7 @@ fn run_action(
         // spilled into a script.
         let shell_exe = crate::command_helper::resolve_shell(st.cfg.option_str("shell_executable").as_deref(), &exec_req);
         spawn_exec = shell_exe.clone();
-        let head = if crate::command_helper::needs_script(&command, exec_os_for_ctx(st) == "WINDOWS") {
+        let head = if crate::command_helper::needs_script(&command, exec_os_for_group(st, exec_group.as_deref()) == "WINDOWS") {
             let script = spill_command_script(st, &shell_exe, &command)?;
             let path = script.exec_path.path_string().to_string();
             inputs.push(script);
