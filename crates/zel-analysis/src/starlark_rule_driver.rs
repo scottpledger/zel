@@ -993,7 +993,7 @@ pub fn analyze_starlark_rule(
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
     if ret.is_ok()
         && !is_analysis_test
-        && spec.parent_implementations.first().is_some()
+        && !spec.parent_implementations.is_empty()
         && !st.super_state.lock().unwrap().called
     {
         st.rule_errors
