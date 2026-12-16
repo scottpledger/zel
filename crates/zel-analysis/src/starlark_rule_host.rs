@@ -855,7 +855,15 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                 _ => err(format!("'ConstraintCollection' value has no field or method '{attr}'")),
             }
         }
-        "ctx" => ctx_attr(st, attr),
+        "ctx" => {
+            if *st.frozen.lock().unwrap() {
+                return err(format!(
+                    "cannot access field or method '{attr}' of rule context for '{}' outside of its own rule implementation function",
+                    st.label.canonical_form()
+                ));
+            }
+            ctx_attr(st, attr)
+        }
         other => err(format!("'{other}' value has no field or method '{attr}'")),
     }
 }
