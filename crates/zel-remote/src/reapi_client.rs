@@ -1089,6 +1089,7 @@ impl ReapiClient {
                     }
                     // Still failing after its own retries: start over on a fresh id so this
                     // attempt is not wasted.
+                    Err(e) if e.code == code::CANCELLED => return Err(e),
                     Err(_) => {
                         uuid = zel_util::uuid_v4();
                         resource = self.write_resource_name_ext(&uuid, d, compress);
