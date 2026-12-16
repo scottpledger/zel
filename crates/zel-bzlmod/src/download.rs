@@ -1031,12 +1031,16 @@ pub(crate) struct ResumeConfig {
 /// (sent as `If-Range`) or a checksum (`verified_later`) that the assembled body is checked
 /// against. Any other outcome is the original error. The attempts come out of the same budget
 /// as the outer retry loop (`cfg.retries - attempt`).
+/// One continuation request: extra headers and the attempt number.
+pub(crate) type ResumeHop<'a> =
+    dyn FnMut(&[(String, String)], u32) -> Result<SingleHopResponse, FetchError> + 'a;
+
 pub(crate) fn resume_partial(
     cfg: &ResumeConfig,
     attempt: u32,
     checksum: Option<&Checksum>,
     mut err: FetchError,
-    hop: &mut dyn FnMut(&[(String, String)], u32) -> Result<SingleHopResponse, FetchError>,
+    hop: &mut ResumeHop<'_>,
 ) -> Result<SingleHopResponse, FetchError> {
     let Some(partial) = err.partial.take() else {
         return Err(err);
