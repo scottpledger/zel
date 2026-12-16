@@ -579,12 +579,21 @@ mod tests {
 
     #[test]
     fn cyclic_containers_fail_instead_of_overflowing() {
-        let list = Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![]))));
-        if let Value::List(l) = &list {
-            l.lock().unwrap().append(list.clone()).unwrap();
-        }
-        let mut w = Writer::new();
-        let err = list.encode(&mut w);
-        assert!(matches!(err, Err(SerializationError::NoCodec(_))));
+        // The depth guard allows `MAX_NESTING` frames; give the test thread room for them
+        // regardless of the harness's default stack size.
+        std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(|| {
+                let list = Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![]))));
+                if let Value::List(l) = &list {
+                    l.lock().unwrap().append(list.clone()).unwrap();
+                }
+                let mut w = Writer::new();
+                let err = list.encode(&mut w);
+                assert!(matches!(err, Err(SerializationError::NoCodec(_))));
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }
