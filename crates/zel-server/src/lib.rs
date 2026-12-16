@@ -863,12 +863,21 @@ impl BlazeRuntime {
                     &mut termination_expected,
                 )
             }
-            "mod" | "fetch" | "vendor" => {
-                self.cmd_bzlmod(command, cmd_args, &mut stdout, &mut stderr)
-            }
-            "query" | "cquery" | "aquery" => {
-                self.cmd_query(command, cmd_args, &mut stdout, &mut stderr)
-            }
+            "fetch" => self.with_bep_transports(
+                command,
+                cmd_args,
+                &mut stdout,
+                &mut stderr,
+                |s, out, err| s.cmd_bzlmod(command, cmd_args, out, err),
+            ),
+            "mod" | "vendor" => self.cmd_bzlmod(command, cmd_args, &mut stdout, &mut stderr),
+            "query" | "cquery" | "aquery" => self.with_bep_transports(
+                command,
+                cmd_args,
+                &mut stdout,
+                &mut stderr,
+                |s, out, err| s.cmd_query(command, cmd_args, out, err),
+            ),
             "build" | "test" | "coverage" => {
                 self.cmd_build_or_test(command, cmd_args, &mut stdout, &mut stderr)
             }
@@ -1210,6 +1219,51 @@ impl BlazeRuntime {
             stdout.extend(obs.take_stdout());
         }
         code
+    }
+
+    /// `BazelBuildEventServiceModule.ALLOWED_COMMANDS`: `fetch`, `query`, `aquery` and `cquery`
+    /// (besides the build family) stream a BEP when a BEP file or BES backend is requested.
+    /// Without such a flag the command runs untouched.
+    fn with_bep_transports(
+        &self,
+        command: &str,
+        args: &[String],
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+        inner: impl FnOnce(&Self, &mut Vec<u8>, &mut Vec<u8>) -> ExitCode,
+    ) -> ExitCode {
+        let parsed = ParsedCommandOptions::parse_for_command_best_effort(command, args);
+        let bep_opts = {
+            let get = |n: &str| exec_phase::opt_last(&parsed, n);
+            let get_all = |n: &str| exec_phase::opt_all(&parsed, n);
+            zel_events::bep::BepOptions::from_flags(&get, &get_all)
+        };
+        if !bep_opts.any_enabled() {
+            return inner(self, stdout, stderr);
+        }
+        let (obs, debug_all_events) = self.start_build_observer(command, args, None, stderr);
+        if let Some(e) = obs.reporter.configure_bep(&bep_opts).into_iter().next() {
+            writeln_bytes(stderr, &format!("ERROR: {e}"));
+            return self.finish_build_observer(
+                &obs,
+                debug_all_events,
+                command,
+                ExitCode::LOCAL_ENVIRONMENTAL_ERROR,
+                stdout,
+                stderr,
+            );
+        }
+        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
+        obs.begin_build(
+            &[],
+            args,
+            &self.dirs.workspace_dir.to_string(),
+            &working_dir,
+            self.server_pid,
+            args,
+        );
+        let code = inner(self, stdout, stderr);
+        self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
     }
 
     /// Runs a build/test command inside a [`observability::BuildObserver`], so every exit path

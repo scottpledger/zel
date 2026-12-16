@@ -2338,6 +2338,58 @@ mod tests {
     }
 
     /// End to end: a real build with colour, all three BEP files and a gzip profile, followed by
+    /// `BazelBuildEventServiceModule.ALLOWED_COMMANDS`: `query`, `cquery`, `aquery` and `fetch`
+    /// stream a BEP too, and without a BEP flag their output is untouched.
+    #[cfg(unix)]
+    #[test]
+    fn query_commands_write_a_bep_file_when_requested() {
+        let root = std::env::temp_dir().join(format!("zel-obs-q-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("WORKSPACE"), "workspace(name = \"w\")\n").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let (code, plain_err, plain_out) = run(&rt, &["query", "--noenable_bzlmod", "//p:ok"]);
+        assert_eq!(code, 0, "{plain_err}");
+        let bep = root.join("q.json");
+        let (code, err, out) = run(
+            &rt,
+            &[
+                "query",
+                "--noenable_bzlmod",
+                &format!("--build_event_json_file={}", bep.display()),
+                "//p:ok",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out, plain_out);
+        assert_eq!(
+            err,
+            "INFO: Build Event Protocol files produced successfully.\n"
+        );
+        assert_eq!(plain_err, "");
+        assert!(out.contains("//p:ok"), "{out}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        let lines: Vec<&str> = json.lines().collect();
+        assert!(lines[0].contains("\"started\""), "{}", lines[0]);
+        assert!(
+            lines.last().unwrap().contains("\"lastMessage\":true"),
+            "{json}"
+        );
+        for needle in [
+            "\"buildFinished\"",
+            "\"unstructuredCommandLine\"",
+            "\"command\":\"query\"",
+        ] {
+            assert!(json.contains(needle), "missing {needle} in {json}");
+        }
+    }
+
     /// `analyze-profile` on that profile.
     #[cfg(unix)]
     #[test]
