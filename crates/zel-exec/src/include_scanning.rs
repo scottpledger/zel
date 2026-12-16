@@ -645,9 +645,17 @@ impl IncludeExtractor for LocalIncludeExtractor {
         let bytes = fs
             .read_file(&execroot.get_relative(path))
             .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| IncludeScanError(format!("source is not UTF-8: {path}")))?;
-        parse_include_directives(text)
+        let text = decode_source(&bytes);
+        parse_include_directives(&text)
+    }
+}
+
+/// Sources are scanned as UTF-8 when valid and as Latin-1 otherwise (as Bazel's scanner does), so
+/// stray non-UTF-8 bytes in comments or strings do not defeat pruning.
+fn decode_source(bytes: &[u8]) -> String {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
     }
 }
 
@@ -661,9 +669,8 @@ impl LocalIncludeExtractor {
         let bytes = fs
             .read_file(&execroot.get_relative(path))
             .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| IncludeScanError(format!("source is not UTF-8: {path}")))?;
-        parse_include_directives_with(text, true)
+        let text = decode_source(&bytes);
+        parse_include_directives_with(&text, true)
     }
 }
 
@@ -869,9 +876,20 @@ impl IncludeHints {
     /// Whether a `file`, `include_quote` or `include_angle` rule matches `path`, i.e. the hints
     /// stand in for the includes the literal scanner cannot see.
     fn covers(&self, path: &PathFragment) -> bool {
-        self.rules
-            .iter()
-            .any(|rule| rule.kind != HintKind::Path && rule.pattern.full_match(path.path_string()))
+        let path = path.path_string();
+        self.rules.iter().any(|rule| match rule.kind {
+            HintKind::Path => false,
+            HintKind::IncludeQuote | HintKind::IncludeAngle => rule.pattern.full_match(path),
+            // A `file` rule only applies under `third_party/` with a root that stays there.
+            HintKind::File => {
+                path.starts_with(HINTS_ALLOWED_PREFIX)
+                    && rule.pattern.full_match(path)
+                    && rule
+                        .pattern
+                        .replace_all(path, &rule.find_root)
+                        .starts_with(HINTS_ALLOWED_PREFIX)
+            }
+        })
     }
 
     /// "include_quote"/"include_angle" hints: extra inclusions for a matching file.
@@ -1592,5 +1610,30 @@ mod tests {
             &extractor,
         )
         .is_err());
+    }
+
+    #[test]
+    fn non_utf8_sources_are_scanned_and_unapplied_file_hints_do_not_cover() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w"))
+            .unwrap();
+        fs.write_file(
+            &PathFragment::create("/w/a.h"),
+            b"// caf\xe9\n#include \"b.h\"\n",
+        )
+        .unwrap();
+        let found = LocalIncludeExtractor
+            .extract(
+                &fs,
+                &PathFragment::create("/w"),
+                &PathFragment::create("a.h"),
+            )
+            .unwrap();
+        assert_eq!(found[0].path, "b.h");
+        let hints = IncludeHints::parse("file third_party/lib/.* elsewhere/dir *.h\n").unwrap();
+        assert!(!hints.covers(&PathFragment::create("third_party/lib/a.h")));
+        let hints = IncludeHints::parse("file third_party/lib/.* third_party/dir *.h\n").unwrap();
+        assert!(hints.covers(&PathFragment::create("third_party/lib/a.h")));
+        assert!(!hints.covers(&PathFragment::create("other/a.h")));
     }
 }
