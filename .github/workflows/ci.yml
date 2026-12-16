@@ -177,9 +177,11 @@ jobs:
               # deletes it once the server has exited.
               $obParent = Split-Path $ob -Parent
               $obLeaf = Split-Path $ob -Leaf
-              if (Test-Path $ob) { throw "Async clean did not move the output base" }
-              for ($n = 0; $n -lt 90 -and (Get-ChildItem -Path $obParent -Filter "$($obLeaf)_tmp_*" -ErrorAction SilentlyContinue); $n++) { Start-Sleep -Seconds 1 }
-              if (Get-ChildItem -Path $obParent -Filter "$($obLeaf)_tmp_*" -ErrorAction SilentlyContinue) { throw "Detached async clean left the temporary output base behind" }
+              # Windows may leave the output base in place for the helper to remove after the server
+              # exits, so wait for both the output base and any renamed sibling to disappear.
+              $pending = { (Test-Path $ob) -or (Get-ChildItem -Path $obParent -Filter "$($obLeaf)_tmp_*" -ErrorAction SilentlyContinue) }
+              for ($n = 0; $n -lt 90 -and (& $pending); $n++) { Start-Sleep -Seconds 1 }
+              if (& $pending) { throw "Detached async clean did not finish removing the output base" }
             } finally {
               & $zel --output_base=$ob --install_base=$install shutdown
               Pop-Location
