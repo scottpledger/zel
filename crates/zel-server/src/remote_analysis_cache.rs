@@ -242,6 +242,10 @@ impl CacheSession {
             self.store.clone(),
             self.version.clone(),
             self.relocator.clone(),
+            Arc::new(FileSystemStateProvider::new(
+                self.fs.clone(),
+                self.relocator.clone(),
+            )),
         );
         let summary = serializer.serialize_and_upload(resolver, graph, is_active);
         if let Some(path) = &self.profile_path {

@@ -47,6 +47,9 @@ pub struct AnalysisNodeExport {
     /// Packages whose contents the node's analysis depends on (transitive dependency packages and
     /// the toolchain/platform resolution environment).
     pub packages: Vec<PackageIdentifier>,
+    /// Files (present or absent) read while scoping configuration, e.g. `PROJECT.scl` lookups.
+    /// Recorded per resolver, so every node conservatively depends on all of them.
+    pub project_inputs: Vec<zel_vfs::PathFragment>,
 }
 
 impl TargetResolver {
@@ -120,6 +123,7 @@ impl TargetResolver {
             },
             link_deps,
             packages,
+            project_inputs: self.project_input_paths(),
         })
     }
 
@@ -202,6 +206,11 @@ impl TargetResolver {
     /// Consults the installed cache for `key`; on a hit the closure is restored into this
     /// resolver and the node returned.
     pub(super) fn try_restore(&self, key: &AnalysisKey) -> Option<Arc<ConfiguredTarget>> {
+        // Aspects add providers and dependencies on top of the restored targets, and the cache
+        // never holds aspect-decorated graphs.
+        if self.has_aspect_state() {
+            return None;
+        }
         let cache = self.analysis_cache.lock().unwrap().clone()?;
         let restored = cache.retrieve(key)?;
         self.restore_analysis(restored);

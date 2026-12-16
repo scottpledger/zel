@@ -211,7 +211,17 @@ impl FingerprintValueStore for DiskFingerprintValueStore {
         std::fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension(format!("tmp{}", std::process::id()));
         std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &path)?;
+        if let Err(first) = std::fs::rename(&tmp, &path) {
+            // Windows cannot rename onto an existing file: replace it explicitly so a
+            // re-upload of the same fingerprint takes effect.
+            let replaced = std::fs::remove_file(&path)
+                .and_then(|()| std::fs::rename(&tmp, &path))
+                .is_ok();
+            if !replaced {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(first.into());
+            }
+        }
         self.stats.record_put(bytes.len());
         Ok(())
     }
@@ -262,6 +272,18 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("zel-fpstore-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         exercise(&DiskFingerprintValueStore::open(&dir).unwrap());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_store_replaces_existing_entries() {
+        let dir = std::env::temp_dir().join(format!("zel-fpstore-replace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = DiskFingerprintValueStore::open(&dir).unwrap();
+        let fp = Fingerprint::of(b"key");
+        store.put(&fp, b"old").unwrap();
+        store.put(&fp, b"new").unwrap();
+        assert_eq!(store.get(&fp).unwrap().as_deref(), Some(&b"new"[..]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -109,11 +109,16 @@ fn upload(
     is_active: &dyn Fn(&zel_rules::resolver::AnalysisKey) -> bool,
 ) -> UploadSummary {
     let graph = session.exec.evaluator.snapshot_graph();
-    FrontierSerializer::new(store.clone(), version(), relocator(&session.ws)).serialize_and_upload(
-        &session.resolver,
-        &graph,
-        is_active,
+    FrontierSerializer::new(
+        store.clone(),
+        version(),
+        relocator(&session.ws),
+        Arc::new(FileSystemStateProvider::new(
+            Arc::new(LocalFileSystem::default()) as Arc<dyn FileSystem>,
+            relocator(&session.ws),
+        )),
     )
+    .serialize_and_upload(&session.resolver, &graph, is_active)
 }
 
 fn retriever(

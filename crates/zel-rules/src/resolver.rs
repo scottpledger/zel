@@ -840,6 +840,19 @@ impl TargetResolver {
         Ok(input)
     }
 
+    /// Paths read while scoping configuration (`PROJECT.scl` discovery and loading).
+    pub fn project_input_paths(&self) -> Vec<zel_vfs::PathFragment> {
+        let mut paths: Vec<_> = self
+            .project_inputs
+            .lock()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        paths.sort();
+        paths
+    }
+
     pub fn project_inputs_changed(&self) -> Result<bool, String> {
         for (path, previous) in self.project_inputs.lock().unwrap().iter() {
             if self.project_input(path)? != *previous {
