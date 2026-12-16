@@ -253,6 +253,8 @@ struct RuleDef {
     initializers: Vec<Value>,
     class: Option<Arc<RuleClass>>,
     implementation: Value,
+    /// Implementations of the `parent` chain, nearest parent first (`ctx.super()`).
+    parent_implementations: Vec<Value>,
     kwargs: BTreeMap<String, Value>,
     definition_stack: Vec<(String, String)>,
 }
@@ -2840,6 +2842,7 @@ impl PackageLoader {
                         };
                         rc.starlark = Some(Arc::new(crate::rule_class::StarlarkRuleSpec {
                             implementation: r.implementation.clone(),
+                            parent_implementations: r.parent_implementations.clone(),
                             kwargs,
                             defined_in: label.canonical_form(),
                             definition_digest: digest_hex,

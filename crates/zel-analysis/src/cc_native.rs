@@ -1740,6 +1740,7 @@ mod cc_native_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            super_state: Default::default(),
         })
     }
 
@@ -1940,6 +1941,7 @@ mod cc_native_tests {
         let impl_fn = ectx.globals.get("_impl").cloned().unwrap();
         let spec = Arc::new(StarlarkRuleSpec {
             implementation: impl_fn,
+            parent_implementations: Vec::new(),
             kwargs: BTreeMap::from([(
                 "fragments".to_string(),
                 mk_list(vec![Value::String("cpp".into())]),

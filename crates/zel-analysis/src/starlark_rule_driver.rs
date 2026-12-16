@@ -939,6 +939,7 @@ pub fn analyze_starlark_rule(
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::Struct(Arc::new(StructValue::new(split_fields))),
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        super_state: Default::default(),
     });
 
     if let Err(e) = crate::fragments::validate_declared_fragments(&declared_fragments(&st), &st.cfg)
@@ -989,6 +990,17 @@ pub fn analyze_starlark_rule(
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
     let ret = ectx
         .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), "0".into())], BTreeMap::new());
+    // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
+    if ret.is_ok()
+        && !is_analysis_test
+        && spec.parent_implementations.first().is_some()
+        && !st.super_state.lock().unwrap().called
+    {
+        st.rule_errors
+            .lock()
+            .unwrap()
+            .push("'super' was not called.".to_string());
+    }
     *st.frozen.lock().unwrap() = true;
     ectx.mutability.freeze();
     let ret = match ret {

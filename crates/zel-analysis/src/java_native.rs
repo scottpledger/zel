@@ -1586,6 +1586,7 @@ mod java_compile_lowering_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            super_state: Default::default(),
         })
     }
 
