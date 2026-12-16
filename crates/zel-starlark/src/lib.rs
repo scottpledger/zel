@@ -5420,10 +5420,12 @@ fn construct_native_provider(
                     ))
                 }
                 Some(Value::String(_)) => {}
-                Some(v) => return Err(StarlarkError(format!(
+                Some(v) => {
+                    return Err(StarlarkError(format!(
                     "FeatureFlagInfo() got value of type '{}' for parameter 'value', want 'string'",
                     v.type_name()
-                ))),
+                )))
+                }
             }
             if let Some(e) = eval_kw.get("error") {
                 if !matches!(e, Value::String(_) | Value::None) {
