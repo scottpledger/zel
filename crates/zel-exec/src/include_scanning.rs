@@ -396,6 +396,7 @@ pub fn scan_transitive_includes_with(
     let paths = compiler_search_paths(argv)?;
     let cache = PathExistenceCache::new(fs);
     let mut included = HashSet::new();
+    let mut hinted_origin: HashSet<PathFragment> = HashSet::new();
     let mut pending = VecDeque::new();
     let mut from_search_path: HashMap<PathFragment, Option<usize>> = HashMap::new();
     for root in roots {
@@ -410,6 +411,7 @@ pub fn scan_transitive_includes_with(
     }
     // "path" hints: extra dependencies for matching -I/-iquote/-isystem search paths.
     for hinted in hints.path_hints(fs, execroot, &paths)? {
+        hinted_origin.insert(hinted.clone());
         add_hinted_file(
             &declared,
             &mut included,
@@ -443,6 +445,7 @@ pub fn scan_transitive_includes_with(
     while let Some(current) = pending.pop_front() {
         // "file" hints: extra dependencies for matching files.
         for hinted in hints.file_hints(fs, execroot, &current)? {
+            hinted_origin.insert(hinted.clone());
             add_hinted_file(
                 &declared,
                 &mut included,
@@ -452,6 +455,13 @@ pub fn scan_transitive_includes_with(
             )?;
         }
         let mut directives = extractor.extract(fs, execroot, &current)?;
+        // A hinted header has no known search-path origin, so `#include_next` from it cannot be
+        // resolved faithfully: keep the full input set.
+        if hinted_origin.contains(&current) && directives.iter().any(|d| d.include_next) {
+            return Err(IncludeScanError(format!(
+                "#include_next in hinted header without search path origin: {current}"
+            )));
+        }
         directives.extend(hints.inclusion_hints(&current));
         for directive in directives {
             let found = resolve_include(
@@ -744,6 +754,8 @@ struct HintRule {
 #[derive(Default)]
 pub struct IncludeHints {
     rules: Vec<HintRule>,
+    /// Recursive listings by hint root, valid for one scan (hints are built per action).
+    listings: Mutex<HashMap<PathFragment, Vec<PathFragment>>>,
 }
 
 impl IncludeHints {
@@ -788,7 +800,7 @@ impl IncludeHints {
                     )));
                 }
             }
-            let pattern = Regex::new(&format!("^{}$", tokens[1])).map_err(|error| {
+            let pattern = Regex::new(&format!("^(?:{})$", tokens[1])).map_err(|error| {
                 IncludeScanError(format!("Malformed hint regex on: {line}\n  {error:?}"))
             })?;
             rules.push(HintRule {
@@ -798,7 +810,10 @@ impl IncludeHints {
                 find_filter: tokens.get(3).map(|filter| filter.to_string()),
             });
         }
-        Ok(Self { rules })
+        Ok(Self {
+            rules,
+            listings: Mutex::new(HashMap::new()),
+        })
     }
 
     /// "include_quote"/"include_angle" hints: extra inclusions for a matching file.
@@ -862,22 +877,32 @@ impl IncludeHints {
     ) -> Result<Vec<PathFragment>, IncludeScanError> {
         let mut found = std::collections::BTreeSet::new();
         for rule in self.rules.iter().filter(|rule| rule.kind == kind) {
-            let Some(candidate) = candidates
+            for candidate in candidates
                 .iter()
-                .find(|candidate| rule.pattern.full_match(candidate))
-            else {
-                continue;
-            };
-            let root = PathFragment::create(&rule.pattern.replace_all(candidate, &rule.find_root));
-            if !root.path_string().starts_with(HINTS_ALLOWED_PREFIX) {
-                continue;
-            }
-            let filter = rule.find_filter.as_deref().unwrap_or("");
-            let mut files = Vec::new();
-            list_files(fs, execroot, &root, &PathFragment::empty(), &mut files)?;
-            for relative in files {
-                if glob_matches(filter, relative.path_string()) {
-                    found.insert(root.get_relative(&relative).path_string().to_string());
+                .filter(|candidate| rule.pattern.full_match(candidate))
+            {
+                let root =
+                    PathFragment::create(&rule.pattern.replace_all(candidate, &rule.find_root));
+                if !root.path_string().starts_with(HINTS_ALLOWED_PREFIX) {
+                    continue;
+                }
+                let filter = rule.find_filter.as_deref().unwrap_or("");
+                let files = {
+                    let mut cache = self.listings.lock().unwrap();
+                    match cache.get(&root) {
+                        Some(files) => files.clone(),
+                        None => {
+                            let mut files = Vec::new();
+                            list_files(fs, execroot, &root, &PathFragment::empty(), &mut files)?;
+                            cache.insert(root.clone(), files.clone());
+                            files
+                        }
+                    }
+                };
+                for relative in files {
+                    if glob_matches(filter, relative.path_string()) {
+                        found.insert(root.get_relative(&relative).path_string().to_string());
+                    }
                 }
             }
         }
@@ -906,10 +931,19 @@ fn list_files(
         let abs = execroot.get_relative(&root.get_relative(&child));
         let is_dir = match entry.dirent_type {
             DirentType::Directory => true,
-            DirentType::Symlink | DirentType::Unknown => fs
-                .stat(&abs, true)
-                .map(|status| status.is_directory)
-                .unwrap_or(false),
+            DirentType::Symlink | DirentType::Unknown => {
+                // Directory symlinks can form cycles; keep the full input set instead.
+                let is_dir = fs
+                    .stat(&abs, true)
+                    .map(|status| status.is_directory)
+                    .unwrap_or(false);
+                if is_dir {
+                    return Err(IncludeScanError(format!(
+                        "hint root contains a directory symlink: {abs}"
+                    )));
+                }
+                false
+            }
             DirentType::File => false,
         };
         if is_dir {
@@ -1309,5 +1343,107 @@ mod tests {
         assert!(extractor
             .extract(&fs, &root, &PathFragment::create("gen.h"))
             .is_err());
+    }
+
+    #[test]
+    fn hint_edge_cases_fail_closed_or_expand_all() {
+        let fs = InMemoryFileSystem::default();
+        for dir in [
+            "/w/third_party/a/include",
+            "/w/third_party/b/include",
+            "/w/third_party/a/impl",
+            "/w/third_party/b/impl",
+            "/w/third_party/wrapper",
+        ] {
+            fs.create_directory_and_parents(&PathFragment::create(dir))
+                .unwrap();
+        }
+        for (path, content) in [
+            ("/w/src.cc", b"".as_slice()),
+            ("/w/third_party/a/impl/x.h", b"".as_slice()),
+            ("/w/third_party/b/impl/y.h", b"".as_slice()),
+            (
+                "/w/third_party/wrapper/x.h",
+                b"#include_next <x.h>\n".as_slice(),
+            ),
+        ] {
+            fs.write_file(&PathFragment::create(path), content).unwrap();
+        }
+        let root = PathFragment::create("/w");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs: Vec<_> = [
+            "src.cc",
+            "third_party/a/impl/x.h",
+            "third_party/b/impl/y.h",
+            "third_party/wrapper/x.h",
+        ]
+        .into_iter()
+        .map(PathFragment::create)
+        .collect();
+        let hints = IncludeHints::parse("path (third_party/[^/]+)/include \\1/impl *.h\n").unwrap();
+        let argv = vec![
+            "cc".into(),
+            "-Ithird_party/a/include".into(),
+            "-Ithird_party/b/include".into(),
+        ];
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("third_party/a/impl/x.h")));
+        assert!(found.contains(&PathFragment::create("third_party/b/impl/y.h")));
+
+        // include_next from a hinted header has no known search-path origin.
+        let hints = IncludeHints::parse("path (third_party/wrapper) \\1 *.h\n").unwrap();
+        let argv = vec!["cc".into(), "-Ithird_party/wrapper".into()];
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .is_err());
+
+        // Alternations are anchored as a whole.
+        let hints =
+            IncludeHints::parse("file third_party/lib|third_party/lib/api\\.h third_party/x *.h\n")
+                .unwrap();
+        assert!(hints.rules[0].pattern.full_match("third_party/lib/api.h"));
+    }
+
+    #[test]
+    fn hint_directory_symlinks_fail_closed() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib"))
+            .unwrap();
+        fs.create_symbolic_link(
+            &PathFragment::create("/w/third_party/lib/loop"),
+            &PathFragment::create("/w/third_party/lib"),
+        )
+        .unwrap();
+        let hints = IncludeHints::parse("path (third_party/lib) \\1 *.h\n").unwrap();
+        let argv = vec!["cc".into(), "-Ithird_party/lib".into()];
+        let roots = vec![PathFragment::create("src.cc")];
+        fs.write_file(&PathFragment::create("/w/src.cc"), b"")
+            .unwrap();
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &PathFragment::create("/w"),
+            &argv,
+            &roots,
+            &roots,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .is_err());
     }
 }
