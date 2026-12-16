@@ -875,6 +875,109 @@ fn java_compile_reduced_classpath_falls_back_to_the_full_classpath() {
     );
 }
 
+/// Runs a `BAZEL`-mode `JavaCompile` whose tool is `script`; returns the result and the jar path.
+fn run_java_compile_script(
+    tag: &str,
+    script: impl Fn(&str, &str) -> String,
+) -> (ActionExecutionOutcome, std::path::PathBuf) {
+    let w = ws(tag);
+    let er = std::path::PathBuf::from(w.execroot.path_string());
+    for (rel, body) in [
+        ("pkg/A.java", "class A {}"),
+        ("pkg/a.jar", "a"),
+        ("pkg/b.jar", "b"),
+        ("bazel-out/k8-fastbuild/bin/pkg/a.jdeps", ""),
+    ] {
+        let p = er.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    let jar = "bazel-out/k8-fastbuild/bin/pkg/x.jar";
+    let jdeps = "bazel-out/k8-fastbuild/bin/pkg/x.jdeps";
+    let params = format!("{jar}-1.params");
+    let mut a = spawn(
+        "Javac",
+        "",
+        vec![
+            src("pkg/A.java"),
+            src("pkg/a.jar"),
+            src("pkg/b.jar"),
+            out("bazel-out/k8-fastbuild/bin/pkg/a.jdeps"),
+        ],
+        vec![out(jar), out(jdeps)],
+        &[],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        argv, java_compile, ..
+    } = &mut a
+    {
+        *argv = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            script(jar, jdeps),
+            "sh".into(),
+            format!("@{params}"),
+        ];
+        *java_compile = Some(Box::new(zel_analysis::JavaCompileSpec {
+            classpath_mode: "BAZEL".into(),
+            classpath_arg_index: 1,
+            classpath_params_path: params.clone(),
+            transitive_inputs: vec!["pkg/a.jar".into(), "pkg/b.jar".into()],
+            direct_jars: vec!["pkg/a.jar".into()],
+            dependency_artifacts: vec!["bazel-out/k8-fastbuild/bin/pkg/a.jdeps".into()],
+            mandatory_inputs: vec!["pkg/A.java".into()],
+            deps_proto: jdeps.into(),
+        }));
+    }
+    let opts = ExecOptions {
+        runtime: Some(runtime(&w, StrategyOptions::default(), 4.0)),
+        ..Default::default()
+    };
+    let r = run(&a, &w, &CompactPersistentActionCache::new(), &opts);
+    (r, er.join(jar))
+}
+
+/// Real JavaBuilder exits non-zero when the reduced classpath misses transitive jars, while
+/// still writing `requires_reduced_classpath_fallback = true` into the `.jdeps`: the action must
+/// retry with the full classpath instead of failing.
+#[test]
+fn java_compile_reduced_attempt_with_nonzero_exit_still_falls_back() {
+    let (r, jar) = run_java_compile_script("javared_nz", |jar, jdeps| {
+        format!(
+            "P=${{1#@}}; if grep -q BAZEL_REDUCED \"$P\"; then printf \"\\050\\001\" > {jdeps}; exit 1; else cp \"$P\" {jar}; : > {jdeps}; fi"
+        )
+    });
+    assert!(r.succeeded(), "{:?}", r.failure);
+    assert_eq!(
+        std::fs::read_to_string(jar).unwrap(),
+        "--classpath\npkg/a.jar\npkg/b.jar\n--reduce_classpath_mode\nBAZEL_FALLBACK\n"
+    );
+}
+
+/// A non-zero exit without the fallback marker is a plain compile failure.
+#[test]
+fn java_compile_nonzero_exit_without_fallback_marker_fails() {
+    let (r, _) = run_java_compile_script("javared_nz_plain", |_, jdeps| {
+        format!(": > {jdeps}; exit 1")
+    });
+    assert!(!r.succeeded());
+}
+
+/// `JavaCompileAction.readFullOutputDeps`: `.jdeps` with `success = false` fails the action
+/// even when the tool exited 0.
+#[test]
+fn java_compile_jdeps_success_false_fails_the_action() {
+    let (r, _) = run_java_compile_script("javared_success_false", |jar, jdeps| {
+        format!("printf \"\\030\\000\" > {jdeps}; : > {jar}")
+    });
+    assert!(!r.succeeded(), "success=false must fail the compile");
+    let msg = format!("{:?}", r.failure);
+    assert!(
+        msg.contains("JavaBuilder reported compilation failure"),
+        "{msg}"
+    );
+}
+
 #[test]
 fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
     let w = ws("parity_exec");
