@@ -32,6 +32,7 @@ impl std::error::Error for DecodeError {}
 /// Low-level Protobuf binary wire-format primitives (proto3).
 pub mod dynamic;
 pub mod embedded;
+pub mod output_service;
 pub mod reapi;
 pub mod schema;
 
