@@ -558,7 +558,7 @@ pub fn windows_sandbox_supported(binary: &Path) -> bool {
 }
 
 /// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):
-/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-N] [-w writable]... [-b blocked]... -- <argv>`.
+/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-N (no network)] [-w writable]... [-b blocked]... -- <argv>`.
 #[derive(Debug, Clone, Default)]
 pub struct WindowsSandboxCommandLineBuilder {
     pub binary: String,
@@ -585,7 +585,8 @@ impl WindowsSandboxCommandLineBuilder {
             out.push("-t".into());
             out.push(k.as_secs().to_string());
         }
-        if self.allow_network {
+        // `-N` disables network access in the Windows sandbox binary.
+        if !self.allow_network {
             out.push("-N".into());
         }
         for w in &self.writable_paths {
@@ -1965,13 +1966,22 @@ impl SandboxRunner {
         if let Some(t) = env.get("TEST_TMPDIR") {
             add(&mut w, "TEST_TMPDIR", t)?;
         }
-        let Some(tmpdir) = env.get("TMPDIR") else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TMPDIR environment variable is not set",
-            ));
-        };
-        add(&mut w, "TMPDIR", tmpdir)?;
+        if self.kind == SandboxKind::Windows {
+            // Windows local env rewriting sets TEMP/TMP instead of TMPDIR.
+            for var in ["TMPDIR", "TEMP", "TMP"] {
+                if let Some(t) = env.get(var) {
+                    add(&mut w, var, t)?;
+                }
+            }
+        } else {
+            let Some(tmpdir) = env.get("TMPDIR") else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TMPDIR environment variable is not set",
+                ));
+            };
+            add(&mut w, "TMPDIR", tmpdir)?;
+        }
         for p in &self.options.writable_paths {
             let path = Path::new(p);
             if !path.is_absolute() {
@@ -3470,7 +3480,7 @@ mod windows_sandbox_tests {
             working_directory: Some("sb/execroot".into()),
             timeout: Some(Duration::from_secs(5)),
             kill_delay: Some(Duration::from_secs(2)),
-            allow_network: true,
+            allow_network: false,
             writable_paths: vec!["out".into()],
             blocked_paths: vec!["secret".into()],
         };

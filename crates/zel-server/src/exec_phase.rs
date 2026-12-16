@@ -158,8 +158,9 @@ fn resolve_windows_sandbox(
     client_env: &BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, String> {
     let raw = opt_last(parsed, "experimental_use_windows_sandbox").unwrap_or_default();
+    // The flag defaults to off, so an unset value never enables the sandbox.
     let mode = if raw.is_empty() {
-        WindowsSandboxMode::Auto
+        WindowsSandboxMode::No
     } else {
         WindowsSandboxMode::parse(&raw).map_err(|_| {
             flag_err(
@@ -174,8 +175,18 @@ fn resolve_windows_sandbox(
     let path = if Path::new(&name).components().count() > 1 || Path::new(&name).is_absolute() {
         PathBuf::from(&name)
     } else {
-        zel_exec::windows_env::resolve_windows_executable(&name, client_env)
-            .unwrap_or_else(|| PathBuf::from(&name))
+        // A bare name is only looked up on PATH, never in the working directory.
+        match zel_exec::windows_env::resolve_windows_executable(&name, client_env) {
+            Some(p) => p,
+            None => {
+                return match mode {
+                    WindowsSandboxMode::Yes => Err(format!(
+                        "windows-sandbox explicitly requested but \"{name}\" could not be found or is not valid"
+                    )),
+                    _ => Ok(None),
+                }
+            }
+        }
     };
     Ok(should_use_windows_sandbox(mode, &path)?.then_some(path))
 }
@@ -245,7 +256,16 @@ pub(crate) fn exec_config_with_env(
     // Without a client environment (flag validation only) the binary cannot be located.
     let windows_sandbox = match client_env {
         Some(env) => resolve_windows_sandbox(parsed, env)?,
-        None => None,
+        // Flag validation only: assume the binary exists unless the sandbox is off, so that
+        // `--spawn_strategy=windows-sandbox` is not rejected before the real lookup.
+        None => cfg!(windows)
+            .then(|| {
+                opt_last(parsed, "experimental_use_windows_sandbox")
+                    .and_then(|v| WindowsSandboxMode::parse(&v).ok())
+                    .is_some_and(|m| m != WindowsSandboxMode::No)
+            })
+            .unwrap_or(false)
+            .then(PathBuf::new),
     };
     av.windows_sandbox = windows_sandbox.is_some();
     let any_sandbox =
