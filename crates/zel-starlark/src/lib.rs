@@ -286,6 +286,7 @@ impl EvalContext {
             stmt_block_depth: 0,
         };
         ctx.init_builtins();
+        ctx.debugger = debug::global_debugger();
         ctx
     }
 

@@ -229,6 +229,8 @@ struct Shared {
     next_thread_id: AtomicI64,
     /// True while a client is attached and has started debugging.
     active: AtomicBool,
+    /// Log every request to stderr (`--experimental_skylark_debug_verbose_logging`).
+    verbose: AtomicBool,
 }
 
 impl Shared {
@@ -267,6 +269,9 @@ impl Shared {
             return;
         };
         let seq = int_field(&fields, 1);
+        if self.verbose.load(Ordering::Relaxed) {
+            eprintln!("starlark debugger: request seq={seq} ({} bytes)", buf.len());
+        }
         let Some((kind, payload)) = fields.iter().find_map(|(n, f)| match f {
             Field::Bytes(b) if *n >= 101 => Some((*n, *b)),
             _ => None,
@@ -427,8 +432,14 @@ impl DebugServer {
                 threads: Mutex::new(HashMap::new()),
                 next_thread_id: AtomicI64::new(1),
                 active: AtomicBool::new(false),
+                verbose: AtomicBool::new(false),
             }),
         })
+    }
+
+    /// Logs each request to stderr.
+    pub fn set_verbose_logging(&self, verbose: bool) {
+        self.shared.verbose.store(verbose, Ordering::Relaxed);
     }
 
     pub fn port(&self) -> u16 {
@@ -498,6 +509,32 @@ impl DebugServer {
             }),
         })
     }
+}
+
+static GLOBAL: Mutex<Option<Arc<DebugServer>>> = Mutex::new(None);
+
+/// Installs `server` process-wide: every [`EvalContext`] created afterwards (on any thread)
+/// gets a debugger registered under the creating thread's name. Returns `false` if a server
+/// is already installed.
+pub fn install_global(server: Arc<DebugServer>) -> bool {
+    let mut global = GLOBAL.lock().unwrap();
+    if global.is_some() {
+        return false;
+    }
+    *global = Some(server);
+    true
+}
+
+/// The port of the installed global server, if any.
+pub fn global_port() -> Option<u16> {
+    GLOBAL.lock().unwrap().as_ref().map(|s| s.port())
+}
+
+/// Debugger for a new [`EvalContext`] on the current thread when a global server is installed.
+pub(crate) fn global_debugger() -> Option<Arc<dyn Debugger>> {
+    let server = GLOBAL.lock().unwrap().clone()?;
+    let current = std::thread::current();
+    Some(server.new_thread_debugger(current.name().unwrap_or("starlark")))
 }
 
 struct StepState {

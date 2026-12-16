@@ -436,6 +436,53 @@ impl BlazeRuntime {
         self.state_generation.fetch_add(1, Ordering::SeqCst);
     }
 
+    /// `--experimental_skylark_debug`: opens the Starlark debug server (once per server process),
+    /// waits for a debugger to attach, and optionally resets analysis so rules re-evaluate under
+    /// the debugger (`--experimental_skylark_debug_reset_analysis`).
+    fn start_starlark_debugger(
+        &self,
+        parsed: &ParsedCommandOptions,
+        stderr: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let port = parsed
+            .get_int("experimental_skylark_debug_server_port")
+            .unwrap_or(7300);
+        let port = u16::try_from(port).map_err(|_| format!("invalid debug server port: {port}"))?;
+        if let Some(active) = zel_starlark::debug::global_port() {
+            writeln_bytes(
+                stderr,
+                &format!("INFO: Starlark debug server already listening on port {active}"),
+            );
+        } else {
+            let server = zel_starlark::debug::DebugServer::bind(port)
+                .map_err(|e| format!("cannot open Starlark debug server on port {port}: {e}"))?;
+            server.set_verbose_logging(
+                parsed
+                    .get_bool("experimental_skylark_debug_verbose_logging")
+                    .unwrap_or(false),
+            );
+            writeln_bytes(
+                stderr,
+                &format!(
+                    "Waiting for the Starlark debugger to attach on port {}...",
+                    server.port()
+                ),
+            );
+            server
+                .wait_for_client()
+                .map_err(|e| format!("Starlark debugger did not attach: {e}"))?;
+            zel_starlark::debug::install_global(std::sync::Arc::new(server));
+        }
+        if parsed
+            .get_bool("experimental_skylark_debug_reset_analysis")
+            .unwrap_or(false)
+        {
+            self.skyframe.discard_analysis_cache();
+            self.invalidate_analysis_cache();
+        }
+        Ok(())
+    }
+
     pub(crate) fn invalidate_analysis_cache(&self) {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
@@ -1454,6 +1501,15 @@ impl BlazeRuntime {
             self,
             parsed.get_bool("discard_analysis_cache").unwrap_or(false),
         );
+        if parsed
+            .get_bool("experimental_skylark_debug")
+            .unwrap_or(false)
+        {
+            if let Err(e) = self.start_starlark_debugger(&parsed, stderr) {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                return ExitCode::COMMAND_LINE_ERROR;
+            }
+        }
         if !parsed.raw_starlark_args.is_empty() && self.in_workspace() {
             let sl_loader = self.make_loader(&parsed);
             let sl_rel = self.command_relative_dir(&parsed);

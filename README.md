@@ -53,8 +53,11 @@ Pass `--debug_port=PORT` (`0` picks a free port) to start the Starlark debugger 
 interpreter waits for a client speaking Bazel's length-delimited `starlark_debugging.proto`
 (breakpoints with optional conditions, stepping, pause, frame listing, value inspection and
 expression evaluation) to connect and send `StartDebugging`. The hook is the
-`zel_starlark::debug` module (`DebugServer`, `Debugger`). Wiring it to the
-`--experimental_skylark_debug*` build flags and analysis reset is not done yet.
+`zel_starlark::debug` module (`DebugServer`, `Debugger`). `zel build --experimental_skylark_debug`
+opens the same server on `--experimental_skylark_debug_server_port` (default 7300), waits for a
+debugger to attach before running the build, and with `--experimental_skylark_debug_reset_analysis`
+discards the analysis cache first so rules re-evaluate under the debugger;
+`--experimental_skylark_debug_verbose_logging` logs requests to stderr.
 
 ### With Bazel (`@rules_rs`) or Zel (Self-Hosted)
 
