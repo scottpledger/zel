@@ -140,6 +140,41 @@ jobs:
               & $zel --output_base=$ob --install_base=$install build --noenable_bzlmod //:hello
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               if ((Get-Content $pidFile) -ne $serverPid) { throw "Daemon was not reused" }
+              # Multi-target build against the same daemon.
+              Set-Content -Path (Join-Path $ws "BUILD") -Value @('filegroup(name = "hello", srcs = ["hello.txt"])', 'filegroup(name = "hello2", srcs = [":hello"])', 'genrule(name = "gen", srcs = ["hello.txt"], outs = ["gen.txt"], cmd = "echo gen > $@")')
+              & $zel --output_base=$ob --install_base=$install build --noenable_bzlmod //:hello //:hello2 //:gen
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              # Concurrent clients serialize on the command lock (LockFileEx) and share the daemon.
+              $jobs = 1..3 | ForEach-Object {
+                Start-Job -ArgumentList $zel, $ob, $install, $ws -ScriptBlock {
+                  param($z, $o, $i, $w)
+                  Set-Location $w
+                  & $z --output_base=$o --install_base=$i build --noenable_bzlmod //:hello //:gen 2>&1
+                  $LASTEXITCODE
+                }
+              }
+              $results = $jobs | Wait-Job | Receive-Job
+              $jobs | Remove-Job
+              if (($results | Where-Object { $_ -is [int] -and $_ -ne 0 }).Count -ne 0) { throw "Concurrent client failed: $results" }
+              if ((Get-Content $pidFile) -ne $serverPid) { throw "Daemon restarted under concurrent clients" }
+              # Explicit shutdown terminates the daemon process.
+              & $zel --output_base=$ob --install_base=$install shutdown
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              Start-Sleep -Seconds 2
+              if (Get-Process -Id ([int]$serverPid) -ErrorAction SilentlyContinue) { throw "Daemon still running after shutdown" }
+              # Idle timeout: the daemon exits by itself after --max_idle_secs.
+              & $zel --output_base=$ob --install_base=$install --max_idle_secs=3 info release
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              $idlePid = [int](Get-Content $pidFile)
+              Start-Sleep -Seconds 15
+              if (Get-Process -Id $idlePid -ErrorAction SilentlyContinue) { throw "Daemon did not exit after idle timeout" }
+              # Detached async clean finishes after the server exits.
+              & $zel --output_base=$ob --install_base=$install build --noenable_bzlmod //:hello
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              & $zel --output_base=$ob --install_base=$install clean --expunge --async
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+              for ($n = 0; $n -lt 60 -and (Test-Path (Join-Path $ob "execroot")); $n++) { Start-Sleep -Seconds 1 }
+              if (Test-Path (Join-Path $ob "execroot")) { throw "Async clean left execroot behind" }
             } finally {
               & $zel --output_base=$ob --install_base=$install shutdown
               Pop-Location
