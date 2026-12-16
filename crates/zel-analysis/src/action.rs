@@ -1248,7 +1248,11 @@ impl Action {
                         if self.mnemonic == "Genrule" {
                             format!("Executing genrule {}", self.owner)
                         } else {
-                            format!("Running {} for {}", self.mnemonic, self.owner)
+                            // `SpawnAction.getProgressMessage` default: `<mnemonic> <primary output>`.
+                            match self.outputs.first() {
+                                Some(o) => format!("{} {}", self.mnemonic, o.exec_path),
+                                None => format!("{} {}", self.mnemonic, self.owner),
+                            }
                         }
                     }),
                     argv,
@@ -1331,6 +1335,8 @@ impl Action {
                         input_path,
                         output: output.clone(),
                         is_executable: *is_executable,
+                        progress_message: self.progress_message.clone(),
+                        target_type: self.symlink_target_type,
                     });
                 }
             }
@@ -1938,6 +1944,50 @@ mod tests {
         );
         pseudo.is_pseudo = true;
         assert!(pseudo.lower().is_empty());
+    }
+
+    #[test]
+    fn lowering_preserves_symlink_metadata_and_default_spawn_progress() {
+        let mut sym = Action::new(
+            Label::parse_canonical("//a:l").unwrap(),
+            "UnresolvedSymlink",
+            ActionKind::Symlink {
+                target_file: None,
+                target_path: Some("../x".into()),
+                is_executable: false,
+            },
+        );
+        sym.outputs.push(art("a/link"));
+        sym.symlink_target_type = SymlinkTargetType::Directory;
+        sym.progress_message = Some("Linking it".into());
+        match &sym.lower()[0] {
+            ActionAnalysisMetadata::SymlinkAction {
+                progress_message,
+                target_type,
+                ..
+            } => {
+                assert_eq!(progress_message.as_deref(), Some("Linking it"));
+                assert_eq!(*target_type, SymlinkTargetType::Directory);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mut spawn = Action::new(
+            Label::parse_canonical("//a:s").unwrap(),
+            "Foo",
+            ActionKind::Spawn {
+                executable: "/bin/true".into(),
+                arguments: vec![],
+                shell_command: None,
+            },
+        );
+        spawn.outputs.push(art("a/out"));
+        match spawn.lower().last().unwrap() {
+            ActionAnalysisMetadata::SpawnAction { progress_message, .. } => {
+                assert_eq!(progress_message, "Foo bazel-out/k8-fastbuild/bin/a/out");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     #[test]

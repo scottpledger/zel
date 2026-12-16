@@ -976,8 +976,31 @@ fn command_line(
     Ok(out)
 }
 
-fn substitute_progress(msg: &str, label: &Label, inputs: &[Artifact], outputs: &[Artifact]) -> String {
-    msg.replace("%{label}", &label.canonical_form())
+/// `Label.getDisplayForm(mainRepoMapping)`: `//pkg:name` for the main repository, `@apparent//pkg:name`
+/// when the main repository's mapping has an apparent name for the label's repository, otherwise
+/// the canonical `@@repo//pkg:name`.
+fn display_label(st: &CtxState, label: &Label) -> String {
+    let repo = label.package_identifier().repository();
+    if repo.is_main() {
+        return label.canonical_form();
+    }
+    let canonical = label.canonical_form();
+    for (apparent, canon) in st.inputs.resolver.repo_mapping_entries("") {
+        if !apparent.is_empty() && canon == repo.name() {
+            return canonical.replacen("@@", "@", 1).replacen(repo.name(), &apparent, 1);
+        }
+    }
+    canonical
+}
+
+/// Expands `%{label}` (display form, with ` [for tool]` in tool configurations), `%{input}` and
+/// `%{output}` like `StarlarkActionFactory`'s progress-message expansion.
+fn substitute_progress(st: &CtxState, label: &Label, inputs: &[Artifact], outputs: &[Artifact], msg: &str) -> String {
+    let mut label_str = display_label(st, label);
+    if st.cfg.is_exec {
+        label_str.push_str(" [for tool]");
+    }
+    msg.replace("%{label}", &label_str)
         .replace("%{input}", inputs.first().map(|a| a.root_relative_path.path_string()).unwrap_or(""))
         .replace("%{output}", outputs.first().map(|a| a.root_relative_path.path_string()).unwrap_or(""))
 }
@@ -1295,7 +1318,7 @@ fn actions_method(
             }
             a.outputs.push(out.clone());
             a.progress_message = Some(match progress {
-                Some(p) => substitute_progress(&p, &st.label, &a.inputs, &a.outputs),
+                Some(p) => substitute_progress(st, &st.label, &a.inputs, &a.outputs, &p),
                 None => format!("Creating symlink {}", out.root_relative_path),
             });
             st.register(a)?;
@@ -1694,7 +1717,7 @@ fn run_action(
     let progress = get("progress_message")
         .map(|p| want_str(p, func, "progress_message"))
         .transpose()?
-        .map(|p| substitute_progress(&p, &st.label, &inputs, &outputs));
+        .map(|p| substitute_progress(st, &st.label, &inputs, &outputs, &p));
     let mut all_outputs = outputs;
     if let Some(s) = &stdout {
         all_outputs.push(s.clone());

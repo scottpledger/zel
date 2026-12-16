@@ -28,6 +28,8 @@ fn unresolved_symlink_keeps_raw_relative_target() {
         input_path: PathFragment::create("../some/relative/path"),
         output: out,
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let cache = CompactPersistentActionCache::new();
     let reporter = Reporter::new();
@@ -161,6 +163,8 @@ fn executable_symlink_validation_tree_dangling_check_self_cycle_and_minimal_runf
         input_path: PathFragment::create("pkg/adir"),
         output: sym_out,
         is_executable: true,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let r_sym = execute_action_with(
         &bad_sym,
@@ -330,6 +334,8 @@ fn tool_runfiles_unresolved_relative_symlink_executes_in_sandbox() {
         input_path: PathFragment::create("../../../../../ext_py/bin/python3"),
         output: venv_py_art.clone(),
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
 
     // Action 2: Sandboxed spawn using `bundler` as a tool.
@@ -492,12 +498,16 @@ fn source_symlink_manifest_action_records_unresolved_targets_and_caches() {
         input_path: PathFragment::create("../real.txt"),
         output: unres_rel_art.clone(),
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let sym_abs_act = ActionAnalysisMetadata::SymlinkAction {
         owner: owner.clone(),
         input_path: PathFragment::create("/etc/hosts"),
         output: unres_abs_art.clone(),
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
 
     let mut entries = BTreeMap::new();
@@ -621,6 +631,8 @@ fn source_symlink_manifest_action_records_unresolved_targets_and_caches() {
         input_path: PathFragment::create("../other.txt"),
         output: unres_rel_art,
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let acts_v2 = [&sym_rel_act_v2, &sym_abs_act, &mf_act];
     let sched3 = zel_exec::execute_actions(

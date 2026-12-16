@@ -214,6 +214,8 @@ fn rewinds_evicted_remote_executable_symlink_target() {
         input_path: target.exec_path,
         output: link.clone(),
         is_executable: true,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let reporter = Reporter::new();
     reporter.add_action_listener(Arc::new(EvictOnce(server.clone(), AtomicBool::new(false))));
