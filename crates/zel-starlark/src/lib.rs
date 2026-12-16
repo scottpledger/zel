@@ -5365,6 +5365,41 @@ fn construct_native_provider(
     mut eval_kw: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>, StarlarkError> {
     match name {
+        "ToolchainInfo" => {
+            if eval_pos.len() > 1 {
+                return Err(StarlarkError(format!(
+                    "ToolchainInfo() accepts at most 1 positional argument, got {}",
+                    eval_pos.len()
+                )));
+            }
+            // Bazel rewrites leading `$`/`:` in field names to `_`.
+            let fix = |k: &str| match k.chars().next() {
+                Some('$') | Some(':') => format!("_{}", &k[1..]),
+                _ => k.to_string(),
+            };
+            let mut out = BTreeMap::new();
+            if let Some(p) = eval_pos.first() {
+                let Value::Dict(d) = p else {
+                    return Err(StarlarkError(format!(
+                        "ToolchainInfo() positional argument must be a dict, got {}",
+                        p.type_name()
+                    )));
+                };
+                for (k, v) in d.lock().unwrap().entries.iter() {
+                    let Value::String(ks) = k else {
+                        return Err(StarlarkError(format!(
+                            "ToolchainInfo() dict keys must be strings, got {}",
+                            k.type_name()
+                        )));
+                    };
+                    out.insert(fix(ks), v.clone());
+                }
+            }
+            for (k, v) in eval_kw {
+                out.insert(fix(&k), v);
+            }
+            Ok(out)
+        }
         "ExecutionInfo" => {
             if eval_pos.len() > 2 {
                 return Err(StarlarkError(format!(
