@@ -1082,14 +1082,10 @@ fn macos_cpu_ticks() -> Option<(u64, u64)> {
     // Ticks are ordered user, system, idle, nice.
     let mut ticks = [0i32; 4];
     let mut count = 4u32;
-    let rc = unsafe {
-        host_statistics(
-            mach_host_self(),
-            HOST_CPU_LOAD_INFO,
-            ticks.as_mut_ptr(),
-            &mut count,
-        )
-    };
+    // `mach_host_self` hands out a new send right on every call; take it once.
+    static HOST: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let host = *HOST.get_or_init(|| unsafe { mach_host_self() });
+    let rc = unsafe { host_statistics(host, HOST_CPU_LOAD_INFO, ticks.as_mut_ptr(), &mut count) };
     if rc != 0 {
         return None;
     }
