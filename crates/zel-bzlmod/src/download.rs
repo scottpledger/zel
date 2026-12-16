@@ -1806,7 +1806,7 @@ impl Downloader {
         let budget = (self.retries + 1)
             .saturating_sub(attempt)
             .saturating_sub(RESUME_FAILURES.with(|c| c.get()))
-            .max(1);
+            .max(u32::from(self.retries > 0));
         let mut failures = 0u32;
         let mut hops = 0u32;
         while failures < budget && hops < 100_000 {
