@@ -1218,7 +1218,15 @@ pub fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::ParentDir => {
-                out.pop();
+                // Only a normal component can be cancelled; a leading `..` on a relative path is
+                // kept, and `..` at a root stays at the root (`StarlarkPath`/`PathFragment`).
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                }
             }
             Component::CurDir => {}
             o => out.push(o.as_os_str()),
@@ -1895,7 +1903,7 @@ fn dispatch_object_inner(
                     errno_text(&e)
                 ))
             })?;
-            Ok(str_value(latin1_bytes_to_string(&b)))
+            Ok(str_value(decode_file_bytes(&b)))
         }
         "file" => {
             let v = kwr.get("path").unwrap();
@@ -1903,7 +1911,7 @@ fn dispatch_object_inner(
             data.check_writable(&p)?;
             let content = str_arg(args, kwr, 1, "content", "")?;
             let exec = bool_arg(args, kwr, 2, "executable", true);
-            write_file(&p, content.as_bytes(), exec)?;
+            write_file(&p, &encode_file_string(&content), exec)?;
             Ok(Value::None)
         }
         "template" => {
@@ -1932,7 +1940,8 @@ fn dispatch_object_inner(
                 ))
             })?;
             for (k, val) in subs {
-                content = replace_bytes(&content, k.as_bytes(), val.as_bytes());
+                content =
+                    replace_bytes(&content, &encode_file_string(&k), &encode_file_string(&val));
             }
             let exec = bool_arg(args, kwr, 3, "executable", true);
             write_file(&p, &content, exec)?;
@@ -2703,13 +2712,46 @@ fn errno_text(e: &std::io::Error) -> String {
     }
 }
 
-/// Decodes raw file bytes as Bazel does (ISO-8859-1 chars holding the raw bytes), then re-exposes the
-/// original bytes as the string's UTF-8 content when they are valid UTF-8.
-fn latin1_bytes_to_string(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b.iter().map(|&c| c as char).collect(),
+/// Start of the private-use block that carries bytes which are not valid UTF-8.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+/// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
+/// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
+/// (Bazel keeps raw bytes as ISO-8859-1 chars, which Rust strings cannot round-trip next to Unicode).
+fn decode_file_bytes(mut b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    loop {
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let (good, rest) = b.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap());
+                let bad = e.error_len().unwrap_or(rest.len());
+                for &c in &rest[..bad] {
+                    out.push(char::from_u32(RAW_BYTE_BASE + c as u32).unwrap());
+                }
+                b = &rest[bad..];
+            }
+        }
     }
+}
+
+/// Inverse of [`decode_file_bytes`] for `rctx.file()` / `rctx.template()`.
+fn encode_file_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&cp) {
+            out.push((cp - RAW_BYTE_BASE) as u8);
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 fn is_path_entry_absolute(d: &str, is_windows: bool) -> bool {
@@ -3295,6 +3337,32 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_leading_parent_dirs() {
+        assert_eq!(normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(
+            normalize(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn file_bytes_round_trip_through_string() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        for bytes in [
+            all.clone(),
+            b"caf\xc3\xa9 ok".to_vec(),
+            b"\xff\xfe\xc3".to_vec(),
+            b"a\xe2\x82".to_vec(),
+        ] {
+            assert_eq!(encode_file_string(&decode_file_bytes(&bytes)), bytes);
+        }
+        assert_eq!(decode_file_bytes("é".as_bytes()), "é");
+    }
 
     fn test_context(dir: PathBuf) -> CtxData {
         CtxData {
