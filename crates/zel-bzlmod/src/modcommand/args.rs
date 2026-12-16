@@ -429,32 +429,20 @@ fn parse_repo_relative_label(label: &str) -> Result<String, String> {
         Some((p, n)) => (p, n.to_string()),
         None => (rest, rest.rsplit('/').next().unwrap_or("").to_string()),
     };
-    if name.is_empty() {
-        return Err(format!("invalid label '{label}': empty target name"));
-    }
-    if name.contains(':') {
+    // Normalize a trailing `/.` of the implicit target's package like the label parser.
+    let (pkg, name) = match (pkg.strip_suffix("/."), rest.contains(':')) {
+        (Some(p), false) => (p, p.rsplit('/').next().unwrap_or("").to_string()),
+        _ => (pkg, name),
+    };
+    if let Err(e) = zel_cmdline::validator::validate_package_name(pkg) {
         return Err(format!(
-            "invalid label '{label}': target names may not contain ':'"
+            "invalid label '{label}': invalid package name '{pkg}': {e}"
         ));
     }
-    if pkg.ends_with("/...") || pkg == "..." {
+    if let Err(e) = zel_cmdline::validator::validate_target_name(&name) {
         return Err(format!(
-            "invalid label '{label}': package names may not end with '/...'"
+            "invalid label '{label}': invalid target name '{name}': {e}"
         ));
-    }
-    if !pkg.is_empty() {
-        for seg in pkg.split('/') {
-            if seg.is_empty() {
-                return Err(format!(
-                    "invalid label '{label}': package names may not contain '//' path separators or end with '/'"
-                ));
-            }
-            if seg == "." || seg == ".." {
-                return Err(format!(
-                    "invalid label '{label}': package names may not contain '.' or '..' segments"
-                ));
-            }
-        }
     }
     Ok(format!("//{pkg}:{name}"))
 }
