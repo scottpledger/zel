@@ -929,15 +929,24 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         .is_none();
     // `--announce_rc` is an option of the invoked command: arguments after a `--` terminator are residue
     // (e.g. the flags `canonicalize-flags` is asked to canonicalize) and never set it.
+    // Boolean semantics: the last occurrence wins (`--noannounce_rc` turns it back off).
     let announce_rc = !shutdown_without_server
         && expanded_cmd_args
             .iter()
             .take_while(|a| a.as_str() != "--")
-            .any(|a| a == "--announce_rc" || a == "--announce_rc=true");
+            .fold(false, |acc, a| match a.as_str() {
+                "--announce_rc" | "--announce_rc=true" | "--announce_rc=1"
+                | "--announce_rc=yes" => true,
+                "--noannounce_rc"
+                | "--announce_rc=false"
+                | "--announce_rc=0"
+                | "--announce_rc=no" => false,
+                _ => acc,
+            });
     let is_emacs = std::env::var("EMACS").ok().as_deref() == Some("t")
         || std::env::var_os("INSIDE_EMACS").is_some();
     if announce_rc {
-        for l in startup_provenance_lines(&startup, ", ") {
+        for l in startup_provenance_lines(&startup, " ") {
             let _ = writeln!(stderr_writer, "{l}");
         }
         // The launcher's own `common` chunk (blaze.cc passes --isatty/--terminal_columns/[--emacs]
@@ -946,7 +955,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         let _ = writeln!(
             stderr_writer,
             "INFO: Options provided by the client:\n  Inherited 'common' options: --isatty={} --terminal_columns={}{emacs_suffix}",
-            if zel_server::sys::is_tty(2) { 1 } else { 0 },
+            if zel_server::sys::is_standard_terminal() { 1 } else { 0 },
             zel_server::sys::terminal_columns(2)
         );
         for diag in &rc_diagnostics {
@@ -1053,7 +1062,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
             full_argv_bytes.push(format!("--client_env={k}={v}").into_bytes());
         }
     }
-    let tty = zel_server::sys::is_tty(2);
+    let tty = zel_server::sys::is_standard_terminal();
     full_argv_bytes.push(format!("--isatty={}", if tty { 1 } else { 0 }).into_bytes());
     full_argv_bytes.push(
         format!(

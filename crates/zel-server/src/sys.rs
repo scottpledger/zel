@@ -492,6 +492,18 @@ pub fn is_tty(fd: i32) -> bool {
     }
 }
 
+/// `blaze_util::IsStandardTerminal`: stdout and stderr are terminals and `TERM` is set and not
+/// `dumb`.
+pub fn is_standard_terminal() -> bool {
+    if !is_tty(1) || !is_tty(2) {
+        return false;
+    }
+    match std::env::var("TERM") {
+        Ok(t) => !t.is_empty() && t != "dumb",
+        Err(_) => false,
+    }
+}
+
 /// Terminal `(columns, rows)` of `fd` (`TIOCGWINSZ`), falling back to `$COLUMNS`/`$LINES`, then `(80, 24)`.
 pub fn terminal_size(fd: i32) -> (usize, usize) {
     #[cfg(not(unix))]

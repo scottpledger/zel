@@ -326,3 +326,17 @@ fn generated_license_matches_merge_licenses_recipe() {
         .unwrap();
     assert!(o.status.success(), "{}{}", s(&o.stdout), s(&o.stderr));
 }
+
+#[cfg(unix)]
+#[test]
+fn noannounce_rc_after_announce_rc_wins() {
+    let w = Ws::new("noann", "rc_announce");
+    let o = w.run(
+        &[],
+        &["build", "--announce_rc", "--noannounce_rc", "//:g"],
+        &[],
+    );
+    let err = s(&o.stderr);
+    assert!(!err.contains("Reading 'startup' options"), "{err}");
+    assert!(!err.contains("Options provided by the client"), "{err}");
+}
