@@ -75,6 +75,8 @@ struct Daemon {
     /// Cancel flag of the running command when it was started with `RunRequest.preemptible`
     /// (`CommandManager.preemptEligibleCommands`).
     preemptible: Mutex<Option<Arc<AtomicBool>>>,
+    /// Set by the `PidFileWatcher` thread once `server.pid.txt` no longer names this server.
+    pid_lost: AtomicBool,
 }
 
 /// Returned by [`serve_grpc`] when `server.pid.txt` vanished or no longer names this server
@@ -727,6 +729,52 @@ fn run_locked(
 
 const PID_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 
+/// `PidFileWatcher`: every few seconds `server.pid.txt` must still name this server. Runs on its
+/// own thread so blocking idle work (action cache save, GC) cannot delay it; if the serve loop
+/// does not exit promptly after ownership is lost, halt like Bazel (exit 37) without touching any
+/// status file.
+fn spawn_pid_file_watcher(d: &Arc<Daemon>, pid_file: zel_vfs::PathFragment, done: Arc<AtomicBool>) {
+    let d = Arc::clone(d);
+    let _ = std::thread::Builder::new()
+        .name("zel-pid-watcher".into())
+        .spawn(move || {
+            let sleep_until = |dur: Duration| {
+                let t = Instant::now();
+                while t.elapsed() < dur && !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            while !done.load(Ordering::SeqCst) {
+                sleep_until(PID_FILE_CHECK_INTERVAL);
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let shutting_down = d.shutdown.load(Ordering::SeqCst)
+                    || d.rt.shutdown_requested.load(Ordering::SeqCst)
+                    || d.rt.expunge_requested.load(Ordering::SeqCst);
+                // The shutdown flags are re-read after the pid read: an async expunge sets them
+                // before it moves the output base (and the pid file) away.
+                if !pid_file_matches(&d, &pid_file)
+                    && !(shutting_down
+                        || d.shutdown.load(Ordering::SeqCst)
+                        || d.rt.shutdown_requested.load(Ordering::SeqCst)
+                        || d.rt.expunge_requested.load(Ordering::SeqCst))
+                {
+                    eprintln!(
+                        "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
+                        d.rt.server_pid
+                    );
+                    d.pid_lost.store(true, Ordering::SeqCst);
+                    sleep_until(Duration::from_secs(10));
+                    if !done.load(Ordering::SeqCst) {
+                        std::process::exit(37);
+                    }
+                    return;
+                }
+            }
+        });
+}
+
 fn pid_file_matches(d: &Daemon, pid_file: &zel_vfs::PathFragment) -> bool {
     match d.rt.fs.read_file(pid_file) {
         Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == d.rt.server_pid.to_string(),
@@ -767,6 +815,7 @@ pub fn serve_grpc(
         running: Mutex::new(0),
         shutdown: AtomicBool::new(false),
         preemptible: Mutex::new(None),
+        pid_lost: AtomicBool::new(false),
     });
     listener.set_nonblocking(true)?;
     crate::sys::install_handler(crate::sys::SIGTERM);
@@ -776,7 +825,15 @@ pub fn serve_grpc(
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut pid_file_lost = false;
-    let mut last_pid_check = Instant::now();
+    let serve_done = Arc::new(AtomicBool::new(false));
+    struct DoneGuard(Arc<AtomicBool>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _done_guard = DoneGuard(Arc::clone(&serve_done));
+    spawn_pid_file_watcher(&d, pid_file.clone(), Arc::clone(&serve_done));
     loop {
         let mut accepted_client = false;
         match listener.accept() {
@@ -938,26 +995,10 @@ pub fn serve_grpc(
                 }
             }
         }
-        // `PidFileWatcher`: every few seconds, `server.pid.txt` must still name this server.
-        if last_pid_check.elapsed() >= PID_FILE_CHECK_INTERVAL {
-            last_pid_check = Instant::now();
-            let shutting_down = |d: &Daemon| {
-                d.shutdown.load(Ordering::SeqCst)
-                    || d.rt.shutdown_requested.load(Ordering::SeqCst)
-                    || d.rt.expunge_requested.load(Ordering::SeqCst)
-            };
-            // Re-check the shutdown flags after the pid read: an async expunge sets them before
-            // it moves the output base (and the pid file) away.
-            if !pid_file_matches(&d, &pid_file) && !shutting_down(&d) {
-                pid_file_lost = true;
-                // Another server may own the output base now: report on stderr only, never
-                // touch its log files.
-                eprintln!(
-                    "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
-                    d.rt.server_pid
-                );
-                break;
-            }
+        // `PidFileWatcher` runs on its own thread (it must not be delayed by idle work here).
+        if d.pid_lost.load(Ordering::SeqCst) {
+            pid_file_lost = true;
+            break;
         }
     }
     // Idle/signal exits must not clean up after a successor either: re-validate ownership.

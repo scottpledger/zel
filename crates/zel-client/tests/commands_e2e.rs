@@ -968,6 +968,84 @@ fn live_output_streaming_and_sigint_cancel() {
     );
 }
 
+/// Starts `build //:slow` (optionally `--preemptible`) and waits until its analysis is done, i.e.
+/// the daemon holds the command lock while the 120s action runs.
+#[cfg(unix)]
+fn start_slow_build(e: &Env, startup: &[&str], extra: &[&str]) -> std::process::Child {
+    let registry_flag = format!("--registry=file://{}", local_registry().display());
+    let mut args = vec!["build", registry_flag.as_str()];
+    args.extend_from_slice(extra);
+    args.push("//:slow");
+    let mut child = e
+        .cmd(startup, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    let start = Instant::now();
+    let mut seen = String::new();
+    let mut buf = [0u8; 1024];
+    while !seen.contains("Analyzed target //:slow") {
+        let n = stderr.read(&mut buf).unwrap();
+        assert!(n > 0, "stream closed early: {seen}");
+        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
+        assert!(start.elapsed() < Duration::from_secs(100), "{seen}");
+    }
+    // Keep draining so the client never blocks on a full pipe.
+    std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = stderr.read_to_end(&mut sink);
+    });
+    child
+}
+
+#[cfg(unix)]
+#[test]
+fn blocking_command_preempts_a_preemptible_one() {
+    let e = Env::new("preempt");
+    slow_workspace(&e);
+    e.run(&[], &["version"]);
+    let mut first = start_slow_build(&e, &["--preemptible"], &[]);
+    // A second (default, blocking) command preempts the preemptible build and then runs.
+    let t = Instant::now();
+    let second = e.run(&[], &["info", "release"]);
+    assert_eq!(second.status.code(), Some(0), "{}", s(&second.stderr));
+    assert!(
+        t.elapsed() < Duration::from_secs(60),
+        "second command waited for the preemptible one"
+    );
+    assert_eq!(
+        first.wait().unwrap().code(),
+        Some(8),
+        "preempted build exits INTERRUPTED"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_waiter_does_not_disturb_the_running_command() {
+    let e = Env::new("abandon");
+    slow_workspace(&e);
+    e.run(&[], &["version"]);
+    let mut first = start_slow_build(&e, &[], &[]);
+    // A waiter (non-preemptible holder) gives up: the holder must keep running.
+    let mut waiter = e.cmd(&[], &["info", "release"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    waiter.kill().unwrap();
+    let _ = waiter.wait();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        first.try_wait().unwrap().is_none(),
+        "the running command was disturbed by an abandoned waiter"
+    );
+    Command::new("kill")
+        .args(["-INT", &first.id().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(first.wait().unwrap().code(), Some(8));
+}
+
 #[test]
 fn test_print_action_and_mobile_install_parity() {
     let e = Env::new("pami");
