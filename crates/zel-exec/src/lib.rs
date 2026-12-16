@@ -2005,12 +2005,31 @@ fn scan_compile_inputs(
     if roots.is_empty() {
         return None;
     }
-    let Ok(reachable) = include_scanning::scan_transitive_includes(
+    // Optional `INCLUDE_HINTS` file (exec-root relative); an unreadable or malformed file keeps
+    // the full input set.
+    let hints = match execution_info.get("zel-include-hints") {
+        Some(path) if !path.is_empty() => {
+            let Ok(bytes) = fs.read_file(&execroot.get_relative_str(path)) else {
+                return None;
+            };
+            let Ok(text) = String::from_utf8(bytes) else {
+                return None;
+            };
+            let Ok(hints) = include_scanning::IncludeHints::parse(&text) else {
+                return None;
+            };
+            hints
+        }
+        _ => include_scanning::IncludeHints::empty(),
+    };
+    let Ok(reachable) = include_scanning::scan_transitive_includes_with(
         fs,
         execroot,
         &spawn.argv,
         &roots,
         &spawn.inputs,
+        &hints,
+        &include_scanning::LocalIncludeExtractor,
     ) else {
         return None;
     };
