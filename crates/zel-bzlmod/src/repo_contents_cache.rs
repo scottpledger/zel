@@ -331,7 +331,17 @@ impl RepoContentsCache {
             )
         };
 
-        let trash_dir = self.ensure_trash_dir()?;
+        // Leftovers of an interrupted pass are removed first (under the exclusive lock).
+        if let Ok(rd) = fs::read_dir(&self.path) {
+            for e in rd.flatten() {
+                if e.file_name().to_string_lossy().starts_with(TRASH_PATH) {
+                    let _ = remove_dir_all(&e.path());
+                }
+            }
+        }
+        // A private per-pass trash: only this directory is deleted after the lock is released.
+        let trash_dir = self.path.join(format!("{TRASH_PATH}-{}", generate_uuid()));
+        fs::create_dir_all(&trash_dir)?;
         let mut seen_hashes = std::collections::HashSet::new();
 
         let entries = match fs::read_dir(&self.path) {
@@ -402,14 +412,8 @@ impl RepoContentsCache {
 
         // Everything evictable has been renamed into the trash; release the lock before the
         // (slow) recursive delete so cache users are not blocked behind it.
-        // The trash is swapped for a fresh one under the lock, so a later pass never touches the
-        // directory being deleted here.
-        let doomed = self.path.join(format!("{TRASH_PATH}-{}", generate_uuid()));
-        let swapped = fs::rename(&trash_dir, &doomed).is_ok();
-        let _ = fs::create_dir_all(&trash_dir);
         drop(lock);
-        let _ = remove_dir_all(if swapped { &doomed } else { &trash_dir });
-        let _ = fs::create_dir_all(&trash_dir);
+        let _ = remove_dir_all(&trash_dir);
         Ok(())
     }
 }
@@ -463,19 +467,19 @@ mod filetime {
     use std::path::Path;
     use std::time::SystemTime;
 
-    pub struct FileTime(#[allow(dead_code)] pub SystemTime);
+    pub struct FileTime(pub SystemTime);
     impl FileTime {
         pub fn now() -> Self {
             Self(SystemTime::now())
         }
     }
 
-    pub fn set_file_mtime(path: &Path, _mtime: FileTime) -> io::Result<()> {
-        // Touch by re-writing or opening in write mode without truncating
-        if let Ok(f) = File::options().write(true).open(path) {
-            drop(f);
-        }
-        Ok(())
+    pub fn set_file_mtime(path: &Path, mtime: FileTime) -> io::Result<()> {
+        // Opening in write mode (without truncating) is enough to set the modification time.
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(mtime.0)
     }
 }
 
@@ -604,6 +608,34 @@ mod tests {
         let cache = RepoContentsCache::new(&base);
         cache
             .run_gc_cancellable(Duration::from_secs(1), Some(&cancel))
+            .unwrap();
+        assert!(entry.join("repo").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn touch_updates_marker_mtime_and_protects_from_gc() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-touch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(100_000);
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let cand = CandidateRepo::from_recorded_inputs_file(&marker).unwrap();
+        cand.touch();
+        let age = SystemTime::now()
+            .duration_since(fs::metadata(&marker).unwrap().modified().unwrap())
+            .unwrap();
+        assert!(age < Duration::from_secs(60), "{age:?}");
+        RepoContentsCache::new(&base)
+            .run_gc(Duration::from_secs(3600))
             .unwrap();
         assert!(entry.join("repo").exists());
         let _ = fs::remove_dir_all(&base);

@@ -1018,6 +1018,11 @@ fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+thread_local! {
+    /// Failed `Range` continuations of the current `Downloader::download` call.
+    static RESUME_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 /// Whether `path` has other hard links (it may then share its inode with a cache entry).
 fn is_shared_file(path: &Path) -> bool {
     #[cfg(unix)]
@@ -1035,6 +1040,18 @@ fn is_shared_file(path: &Path) -> bool {
 /// Replaces `out` with a hardlink to `src` (`DownloadCache.get` with
 /// `--experimental_repository_cache_hardlinks`); `false` means the caller must copy instead.
 fn hardlink_output(src: &Path, out: &Path) -> bool {
+    // `write_output` gives outputs mode 0644; a link inherits the entry's mode instead.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if fs::metadata(src)
+            .map(|m| m.permissions().mode() & 0o777)
+            .ok()
+            != Some(0o644)
+        {
+            return false;
+        }
+    }
     if let Some(parent) = out.parent() {
         if fs::create_dir_all(parent).is_err() {
             return false;
@@ -1131,9 +1148,7 @@ impl Default for DownloadTuning {
 
 impl DownloadTuning {
     pub fn timeout_scaling(&self) -> f64 {
-        self.http_timeout_scaling
-            .trim()
-            .parse::<f64>()
+        zel_options::converters::convert_double(self.http_timeout_scaling.trim())
             .ok()
             .filter(|f| f.is_finite() && *f > 0.0)
             .unwrap_or(1.0)
@@ -1258,6 +1273,7 @@ impl Downloader {
 
     /// Download according to `req`, writing the result to `req.output`.
     pub fn download(&self, req: &DownloadRequest) -> Result<DownloadResult, String> {
+        RESUME_FAILURES.with(|c| c.set(0));
         let checksum = request_checksum(&req.sha256, &req.integrity)?;
         let context = if req.context.is_empty() {
             req.urls.first().cloned().unwrap_or_default()
@@ -1753,10 +1769,13 @@ impl Downloader {
         let accepts_ranges = header(&resp_headers, "accept-ranges")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
         let etag = header(&resp_headers, "etag").filter(|v| !v.starts_with("W/"));
+        // The checksum describes the decoded file, so it cannot vouch for an encoded body.
+        let encoded = header(&resp_headers, "content-encoding")
+            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"));
         if code != 200
             || body.is_empty()
             || !accepts_ranges
-            || (etag.is_none() && checksum.is_none())
+            || (etag.is_none() && (checksum.is_none() || encoded))
         {
             return Err(err);
         }
@@ -1780,11 +1799,18 @@ impl Downloader {
         };
         let mut finished_cleanly = false;
         let mut last_err = err;
-        let budget = (self.retries + 1).saturating_sub(attempt);
-        for resume_attempt in 0..budget {
+        // Only failed continuations are charged, and they come out of the budget the outer retry
+        // loop also draws on, so a flaky server cannot multiply the request count.
+        let budget = (self.retries + 1)
+            .saturating_sub(attempt)
+            .saturating_sub(RESUME_FAILURES.with(|c| c.get()));
+        let mut failures = 0u32;
+        let mut hops = 0u32;
+        while failures < budget && hops < 100_000 {
             if total.is_some_and(|n| body.len() as u64 >= n) {
                 break;
             }
+            hops += 1;
             let mut wait = self.retry_wait;
             if !self.retry_max_timeout.is_zero() {
                 wait = wait.min(self.retry_max_timeout);
@@ -1801,7 +1827,8 @@ impl Downloader {
             if let Some(e) = &etag {
                 h.push(("If-Range".to_string(), e.clone()));
             }
-            match self.single_hop(url, &h, attempt.saturating_add(resume_attempt + 1)) {
+            let mut failed = true;
+            match self.single_hop(url, &h, attempt.saturating_add(failures + 1)) {
                 Ok(r) => {
                     if let Some((start, end, tot)) = parse_range(&r) {
                         // A complete continuation covers exactly its advertised span, and its
@@ -1812,11 +1839,14 @@ impl Downloader {
                                 .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
                             && tot.is_none_or(|t| {
                                 total.is_none_or(|k| k == t) && t >= (end as u64).saturating_add(1)
-                            });
+                            })
+                            // An unknown total (`*`) is only safe with a checksum to verify.
+                            && (tot.is_some() || total.is_some() || checksum.is_some());
                         if !consistent {
                             return Err(fe("Inconsistent Content-Range in resumed response", true));
                         }
                         total = total.or(tot);
+                        failed = r.body.is_empty();
                         body.extend_from_slice(&r.body);
                         finished_cleanly = true;
                     } else if r.code == 200 {
@@ -1835,18 +1865,29 @@ impl Downloader {
                 }
                 Err(mut e) => {
                     if let Some(p) = e.partial.take() {
-                        // Only the start can be checked for a truncated continuation.
-                        if parse_range(&p).is_some_and(|(start, _, tot)| {
-                            start == body.len() && tot.is_none_or(|t| total.is_none_or(|k| k == t))
-                        }) {
+                        // A truncated continuation must still lie within its advertised span.
+                        let valid = parse_range(&p).is_some_and(|(start, end, tot)| {
+                            start == body.len()
+                                && end.checked_add(1).is_some_and(|e| {
+                                    start.checked_add(p.body.len()).is_some_and(|got| got <= e)
+                                })
+                                && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                                && (tot.is_some() || total.is_some() || checksum.is_some())
+                        });
+                        if valid {
                             if total.is_none() {
                                 total = parse_range(&p).and_then(|(_, _, t)| t);
                             }
+                            failed = p.body.is_empty();
                             body.extend_from_slice(&p.body);
                         }
                     }
                     last_err = e;
                 }
+            }
+            if failed {
+                failures += 1;
+                RESUME_FAILURES.with(|c| c.set(c.get() + 1));
             }
             if finished_cleanly && total.is_none_or(|n| body.len() as u64 >= n) {
                 break;
@@ -3451,6 +3492,45 @@ mod tests {
             ))
             .unwrap_err();
         assert!(!d.join("b").exists(), "{e}");
+    }
+
+    #[test]
+    fn http_resume_rejects_overlong_truncated_span_and_unknown_total() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-span");
+        for (i, (cr, tail)) in [
+            // Body exceeds the advertised two-byte span.
+            ("bytes 3-4/6", "def"),
+            // Unknown total and no checksum.
+            ("bytes 3-4/*", "de"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let n = std::sync::atomic::AtomicUsize::new(0);
+            let (port, _) = serve(2, move |_, _| {
+                if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"v\"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                        .to_vec()
+                } else {
+                    format!(
+                        "HTTP/1.1 206 Partial Content\r\nContent-Range: {cr}\r\nContent-Length: {}\r\n\r\n{tail}",
+                        tail.len()
+                    )
+                    .into_bytes()
+                }
+            });
+            let mut dl = quick();
+            dl.retries = 1;
+            let out = d.join(format!("o{i}"));
+            let _ = dl.download(&req(
+                vec![format!("http://127.0.0.1:{port}/f")],
+                out.clone(),
+            ));
+            assert!(!out.exists(), "case {i}");
+        }
     }
 
     #[test]
