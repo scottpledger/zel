@@ -283,32 +283,40 @@ pub struct BlazeRuntime {
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
-fn command_uses_external_repos(command: &str, args: &[String]) -> bool {
-    matches!(
-        command,
-        "build" | "test" | "coverage" | "run" | "query" | "cquery" | "aquery"
-    ) || fetch_requests_targets(command, args)
-}
-
-/// `bazel fetch <target patterns>` (`FetchCommand.fetchTarget`): runs the build pipeline with
-/// `--nobuild` so every repository reachable through targets, toolchains, `select()`s,
-/// transitions and aspects is fetched. Invalid combinations (`--all`, `--configure`, `--repo`
-/// together with patterns) stay with `zel-bzlmod`, which reports Bazel's option error.
-fn fetch_requests_targets(command: &str, args: &[String]) -> bool {
-    if command != "fetch" {
-        return false;
+impl BlazeRuntime {
+    fn command_uses_external_repos(&self, command: &str, args: &[String]) -> bool {
+        matches!(
+            command,
+            "build" | "test" | "coverage" | "run" | "query" | "cquery" | "aquery"
+        ) || self.fetch_requests_targets(command, args)
     }
-    let Ok(parsed) = ParsedCommandOptions::parse_for_command("fetch", args) else {
-        return false;
-    };
-    let has_patterns = !parsed.targets.is_empty()
-        || parsed
-            .get_str("target_pattern_file")
-            .is_some_and(|f| !f.is_empty());
-    has_patterns
-        && !parsed.get_bool("all").unwrap_or(false)
-        && !parsed.get_bool("configure").unwrap_or(false)
-        && exec_phase::opt_all(&parsed, "repo").is_empty()
+
+    /// `bazel fetch <target patterns>` (`FetchCommand.fetchTarget`): runs the build pipeline with
+    /// `--nobuild` so every repository reachable through targets, toolchains, `select()`s,
+    /// transitions and aspects is fetched. Invalid combinations (`--all`, `--configure`, `--repo`
+    /// together with patterns, `--nofetch`) and an empty pattern set stay with `zel-bzlmod`,
+    /// which reports Bazel's option error or fetches every repository.
+    fn fetch_requests_targets(&self, command: &str, args: &[String]) -> bool {
+        if command != "fetch" {
+            return false;
+        }
+        let Ok(parsed) = ParsedCommandOptions::parse_for_command("fetch", args) else {
+            return false;
+        };
+        if parsed.get_bool("fetch") == Some(false)
+            || parsed.get_bool("all").unwrap_or(false)
+            || parsed.get_bool("configure").unwrap_or(false)
+            || !exec_phase::opt_all(&parsed, "repo").is_empty()
+        {
+            return false;
+        }
+        // An unreadable pattern file or both sources given is reported by the build pipeline
+        // with Bazel's message; only an empty pattern set falls back to fetching everything.
+        match self.command_patterns(&parsed) {
+            Ok(patterns) => !patterns.is_empty(),
+            Err(_) => true,
+        }
+    }
 }
 
 fn command_checks_downloader_config(command: &str) -> bool {
@@ -802,7 +810,7 @@ impl BlazeRuntime {
         };
 
         // External repositories (Bzlmod) are resolved lazily for commands that load packages.
-        let uses_external_repos = command_uses_external_repos(command, cmd_args);
+        let uses_external_repos = self.command_uses_external_repos(command, cmd_args);
         // The Bazel server runs one build-family command at a time (this runtime's resolver slot
         // is per command).
         let _command_guard = uses_external_repos
@@ -839,7 +847,7 @@ impl BlazeRuntime {
         // For build-family commands inside a workspace, defer these checks until `BuildObserver`
         // is initialized so `LiveSink` is active and BES streams early failures.
         let is_build_family = matches!(command, "build" | "test" | "coverage" | "run")
-            || fetch_requests_targets(command, cmd_args);
+            || self.fetch_requests_targets(command, cmd_args);
         let not_in_workspace = commands::command_spec(command)
             .filter(|spec| spec.must_run_in_workspace && !self.in_workspace());
         let defer_early_checks_to_observer = is_build_family && not_in_workspace.is_none();
@@ -941,22 +949,17 @@ impl BlazeRuntime {
                     &mut termination_expected,
                 )
             }
-            "fetch" if fetch_requests_targets(command, cmd_args) => self.with_bep_transports(
-                command,
-                cmd_args,
-                &mut stdout,
-                &mut stderr,
-                |s, out, err| {
-                    let code = s.cmd_build_or_test(command, cmd_args, out, err);
-                    if code == ExitCode::SUCCESS {
-                        writeln_bytes(
-                            err,
-                            "INFO: All external dependencies for the requested targets fetched successfully.",
-                        );
-                    }
-                    code
-                },
-            ),
+            "fetch" if self.fetch_requests_targets(command, cmd_args) => {
+                // `cmd_build_or_test` owns the build observer (terminal UI, BEP, profile).
+                let code = self.cmd_build_or_test(command, cmd_args, &mut stdout, &mut stderr);
+                if code == ExitCode::SUCCESS {
+                    writeln_bytes(
+                        &mut stderr,
+                        "INFO: All external dependencies for the requested targets fetched successfully.",
+                    );
+                }
+                code
+            }
             "fetch" => self.with_bep_transports(
                 command,
                 cmd_args,
@@ -1314,7 +1317,7 @@ impl BlazeRuntime {
                 return Some(ExitCode::COMMAND_LINE_ERROR);
             }
         }
-        if command_uses_external_repos(command, args) {
+        if self.command_uses_external_repos(command, args) {
             if let Err(code) = self.repo_resolver.open_now() {
                 return Some(self.format_module_resolution_failure(command, code, stderr));
             }

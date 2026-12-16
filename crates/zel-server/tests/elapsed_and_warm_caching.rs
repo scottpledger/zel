@@ -1828,3 +1828,26 @@ fn remote_analysis_cache_upload_then_download_restores_and_invalidates() {
     assert!(misses >= 1, "edited package must miss: {err}");
     let _ = std::fs::remove_dir_all(&cache);
 }
+
+#[test]
+fn fetch_with_nofetch_or_empty_pattern_file_keeps_classic_behavior() {
+    let w = Ws::new("fetch-nofetch-empty-patterns");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write("BUILD", "exports_files([\"x\"])\n");
+    w.write("patterns.txt", "# only a comment\n\n");
+    let (code, _, err) = w.run(&["fetch", "--nofetch", "//:x"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("You cannot run fetch with --nofetch"),
+        "target fetch must still reject --nofetch: {err}"
+    );
+    let pf = format!(
+        "--target_pattern_file={}",
+        w.root.join("patterns.txt").display()
+    );
+    let (code, _, err) = w.run(&["fetch", &pf]);
+    assert!(
+        !err.contains("requested targets fetched successfully"),
+        "an empty pattern file must not take the target-fetch path: {err} (code {code})"
+    );
+}
