@@ -2124,7 +2124,7 @@ fn show_repo_proto_serializes_i32_ints_and_int_lists_without_truncating_bigint()
             ],
         ),
     };
-    let json = super::repo::print_streamed_jsonproto(&[("@my_repo", &def)], "/tmp/ext");
+    let json = super::repo::print_streamed_jsonproto(&[("@my_repo", &def)], "/tmp/ext", &|_| None);
     assert!(json.contains("\"ok_min\""), "{json}");
     assert!(json.contains("-2147483648"), "{json}");
     assert!(json.contains("2147483647"), "{json}");
@@ -2168,7 +2168,7 @@ fn show_repo_proto_label_list_dict_uses_label_discriminator() {
             )],
         ),
     };
-    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| None);
     assert!(json.contains("LABEL_LIST_DICT"), "{json}");
     assert!(
         json.contains("labelListDictValue") || json.contains("label_list_dict_value"),
@@ -2190,6 +2190,55 @@ fn show_repo_proto_label_valued_dict_keeps_label_type() {
             )],
         ),
     };
-    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| None);
     assert!(json.contains("LABEL_DICT_UNARY"), "{json}");
+}
+
+#[test]
+fn show_repo_proto_uses_rule_schema_for_defaults_empties_and_label_types() {
+    use super::RepoRuleAttr;
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![
+                (
+                    "deps".into(),
+                    AttrVal::List(vec![AttrVal::Str("//a:b".into())]),
+                ),
+                ("flag".into(), AttrVal::Bool(true)),
+            ],
+        ),
+    };
+    let attr = |name: &str, kind: &str, default: Option<AttrVal>| RepoRuleAttr {
+        name: name.into(),
+        kind: kind.into(),
+        default,
+    };
+    let schema = vec![
+        attr("deps", "label_list", None),
+        attr("flag", "bool", None),
+        attr("tool", "label", None),
+        attr("srcs", "label_list", None),
+        attr("note", "string", Some(AttrVal::Str("dflt".into()))),
+        attr("n", "int", None),
+    ];
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
+        Some(schema.clone())
+    });
+    // Explicit label list from plain strings is typed by the schema.
+    assert!(json.contains("LABEL_LIST"), "{json}");
+    // Defaults are emitted, unset label is a typed empty attribute.
+    assert!(json.contains("\"dflt\""), "{json}");
+    assert!(json.contains("\"tool\""), "{json}");
+    assert!(json.contains("\"LABEL\""), "{json}");
+    assert!(json.contains("\"n\""), "{json}");
+    // Order follows the rule's declaration and implicit defaults are not explicit.
+    let note = json.find("\"note\"").unwrap();
+    assert!(
+        json[note..].contains("false") || json[note..].contains("explicitlySpecified"),
+        "{json}"
+    );
 }

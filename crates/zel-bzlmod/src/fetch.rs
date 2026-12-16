@@ -1002,6 +1002,31 @@ impl Rt {
         Ok(())
     }
 
+    /// The declared attributes (name, kind, default) of the repository rule `spec` instantiates.
+    pub fn repo_rule_attrs(
+        self: &Arc<Self>,
+        spec: &RepoSpec,
+    ) -> Result<Vec<(String, crate::rt::AttrDef)>, String> {
+        let (repo, pkg, name) = parse_bzl_label(&spec.bzl_file);
+        let repo = repo.trim_start_matches('@').to_string();
+        let key = format!("@@{repo}//{pkg}:{name}");
+        let c = self.eval_bzl_fresh(&key, &repo, &pkg, &name)?;
+        match c.globals.get(&spec.rule_name) {
+            Some(Value::Host(k, id)) if k == "repository_rule" => Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .rule_defs
+                .get(id.parse::<usize>().unwrap_or(usize::MAX))
+                .map(|d| d.attrs.clone())
+                .unwrap_or_default()),
+            _ => Err(format!(
+                "'{}' is not a repository rule exported by {key}",
+                spec.rule_name
+            )),
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     pub(crate) fn run_rule(
         self: &Arc<Self>,
@@ -2970,6 +2995,28 @@ mod tests {
             ws,
             ob,
         }
+    }
+
+    #[test]
+    fn repo_rule_attrs_exposes_declared_attribute_kinds_and_defaults() {
+        let e = setup(
+            "repo_rule_attrs_schema",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='p', deps=['//:x'])\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl, attrs = {'deps': attr.label_list(), 'note': attr.string(default = 'd')})\n",
+        );
+        let spec = e.rt.repo_spec_for("+r+p").unwrap().unwrap();
+        let attrs = e.rt.repo_rule_attrs(&spec).unwrap();
+        let kinds: Vec<(&str, &str)> = attrs
+            .iter()
+            .map(|(n, d)| (n.as_str(), d.kind.as_str()))
+            .collect();
+        assert!(kinds.contains(&("deps", "label_list")), "{kinds:?}");
+        assert!(kinds.contains(&("note", "string")), "{kinds:?}");
     }
 
     #[test]
