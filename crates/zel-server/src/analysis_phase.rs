@@ -96,6 +96,30 @@ fn trim_run_under(v: Option<&zel_analysis::build_options::ConfigValue>) -> Optio
     }
 }
 
+fn active_directory_for_label(label: &str, active_directories: &[String]) -> bool {
+    let Some(package) = label
+        .strip_prefix("//")
+        .and_then(|label| label.split_once(':').map(|(package, _)| package))
+    else {
+        return false;
+    };
+    let mut matching: Vec<_> = active_directories
+        .iter()
+        .filter_map(|directory| {
+            let (included, path) = match directory.strip_prefix('-') {
+                Some(path) => (false, path),
+                None => (true, directory.as_str()),
+            };
+            if path.is_empty() || !(package == path || package.starts_with(&format!("{path}/"))) {
+                return None;
+            }
+            Some((path.len(), included))
+        })
+        .collect();
+    matching.sort_unstable_by_key(|(length, _)| *length);
+    matching.last().is_some_and(|(_, included)| *included)
+}
+
 /// Native options native options that differ between two `BuildOptions` and that
 /// `TestConfiguration.SHOULD_INVALIDATE_FOR_OPTION_DIFF` lets invalidate the analysis cache.
 fn cache_invalidating_options(
@@ -243,6 +267,10 @@ pub(crate) struct AnalysisOutcome {
     pub skipped_targets: HashSet<String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
     pub skipped_incompatible: Vec<String>,
+    /// Sorted `FRONTIER_CANDIDATE:` lines for manifest-only remote analysis cache mode.
+    pub frontier_manifest: Vec<String>,
+    /// Whether this analysis should stop after emitting the manifest.
+    pub dump_frontier_manifest_only: bool,
 }
 
 fn is_test_command(parsed: &ParsedCommandOptions) -> bool {
@@ -901,6 +929,24 @@ impl BlazeRuntime {
         } else {
             TargetResolver::new(loader.clone(), acfg)
         };
+        let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
+        {
+            Ok(session) => session,
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return Err(ExitCode::BUILD_FAILURE);
+            }
+        };
+        match &cache_session {
+            Some(session) => session.attach(
+                &resolver,
+                !opt_list(parsed, "aspects").is_empty()
+                    || !opt_list(parsed, "exec_aspects").is_empty(),
+            ),
+            // Resolvers are reused across commands on a warm server.
+            None => resolver.set_analysis_cache(None),
+        }
         // Every rule resolves toolchains (genrule included), which validates the registered
         // execution platforms first.
         if !resolver.config.execution_platform_patterns.is_empty() {
@@ -1832,6 +1878,80 @@ impl BlazeRuntime {
             &skipped_targets,
             &extra_outputs,
         );
+        let dump_frontier_manifest_only =
+            crate::exec_phase::opt_last(parsed, "experimental_remote_analysis_cache_mode")
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("dump_upload_manifest_only"));
+        let frontier_manifest = if dump_frontier_manifest_only {
+            let active_directories: Vec<String> =
+                crate::exec_phase::opt_all(parsed, "experimental_active_directories")
+                    .into_iter()
+                    .flat_map(|directories| {
+                        directories
+                            .split(',')
+                            .map(str::to_string)
+                            .collect::<Vec<_>>()
+                    })
+                    .collect();
+            let mut candidates = std::collections::BTreeSet::new();
+            let mut active = std::collections::BTreeSet::new();
+            for target in &reachable {
+                let label = target.label.canonical_form();
+                if active_directory_for_label(&label, &active_directories) {
+                    active.insert(label);
+                } else {
+                    candidates.insert(label);
+                }
+            }
+            for target in &reachable {
+                for action in &target.actions {
+                    for input in action.inputs().into_iter().filter(|input| input.is_source) {
+                        let label = input.owner_label.canonical_form();
+                        if active_directory_for_label(&label, &active_directories) {
+                            active.insert(label);
+                        } else {
+                            candidates.insert(label);
+                        }
+                    }
+                }
+            }
+            candidates.retain(|label| !active.contains(label));
+            candidates
+                .into_iter()
+                .map(|label| format!("FRONTIER_CANDIDATE: {label}"))
+                .chain(active.into_iter().map(|label| format!("ACTIVE: {label}")))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(session) = &cache_session {
+            if session.mode.uploads() {
+                let active_directories: Vec<String> =
+                    crate::exec_phase::opt_all(parsed, "experimental_active_directories")
+                        .into_iter()
+                        .flat_map(|d| d.split(',').map(str::to_string).collect::<Vec<_>>())
+                        .collect();
+                let summary = session.upload(
+                    &resolver,
+                    &self.skyframe.evaluator.snapshot_graph(),
+                    &|key| active_directory_for_label(&key.0, &active_directories),
+                );
+                writeln_bytes(
+                    stderr,
+                    &format!(
+                        "INFO: Remote analysis cache: uploaded {} analysis node(s), skipped {} \
+                         (not serializable: {}, active: {}), {} failed",
+                        summary.uploaded,
+                        summary.skipped_no_codec
+                            + summary.skipped_no_dependency_data
+                            + summary.skipped_active,
+                        summary.skipped_no_codec + summary.skipped_no_dependency_data,
+                        summary.skipped_active,
+                        summary.failed
+                    ),
+                );
+            }
+            session.publish_statistics();
+        }
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
@@ -1840,6 +1960,8 @@ impl BlazeRuntime {
             conflict_failed,
             skipped_targets,
             skipped_incompatible,
+            frontier_manifest,
+            dump_frontier_manifest_only,
         })
     }
 }
