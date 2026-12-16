@@ -1801,9 +1801,12 @@ impl Downloader {
         let mut last_err = err;
         // Only failed continuations are charged, and they come out of the budget the outer retry
         // loop also draws on, so a flaky server cannot multiply the request count.
+        // Every attempt may still try one continuation, so the final retry is never left without
+        // recovery; the shared count only limits the extra ones.
         let budget = (self.retries + 1)
             .saturating_sub(attempt)
-            .saturating_sub(RESUME_FAILURES.with(|c| c.get()));
+            .saturating_sub(RESUME_FAILURES.with(|c| c.get()))
+            .max(1);
         let mut failures = 0u32;
         let mut hops = 0u32;
         while failures < budget && hops < 100_000 {
