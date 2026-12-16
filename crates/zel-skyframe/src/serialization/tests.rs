@@ -109,8 +109,11 @@ fn upload(
     is_active: &dyn Fn(&zel_rules::resolver::AnalysisKey) -> bool,
 ) -> UploadSummary {
     let graph = session.exec.evaluator.snapshot_graph();
-    FrontierSerializer::new(store.clone(), version(), relocator(&session.ws))
-        .serialize_and_upload(&session.resolver, &graph, is_active)
+    FrontierSerializer::new(store.clone(), version(), relocator(&session.ws)).serialize_and_upload(
+        &session.resolver,
+        &graph,
+        is_active,
+    )
 }
 
 fn retriever(
@@ -153,7 +156,9 @@ fn analysis_nodes_roundtrip_through_the_store_and_restore_without_reanalysis() {
     // A fresh server: nothing in memory, only the store and the file system.
     let consumer = session(&dir);
     let retriever = retriever(&consumer, &store);
-    consumer.resolver.set_analysis_cache(Some(retriever.clone()));
+    consumer
+        .resolver
+        .set_analysis_cache(Some(retriever.clone()));
     let restored = analyze(&consumer, "//b:b");
     assert_eq!(canonical(&restored), canonical(&original));
     assert_eq!(retriever.stats().hits, 3);
@@ -180,12 +185,22 @@ fn changed_dependency_files_invalidate_dependents_transitively() {
     write_old(&dir.join("a/y.txt"), "y");
     let consumer = session(&dir);
     let retriever = retriever(&consumer, &store);
-    consumer.resolver.set_analysis_cache(Some(retriever.clone()));
+    consumer
+        .resolver
+        .set_analysis_cache(Some(retriever.clone()));
     let fresh = analyze(&consumer, "//b:b");
-    assert_eq!(retriever.stats().hits, 0, "stale closure must not be restored");
+    assert_eq!(
+        retriever.stats().hits,
+        0,
+        "stale closure must not be restored"
+    );
     assert!(retriever.stats().misses >= 1);
     let a = analyze(&consumer, "//a:a");
-    assert_eq!(a.default_info.files.len(), 2, "local analysis sees the edit");
+    assert_eq!(
+        a.default_info.files.len(),
+        2,
+        "local analysis sees the edit"
+    );
     assert_eq!(fresh.label.canonical_form(), "//b:b");
     assert!(consumer.exec.package_loads() >= 2);
 }
@@ -207,10 +222,16 @@ fn active_nodes_are_not_uploaded_and_block_dependents_only_when_depended_on() {
     );
     let consumer = session(&dir);
     let retriever = retriever(&consumer, &store);
-    consumer.resolver.set_analysis_cache(Some(retriever.clone()));
+    consumer
+        .resolver
+        .set_analysis_cache(Some(retriever.clone()));
     analyze(&consumer, "//b:b");
     // The active target is analyzed locally; its frontier dependency comes from the cache.
-    assert_eq!(retriever.stats().hits, 2, "//a:a and its source file target");
+    assert_eq!(
+        retriever.stats().hits,
+        2,
+        "//a:a and its source file target"
+    );
 }
 
 #[test]
@@ -252,12 +273,18 @@ fn corrupt_or_foreign_entries_are_misses_not_errors() {
         let fp = node_fingerprint(&version(), key);
         store.put(&fp, b"not an entry").unwrap();
     }
-    consumer.resolver.set_analysis_cache(Some(retriever.clone()));
+    consumer
+        .resolver
+        .set_analysis_cache(Some(retriever.clone()));
     let restored = analyze(&consumer, "//b:b");
     assert_eq!(restored.label, key_b.label);
     assert_eq!(retriever.stats().hits, 0);
     assert!(retriever.stats().errors >= 1);
-    assert_eq!(consumer.resolver.analyzed_count(), 3, "fell back to analysis");
+    assert_eq!(
+        consumer.resolver.analyzed_count(),
+        3,
+        "fell back to analysis"
+    );
 }
 
 #[test]
@@ -265,18 +292,30 @@ fn directory_listing_fingerprint_ignores_order_but_not_content() {
     use crate::{DirectoryListingStateValue, EntryKind};
     let a = DirectoryListingStateValue {
         exists: true,
-        entries: vec![("a".into(), EntryKind::File), ("b".into(), EntryKind::Directory)],
+        entries: vec![
+            ("a".into(), EntryKind::File),
+            ("b".into(), EntryKind::Directory),
+        ],
     };
     let reordered = DirectoryListingStateValue {
         exists: true,
-        entries: vec![("b".into(), EntryKind::Directory), ("a".into(), EntryKind::File)],
+        entries: vec![
+            ("b".into(), EntryKind::Directory),
+            ("a".into(), EntryKind::File),
+        ],
     };
     let changed = DirectoryListingStateValue {
         exists: true,
         entries: vec![("a".into(), EntryKind::File)],
     };
-    assert_eq!(directory_listing_fingerprint(&a), directory_listing_fingerprint(&reordered));
-    assert_ne!(directory_listing_fingerprint(&a), directory_listing_fingerprint(&changed));
+    assert_eq!(
+        directory_listing_fingerprint(&a),
+        directory_listing_fingerprint(&reordered)
+    );
+    assert_ne!(
+        directory_listing_fingerprint(&a),
+        directory_listing_fingerprint(&changed)
+    );
 }
 
 #[test]
@@ -291,15 +330,22 @@ fn path_relocation_is_stable_across_checkouts() {
     };
     for (path, root) in [
         ("/home/a/ws/pkg/BUILD", DependencyRoot::Workspace),
-        ("/home/a/ob/external/rules_cc+/cc/BUILD", DependencyRoot::External),
+        (
+            "/home/a/ob/external/rules_cc+/cc/BUILD",
+            DependencyRoot::External,
+        ),
         ("/usr/include/stdio.h", DependencyRoot::Absolute),
     ] {
         let (got_root, relative) = one.relocate(&PathFragment::create(path));
         assert_eq!(got_root, root);
         let back = two.resolve(got_root, &relative).unwrap();
         match root {
-            DependencyRoot::Workspace => assert!(back.path_string().starts_with("/srv/b/checkout/")),
-            DependencyRoot::External => assert!(back.path_string().starts_with("/var/ob/external/")),
+            DependencyRoot::Workspace => {
+                assert!(back.path_string().starts_with("/srv/b/checkout/"))
+            }
+            DependencyRoot::External => {
+                assert!(back.path_string().starts_with("/var/ob/external/"))
+            }
             DependencyRoot::Absolute => assert_eq!(back.path_string(), path),
         }
     }

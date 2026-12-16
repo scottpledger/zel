@@ -26,6 +26,7 @@ mod loading;
 mod observability;
 mod post_analysis_query;
 mod query_cmd;
+mod remote_analysis_cache;
 pub mod sys;
 pub mod system_monitors;
 

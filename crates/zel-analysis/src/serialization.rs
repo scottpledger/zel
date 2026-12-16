@@ -6,14 +6,14 @@
 //! values that cannot leave the producing process.
 
 use crate::build_options::ConfigValue;
-use zel_cmdline::Label;
+use crate::{ActionAnalysisMetadata, Runfiles, RunfilesSupport};
 use crate::{
     Artifact, ArtifactRoot, BuildConfigurationKey, BuildInfoTranslator, ConfiguredTarget,
     DefaultInfo, ExtraActionArtifactsProvider, ExtraActionSpec, IncompatiblePlatform,
     InstrumentedFiles, JavaCompileSpec, NativeSetting, OutputGroupInfo, ParamFileWriteSpec,
     RunEnvironment, SourceSymlinkManifestSpec,
 };
-use crate::{ActionAnalysisMetadata, Runfiles, RunfilesSupport};
+use zel_cmdline::Label;
 use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError, Writer};
 
 /// Identity of a configured-target node in a resolver's cache: the canonical label and the
@@ -51,10 +51,7 @@ pub trait TargetLookup: Send + Sync {
 /// [`Reader`] dependency carrying the active [`TargetLookup`].
 pub struct TargetLookupHandle(pub std::sync::Arc<dyn TargetLookup>);
 
-pub(crate) fn encode_target_ref(
-    target: &ConfiguredTarget,
-    w: &mut Writer,
-) -> Result<()> {
+pub(crate) fn encode_target_ref(target: &ConfiguredTarget, w: &mut Writer) -> Result<()> {
     let (label, configuration) = analysis_node_key(&target.label, &target.configuration);
     w.write_str(&label);
     w.write_str(&configuration);
@@ -68,9 +65,7 @@ pub(crate) fn decode_target_ref(r: &mut Reader<'_>) -> Result<std::sync::Arc<Con
         SerializationError::malformed("no target lookup available for target reference")
     })?;
     lookup.0.lookup(&label, &configuration).ok_or_else(|| {
-        SerializationError::malformed(format!(
-            "reference to target {label} that was not restored"
-        ))
+        SerializationError::malformed(format!("reference to target {label} that was not restored"))
     })
 }
 
@@ -483,7 +478,9 @@ fn encode_shared_map(
     Ok(())
 }
 
-fn decode_shared_map(r: &mut Reader<'_>) -> Result<std::collections::BTreeMap<String, SharedTarget>> {
+fn decode_shared_map(
+    r: &mut Reader<'_>,
+) -> Result<std::collections::BTreeMap<String, SharedTarget>> {
     let len = r.read_len()?;
     let mut map = std::collections::BTreeMap::new();
     for _ in 0..len {
@@ -566,7 +563,9 @@ mod tests {
 
     impl TargetLookup for MapLookup {
         fn lookup(&self, label: &str, configuration: &str) -> Option<Arc<ConfiguredTarget>> {
-            self.0.get(&(label.to_string(), configuration.to_string())).cloned()
+            self.0
+                .get(&(label.to_string(), configuration.to_string()))
+                .cloned()
         }
     }
 
@@ -602,7 +601,9 @@ mod tests {
         let l = label("//pkg:lib");
         let mut config = BuildConfigurationKey::target("k8", "opt");
         config.user_defines.insert("a".into(), "b".into());
-        config.flag_list_values.insert("//f:flag".into(), vec!["x".into()]);
+        config
+            .flag_list_values
+            .insert("//f:flag".into(), vec!["x".into()]);
         config.platforms = vec!["//p:linux".into()];
         let mut ct = ConfiguredTarget::new(l.clone(), config, "cc_library".into());
         let src = artifact(&l, "pkg/a.cc");
@@ -669,7 +670,14 @@ mod tests {
                 },
             ),
         ];
-        let transitive = Arc::new(Depset::new(DepsetOrder::Default, vec![Value::String("t".into())], vec![]).unwrap());
+        let transitive = Arc::new(
+            Depset::new(
+                DepsetOrder::Default,
+                vec![Value::String("t".into())],
+                vec![],
+            )
+            .unwrap(),
+        );
         ct.providers.insert(
             "CcInfo".into(),
             Value::ProviderInstance {
@@ -677,7 +685,12 @@ mod tests {
                 fields: BTreeMap::from([(
                     "libs".to_string(),
                     Value::Depset(Arc::new(
-                        Depset::new(DepsetOrder::Default, vec![Value::String("d".into())], vec![transitive]).unwrap(),
+                        Depset::new(
+                            DepsetOrder::Default,
+                            vec![Value::String("d".into())],
+                            vec![transitive],
+                        )
+                        .unwrap(),
                     )),
                 )]),
             },
@@ -707,9 +720,11 @@ mod tests {
         ct.test_exec_group = Some("test".into());
         ct.test_execution_platform = Some("//p:exec".into());
         ct.exec_platform = Some("//p:exec".into());
-        ct.exec_group_platforms.insert("g".into(), "//p:exec".into());
+        ct.exec_group_platforms
+            .insert("g".into(), "//p:exec".into());
         ct.extra_make_variables.insert("CC".into(), "gcc".into());
-        ct.toolchains.insert("//t:type".into(), Value::String("tc".into()));
+        ct.toolchains
+            .insert("//t:type".into(), Value::String("tc".into()));
         ct.exec_group_toolchains.insert(
             "g".into(),
             BTreeMap::from([("//t:type".to_string(), Value::None)]),

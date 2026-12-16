@@ -93,10 +93,10 @@ pub(crate) struct ExecConfig {
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
-struct ParsedSource<'a> {
-    parsed: &'a ParsedCommandOptions,
+pub(crate) struct ParsedSource<'a> {
+    pub(crate) parsed: &'a ParsedCommandOptions,
     /// The server's `--digest_function` (a startup option) as seen by the remote client.
-    digest_function: Option<String>,
+    pub(crate) digest_function: Option<String>,
 }
 
 impl OptionSource for ParsedSource<'_> {
@@ -183,12 +183,14 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
         digest_function: uses_remote.then(|| server_digest_function().name().replace('-', "")),
     })?;
     if let Some(mode) = opt_last(parsed, "experimental_remote_analysis_cache_mode") {
-        if !matches!(
+        let mode_known = matches!(
             mode.to_ascii_lowercase().as_str(),
-            "off" | "dump_upload_manifest_only"
-        ) {
+            "off" | "dump_upload_manifest_only" | "upload" | "download"
+        );
+        if !mode_known {
             return Err(format!(
-                "--experimental_remote_analysis_cache_mode={mode} is not supported yet; only off and dump_upload_manifest_only are available"
+                "--experimental_remote_analysis_cache_mode={mode} is not a valid mode; expected \
+                 one of off, dump_upload_manifest_only, upload, download"
             ));
         }
     }
@@ -5223,19 +5225,21 @@ mod remote_analysis_cache_mode_tests {
     use zel_options::ParsedCommandOptions;
 
     #[test]
-    fn unsupported_remote_analysis_cache_modes_fail_explicitly() {
-        for mode in ["upload", "download"] {
+    fn remote_analysis_cache_modes_are_accepted() {
+        for mode in ["upload", "download", "off"] {
             let parsed = ParsedCommandOptions::parse_for_command(
                 "build",
                 &[format!("--experimental_remote_analysis_cache_mode={mode}")],
             )
             .unwrap();
-            let error = match exec_config(&parsed) {
-                Ok(_) => panic!("mode {mode} should be rejected"),
-                Err(error) => error,
-            };
-            assert!(error.contains("is not supported yet"), "{error}");
+            assert!(exec_config(&parsed).is_ok(), "{mode}");
         }
+        // The option parser rejects modes outside Bazel's `FrontierSerializationMode`.
+        assert!(ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=sideways".to_string()],
+        )
+        .is_err());
 
         let dump = ParsedCommandOptions::parse_for_command(
             "build",

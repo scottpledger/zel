@@ -293,7 +293,9 @@ impl<'a> Reader<'a> {
 
     pub fn read_f64(&mut self) -> Result<f64> {
         let bytes = self.take(8)?;
-        Ok(f64::from_bits(u64::from_le_bytes(bytes.try_into().unwrap())))
+        Ok(f64::from_bits(u64::from_le_bytes(
+            bytes.try_into().unwrap(),
+        )))
     }
 
     fn take(&mut self, n: usize) -> Result<&'a [u8]> {
@@ -517,7 +519,9 @@ impl<K: Encode + Ord, V: Encode> Encode for BTreeMap<K, V> {
 impl<K: Decode + Ord, V: Decode> Decode for BTreeMap<K, V> {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
         let len = r.read_len()?;
-        (0..len).map(|_| Ok((K::decode(r)?, V::decode(r)?))).collect()
+        (0..len)
+            .map(|_| Ok((K::decode(r)?, V::decode(r)?)))
+            .collect()
     }
 }
 

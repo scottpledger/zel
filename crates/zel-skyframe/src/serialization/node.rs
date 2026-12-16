@@ -13,9 +13,9 @@
 
 use super::state::FileDependency;
 use std::sync::Arc;
+use zel_analysis::serialization::{TargetLookup, TargetLookupHandle};
 use zel_analysis::{BuildConfigurationKey, ConfiguredTarget};
 use zel_cmdline::Label;
-use zel_analysis::serialization::{TargetLookup, TargetLookupHandle};
 use zel_rules::resolver::{AnalysisKey, AnalysisNode};
 use zel_util::serialization::{
     Decode, Encode, Reader, Result, SerializationError, Writer, FORMAT_VERSION,
@@ -74,14 +74,10 @@ pub struct RawEntry {
 
 impl RawEntry {
     /// Decodes the target, resolving references to other nodes through `lookup`.
-    pub fn decode_target(
-        &self,
-        lookup: Arc<dyn TargetLookup>,
-    ) -> Result<Arc<ConfiguredTarget>> {
+    pub fn decode_target(&self, lookup: Arc<dyn TargetLookup>) -> Result<Arc<ConfiguredTarget>> {
         zel_analysis::serialization::register_host_codec_for_serialization();
-        let mut r = Reader::new(&self.target_payload).with_dependency(Arc::new(
-            TargetLookupHandle(lookup),
-        ));
+        let mut r =
+            Reader::new(&self.target_payload).with_dependency(Arc::new(TargetLookupHandle(lookup)));
         let target = ConfiguredTarget::decode(&mut r)?;
         r.finish()?;
         Ok(Arc::new(target))

@@ -2148,10 +2148,7 @@ mod serialization_codecs {
             ] {
                 let label = Label::parse_canonical(raw).unwrap();
                 assert_eq!(roundtrip(&label), label, "{raw}");
-                assert_eq!(
-                    roundtrip(&label).canonical_form(),
-                    label.canonical_form()
-                );
+                assert_eq!(roundtrip(&label).canonical_form(), label.canonical_form());
             }
             let unambiguous = Label::parse_canonical("//a:b")
                 .unwrap()
@@ -2167,7 +2164,10 @@ mod serialization_codecs {
             let repo = RepositoryName::create_non_visible("missing", &RepositoryName::main());
             let back = roundtrip(&repo);
             assert_eq!(back, repo);
-            assert_eq!(back.owner_repo_if_not_visible(), repo.owner_repo_if_not_visible());
+            assert_eq!(
+                back.owner_repo_if_not_visible(),
+                repo.owner_repo_if_not_visible()
+            );
         }
     }
 }

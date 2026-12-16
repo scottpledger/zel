@@ -2,7 +2,7 @@
 
 use super::node::{encode_entry, NodeHeader, StoredNode};
 use super::retriever::node_fingerprint;
-use super::state::{collect_package_dependencies, PathRelocator};
+use super::state::{collect_package_dependencies_diagnosed, PathRelocator};
 use super::store::{FingerprintValueStore, StoreStats};
 use crate::engine::GraphSnapshotEntry;
 use crate::frontier::FrontierNodeVersion;
@@ -27,6 +27,8 @@ pub struct UploadSummary {
     pub failed: u64,
     /// Human-readable reasons, for `--serialized_frontier_profile`-style diagnostics.
     pub notes: Vec<String>,
+    /// `(label, serialized entry bytes)` of every uploaded node.
+    pub entries: Vec<(String, usize)>,
 }
 
 pub struct FrontierSerializer {
@@ -77,15 +79,29 @@ impl FrontierSerializer {
             let Some(export) = resolver.export_analysis_node(&key) else {
                 continue;
             };
-            let Some(file_deps) =
-                collect_package_dependencies(graph, &export.packages, &self.relocator)
-            else {
-                summary.skipped_no_dependency_data += 1;
-                summary.notes.push(format!(
-                    "{}: no recorded package load for its dependency packages",
-                    key.0
-                ));
-                continue;
+            let own_package = zel_cmdline::Label::parse_canonical(&key.0)
+                .ok()
+                .map(|l| l.package_identifier().clone());
+            if let Some(pkg) = own_package {
+                if !graph.contains_key(&zel_skyframe_key(pkg.clone())) {
+                    summary.skipped_no_dependency_data += 1;
+                    summary
+                        .notes
+                        .push(format!("{}: its package load is not in the graph", key.0));
+                    continue;
+                }
+            }
+            let file_deps = match collect_package_dependencies_diagnosed(
+                graph,
+                &export.packages,
+                &self.relocator,
+            ) {
+                Ok(deps) => deps,
+                Err(why) => {
+                    summary.skipped_no_dependency_data += 1;
+                    summary.notes.push(format!("{}: {why}", key.0));
+                    continue;
+                }
             };
             let stored = StoredNode {
                 header: NodeHeader {
@@ -101,7 +117,9 @@ impl FrontierSerializer {
                 Ok(bytes) => bytes,
                 Err(SerializationError::NoCodec(what)) => {
                     summary.skipped_no_codec += 1;
-                    summary.notes.push(format!("{}: no codec for {what}", key.0));
+                    summary
+                        .notes
+                        .push(format!("{}: no codec for {what}", key.0));
                     continue;
                 }
                 Err(e) => {
@@ -112,7 +130,10 @@ impl FrontierSerializer {
             };
             let fingerprint = node_fingerprint(&self.version, &key);
             match self.store.put(&fingerprint, &bytes) {
-                Ok(()) => summary.uploaded += 1,
+                Ok(()) => {
+                    summary.uploaded += 1;
+                    summary.entries.push((key.0.clone(), bytes.len()));
+                }
                 Err(e) => {
                     summary.failed += 1;
                     summary.notes.push(format!("{}: upload failed: {e}", key.0));
@@ -121,4 +142,8 @@ impl FrontierSerializer {
         }
         summary
     }
+}
+
+fn zel_skyframe_key(package: zel_cmdline::PackageIdentifier) -> crate::SkyKey {
+    crate::SkyKey::PackageLoad(package)
 }

@@ -202,13 +202,24 @@ pub fn collect_package_dependencies(
     packages: &[PackageIdentifier],
     relocator: &PathRelocator,
 ) -> Option<Vec<FileDependency>> {
+    collect_package_dependencies_diagnosed(graph, packages, relocator).ok()
+}
+
+/// Like [`collect_package_dependencies`], naming what is missing from `graph` on failure.
+pub fn collect_package_dependencies_diagnosed(
+    graph: &HashMap<SkyKey, GraphSnapshotEntry>,
+    packages: &[PackageIdentifier],
+    relocator: &PathRelocator,
+) -> std::result::Result<Vec<FileDependency>, String> {
     let mut pending: Vec<SkyKey> = Vec::new();
     for package in packages {
         let key = SkyKey::PackageLoad(package.clone());
-        if !graph.contains_key(&key) {
-            return None;
+        // A registered toolchain or platform package that was never loaded did not take part in
+        // producing the result (resolution stops at the first match), so it needs no validation.
+        // The caller checks the packages that must have been loaded.
+        if graph.contains_key(&key) {
+            pending.push(key);
         }
-        pending.push(key);
     }
     let mut visited: HashSet<SkyKey> = HashSet::new();
     let mut out = std::collections::BTreeSet::new();
@@ -216,10 +227,16 @@ pub fn collect_package_dependencies(
         if !visited.insert(key.clone()) {
             continue;
         }
-        let entry = graph.get(&key)?;
+        let entry = graph
+            .get(&key)
+            .ok_or_else(|| format!("{key:?} missing from the graph snapshot"))?;
         match &key {
             SkyKey::FileState(path) => {
-                let state = entry.value.as_any().downcast_ref::<FileStateValue>()?;
+                let state = entry
+                    .value
+                    .as_any()
+                    .downcast_ref::<FileStateValue>()
+                    .ok_or("FileState value has an unexpected type")?;
                 out.insert(dependency(
                     relocator,
                     path,
@@ -231,7 +248,8 @@ pub fn collect_package_dependencies(
                 let state = entry
                     .value
                     .as_any()
-                    .downcast_ref::<DirectoryListingStateValue>()?;
+                    .downcast_ref::<DirectoryListingStateValue>()
+                    .ok_or("DirectoryListing value has an unexpected type")?;
                 out.insert(dependency(
                     relocator,
                     path,
@@ -242,7 +260,7 @@ pub fn collect_package_dependencies(
             _ => pending.extend(entry.direct_deps.iter().cloned()),
         }
     }
-    Some(out.into_iter().collect())
+    std::result::Result::Ok(out.into_iter().collect())
 }
 
 fn dependency(

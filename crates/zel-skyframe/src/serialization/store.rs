@@ -160,7 +160,10 @@ impl InMemoryFingerprintValueStore {
 impl FingerprintValueStore for InMemoryFingerprintValueStore {
     fn put(&self, fingerprint: &Fingerprint, bytes: &[u8]) -> Result<(), StoreError> {
         self.stats.record_put(bytes.len());
-        self.map.lock().unwrap().insert(*fingerprint, bytes.to_vec());
+        self.map
+            .lock()
+            .unwrap()
+            .insert(*fingerprint, bytes.to_vec());
         Ok(())
     }
 

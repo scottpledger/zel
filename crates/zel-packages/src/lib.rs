@@ -26,9 +26,9 @@ pub mod lookup;
 pub mod pkg_spec;
 pub mod provider;
 pub mod resolve;
-mod serialization;
 pub mod rule_class;
 pub mod rule_defs_gen;
+mod serialization;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;

@@ -64,10 +64,8 @@ impl TargetResolver {
     /// Cache keys of every node in analysis order (dependencies first).
     pub fn analysis_keys(&self) -> Vec<AnalysisKey> {
         let cache = self.cache.lock().unwrap();
-        let by_ptr: HashMap<*const ConfiguredTarget, &AnalysisKey> = cache
-            .iter()
-            .map(|(k, ct)| (Arc::as_ptr(ct), k))
-            .collect();
+        let by_ptr: HashMap<*const ConfiguredTarget, &AnalysisKey> =
+            cache.iter().map(|(k, ct)| (Arc::as_ptr(ct), k)).collect();
         self.order
             .lock()
             .unwrap()
@@ -86,7 +84,13 @@ impl TargetResolver {
             .get(key)
             .cloned()
             .unwrap_or_default();
-        let edges = self.edges.lock().unwrap().get(key).cloned().unwrap_or_default();
+        let edges = self
+            .edges
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .unwrap_or_default();
         let link_deps = {
             let cache = self.cache.lock().unwrap();
             let deps = self.all_deps.lock().unwrap();
@@ -149,11 +153,11 @@ impl TargetResolver {
         for label in &labels {
             packages.insert(label.package_identifier().clone());
         }
-        for tool in ct
-            .toolchain_targets
-            .values()
-            .chain(ct.exec_group_toolchain_targets.values().flat_map(|m| m.values()))
-        {
+        for tool in ct.toolchain_targets.values().chain(
+            ct.exec_group_toolchain_targets
+                .values()
+                .flat_map(|m| m.values()),
+        ) {
             packages.insert(tool.label.package_identifier().clone());
         }
         packages.into_iter().collect()

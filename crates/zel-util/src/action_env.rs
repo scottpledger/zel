@@ -969,9 +969,9 @@ impl crate::serialization::Decode for EnvVar {
             1 => EnvVar::Inherit(r.read_string()?),
             2 => EnvVar::Unset(r.read_string()?),
             other => {
-                return Err(crate::serialization::SerializationError::malformed(format!(
-                    "EnvVar tag {other}"
-                )))
+                return Err(crate::serialization::SerializationError::malformed(
+                    format!("EnvVar tag {other}"),
+                ))
             }
         })
     }
@@ -994,7 +994,10 @@ mod serialization_tests {
     fn env_types_roundtrip() {
         let config = EnvConfig {
             strict_action_env: false,
-            action_env: vec![EnvVar::Set("A".into(), "1".into()), EnvVar::Inherit("B".into())],
+            action_env: vec![
+                EnvVar::Set("A".into(), "1".into()),
+                EnvVar::Inherit("B".into()),
+            ],
             host_action_env: vec![EnvVar::Unset("C".into())],
             test_env: Vec::new(),
             runfiles_enabled: true,
@@ -1008,6 +1011,9 @@ mod serialization_tests {
         let mut w = Writer::new();
         env.encode(&mut w).unwrap();
         let bytes = w.into_bytes();
-        assert_eq!(ActionEnvironment::decode(&mut Reader::new(&bytes)).unwrap(), env);
+        assert_eq!(
+            ActionEnvironment::decode(&mut Reader::new(&bytes)).unwrap(),
+            env
+        );
     }
 }

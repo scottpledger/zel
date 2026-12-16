@@ -3415,14 +3415,19 @@ mod tests {
 }
 
 impl zel_util::serialization::Encode for PathFragment {
-    fn encode(&self, w: &mut zel_util::serialization::Writer) -> zel_util::serialization::Result<()> {
+    fn encode(
+        &self,
+        w: &mut zel_util::serialization::Writer,
+    ) -> zel_util::serialization::Result<()> {
         w.write_str(self.path_string());
         Ok(())
     }
 }
 
 impl zel_util::serialization::Decode for PathFragment {
-    fn decode(r: &mut zel_util::serialization::Reader<'_>) -> zel_util::serialization::Result<Self> {
+    fn decode(
+        r: &mut zel_util::serialization::Reader<'_>,
+    ) -> zel_util::serialization::Result<Self> {
         Ok(PathFragment::create(&r.read_string()?))
     }
 }
@@ -3439,7 +3444,10 @@ mod serialization_tests {
             let mut w = Writer::new();
             original.encode(&mut w).unwrap();
             let bytes = w.into_bytes();
-            assert_eq!(PathFragment::decode(&mut Reader::new(&bytes)).unwrap(), original);
+            assert_eq!(
+                PathFragment::decode(&mut Reader::new(&bytes)).unwrap(),
+                original
+            );
         }
     }
 }

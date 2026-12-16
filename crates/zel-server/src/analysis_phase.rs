@@ -927,6 +927,20 @@ impl BlazeRuntime {
         } else {
             TargetResolver::new(loader.clone(), acfg)
         };
+        let cache_session = match self.remote_analysis_cache_session(parsed, &resolver.config, key)
+        {
+            Ok(session) => session,
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return Err(ExitCode::BUILD_FAILURE);
+            }
+        };
+        match &cache_session {
+            Some(session) => session.attach(&resolver),
+            // Resolvers are reused across commands on a warm server.
+            None => resolver.set_analysis_cache(None),
+        }
         // Every rule resolves toolchains (genrule included), which validates the registered
         // execution platforms first.
         if !resolver.config.execution_platform_patterns.is_empty() {
@@ -1877,6 +1891,35 @@ impl BlazeRuntime {
         } else {
             Vec::new()
         };
+        if let Some(session) = &cache_session {
+            if session.mode.uploads() {
+                let active_directories: Vec<String> =
+                    crate::exec_phase::opt_all(parsed, "experimental_active_directories")
+                        .into_iter()
+                        .flat_map(|d| d.split(',').map(str::to_string).collect::<Vec<_>>())
+                        .collect();
+                let summary = session.upload(
+                    &resolver,
+                    &self.skyframe.evaluator.snapshot_graph(),
+                    &|key| active_directory_for_label(&key.0, &active_directories),
+                );
+                writeln_bytes(
+                    stderr,
+                    &format!(
+                        "INFO: Remote analysis cache: uploaded {} analysis node(s), skipped {} \
+                         (not serializable: {}, active: {}), {} failed",
+                        summary.uploaded,
+                        summary.skipped_no_codec
+                            + summary.skipped_no_dependency_data
+                            + summary.skipped_active,
+                        summary.skipped_no_codec + summary.skipped_no_dependency_data,
+                        summary.skipped_active,
+                        summary.failed
+                    ),
+                );
+            }
+            session.publish_statistics();
+        }
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,

@@ -33,8 +33,8 @@ pub mod nested_set;
 pub mod objects;
 pub mod repo_mapping;
 pub mod runfiles;
-pub mod serialization;
 pub mod select;
+pub mod serialization;
 pub mod starlark_rule;
 pub mod transition;
 

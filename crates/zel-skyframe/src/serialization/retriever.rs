@@ -166,9 +166,8 @@ impl SkyValueRetriever {
             Ok(None) => return Err(MissReason::NotFound),
             Err(e) => return Err(MissReason::Unreadable(e.to_string())),
         };
-        let node = decode_raw_entry(&bytes, key).map_err(|e: SerializationError| {
-            MissReason::Unreadable(e.to_string())
-        })?;
+        let node = decode_raw_entry(&bytes, key)
+            .map_err(|e: SerializationError| MissReason::Unreadable(e.to_string()))?;
         for dependency in &node.header.file_deps {
             if !self.dependency_is_current(dependency) {
                 return Err(MissReason::StaleDependency(format!(

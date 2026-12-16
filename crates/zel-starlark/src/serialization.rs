@@ -473,7 +473,8 @@ mod tests {
 
         let dict = Value::Dict(Arc::new(Mutex::new({
             let mut d = StarlarkDict::new();
-            d.insert(s("k"), Value::Tuple(vec![s("a"), s("b")])).unwrap();
+            d.insert(s("k"), Value::Tuple(vec![s("a"), s("b")]))
+                .unwrap();
             d
         })));
         assert_eq!(roundtrip(&dict), dict);
@@ -522,10 +523,15 @@ mod tests {
 
     #[test]
     fn depsets_roundtrip_with_structure_and_stable_content_ids() {
-        let leaf = Arc::new(Depset::new(DepsetOrder::Default, vec![s("a"), s("b")], vec![]).unwrap());
+        let leaf =
+            Arc::new(Depset::new(DepsetOrder::Default, vec![s("a"), s("b")], vec![]).unwrap());
         let root = Arc::new(
-            Depset::new(DepsetOrder::Default, vec![s("c")], vec![leaf.clone(), leaf.clone()])
-                .unwrap(),
+            Depset::new(
+                DepsetOrder::Default,
+                vec![s("c")],
+                vec![leaf.clone(), leaf.clone()],
+            )
+            .unwrap(),
         );
         let value = Value::Depset(root.clone());
         let Value::Depset(back) = roundtrip(&value) else {
@@ -564,7 +570,9 @@ mod tests {
     #[test]
     fn process_local_values_have_no_codec() {
         let mut w = Writer::new();
-        let err = Value::Host("ctx".into(), "7".into()).encode(&mut w).unwrap_err();
+        let err = Value::Host("ctx".into(), "7".into())
+            .encode(&mut w)
+            .unwrap_err();
         // Without an embedder-registered codec every host object is process-local.
         assert!(matches!(err, SerializationError::NoCodec(_)), "{err}");
     }

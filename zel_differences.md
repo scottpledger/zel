@@ -874,6 +874,8 @@ Below is the comprehensive audit of Bazel's options classes, enumerating which f
 - **Description:** gRPC and HTTP TLS credentials, client certs, and authentication headers.
 - **[MISSING] (16):** `--credential_helper`, `--credential_helper_cache_duration`, `--credential_helper_timeout`, `--google_auth_scopes`, `--google_credentials`, `--google_default_credentials`, `--grpc_keepalive_time`, `--grpc_keepalive_timeout`, `--grpc_tcp_keepalive`, `--grpc_tcp_keepalive_count`, `--grpc_tcp_keepalive_interval`, `--grpc_tcp_keepalive_time`, `--tls_authority_override`, `--tls_certificate`, `--tls_client_certificate`, `--tls_client_key`
 
+> **Update:** `--experimental_remote_analysis_cache{,_mode}`, `--experimental_active_directories`, `--serialized_frontier_profile`, `--experimental_analysis_cache_key_distinguisher_for_testing` and `--experimental_analysis_cache_server_checksum_override` are now honored; see [docs/remote-analysis-cache.md](docs/remote-analysis-cache.md). The counts in the table below predate this.
+
 #### Remote Analysis Caching Options (`RemoteAnalysisCachingOptions`)
 - **Source:** `bazel/src/main/java/com/google/devtools/build/lib/skyframe/serialization/analysis/RemoteAnalysisCachingOptions.java` | `zel/crates/zel-options/src/lib.rs`
 - **Total Bazel Flags:** 10 | **Honored:** 0 | **Parsed but Ignored:** 0 | **Unknown/Missing:** 10

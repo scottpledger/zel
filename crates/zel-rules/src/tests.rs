@@ -9072,3 +9072,14 @@ ORIG_CONST = 42
     assert_eq!(others[0].get_str("name"), "ALIASED_CONST");
     assert_eq!(others[0].get_str("doc"), "Original documented constant.");
 }
+
+#[test]
+fn analysis_config_fingerprint_is_stable_and_tracks_settings() {
+    let base = AnalysisConfig::default();
+    assert_eq!(base.fingerprint(), AnalysisConfig::default().fingerprint());
+    let mut changed = AnalysisConfig::default();
+    changed
+        .registered_toolchains
+        .push(Label::parse_canonical("@@//tc:tc").unwrap());
+    assert_ne!(base.fingerprint(), changed.fingerprint());
+}

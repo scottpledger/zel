@@ -384,6 +384,8 @@ impl Encode for crate::DeferredArgs {
 
 impl Decode for crate::DeferredArgs {
     fn decode(_r: &mut Reader<'_>) -> Result<Self> {
-        Err(SerializationError::malformed("deferred Args cannot be restored"))
+        Err(SerializationError::malformed(
+            "deferred Args cannot be restored",
+        ))
     }
 }
