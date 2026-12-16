@@ -697,15 +697,26 @@ impl Rt {
     /// repository (`None` if `canonical` no longer exists).
     pub fn try_repo_mapping_of(&self, canonical: &str) -> Option<BTreeMap<String, String>> {
         let res = &self.resolution;
-        if canonical.is_empty() || canonical == "bazel_tools" {
+        if canonical.is_empty() {
             return Some(
                 res.repo_mapping_ordered(&ModuleKey::root())
                     .into_iter()
                     .collect(),
             );
         }
+        // `bazel_tools` is a module of its own with its own mapping (`rules_cc`, `platforms`, ...);
+        // extension inputs recorded `REPO_MAPPING:bazel_tools,...` against that mapping, so the
+        // root module's mapping must not stand in for it (it made such extensions look stale on
+        // every command whenever the root module does not depend on the same repos).
         if let Some(k) = res.canonical_repo_names.get(&canonical.to_string()) {
             return Some(res.repo_mapping_ordered(k).into_iter().collect());
+        }
+        if canonical == "bazel_tools" {
+            return Some(
+                res.repo_mapping_ordered(&ModuleKey::root())
+                    .into_iter()
+                    .collect(),
+            );
         }
         let (id, exported) = self.owning_extension_for_canonical(canonical)?;
         let exists = {
