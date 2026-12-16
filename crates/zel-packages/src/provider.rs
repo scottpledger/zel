@@ -57,6 +57,7 @@ fn host_is_immutable(kind: &str, id: &str) -> bool {
             | "module_extension"
             | "tag_class"
             | "feature_configuration"
+            | "FeatureConfiguration"
     )
 }
 
