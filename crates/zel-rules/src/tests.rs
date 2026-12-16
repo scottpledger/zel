@@ -4371,8 +4371,20 @@ solib_iface_with_valid_dyn(name = "iface_with_dyn")
     );
 }
 
+/// Analysis recurses deeply through the builtin C++ rules; the production server runs it on a large
+/// command stack, so run this test on one too instead of the 2 MiB libtest default (which Bazel
+/// builds of this test overflow).
 #[test]
 fn builtin_cc_common_link_windows_dll_and_interface_library_workflow() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(builtin_cc_common_link_windows_dll_and_interface_library_workflow_body)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
     let ws = LocalWs::new(
         "win-dll",
         &[
