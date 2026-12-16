@@ -27,6 +27,7 @@ mod loading;
 mod observability;
 mod post_analysis_query;
 mod query_cmd;
+mod remote_analysis_cache;
 pub mod sys;
 pub mod system_monitors;
 
@@ -395,6 +396,7 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
 
 impl BlazeRuntime {
     pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
+        crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
         zel_rules::set_genquery_hook(Box::new(|loader, expr, scope, strict, opts| {
             zel_query::run_genquery(loader, expr, scope, strict, opts)
@@ -2330,6 +2332,12 @@ impl BlazeRuntime {
             self.state_generation.load(Ordering::SeqCst),
             Ordering::SeqCst,
         );
+        if analysis.dump_frontier_manifest_only {
+            for line in &analysis.frontier_manifest {
+                writeln_bytes(stdout, line);
+            }
+            return ExitCode::SUCCESS;
+        }
         // `RunUnder`: a label run_under must be an executable target.
         if command == "test" || command == "coverage" {
             if let Some(ru) = exec_phase::opt_last(&parsed, "run_under") {
@@ -4059,6 +4067,12 @@ impl BlazeRuntime {
                 Ok(a) => a,
                 Err(code) => return code,
             };
+        if analysis.dump_frontier_manifest_only {
+            for line in &analysis.frontier_manifest {
+                writeln_bytes(stdout, line);
+            }
+            return ExitCode::SUCCESS;
+        }
         let Some(Some(ct)) = analysis.roots.first().cloned() else {
             return ExitCode::BUILD_FAILURE;
         };

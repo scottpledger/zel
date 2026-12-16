@@ -1533,6 +1533,7 @@ use_tc = rule(implementation = _use_impl, toolchains = ["//:tt"])
         "BUILD",
         r#"
 load(":defs.bzl", "tc_impl", "use_tc")
+package(default_visibility = ["//visibility:public"])
 toolchain_type(name = "tt")
 tc_impl(name = "impl")
 use_tc(name = "app")
@@ -1555,4 +1556,97 @@ use_tc(name = "app")
         err.contains("All external dependencies for the requested targets fetched successfully."),
         "{err}"
     );
+}
+
+fn bep_cache_hits_and_misses(bep: &Path) -> (i64, i64) {
+    let text = std::fs::read_to_string(bep).unwrap();
+    let field = |name: &str| -> i64 {
+        let needle = format!("\"{name}\":\"");
+        text.find(&needle)
+            .map(|i| {
+                let rest = &text[i + needle.len()..];
+                rest[..rest.find('"').unwrap()].parse().unwrap()
+            })
+            .unwrap_or(0)
+    };
+    (field("cacheHits"), field("cacheMisses"))
+}
+
+/// `--experimental_remote_analysis_cache_mode=upload` in one workspace and `download` in
+/// another workspace (different path, fresh server) restores analysis from the store; editing a
+/// file the analysis depended on makes the affected nodes miss.
+#[test]
+fn remote_analysis_cache_upload_then_download_restores_and_invalidates() {
+    let cache = std::env::temp_dir().join(format!("zel-skycache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let setup = |name: &str| {
+        let w = Ws::new(name);
+        w.write(
+            "a/BUILD",
+            "filegroup(name = 'a', srcs = ['x.txt'], visibility = ['//visibility:public'])\n",
+        );
+        w.write("a/x.txt", "hello\n");
+        w.write("b/BUILD", "filegroup(name = 'b', srcs = ['//a:a'])\n");
+        w
+    };
+    let cache_flag = format!("--experimental_remote_analysis_cache={}", cache.display());
+
+    let up = setup("skycache-upload");
+    let (code, _, err) = up.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=upload",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Remote analysis cache: uploaded 5") || err.contains("uploaded 7"),
+        "{err}"
+    );
+
+    let down = setup("skycache-download");
+    let bep = down.ws.join("bep1.json");
+    let bep_flag = format!("--build_event_json_file={}", bep.display());
+    let (code, _, err) = down.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=download",
+        &bep_flag,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let (hits, _) = bep_cache_hits_and_misses(&bep);
+    assert!(
+        hits >= 1,
+        "expected analysis cache hits in BEP: {err}\n{}",
+        std::fs::read_to_string(&bep)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("emoteAnalysis"))
+            .collect::<String>()
+    );
+
+    // A different input invalidates the entries that depend on it.
+    let changed = setup("skycache-changed");
+    changed.write(
+        "a/BUILD",
+        "filegroup(name = 'a', srcs = ['x.txt', 'y.txt'], visibility = ['//visibility:public'])\n",
+    );
+    changed.write("a/y.txt", "y\n");
+    let bep2 = changed.ws.join("bep2.json");
+    let bep2_flag = format!("--build_event_json_file={}", bep2.display());
+    let (code, _, err) = changed.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=download",
+        &bep2_flag,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let (_, misses) = bep_cache_hits_and_misses(&bep2);
+    assert!(misses >= 1, "edited package must miss: {err}");
+    let _ = std::fs::remove_dir_all(&cache);
 }
