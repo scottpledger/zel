@@ -389,7 +389,7 @@ mod tests {
             &dir,
             "java",
             &format!(
-                "binary_type=Java\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\njava_bin_path={}\nclasspath={}\njava_start_class=EchoArgs\n",
+                "binary_type=Java\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\njava_bin_path={}\nclasspath={}\njvm_flags=-Xshare:auto\njava_start_class=EchoArgs\n",
                 java.display(),
                 java_classes.display()
             ),
