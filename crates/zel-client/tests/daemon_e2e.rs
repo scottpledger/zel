@@ -869,7 +869,10 @@ fn default_jvm_out_is_truncated_on_server_restart() {
     let o = e.run(&[], &["version"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let text = fs::read_to_string(&jvm_out).unwrap_or_default();
-    assert!(!text.contains("stale output"), "jvm.out not truncated: {text}");
+    assert!(
+        !text.contains("stale output"),
+        "jvm.out not truncated: {text}"
+    );
 }
 
 #[test]
