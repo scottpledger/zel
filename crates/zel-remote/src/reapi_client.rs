@@ -42,6 +42,9 @@ pub const WRITE_CHUNK: usize = 64 * 1024;
 /// minus protocol overhead).
 const DEFAULT_MAX_BATCH: i64 = 4 * 1024 * 1024 - 1024;
 const FIND_MISSING_CHUNK: usize = 1000;
+/// gRPC default max message size; `FindMissingBlobs` requests are split to fit (Bazel's
+/// `maxOutboundMessageSize`).
+const MAX_OUTBOUND_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 
 /// ZSTD enum value in `build.bazel.remote.execution.v2.Compressor.Value`.
 pub const COMPRESSOR_ZSTD: i32 = 1;
@@ -414,6 +417,26 @@ pub fn check_api_version(
     ))
 }
 
+/// Splits `digests` into consecutive slices whose encoded `blob_digests` fit in `max_bytes`.
+fn split_by_encoded_size(digests: &[Digest], max_bytes: usize) -> Vec<&[Digest]> {
+    let mut out = Vec::new();
+    let (mut start, mut bytes) = (0usize, 0usize);
+    for (i, d) in digests.iter().enumerate() {
+        // tag + length varint (<= 5) + the encoded digest.
+        let n = d.encode_to_vec().len() + 6;
+        if i > start && bytes + n > max_bytes {
+            out.push(&digests[start..i]);
+            start = i;
+            bytes = 0;
+        }
+        bytes += n;
+    }
+    if start < digests.len() {
+        out.push(&digests[start..]);
+    }
+    out
+}
+
 /// Client configuration.
 #[derive(Debug, Clone)]
 pub struct ReapiConfig {
@@ -478,6 +501,7 @@ pub struct ReapiClient {
     upload_cv: Condvar,
     chunk_upload_disabled: std::sync::atomic::AtomicBool,
     chunk_download_disabled: std::sync::atomic::AtomicBool,
+    query_write_status_disabled: std::sync::atomic::AtomicBool,
 }
 
 pub fn base64_encode(data: &[u8]) -> String {
@@ -497,6 +521,7 @@ impl ReapiClient {
             upload_cv: Condvar::new(),
             chunk_upload_disabled: std::sync::atomic::AtomicBool::new(false),
             chunk_download_disabled: std::sync::atomic::AtomicBool::new(false),
+            query_write_status_disabled: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -508,7 +533,7 @@ impl ReapiClient {
         let rm = RequestMetadata {
             tool_details: Some(ToolDetails {
                 tool_name: "bazel".into(),
-                tool_version: "zel".into(),
+                tool_version: env!("CARGO_PKG_VERSION").into(),
             }),
             action_id: meta.action_id.clone(),
             tool_invocation_id: self.cfg.tool_invocation_id.clone(),
@@ -836,16 +861,21 @@ impl ReapiClient {
     // ------------------------------------------------------------------ CAS
 
     pub fn find_missing_blobs(&self, digests: &[Digest], meta: &ActionMeta) -> Result<Vec<Digest>> {
+        // Deduplicate (preserving order) and drop empty blobs.
+        let mut seen = HashSet::new();
         let non_empty: Vec<Digest> = digests
             .iter()
-            .filter(|d| d.size_bytes > 0)
+            .filter(|d| d.size_bytes > 0 && seen.insert((*d).clone()))
             .cloned()
             .collect();
         if non_empty.is_empty() {
             return Ok(Vec::new());
         }
-        let mut missing = Vec::new();
-        for chunk in non_empty.chunks(FIND_MISSING_CHUNK) {
+        let mut missing: Vec<Digest> = Vec::new();
+        for chunk in split_by_encoded_size(
+            &non_empty,
+            MAX_OUTBOUND_MESSAGE_SIZE.saturating_sub(self.cfg.instance_name.len() + 64),
+        ) {
             let req = FindMissingBlobsRequest {
                 instance_name: self.cfg.instance_name.clone(),
                 blob_digests: chunk.to_vec(),
@@ -853,7 +883,13 @@ impl ReapiClient {
             };
             let r: FindMissingBlobsResponse =
                 self.unary(&self.cache, &format!("{CAS}FindMissingBlobs"), &req, meta)?;
-            missing.extend(r.missing_blob_digests);
+            // Only trust responses naming digests that were actually queried in this chunk.
+            let queried: HashSet<&Digest> = chunk.iter().collect();
+            for d in r.missing_blob_digests {
+                if queried.contains(&d) && !missing.contains(&d) {
+                    missing.push(d);
+                }
+            }
         }
         // Any queried digest NOT reported missing is currently present on the server.
         let missing_set: HashSet<&Digest> = missing.iter().collect();
@@ -1009,20 +1045,61 @@ impl ReapiClient {
         let compress = self.should_compress(d.size_bytes);
         let opts = self.opts(meta, true);
         let mut refreshed_auth = false;
+        // The same upload resource is reused across retries so `QueryWriteStatus` can report
+        // how much the server already committed (uncompressed uploads only).
+        let mut uuid = zel_util::uuid_v4();
+        let mut attempt = 0usize;
         let res = self.cfg.retry.run(|| {
-            let uuid = zel_util::uuid_v4();
-            let resource = self.write_resource_name_ext(&uuid, d, compress);
+            attempt += 1;
+            let mut resource = self.write_resource_name_ext(&uuid, d, compress);
+            let mut resume_from: i64 = 0;
+            if attempt > 1
+                && !compress
+                && !self
+                    .query_write_status_disabled
+                    .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                match self.query_write_status(&resource, &opts) {
+                    Ok(st) if st.complete => return Ok(()),
+                    Ok(st) => resume_from = st.committed_size.clamp(0, d.size_bytes),
+                    Err(e) => {
+                        if e.code == code::UNIMPLEMENTED {
+                            self.query_write_status_disabled
+                                .store(true, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        // Unknown stream state: restart from zero on a fresh upload id.
+                        uuid = zel_util::uuid_v4();
+                        resource = self.write_resource_name_ext(&uuid, d, compress);
+                    }
+                }
+            } else if attempt > 1 {
+                uuid = zel_util::uuid_v4();
+                resource = self.write_resource_name_ext(&uuid, d, compress);
+            }
             let mut chunker = Chunker::new(source.clone(), WRITE_CHUNK, compress);
             let mut msgs: Vec<Vec<u8>> = Vec::new();
             let mut total_wire: i64 = 0;
-            while let Some((off, bytes, is_last)) = chunker
+            let mut sent_first = false;
+            while let Some((off, mut bytes, is_last)) = chunker
                 .next_chunk()
                 .map_err(|e| GrpcStatus::new(code::INTERNAL, e.to_string()))?
             {
                 total_wire += bytes.len() as i64;
+                let end = off + bytes.len() as i64;
+                let mut off = off;
+                if end <= resume_from && !is_last {
+                    continue;
+                }
+                if off < resume_from {
+                    let skip = ((resume_from - off) as usize).min(bytes.len());
+                    bytes.drain(..skip);
+                    off += skip as i64;
+                }
+                let first = !sent_first;
+                sent_first = true;
                 msgs.push(
                     WriteRequest {
-                        resource_name: if off == 0 {
+                        resource_name: if first {
                             resource.clone()
                         } else {
                             String::new()
@@ -1124,6 +1201,22 @@ impl ReapiClient {
                 Err(e.into())
             }
         }
+    }
+
+    fn query_write_status(
+        &self,
+        resource: &str,
+        opts: &CallOptions,
+    ) -> std::result::Result<QueryWriteStatusResponse, GrpcStatus> {
+        let bytes = QueryWriteStatusRequest {
+            resource_name: resource.to_string(),
+        }
+        .encode_to_vec();
+        let resp = self
+            .cache
+            .unary(&format!("{BS}QueryWriteStatus"), &bytes, opts)?;
+        QueryWriteStatusResponse::decode(&resp)
+            .map_err(|e| GrpcStatus::new(code::INTERNAL, e.to_string()))
     }
 
     /// `ByteStream.Write` of an in-memory blob.
@@ -2041,6 +2134,53 @@ mod tests {
         assert_eq!(base64_encode(b"fo"), "Zm8=");
         assert_eq!(base64_encode(b"foo"), "Zm9v");
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn bytestream_upload_resumes_from_committed_size() {
+        let s = FakeReapiServer::new();
+        let c = client_for(&s, false);
+        let data: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+        let d = c.cfg.digest_fn.digest(&data);
+        s.fail_next_write_after(2 * WRITE_CHUNK + 5);
+        c.write_blob_bytestream(&d, &data, &meta()).unwrap();
+        assert_eq!(s.request_count("QueryWriteStatus"), 1);
+        assert_eq!(s.request_count("Write"), 2);
+        assert_eq!(c.find_missing_blobs(&[d], &meta()).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn query_write_status_unimplemented_falls_back_to_full_rewrite() {
+        let s = FakeReapiServer::new();
+        s.disable_query_write_status();
+        let c = client_for(&s, false);
+        let data: Vec<u8> = (0..200_000u32).map(|i| (i % 241) as u8).collect();
+        let d = c.cfg.digest_fn.digest(&data);
+        s.fail_next_write_after(WRITE_CHUNK);
+        c.write_blob_bytestream(&d, &data, &meta()).unwrap();
+        assert!(c
+            .query_write_status_disabled
+            .load(std::sync::atomic::Ordering::Relaxed));
+        assert!(c.find_missing_blobs(&[d], &meta()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn find_missing_blobs_dedups_and_splits_by_encoded_size() {
+        let s = FakeReapiServer::new();
+        let c = client_for(&s, false);
+        let ds: Vec<Digest> = (0..3u8)
+            .map(|i| c.cfg.digest_fn.digest(&[i, 1, 2]))
+            .collect();
+        let mut input = ds.clone();
+        input.extend(ds.clone());
+        let missing = c.find_missing_blobs(&input, &meta()).unwrap();
+        assert_eq!(missing, ds);
+        assert_eq!(s.request_count("FindMissingBlobs"), 1);
+        let chunks = split_by_encoded_size(&ds, 2 * (ds[0].encode_to_vec().len() + 6));
+        assert_eq!(
+            chunks.iter().map(|c| c.len()).collect::<Vec<_>>(),
+            vec![2, 1]
+        );
     }
 
     #[test]
