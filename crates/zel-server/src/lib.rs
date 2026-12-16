@@ -2505,7 +2505,7 @@ impl BlazeRuntime {
                 &parsed,
                 &execroot,
                 &self.dirs.workspace_dir,
-                self.fs.as_ref(),
+                &self.fs,
                 action_cache,
                 reporter,
                 &top_level_set,

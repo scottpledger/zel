@@ -656,7 +656,15 @@ pub(crate) fn build_runtime(
             effective_invocation_id,
             Arc::new(LocalSpawnRunner),
         ) {
-            Ok(runner) => Some(Arc::new(runner)),
+            Ok(runner) => {
+                if let Err(msg) = runner.start_output_service(
+                    Path::new(execroot.path_string()),
+                    effective_invocation_id,
+                ) {
+                    return Err(RuntimeError::Remote(msg));
+                }
+                Some(Arc::new(runner))
+            }
             Err(msg)
                 if msg.contains("connection failed")
                     || msg.contains("UNAVAILABLE")
@@ -800,7 +808,7 @@ pub(crate) fn run_build_actions(
     parsed: &ParsedCommandOptions,
     execroot: &PathFragment,
     workspace_dir: &PathFragment,
-    fs: &dyn FileSystem,
+    base_fs: &Arc<dyn FileSystem>,
     cache: &CompactPersistentActionCache,
     reporter: &Reporter,
     top_level: &HashSet<String>,
@@ -808,6 +816,7 @@ pub(crate) fn run_build_actions(
     client_env: &BTreeMap<String, String>,
 ) -> BuildOutcome {
     let started = std::time::Instant::now();
+    let mut fs: &dyn FileSystem = base_fs.as_ref();
     // `--nobuild` (`--build=false`): analysis only, no execution phase.
     let actions: Vec<&zel_analysis::ActionAnalysisMetadata> = if opt_bool(parsed, "build", true) {
         targets.iter().flat_map(|ct| ct.actions.iter()).collect()
@@ -1020,6 +1029,17 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
+    // With an output service the union of local and remote-only outputs is the filesystem that
+    // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
+    let union_fs;
+    if let Some(remote) = runtime
+        .as_ref()
+        .and_then(|rt| rt.remote.as_ref())
+        .filter(|remote| remote.output_service_active())
+    {
+        union_fs = remote.action_filesystem(execroot.clone(), base_fs.clone());
+        fs = &union_fs;
+    }
     let mut requested_remote_outputs = Vec::new();
     if runtime
         .as_ref()
@@ -1059,6 +1079,17 @@ pub(crate) fn run_build_actions(
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
+        }
+    }
+    if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
+        let build_successful = sched.actions.iter().all(|a| {
+            a.io_error.is_none() && a.outcome.as_ref().is_none_or(|o| o.failure.is_none())
+        });
+        if let Err(msg) = remote.finalize_output_service(build_successful) {
+            writeln(stderr, &format!("ERROR: {msg}"));
+            if fatal.is_none() {
+                fatal = Some(34);
+            }
         }
     }
     if let Some(rt) = &runtime {
