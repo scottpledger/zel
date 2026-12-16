@@ -1244,7 +1244,7 @@ impl Rt {
         } else {
             self.state.lock().unwrap().evaluating_exts.push(id.clone());
             let r = if id.is_innate() {
-                self.eval_innate(id, &usages)
+                self.eval_innate_with_lockfile(id, &usages)
             } else {
                 self.eval_regular(id, &usages)
             };
@@ -1350,6 +1350,69 @@ impl Rt {
             }
         }
         Ok(result)
+    }
+
+    /// `InnateRunnableExtension` as seen by `SingleExtensionEvalFunction`: the extension has an
+    /// empty transitive digest, the `general` eval factors, facts version 0 and reproducible
+    /// metadata, so its entry is read from and written to the lockfiles like any other extension.
+    fn eval_innate_with_lockfile(
+        self: &Arc<Self>,
+        id: &ExtensionId,
+        usages: &[(&ModuleKey, &ExtensionUsage)],
+    ) -> Result<ExtensionResult, String> {
+        let mut ordered: Vec<(&ModuleKey, &ExtensionUsage)> = usages.to_vec();
+        ordered.sort_by_key(|(k, _)| {
+            self.resolution
+                .dep_graph
+                .keys
+                .iter()
+                .position(|m| m == *k)
+                .unwrap_or(usize::MAX)
+        });
+        let factors = "general".to_string();
+        let bzl_digest: Vec<u8> = Vec::new();
+        let usages_digest = self.compute_usages_digest(id, &ordered);
+        let mode = self
+            .lock
+            .lock()
+            .unwrap()
+            .mode
+            .unwrap_or(crate::lockfile::LockfileMode::Off);
+        if let Some(mut hit) =
+            self.lockfile_lookup(id, &factors, &bzl_digest, &usages_digest, 0, mode, false)?
+        {
+            hit.metadata = None;
+            return Ok(hit);
+        }
+        let mut out = self.eval_innate(id, usages)?;
+        if matches!(
+            mode,
+            crate::lockfile::LockfileMode::Update | crate::lockfile::LockfileMode::Refresh
+        ) {
+            let le = crate::lockfile::LockExt {
+                bzl_transitive_digest: bzl_digest,
+                usages_digest,
+                recorded_inputs: vec![],
+                generated_repo_specs: out.generated.clone(),
+                metadata: Some(crate::lockfile::LockMetadata {
+                    explicit_root_direct_deps: None,
+                    explicit_root_direct_dev_deps: None,
+                    use_all_repos: "NO".to_string(),
+                    reproducible: true,
+                }),
+            };
+            let mut l = self.lock.lock().unwrap();
+            l.used.push(crate::rt::UsedLockExt {
+                key: crate::lockfile::extension_key(id),
+                factors,
+                entry: le,
+                facts: None,
+                facts_version: 0,
+            });
+            l.dirty = true;
+        }
+        out.recorded_inputs = vec![];
+        Ok(out)
     }
 
     fn eval_innate(
@@ -1581,6 +1644,189 @@ impl Rt {
         Ok(out)
     }
 
+    /// `SingleExtensionUsagesValue.hashForEvaluation` for the given (ordered) usages.
+    fn compute_usages_digest(
+        &self,
+        id: &ExtensionId,
+        ordered: &[(&ModuleKey, &ExtensionUsage)],
+    ) -> Vec<u8> {
+        {
+            let root_mapping = self.resolution.repo_mapping(&ModuleKey::root());
+            let root_repo_name = self
+                .resolution
+                .dep_graph
+                .get(&ModuleKey::root())
+                .map(|m| m.repo_name.clone())
+                .unwrap_or_default();
+            let mut repo_overrides: Vec<(String, String)> = vec![];
+            for (mk, u) in ordered {
+                if mk.is_root() {
+                    for (local, spec) in &u.repo_overrides {
+                        let canonical = root_mapping
+                            .get(&spec.overriding_repo_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        repo_overrides.push((local.clone(), canonical));
+                    }
+                }
+            }
+            let abridged_modules = ordered
+                .iter()
+                .filter_map(|(mk, _)| {
+                    self.resolution.dep_graph.get(mk).map(|m| {
+                        crate::usages_digest::AbridgedModule {
+                            name: m.name.clone(),
+                            version: m.version.to_string(),
+                            key: mk.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            crate::usages_digest::usages_digest(&crate::usages_digest::UsagesDigestInput {
+                usages: ordered.iter().map(|(a, b)| (*a, *b)).collect(),
+                unique_name: self
+                    .resolution
+                    .extension_unique_names
+                    .get(id)
+                    .map(|s| s.as_str())
+                    .unwrap_or(""),
+                root_repo_name: &root_repo_name,
+                abridged_modules,
+                repo_overrides,
+            })
+        }
+    }
+
+    /// Looks `id` up in the workspace and hidden lockfiles.
+    /// `Ok(Some(_))` is a valid hit, `Ok(None)` a miss (the extension must run), and `Err` a
+    /// `--lockfile_mode=error` failure.
+    #[allow(clippy::too_many_arguments)]
+    fn lockfile_lookup(
+        &self,
+        id: &ExtensionId,
+        factors: &str,
+        bzl_digest: &[u8],
+        usages_digest: &[u8],
+        facts_version: i64,
+        mode: crate::lockfile::LockfileMode,
+        check_metadata_required: bool,
+    ) -> Result<Option<ExtensionResult>, String> {
+        let lock_key = crate::lockfile::extension_key(id);
+        let ext_display = crate::lockfile::extension_display(id);
+        let factors = factors.to_string();
+        let normalize_facts = |f: Option<&crate::json::Json>| -> Option<crate::json::Json> {
+            f.filter(|j| {
+                !matches!(j, crate::json::Json::Null)
+                    && !matches!(j, crate::json::Json::Obj(o) if o.is_empty())
+            })
+            .cloned()
+        };
+        if mode == crate::lockfile::LockfileMode::Off {
+            return Ok(None);
+        }
+        {
+            let existing = {
+                let l = self.lock.lock().unwrap();
+                l.workspace
+                    .module_extensions
+                    .get(&lock_key)
+                    .and_then(|m| m.get(&factors))
+                    .cloned()
+                    .map(|le| (le, false))
+                    .or_else(|| {
+                        l.hidden
+                            .module_extensions
+                            .get(&lock_key)
+                            .and_then(|m| m.get(&factors))
+                            .cloned()
+                            .map(|le| (le, true))
+                    })
+            };
+            if let Some((le, from_hidden)) = existing {
+                let mut diffs: Vec<String> = vec![];
+                if le.bzl_transitive_digest != bzl_digest {
+                    diffs.push(format!("the implementation of the extension '{ext_display}' or one of its transitive .bzl files has changed"));
+                }
+                if le.usages_digest != usages_digest {
+                    diffs.push(format!(
+                        "the usages of the extension '{ext_display}' have changed"
+                    ));
+                }
+                if check_metadata_required
+                    && le.metadata.is_none()
+                    && self
+                        .opts
+                        .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
+                {
+                    diffs.push(format!(
+                        "the extension '{ext_display}' did not return extension_metadata, which --incompatible_require_repo_extension_metadata={} now requires",
+                        self.opts.require_repo_extension_metadata
+                    ));
+                }
+                let lookup = |src: &str| self.try_repo_mapping_of(src);
+                if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
+                    &le.recorded_inputs,
+                    &self.opts.client_env,
+                    &self.opts.workspace_root,
+                    &self.external_dir(),
+                    Some(&lookup),
+                ) {
+                    diffs.push(format!(
+                        "an input to the extension '{ext_display}' changed: {r}"
+                    ));
+                }
+                if from_hidden || le.reproducible() {
+                    let l = self.lock.lock().unwrap();
+                    let ws_facts = normalize_facts(l.workspace.facts.get(&lock_key));
+                    let hid_facts = normalize_facts(l.hidden.facts.get(&lock_key));
+                    if from_hidden && ws_facts != hid_facts {
+                        diffs.push(format!(
+                            "the facts of the extension '{ext_display}' have changed"
+                        ));
+                    }
+                }
+                if diffs.is_empty() {
+                    if matches!(
+                        mode,
+                        crate::lockfile::LockfileMode::Update
+                            | crate::lockfile::LockfileMode::Refresh
+                    ) {
+                        let mut l = self.lock.lock().unwrap();
+                        let reused_facts = normalize_facts(
+                            l.workspace
+                                .facts
+                                .get(&lock_key)
+                                .or_else(|| l.hidden.facts.get(&lock_key)),
+                        );
+                        let reused_ver = l
+                            .workspace
+                            .facts_versions
+                            .get(&lock_key)
+                            .or_else(|| l.hidden.facts_versions.get(&lock_key))
+                            .copied()
+                            .unwrap_or(facts_version);
+                        l.used.push(crate::rt::UsedLockExt {
+                            key: lock_key.clone(),
+                            factors: factors.clone(),
+                            entry: le.clone(),
+                            facts: reused_facts,
+                            facts_version: reused_ver,
+                        });
+                        l.dirty = true;
+                    }
+                    return Ok(Some(crate::lockfile::result_from_lock(&le)));
+                }
+                if mode == crate::lockfile::LockfileMode::Error && !le.reproducible() {
+                    return Err(format!(
+                        "MODULE.bazel.lock is no longer up-to-date because {}. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.",
+                        diffs.join(",")
+                    ));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn eval_regular(
         self: &Arc<Self>,
         id: &ExtensionId,
@@ -1794,51 +2040,7 @@ impl Rt {
         let lock_key = crate::lockfile::extension_key(id);
         let ext_display = crate::lockfile::extension_display(id);
         let factors = eval_factors(&def);
-        let usages_digest = {
-            let root_mapping = self.resolution.repo_mapping(&ModuleKey::root());
-            let root_repo_name = self
-                .resolution
-                .dep_graph
-                .get(&ModuleKey::root())
-                .map(|m| m.repo_name.clone())
-                .unwrap_or_default();
-            let mut repo_overrides: Vec<(String, String)> = vec![];
-            for (mk, u) in &ordered {
-                if mk.is_root() {
-                    for (local, spec) in &u.repo_overrides {
-                        let canonical = root_mapping
-                            .get(&spec.overriding_repo_name)
-                            .cloned()
-                            .unwrap_or_default();
-                        repo_overrides.push((local.clone(), canonical));
-                    }
-                }
-            }
-            let abridged_modules = ordered
-                .iter()
-                .filter_map(|(mk, _)| {
-                    self.resolution.dep_graph.get(mk).map(|m| {
-                        crate::usages_digest::AbridgedModule {
-                            name: m.name.clone(),
-                            version: m.version.to_string(),
-                            key: mk.to_string(),
-                        }
-                    })
-                })
-                .collect();
-            crate::usages_digest::usages_digest(&crate::usages_digest::UsagesDigestInput {
-                usages: ordered.iter().map(|(a, b)| (*a, *b)).collect(),
-                unique_name: self
-                    .resolution
-                    .extension_unique_names
-                    .get(id)
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                root_repo_name: &root_repo_name,
-                abridged_modules,
-                repo_overrides,
-            })
-        };
+        let usages_digest = self.compute_usages_digest(id, &ordered);
         let bzl_digest = self.bzl_transitive_digest(&key);
         let mode = self
             .lock
@@ -1853,104 +2055,16 @@ impl Rt {
             })
             .cloned()
         };
-        if mode != crate::lockfile::LockfileMode::Off {
-            let existing = {
-                let l = self.lock.lock().unwrap();
-                l.workspace
-                    .module_extensions
-                    .get(&lock_key)
-                    .and_then(|m| m.get(&factors))
-                    .cloned()
-                    .map(|le| (le, false))
-                    .or_else(|| {
-                        l.hidden
-                            .module_extensions
-                            .get(&lock_key)
-                            .and_then(|m| m.get(&factors))
-                            .cloned()
-                            .map(|le| (le, true))
-                    })
-            };
-            if let Some((le, from_hidden)) = existing {
-                let mut diffs: Vec<String> = vec![];
-                if le.bzl_transitive_digest != bzl_digest {
-                    diffs.push(format!("the implementation of the extension '{ext_display}' or one of its transitive .bzl files has changed"));
-                }
-                if le.usages_digest != usages_digest {
-                    diffs.push(format!(
-                        "the usages of the extension '{ext_display}' have changed"
-                    ));
-                }
-                if le.metadata.is_none()
-                    && self
-                        .opts
-                        .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
-                {
-                    diffs.push(format!(
-                        "the extension '{ext_display}' did not return extension_metadata, which --incompatible_require_repo_extension_metadata={} now requires",
-                        self.opts.require_repo_extension_metadata
-                    ));
-                }
-                let lookup = |src: &str| self.try_repo_mapping_of(src);
-                if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
-                    &le.recorded_inputs,
-                    &self.opts.client_env,
-                    &self.opts.workspace_root,
-                    &self.external_dir(),
-                    Some(&lookup),
-                ) {
-                    diffs.push(format!(
-                        "an input to the extension '{ext_display}' changed: {r}"
-                    ));
-                }
-                if from_hidden || le.reproducible() {
-                    let l = self.lock.lock().unwrap();
-                    let ws_facts = normalize_facts(l.workspace.facts.get(&lock_key));
-                    let hid_facts = normalize_facts(l.hidden.facts.get(&lock_key));
-                    if from_hidden && ws_facts != hid_facts {
-                        diffs.push(format!(
-                            "the facts of the extension '{ext_display}' have changed"
-                        ));
-                    }
-                }
-                if diffs.is_empty() {
-                    if matches!(
-                        mode,
-                        crate::lockfile::LockfileMode::Update
-                            | crate::lockfile::LockfileMode::Refresh
-                    ) {
-                        let mut l = self.lock.lock().unwrap();
-                        let reused_facts = normalize_facts(
-                            l.workspace
-                                .facts
-                                .get(&lock_key)
-                                .or_else(|| l.hidden.facts.get(&lock_key)),
-                        );
-                        let reused_ver = l
-                            .workspace
-                            .facts_versions
-                            .get(&lock_key)
-                            .or_else(|| l.hidden.facts_versions.get(&lock_key))
-                            .copied()
-                            .unwrap_or(def.facts_version as i64);
-                        l.used.push(crate::rt::UsedLockExt {
-                            key: lock_key.clone(),
-                            factors: factors.clone(),
-                            entry: le.clone(),
-                            facts: reused_facts,
-                            facts_version: reused_ver,
-                        });
-                        l.dirty = true;
-                    }
-                    return Ok(crate::lockfile::result_from_lock(&le));
-                }
-                if mode == crate::lockfile::LockfileMode::Error && !le.reproducible() {
-                    return Err(format!(
-                        "MODULE.bazel.lock is no longer up-to-date because {}. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.",
-                        diffs.join(",")
-                    ));
-                }
-            }
+        if let Some(hit) = self.lockfile_lookup(
+            id,
+            &factors,
+            &bzl_digest,
+            &usages_digest,
+            def.facts_version as i64,
+            mode,
+            true,
+        )? {
+            return Ok(hit);
         }
         let unique = self
             .resolution
