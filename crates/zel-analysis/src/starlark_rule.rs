@@ -447,7 +447,10 @@ impl CtxState {
     /// Repo-mapping manifest entries for `runfiles` of this target (`RepoMappingManifestAction`).
     pub fn repo_mapping_for(&self, rf: &Runfiles) -> Vec<(String, String, String)> {
         let resolver = self.inputs.resolver.clone();
-        let extra_sources = self.inputs.resolver.loaded_package_repos(&self.label, &self.cfg);
+        let extra_sources = self
+            .inputs
+            .resolver
+            .loaded_package_repos(&self.label, &self.cfg);
         crate::repo_mapping::repo_mapping_entries_with_sources(
             &move |r: &str| resolver.repo_mapping_entries(r),
             &self.inputs.workspace_name,

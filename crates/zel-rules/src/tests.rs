@@ -9090,7 +9090,10 @@ def _i(ctx):
 r = rule(implementation = _i, executable = True, attrs = {"data": attr.label_list(allow_files = True)})
 "#,
         ),
-        ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\", data = [\"d.txt\"])\n"),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", data = [\"d.txt\"])\n",
+        ),
         ("d.txt", "d"),
         ("other/BUILD", "filegroup(name = \"x\")\n"),
     ]);
