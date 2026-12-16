@@ -1066,7 +1066,7 @@ fn host_index(
             let Value::String(name) = key else {
                 return err(format!("invalid exec group key of type '{}'", key.type_name()));
             };
-            if !_st.exec_groups.contains(name) {
+            if name == "default" || !_st.exec_groups.contains(name) {
                 return err(format!(
                     "In rule '{}', unrecognized exec group '{name}'. Available exec groups: [{}]",
                     _st.label.canonical_form(),

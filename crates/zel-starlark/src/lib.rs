@@ -5708,9 +5708,16 @@ fn construct_native_provider(
             out.insert("dwp_file".to_string(), dwp_file);
             Ok(out)
         }
-        "IncompatiblePlatformProvider" => Err(StarlarkError(
-            "'IncompatiblePlatformProvider' object is not callable".to_string(),
-        )),
+        "IncompatiblePlatformProvider"
+        | "Actions"
+        | "FilesToRunProvider"
+        | "PlatformInfo"
+        | "ConstraintSettingInfo"
+        | "ConstraintValueInfo"
+        | "AnalysisFailureInfo"
+        | "InstrumentedFilesInfo" => Err(StarlarkError(format!(
+            "'{name}' object is not callable"
+        ))),
         _ => Ok(eval_kw),
     }
 }
