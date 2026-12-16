@@ -5850,11 +5850,18 @@ mod tests {
     fn test_runtime() -> (Arc<InMemoryFileSystem>, BlazeRuntime) {
         let fs = Arc::new(InMemoryFileSystem::default());
         let ws = PathFragment::create("/workspace");
-        let ob = PathFragment::create("/tmp/ob");
+        // The in-memory file system only backs the VFS; the profile writer and the source forest
+        // still touch the host file system under the output base, so tests running in parallel
+        // need distinct output bases (a shared `/tmp/ob` raced with `File exists` / `No such file`).
+        static NEXT_OB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT_OB.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let ob = PathFragment::create(&format!("/tmp/zel-srv-test-ob-{}-{n}", std::process::id()));
         let ib = PathFragment::create("/tmp/ib");
         let ur = PathFragment::create("/tmp/ur");
         fs.create_directory_and_parents(&ws).unwrap();
         fs.create_directory_and_parents(&ob).unwrap();
+        fs.create_directory_and_parents(&PathFragment::create("/tmp/ob"))
+            .unwrap();
 
         fs.write_file(
             &ws.get_relative_str("MODULE.bazel"),
