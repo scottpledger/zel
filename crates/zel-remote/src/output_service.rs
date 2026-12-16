@@ -496,7 +496,11 @@ mod tests {
             std::fs::read_link(execroot.join(OUTPUT_TREE_LINK)).unwrap(),
             other
         );
-        std::fs::remove_file(execroot.join(OUTPUT_TREE_LINK)).unwrap();
+        // Directory symlinks are removed with `remove_dir` on Windows.
+        let link = execroot.join(OUTPUT_TREE_LINK);
+        std::fs::remove_file(&link)
+            .or_else(|_| std::fs::remove_dir(&link))
+            .unwrap();
         std::fs::create_dir_all(execroot.join(OUTPUT_TREE_LINK)).unwrap();
         std::fs::write(execroot.join(OUTPUT_TREE_LINK).join("f"), b"x").unwrap();
         assert!(mount_output_tree(&execroot, &target).is_err());
