@@ -3384,6 +3384,10 @@ impl Rt {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }
         d.retries = self.opts.download_retries;
+        let tuning = &self.opts.download_tuning;
+        d.timeout_scaling = tuning.timeout_scaling();
+        d.retry_max_timeout = tuning.http_connector_retry_max_timeout;
+        d.cache_hardlinks = tuning.repository_cache_hardlinks;
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();

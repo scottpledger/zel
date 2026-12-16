@@ -27,6 +27,7 @@ pub struct ExternalOptions {
     pub semantics_fingerprint: Vec<u8>,
     pub download_retries: u32,
     pub experimental_scale_timeouts: f64,
+    pub download_tuning: crate::download::DownloadTuning,
     pub client_env: BTreeMap<String, String>,
     pub vendor_dir: Option<PathBuf>,
     pub force: bool,
@@ -58,6 +59,7 @@ impl Default for ExternalOptions {
             semantics_fingerprint: Vec::new(),
             download_retries: 5,
             experimental_scale_timeouts: 1.0,
+            download_tuning: crate::download::DownloadTuning::default(),
             client_env: BTreeMap::new(),
             vendor_dir: None,
             force: false,
@@ -637,6 +639,16 @@ impl Rt {
             );
             opts.experimental_scale_timeouts = 1.0;
         }
+        crate::repo_contents_cache::register_idle_gc(
+            &opts.output_base,
+            opts.repo_contents_cache.clone().map(|cache_path| {
+                crate::repo_contents_cache::IdleGcConfig {
+                    cache_path,
+                    max_age: opts.download_tuning.repo_contents_cache_gc_max_age,
+                    idle_delay: opts.download_tuning.repo_contents_cache_gc_idle_delay,
+                }
+            }),
+        );
         Arc::new_cyclic(|me| Rt {
             opts,
             lock: Mutex::new(LockState::default()),

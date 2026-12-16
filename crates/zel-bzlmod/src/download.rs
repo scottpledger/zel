@@ -1018,6 +1018,29 @@ fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+/// Replaces `out` with a hardlink to `src` (`DownloadCache.get` with
+/// `--experimental_repository_cache_hardlinks`); `false` means the caller must copy instead.
+fn hardlink_output(src: &Path, out: &Path) -> bool {
+    if let Some(parent) = out.parent() {
+        if fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    let tmp = out.with_extension(format!(
+        "zel-link-{}-{}",
+        std::process::id(),
+        next_counter()
+    ));
+    if fs::hard_link(src, &tmp).is_err() {
+        return false;
+    }
+    if fs::rename(&tmp, out).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
 fn next_counter() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static C: AtomicU64 = AtomicU64::new(0);
@@ -1065,6 +1088,44 @@ type TestHttpsHopFn = Arc<
         + Sync,
 >;
 
+/// Download and cache tuning flags shared by `BzlmodConfig` and `ExternalOptions`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadTuning {
+    /// `--http_timeout_scaling` (raw value; non-positive or invalid counts as `1.0`).
+    pub http_timeout_scaling: String,
+    /// `--http_connector_retry_max_timeout`; zero means unbounded.
+    pub http_connector_retry_max_timeout: Duration,
+    /// `--experimental_repository_cache_hardlinks`.
+    pub repository_cache_hardlinks: bool,
+    /// `--repo_contents_cache_gc_max_age`.
+    pub repo_contents_cache_gc_max_age: Duration,
+    /// `--repo_contents_cache_gc_idle_delay`.
+    pub repo_contents_cache_gc_idle_delay: Duration,
+}
+
+impl Default for DownloadTuning {
+    fn default() -> Self {
+        DownloadTuning {
+            http_timeout_scaling: "1.0".to_string(),
+            http_connector_retry_max_timeout: Duration::ZERO,
+            repository_cache_hardlinks: false,
+            repo_contents_cache_gc_max_age: Duration::from_secs(14 * 86400),
+            repo_contents_cache_gc_idle_delay: Duration::from_secs(5 * 60),
+        }
+    }
+}
+
+impl DownloadTuning {
+    pub fn timeout_scaling(&self) -> f64 {
+        self.http_timeout_scaling
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|f| f.is_finite() && *f > 0.0)
+            .unwrap_or(1.0)
+    }
+}
+
 #[derive(Clone)]
 pub struct Downloader {
     pub repo_cache: Option<RepositoryCache>,
@@ -1076,6 +1137,13 @@ pub struct Downloader {
     pub rewriter: Option<UrlRewriter>,
     pub timeout: Duration,
     pub max_redirects: usize,
+    /// `--http_timeout_scaling`: factor applied to every HTTP timeout (connect, read).
+    pub timeout_scaling: f64,
+    /// `--http_connector_retry_max_timeout`: upper bound for the connect timeout and the wait
+    /// between retries; zero means unbounded.
+    pub retry_max_timeout: Duration,
+    /// `--experimental_repository_cache_hardlinks`: hardlink repository-cache hits.
+    pub cache_hardlinks: bool,
     pub credential_helpers: Vec<(String, PathBuf)>,
     pub client_env: BTreeMap<String, String>,
     #[cfg(test)]
@@ -1095,6 +1163,9 @@ impl std::fmt::Debug for Downloader {
             .field("rewriter", &self.rewriter)
             .field("timeout", &self.timeout)
             .field("max_redirects", &self.max_redirects)
+            .field("timeout_scaling", &self.timeout_scaling)
+            .field("retry_max_timeout", &self.retry_max_timeout)
+            .field("cache_hardlinks", &self.cache_hardlinks)
             .field("credential_helpers", &self.credential_helpers)
             .field("client_env", &self.client_env)
             .finish()
@@ -1112,6 +1183,9 @@ impl Default for Downloader {
             rewriter: None,
             timeout: Duration::from_secs(60),
             max_redirects: 40,
+            timeout_scaling: 1.0,
+            retry_max_timeout: Duration::ZERO,
+            cache_hardlinks: false,
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
             #[cfg(test)]
@@ -1126,12 +1200,24 @@ impl Default for Downloader {
 pub(crate) struct FetchError {
     pub(crate) msg: String,
     pub(crate) retryable: bool,
+    /// Response head and the body bytes received before the transfer broke off, so the caller can
+    /// resume with a `Range` request (`RetryingInputStream`).
+    pub(crate) partial: Option<Box<SingleHopResponse>>,
 }
 
 fn fe(msg: impl Into<String>, retryable: bool) -> FetchError {
     FetchError {
         msg: msg.into(),
         retryable,
+        partial: None,
+    }
+}
+
+fn fe_partial(msg: impl Into<String>, partial: SingleHopResponse) -> FetchError {
+    FetchError {
+        msg: msg.into(),
+        retryable: true,
+        partial: Some(Box::new(partial)),
     }
 }
 
@@ -1206,7 +1292,14 @@ impl Downloader {
                 match cache.get(c, &req.canonical_id) {
                     Ok(Some(f)) => {
                         if let Ok(data) = fs::read(&f) {
-                            self.write_output(&req.output, &data, req.executable)?;
+                            // An executable output must not share its inode with the cache entry
+                            // (chmod would change the entry too), so it is always copied.
+                            if !(self.cache_hardlinks
+                                && !req.executable
+                                && hardlink_output(&f, &req.output))
+                            {
+                                self.write_output(&req.output, &data, req.executable)?;
+                            }
                             // `DownloadCacheHitEvent(context, cacheKey, mainUrl)`.
                             return finish(&data, main_url.clone(), true);
                         }
@@ -1277,7 +1370,11 @@ impl Downloader {
         }
 
         let mut attempt = 0u32;
-        let mut wait = self.retry_wait;
+        let mut wait = if self.retry_max_timeout.is_zero() {
+            self.retry_wait
+        } else {
+            self.retry_wait.min(self.retry_max_timeout)
+        };
         loop {
             let mut last_err = String::new();
             let mut any_retryable = false;
@@ -1343,7 +1440,7 @@ impl Downloader {
             if any_retryable && attempt < self.retries {
                 if !last_err.starts_with("Unknown host") && last_err != "Connection refused" {
                     std::thread::sleep(wait);
-                    wait = wait.saturating_mul(2);
+                    wait = self.next_retry_wait(wait);
                 }
                 attempt += 1;
                 continue;
@@ -1396,7 +1493,35 @@ impl Downloader {
 
     fn connect_timeout_for(&self, attempt: u32) -> Duration {
         let secs = (1u64 << attempt.min(4)).min(10);
-        Duration::from_secs(secs).min(self.timeout)
+        let mut t = Duration::from_secs(secs).min(self.timeout);
+        if !self.retry_max_timeout.is_zero() {
+            t = t.min(self.retry_max_timeout);
+        }
+        self.scaled(t)
+    }
+
+    /// Applies `--http_timeout_scaling` (non-positive or non-finite factors count as 1.0).
+    fn scaled(&self, d: Duration) -> Duration {
+        let f = if self.timeout_scaling.is_finite() && self.timeout_scaling > 0.0 {
+            self.timeout_scaling
+        } else {
+            1.0
+        };
+        if f == 1.0 {
+            d
+        } else {
+            Duration::try_from_secs_f64(d.as_secs_f64() * f).unwrap_or(d)
+        }
+    }
+
+    /// Wait before the next retry, doubling and bounded by `--http_connector_retry_max_timeout`.
+    fn next_retry_wait(&self, wait: Duration) -> Duration {
+        let next = wait.saturating_mul(2);
+        if self.retry_max_timeout.is_zero() {
+            next
+        } else {
+            next.min(self.retry_max_timeout)
+        }
     }
 
     fn headers_for(
@@ -1536,7 +1661,7 @@ impl Downloader {
             headers,
             &self.client_env,
             connect_timeout,
-            self.timeout,
+            self.scaled(self.timeout),
             None,
             UreqTlsOptions {
                 cache: None,
@@ -1562,8 +1687,121 @@ impl Downloader {
             headers,
             proxy.as_ref(),
             connect_timeout,
-            self.timeout,
+            self.scaled(self.timeout),
         )
+    }
+
+    fn single_hop(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        attempt: u32,
+    ) -> Result<SingleHopResponse, FetchError> {
+        if url.scheme == "http" {
+            self.http_single_hop(url, headers, attempt)
+        } else {
+            self.https_single_hop(url, headers, attempt)
+        }
+    }
+
+    /// Mid-body resume (`RetryingInputStream`): when a transfer broke off after some bytes and the
+    /// server advertised `Accept-Ranges: bytes`, re-request `Range: bytes=<offset>-` (up to
+    /// `retries` times) and append the `206` continuation. Any other outcome is the original error.
+    fn resume_partial(
+        &self,
+        url: &Url,
+        headers: &[(String, String)],
+        attempt: u32,
+        err: FetchError,
+    ) -> Result<SingleHopResponse, FetchError> {
+        let Some(partial) = err.partial.as_deref() else {
+            return Err(err);
+        };
+        let header = |h: &[(String, String)], k: &str| {
+            h.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+        };
+        let accepts_ranges = header(&partial.headers, "accept-ranges")
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
+        if partial.code != 200 || partial.body.is_empty() || !accepts_ranges {
+            return Err(err);
+        }
+        let expected_len =
+            header(&partial.headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        let etag = header(&partial.headers, "etag").filter(|v| !v.starts_with("W/"));
+        let mut body = partial.body.clone();
+        let (code, reason, resp_headers) = (
+            partial.code,
+            partial.reason.clone(),
+            partial.headers.clone(),
+        );
+        let mut last_err = err;
+        let mut done = false;
+        for resume_attempt in 0..self.retries {
+            if expected_len.is_some_and(|n| body.len() as u64 >= n) {
+                done = true;
+                break;
+            }
+            std::thread::sleep(self.retry_wait);
+            let mut h: Vec<(String, String)> = headers
+                .iter()
+                .filter(|(k, _)| {
+                    !k.eq_ignore_ascii_case("range") && !k.eq_ignore_ascii_case("if-range")
+                })
+                .cloned()
+                .collect();
+            h.push(("Range".to_string(), format!("bytes={}-", body.len())));
+            if let Some(e) = &etag {
+                h.push(("If-Range".to_string(), e.clone()));
+            }
+            let continuation = |r: &SingleHopResponse| -> bool {
+                r.code == 206
+                    && header(&r.headers, "content-range")
+                        .and_then(|v| {
+                            v.trim()
+                                .strip_prefix("bytes ")
+                                .and_then(|r| r.split(['-', '/']).next().map(str::to_string))
+                        })
+                        .and_then(|start| start.trim().parse::<usize>().ok())
+                        == Some(body.len())
+            };
+            match self.single_hop(url, &h, attempt.saturating_add(resume_attempt + 1)) {
+                Ok(r) if continuation(&r) => {
+                    body.extend_from_slice(&r.body);
+                    done = true;
+                    break;
+                }
+                // The server ignored the range (or the entity changed): take the fresh full body.
+                Ok(r) if r.code == 200 => return Ok(r),
+                Ok(_) => return Err(last_err),
+                Err(e) => {
+                    if let Some(p) = e.partial.as_deref() {
+                        if continuation(p) {
+                            body.extend_from_slice(&p.body);
+                        }
+                    }
+                    last_err = e;
+                }
+            }
+        }
+        if expected_len.is_some_and(|n| body.len() as u64 != n) {
+            return Err(fe(
+                format!(
+                    "Download size mismatch: Content-Length was {} but got {} bytes",
+                    expected_len.unwrap_or_default(),
+                    body.len()
+                ),
+                true,
+            ));
+        }
+        if !done {
+            return Err(fe(last_err.msg, true));
+        }
+        Ok(SingleHopResponse {
+            code,
+            reason,
+            headers: resp_headers,
+            body,
+        })
     }
 
     fn http_or_https_get(
@@ -1585,8 +1823,10 @@ impl Downloader {
                 headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
             }
             let resp = match url.scheme.as_str() {
-                "http" => self.http_single_hop(&url, &headers, attempt)?,
-                "https" => self.https_single_hop(&url, &headers, attempt)?,
+                "http" | "https" => match self.single_hop(&url, &headers, attempt) {
+                    Ok(r) => r,
+                    Err(e) => self.resume_partial(&url, &headers, attempt, e)?,
+                },
                 other => {
                     return Err(fe(
                         format!("Unsupported URL scheme '{}' in {}", other, current_url_str),
@@ -1667,6 +1907,7 @@ impl Downloader {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct SingleHopResponse {
     pub(crate) code: u16,
     pub(crate) reason: String,
@@ -1851,10 +2092,17 @@ fn native_ureq_single_hop(
         Vec::new()
     } else {
         let mut buf = Vec::new();
-        resp.into_body()
-            .into_reader()
-            .read_to_end(&mut buf)
-            .map_err(|e| fe(format!("GET {clean_url} failed: {e}"), true))?;
+        if let Err(e) = resp.into_body().into_reader().read_to_end(&mut buf) {
+            return Err(fe_partial(
+                format!("GET {clean_url} failed: {e}"),
+                SingleHopResponse {
+                    code,
+                    reason,
+                    headers: resp_headers,
+                    body: buf,
+                },
+            ));
+        }
         buf
     };
     Ok(SingleHopResponse {
@@ -1992,11 +2240,21 @@ fn http_single_hop_direct_or_http_proxy(
         .map(|v| v.to_ascii_lowercase().contains("chunked"))
         .unwrap_or(false);
     let mut body = Vec::new();
+    let partial = |reason: &str, headers: &[(String, String)], body: Vec<u8>| SingleHopResponse {
+        code,
+        reason: reason.to_string(),
+        headers: headers.to_vec(),
+        body,
+    };
     if chunked {
         loop {
             line.clear();
-            r.read_line(&mut line)
-                .map_err(|e| fe(format!("Error reading chunk: {}", e), true))?;
+            if let Err(e) = r.read_line(&mut line) {
+                return Err(fe_partial(
+                    format!("Error reading chunk: {}", e),
+                    partial(&reason, &hdrs, body),
+                ));
+            }
             let size_s = line.trim().split(';').next().unwrap_or("").to_string();
             let size = usize::from_str_radix(&size_s, 16)
                 .map_err(|_| fe(format!("Invalid chunk size '{}'", size_s), true))?;
@@ -2005,25 +2263,38 @@ fn http_single_hop_direct_or_http_proxy(
             }
             let start_idx = body.len();
             body.resize(start_idx + size, 0);
-            r.read_exact(&mut body[start_idx..])
-                .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
             let mut crlf = [0u8; 2];
-            r.read_exact(&mut crlf)
-                .map_err(|e| fe(format!("Premature end of chunked body: {}", e), true))?;
+            if let Err(e) = r
+                .read_exact(&mut body[start_idx..])
+                .and_then(|_| r.read_exact(&mut crlf))
+            {
+                body.truncate(start_idx);
+                return Err(fe_partial(
+                    format!("Premature end of chunked body: {}", e),
+                    partial(&reason, &hdrs, body),
+                ));
+            }
         }
     } else {
-        r.read_to_end(&mut body)
-            .map_err(|e| fe(format!("Error reading body: {}", e), true))?;
+        // `read_to_end` keeps the bytes read before an error, which the caller may resume from.
+        if let Err(e) = r.read_to_end(&mut body) {
+            return Err(fe_partial(
+                format!("Error reading body: {}", e),
+                partial(&reason, &hdrs, body),
+            ));
+        }
+        // An unparseable `Content-Length` is ignored (`HttpStream` only checks a valid one).
         if let Some(n) = get("content-length").and_then(|cl| cl.parse::<u64>().ok()) {
             if body.len() as u64 != n {
-                return Err(fe(
-                    format!(
-                        "Download size mismatch: Content-Length was {} but got {} bytes",
-                        n,
-                        body.len()
-                    ),
-                    true,
-                ));
+                let msg = format!(
+                    "Download size mismatch: Content-Length was {} but got {} bytes",
+                    n,
+                    body.len()
+                );
+                if (body.len() as u64) < n {
+                    return Err(fe_partial(msg, partial(&reason, &hdrs, body)));
+                }
+                return Err(fe(msg, true));
             }
         }
     }
@@ -2936,6 +3207,108 @@ mod tests {
                 .unwrap_err();
             assert!(error.contains("Download size mismatch"), "{error}");
             assert!(!d.join(path).exists());
+        }
+    }
+
+    #[test]
+    fn http_resumes_broken_body_with_range_request() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-resume");
+        let (port, seen) = serve(2, |path, request| {
+            assert_eq!(path, "/f");
+            if let Some(range) = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Range: bytes="))
+            {
+                assert_eq!(range.trim(), "3-");
+                assert!(request.contains("If-Range: \"v1\""), "{request}");
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n\r\nabc"
+                    .to_vec()
+            }
+        });
+        let mut dl = quick();
+        dl.retries = 2;
+        dl.download(&req(
+            vec![format!("http://127.0.0.1:{port}/f")],
+            d.join("out"),
+        ))
+        .unwrap();
+        assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
+        assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn http_does_not_resume_without_accept_ranges() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-no-range-resume");
+        let (port, _) = serve(1, |_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nabc".to_vec()
+        });
+        let mut dl = quick();
+        dl.retries = 0;
+        let e = dl
+            .download(&req(
+                vec![format!("http://127.0.0.1:{port}/f")],
+                d.join("out"),
+            ))
+            .unwrap_err();
+        assert!(e.contains("Download size mismatch"), "{e}");
+    }
+
+    #[test]
+    fn timeout_scaling_and_retry_cap_apply() {
+        let mut dl = quick();
+        dl.timeout = Duration::from_secs(60);
+        assert_eq!(dl.connect_timeout_for(2), Duration::from_secs(4));
+        dl.timeout_scaling = 2.5;
+        assert_eq!(dl.connect_timeout_for(2), Duration::from_secs(10));
+        assert_eq!(dl.scaled(Duration::from_secs(4)), Duration::from_secs(10));
+        dl.timeout_scaling = -1.0;
+        assert_eq!(dl.scaled(Duration::from_secs(4)), Duration::from_secs(4));
+        dl.timeout_scaling = 1.0;
+        dl.retry_max_timeout = Duration::from_secs(3);
+        assert_eq!(dl.connect_timeout_for(3), Duration::from_secs(3));
+        assert_eq!(
+            dl.next_retry_wait(Duration::from_secs(2)),
+            Duration::from_secs(3)
+        );
+        dl.retry_max_timeout = Duration::ZERO;
+        assert_eq!(
+            dl.next_retry_wait(Duration::from_secs(2)),
+            Duration::from_secs(4)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn repository_cache_hit_is_hardlinked_when_enabled() {
+        use std::os::unix::fs::MetadataExt;
+        let d = tmpdir("cache-hardlink");
+        let data = b"cached bytes";
+        let sum = crate::hash::sha256_hex(data);
+        let cache = RepositoryCache::new(d.join("cache"));
+        let c = request_checksum(&sum, "").unwrap().unwrap();
+        cache.put(&c, data, "").unwrap();
+        for (hardlinks, executable) in [(true, false), (false, false), (true, true)] {
+            let mut dl = quick();
+            dl.repo_cache = Some(cache.clone());
+            dl.cache_hardlinks = hardlinks;
+            let out = d.join(format!("out-{hardlinks}-{executable}"));
+            let mut r = req(vec!["http://unused.invalid/f".into()], out.clone());
+            r.sha256 = sum.clone();
+            r.executable = executable;
+            dl.download(&r).unwrap();
+            assert_eq!(fs::read(&out).unwrap(), data);
+            let linked = fs::metadata(&out).unwrap().ino()
+                == fs::metadata(cache.entry_file(&c)).unwrap().ino();
+            assert_eq!(linked, hardlinks && !executable, "{hardlinks} {executable}");
         }
     }
 

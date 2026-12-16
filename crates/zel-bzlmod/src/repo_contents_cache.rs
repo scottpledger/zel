@@ -41,6 +41,43 @@ impl CandidateRepo {
     }
 }
 
+/// Idle garbage-collection settings for one output base (`--repo_contents_cache_gc_max_age` and
+/// `--repo_contents_cache_gc_idle_delay`), scheduled by the server once it has been idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleGcConfig {
+    pub cache_path: PathBuf,
+    pub max_age: Duration,
+    pub idle_delay: Duration,
+}
+
+type IdleGcRegistry = std::sync::Mutex<std::collections::HashMap<PathBuf, IdleGcConfig>>;
+
+fn idle_gc_registry() -> &'static IdleGcRegistry {
+    static R: std::sync::OnceLock<IdleGcRegistry> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Records (or, with `None`, clears) the idle GC settings of `output_base`.
+pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
+    if let Ok(mut map) = idle_gc_registry().lock() {
+        match cfg {
+            Some(c) => {
+                map.insert(output_base.to_path_buf(), c);
+            }
+            None => {
+                map.remove(output_base);
+            }
+        }
+    }
+}
+
+pub fn idle_gc_config(output_base: &Path) -> Option<IdleGcConfig> {
+    idle_gc_registry()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(output_base).cloned())
+}
+
 pub struct RepoContentsCache {
     path: PathBuf,
 }
@@ -514,5 +551,20 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_gc_config_registry_round_trips() {
+        let ob = PathBuf::from("/tmp/zel-idle-gc-registry-test");
+        assert_eq!(idle_gc_config(&ob), None);
+        let cfg = IdleGcConfig {
+            cache_path: PathBuf::from("/tmp/cache"),
+            max_age: Duration::from_secs(60),
+            idle_delay: Duration::from_secs(5),
+        };
+        register_idle_gc(&ob, Some(cfg.clone()));
+        assert_eq!(idle_gc_config(&ob), Some(cfg));
+        register_idle_gc(&ob, None);
+        assert_eq!(idle_gc_config(&ob), None);
     }
 }

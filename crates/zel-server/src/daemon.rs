@@ -115,6 +115,32 @@ struct ActiveDiskCacheGc {
     handle: std::thread::JoinHandle<()>,
 }
 
+fn run_repo_contents_cache_gc_task(
+    cfg: &zel_bzlmod::repo_contents_cache::IdleGcConfig,
+    output_base: &std::path::Path,
+    server_pid: u32,
+) {
+    let started = Instant::now();
+    let cache = zel_bzlmod::repo_contents_cache::RepoContentsCache::new(&cfg.cache_path);
+    let msg = match cache.run_gc(cfg.max_age) {
+        Ok(()) => format!(
+            "I Repo contents cache GC of {} finished in {:.3}s.",
+            cfg.cache_path.display(),
+            started.elapsed().as_secs_f64()
+        ),
+        Err(e) => format!(
+            "W Repo contents cache GC of {} failed: {e}",
+            cfg.cache_path.display()
+        ),
+    };
+    let _ = zel_exec::layout::append_server_log(
+        output_base,
+        server_pid,
+        zel_exec::layout::server_start_secs(),
+        &msg,
+    );
+}
+
 fn run_disk_cache_gc_task(
     cfg: &crate::exec_phase::DiskCacheGcTaskConfig,
     cancel: &AtomicBool,
@@ -681,6 +707,8 @@ pub fn serve_grpc(
     let mut idle_tasks_done = false;
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
+    let mut repo_cache_gc: Option<std::thread::JoinHandle<()>> = None;
+    let mut repo_cache_gc_done_epoch: Option<u64> = None;
     let mut pid_file_lost = false;
     loop {
         let mut accepted_client = false;
@@ -840,12 +868,64 @@ pub fn serve_grpc(
                 }
             }
         }
+        // `--idle_server_tasks` + `--repo_contents_cache_gc_*`: collect the repo contents cache once
+        // per idle period after `repo_contents_cache_gc_idle_delay`.
+        if repo_cache_gc.as_ref().is_some_and(|h| h.is_finished()) {
+            if let Some(h) = repo_cache_gc.take() {
+                let _ = h.join();
+            }
+        }
+        if d.cfg.idle_server_tasks
+            && no_running_cmd
+            && repo_cache_gc.is_none()
+            && d.active_connections.load(Ordering::SeqCst) == 0
+        {
+            let epoch = d.activity_epoch.load(Ordering::SeqCst);
+            if repo_cache_gc_done_epoch != Some(epoch) {
+                let output_base = std::path::PathBuf::from(d.rt.dirs.output_base.path_string());
+                if let Some(gc_cfg) = zel_bzlmod::repo_contents_cache::idle_gc_config(&output_base)
+                {
+                    if d.last_activity.lock().unwrap().elapsed() >= gc_cfg.idle_delay
+                        && *d.running.lock().unwrap() == 0
+                    {
+                        let server_pid = d.rt.server_pid;
+                        match std::thread::Builder::new()
+                            .name("zel-repo-contents-cache-gc".into())
+                            .spawn(move || {
+                                run_repo_contents_cache_gc_task(&gc_cfg, &output_base, server_pid)
+                            }) {
+                            Ok(handle) => {
+                                repo_cache_gc_done_epoch = Some(epoch);
+                                repo_cache_gc = Some(handle);
+                            }
+                            Err(err) => {
+                                let _ = zel_exec::layout::append_server_log(
+                                    std::path::Path::new(d.rt.dirs.output_base.path_string()),
+                                    d.rt.server_pid,
+                                    zel_exec::layout::server_start_secs(),
+                                    &format!(
+                                        "W Failed to spawn repo contents cache GC thread (will retry while idle): {err}"
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
         // If someone removed our pid file (e.g. `clean --expunge`), stop when no command is running.
         if *d.running.lock().unwrap() == 0 && !d.rt.fs.exists(&pid_file, true) {
             pid_file_lost = true;
             break;
         }
     }
+    if let Some(h) = repo_cache_gc.take() {
+        let _ = h.join();
+    }
+    zel_bzlmod::repo_contents_cache::register_idle_gc(
+        std::path::Path::new(d.rt.dirs.output_base.path_string()),
+        None,
+    );
     d.cancel_disk_cache_gc();
     if let Some(gc) = active_disk_cache_gc.take() {
         gc.cancel.store(true, Ordering::SeqCst);
