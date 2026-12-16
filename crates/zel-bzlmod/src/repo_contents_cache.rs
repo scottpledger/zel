@@ -331,17 +331,22 @@ impl RepoContentsCache {
             )
         };
 
-        // Leftovers of an interrupted pass are removed first (under the exclusive lock).
-        if let Ok(rd) = fs::read_dir(&self.path) {
-            for e in rd.flatten() {
-                if e.file_name().to_string_lossy().starts_with(TRASH_PATH) {
-                    let _ = remove_dir_all(&e.path());
-                }
-            }
-        }
         // A private per-pass trash: only this directory is deleted after the lock is released.
         let trash_dir = self.path.join(format!("{TRASH_PATH}-{}", generate_uuid()));
         fs::create_dir_all(&trash_dir)?;
+        // Leftovers of an interrupted pass are moved (a cheap rename) into this pass's trash, so
+        // their slow deletion also happens after the lock is released.
+        if let Ok(rd) = fs::read_dir(&self.path) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p != trash_dir && e.file_name().to_string_lossy().starts_with(TRASH_PATH) {
+                    let target = trash_dir.join(generate_uuid());
+                    if fs::rename(&p, &target).is_err() {
+                        // Another pass may be deleting it right now; leave it to them.
+                    }
+                }
+            }
+        }
         let mut seen_hashes = std::collections::HashSet::new();
 
         let entries = match fs::read_dir(&self.path) {
@@ -603,13 +608,25 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         let entry = base.join("hash1");
         fs::create_dir_all(entry.join("repo")).unwrap();
-        fs::write(entry.join("repo.recorded_inputs"), "x").unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        // Expired, so only the cancellation keeps it.
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(100_000))
+            .unwrap();
         let cancel = std::sync::atomic::AtomicBool::new(true);
         let cache = RepoContentsCache::new(&base);
         cache
             .run_gc_cancellable(Duration::from_secs(1), Some(&cancel))
             .unwrap();
         assert!(entry.join("repo").exists());
+        cache
+            .run_gc_cancellable(Duration::from_secs(1), None)
+            .unwrap();
+        assert!(!entry.join("repo").exists());
         let _ = fs::remove_dir_all(&base);
     }
 

@@ -125,8 +125,13 @@ fn run_repo_contents_cache_gc_task(
     let cache = zel_bzlmod::repo_contents_cache::RepoContentsCache::new(&cfg.cache_path);
     let msg = match cache.run_gc_cancellable(cfg.max_age, Some(cancel)) {
         Ok(()) => format!(
-            "I Repo contents cache GC of {} finished in {:.3}s.",
+            "I Repo contents cache GC of {} {} in {:.3}s.",
             cfg.cache_path.display(),
+            if cancel.load(Ordering::SeqCst) {
+                "cancelled"
+            } else {
+                "completed"
+            },
             started.elapsed().as_secs_f64()
         ),
         Err(e) => format!(

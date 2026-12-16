@@ -1118,9 +1118,8 @@ pub(crate) fn resume_partial(
                         && end
                             .checked_add(1)
                             .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
-                        && tot.is_none_or(|t| {
-                            total.is_none_or(|k| k == t) && t >= (end as u64).saturating_add(1)
-                        })
+                        && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                        && tot.or(total).is_none_or(|t| t >= (end as u64).saturating_add(1))
                         // An unknown total (`*`) is only safe with a checksum to verify.
                         && (tot.is_some() || total.is_some() || checksum.is_some());
                     if !consistent {
@@ -1153,13 +1152,17 @@ pub(crate) fn resume_partial(
                                 start.checked_add(p.body.len()).is_some_and(|got| got <= e)
                             })
                             && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                            && tot
+                                .or(total)
+                                .is_none_or(|t| t >= (end as u64).saturating_add(1))
                             && (tot.is_some() || total.is_some() || checksum.is_some())
                     });
                     if valid {
                         if total.is_none() {
                             total = parse_range(&p).and_then(|(_, _, t)| t);
                         }
-                        failed = p.body.is_empty();
+                        // Progress is kept, but a transfer that broke off again still counts
+                        // against the budget.
                         body.extend_from_slice(&p.body);
                     }
                 }
@@ -1206,7 +1209,7 @@ pub(crate) fn resume_partial(
 }
 
 thread_local! {
-    /// Failed `Range` continuations of the current `Downloader::download` call.
+    /// Failed `Range` continuations of the URL currently being fetched.
     static RESUME_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
@@ -1231,12 +1234,16 @@ fn hardlink_output(src: &Path, out: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if fs::metadata(src)
-            .map(|m| m.permissions().mode() & 0o777)
-            .ok()
-            != Some(0o644)
-        {
-            return false;
+        match fs::metadata(src).map(|m| m.permissions().mode() & 0o777) {
+            Ok(0o644) => {}
+            // Entries are only replaced by rename, never rewritten, so normalising the mode
+            // (e.g. 0664 under umask 002) is safe; copy if we are not allowed to.
+            Ok(_) => {
+                if fs::set_permissions(src, fs::Permissions::from_mode(0o644)).is_err() {
+                    return false;
+                }
+            }
+            Err(_) => return false,
         }
     }
     if let Some(parent) = out.parent() {
@@ -1464,7 +1471,6 @@ impl Downloader {
 
     /// Download according to `req`, writing the result to `req.output`.
     pub fn download(&self, req: &DownloadRequest) -> Result<DownloadResult, String> {
-        RESUME_FAILURES.with(|c| c.set(0));
         let checksum = request_checksum(&req.sha256, &req.integrity)?;
         let context = if req.context.is_empty() {
             req.urls.first().cloned().unwrap_or_default()
@@ -1606,6 +1612,8 @@ impl Downloader {
             let mut last_err = String::new();
             let mut any_retryable = false;
             for url in &urls {
+                // Each URL gets its own resume budget.
+                RESUME_FAILURES.with(|c| c.set(0));
                 match self.fetch_one(url, req, attempt) {
                     Ok(data) => {
                         if let Some(c) = &checksum {
