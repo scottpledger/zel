@@ -703,14 +703,22 @@ fn ctx_method(
                 let lookup = |n: &str| extra.get(n).cloned().or_else(|| st.make_vars.get(n).cloned());
                 cmd = expand_make_variables(&cmd, &lookup).map_err(|e| StarlarkError(format!("attribute {attr_s}: {e}")))?;
             }
-            let shell_exe = st
-                .cfg
-                .option_str("shell_executable")
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "/bin/bash".to_string());
+            let exec_req: BTreeMap<String, String> = match arg(pos, kw, 6, "execution_requirements") {
+                Some(Value::None) | None => BTreeMap::new(),
+                Some(v) => str_dict(v, "execution_requirements")?.into_iter().collect(),
+            };
+            let shell_exe = crate::command_helper::resolve_shell(st.cfg.option_str("shell_executable").as_deref(), &exec_req);
+            let argv = if crate::command_helper::needs_script(&cmd) {
+                let script = spill_command_script(st, &shell_exe, &cmd)?;
+                let path = script.exec_path.path_string().to_string();
+                inputs.push(script);
+                vec![Value::String(shell_exe), Value::String(path)]
+            } else {
+                vec![Value::String(shell_exe), Value::String("-c".into()), Value::String(cmd)]
+            };
             Ok(Value::Tuple(vec![
                 mk_list(dedup(inputs).iter().map(file_value).collect()),
-                mk_list(vec![Value::String(shell_exe), Value::String("-c".into()), Value::String(cmd)]),
+                mk_list(argv),
                 mk_list(vec![]),
             ]))
         }
@@ -991,6 +999,28 @@ fn display_label(st: &CtxState, label: &Label) -> String {
         }
     }
     canonical
+}
+
+/// Writes a spilled command (`CommandHelper`) to a `<target>.run_shell_<N>.sh` script and returns
+/// its artifact; the caller adds it to the action's inputs.
+fn spill_command_script(st: &CtxState, shell: &str, command: &str) -> Result<Artifact, StarlarkError> {
+    let idx = st.actions.lock().unwrap().len();
+    let rel = st
+        .package_directory()
+        .get_relative_str(&format!("{}.run_shell_{idx}.sh", st.label.name()));
+    let art = st.derived(rel);
+    let mut w = Action::new(
+        st.label.clone(),
+        "FileWrite",
+        ActionKind::FileWrite {
+            content: FileContent::Literal(crate::command_helper::script_content(shell, command)),
+            is_executable: true,
+        },
+    );
+    w.outputs.push(art.clone());
+    w.progress_message = Some(format!("Writing script {}", art.root_relative_path));
+    st.register(w)?;
+    Ok(art)
 }
 
 /// Expands `%{label}` (display form, with ` [for tool]` in tool configurations), `%{input}` and
@@ -1467,24 +1497,18 @@ fn run_action(
     let mut spawn_exec: String;
     let mut spawn_args: Vec<CommandLineArgs> = Vec::new();
     let mut shell_command = None;
+    let mut string_command: Option<(String, bool)> = None;
     if shell {
         let cmd = kw
             .get("command")
             .ok_or_else(|| StarlarkError("run_shell() missing 1 required keyword-only argument: command".into()))?;
         let pad = !arguments.is_empty();
-        let shell_exe = st
-            .cfg
-            .option_str("shell_executable")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "/bin/bash".to_string());
         match cmd {
             Value::String(c) => {
-                spawn_exec = shell_exe;
-                let mut head = vec!["-c".to_string(), c.clone()];
-                if pad {
-                    head.push(String::new());
-                }
-                spawn_args.push(CommandLineArgs { args: head, param_file: None, deferred: None });
+                // The shell and any script spilling are decided once `execution_requirements`
+                // are known (below).
+                spawn_exec = String::new();
+                string_command = Some((c.clone(), pad));
                 shell_command = Some(c.clone());
             }
             Value::List(_) | Value::Tuple(_) => {
@@ -1658,6 +1682,26 @@ fn run_action(
                 ));
             }
         }
+    }
+    if let Some((command, pad)) = string_command {
+        // `CommandHelper`: shell selection honors `requires-darwin`, and over-long commands are
+        // spilled into a script.
+        let shell_exe = crate::command_helper::resolve_shell(st.cfg.option_str("shell_executable").as_deref(), &exec_req);
+        spawn_exec = shell_exe.clone();
+        let head = if crate::command_helper::needs_script(&command) {
+            let script = spill_command_script(st, &shell_exe, &command)?;
+            let path = script.exec_path.path_string().to_string();
+            inputs.push(script);
+            shell_command = None;
+            vec![path]
+        } else {
+            let mut head = vec!["-c".to_string(), command];
+            if pad {
+                head.push(String::new());
+            }
+            head
+        };
+        spawn_args.insert(0, CommandLineArgs { args: head, param_file: None, deferred: None });
     }
     inputs.extend(tool_files.iter().cloned());
     let mut resource_set = ResourceSet::default();
