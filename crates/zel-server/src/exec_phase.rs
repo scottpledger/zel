@@ -884,6 +884,17 @@ pub(crate) fn run_build_actions(
             }
             let quit = cfg.worker.quit_after_build;
             let jobs = cfg.jobs;
+            // `BuildRequestOptions`: tests cannot run more concurrently than actions in total.
+            if cfg.local_test_jobs > jobs {
+                // Reported during option validation, even if runtime setup fails afterwards.
+                writeln(
+                    stderr,
+                    &format!(
+                        "WARNING: High value for --local_test_jobs: {}. This exceeds the value for --jobs: {}. Only up to {} local tests will run concurrently.",
+                        cfg.local_test_jobs, jobs, jobs
+                    ),
+                );
+            }
             build_runtime(cfg, execroot, client_env, &invocation_id).map(|rt| (jobs, rt, quit))
         }) {
         Ok((j, rt, q)) => (j, Some(rt), q),
@@ -909,27 +920,62 @@ pub(crate) fn run_build_actions(
             writeln(stderr, &format!("WARNING: {w}"));
         }
     }
+    // `--explain=<path>`: `~/` is expanded and relative paths resolve against the execroot like
+    // other path options; a path that cannot be written is an error, not silently ignored.
     let explain_path = opt_last(parsed, "explain").map(|p| {
-        let pb = PathBuf::from(&p);
-        if pb.is_absolute() {
-            pb
+        // `~` / `~/...` expand against the invoking client's home, not the daemon's.
+        let home = client_env
+            .get("HOME")
+            .or_else(|| client_env.get("USERPROFILE"))
+            .filter(|h| !h.is_empty());
+        let expanded = match (home, p.as_str()) {
+            (Some(h), "~") => PathBuf::from(h),
+            (Some(h), _) if p.starts_with("~/") => PathBuf::from(h).join(&p[2..]),
+            _ => PathBuf::from(&p),
+        };
+        if expanded.is_absolute() {
+            expanded
         } else {
-            PathBuf::from(execroot.path_string()).join(pb)
+            PathBuf::from(execroot.path_string()).join(expanded)
         }
     });
+    let mut explain_failed = false;
     if let Some(ref p) = explain_path {
-        if let Some(parent) = p.parent() {
-            let _ = std::fs::create_dir_all(parent);
+        let prepared = (|| -> std::io::Result<()> {
+            if let Some(parent) = p.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            // Must be a writable regular file: open it for appending (creating it if needed).
+            let existed = p.exists();
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)?;
+            if !existed {
+                use std::io::Write;
+                f.write_all(b"Build options: \n")?;
+            }
+            Ok(())
+        })();
+        match prepared {
+            Ok(()) => writeln(
+                stderr,
+                &format!("INFO: Writing explanation of rebuilds to '{}'", p.display()),
+            ),
+            Err(e) => {
+                writeln(
+                    stderr,
+                    &format!(
+                        "ERROR: Cannot write explanation file '{}': {e}",
+                        p.display()
+                    ),
+                );
+                fatal = Some(zel_util::ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code());
+                explain_failed = true;
+            }
         }
-        if !p.exists() {
-            let _ = std::fs::write(p, "Build options: \n");
-        }
-        writeln(
-            stderr,
-            &format!("INFO: Writing explanation of rebuilds to '{}'", p.display()),
-        );
     }
-    if !opt_bool(parsed, "build", true) {
+    if explain_failed || !opt_bool(parsed, "build", true) {
         return BuildOutcome {
             success: true,
             total_actions: 0,
@@ -947,7 +993,7 @@ pub(crate) fn run_build_actions(
             },
             elapsed: started.elapsed(),
             runtime,
-            fatal: None,
+            fatal,
             proc: ProcStats::default(),
         };
     }

@@ -492,6 +492,32 @@ pub fn is_tty(fd: i32) -> bool {
     }
 }
 
+/// `blaze_util::IsStandardTerminal`: stdout and stderr are terminals, `TERM` is set and not one
+/// of the terminals without color support, and Emacs sessions only count with `eterm-color`.
+pub fn is_standard_terminal() -> bool {
+    if !is_tty(1) || !is_tty(2) {
+        return false;
+    }
+    let term = std::env::var("TERM").unwrap_or_default();
+    standard_terminal_env(
+        &term,
+        std::env::var("EMACS").ok().as_deref() == Some("t")
+            || std::env::var_os("INSIDE_EMACS").is_some(),
+    )
+}
+
+fn standard_terminal_env(term: &str, in_emacs: bool) -> bool {
+    if term.is_empty()
+        || matches!(
+            term,
+            "dumb" | "emacs" | "xterm-mono" | "symbolics" | "9term"
+        )
+    {
+        return false;
+    }
+    !in_emacs || term == "eterm-color"
+}
+
 /// Terminal `(columns, rows)` of `fd` (`TIOCGWINSZ`), falling back to `$COLUMNS`/`$LINES`, then `(80, 24)`.
 pub fn terminal_size(fd: i32) -> (usize, usize) {
     #[cfg(not(unix))]
@@ -1428,6 +1454,16 @@ fn parse_pressure(resource: &str, text: &str, values: &mut BTreeMap<String, f64>
 #[cfg(test)]
 mod proc_parser_tests {
     use super::*;
+
+    #[test]
+    fn standard_terminal_env_matches_bazel() {
+        assert!(standard_terminal_env("xterm-256color", false));
+        for t in ["", "dumb", "emacs", "xterm-mono", "symbolics", "9term"] {
+            assert!(!standard_terminal_env(t, false), "{t}");
+        }
+        assert!(!standard_terminal_env("xterm", true));
+        assert!(standard_terminal_env("eterm-color", true));
+    }
 
     #[test]
     fn parses_proc_stat_cpu() {

@@ -1314,16 +1314,27 @@ fn start_server(
     if let Some(p) = jvm_out.parent() {
         let _ = fs::create_dir_all(p);
     }
-    let out = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&jvm_out)
-        .map_err(|e| {
-            env_err(format!(
-                "cannot open server output {}: {e}",
-                jvm_out.display()
-            ))
-        })?;
+    // Only an explicit `--server_jvm_out` is appended to; the default `jvm.out` starts fresh for
+    // every server (re)start, like Bazel's client.
+    let explicit_jvm_out = spec
+        .startup
+        .server_jvm_out
+        .as_ref()
+        .is_some_and(|p| !p.is_empty())
+        || startup_raw(spec.startup, "server_jvm_out").is_some_and(|p| !p.is_empty());
+    let mut jvm_out_opts = OpenOptions::new();
+    jvm_out_opts.create(true);
+    if explicit_jvm_out {
+        jvm_out_opts.append(true);
+    } else {
+        jvm_out_opts.write(true).truncate(true);
+    }
+    let out = jvm_out_opts.open(&jvm_out).map_err(|e| {
+        env_err(format!(
+            "cannot open server output {}: {e}",
+            jvm_out.display()
+        ))
+    })?;
     let out2 = out.try_clone().map_err(|e| env_err(e.to_string()))?;
     let req_cookie = random_cookie();
     let resp_cookie = random_cookie();

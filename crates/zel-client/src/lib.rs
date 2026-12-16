@@ -929,15 +929,33 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         .is_none();
     // `--announce_rc` is an option of the invoked command: arguments after a `--` terminator are residue
     // (e.g. the flags `canonicalize-flags` is asked to canonicalize) and never set it.
-    let announce_rc = !shutdown_without_server
-        && expanded_cmd_args
+    // The effective value comes from the command's own option parser (last occurrence wins,
+    // all boolean spellings, option arguments are not mistaken for flags).
+    let announce_rc = !shutdown_without_server && {
+        let tokens: Vec<String> = expanded_cmd_args
             .iter()
             .take_while(|a| a.as_str() != "--")
-            .any(|a| a == "--announce_rc" || a == "--announce_rc=true");
+            .cloned()
+            .collect();
+        match zel_options::ParsedCommandOptions::parse_for_command(&effective_cmd, &tokens) {
+            Ok(parsed) => parsed.get_bool("announce_rc").unwrap_or(false),
+            // Unparseable here (e.g. an unknown option the server reports later): fall back to
+            // a last-wins scan of the boolean spellings.
+            Err(_) => tokens.iter().fold(false, |cur, a| match a.as_str() {
+                "--announce_rc" | "--announce_rc=true" | "--announce_rc=yes"
+                | "--announce_rc=1" => true,
+                "--noannounce_rc"
+                | "--announce_rc=false"
+                | "--announce_rc=no"
+                | "--announce_rc=0" => false,
+                _ => cur,
+            }),
+        }
+    };
     let is_emacs = std::env::var("EMACS").ok().as_deref() == Some("t")
         || std::env::var_os("INSIDE_EMACS").is_some();
     if announce_rc {
-        for l in startup_provenance_lines(&startup, ", ") {
+        for l in startup_provenance_lines(&startup, " ") {
             let _ = writeln!(stderr_writer, "{l}");
         }
         // The launcher's own `common` chunk (blaze.cc passes --isatty/--terminal_columns/[--emacs]
@@ -946,7 +964,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         let _ = writeln!(
             stderr_writer,
             "INFO: Options provided by the client:\n  Inherited 'common' options: --isatty={} --terminal_columns={}{emacs_suffix}",
-            if zel_server::sys::is_tty(2) { 1 } else { 0 },
+            if zel_server::sys::is_standard_terminal() { 1 } else { 0 },
             zel_server::sys::terminal_columns(2)
         );
         for diag in &rc_diagnostics {
@@ -1053,7 +1071,7 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
             full_argv_bytes.push(format!("--client_env={k}={v}").into_bytes());
         }
     }
-    let tty = zel_server::sys::is_tty(2);
+    let tty = zel_server::sys::is_standard_terminal();
     full_argv_bytes.push(format!("--isatty={}", if tty { 1 } else { 0 }).into_bytes());
     full_argv_bytes.push(
         format!(
@@ -1371,7 +1389,7 @@ fn run_background_daemon(args: &[String]) -> i32 {
     let mut cfg = zel_server::daemon::DaemonConfig {
         request_cookie: "cookie-req".to_string(),
         response_cookie: "cookie-resp".to_string(),
-        max_idle_secs: 3 * 3600,
+        max_idle_secs: zel_options::startup::default_max_idle_secs(),
         shutdown_on_low_sys_mem: false,
         idle_server_tasks: true,
     };
@@ -1417,7 +1435,10 @@ fn run_background_daemon(args: &[String]) -> i32 {
         }
     }
 
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", command_port)) else {
+    // Prefer the IPv6 loopback (`[::1]`) and fall back to IPv4 when it is unavailable.
+    let Ok(listener) = TcpListener::bind(("::1", command_port))
+        .or_else(|_| TcpListener::bind(("127.0.0.1", command_port)))
+    else {
         return ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code();
     };
     let ib_path = std::path::Path::new(install_base.path_string());
