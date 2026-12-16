@@ -5363,10 +5363,26 @@ fn include_extraction_threshold(parsed: &ParsedCommandOptions) -> u64 {
     ) else {
         return 1_000_000;
     };
-    let raw = raw.trim();
-    let value = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => i64::from_str_radix(hex, 16).ok(),
-        None => raw.parse::<i64>().ok(),
-    };
+    let value = java_integer_decode(raw.trim());
     value.map_or(1_000_000, |value| value.max(0) as u64)
+}
+
+/// `Integer.decode`: optional sign, then `0x`/`0X`/`#` hex, leading-`0` octal, or decimal.
+fn java_integer_decode(raw: &str) -> Option<i64> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let magnitude = if let Some(hex) = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .or_else(|| rest.strip_prefix('#'))
+    {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        i64::from_str_radix(&rest[1..], 8).ok()?
+    } else {
+        rest.parse::<i64>().ok()?
+    };
+    Some(if negative { -magnitude } else { magnitude })
 }
