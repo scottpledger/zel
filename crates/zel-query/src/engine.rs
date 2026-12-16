@@ -1430,6 +1430,10 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 for t in input.iter() {
                     let sibs = self.env.siblings(t, &mut self.diag)?;
                     for s in sibs {
+                        // Siblings absent from the universe graph have no deps there.
+                        if !self.in_universe_graph(&s, true) {
+                            continue;
+                        }
                         let contains = match self.env.same_pkg_direct_deps(&s) {
                             Some(d) => d.contains(t),
                             None => self.deps_of(expr, &s)?.contains(t),

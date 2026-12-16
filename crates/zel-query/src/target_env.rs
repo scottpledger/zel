@@ -3070,7 +3070,7 @@ impl QueryEnv for TargetEnv<'_> {
                     continue;
                 }
             }
-            let frag = PathFragment::create(&norm);
+            let frag = PathFragment::create_for_os(&norm, zel_vfs::OsPathPolicy::host());
             let full_str = frag.path_string();
             if full_str.is_empty() {
                 continue;
