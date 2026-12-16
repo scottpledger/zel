@@ -25,6 +25,10 @@
 
 use crate::hpack::Header;
 use crate::transport::{Connector, TcpConnector, TlsConfig, TlsConnector};
+use rsa::pkcs8::DecodePrivateKey;
+use rsa::signature::{SignatureEncoding, Signer};
+use rsa::{pkcs1v15::SigningKey, RsaPrivateKey};
+use sha2::Sha256;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::io::{Read, Write};
@@ -1398,55 +1402,13 @@ fn sign_rs256_jwt(
     let claims_b64 = base64url_encode(claims.as_bytes());
     let signing_input = format!("{header_b64}.{claims_b64}");
 
-    let key_path = std::env::temp_dir().join(format!("zel-sa-key-{}.pem", zel_util::uuid_v4()));
-    {
-        let mut f = std::fs::File::create(&key_path).map_err(|e| {
-            CredentialError::Auth(format!("Failed to stage temporary signing key: {e}"))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-        }
-        if let Err(e) = f.write_all(private_key_pem.as_bytes()) {
-            let _ = std::fs::remove_file(&key_path);
-            return Err(CredentialError::Auth(format!(
-                "Failed writing temporary signing key: {e}"
-            )));
-        }
-    }
-
-    let mut child = match Command::new("openssl")
-        .arg("dgst")
-        .arg("-sha256")
-        .arg("-sign")
-        .arg(&key_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(c) => c,
-        Err(e) => {
-            let _ = std::fs::remove_file(&key_path);
-            return Err(CredentialError::Auth(format!(
-                "Failed invoking openssl to sign service_account JWT: {e}"
-            )));
-        }
-    };
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(signing_input.as_bytes());
-    }
-    let out = child.wait_with_output();
-    let _ = std::fs::remove_file(&key_path);
-    let out = out.map_err(|e| CredentialError::Auth(format!("openssl dgst failed: {e}")))?;
-    if !out.status.success() {
-        return Err(CredentialError::Auth(format!(
-            "Failed signing service_account JWT: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        )));
-    }
-    let sig_b64 = base64url_encode(&out.stdout);
+    let key = RsaPrivateKey::from_pkcs8_pem(private_key_pem).map_err(|_| {
+        CredentialError::Auth("Invalid PKCS#8 RSA private key for service_account JWT".into())
+    })?;
+    let signature = SigningKey::<Sha256>::new(key)
+        .try_sign(signing_input.as_bytes())
+        .map_err(|_| CredentialError::Auth("Failed signing service_account JWT".into()))?;
+    let sig_b64 = base64url_encode(&signature.to_bytes());
     Ok(format!("{signing_input}.{sig_b64}"))
 }
 
@@ -1836,6 +1798,68 @@ pub fn run_credential_helpers_in_workspace(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsa::pkcs1v15::{Signature, VerifyingKey};
+    use rsa::pkcs8::{EncodePrivateKey, LineEnding};
+    use rsa::rand_core::OsRng;
+    use rsa::signature::Verifier;
+    use rsa::RsaPublicKey;
+
+    #[test]
+    fn service_account_jwt_has_valid_rs256_signature_and_claims() {
+        let key = RsaPrivateKey::new(&mut OsRng, 2048).unwrap();
+        let pem = key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        let jwt = sign_rs256_jwt(
+            "service@example.com",
+            "scope1 scope2",
+            "https://example.com/token",
+            1_700_000_000,
+            pem.as_str(),
+        )
+        .unwrap();
+        let parts: Vec<_> = jwt.split('.').collect();
+        assert_eq!(parts.len(), 3);
+        assert!(parts.iter().all(|part| !part.contains('=')));
+        let decode = |part: &str| {
+            zel_util::base64_decode(&part.replace('-', "+").replace('_', "/")).unwrap()
+        };
+        assert_eq!(decode(parts[0]), br#"{"alg":"RS256","typ":"JWT"}"#);
+        assert_eq!(
+            decode(parts[1]),
+            br#"{"iss":"service@example.com","scope":"scope1 scope2","aud":"https://example.com/token","iat":1700000000,"exp":1700003600}"#
+        );
+        let signature = Signature::try_from(decode(parts[2]).as_slice()).unwrap();
+        let verifier = VerifyingKey::<Sha256>::new(RsaPublicKey::from(&key));
+        let input = format!("{}.{}", parts[0], parts[1]);
+        assert!(verifier.verify(input.as_bytes(), &signature).is_ok());
+        assert!(verifier.verify(b"tampered", &signature).is_err());
+        let mut altered = decode(parts[2]);
+        altered[0] ^= 1;
+        let altered = Signature::try_from(altered.as_slice()).unwrap();
+        assert!(verifier.verify(input.as_bytes(), &altered).is_err());
+    }
+
+    #[test]
+    fn service_account_jwt_rejects_bad_keys_without_disclosing_them() {
+        for key in [
+            "sensitive invalid key",
+            "-----BEGIN PRIVATE KEY-----\n!!!!\n-----END PRIVATE KEY-----",
+        ] {
+            let err = sign_rs256_jwt("issuer", "scope", "audience", 1, key).unwrap_err();
+            assert_eq!(
+                err,
+                CredentialError::Auth(
+                    "Invalid PKCS#8 RSA private key for service_account JWT".into()
+                )
+            );
+            assert!(!err.to_string().contains(key));
+        }
+        let small_key = RsaPrivateKey::new(&mut OsRng, 256).unwrap();
+        let pem = small_key.to_pkcs8_pem(LineEnding::LF).unwrap();
+        assert_eq!(
+            sign_rs256_jwt("issuer", "scope", "audience", 1, pem.as_str()).unwrap_err(),
+            CredentialError::Auth("Failed signing service_account JWT".into())
+        );
+    }
 
     #[test]
     fn parses_helper_output_and_rfc3339_expiry() {
