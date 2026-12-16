@@ -49,7 +49,7 @@ pub struct AnalysisNodeExport {
     pub packages: Vec<PackageIdentifier>,
     /// Files (present or absent) read while scoping configuration, e.g. `PROJECT.scl` lookups.
     /// Recorded per resolver, so every node conservatively depends on all of them.
-    pub project_inputs: Vec<zel_vfs::PathFragment>,
+    pub project_inputs: Vec<(zel_vfs::PathFragment, super::ProjectInput)>,
 }
 
 impl TargetResolver {
@@ -123,7 +123,7 @@ impl TargetResolver {
             },
             link_deps,
             packages,
-            project_inputs: self.project_input_paths(),
+            project_inputs: self.project_input_states(),
         })
     }
 

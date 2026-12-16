@@ -3,8 +3,7 @@
 use super::node::{encode_entry, NodeHeader, StoredNode};
 use super::retriever::node_fingerprint;
 use super::state::{
-    collect_package_dependencies_diagnosed, DependencyKind, FileDependency, FileStateProvider,
-    PathRelocator,
+    collect_package_dependencies_diagnosed, DependencyKind, FileDependency, PathRelocator,
 };
 use super::store::{FingerprintValueStore, StoreStats};
 use crate::engine::GraphSnapshotEntry;
@@ -38,7 +37,6 @@ pub struct FrontierSerializer {
     store: Arc<dyn FingerprintValueStore>,
     version: FrontierNodeVersion,
     relocator: PathRelocator,
-    states: Arc<dyn FileStateProvider>,
 }
 
 impl FrontierSerializer {
@@ -46,13 +44,11 @@ impl FrontierSerializer {
         store: Arc<dyn FingerprintValueStore>,
         version: FrontierNodeVersion,
         relocator: PathRelocator,
-        states: Arc<dyn FileStateProvider>,
     ) -> Self {
         Self {
             store,
             version,
             relocator,
-            states,
         }
     }
 
@@ -109,33 +105,19 @@ impl FrontierSerializer {
                     continue;
                 }
             };
-            // Files read while scoping configuration are not part of any package load.
-            let mut unreadable = false;
-            for path in &export.project_inputs {
+            // Files read while scoping configuration are not part of any package load; their
+            // state is the one observed during analysis, not a fresh read.
+            for (path, input) in &export.project_inputs {
                 let (root, relative) = self.relocator.relocate(path);
-                let mut dep = FileDependency {
+                let dep = FileDependency {
                     root,
                     relative,
-                    kind: DependencyKind::FileState,
-                    fingerprint: Vec::new(),
+                    kind: DependencyKind::FileContent,
+                    fingerprint: input.fingerprint(),
                 };
-                match self.states.current_fingerprint(&dep) {
-                    Some(fingerprint) => {
-                        dep.fingerprint = fingerprint;
-                        if !file_deps.contains(&dep) {
-                            file_deps.push(dep);
-                        }
-                    }
-                    None => unreadable = true,
+                if !file_deps.contains(&dep) {
+                    file_deps.push(dep);
                 }
-            }
-            if unreadable {
-                summary.skipped_no_dependency_data += 1;
-                summary.notes.push(format!(
-                    "{}: cannot read a configuration scoping input",
-                    key.0
-                ));
-                continue;
             }
             let stored = StoredNode {
                 header: NodeHeader {

@@ -65,6 +65,8 @@ impl PathRelocator {
 pub enum DependencyKind {
     FileState,
     DirectoryListing,
+    /// Content of a file read through symlinks (`PROJECT.scl` scoping inputs).
+    FileContent,
 }
 
 /// One file or directory-listing observation made while analyzing a node.
@@ -87,6 +89,7 @@ impl Encode for FileDependency {
         w.write_u8(match self.kind {
             DependencyKind::FileState => 0,
             DependencyKind::DirectoryListing => 1,
+            DependencyKind::FileContent => 2,
         });
         w.write_bytes(&self.fingerprint);
         Ok(())
@@ -109,6 +112,7 @@ impl Decode for FileDependency {
         let kind = match r.read_u8()? {
             0 => DependencyKind::FileState,
             1 => DependencyKind::DirectoryListing,
+            2 => DependencyKind::FileContent,
             other => {
                 return Err(SerializationError::malformed(format!(
                     "dependency kind tag {other}"
@@ -184,6 +188,11 @@ impl FileStateProvider for FileSystemStateProvider {
                 .compute_state(&path)
                 .ok()
                 .map(|state| state.value_fingerprint()),
+            DependencyKind::FileContent => {
+                zel_rules::resolver::ProjectInput::read(self.fs.as_ref(), &path)
+                    .ok()
+                    .map(|input| input.fingerprint())
+            }
             DependencyKind::DirectoryListing => {
                 DirectoryListingStateFunction::compute_state(self.fs.as_ref(), &path)
                     .ok()

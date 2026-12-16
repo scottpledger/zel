@@ -460,11 +460,44 @@ pub struct TargetResolver {
     me: Weak<TargetResolver>,
 }
 
+/// What a file read while scoping configuration (`PROJECT.scl`, `BUILD` probes, observed
+/// `.bzl` files) looked like, following symlinks.
 #[derive(Clone, PartialEq, Eq)]
-enum ProjectInput {
+pub enum ProjectInput {
     Missing,
     File(Vec<u8>),
     Other,
+}
+
+impl ProjectInput {
+    /// Observes `path` exactly as project scoping does.
+    pub fn read(
+        fs: &dyn zel_vfs::FileSystem,
+        path: &zel_vfs::PathFragment,
+    ) -> Result<Self, String> {
+        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
+            None => Ok(Self::Missing),
+            Some(status) if status.is_file => fs
+                .read_file(path)
+                .map(Self::File)
+                .map_err(|e| e.to_string()),
+            Some(_) => Ok(Self::Other),
+        }
+    }
+
+    /// Stable digest of the observation, for dependency validation.
+    pub fn fingerprint(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Missing => bytes.push(0),
+            Self::File(content) => {
+                bytes.push(1);
+                bytes.extend_from_slice(content);
+            }
+            Self::Other => bytes.push(2),
+        }
+        zel_util::sha256::digest(&bytes).to_vec()
+    }
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
@@ -879,15 +912,7 @@ impl TargetResolver {
     }
 
     fn project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
-        let fs = &self.loader.config().lookup.fs;
-        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
-            None => Ok(ProjectInput::Missing),
-            Some(status) if status.is_file => fs
-                .read_file(path)
-                .map(ProjectInput::File)
-                .map_err(|e| e.to_string()),
-            Some(_) => Ok(ProjectInput::Other),
-        }
+        ProjectInput::read(self.loader.config().lookup.fs.as_ref(), path)
     }
 
     fn record_project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
@@ -899,17 +924,17 @@ impl TargetResolver {
         Ok(input)
     }
 
-    /// Paths read while scoping configuration (`PROJECT.scl` discovery and loading).
-    pub fn project_input_paths(&self) -> Vec<zel_vfs::PathFragment> {
-        let mut paths: Vec<_> = self
+    /// What was read while scoping configuration, as observed during analysis.
+    pub fn project_input_states(&self) -> Vec<(zel_vfs::PathFragment, ProjectInput)> {
+        let mut states: Vec<_> = self
             .project_inputs
             .lock()
             .unwrap()
-            .keys()
-            .cloned()
+            .iter()
+            .map(|(path, input)| (path.clone(), input.clone()))
             .collect();
-        paths.sort();
-        paths
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
     }
 
     pub fn project_inputs_changed(&self) -> Result<bool, String> {

@@ -214,8 +214,11 @@ pub(crate) struct CacheSession {
 
 impl CacheSession {
     /// Installs (or clears) the retriever so the resolver restores nodes before analyzing them.
-    pub(crate) fn attach(&self, resolver: &TargetResolver) {
-        if !self.mode.retrieves() {
+    ///
+    /// Builds that apply command-line aspects never restore: a hit would skip the aspect
+    /// propagation that decorates the targets, and the cache holds no aspect-decorated graphs.
+    pub(crate) fn attach(&self, resolver: &TargetResolver, aspects_requested: bool) {
+        if !self.mode.retrieves() || aspects_requested {
             resolver.set_analysis_cache(None);
             return;
         }
@@ -242,10 +245,6 @@ impl CacheSession {
             self.store.clone(),
             self.version.clone(),
             self.relocator.clone(),
-            Arc::new(FileSystemStateProvider::new(
-                self.fs.clone(),
-                self.relocator.clone(),
-            )),
         );
         let summary = serializer.serialize_and_upload(resolver, graph, is_active);
         if let Some(path) = &self.profile_path {

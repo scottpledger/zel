@@ -109,16 +109,11 @@ fn upload(
     is_active: &dyn Fn(&zel_rules::resolver::AnalysisKey) -> bool,
 ) -> UploadSummary {
     let graph = session.exec.evaluator.snapshot_graph();
-    FrontierSerializer::new(
-        store.clone(),
-        version(),
-        relocator(&session.ws),
-        Arc::new(FileSystemStateProvider::new(
-            Arc::new(LocalFileSystem::default()) as Arc<dyn FileSystem>,
-            relocator(&session.ws),
-        )),
+    FrontierSerializer::new(store.clone(), version(), relocator(&session.ws)).serialize_and_upload(
+        &session.resolver,
+        &graph,
+        is_active,
     )
-    .serialize_and_upload(&session.resolver, &graph, is_active)
 }
 
 fn retriever(
@@ -360,4 +355,23 @@ fn path_relocation_is_stable_across_checkouts() {
 fn package_identifier_helper_is_available() {
     // Guards the re-exported identifier type used in dependency collection.
     assert!(PackageIdentifier::create_in_main_repo("a").is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn content_dependencies_follow_symlinks() {
+    let dir = workspace("content-dependency");
+    std::fs::write(dir.join("real.scl"), "one").unwrap();
+    std::os::unix::fs::symlink(dir.join("real.scl"), dir.join("link.scl")).unwrap();
+    let relocator = relocator(&PathFragment::create(dir.to_str().unwrap()));
+    let provider = FileSystemStateProvider::new(Arc::new(LocalFileSystem::default()), relocator);
+    let dep = FileDependency {
+        root: DependencyRoot::Workspace,
+        relative: "link.scl".into(),
+        kind: DependencyKind::FileContent,
+        fingerprint: Vec::new(),
+    };
+    let before = provider.current_fingerprint(&dep).unwrap();
+    std::fs::write(dir.join("real.scl"), "two").unwrap();
+    assert_ne!(before, provider.current_fingerprint(&dep).unwrap());
 }

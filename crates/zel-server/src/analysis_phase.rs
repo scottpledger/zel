@@ -939,7 +939,11 @@ impl BlazeRuntime {
             }
         };
         match &cache_session {
-            Some(session) => session.attach(&resolver),
+            Some(session) => session.attach(
+                &resolver,
+                !opt_list(parsed, "aspects").is_empty()
+                    || !opt_list(parsed, "exec_aspects").is_empty(),
+            ),
             // Resolvers are reused across commands on a warm server.
             None => resolver.set_analysis_cache(None),
         }
