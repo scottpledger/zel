@@ -45,32 +45,70 @@ pub fn read_each<R: Read>(
     }
 }
 
-/// Writes to a sibling temp file and copies it over `path` only on success, so the
-/// output is never truncated while the input (which may alias it) is read, and a
-/// failed read, parse or conversion leaves any existing output untouched (only an
-/// I/O error during the final copy itself, e.g. a full disk, can leave it partial). The final copy writes
-/// through the destination (not a rename), preserving symlinks, permissions and
-/// ownership, and avoids replacing a file that may still be open on Windows.
+/// Stages output in an exclusively-created, owner-only temp file next to the
+/// (symlink-resolved) destination and commits it only after `body` succeeds, so the
+/// output is never truncated while the input (which may alias it) is being read and a
+/// failed read, parse or conversion leaves any existing output untouched.
+///
+/// The commit renames the staged file over the destination, first copying the
+/// destination's permissions onto it; since the rename targets the resolved path,
+/// symlinks stay in place. If the rename is refused (e.g. the destination is still
+/// open on Windows) the bytes are copied through the destination instead. If that
+/// also fails, the staged file is kept and named in the error so nothing is lost.
 pub fn write_atomic(
     path: &str,
     body: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
 ) -> Result<(), String> {
-    let tmp = format!("{path}.tmp-{}", std::process::id());
-    let result = (|| {
-        let file = std::fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
-        let mut writer = std::io::BufWriter::new(file);
-        body(&mut writer)?;
-        writer.flush().map_err(|e| e.to_string())?;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| std::path::PathBuf::from(path));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut tmp_name = target.clone().into_os_string();
+    tmp_name.push(format!(".tmp-{}-{nanos}", std::process::id()));
+    let tmp = std::path::PathBuf::from(tmp_name);
+
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // If creation fails we do not own `tmp`, so return without touching it.
+    let file = options
+        .open(&tmp)
+        .map_err(|e| format!("{}: {e}", tmp.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    if let Err(e) = body(&mut writer).and_then(|()| writer.flush().map_err(|e| e.to_string())) {
         drop(writer);
-        // Not `fs::copy`, which would overwrite the destination's permissions.
-        let mut src = std::fs::File::open(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
-        let mut dst = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
-        std::io::copy(&mut src, &mut dst)
-            .map(|_| ())
-            .map_err(|e| format!("{path}: {e}"))
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(writer);
+
+    if let Ok(meta) = std::fs::metadata(&target) {
+        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    }
+    if std::fs::rename(&tmp, &target).is_ok() {
+        return Ok(());
+    }
+    let copied = (|| {
+        let mut src = std::fs::File::open(&tmp)?;
+        let mut dst = std::fs::File::create(&target)?;
+        std::io::copy(&mut src, &mut dst).map(|_| ())
     })();
-    let _ = std::fs::remove_file(&tmp);
-    result
+    match copied {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&tmp);
+            Ok(())
+        }
+        Err(e) => Err(format!(
+            "{}: {e} (converted output retained at {})",
+            target.display(),
+            tmp.display()
+        )),
+    }
 }
 
 pub fn read<R: Read>(format: &str, input: &mut R) -> Result<Vec<Msg>, String> {
