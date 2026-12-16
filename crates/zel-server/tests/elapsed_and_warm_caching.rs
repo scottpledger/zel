@@ -1657,6 +1657,85 @@ ext = module_extension(implementation = _ext_impl)
     );
 }
 
+#[test]
+fn fetch_target_patterns_fetch_toolchain_only_repositories() {
+    let w = Ws::new("fetch-toolchain-repo");
+    let fetch_log = w.root.join("tc_fetch.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "tc_repo")
+register_toolchains("@tc_repo//:tc")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    rctx.file("BUILD.bazel", """
+toolchain(
+    name = "tc",
+    toolchain_type = "@@//:tt",
+    toolchain = "@@//:impl",
+)
+""")
+
+_tc_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _tc_repo(name = "tc_repo")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "tc_repo"),
+        ),
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl_impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl_impl)
+
+def _use_impl(ctx):
+    _ = ctx.toolchains["//:tt"]
+    return []
+use_tc = rule(implementation = _use_impl, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use_tc")
+package(default_visibility = ["//visibility:public"])
+toolchain_type(name = "tt")
+tc_impl(name = "impl")
+use_tc(name = "app")
+"#,
+    );
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    // `//:app` does not mention `@tc_repo` anywhere; only toolchain resolution reaches it.
+    let (code, _, err) = w.run(&["fetch", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "fetch //:app must fetch the repository that only provides the resolved toolchain: {err}"
+    );
+    assert!(
+        err.contains("All external dependencies for the requested targets fetched successfully."),
+        "{err}"
+    );
+}
+
 fn bep_cache_hits_and_misses(bep: &Path) -> (i64, i64) {
     let text = std::fs::read_to_string(bep).unwrap();
     let field = |name: &str| -> i64 {
@@ -1748,4 +1827,27 @@ fn remote_analysis_cache_upload_then_download_restores_and_invalidates() {
     let (_, misses) = bep_cache_hits_and_misses(&bep2);
     assert!(misses >= 1, "edited package must miss: {err}");
     let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn fetch_with_nofetch_or_empty_pattern_file_keeps_classic_behavior() {
+    let w = Ws::new("fetch-nofetch-empty-patterns");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write("BUILD", "exports_files([\"x\"])\n");
+    w.write("patterns.txt", "# only a comment\n\n");
+    let (code, _, err) = w.run(&["fetch", "--nofetch", "//:x"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("You cannot run fetch with --nofetch"),
+        "target fetch must still reject --nofetch: {err}"
+    );
+    let pf = format!(
+        "--target_pattern_file={}",
+        w.root.join("patterns.txt").display()
+    );
+    let (code, _, err) = w.run(&["fetch", &pf]);
+    assert!(
+        !err.contains("requested targets fetched successfully"),
+        "an empty pattern file must not take the target-fetch path: {err} (code {code})"
+    );
 }
