@@ -1317,13 +1317,17 @@ pub fn is_test_suite(rule: &RuleInstance) -> bool {
 
 /// `TargetUtils.isExecutableNonTestRule`.
 pub fn is_executable_non_test(rule: &RuleInstance) -> bool {
-    let exec = match &rule.extra.rule_class {
-        Some(rc) => rc.is_executable,
-        None => rule.executable,
+    // Native `genrule(executable = True)` is executable only with exactly one output
+    // (`GenRuleBase`); the class itself is not marked executable.
+    let exec = if rule.rule_class == "genrule" {
+        rule.executable && rule.outs.len() == 1
+    } else {
+        match &rule.extra.rule_class {
+            Some(rc) => rc.is_executable,
+            None => rule.executable,
+        }
     };
-    // Bazel's `ExecutablesFunction` treats a multi-output `genrule` as non-executable.
-    let multi_output_genrule = rule.rule_class == "genrule" && rule.outs.len() != 1;
-    exec && !is_test_rule(rule) && !multi_output_genrule
+    exec && !is_test_rule(rule)
 }
 
 /// Root of the source tree a package lives in (workspace root or external repo root).
