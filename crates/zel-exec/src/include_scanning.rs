@@ -101,6 +101,19 @@ impl<'a> PathExistenceCache<'a> {
 /// Parses literal C/C++ and SWIG include directives. All preprocessor branches are scanned,
 /// which intentionally over-approximates dependencies without evaluating conditional macros.
 pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    parse_include_directives_with(text, false)
+}
+
+/// With `lenient`, computed (macro-expanded) and malformed includes are skipped instead of
+/// failing the scan. Only sound when `INCLUDE_HINTS` rules cover the file's computed includes.
+fn parse_include_directives_with(
+    text: &str,
+    lenient: bool,
+) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    let literal = |operand: &str, next: bool| match parse_literal_include(operand, next) {
+        Err(_) if lenient => Ok(None),
+        other => other,
+    };
     let text = text.replace("\\\r\n", "").replace("\\\n", "");
     let clean = strip_comments(&text);
     let mut includes = Vec::new();
@@ -115,7 +128,7 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
                 _ => (false, false),
             };
             if is_include {
-                if let Some(include) = parse_literal_include(operand, include_next)? {
+                if let Some(include) = literal(operand, include_next)? {
                     includes.push(include);
                 }
             }
@@ -123,7 +136,7 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
             let rest = rest.trim_start();
             let (keyword, operand) = split_word(rest);
             if matches!(keyword, "include" | "import") {
-                if let Some(include) = parse_literal_include(operand, false)? {
+                if let Some(include) = literal(operand, false)? {
                     includes.push(include);
                 }
             }
@@ -135,10 +148,10 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
             let rest_trimmed = rest.trim_start();
             if let Some(rest) = rest_trimmed.strip_prefix('(') {
                 let operand = rest.trim_start();
-                if let Some(include) = parse_literal_include(operand, false)? {
+                if let Some(include) = literal(operand, false)? {
                     includes.push(include);
                 }
-            } else {
+            } else if !lenient {
                 return Err(IncludeScanError(
                     "unsupported __has_include expression".to_string(),
                 ));
@@ -454,7 +467,14 @@ pub fn scan_transitive_includes_with(
                 hinted,
             )?;
         }
-        let mut directives = extractor.extract(fs, execroot, &current)?;
+        let mut directives = match extractor.extract(fs, execroot, &current) {
+            Ok(directives) => directives,
+            // Computed includes are tolerated only where hints explicitly cover the file.
+            Err(_) if hints.covers(&current) => {
+                LocalIncludeExtractor::extract_lenient(fs, execroot, &current)?
+            }
+            Err(error) => return Err(error),
+        };
         // A hinted header has no known search-path origin, so `#include_next` from it cannot be
         // resolved faithfully: keep the full input set.
         if hinted_origin.contains(&current) && directives.iter().any(|d| d.include_next) {
@@ -631,6 +651,22 @@ impl IncludeExtractor for LocalIncludeExtractor {
     }
 }
 
+impl LocalIncludeExtractor {
+    /// Parses skipping computed includes; callers must ensure hints cover the file.
+    fn extract_lenient(
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        let bytes = fs
+            .read_file(&execroot.get_relative(path))
+            .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
+        let text = std::str::from_utf8(&bytes)
+            .map_err(|_| IncludeScanError(format!("source is not UTF-8: {path}")))?;
+        parse_include_directives_with(text, true)
+    }
+}
+
 /// `SpawnIncludeScanner.shouldParseRemotely`: with a threshold of 0 every file is extracted
 /// remotely; otherwise only missing files and files larger than the threshold are.
 pub fn should_extract_remotely(size: Option<u64>, threshold: u64) -> bool {
@@ -656,6 +692,11 @@ impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
             .ok()
             .map(|status| status.size);
         if should_extract_remotely(size, self.threshold) {
+            // grep-includes only reports literal includes. When the file is readable locally,
+            // keep the conservative check so computed includes still force the full input set.
+            if size.is_some() {
+                LocalIncludeExtractor.extract(fs, execroot, path)?;
+            }
             self.remote.extract(fs, execroot, path)
         } else {
             LocalIncludeExtractor.extract(fs, execroot, path)
@@ -823,6 +864,14 @@ impl IncludeHints {
             rules,
             listings: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Whether a `file`, `include_quote` or `include_angle` rule matches `path`, i.e. the hints
+    /// stand in for the includes the literal scanner cannot see.
+    fn covers(&self, path: &PathFragment) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.kind != HintKind::Path && rule.pattern.full_match(path.path_string()))
     }
 
     /// "include_quote"/"include_angle" hints: extra inclusions for a matching file.
@@ -1484,5 +1533,64 @@ mod tests {
             found,
             vec![PathFragment::create("third_party/lib/impl/a.h")]
         );
+    }
+
+    #[test]
+    fn hints_cover_computed_includes_and_remote_validates_locally() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib"))
+            .unwrap();
+        for (path, content) in [
+            (
+                "/w/src.cc",
+                b"#include \"third_party/lib/api.h\"\n".as_slice(),
+            ),
+            (
+                "/w/third_party/lib/api.h",
+                b"#define H \"impl.h\"\n#include H\n".as_slice(),
+            ),
+            ("/w/third_party/lib/impl.h", b"".as_slice()),
+        ] {
+            fs.write_file(&PathFragment::create(path), content).unwrap();
+        }
+        let root = PathFragment::create("/w");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs: Vec<_> = ["src.cc", "third_party/lib/api.h", "third_party/lib/impl.h"]
+            .into_iter()
+            .map(PathFragment::create)
+            .collect();
+        let argv = vec!["cc".into(), "-I.".into()];
+        // Without hints, the computed include fails closed.
+        assert!(scan_transitive_includes(&fs, &root, &argv, &roots, &inputs).is_err());
+        // A matching file hint supplies the dependency and allows pruning to proceed.
+        let hints =
+            IncludeHints::parse("file third_party/lib/api\\.h third_party/lib impl.h\n").unwrap();
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("third_party/lib/impl.h")));
+        // Delegated extraction still fails closed on computed includes in locally readable files.
+        let remote = FixedExtractor;
+        let extractor = ThresholdIncludeExtractor {
+            threshold: 0,
+            remote: &remote,
+        };
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &IncludeHints::empty(),
+            &extractor,
+        )
+        .is_err());
     }
 }
