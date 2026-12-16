@@ -105,13 +105,15 @@ fn skyframe_enum_values_come_from_9_3_2() {
             "rdeps",
             "function_graph",
             "active_directories",
-            "active_directories_frontier_deps"
+            "active_directories_frontier_deps",
+            // zel extension: the per-command change report (`ChangeLog`).
+            "changed"
         ]
     );
     let e = convert_enum(spec, "bogus").unwrap_err().message;
     assert_eq!(
         e,
-        "Not a valid Skyframe Dump option: 'bogus' (should be off, summary, count, value, deps, rdeps, function_graph, active_directories or active_directories_frontier_deps)"
+        "Not a valid Skyframe Dump option: 'bogus' (should be off, summary, count, value, deps, rdeps, function_graph, active_directories, active_directories_frontier_deps or changed)"
     );
 }
 

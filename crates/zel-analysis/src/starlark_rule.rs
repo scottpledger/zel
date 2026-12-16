@@ -116,8 +116,9 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
-    /// Canonical repository names of all transitively loaded packages and `.bzl` modules.
-    fn loaded_package_repos(&self) -> Vec<String> {
+    /// Canonical repository names of the packages transitively loaded by the configured target
+    /// `label` in `cfg` (deterministic per target, independent of what else was loaded so far).
+    fn loaded_package_repos(&self, _label: &Label, _cfg: &BuildConfigurationKey) -> Vec<String> {
         Vec::new()
     }
 
@@ -446,7 +447,10 @@ impl CtxState {
     /// Repo-mapping manifest entries for `runfiles` of this target (`RepoMappingManifestAction`).
     pub fn repo_mapping_for(&self, rf: &Runfiles) -> Vec<(String, String, String)> {
         let resolver = self.inputs.resolver.clone();
-        let extra_sources = self.inputs.resolver.loaded_package_repos();
+        let extra_sources = self
+            .inputs
+            .resolver
+            .loaded_package_repos(&self.label, &self.cfg);
         crate::repo_mapping::repo_mapping_entries_with_sources(
             &move |r: &str| resolver.repo_mapping_entries(r),
             &self.inputs.workspace_name,

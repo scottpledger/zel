@@ -2397,13 +2397,21 @@ impl DepResolver for TargetResolver {
             .collect()
     }
 
-    fn loaded_package_repos(&self) -> Vec<String> {
+    fn loaded_package_repos(&self, label: &Label, cfg: &BuildConfigurationKey) -> Vec<String> {
+        // Must be a pure function of the configured target: the global set of loaded
+        // packages/.bzl files grows during a build, which made the same target's
+        // `.repo_mapping` content differ between analyses ("conflicting actions").
         let mut repos = std::collections::BTreeSet::new();
-        for pkg in self.packages.lock().unwrap().keys() {
-            repos.insert(pkg.repository().name().to_string());
-        }
-        for r in self.loader.loaded_bzl_repos() {
-            repos.insert(r);
+        repos.insert(label.repository().name().to_string());
+        // Do not go through `transitive_packages(label, cfg)` itself: the target is mid-analysis,
+        // so its own entry in `pkg_sets` must not be cached from a partial edge list. Its direct
+        // dependencies are fully analysed.
+        let mut deps = self.direct_deps(label, cfg);
+        deps.retain(|(l, _)| !self.is_platform_like(l, 0));
+        for (l, c) in deps {
+            for m in self.transitive_packages(&l, &c).to_vec() {
+                repos.insert(m.repo);
+            }
         }
         repos.into_iter().collect()
     }
