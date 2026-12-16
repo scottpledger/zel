@@ -964,6 +964,17 @@ pub fn serve_grpc(
     if pid_file_lost {
         // Exit like `PidFileWatcher` (halt): leave every status file alone, and do not wait on
         // (possibly stalled) workers first.
+        // Workers live in their own process groups: stop them, but never let a stalled worker
+        // hold up the exit (bounded wait on a helper thread).
+        let ob = d.rt.dirs.output_base.path_string().to_string();
+        let (tx, rx) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("zel-worker-teardown".into())
+            .spawn(move || {
+                crate::exec_phase::shutdown_worker_pools(&ob);
+                let _ = tx.send(());
+            });
+        let _ = rx.recv_timeout(Duration::from_secs(3));
         return Err(io::Error::other(PidFileLost));
     }
     crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
