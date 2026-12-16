@@ -241,13 +241,17 @@ mod tests {
             "where.exe {name}: {}",
             String::from_utf8_lossy(&result.stderr)
         );
-        std::path::PathBuf::from(
-            String::from_utf8_lossy(&result.stdout)
-                .lines()
-                .next()
-                .unwrap()
-                .trim(),
-        )
+        // Skip the System32 WSL `bash.exe` shim; prefer a real (e.g. Git for Windows) bash.
+        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+        let candidates: Vec<&str> = stdout.lines().map(str::trim).collect();
+        let is_system32 = |p: &str| p.to_ascii_lowercase().contains("\\windows\\system32\\");
+        let chosen: &str = candidates
+            .iter()
+            .copied()
+            .find(|p| !is_system32(p))
+            .or_else(|| candidates.first().copied())
+            .unwrap_or_else(|| panic!("where.exe {name}: no match"));
+        std::path::PathBuf::from(chosen)
     }
 
     #[cfg(windows)]
