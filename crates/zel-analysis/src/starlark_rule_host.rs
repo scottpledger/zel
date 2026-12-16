@@ -533,7 +533,7 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
             cov_env.extend(str_dict(v, "coverage_environment")?);
         }
         if let Some(v) = none_or(arg(pos, kw, 6, "coverage_support_files")) {
-            support.extend(files_in(v, "coverage_support_files").unwrap_or_default());
+            support.extend(files_in(v, "coverage_support_files")?);
         }
     }
     let support = dedup(support);

@@ -6282,12 +6282,45 @@ probe = rule(implementation = _impl)
         String::from_utf8(content.render()).unwrap()
     };
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
-    cfg.env.test_env = vec![zel_util::action_env::EnvVar::Set("FOO".into(), "bar".into())];
+    cfg.env.test_env = vec![zel_util::action_env::EnvVar::Set(
+        "FOO".into(),
+        "bar".into(),
+    )];
     // `--trim_test_configuration` (default): non-test rules do not see `--test_env`.
     assert_eq!(analyze(&cfg), "");
     cfg.options
         .insert("trim_test_configuration".into(), "false".into());
     assert_eq!(analyze(&cfg), "FOO=bar");
+}
+
+#[test]
+fn instrumented_files_info_rejects_invalid_coverage_support_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [coverage_common.instrumented_files_info(ctx, coverage_support_files = depset(["not a file"]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let r = TargetResolver::new(
+        PackageLoader::new(LoaderConfig::new(
+            ws.fs.clone(),
+            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        )),
+        AnalysisConfig::new(),
+    );
+    let err = r
+        .analyze(&Label::parse_canonical("//:p").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("coverage_support_files"), "{err}");
 }
 
 #[test]
