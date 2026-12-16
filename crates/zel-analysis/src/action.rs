@@ -1983,7 +1983,9 @@ mod tests {
         );
         spawn.outputs.push(art("a/out"));
         match spawn.lower().last().unwrap() {
-            ActionAnalysisMetadata::SpawnAction { progress_message, .. } => {
+            ActionAnalysisMetadata::SpawnAction {
+                progress_message, ..
+            } => {
                 assert_eq!(progress_message, "Foo bazel-out/k8-fastbuild/bin/a/out");
             }
             other => panic!("unexpected {other:?}"),
