@@ -593,7 +593,11 @@ pub struct WindowsSandboxCommandLineBuilder {
     pub timeout: Option<Duration>,
     pub kill_delay: Option<Duration>,
     pub writable_paths: Vec<String>,
+    /// One `-r` per readable path (`WindowsSandboxUtil`).
+    pub readable_paths: Vec<String>,
     pub blocked_paths: Vec<String>,
+    /// `-D` when `--sandbox_debug` is set.
+    pub debug: bool,
 }
 
 impl WindowsSandboxCommandLineBuilder {
@@ -615,9 +619,16 @@ impl WindowsSandboxCommandLineBuilder {
             out.push("-w".into());
             out.push(w.clone());
         }
+        for r in &self.readable_paths {
+            out.push("-r".into());
+            out.push(r.clone());
+        }
         for b in &self.blocked_paths {
             out.push("-b".into());
             out.push(b.clone());
+        }
+        if self.debug {
+            out.push("-D".into());
         }
         out.push("--".into());
         out.extend(argv.iter().cloned());
@@ -2144,7 +2155,12 @@ impl SandboxRunner {
                                     std::os::windows::fs::symlink_file(src, &dest).is_ok()
                                 };
                                 if !linked {
-                                    std::fs::copy(src, &dest)?;
+                                    if src.is_dir() {
+                                        // `std::fs::copy` cannot copy directories; fall back to a junction.
+                                        zel_vfs::create_directory_junction_or_symlink(src, &dest)?;
+                                    } else {
+                                        std::fs::copy(src, &dest)?;
+                                    }
                                 }
                             }
                             #[cfg(not(any(unix, windows)))]
@@ -2571,7 +2587,16 @@ impl SandboxRunner {
                     timeout: timeout_dur,
                     kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
                     writable_paths: layout.writable_dirs.iter().cloned().collect(),
+                    // Sandbox inputs are links into the real exec root and output base.
+                    readable_paths: {
+                        let mut r = vec![self.exec_root.to_string_lossy().into_owned()];
+                        if let Some(ob) = self.exec_root.parent().and_then(|p| p.parent()) {
+                            r.push(ob.to_string_lossy().into_owned());
+                        }
+                        r
+                    },
                     blocked_paths: self.inaccessible_paths().into_iter().collect(),
+                    debug: self.options.debug,
                 };
                 argv = b.build(&argv);
                 windows_sandbox_used = true;
@@ -3537,7 +3562,9 @@ mod windows_sandbox_tests {
             timeout: Some(Duration::from_secs(5)),
             kill_delay: Some(Duration::from_secs(2)),
             writable_paths: vec!["out".into()],
+            readable_paths: vec!["in".into()],
             blocked_paths: vec!["secret".into()],
+            debug: true,
         };
         assert_eq!(
             b.build(&["cmd".into(), "/c".into()]),
@@ -3551,8 +3578,11 @@ mod windows_sandbox_tests {
                 "2",
                 "-w",
                 "out",
+                "-r",
+                "in",
                 "-b",
                 "secret",
+                "-D",
                 "--",
                 "cmd",
                 "/c"
