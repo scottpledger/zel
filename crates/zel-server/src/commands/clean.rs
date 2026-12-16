@@ -568,6 +568,9 @@ impl BlazeRuntime {
                             real_tmp.display()
                         ),
                     );
+                    // The daemon exits now whether or not the deletion helper starts: clients must
+                    // wait for it so a following invocation never overlaps its cleanup.
+                    *termination_expected = true;
                     let name = tmp
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
