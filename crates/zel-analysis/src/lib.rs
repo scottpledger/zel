@@ -130,6 +130,7 @@ pub const STARLARK_SEMANTICS_CONFIG_OPTIONS: &[(&str, &str)] = &[
     ),
     ("incompatible_locations_prefers_executable", "true"),
     ("experimental_platforms_api", "false"),
+    ("experimental_google_legacy_api", "false"),
     ("incompatible_enable_proto_toolchain_resolution", "true"),
 ];
 
