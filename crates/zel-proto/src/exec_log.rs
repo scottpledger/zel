@@ -135,21 +135,21 @@ pub fn write_atomic(
             }
         }
     }
-    // A rename would give the output our uid, so when the existing destination belongs
-    // to someone else (or its metadata is unreadable) write through it instead. Only
-    // the group may change, to ours, which keeps owner-writable files replaceable.
+    // A rename gives the output our uid/gid. When the destination's owner or group
+    // differs (or its metadata is unreadable) write through it first, which keeps both,
+    // and only fall back to a rename if that is refused and the owner is ours.
     #[cfg(unix)]
-    let same_owner = {
+    let (same_uid, same_gid) = {
         use std::os::unix::fs::MetadataExt;
         match (std::fs::metadata(&target), std::fs::metadata(&tmp)) {
-            (Ok(old), Ok(new)) => old.uid() == new.uid(),
-            (Err(_), _) => true, // new output: nothing to preserve
-            _ => false,
+            (Ok(old), Ok(new)) => (old.uid() == new.uid(), old.gid() == new.gid()),
+            (Err(_), _) => (true, true), // new output: nothing to preserve
+            _ => (false, false),
         }
     };
     #[cfg(not(unix))]
-    let same_owner = true;
-    if same_owner && std::fs::rename(&tmp, &target).is_ok() {
+    let (same_uid, same_gid) = (true, true);
+    if same_uid && same_gid && std::fs::rename(&tmp, &target).is_ok() {
         return Ok(());
     }
     let copied = (|| {
@@ -162,6 +162,7 @@ pub fn write_atomic(
             let _ = std::fs::remove_file(&tmp);
             Ok(())
         }
+        Err(_) if same_uid && std::fs::rename(&tmp, &target).is_ok() => Ok(()),
         Err(e) => Err(format!(
             "{}: {e} (converted output retained at {})",
             target.display(),

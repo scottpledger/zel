@@ -52,12 +52,7 @@ fn read(path: &str, runner: Option<&str>) -> Result<Vec<Msg>, String> {
 
 fn output(path: Option<&str>, records: &[Msg]) -> Result<(), String> {
     match path {
-        Some(path) => {
-            let file = File::create(path).map_err(|e| format!("{path}: {e}"))?;
-            let mut writer = BufWriter::new(file);
-            exec_log::write_text(&mut writer, records)?;
-            writer.flush().map_err(|e| e.to_string())
-        }
+        Some(path) => exec_log::write_atomic(path, |writer| exec_log::write_text(writer, records)),
         None => {
             let stdout = std::io::stdout();
             let mut writer = BufWriter::new(stdout.lock());
@@ -116,14 +111,13 @@ fn run() -> Result<(), String> {
             }
         };
     }
+    // Read both inputs before writing either output, so an output that aliases the
+    // other log cannot destroy it.
     let first = read(&logs[0], runner.as_deref())?;
+    let mut second = read(&logs[1], runner.as_deref())?;
+    exec_log::order_like(&first, &mut second);
     output(outputs.first().map(String::as_str), &first)?;
-    if logs.len() == 2 {
-        let mut second = read(&logs[1], runner.as_deref())?;
-        exec_log::order_like(&first, &mut second);
-        output(Some(&outputs[1]), &second)?;
-    }
-    Ok(())
+    output(Some(&outputs[1]), &second)
 }
 
 fn main() {

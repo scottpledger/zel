@@ -56,10 +56,11 @@ fn run() -> Result<(), String> {
     let input = File::open(&log_path).map_err(|e| format!("{log_path}: {e}"))?;
     match output_path {
         Some(path) if !path.is_empty() => {
-            let output = File::create(&path).map_err(|e| format!("{path}: {e}"))?;
-            let mut writer = BufWriter::new(output);
-            parse(BufReader::new(input), &mut writer, &excluded)?;
-            writer.flush().map_err(|e| format!("{path}: {e}"))
+            // Staged and committed only after parsing, so an output that aliases the
+            // input log cannot truncate it.
+            zel_proto::exec_log::write_atomic(&path, |writer| {
+                parse(BufReader::new(input), writer, &excluded)
+            })
         }
         _ => {
             let stdout = std::io::stdout();
