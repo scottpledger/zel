@@ -285,6 +285,12 @@ impl Rt {
             .add_string(&attrs_json)
             .add_string(os)
             .add_string(arch);
+        if self.opts.require_repo_extension_metadata != "false" {
+            fp.add_string(&format!(
+                "REQUIRE_METADATA:{}",
+                self.opts.require_repo_extension_metadata
+            ));
+        }
         fp.add_int(env_inputs.len() as i32);
         for (k, v) in &env_inputs {
             fp.add_string(&format!("ENV:{}", crate::ctx::escape_input(k)))
@@ -1107,11 +1113,13 @@ impl Rt {
         let r = {
             let _ctx_guard = ActiveCtxGuard { rt: self, idx };
             let _phase = crate::rt::EvalPhaseGuard::enter(crate::rt::EvalPhase::RepoRuleImpl);
-            c.call_value(
+            let result = c.call_value(
                 def.implementation.clone(),
                 vec![Value::Host("repository_ctx".into(), idx.to_string())],
                 BTreeMap::new(),
-            )
+            );
+            let downloads = crate::ctx::finish_pending_downloads(self, idx);
+            result.and_then(|value| downloads.map(|()| value))
         };
         if let Err(e) = r.clone() {
             let prefix = {
@@ -1166,11 +1174,24 @@ impl Rt {
                 self.format_rule_error(&e, canonical, &mut c)
             ));
         }
+        if let Ok(ret) = &r {
+            if self.opts.requires_repo_extension_metadata(repo.is_empty())
+                && !matches!(ret, Value::Host(k, _) if k == "repo_metadata")
+            {
+                return Err(format!(
+                    "ERROR: Repository rule '{}' defined in {key} must return repo_metadata() when --incompatible_require_repo_extension_metadata={} (repository '{canonical}' returned {})",
+                    def.name,
+                    self.opts.require_repo_extension_metadata,
+                    ret.type_name()
+                ));
+            }
+        }
         let rep = match &r {
-            Ok(Value::Struct(sv)) => sv
-                .fields
-                .get("reproducible")
-                .is_some_and(|v| matches!(v, Value::Bool(true))),
+            Ok(Value::Host(kind, id)) if kind == "repo_metadata" => id
+                .parse::<usize>()
+                .ok()
+                .and_then(|i| self.state.lock().unwrap().repo_metadata.get(i).cloned())
+                .is_some_and(|(reproducible, _)| reproducible),
             _ => false,
         };
         if let Ok(ret) = &r {
@@ -1223,7 +1244,7 @@ impl Rt {
         } else {
             self.state.lock().unwrap().evaluating_exts.push(id.clone());
             let r = if id.is_innate() {
-                self.eval_innate(id, &usages)
+                self.eval_innate_with_lockfile(id, &usages)
             } else {
                 self.eval_regular(id, &usages)
             };
@@ -1240,11 +1261,54 @@ impl Rt {
                 .insert(id.clone(), computed.clone());
             computed
         };
+        if let Some(meta) = &result.metadata {
+            if let Some((_root_key, root_usage)) = usages.iter().find(|(k, _)| k.is_root()) {
+                let all_repos: BTreeSet<String> =
+                    result.generated.iter().map(|(n, _)| n.clone()).collect();
+                let fixup_bzl = match id.bzl_file.strip_prefix("@@//") {
+                    Some(rest) => {
+                        let rn = res
+                            .dep_graph
+                            .get(&ModuleKey::root())
+                            .map(|m| m.repo_name.clone())
+                            .unwrap_or_default();
+                        format!("@{rn}//{rest}")
+                    }
+                    None => id.bzl_file.clone(),
+                };
+                match crate::tidy::fixup_for(
+                    &id.name,
+                    &fixup_bzl,
+                    root_usage,
+                    Some(meta),
+                    &all_repos,
+                ) {
+                    Ok(Some(fixup)) if verify_imports => {
+                        self.info(format!("WARNING: {}", fixup.warning))
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        let shown = id
+                            .bzl_file
+                            .strip_prefix("@@//")
+                            .map(|r| format!("//{r}"))
+                            .unwrap_or_else(|| id.bzl_file.clone());
+                        return Err(format!(
+                            "ERROR: {e}\nERROR: error evaluating module extension {} in {shown}",
+                            id.name
+                        ));
+                    }
+                }
+            }
+        }
         // Verify override_repo / inject_repo and imports when requested (even if cached from raw eval).
         if verify_imports {
             let names: Vec<&str> = result.generated.iter().map(|(n, _)| n.as_str()).collect();
             let (r, p, f) = parse_bzl_label(&id.bzl_file);
-            let ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
+            let mut ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
+            if let Some((module, usage)) = &id.isolation_key {
+                ext_id.push_str(&format!("%{module}+{usage}"));
+            }
             let overrides_for_ext = res.repo_overrides.get(id);
             for (mk, u) in &usages {
                 if mk.is_root() {
@@ -1266,22 +1330,89 @@ impl Rt {
                         }
                     }
                 }
-                for (local, exported) in u.imports() {
+                for (proxy, (local, exported)) in u
+                    .proxies
+                    .iter()
+                    .flat_map(|proxy| proxy.imports.iter().map(move |import| (proxy, import)))
+                {
                     let is_overridden_or_injected =
-                        overrides_for_ext.is_some_and(|m| m.contains_key(&exported));
+                        overrides_for_ext.is_some_and(|m| m.contains_key(exported));
                     if !is_overridden_or_injected
-                        && !result.generated.iter().any(|(n, _)| *n == exported)
+                        && !result.generated.iter().any(|(n, _)| n == exported)
                     {
                         return Err(format!(
                             "ERROR: module extension {ext_id} does not generate repository \"{exported}\", yet it is imported as \"{local}\" in the usage at {}{}",
-                            u.proxies.first().map(|p| p.location.clone()).unwrap_or_else(|| mk.to_string()),
-                            crate::ctxargs::did_you_mean(&exported, &names)
+                            proxy.location,
+                            crate::ctxargs::did_you_mean(exported, &names)
                         ));
                     }
                 }
             }
         }
         Ok(result)
+    }
+
+    /// `InnateRunnableExtension` as seen by `SingleExtensionEvalFunction`: the extension has an
+    /// empty transitive digest, the `general` eval factors, facts version 0 and reproducible
+    /// metadata, so its entry is read from and written to the lockfiles like any other extension.
+    fn eval_innate_with_lockfile(
+        self: &Arc<Self>,
+        id: &ExtensionId,
+        usages: &[(&ModuleKey, &ExtensionUsage)],
+    ) -> Result<ExtensionResult, String> {
+        let mut ordered: Vec<(&ModuleKey, &ExtensionUsage)> = usages.to_vec();
+        ordered.sort_by_key(|(k, _)| {
+            self.resolution
+                .dep_graph
+                .keys
+                .iter()
+                .position(|m| m == *k)
+                .unwrap_or(usize::MAX)
+        });
+        let factors = "general".to_string();
+        let bzl_digest: Vec<u8> = Vec::new();
+        let usages_digest = self.compute_usages_digest(id, &ordered);
+        let mode = self
+            .lock
+            .lock()
+            .unwrap()
+            .mode
+            .unwrap_or(crate::lockfile::LockfileMode::Off);
+        if let Some(mut hit) =
+            self.lockfile_lookup(id, &factors, &bzl_digest, &usages_digest, 0, mode, false)?
+        {
+            hit.metadata = None;
+            return Ok(hit);
+        }
+        let mut out = self.eval_innate(id, usages)?;
+        if matches!(
+            mode,
+            crate::lockfile::LockfileMode::Update | crate::lockfile::LockfileMode::Refresh
+        ) {
+            let le = crate::lockfile::LockExt {
+                bzl_transitive_digest: bzl_digest,
+                usages_digest,
+                recorded_inputs: vec![],
+                generated_repo_specs: out.generated.clone(),
+                metadata: Some(crate::lockfile::LockMetadata {
+                    explicit_root_direct_deps: None,
+                    explicit_root_direct_dev_deps: None,
+                    use_all_repos: "NO".to_string(),
+                    reproducible: true,
+                }),
+            };
+            let mut l = self.lock.lock().unwrap();
+            l.used.push(crate::rt::UsedLockExt {
+                key: crate::lockfile::extension_key(id),
+                factors,
+                entry: le,
+                facts: None,
+                facts_version: 0,
+            });
+            l.dirty = true;
+        }
+        out.recorded_inputs = vec![];
+        Ok(out)
     }
 
     fn eval_innate(
@@ -1330,6 +1461,12 @@ impl Rt {
             } else {
                 key.clone()
             };
+            // Private (`_`-prefixed) symbols are never exported: reject before loading the .bzl file.
+            if rule.starts_with('_') {
+                return Err(format!(
+                    "ERROR: {shown} does not export a repository_rule called {rule}, yet its use is requested at {loc}"
+                ));
+            }
             let opt_def = match self.eval_bzl_fresh(&key, &r, &p, &n) {
                 Ok(c) => match c.globals.get(rule) {
                     Some(Value::Host(k, id_str)) if k == "repository_rule" => Some(
@@ -1505,6 +1642,189 @@ impl Rt {
             }
         }
         Ok(out)
+    }
+
+    /// `SingleExtensionUsagesValue.hashForEvaluation` for the given (ordered) usages.
+    fn compute_usages_digest(
+        &self,
+        id: &ExtensionId,
+        ordered: &[(&ModuleKey, &ExtensionUsage)],
+    ) -> Vec<u8> {
+        {
+            let root_mapping = self.resolution.repo_mapping(&ModuleKey::root());
+            let root_repo_name = self
+                .resolution
+                .dep_graph
+                .get(&ModuleKey::root())
+                .map(|m| m.repo_name.clone())
+                .unwrap_or_default();
+            let mut repo_overrides: Vec<(String, String)> = vec![];
+            for (mk, u) in ordered {
+                if mk.is_root() {
+                    for (local, spec) in &u.repo_overrides {
+                        let canonical = root_mapping
+                            .get(&spec.overriding_repo_name)
+                            .cloned()
+                            .unwrap_or_default();
+                        repo_overrides.push((local.clone(), canonical));
+                    }
+                }
+            }
+            let abridged_modules = ordered
+                .iter()
+                .filter_map(|(mk, _)| {
+                    self.resolution.dep_graph.get(mk).map(|m| {
+                        crate::usages_digest::AbridgedModule {
+                            name: m.name.clone(),
+                            version: m.version.to_string(),
+                            key: mk.to_string(),
+                        }
+                    })
+                })
+                .collect();
+            crate::usages_digest::usages_digest(&crate::usages_digest::UsagesDigestInput {
+                usages: ordered.iter().map(|(a, b)| (*a, *b)).collect(),
+                unique_name: self
+                    .resolution
+                    .extension_unique_names
+                    .get(id)
+                    .map(|s| s.as_str())
+                    .unwrap_or(""),
+                root_repo_name: &root_repo_name,
+                abridged_modules,
+                repo_overrides,
+            })
+        }
+    }
+
+    /// Looks `id` up in the workspace and hidden lockfiles.
+    /// `Ok(Some(_))` is a valid hit, `Ok(None)` a miss (the extension must run), and `Err` a
+    /// `--lockfile_mode=error` failure.
+    #[allow(clippy::too_many_arguments)]
+    fn lockfile_lookup(
+        &self,
+        id: &ExtensionId,
+        factors: &str,
+        bzl_digest: &[u8],
+        usages_digest: &[u8],
+        facts_version: i64,
+        mode: crate::lockfile::LockfileMode,
+        check_metadata_required: bool,
+    ) -> Result<Option<ExtensionResult>, String> {
+        let lock_key = crate::lockfile::extension_key(id);
+        let ext_display = crate::lockfile::extension_display(id);
+        let factors = factors.to_string();
+        let normalize_facts = |f: Option<&crate::json::Json>| -> Option<crate::json::Json> {
+            f.filter(|j| {
+                !matches!(j, crate::json::Json::Null)
+                    && !matches!(j, crate::json::Json::Obj(o) if o.is_empty())
+            })
+            .cloned()
+        };
+        if mode == crate::lockfile::LockfileMode::Off {
+            return Ok(None);
+        }
+        {
+            let existing = {
+                let l = self.lock.lock().unwrap();
+                l.workspace
+                    .module_extensions
+                    .get(&lock_key)
+                    .and_then(|m| m.get(&factors))
+                    .cloned()
+                    .map(|le| (le, false))
+                    .or_else(|| {
+                        l.hidden
+                            .module_extensions
+                            .get(&lock_key)
+                            .and_then(|m| m.get(&factors))
+                            .cloned()
+                            .map(|le| (le, true))
+                    })
+            };
+            if let Some((le, from_hidden)) = existing {
+                let mut diffs: Vec<String> = vec![];
+                if le.bzl_transitive_digest != bzl_digest {
+                    diffs.push(format!("the implementation of the extension '{ext_display}' or one of its transitive .bzl files has changed"));
+                }
+                if le.usages_digest != usages_digest {
+                    diffs.push(format!(
+                        "the usages of the extension '{ext_display}' have changed"
+                    ));
+                }
+                if check_metadata_required
+                    && le.metadata.is_none()
+                    && self
+                        .opts
+                        .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
+                {
+                    diffs.push(format!(
+                        "the extension '{ext_display}' did not return extension_metadata, which --incompatible_require_repo_extension_metadata={} now requires",
+                        self.opts.require_repo_extension_metadata
+                    ));
+                }
+                let lookup = |src: &str| self.try_repo_mapping_of(src);
+                if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
+                    &le.recorded_inputs,
+                    &self.opts.client_env,
+                    &self.opts.workspace_root,
+                    &self.external_dir(),
+                    Some(&lookup),
+                ) {
+                    diffs.push(format!(
+                        "an input to the extension '{ext_display}' changed: {r}"
+                    ));
+                }
+                if from_hidden || le.reproducible() {
+                    let l = self.lock.lock().unwrap();
+                    let ws_facts = normalize_facts(l.workspace.facts.get(&lock_key));
+                    let hid_facts = normalize_facts(l.hidden.facts.get(&lock_key));
+                    if from_hidden && ws_facts != hid_facts {
+                        diffs.push(format!(
+                            "the facts of the extension '{ext_display}' have changed"
+                        ));
+                    }
+                }
+                if diffs.is_empty() {
+                    if matches!(
+                        mode,
+                        crate::lockfile::LockfileMode::Update
+                            | crate::lockfile::LockfileMode::Refresh
+                    ) {
+                        let mut l = self.lock.lock().unwrap();
+                        let reused_facts = normalize_facts(
+                            l.workspace
+                                .facts
+                                .get(&lock_key)
+                                .or_else(|| l.hidden.facts.get(&lock_key)),
+                        );
+                        let reused_ver = l
+                            .workspace
+                            .facts_versions
+                            .get(&lock_key)
+                            .or_else(|| l.hidden.facts_versions.get(&lock_key))
+                            .copied()
+                            .unwrap_or(facts_version);
+                        l.used.push(crate::rt::UsedLockExt {
+                            key: lock_key.clone(),
+                            factors: factors.clone(),
+                            entry: le.clone(),
+                            facts: reused_facts,
+                            facts_version: reused_ver,
+                        });
+                        l.dirty = true;
+                    }
+                    return Ok(Some(crate::lockfile::result_from_lock(&le)));
+                }
+                if mode == crate::lockfile::LockfileMode::Error && !le.reproducible() {
+                    return Err(format!(
+                        "MODULE.bazel.lock is no longer up-to-date because {}. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.",
+                        diffs.join(",")
+                    ));
+                }
+            }
+        }
+        Ok(None)
     }
 
     fn eval_regular(
@@ -1704,6 +2024,7 @@ impl Rt {
                     .map(|(k, v)| (k.as_str(), list_value(v.clone())))
                     .collect(),
             );
+            tags_struct.freeze();
             modules.push(crate::rt::opaque_struct_value(
                 vec![
                     ("name", str_value(&m.name)),
@@ -1719,51 +2040,7 @@ impl Rt {
         let lock_key = crate::lockfile::extension_key(id);
         let ext_display = crate::lockfile::extension_display(id);
         let factors = eval_factors(&def);
-        let usages_digest = {
-            let root_mapping = self.resolution.repo_mapping(&ModuleKey::root());
-            let root_repo_name = self
-                .resolution
-                .dep_graph
-                .get(&ModuleKey::root())
-                .map(|m| m.repo_name.clone())
-                .unwrap_or_default();
-            let mut repo_overrides: Vec<(String, String)> = vec![];
-            for (mk, u) in &ordered {
-                if mk.is_root() {
-                    for (local, spec) in &u.repo_overrides {
-                        let canonical = root_mapping
-                            .get(&spec.overriding_repo_name)
-                            .cloned()
-                            .unwrap_or_default();
-                        repo_overrides.push((local.clone(), canonical));
-                    }
-                }
-            }
-            let abridged_modules = ordered
-                .iter()
-                .filter_map(|(mk, _)| {
-                    self.resolution.dep_graph.get(mk).map(|m| {
-                        crate::usages_digest::AbridgedModule {
-                            name: m.name.clone(),
-                            version: m.version.to_string(),
-                            key: mk.to_string(),
-                        }
-                    })
-                })
-                .collect();
-            crate::usages_digest::usages_digest(&crate::usages_digest::UsagesDigestInput {
-                usages: ordered.iter().map(|(a, b)| (*a, *b)).collect(),
-                unique_name: self
-                    .resolution
-                    .extension_unique_names
-                    .get(id)
-                    .map(|s| s.as_str())
-                    .unwrap_or(""),
-                root_repo_name: &root_repo_name,
-                abridged_modules,
-                repo_overrides,
-            })
-        };
+        let usages_digest = self.compute_usages_digest(id, &ordered);
         let bzl_digest = self.bzl_transitive_digest(&key);
         let mode = self
             .lock
@@ -1778,94 +2055,16 @@ impl Rt {
             })
             .cloned()
         };
-        if mode != crate::lockfile::LockfileMode::Off {
-            let existing = {
-                let l = self.lock.lock().unwrap();
-                l.workspace
-                    .module_extensions
-                    .get(&lock_key)
-                    .and_then(|m| m.get(&factors))
-                    .cloned()
-                    .map(|le| (le, false))
-                    .or_else(|| {
-                        l.hidden
-                            .module_extensions
-                            .get(&lock_key)
-                            .and_then(|m| m.get(&factors))
-                            .cloned()
-                            .map(|le| (le, true))
-                    })
-            };
-            if let Some((le, from_hidden)) = existing {
-                let mut diffs: Vec<String> = vec![];
-                if le.bzl_transitive_digest != bzl_digest {
-                    diffs.push(format!("the implementation of the extension '{ext_display}' or one of its transitive .bzl files has changed"));
-                }
-                if le.usages_digest != usages_digest {
-                    diffs.push(format!(
-                        "the usages of the extension '{ext_display}' have changed"
-                    ));
-                }
-                let lookup = |src: &str| self.try_repo_mapping_of(src);
-                if let Some(r) = crate::lockfile::recorded_inputs_outdated_with_lookup(
-                    &le.recorded_inputs,
-                    &self.opts.client_env,
-                    &self.opts.workspace_root,
-                    &self.external_dir(),
-                    Some(&lookup),
-                ) {
-                    diffs.push(format!(
-                        "an input to the extension '{ext_display}' changed: {r}"
-                    ));
-                }
-                if from_hidden || le.reproducible() {
-                    let l = self.lock.lock().unwrap();
-                    let ws_facts = normalize_facts(l.workspace.facts.get(&lock_key));
-                    let hid_facts = normalize_facts(l.hidden.facts.get(&lock_key));
-                    if from_hidden && ws_facts != hid_facts {
-                        diffs.push(format!(
-                            "the facts of the extension '{ext_display}' have changed"
-                        ));
-                    }
-                }
-                if diffs.is_empty() {
-                    if matches!(
-                        mode,
-                        crate::lockfile::LockfileMode::Update
-                            | crate::lockfile::LockfileMode::Refresh
-                    ) {
-                        let mut l = self.lock.lock().unwrap();
-                        let reused_facts = normalize_facts(
-                            l.workspace
-                                .facts
-                                .get(&lock_key)
-                                .or_else(|| l.hidden.facts.get(&lock_key)),
-                        );
-                        let reused_ver = l
-                            .workspace
-                            .facts_versions
-                            .get(&lock_key)
-                            .or_else(|| l.hidden.facts_versions.get(&lock_key))
-                            .copied()
-                            .unwrap_or(def.facts_version as i64);
-                        l.used.push(crate::rt::UsedLockExt {
-                            key: lock_key.clone(),
-                            factors: factors.clone(),
-                            entry: le.clone(),
-                            facts: reused_facts,
-                            facts_version: reused_ver,
-                        });
-                        l.dirty = true;
-                    }
-                    return Ok(crate::lockfile::result_from_lock(&le));
-                }
-                if mode == crate::lockfile::LockfileMode::Error && !le.reproducible() {
-                    return Err(format!(
-                        "MODULE.bazel.lock is no longer up-to-date because {}. Please run `bazel mod deps --lockfile_mode=update` to update your lockfile.",
-                        diffs.join(",")
-                    ));
-                }
-            }
+        if let Some(hit) = self.lockfile_lookup(
+            id,
+            &factors,
+            &bzl_digest,
+            &usages_digest,
+            def.facts_version as i64,
+            mode,
+            true,
+        )? {
+            return Ok(hit);
         }
         let unique = self
             .resolution
@@ -1972,6 +2171,8 @@ impl Rt {
                     BTreeMap::new(),
                 )
             };
+            let downloads = crate::ctx::finish_pending_downloads(self, idx);
+            let r = r.and_then(|value| downloads.map(|()| value));
             (r, collector_guard.finish())
         };
         // `shouldDeleteWorkingDirectoryOnClose`: the extension's working directory is ephemeral.
@@ -2016,6 +2217,17 @@ impl Rt {
             };
             format!("{located}\nERROR: error evaluating module extension {ext_label}")
         })?;
+        if self
+            .opts
+            .requires_repo_extension_metadata(id.bzl_file.starts_with("@@//"))
+            && !matches!(ret, Value::Host(ref k, _) if k == "extension_metadata")
+        {
+            return Err(format!(
+                "expected module extension {ext_label} to return extension_metadata when --incompatible_require_repo_extension_metadata={}, got {}",
+                self.opts.require_repo_extension_metadata,
+                ret.type_name()
+            ));
+        }
         if !matches!(ret, Value::None)
             && !matches!(ret, Value::Host(ref k, _) if k == "extension_metadata")
         {
@@ -2136,46 +2348,6 @@ impl Rt {
             if k == "extension_metadata" {
                 if let Ok(idx) = s.parse::<usize>() {
                     out.metadata = self.state.lock().unwrap().ext_metadatas.get(idx).cloned();
-                }
-            }
-        }
-        if let Some(meta) = &out.metadata {
-            if let Some((_root_key, root_usage)) = usages.iter().find(|(k, _)| k.is_root()) {
-                let all_repos: BTreeSet<String> =
-                    out.generated.iter().map(|(n, _)| n.clone()).collect();
-                let fixup_bzl = match id.bzl_file.strip_prefix("@@//") {
-                    // The usage's label is normalized with the root module's repo name.
-                    Some(rest) => {
-                        let rn = self
-                            .resolution
-                            .dep_graph
-                            .get(&ModuleKey::root())
-                            .map(|m| m.repo_name.clone())
-                            .unwrap_or_default();
-                        format!("@{rn}//{rest}")
-                    }
-                    None => id.bzl_file.clone(),
-                };
-                match crate::tidy::fixup_for(
-                    &id.name,
-                    &fixup_bzl,
-                    root_usage,
-                    Some(meta),
-                    &all_repos,
-                ) {
-                    Ok(Some(fixup)) => self.info(format!("WARNING: {}", fixup.warning)),
-                    Ok(None) => {}
-                    Err(e) => {
-                        let shown = id
-                            .bzl_file
-                            .strip_prefix("@@//")
-                            .map(|r| format!("//{r}"))
-                            .unwrap_or_else(|| id.bzl_file.clone());
-                        return Err(format!(
-                            "ERROR: {e}\nERROR: error evaluating module extension {} in {shown}",
-                            id.name
-                        ));
-                    }
                 }
             }
         }
@@ -2541,10 +2713,13 @@ impl Rt {
                 .iter()
                 .map(|(k, v)| (k.to_string(), v.clone()))
                 .collect(),
-            Value::Struct(sv)
-                if sv.fields.contains_key("attrs_for_reproducibility") && !reproducible =>
-            {
-                match sv.fields.get("attrs_for_reproducibility") {
+            Value::Host(kind, id) if kind == "repo_metadata" && !reproducible => {
+                let attrs = id
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| self.state.lock().unwrap().repo_metadata.get(i).cloned())
+                    .map(|(_, attrs)| attrs);
+                match attrs {
                     Some(Value::Dict(d)) => d
                         .lock()
                         .unwrap()
@@ -2557,6 +2732,9 @@ impl Rt {
             }
             _ => return,
         };
+        if entries.is_empty() {
+            return;
+        }
         let Value::Struct(cur) = attr_struct else {
             return;
         };
@@ -2792,6 +2970,192 @@ mod tests {
             ws,
             ob,
         }
+    }
+
+    #[test]
+    fn report_progress_emits_progress_events() {
+        let e = setup(
+            "report_progress_events",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='p')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.report_progress('working hard')\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl)\n",
+        );
+        e.rt.fetch_repo("+r+p").unwrap();
+        let events = e.rt.take_progress();
+        assert_eq!(
+            events,
+            vec!["Fetching repository +r+p; working hard"],
+            "{events:?}"
+        );
+        assert!(e.rt.take_log().iter().all(|l| !l.contains("working hard")));
+        for i in 0..100 {
+            e.rt.report_progress(format!("event {i}"));
+        }
+        let events = e.rt.take_progress();
+        assert_eq!(events.len(), 64);
+        assert_eq!(events.last().unwrap(), "event 99");
+    }
+
+    #[test]
+    fn require_repo_extension_metadata_flag_and_private_innate_rules() {
+        let e = setup(
+            "require_metadata_flag",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='plain', meta=False)\nr(name='with_meta', meta=True)\npriv = use_repo_rule('//:defs.bzl', '_p')\npriv(name='priv')\nx = use_extension('//:defs.bzl', 'x')\nuse_repo(x, 'gen')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    ctx.file("BUILD.bazel", "")
+    if ctx.attr.meta:
+        return ctx.repo_metadata(reproducible = True)
+r = repository_rule(implementation = _impl, attrs = {"meta": attr.bool()})
+_p = repository_rule(implementation = _impl, attrs = {"meta": attr.bool()})
+def _x(mctx):
+    r(name = "gen")
+x = module_extension(implementation = _x)
+"#,
+        );
+        // Default (`false`): everything is accepted.
+        e.rt.fetch_repo("+r+plain").unwrap();
+        let with_flag = |mode: &str| {
+            let mut opts = e.rt.opts.clone();
+            opts.require_repo_extension_metadata = mode.to_string();
+            Rt::new(opts, e.rt.resolution.clone())
+        };
+        for mode in ["all", "root"] {
+            let rt = with_flag(mode);
+            let err = rt.fetch_repo("+r+plain").unwrap_err();
+            assert!(
+                err.contains("must return repo_metadata()")
+                    && err.contains(&format!(
+                        "--incompatible_require_repo_extension_metadata={mode}"
+                    )),
+                "{err}"
+            );
+            rt.fetch_repo("+r+with_meta").unwrap();
+        }
+        // Module extensions must return `extension_metadata()` as well.
+        e.rt.fetch_repo("+x+gen").unwrap();
+        let err = with_flag("root").fetch_repo("+x+gen").unwrap_err();
+        assert!(err.contains("to return extension_metadata when"), "{err}");
+        // Switching the flag invalidates the marker of an already-fetched repo.
+        let rt = with_flag("all");
+        assert!(rt.fetch_repo("+r+plain").is_err());
+        // A private rule name is rejected before the .bzl file is loaded.
+        let err = e.rt.fetch_repo("+_p+priv").unwrap_err();
+        assert!(
+            err.contains("does not export a repository_rule called _p"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn empty_reproducibility_attributes_do_not_report_dropped_arguments() {
+        let e = setup(
+            "empty_reproducibility_attrs",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='empty_dict', mode='dict', value='changed')\nr(name='empty_metadata', mode='metadata', value='changed')\nr(name='false_metadata', mode='false', value='changed')\nr(name='nonempty', mode='nonempty', value='changed')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    ctx.file("BUILD.bazel", "")
+    if ctx.attr.mode == "dict":
+        return {}
+    if ctx.attr.mode == "metadata":
+        return ctx.repo_metadata()
+    if ctx.attr.mode == "false":
+        return ctx.repo_metadata(reproducible = False)
+    return {"value": "new"}
+r = repository_rule(implementation = _impl, attrs = {
+    "mode": attr.string(),
+    "value": attr.string(),
+})
+"#,
+        );
+        for name in ["empty_dict", "empty_metadata", "false_metadata"] {
+            e.rt.fetch_repo(&format!("+r+{name}")).unwrap();
+            let log = e.rt.take_log().join("\n");
+            assert!(!log.contains("canonical reproducible form"), "{log}");
+        }
+        e.rt.fetch_repo("+r+nonempty").unwrap();
+        let log = e.rt.take_log().join("\n");
+        assert!(log.contains("canonical reproducible form"), "{log}");
+        assert!(log.contains("value = "), "{log}");
+    }
+
+    #[test]
+    fn extension_fixup_warning_is_suppressed_for_raw_and_emitted_for_cached_result() {
+        let e = setup(
+            "cached_extension_fixup_warning",
+            "module(name='root')\ne = use_extension('//:defs.bzl', 'ext')\nuse_repo(e, 'good')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            r#"
+def _repo(ctx):
+    ctx.file("BUILD.bazel", "")
+r = repository_rule(implementation = _repo)
+def _ext(ctx):
+    r(name = "good")
+    r(name = "other")
+    return ctx.extension_metadata(root_module_direct_deps = ["good", "other"], root_module_direct_dev_deps = [])
+ext = module_extension(implementation = _ext)
+"#,
+        );
+        let id =
+            e.rt.resolution
+                .extension_ids()
+                .into_iter()
+                .find(|id| id.name == "ext")
+                .unwrap();
+        e.rt.eval_extension_raw(&id).unwrap();
+        assert!(!e.rt.take_log().join("\n").contains("incorrect imports"));
+        e.rt.eval_extension(&id).unwrap();
+        assert!(e.rt.take_log().join("\n").contains("incorrect imports"));
+    }
+
+    #[test]
+    fn missing_import_error_identifies_declaring_proxy() {
+        let e = setup(
+            "missing_import_declaring_proxy",
+            "module(name='root')\nfirst = use_extension('//:defs.bzl', 'ext')\nsecond = use_extension('//:defs.bzl', 'ext')\nuse_repo(second, 'missing')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _ext(ctx):\n    pass\next = module_extension(implementation = _ext)\n",
+        );
+        let id =
+            e.rt.resolution
+                .extension_ids()
+                .into_iter()
+                .find(|id| id.name == "ext")
+                .unwrap();
+        let usages = e.rt.resolution.usages_of(&id);
+        let proxy = usages
+            .iter()
+            .find(|(key, _)| key.is_root())
+            .unwrap()
+            .1
+            .proxies
+            .iter()
+            .find(|p| p.proxy_name == "second")
+            .unwrap();
+        let error = e.rt.eval_extension(&id).unwrap_err();
+        assert!(error.contains(&proxy.location), "{error}");
     }
 
     #[test]
@@ -4533,6 +4897,75 @@ inspect_repo(name = "via_use_repo_rule")
         );
     }
 
+    /// `load_wasm` returns a `wasm_module` (with `.path`, also for paths containing `|`), and
+    /// `execute_wasm` returns a `wasm_exec_result` with `return_code`/`output`/`error_message`.
+    #[cfg(unix)]
+    #[test]
+    fn rctx_load_and_execute_wasm_return_typed_values() {
+        let base = tmpdir("rctx_wasm_types");
+        let ws = base.join("ws");
+        let wasm: &[u8] = &[
+            0x0, 0x61, 0x73, 0x6d, 0x1, 0x0, 0x0, 0x0, 0x1, 0xf, 0x2, 0x60, 0x2, 0x7f, 0x7f, 0x1,
+            0x7f, 0x60, 0x4, 0x7f, 0x7f, 0x7f, 0x7f, 0x1, 0x7f, 0x3, 0x3, 0x2, 0x0, 0x1, 0x5, 0x3,
+            0x1, 0x0, 0x1, 0x7, 0x12, 0x2, 0x8, 0x61, 0x6c, 0x6c, 0x6f, 0x63, 0x61, 0x74, 0x65,
+            0x0, 0x0, 0x3, 0x72, 0x75, 0x6e, 0x0, 0x1, 0xa, 0xb, 0x2, 0x4, 0x0, 0x41, 0x8, 0xb,
+            0x4, 0x0, 0x41, 0x2a, 0xb,
+        ];
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a|b.wasm"), wasm).unwrap();
+        write(
+            &ws,
+            "defs.bzl",
+            concat!(
+                "def _impl(rctx):\n",
+                "    p = rctx.workspace_root.get_child('a|b.wasm')\n",
+                "    m = rctx.load_wasm(p)\n",
+                "    r = rctx.execute_wasm(m, 'run', input = '')\n",
+                "    r2 = rctx.execute_wasm(p, 'run', input = '', timeout = 5)\n",
+                "    r3 = rctx.execute_wasm(m, 'missing', input = '')\n",
+                "    rctx.file('BUILD.bazel', '')\n",
+                "    rctx.file('info.txt', ';'.join([str(m.path), type(m), type(r), str(r.return_code), repr(r.output), repr(r.error_message), str(r2.return_code), str(r3.return_code), str('missing' in r3.error_message)]))\n",
+                "\n",
+                "my_rule = repository_rule(implementation = _impl)\n",
+                "\n",
+                "def _ext(mctx):\n",
+                "    my_rule(name = 'w')\n",
+                "\n",
+                "ext = module_extension(implementation = _ext)\n",
+            ),
+        );
+        write(
+            &ws,
+            "MODULE.bazel",
+            "module(name='root')\next = use_extension('//:defs.bzl', 'ext')\nuse_repo(ext, 'w')\n",
+        );
+        write(&ws, "BUILD.bazel", "");
+        let reg = base.join("reg");
+        std::fs::create_dir_all(&reg).unwrap();
+        let mut o = ResolveOptions::new(&ws);
+        o.registries = vec![crate::file_url_for_path(&reg)];
+        o.check_direct_dependencies = CheckMode::Off;
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let opts = ExternalOptions {
+            output_base: base.join("ob"),
+            workspace_root: ws.clone(),
+            client_env: std::env::vars().collect(),
+            experimental_repository_ctx_execute_wasm: true,
+            ..Default::default()
+        };
+        let rt = Rt::new(opts, res);
+        let dir = rt.fetch_repo("+ext+w").unwrap();
+        let info = std::fs::read_to_string(dir.join("info.txt")).unwrap();
+        let path = ws.join("a|b.wasm");
+        assert_eq!(
+            info,
+            format!(
+                "{};wasm_module;wasm_exec_result;42;\"\";\"\";42;-1;True",
+                path.display()
+            )
+        );
+    }
+
     #[test]
     fn tag_validation_override_inject_repo_and_cli_override_rules() {
         let base = tmpdir("tag_ov_inject");
@@ -4714,6 +5147,7 @@ inspect_repo(name = "via_use_repo_rule")
                 "    rctx.file('BUILD.bazel', '')\n",
                 "    rctx.file('orig.txt', rctx.original_name)\n",
                 "_tool = repository_rule(implementation = _r)\n",
+                "tool_rule = _tool\n",
                 "def _tool_ext(mctx):\n",
                 "    _tool(name = 'artifact')\n",
                 "tool = module_extension(implementation = _tool_ext)\n",
@@ -4725,15 +5159,15 @@ inspect_repo(name = "via_use_repo_rule")
                 "maven_install = module_extension(implementation = _maven_install_ext)\n",
             ),
         );
-        // `use_repo_rule('//:defs.bzl', '_tool')` receives unique name `+_tool` (prefix `+_tool+`),
-        // which is a prefix of isolated `use_extension('//:defs.bzl', 'tool', isolate = True)`
+        // `use_repo_rule('//:defs.bzl', 'tool_rule')` receives unique name `+tool_rule`; private (`_`-prefixed) rules are rejected,
+        // so it can never collide with the `+_<ext>` names of isolated `use_extension('//:defs.bzl', 'tool', isolate = True)`
         // whose unique name in the root module is `+_tool+++iso_ext` (prefix `+_tool+++iso_ext+`).
         write(
             &ws,
             "MODULE.bazel",
             concat!(
                 "module(name = 'root')\n",
-                "proxy = use_repo_rule('//:defs.bzl', '_tool')\n",
+                "proxy = use_repo_rule('//:defs.bzl', 'tool_rule')\n",
                 "proxy(name = 'direct_repo')\n",
                 "iso_ext = use_extension('//:defs.bzl', 'tool', isolate = True)\n",
                 "use_repo(iso_ext, 'artifact')\n",
@@ -4755,7 +5189,10 @@ inspect_repo(name = "via_use_repo_rule")
             .repo_mapping_ordered(&crate::model::ModuleKey::root())
             .into_iter()
             .collect();
-        assert_eq!(root_map.get("direct_repo").unwrap(), "+_tool+direct_repo");
+        assert_eq!(
+            root_map.get("direct_repo").unwrap(),
+            "+tool_rule+direct_repo"
+        );
         assert_eq!(
             root_map.get("artifact").unwrap(),
             "+_tool+++iso_ext+artifact"
@@ -4769,7 +5206,7 @@ inspect_repo(name = "via_use_repo_rule")
             },
             res,
         );
-        let direct_dir = rt.fetch_repo("+_tool+direct_repo").unwrap();
+        let direct_dir = rt.fetch_repo("+tool_rule+direct_repo").unwrap();
         assert_eq!(
             std::fs::read_to_string(direct_dir.join("orig.txt")).unwrap(),
             "direct_repo"

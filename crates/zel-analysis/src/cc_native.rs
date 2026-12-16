@@ -301,7 +301,11 @@ fn cc_native(
         "create_cc_compile_action_template" => cc_create_compile_action_template(st, pos, kw),
         "create_lto_backend_action" => cc_create_lto_backend_action(st, pos, kw),
         "create_lto_backend_action_template" => cc_create_lto_backend_action_template(st, pos, kw),
-        "get_link_args" => cc_get_link_args(pos, kw),
+        "get_link_args" => cc_get_link_args(pos, kw).inspect(|value| {
+            if let Some(args) = args_of(value) {
+                args.lock().unwrap().context_factory = Some(args_context_factory(st));
+            }
+        }),
         "compute_output_name_prefix_dir" => cc_compute_output_name_prefix_dir(st, pos, kw),
         "dynamic_library_symlink" => cc_dynamic_library_symlink(st, pos, kw),
         "dynamic_library_symlink2" => cc_dynamic_library_symlink2(st, pos, kw),
@@ -616,7 +620,11 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     let copts_filter = cc_kw(pos, kw, 100, "copts_filter").and_then(|v| v.as_str());
     let tool = fc.tool_path_for_action(&action_name).map_err(|e| StarlarkError(e.0))?;
     let argv = cc_filtered_compile_argv(&fc, &action_name, &vars, copts_filter)?;
-    let exec_reqs = cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    let mut exec_reqs =
+        cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    if st.cfg.bool_option("cc_include_scanning", false) {
+        exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+    }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
 
     // Exact output ordering (`CppCompileAction.getOutputs`):
@@ -686,7 +694,7 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         &mnemonic,
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file }],
+            arguments: vec![CommandLineArgs { args: argv, param_file, deferred: None }],
             shell_command: None,
         },
     );
@@ -736,7 +744,11 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
     let copts_filter = cc_kw(pos, kw, 100, "copts_filter").and_then(|v| v.as_str());
     let tool = fc.tool_path_for_action(&action_name).map_err(|e| StarlarkError(e.0))?;
     let argv = cc_filtered_compile_argv(&fc, &action_name, &vars, copts_filter)?;
-    let exec_reqs = cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    let mut exec_reqs =
+        cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
+    if st.cfg.bool_option("cc_include_scanning", false) {
+        exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+    }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
     let param_file = if fc.is_enabled("compiler_param_file") {
         Some(crate::action::ParamFileInfo {
@@ -784,7 +796,7 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         cc_default_compile_mnemonic(&action_name),
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file }],
+            arguments: vec![CommandLineArgs { args: argv, param_file, deferred: None }],
             shell_command: None,
         },
     );
@@ -897,7 +909,7 @@ fn cc_create_lto_backend_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap
         "CcLtoBackendCompile",
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file: None }],
+            arguments: vec![CommandLineArgs { args: argv, param_file: None, deferred: None }],
             shell_command: None,
         },
     );
@@ -977,7 +989,7 @@ fn cc_create_lto_backend_action_template(st: &Arc<CtxState>, pos: &[Value], kw: 
         "CcLtoBackendCompile",
         ActionKind::Spawn {
             executable: tool,
-            arguments: vec![CommandLineArgs { args: argv, param_file: None }],
+            arguments: vec![CommandLineArgs { args: argv, param_file: None, deferred: None }],
             shell_command: None,
         },
     );
@@ -1057,6 +1069,7 @@ fn cc_get_link_args(pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
         argv.retain(|s| !s.contains(&linker_param_file));
     }
     builder.args = argv;
+    builder.groups = (0..builder.args.len()).map(|i| (i, i + 1)).collect();
     Ok(args_value(builder))
 }
 
@@ -1713,6 +1726,7 @@ mod cc_native_tests {
             declared_trees: Mutex::new(BTreeSet::new()),
             declared_files: Mutex::new(BTreeSet::new()),
             declared_artifacts: Mutex::new(Vec::new()),
+            artifact_origins: Mutex::new(BTreeMap::new()),
             rule_errors: Mutex::new(Vec::new()),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),
@@ -1726,6 +1740,7 @@ mod cc_native_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            super_state: Default::default(),
         })
     }
 
@@ -1926,6 +1941,7 @@ mod cc_native_tests {
         let impl_fn = ectx.globals.get("_impl").cloned().unwrap();
         let spec = Arc::new(StarlarkRuleSpec {
             implementation: impl_fn,
+            parent_implementations: Vec::new(),
             kwargs: BTreeMap::from([(
                 "fragments".to_string(),
                 mk_list(vec![Value::String("cpp".into())]),
@@ -2548,6 +2564,8 @@ mod cc_native_tests {
         let vars = cc_features::make_variables(None, BTreeMap::new());
 
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("cc_include_scanning".into(), "true".into());
         cfg.env.action_env = vec![zel_util::action_env::EnvVar::Set(
             "FROM_ACTION_ENV".into(),
             "1".into(),
@@ -2636,6 +2654,9 @@ mod cc_native_tests {
 
         let mut actions = st.actions.lock().unwrap().clone();
         assert_eq!(actions.len(), 3);
+        assert!(actions[0]
+            .execution_requirements
+            .contains_key("zel-include-scanning"));
         for a in &mut actions {
             a.apply_configuration_env(&cfg);
         }

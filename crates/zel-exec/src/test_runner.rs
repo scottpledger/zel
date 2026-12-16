@@ -4,7 +4,7 @@
 //! `TerminalTestResultNotifier`).
 
 use crate::test_status::{self, TestResultData};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zel_sandbox::{Spawn, SpawnStatus};
 use zel_vfs::PathFragment;
@@ -65,6 +65,14 @@ pub fn default_timeout_for_size(size: &str) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CancelConcurrentTests {
+    #[default]
+    Never,
+    OnFailed,
+    OnPassed,
+}
+
 #[derive(Debug, Clone)]
 pub struct TestSpec {
     pub label: String,
@@ -83,6 +91,7 @@ pub struct TestSpec {
     pub runs_per_test: u32,
     pub flaky_attempts: u32,
     pub runs_per_test_detects_flakes: bool,
+    pub cancel_concurrent_tests: CancelConcurrentTests,
     pub run_under: Option<String>,
     pub args: Vec<String>,
     /// The rule-specified test environment, already resolved against the client environment
@@ -498,7 +507,7 @@ pub fn build_test_env_with_policy(
 
 /// Renders an exit code or terminating signal as Bazel does (`TerminationStatus.toShortString`).
 pub fn format_exit_status(exit_code: i32) -> String {
-    if exit_code > 128 && exit_code <= 128 + 64 {
+    if (129..=191).contains(&exit_code) {
         let sig = exit_code - 128;
         match sig {
             1 => "Hangup".to_string(),
@@ -516,6 +525,22 @@ pub fn format_exit_status(exit_code: i32) -> String {
             13 => "Broken pipe".to_string(),
             14 => "Alarm clock".to_string(),
             15 => "Terminated".to_string(),
+            16 => "Stack fault".to_string(),
+            17 => "Child exited".to_string(),
+            18 => "Continued".to_string(),
+            19 => "Stopped (signal)".to_string(),
+            20 => "Stopped".to_string(),
+            21 => "Stopped (tty input)".to_string(),
+            22 => "Stopped (tty output)".to_string(),
+            23 => "Urgent I/O condition".to_string(),
+            24 => "CPU time limit exceeded".to_string(),
+            25 => "File size limit exceeded".to_string(),
+            26 => "Virtual timer expired".to_string(),
+            27 => "Profiling timer expired".to_string(),
+            28 => "Window changed".to_string(),
+            29 => "I/O possible".to_string(),
+            30 => "Power failure".to_string(),
+            31 => "Bad system call".to_string(),
             _ => format!("Signal {sig}"),
         }
     } else {
@@ -996,7 +1021,11 @@ fn run_attempt(
                 "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
                 spec.label,
                 spec.label,
-                crate::describe_command(&sub_argv, &sub_env, &execroot, true)
+                if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::describe_command_pretty(&sub_argv, &sub_env, &execroot)
+                } else {
+                    crate::describe_command(&sub_argv, &sub_env, &execroot, true)
+                }
             )));
             let mut xml_env = sub_env.clone();
             xml_env.insert("TEST_NAME".into(), spec.label.clone());
@@ -1019,7 +1048,11 @@ fn run_attempt(
                 "# sh_test rule target {} [action 'Testing {}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: TestRunner]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
                 spec.label,
                 spec.label,
-                crate::describe_command(&xml_argv, &xml_env, &execroot, true)
+                if crate::PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::describe_command_pretty(&xml_argv, &xml_env, &execroot)
+                } else {
+                    crate::describe_command(&xml_argv, &xml_env, &execroot, true)
+                }
             )));
         }
     }
@@ -1092,6 +1125,19 @@ fn run_attempt(
                     .failure_message
                     .unwrap_or_else(|| format!("Test spawn failed ({:?})", r.status));
                 return Err(std::io::Error::other(msg));
+            }
+            if spec.coverage {
+                if let Some(e) = exec {
+                    let coverage_paths: Vec<String> =
+                        [dir.join("coverage.dat"), dir.join("_coverage")]
+                            .iter()
+                            .filter_map(|path| path.strip_prefix(&spec.exec_root).ok())
+                            .map(|path| path.to_string_lossy().into_owned())
+                            .collect();
+                    e.runtime
+                        .materialize_remote_outputs(&coverage_paths, &s(&spec.exec_root))
+                        .map_err(std::io::Error::other)?;
+                }
             }
             let mut log = r.stdout.clone();
             log.extend_from_slice(&r.stderr);
@@ -1347,8 +1393,12 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
     let mut coverage_files: Vec<PathBuf> = Vec::new();
+    let mut cancelled_shards = BTreeSet::new();
     for run in 0..runs {
         for shard in 0..shards {
+            if cancelled_shards.contains(&shard) {
+                continue;
+            }
             let base = if runs > 1 {
                 spec.test_log_dir
                     .join(format!("run_{}_of_{}", run + 1, runs))
@@ -1525,6 +1575,18 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 // First failing status wins; timeout stays timeout.
                 if overall == TestStatus::Passed || overall == TestStatus::Flaky {
                     overall = unit_status;
+                }
+            }
+            if spec.runs_per_test_detects_flakes {
+                let cancel = match spec.cancel_concurrent_tests {
+                    CancelConcurrentTests::Never => false,
+                    CancelConcurrentTests::OnFailed => {
+                        matches!(unit_status, TestStatus::Failed | TestStatus::Timeout)
+                    }
+                    CancelConcurrentTests::OnPassed => unit_status.is_passed(),
+                };
+                if cancel {
+                    cancelled_shards.insert(shard);
                 }
             }
         }
@@ -2008,6 +2070,35 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn exit_status_signal_range_and_glibc_names() {
+        assert_eq!(format_exit_status(128), "Exit 128");
+        assert_eq!(format_exit_status(129), "Hangup");
+        let names = [
+            "Stack fault",
+            "Child exited",
+            "Continued",
+            "Stopped (signal)",
+            "Stopped",
+            "Stopped (tty input)",
+            "Stopped (tty output)",
+            "Urgent I/O condition",
+            "CPU time limit exceeded",
+            "File size limit exceeded",
+            "Virtual timer expired",
+            "Profiling timer expired",
+            "Window changed",
+            "I/O possible",
+            "Power failure",
+            "Bad system call",
+        ];
+        for (index, name) in names.iter().enumerate() {
+            assert_eq!(format_exit_status(144 + index as i32), *name);
+        }
+        assert_eq!(format_exit_status(191), "Signal 63");
+        assert_eq!(format_exit_status(192), "Exit 192");
+    }
+
     fn setup(name: &str, script: &str) -> TestSpec {
         let root = std::env::temp_dir().join(format!("zel-tr-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -2036,6 +2127,7 @@ mod tests {
             runs_per_test: 1,
             flaky_attempts: 1,
             runs_per_test_detects_flakes: false,
+            cancel_concurrent_tests: CancelConcurrentTests::Never,
             run_under: None,
             args: vec![],
             env: BTreeMap::new(),
@@ -2055,6 +2147,26 @@ mod tests {
             check_sharding_support: false,
             test_runner_fail_fast: false,
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancels_later_runs_after_matching_result() {
+        let mut failed = setup("cancel_on_failed", "#!/bin/sh\nexit 1\n");
+        failed.runs_per_test = 3;
+        failed.runs_per_test_detects_flakes = true;
+        failed.cancel_concurrent_tests = CancelConcurrentTests::OnFailed;
+        let failed_result = run_test(&failed).unwrap();
+        assert_eq!(failed_result.status, TestStatus::Failed);
+        assert_eq!(failed_result.attempts.len(), 1);
+
+        let mut passed = setup("cancel_on_passed", "#!/bin/sh\nexit 0\n");
+        passed.runs_per_test = 3;
+        passed.runs_per_test_detects_flakes = true;
+        passed.cancel_concurrent_tests = CancelConcurrentTests::OnPassed;
+        let passed_result = run_test(&passed).unwrap();
+        assert_eq!(passed_result.status, TestStatus::Passed);
+        assert_eq!(passed_result.attempts.len(), 1);
     }
 
     #[cfg(unix)]

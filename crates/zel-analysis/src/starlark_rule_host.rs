@@ -11,6 +11,12 @@ fn dispatch(
     mut pos: Vec<Value>,
     kw: BTreeMap<String, Value>,
 ) -> HostResult {
+    if name == "builtins.py_builtins.are_action_listeners_enabled" {
+        return Ok(Value::Bool(matches!(
+            st.cfg.build_options().get("experimental_action_listener"),
+            Some(crate::build_options::ConfigValue::List(list)) if !list.is_empty()
+        )));
+    }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", true);
         return if enabled {
@@ -86,7 +92,9 @@ fn dispatch(
         };
         let groups = zel_packages::pkg_spec::PackageGroupContents::decode_canonical_groups(encoded);
         let target_pkg = target_label.package_identifier();
-        return Ok(Value::Bool(groups.iter().any(|g| g.contains(target_pkg))));
+        return Ok(Value::Bool(
+            zel_packages::pkg_spec::PackageGroupContents::contains_groups(&groups, target_pkg),
+        ));
     }
     if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
         return Ok(Value::Bool(true));
@@ -525,7 +533,7 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
             cov_env.extend(str_dict(v, "coverage_environment")?);
         }
         if let Some(v) = none_or(arg(pos, kw, 6, "coverage_support_files")) {
-            support.extend(files_in(v, "coverage_support_files").unwrap_or_default());
+            support.extend(files_in(v, "coverage_support_files")?);
         }
     }
     let support = dedup(support);
@@ -813,8 +821,8 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             )),
             "host_path_separator" => Ok(Value::String(if cfg!(windows) { ";" } else { ":" }.into())),
             "short_id" => Ok(Value::String(st.cfg.short_hash())),
-            "bin_dir" => Ok(artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)),
-            "genfiles_dir" => Ok(artifact_root_value(st.genfiles_dir(), st.cfg.genfiles_root())),
+            "bin_dir" => Ok(file_root_value(st.bin_dir(), ArtifactRoot::Bin)),
+            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir(), st.cfg.genfiles_root())),
             // Methods are first-class values in Starlark: `ctx.configuration.stamp_binaries`
             // (rules_python reads it without calling it) is a (truthy) bound builtin.
             "stamp_binaries"
@@ -911,8 +919,8 @@ fn action_attr(act: &Arc<Action>, attr: &str) -> HostResult {
         },
         "content" => match &act.kind {
             ActionKind::FileWrite { content, .. } => {
-                if let FileContent::Args { args, .. } = content {
-                    if args.iter().any(|s| s.starts_with(crate::args::TREE_MARKER)) {
+                if let FileContent::Args { args, deferred, .. } = content {
+                    if deferred.is_some() || args.iter().any(|s| s.starts_with(crate::args::TREE_MARKER)) {
                         return Ok(Value::None);
                     }
                 }
@@ -1245,7 +1253,18 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             st.outputs_struct.clone()
         }
         "actions" => Value::Host("actions".into(), "0".into()),
-        "toolchains" => Value::Host("toolchains".into(), "0".into()),
+        "toolchains" => {
+            let labels: BTreeSet<String> = st
+                .inputs
+                .toolchain_targets
+                .values()
+                .map(|target| target.label.canonical_form())
+                .collect();
+            Value::Host(
+                "toolchains".into(),
+                format!("[{}]", labels.into_iter().collect::<Vec<_>>().join(", ")),
+            )
+        }
         "exec_groups" => Value::Host("exec_groups".into(), "0".into()),
         "configuration" => Value::Host("configuration".into(), "0".into()),
         "workspace_name" => {
@@ -1256,8 +1275,8 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             };
             Value::String(ws)
         }
-        "bin_dir" => artifact_root_value(st.bin_dir(), ArtifactRoot::Bin),
-        "genfiles_dir" => artifact_root_value(st.genfiles_dir(), st.cfg.genfiles_root()),
+        "bin_dir" => file_root_value(st.bin_dir(), ArtifactRoot::Bin),
+        "genfiles_dir" => file_root_value(st.genfiles_dir(), st.cfg.genfiles_root()),
         "info_file" => file_value(&Artifact {
             is_source: false,
             is_tree_artifact: false,
@@ -1299,6 +1318,10 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
                 .collect(),
         ),
         "fragments" => Value::Host("fragments".into(), "0".into()),
+        // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
+        // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the
+        // result is mutable (rules_cc `cc_binary` does `ctx.features.append(...)`), so it must
+        // not be frozen here.
         "features" => Value::List(Arc::new(Mutex::new(StarlarkList::new(
             feature_list(st, false).into_iter().map(Value::String).collect(),
         )))),

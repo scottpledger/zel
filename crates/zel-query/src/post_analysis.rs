@@ -63,6 +63,8 @@ pub struct PostOpts {
     pub incompatible_disable_target_default_provider_fields: bool,
     /// `--experimental_sibling_repository_layout` for `cquery --output=starlark`.
     pub sibling_repository_layout: bool,
+    /// `--incompatible_unambiguous_label_stringification` for `cquery --output=starlark`.
+    pub unambiguous_label_stringification: bool,
 }
 
 impl Default for PostOpts {
@@ -91,6 +93,7 @@ impl Default for PostOpts {
             explicit_aspects: false,
             incompatible_disable_target_default_provider_fields: false,
             sibling_repository_layout: false,
+            unambiguous_label_stringification: true,
         }
     }
 }
@@ -352,15 +355,7 @@ impl<'a> PostEnv<'a> {
                     || r.rule_class == "test_suite"
                     // `TestTrimmingTransition.patch`: `--experimental_retain_test_configuration_across_testonly`
                     // (default true) keeps the test configuration of `testonly = True` rules.
-                    || matches!(r.attr_or_default("testonly"), Some(AttrValue::Bool(true)))
-                    || crate::target_env::is_test_rule(r)
-                    || r.extra.rule_class.as_ref().and_then(|rc| rc.starlark.as_ref()).is_some_and(|st| match st.kwargs.get("fragments") {
-                        Some(v) => zel_starlark::eval::builtins::value_to_sequence(v)
-                            .unwrap_or_default()
-                            .iter()
-                            .any(|f| f.as_str() == Some("test")),
-                        None => false,
-                    })
+                    || rule_keeps_test_config(r)
             }
             _ => false,
         };
@@ -788,7 +783,7 @@ impl<'a> PostEnv<'a> {
                 out.push(base);
             }
             for asp in self.tr.aspects_for(&n.label) {
-                if asp.configuration != key {
+                if asp.configuration.checksum() != key.checksum() {
                     continue;
                 }
                 let name = asp
@@ -849,7 +844,7 @@ impl<'a> PostEnv<'a> {
                     if !self.aquery && self.explicit_aspects {
                         if self.tenv.opts.implicit_deps {
                             for asp in self.tr.aspects_for(&n.label) {
-                                if asp.configuration != key {
+                                if asp.configuration.checksum() != key.checksum() {
                                     continue;
                                 }
                                 let asp_name = asp
@@ -869,7 +864,7 @@ impl<'a> PostEnv<'a> {
                         }
                     } else {
                         for asp in self.tr.aspects_for(&n.label) {
-                            if asp.configuration != key {
+                            if asp.configuration.checksum() != key.checksum() {
                                 continue;
                             }
                             for (l, ck) in self.tr.direct_deps(&asp.label, &asp.configuration) {
@@ -1822,8 +1817,8 @@ impl PostEnv<'_> {
                     _ => label,
                 };
                 for ct in self.tr.analyzed_targets() {
-                    if &ct.label == lookup_label && &ct.configuration == key {
-                        return Some(self.raw_node_for(label, Some(key)));
+                    if &ct.label == lookup_label && ct.configuration.checksum() == key.checksum() {
+                        return Some(self.raw_node_for(label, Some(&ct.configuration)));
                     }
                 }
                 None
@@ -2514,7 +2509,7 @@ fn configuration_msg(env: &PostEnv<'_>, id: &str, idx: u32) -> Msg {
     }
     if let Some(k) = k {
         m.str(2, "mnemonic", k.mnemonic());
-        m.str(3, "platform_name", k.cpu.clone());
+        m.str(3, "platform_name", k.platform_name());
         m.str(4, "checksum", k.checksum());
         if k.is_exec {
             m.bool(5, "is_tool", true);
@@ -3665,10 +3660,28 @@ fn attribute_transition_name(r: &RuleInstance, attr: &str) -> Option<String> {
     a.cfg_transition.as_ref().and_then(starlark_transition_name)
 }
 
+/// `TestTrimmingTransitionFactory.create` returns `NoTransition` for test rules, rules that
+/// require the test fragment and (`--experimental_retain_test_configuration_across_testonly`,
+/// default true) `testonly = True` rules.
+fn rule_keeps_test_config(r: &RuleInstance) -> bool {
+    matches!(r.attr_or_default("testonly"), Some(AttrValue::Bool(true)))
+        || crate::target_env::is_test_rule(r)
+        || r.extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.starlark.as_ref())
+            .is_some_and(|st| match st.kwargs.get("fragments") {
+                Some(v) => zel_starlark::eval::builtins::value_to_sequence(v)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|f| f.as_str() == Some("test")),
+                None => false,
+            })
+}
+
 /// `CqueryTransitionResolver.getRuleTransition`: the rule-class transition of the dependency composed
 /// with the trimming transitions (`ComposingTransitionFactory.ofUnchecked`); aliases are not trimmed.
 fn rule_transition_name(target: Option<&Target>) -> String {
-    const TRIMMING: &str = "(TestTrimmingTransition + ConfigFeatureFlagTaggedTrimmingTransition)";
     let rule = match target {
         Some(Target::Rule(r)) => Some(r),
         _ => None,
@@ -3690,8 +3703,26 @@ fn rule_transition_name(target: Option<&Target>) -> String {
             None => None,
         }
     });
-    match own {
-        Some(o) => format!("({o} + {TRIMMING})"),
-        None => TRIMMING.to_string(),
+    // `ComposingTransitionFactory.ofUnchecked` drops `NoTransition` components.
+    let is_config_setting = rule.is_some_and(|r| r.rule_class == "config_setting");
+    let mut trim: Vec<&str> = Vec::new();
+    if is_config_setting
+        || rule.is_none_or(|r| !(r.rule_class == "test_suite" || rule_keeps_test_config(r)))
+    {
+        trim.push("TestTrimmingTransition");
+    }
+    if !is_config_setting {
+        trim.push("ConfigFeatureFlagTaggedTrimmingTransition");
+    }
+    let trimming = match trim.len() {
+        0 => None,
+        1 => Some(trim[0].to_string()),
+        _ => Some(format!("({})", trim.join(" + "))),
+    };
+    match (own, trimming) {
+        (Some(o), Some(t)) => format!("({o} + {t})"),
+        (Some(o), None) => o,
+        (None, Some(t)) => t,
+        (None, None) => "NoTransition".to_string(),
     }
 }

@@ -13,7 +13,7 @@ use zel_exec::runfiles_tree::{build_runfiles_tree, RunfilesTreeOptions};
 use zel_exec::strategy::{SpawnStrategyRegistry, StrategyAvailability, StrategyOptions};
 use zel_exec::test_runner::{
     default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
-    read_cache_status, run_test, TestResult, TestSpec, TestStatus,
+    read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
     execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
@@ -56,6 +56,18 @@ pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> b
     }
 }
 
+pub(crate) fn runfiles_enabled(p: &ParsedCommandOptions) -> bool {
+    match opt_last(p, "enable_runfiles").as_deref() {
+        None | Some("auto") => !cfg!(windows),
+        Some("0") | Some("false") | Some("no") => false,
+        Some(_) => true,
+    }
+}
+
+fn check_build_up_to_date(p: &ParsedCommandOptions) -> bool {
+    opt_bool(p, "check_up_to_date", false) || opt_bool(p, "check_tests_up_to_date", false)
+}
+
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{} {}", n, if n == 1 { one } else { many })
 }
@@ -81,10 +93,10 @@ pub(crate) struct ExecConfig {
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
-struct ParsedSource<'a> {
-    parsed: &'a ParsedCommandOptions,
+pub(crate) struct ParsedSource<'a> {
+    pub(crate) parsed: &'a ParsedCommandOptions,
     /// The server's `--digest_function` (a startup option) as seen by the remote client.
-    digest_function: Option<String>,
+    pub(crate) digest_function: Option<String>,
 }
 
 impl OptionSource for ParsedSource<'_> {
@@ -170,6 +182,18 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
         parsed,
         digest_function: uses_remote.then(|| server_digest_function().name().replace('-', "")),
     })?;
+    if let Some(mode) = opt_last(parsed, "experimental_remote_analysis_cache_mode") {
+        let mode_known = matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "off" | "dump_upload_manifest_only" | "upload" | "download"
+        );
+        if !mode_known {
+            return Err(format!(
+                "--experimental_remote_analysis_cache_mode={mode} is not a valid mode; expected \
+                 one of off, dump_upload_manifest_only, upload, download"
+            ));
+        }
+    }
 
     let mut av = StrategyAvailability::detect();
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
@@ -213,6 +237,11 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
     );
     dynamic.local_lockfree_output = opt_bool(parsed, "experimental_local_lockfree_output", false);
     dynamic.debug = opt_bool(parsed, "debug_spawn_scheduler", false);
+    zel_sandbox::set_local_retries_on_crash(
+        opt_last(parsed, "experimental_local_retries_on_crash")
+            .and_then(|v| v.parse::<i32>().ok())
+            .map_or(0, |n| n.max(0) as u32),
+    );
     let allowed_local_actions = opt_last(parsed, "allowed_local_actions_regex");
     if let Some(v) = &allowed_local_actions {
         zel_util::java_regex::Regex::new(v).map_err(|e| {
@@ -639,7 +668,15 @@ pub(crate) fn build_runtime(
             effective_invocation_id,
             Arc::new(LocalSpawnRunner),
         ) {
-            Ok(runner) => Some(Arc::new(runner)),
+            Ok(runner) => {
+                if let Err(msg) = runner.start_output_service(
+                    Path::new(execroot.path_string()),
+                    effective_invocation_id,
+                ) {
+                    return Err(RuntimeError::Remote(msg));
+                }
+                Some(Arc::new(runner))
+            }
             Err(msg)
                 if msg.contains("connection failed")
                     || msg.contains("UNAVAILABLE")
@@ -775,6 +812,30 @@ pub(crate) struct BuildOutcome {
     pub proc: ProcStats,
 }
 
+/// `RemoteModule.getActionExecutionSalt` / `computeActionExecutionSalt`: `None` unless the
+/// remote module is active (remote cache, executor or disk cache configured). Otherwise a salt
+/// covering whether the remote cache is enabled (cache or executor) and the sorted
+/// `--remote_default_exec_properties`, so changing either invalidates persistent local
+/// action-cache entries.
+pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
+    let nonempty = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
+    let cache_enabled = nonempty("remote_cache") || nonempty("remote_executor");
+    if !cache_enabled && !nonempty("disk_cache") {
+        return String::new();
+    }
+    let mut props: BTreeMap<String, String> = BTreeMap::new();
+    for v in opt_list(parsed, "remote_default_exec_properties") {
+        if let Some((k, val)) = v.split_once('=') {
+            props.insert(k.to_string(), val.to_string());
+        }
+    }
+    let mut salt = format!("remote_cache_enabled={cache_enabled}");
+    for (k, v) in &props {
+        salt.push_str(&format!(";{k}={v}"));
+    }
+    salt
+}
+
 /// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
 /// Bazel's format, and reports which targets failed to build.
 #[allow(clippy::too_many_arguments)]
@@ -783,7 +844,7 @@ pub(crate) fn run_build_actions(
     parsed: &ParsedCommandOptions,
     execroot: &PathFragment,
     workspace_dir: &PathFragment,
-    fs: &dyn FileSystem,
+    base_fs: &Arc<dyn FileSystem>,
     cache: &CompactPersistentActionCache,
     reporter: &Reporter,
     top_level: &HashSet<String>,
@@ -791,6 +852,7 @@ pub(crate) fn run_build_actions(
     client_env: &BTreeMap<String, String>,
 ) -> BuildOutcome {
     let started = std::time::Instant::now();
+    let mut fs: &dyn FileSystem = base_fs.as_ref();
     // `--nobuild` (`--build=false`): analysis only, no execution phase.
     let actions: Vec<&zel_analysis::ActionAnalysisMetadata> = if opt_bool(parsed, "build", true) {
         targets.iter().flat_map(|ct| ct.actions.iter()).collect()
@@ -798,7 +860,8 @@ pub(crate) fn run_build_actions(
         Vec::new()
     };
     zel_exec::PRETTY_SUBCOMMANDS.store(
-        opt_last(parsed, "subcommands").as_deref() == Some("pretty_print"),
+        opt_last(parsed, "subcommands")
+            .is_some_and(|value| value.eq_ignore_ascii_case("pretty_print")),
         std::sync::atomic::Ordering::Relaxed,
     );
     let invocation_id = reporter.invocation_id();
@@ -903,7 +966,7 @@ pub(crate) fn run_build_actions(
         workspace_dir: Some(workspace_dir.clone()),
         runtime: runtime.clone(),
         digest: server_digest_function(),
-        check_up_to_date: opt_bool(parsed, "check_up_to_date", false),
+        check_up_to_date: check_build_up_to_date(parsed),
         client_env: client_env.clone(),
         explain: explain_path,
         output_filter,
@@ -966,7 +1029,7 @@ pub(crate) fn run_build_actions(
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
         tool_runfiles: {
             let mut tr = BTreeMap::new();
-            let enable_rf = opt_bool(parsed, "enable_runfiles", true);
+            let enable_rf = runfiles_enabled(parsed);
             let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
             for ct in targets {
                 if let Some(rs) = &ct.runfiles_support {
@@ -986,7 +1049,7 @@ pub(crate) fn run_build_actions(
             }
             tr
         },
-        action_execution_salt: String::new(),
+        action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 execroot.clone(),
@@ -1002,6 +1065,17 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
+    // With an output service the union of local and remote-only outputs is the filesystem that
+    // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
+    let union_fs;
+    if let Some(remote) = runtime
+        .as_ref()
+        .and_then(|rt| rt.remote.as_ref())
+        .filter(|remote| remote.output_service_active())
+    {
+        union_fs = remote.action_filesystem(execroot.clone(), base_fs.clone());
+        fs = &union_fs;
+    }
     let mut requested_remote_outputs = Vec::new();
     if runtime
         .as_ref()
@@ -1041,6 +1115,17 @@ pub(crate) fn run_build_actions(
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
+        }
+    }
+    if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
+        let build_successful = sched.actions.iter().all(|a| {
+            a.io_error.is_none() && a.outcome.as_ref().is_none_or(|o| o.failure.is_none())
+        });
+        if let Err(msg) = remote.finalize_output_service(build_successful) {
+            writeln(stderr, &format!("ERROR: {msg}"));
+            if fatal.is_none() {
+                fatal = Some(34);
+            }
         }
     }
     if let Some(rt) = &runtime {
@@ -1665,7 +1750,7 @@ pub(crate) fn build_target_runfiles(
     }
     let exe_abs = execroot.join(exe.exec_path.path_string());
     let opts = RunfilesTreeOptions {
-        enable_runfiles: opt_bool(parsed, "enable_runfiles", true),
+        enable_runfiles: runfiles_enabled(parsed),
         legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
         repo_mapping: ct
             .runfiles_support
@@ -2456,7 +2541,7 @@ pub(crate) fn run_tests(
             });
         {
             let opts = RunfilesTreeOptions {
-                enable_runfiles: opt_bool(parsed, "enable_runfiles", true),
+                enable_runfiles: runfiles_enabled(parsed),
                 legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
                 repo_mapping: ct
                     .runfiles_support
@@ -2574,6 +2659,15 @@ pub(crate) fn run_tests(
             runs_per_test,
             flaky_attempts,
             runs_per_test_detects_flakes: opt_bool(parsed, "runs_per_test_detects_flakes", false),
+            cancel_concurrent_tests: match opt_last(parsed, "experimental_cancel_concurrent_tests")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("on_failed") => CancelConcurrentTests::OnFailed,
+                Some("on_passed") => CancelConcurrentTests::OnPassed,
+                _ => CancelConcurrentTests::Never,
+            },
             run_under: opt_last(parsed, "run_under").map(|ru| resolve_run_under(&ru, input)),
             args,
             env,
@@ -2608,6 +2702,9 @@ pub(crate) fn run_tests(
                 spec.timeout_secs,
                 spec.shard_count,
                 spec.runs_per_test,
+                spec.flaky_attempts,
+                spec.runs_per_test_detects_flakes,
+                spec.cancel_concurrent_tests,
                 &spec.test_filter,
                 spec.test_runner_fail_fast,
                 spec.coverage,
@@ -4209,6 +4306,64 @@ mod tests {
     use zel_exec::test_runner::{AttemptResult, TestResult, TestSpec, TestStatus};
 
     #[test]
+    fn action_execution_salt_tracks_remote_config() {
+        let salt = |args: &[&str]| {
+            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
+            action_execution_salt(&parsed)
+        };
+        assert_eq!(salt(&[]), "");
+        let cache = salt(&["--remote_cache=grpc://h:1"]);
+        assert_ne!(cache, "");
+        // Bazel does not distinguish cache from executor.
+        assert_eq!(cache, salt(&["--remote_executor=grpc://h:1"]));
+        assert_ne!(cache, salt(&["--disk_cache=/tmp/dc"]));
+        let p1 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=1",
+        ]);
+        let p2 = salt(&[
+            "--remote_cache=grpc://h:1",
+            "--remote_default_exec_properties=a=2",
+        ]);
+        assert_ne!(p1, p2);
+        assert_ne!(p1, "");
+        assert_eq!(
+            salt(&[
+                "--remote_default_exec_properties=a=1",
+                "--remote_default_exec_properties=b=2"
+            ]),
+            salt(&[
+                "--remote_default_exec_properties=b=2",
+                "--remote_default_exec_properties=a=1"
+            ]),
+        );
+    }
+
+    #[test]
+    fn runfiles_auto_and_explicit_values() {
+        for (args, expected) in [
+            (vec![], !cfg!(windows)),
+            (vec!["--enable_runfiles=auto"], !cfg!(windows)),
+            (vec!["--enable_runfiles=yes"], true),
+            (vec!["--enable_runfiles=no"], false),
+        ] {
+            let args = args.into_iter().map(String::from).collect::<Vec<_>>();
+            let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
+            assert_eq!(runfiles_enabled(&parsed), expected);
+        }
+    }
+
+    #[test]
+    fn checking_tests_also_checks_build_actions() {
+        let args = ["--check_tests_up_to_date", "--nocheck_up_to_date"].map(String::from);
+        let parsed = ParsedCommandOptions::parse_for_command("test", &args).unwrap();
+        assert!(check_build_up_to_date(&parsed));
+        let parsed = ParsedCommandOptions::parse_for_command("test", &[]).unwrap();
+        assert!(!check_build_up_to_date(&parsed));
+    }
+
+    #[test]
     fn runs_per_test_detects_flakes_per_shard_and_incomplete() {
         let spec = TestSpec {
             label: "//p:t".into(),
@@ -4224,6 +4379,7 @@ mod tests {
             runs_per_test: 2,
             flaky_attempts: 1,
             runs_per_test_detects_flakes: true,
+            cancel_concurrent_tests: CancelConcurrentTests::Never,
             run_under: None,
             args: vec![],
             env: BTreeMap::new(),
@@ -5163,5 +5319,36 @@ mod remote_setup_error_tests {
 
         clear_disk_cache_gc_config(&ob_str);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod remote_analysis_cache_mode_tests {
+    use super::exec_config;
+    use zel_options::ParsedCommandOptions;
+
+    #[test]
+    fn remote_analysis_cache_modes_are_accepted() {
+        for mode in ["upload", "download", "off"] {
+            let parsed = ParsedCommandOptions::parse_for_command(
+                "build",
+                &[format!("--experimental_remote_analysis_cache_mode={mode}")],
+            )
+            .unwrap();
+            assert!(exec_config(&parsed).is_ok(), "{mode}");
+        }
+        // The option parser rejects modes outside Bazel's `FrontierSerializationMode`.
+        assert!(ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=sideways".to_string()],
+        )
+        .is_err());
+
+        let dump = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=dump_upload_manifest_only".into()],
+        )
+        .unwrap();
+        assert!(exec_config(&dump).is_ok());
     }
 }

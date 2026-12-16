@@ -130,6 +130,7 @@ pub struct FormatOpts {
     pub output: String,
     pub printer: LabelPrinter,
     pub order: OrderOutput,
+    pub incompatible_lexicographical_output: bool,
     pub line_terminator: String,
     pub relative_locations: bool,
     pub display_full_kind: bool,
@@ -164,6 +165,7 @@ impl Default for FormatOpts {
             output: "label".into(),
             printer: LabelPrinter::default(),
             order: OrderOutput::Auto,
+            incompatible_lexicographical_output: true,
             line_terminator: "\n".into(),
             relative_locations: false,
             display_full_kind: false,
@@ -216,7 +218,9 @@ pub fn is_streamed(name: &str) -> bool {
 
 /// Whether an ordering option makes the result lexicographically sorted before output.
 pub fn lexicographically_sort(opts: &FormatOpts) -> bool {
-    opts.order == OrderOutput::Auto && is_streamed(&opts.output)
+    opts.order == OrderOutput::Auto
+        && opts.incompatible_lexicographical_output
+        && is_streamed(&opts.output)
 }
 
 /// Orders `nodes` for a streamed formatter according to `--order_output`.
@@ -228,6 +232,7 @@ pub fn order_nodes(
 ) -> Vec<Node> {
     match opts.order {
         OrderOutput::No => nodes.to_vec(),
+        OrderOutput::Auto if !opts.incompatible_lexicographical_output => nodes.to_vec(),
         OrderOutput::Auto if top_somepath => nodes.to_vec(),
         OrderOutput::Auto => {
             let mut v = nodes.to_vec();
@@ -569,6 +574,7 @@ fn repr_list<T>(items: &[T], f: impl Fn(&T) -> String) -> String {
 /// Printer.repr of an attribute value as `BuildOutputFormatter.outputRawAttrValue` prints it.
 pub fn repr_value(v: &AttrValue) -> String {
     match v {
+        AttrValue::Unset => "None".to_string(),
         AttrValue::Int(i) => i.to_string(),
         AttrValue::BigInt(i) => i.to_string(),
         AttrValue::Str(s) => starlark_quote(s),
@@ -1141,27 +1147,27 @@ pub fn write_dot(
         // Class graph.
         let cn = sorted_classes.len();
         let mut csucc: Vec<Vec<usize>> = vec![Vec::new(); cn];
-        let mut cpred: Vec<Vec<usize>> = vec![Vec::new(); cn];
         for i in 0..n {
             for &j in &g.succ[i] {
                 let (a, b) = (cls(i), cls(j));
-                if a != b && !csucc[a].contains(&b) {
+                if !csucc[a].contains(&b) {
                     csucc[a].push(b);
-                    cpred[b].push(a);
                 }
             }
         }
         let label_of = |c: usize| -> String {
             let max = node_limit;
             let reserved = "\\n...and 9999999 more items".len() as i32;
-            let actual = max - reserved;
+            let actual = i64::from(max) - i64::from(reserved);
             let mut buf = String::new();
             let mut first = true;
             for (count, &m) in sorted_classes[c].iter().enumerate() {
                 let s = label(&g.nodes[m]);
                 if !first {
                     buf.push_str("\\n");
-                    if max != -1 && (buf.len() + s.len()) as i32 > actual {
+                    if max != -1
+                        && (buf.encode_utf16().count() + s.encode_utf16().count()) as i64 > actual
+                    {
                         buf.push_str(&format!(
                             "...and {} more items",
                             sorted_classes[c].len() - count
@@ -1434,16 +1440,38 @@ fn xml_output(
                         if a.disc == crate::target_env::disc::LICENSE {
                             // `XmlOutputFormatter`: `<license>` with exception and type lists.
                             let mut le = XmlEl::new("license");
+                            if a.configurable {
+                                le.set("configurable", "yes");
+                            }
                             let mut ex = XmlEl::new("list");
                             ex.set("name", "exceptions");
                             let mut lt_ = XmlEl::new("list");
                             lt_.set("name", "license-types");
-                            let types: Vec<String> = match vals.first() {
-                                Some(AttrValue::StrList(t)) if !t.is_empty() => {
-                                    t.iter().map(|x| x.to_ascii_uppercase()).collect()
+                            let mut types: Vec<String> = Vec::new();
+                            if let Some(AttrValue::StrList(t)) = vals.first() {
+                                for item in t {
+                                    // `License.parseLicense`: `exception=<label>` entries are
+                                    // exceptions (relative to the rule's package), the rest types.
+                                    if let Some(rest) = item.strip_prefix("exception=") {
+                                        let lbl = match Label::parse_with_package_context(
+                                            rest,
+                                            r.label.package_identifier(),
+                                            &zel_cmdline::RepositoryMapping::always_fallback(),
+                                        ) {
+                                            Ok(l) => lp(&l),
+                                            Err(_) => rest.to_string(),
+                                        };
+                                        let mut x = XmlEl::new("label");
+                                        x.set("value", lbl);
+                                        ex.children.push(x);
+                                    } else {
+                                        types.push(item.to_ascii_uppercase());
+                                    }
                                 }
-                                _ => vec!["NONE".to_string()],
-                            };
+                            }
+                            if types.is_empty() {
+                                types.push("NONE".to_string());
+                            }
                             for t in types {
                                 lt_.children.push(xml_scalar("string", Some(t), false));
                             }
@@ -1496,9 +1524,11 @@ fn xml_output(
                     el.children
                         .push(XmlEl::new("rule-output").attr("name", lp(&o)));
                 }
-                for f in &info.pkg.args.features {
+                let (on, off) =
+                    zel_packages::PackageArgs::parse_feature_set(&info.pkg.args.features);
+                for f in zel_packages::PackageArgs::format_feature_set(&on, &off) {
                     el.children
-                        .push(XmlEl::new("rule-default-setting").attr("name", f.clone()));
+                        .push(XmlEl::new("rule-default-setting").attr("name", f));
                 }
                 el
             }
@@ -1755,7 +1785,7 @@ fn write_value(m: &mut Msg, nums: &ValNums, v: &AttrValue) {
                 m.rmsg(nums.string_list_dict_value, "string_list_dict_value", e);
             }
         }
-        AttrValue::Select(_) => {}
+        AttrValue::Select(_) | AttrValue::Unset => {}
     }
     let _ = license_msg;
 }
@@ -2090,8 +2120,10 @@ pub fn attribute_proto_with_aspect(
                         let mut entry = Msg::new();
                         let is_cond_default = k.to_string() == "//conditions:default";
                         has_default |= is_cond_default;
-                        let is_unset =
-                            matches!(v, AttrValue::Label(None) | AttrValue::Output(None));
+                        let is_unset = matches!(
+                            v,
+                            AttrValue::Unset | AttrValue::Label(None) | AttrValue::Output(None)
+                        );
                         entry.str(1, "label", lp(k));
                         entry.bool(16, "is_default_value", is_unset);
                         if !is_unset {

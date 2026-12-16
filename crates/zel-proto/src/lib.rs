@@ -36,6 +36,7 @@ pub mod exec_log;
 mod exec_log_compact;
 mod exec_log_json;
 pub mod json;
+pub mod output_service;
 pub mod reapi;
 pub mod schema;
 

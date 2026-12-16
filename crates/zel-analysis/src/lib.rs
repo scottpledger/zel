@@ -34,12 +34,16 @@ pub mod objects;
 pub mod repo_mapping;
 pub mod runfiles;
 pub mod select;
+pub mod serialization;
 pub mod starlark_rule;
 pub mod transition;
 
 pub use action::*;
-pub use args::{expand_tree_artifact_args, TREE_MARKER};
+pub use args::{expand_tree_artifact_args, DeferredArgs, TREE_MARKER};
 pub use runfiles::*;
+
+/// Original value, type, and exact list elements of a transitioned Starlark setting, if set.
+pub type StarlarkTransitionBaseline = Option<(String, String, Option<Vec<String>>)>;
 
 /// Key identifying a `BuildConfigurationValue` in Skyframe.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -48,9 +52,13 @@ pub struct BuildConfigurationKey {
     pub compilation_mode: String,
     pub is_exec: bool,
     pub core_only: bool,
+    /// Whether platform flags or mappings have been applied at this configuration boundary.
+    pub platform_mapping_applied: bool,
     /// The target keeps the test fragment (`TestTrimmingTransitionFactory.create` returned
     /// `NoTransition`: test rules, test_suite, aliases): its options are the untrimmed ones.
     pub keep_test: bool,
+    /// The test fragment was removed by an earlier rule transition.
+    pub test_options_trimmed: bool,
     /// Exec configuration that keeps the test fragment (the exec transition applied directly to a test
     /// target's attribute, e.g. its coverage tools, before any test trimming).
     pub keep_test_exec: bool,
@@ -65,6 +73,10 @@ pub struct BuildConfigurationKey {
     pub flag_list_values: BTreeMap<String, Vec<String>>,
     /// `config.<type>` of each Starlark flag in `flag_values` (label -> `string`/`bool`/`int`/`string_list`/...).
     pub flag_types: BTreeMap<String, String>,
+    /// Resolved scopes for explicitly set Starlark build settings.
+    pub flag_scopes: BTreeMap<String, String>,
+    /// Original encoded values and types of Starlark settings touched by transitions.
+    pub flag_transition_baseline: BTreeMap<String, StarlarkTransitionBaseline>,
     /// Other native options by name without dashes (`copt`, `cxxopt`, `platforms`, ...);
     /// comma-separated options are `,`-joined and repeatable unsplit options are `\x1f`-joined.
     pub options: BTreeMap<String, String>,
@@ -165,13 +177,17 @@ impl BuildConfigurationKey {
             compilation_mode: compilation_mode.into(),
             is_exec: false,
             core_only: false,
+            platform_mapping_applied: false,
             keep_test: false,
+            test_options_trimmed: false,
             keep_test_exec: false,
             post_exec: BTreeMap::new(),
             user_defines: BTreeMap::new(),
             flag_values: BTreeMap::new(),
             flag_list_values: BTreeMap::new(),
             flag_types: BTreeMap::new(),
+            flag_scopes: BTreeMap::new(),
+            flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
             transition_changes: BTreeMap::new(),
@@ -472,11 +488,17 @@ impl BuildConfigurationKey {
         if exclude_defines {
             out.user_defines.clear();
         }
-        if exclude_starlark_flags {
-            out.flag_values.clear();
-            out.flag_list_values.clear();
-            out.flag_types.clear();
-        }
+        let keep_starlark = |name: &str| match self.flag_scopes.get(name).map(String::as_str) {
+            Some("PROJECT" | "UNIVERSAL") => true,
+            Some("TARGET") => false,
+            _ => !exclude_starlark_flags,
+        };
+        out.flag_values.retain(|name, _| keep_starlark(name));
+        out.flag_list_values.retain(|name, _| keep_starlark(name));
+        out.flag_types.retain(|name, _| keep_starlark(name));
+        out.flag_scopes.retain(|name, _| keep_starlark(name));
+        out.flag_transition_baseline
+            .retain(|name, _| keep_starlark(name));
         let overridden_non_preserved: Vec<String> = out
             .options
             .keys()
@@ -493,7 +515,7 @@ impl BuildConfigurationKey {
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
             Some("platforms") => true,
             Some(name) => is_preserved_native(name),
-            None => !exclude_starlark_flags,
+            None => keep_starlark(k),
         };
         out.transition_changes.retain(|k, _| keep_change(k));
         out.transition_baseline.retain(|k, _| keep_change(k));
@@ -502,6 +524,7 @@ impl BuildConfigurationKey {
             .or_else(|| self.options.get("host_compilation_mode").cloned())
             .unwrap_or_else(|| "opt".to_string());
         out.is_exec = true;
+        out.platform_mapping_applied = false;
         out.keep_test = false;
         out.keep_test_exec = false;
         out.env.action_env = out.env.host_action_env.clone();
@@ -650,6 +673,25 @@ impl BuildConfigurationKey {
             self.base_mnemonic(),
             transition_directory_name_fragment(entries.iter().map(String::as_str))
         )
+    }
+
+    /// `BuildConfigurationValue.getPlatformName` (BEP / proto `platform_name`): the CPU, or with
+    /// `--incompatible_bep_cpu_from_platform` the platform's short name (honoring
+    /// `--experimental_override_platform_cpu_name`).
+    pub fn platform_name(&self) -> String {
+        let from_platform = self
+            .option_str("incompatible_bep_cpu_from_platform")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
+        if from_platform && !self.core_only {
+            if let Some(p) = self.platforms.first() {
+                let label = Label::parse_canonical(p).ok();
+                if let Some(o) = label.and_then(|l| self.platform_cpu_name_override(&l)) {
+                    return o;
+                }
+                return p.rsplit([':', '/']).next().unwrap_or(p).to_string();
+            }
+        }
+        self.cpu.clone()
     }
 
     /// `BuildConfigurationValue.getMnemonic()` without the `ST-<hash>` suffix: what `config`
@@ -893,6 +935,9 @@ impl BuildConfigurationKey {
                 }
             };
             o.starlark.insert(label.to_string(), rendered);
+            if let Some(scope) = self.flag_scopes.get(k) {
+                o.scopes.insert(label.to_string(), scope.clone());
+            }
         }
         o.normalize();
         if self.is_exec {
@@ -1594,49 +1639,56 @@ pub struct ParamFileWriteSpec {
     pub format: ParamFileFormat,
     pub flag_groups: Vec<(usize, usize)>,
     pub flags_only: bool,
+    pub deferred: Option<DeferredArgs>,
 }
 
 impl ParamFileWriteSpec {
     /// Returns true if any argument contains a deferred tree-artifact placeholder.
     pub fn has_tree_artifacts(&self) -> bool {
-        self.args.iter().any(|s| s.contains("\u{1}ZEL_TREE"))
+        self.deferred.is_some() || self.args.iter().any(|s| s.contains("\u{1}ZEL_TREE"))
     }
 
     /// Expands tree-artifact placeholders via `list_dir` and renders the parameter file bytes.
     pub fn render_expanded(
         &self,
+        inputs: &[Artifact],
         list_dir: &dyn Fn(&str) -> Result<Vec<String>, String>,
     ) -> Result<Vec<u8>, String> {
-        let mut lines = if self.format == ParamFileFormat::FlagPerLine
-            && !self.flag_groups.is_empty()
-        {
-            let mut collapsed = Vec::with_capacity(self.flag_groups.len());
+        let expanded;
+        let (args, groups) = if let Some(deferred) = &self.deferred {
+            expanded = deferred.expand(inputs, list_dir)?;
+            (&expanded.0, &expanded.1)
+        } else {
+            (&self.args, &self.flag_groups)
+        };
+        let mut lines = if self.format == ParamFileFormat::FlagPerLine && !groups.is_empty() {
+            let mut collapsed = Vec::with_capacity(groups.len());
             let mut cursor = 0usize;
-            for &(start, end) in &self.flag_groups {
-                if end == 0 || start >= self.args.len() || start >= end {
+            for &(start, end) in groups {
+                if end == 0 || start >= args.len() || start >= end {
                     continue;
                 }
                 let s = start;
-                let e = end.min(self.args.len());
+                let e = end.min(args.len());
                 while cursor < s {
                     let expanded =
-                        crate::expand_tree_artifact_args(&self.args[cursor..cursor + 1], list_dir)?;
+                        crate::expand_tree_artifact_args(&args[cursor..cursor + 1], list_dir)?;
                     collapsed.extend(expanded);
                     cursor += 1;
                 }
-                let expanded = crate::expand_tree_artifact_args(&self.args[s..e], list_dir)?;
+                let expanded = crate::expand_tree_artifact_args(&args[s..e], list_dir)?;
                 crate::args::collapse_flag_per_line_group(expanded, &mut collapsed);
                 cursor = e;
             }
-            while cursor < self.args.len() {
+            while cursor < args.len() {
                 let expanded =
-                    crate::expand_tree_artifact_args(&self.args[cursor..cursor + 1], list_dir)?;
+                    crate::expand_tree_artifact_args(&args[cursor..cursor + 1], list_dir)?;
                 collapsed.extend(expanded);
                 cursor += 1;
             }
             collapsed
         } else {
-            crate::expand_tree_artifact_args(&self.args, list_dir)?
+            crate::expand_tree_artifact_args(args, list_dir)?
         };
         if self.flags_only {
             lines.retain(|s| s.starts_with("--"));
@@ -1740,6 +1792,8 @@ pub enum ActionAnalysisMetadata {
         unused_inputs_list: Option<Artifact>,
         /// Reduced-classpath data of a `JavaCompileAction` (`--experimental_java_classpath=bazel`).
         java_compile: Option<Box<JavaCompileSpec>>,
+        /// Original spawn when its command line must be evaluated after input discovery.
+        deferred_command_line: Option<Box<Action>>,
     },
     FileWriteAction {
         owner: Label,
@@ -1854,9 +1908,13 @@ impl ActionAnalysisMetadata {
                 inputs,
                 outputs,
                 unused_inputs_list,
+                deferred_command_line,
                 ..
             } => {
                 fp.add_strings(argv);
+                if let Some(action) = deferred_command_line {
+                    fp.add_str(&action.key());
+                }
                 for (k, v) in env {
                     fp.add_str(k).add_str(v);
                 }
@@ -1896,6 +1954,9 @@ impl ActionAnalysisMetadata {
                         .add_i32(spec.flag_groups.len() as i32);
                     for &(s, e) in &spec.flag_groups {
                         fp.add_i32(s as i32).add_i32(e as i32);
+                    }
+                    if let Some(deferred) = &spec.deferred {
+                        fp.add_str(&deferred.fingerprint());
                     }
                 }
             }
@@ -2103,6 +2164,24 @@ pub struct OutputGroupInfo {
     pub groups: BTreeMap<String, Vec<Artifact>>,
 }
 
+/// An extra action rule, resolved in the configuration of its listener.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraActionSpec {
+    pub label: Label,
+    pub command: String,
+    pub output_templates: Vec<String>,
+    pub inputs: Vec<Artifact>,
+    pub requires_action_output: bool,
+    pub execution_requirements: BTreeMap<String, String>,
+}
+
+/// Direct and transitive artifacts generated by configured extra actions.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ExtraActionArtifactsProvider {
+    pub direct: Vec<Artifact>,
+    pub transitive: Vec<Artifact>,
+}
+
 /// A configured target produced by evaluating a `Target` under a `BuildConfigurationKey`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfiguredTarget {
@@ -2111,6 +2190,9 @@ pub struct ConfiguredTarget {
     pub rule_class: String,
     pub default_info: DefaultInfo,
     pub output_groups: OutputGroupInfo,
+    pub extra_action_spec: Option<Box<ExtraActionSpec>>,
+    pub extra_action_map: BTreeMap<String, Vec<ExtraActionSpec>>,
+    pub extra_action_artifacts: Option<Box<ExtraActionArtifactsProvider>>,
     /// Flat actions for the current executor (see [`Action::lower`]).
     pub actions: Vec<ActionAnalysisMetadata>,
     pub is_test: bool,
@@ -2215,6 +2297,9 @@ impl ConfiguredTarget {
             rule_class,
             default_info: DefaultInfo::default(),
             output_groups: OutputGroupInfo::default(),
+            extra_action_spec: None,
+            extra_action_map: BTreeMap::new(),
+            extra_action_artifacts: None,
             actions: Vec::new(),
             is_test: false,
             typed_actions: Vec::new(),
@@ -2651,6 +2736,17 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_name_follows_bep_cpu_from_platform() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        assert_eq!(cfg.platform_name(), "k8");
+        cfg.platforms = vec!["//plat:linux_arm".to_string()];
+        assert_eq!(cfg.platform_name(), "k8");
+        cfg.options
+            .insert("incompatible_bep_cpu_from_platform".into(), "true".into());
+        assert_eq!(cfg.platform_name(), "linux_arm");
+    }
+
     #[test]
     fn artifact_exec_path_accessors() {
         use super::*;

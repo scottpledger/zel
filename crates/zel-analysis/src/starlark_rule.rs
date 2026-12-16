@@ -48,9 +48,45 @@ use zel_vfs::PathFragment;
 
 /// Resolves dependencies (and `config_setting`s) to analysed configured targets.
 pub trait DepResolver: Send + Sync {
+    /// Applies platform mappings to a newly created configuration.
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
+    fn scope_configuration(
+        &self,
+        _label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        Ok(cfg.clone())
+    }
+
+    /// Resolves execution-platform and target properties for an action's execution group.
+    fn execution_properties(
+        &self,
+        _rule: &RuleInstance,
+        _cfg: &BuildConfigurationKey,
+        _platform: Option<&str>,
+        _group: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        Ok(BTreeMap::new())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
+    }
+
+    /// Returns configured direct dependencies already analyzed for `label` in `cfg`.
+    fn constraint_dependency_targets(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Vec<(String, Arc<ConfiguredTarget>)> {
+        Vec::new()
     }
 
     /// Returns the configured target for `label` analysed in `cfg`.
@@ -70,6 +106,18 @@ pub trait DepResolver: Send + Sync {
         Ok(())
     }
 
+    /// Validates a rule attribute dependency with an optional `.bzl` origin for private aspect
+    /// attributes. Other dependency checks keep using the rule's own definition.
+    fn check_dependency_with_private_attr_origin(
+        &self,
+        consumer: &RuleInstance,
+        attr: &str,
+        dep: &ConfiguredTarget,
+        _origin: Option<&Label>,
+    ) -> Result<(), String> {
+        self.check_dependency(consumer, attr, dep)
+    }
+
     /// `(apparent name, canonical name)` entries of the repository mapping of the repository
     /// with canonical name `repo` (empty string = main repository). Used for the runfiles
     /// `_repo_mapping` manifest (`RepoMappingManifestAction`).
@@ -77,8 +125,9 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
-    /// Canonical repository names of all transitively loaded packages and `.bzl` modules.
-    fn loaded_package_repos(&self) -> Vec<String> {
+    /// Canonical repository names of the packages transitively loaded by the configured target
+    /// `label` in `cfg` (deterministic per target, independent of what else was loaded so far).
+    fn loaded_package_repos(&self, _label: &Label, _cfg: &BuildConfigurationKey) -> Vec<String> {
         Vec::new()
     }
 
@@ -168,6 +217,8 @@ pub struct AspectExecResolution {
 #[derive(Clone)]
 pub struct AnalysisInputs {
     pub resolver: Arc<dyn DepResolver>,
+    /// Defining `.bzl` file used for visibility checks on private aspect attributes.
+    pub private_attr_visibility_origin: Option<Label>,
     /// Resolved toolchains: toolchain-type label → `ToolchainInfo` instance (or `None` for
     /// optional toolchains that did not resolve). Keyed by canonical label string.
     pub toolchains: BTreeMap<String, Value>,
@@ -196,12 +247,14 @@ pub struct AnalysisInputs {
     pub allow_tags_propagation: bool,
     /// `--experimental_sibling_repository_layout` (default false).
     pub sibling_repository_layout: bool,
+    pub nested_set_depth_limit: i32,
 }
 
 impl AnalysisInputs {
     pub fn new(resolver: Arc<dyn DepResolver>) -> Self {
         Self {
             resolver,
+            private_attr_visibility_origin: None,
             toolchains: BTreeMap::new(),
             toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
@@ -216,6 +269,7 @@ impl AnalysisInputs {
             has_exec_groups_context: false,
             allow_tags_propagation: true,
             sibling_repository_layout: false,
+            nested_set_depth_limit: 3500,
         }
     }
 }
@@ -357,6 +411,7 @@ struct CtxState {
     declared_trees: Mutex<BTreeSet<String>>,
     declared_files: Mutex<BTreeSet<String>>,
     declared_artifacts: Mutex<Vec<Artifact>>,
+    artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
@@ -377,6 +432,18 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// `ctx.super()` bookkeeping (`StarlarkRuleContext.ruleClassUnderEvaluation` / `superCalled`).
+    super_state: Mutex<SuperState>,
+}
+
+/// Position in a rule's `parent` chain while its implementation functions run.
+#[derive(Default)]
+struct SuperState {
+    /// Number of `ctx.super()` calls currently on the stack: 0 while the rule's own
+    /// implementation runs, `n` while the `n`-th ancestor's implementation runs.
+    depth: usize,
+    /// Whether the implementation running at `depth` has called `ctx.super()`.
+    called: bool,
 }
 
 impl CtxState {
@@ -402,7 +469,10 @@ impl CtxState {
     /// Repo-mapping manifest entries for `runfiles` of this target (`RepoMappingManifestAction`).
     pub fn repo_mapping_for(&self, rf: &Runfiles) -> Vec<(String, String, String)> {
         let resolver = self.inputs.resolver.clone();
-        let extra_sources = self.inputs.resolver.loaded_package_repos();
+        let extra_sources = self
+            .inputs
+            .resolver
+            .loaded_package_repos(&self.label, &self.cfg);
         crate::repo_mapping::repo_mapping_entries_with_sources(
             &move |r: &str| resolver.repo_mapping_entries(r),
             &self.inputs.workspace_name,
@@ -476,6 +546,16 @@ impl CtxState {
                 .or(self.inputs.exec_platform.as_ref())
                 .cloned();
         }
+        a.exec_properties = self
+            .inputs
+            .resolver
+            .execution_properties(
+                &self.rule,
+                &self.cfg,
+                a.exec_platform.as_deref(),
+                a.exec_group.as_deref(),
+            )
+            .map_err(StarlarkError)?;
         if self.inputs.allow_tags_propagation && matches!(a.kind, ActionKind::Spawn { .. }) {
             crate::action::propagate_rule_tags(&self.rule, &mut a.execution_requirements);
         }
@@ -489,6 +569,21 @@ impl CtxState {
             .map_err(|ActionConflict { message, .. }| StarlarkError(message))?;
         self.actions.lock().unwrap().push(a);
         Ok(())
+    }
+
+    fn record_declared_artifact(&self, artifact: Artifact) {
+        let exec_path = artifact.exec_path.path_string().to_string();
+        self.declared_artifacts.lock().unwrap().push(artifact);
+        if self
+            .cfg
+            .bool_option("experimental_extended_sanity_checks", false)
+        {
+            self.artifact_origins
+                .lock()
+                .unwrap()
+                .entry(exec_path)
+                .or_insert_with(|| std::backtrace::Backtrace::force_capture().to_string());
+        }
     }
 
     /// `StarlarkProviderValidationUtil.validateArtifacts`: checks for tree/file conflicts and
@@ -514,13 +609,30 @@ impl CtxState {
         drop(files);
 
         let graph = self.graph.lock().unwrap();
+        let extended_sanity_checks = self
+            .cfg
+            .bool_option("experimental_extended_sanity_checks", false);
+        let artifact_origins = self.artifact_origins.lock().unwrap().clone();
         let mut orphans: Vec<String> = Vec::new();
         let mut seen = BTreeSet::new();
         let mut check_art = |a: &Artifact| {
             let ep = a.exec_path.path_string();
             if !a.is_source && seen.insert(ep.to_string()) && graph.generating_action(ep).is_none()
             {
-                orphans.push(a.root_relative_path.path_string().to_string());
+                let mut orphan = a.root_relative_path.path_string().to_string();
+                if extended_sanity_checks {
+                    let origin = artifact_origins.get(ep).cloned().unwrap_or_else(|| {
+                        self.rule
+                            .extra
+                            .location
+                            .as_ref()
+                            .map(|location| format!("Declared while analyzing {location}"))
+                            .unwrap_or_else(|| "Origin stack unavailable".to_string())
+                    });
+                    orphan.push_str("\nOrigin stack:\n");
+                    orphan.push_str(&origin);
+                }
+                orphans.push(orphan);
             }
         };
         for a in self.declared_artifacts.lock().unwrap().iter() {
@@ -933,6 +1045,7 @@ def _bad_kwargs_impl(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: func,
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),
@@ -1114,6 +1227,7 @@ def _cross_sib(ctx):
                     build_setting_is_flag: false,
                     starlark: Some(Arc::new(StarlarkRuleSpec {
                         implementation: func,
+                        parent_implementations: Vec::new(),
                         kwargs: BTreeMap::new(),
                         defined_in: "@@ext//:defs.bzl".into(),
                         definition_digest: String::new(),
@@ -1311,6 +1425,7 @@ def _rule_impl(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: rule_impl.clone(),
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),

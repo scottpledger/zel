@@ -57,6 +57,8 @@ pub struct AnalysisConfig {
     /// Execution platform patterns (`--extra_execution_platforms`, then
     /// `register_execution_platforms`), expanded lazily like `toolchain_patterns`.
     pub execution_platform_patterns: Vec<String>,
+    /// Workspace platform mappings, applied after configuration transitions.
+    pub platform_mapping: crate::platform_mapping::PlatformMapping,
     pub expander: Option<Arc<dyn PatternExpander>>,
     pub allow_unresolved_symlinks: bool,
     /// `--noincompatible_compact_repo_mapping_manifest`.
@@ -73,6 +75,8 @@ pub struct AnalysisConfig {
     pub sibling_repository_layout: bool,
     /// Main repository name used for runfiles location expansion.
     pub workspace_name: String,
+    /// Packages selected by `--experimental_lazy_macro_expansion_packages`.
+    pub lazy_macro_expansion_packages: Vec<String>,
     expansion_cache: Arc<Mutex<ExpansionCache>>,
 }
 
@@ -93,6 +97,26 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
                     })
                     .collect()
             })
+    }
+
+    /// Applies exclusions in registration order, retaining positive-pattern groups for priority.
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<RegisteredToolchain>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_toolchain_pattern(exclusion)?;
+                for group in &mut groups {
+                    group.retain(|tc| !excluded.iter().any(|other| other.label == tc.label));
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_toolchain_pattern(pattern)?);
+            }
+        }
+        Ok(groups)
     }
 
     /// True only for the default [`LoaderExpander`] installed automatically by
@@ -137,15 +161,6 @@ impl AnalysisConfig {
         Ok(expanded)
     }
 
-    /// Whether pattern `idx` in `toolchain_patterns` should be validated upfront (CLI
-    /// `--extra_toolchains` and main-repository patterns) rather than expanded only on demand.
-    pub(crate) fn is_eager_toolchain_pattern(&self, idx: usize, pattern: &str) -> bool {
-        if idx < self.extra_toolchain_pattern_count {
-            return true;
-        }
-        !pattern.starts_with('@') || pattern.starts_with("@@//")
-    }
-
     pub(crate) fn cached_toolchain_type(&self, raw: &Label) -> Option<Label> {
         self.expansion_cache
             .lock()
@@ -183,9 +198,24 @@ impl AnalysisConfig {
             }
         }
         let mut out = self.registered_toolchains.clone();
-        if self.expander.is_some() && !self.toolchain_patterns.is_empty() {
-            for p in &self.toolchain_patterns {
-                for tc in self.expand_toolchain_pattern(p)? {
+        if let (Some(expander), false) = (&self.expander, self.toolchain_patterns.is_empty()) {
+            let groups = if self.toolchain_patterns.iter().any(|p| p.starts_with('-')) {
+                let count = self
+                    .extra_toolchain_pattern_count
+                    .min(self.toolchain_patterns.len());
+                let mut ordered = self.toolchain_patterns.clone();
+                ordered[..count].reverse();
+                let mut groups = expander.expand_toolchain_patterns(&ordered)?;
+                groups[..count].reverse();
+                groups
+            } else {
+                self.toolchain_patterns
+                    .iter()
+                    .map(|p| self.expand_toolchain_pattern(p))
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+            for group in groups {
+                for tc in group {
                     if !out.contains(&tc.label) {
                         out.push(tc.label);
                     }
@@ -260,6 +290,39 @@ impl AnalysisConfig {
         }
     }
 
+    /// Deterministic digest of the analysis-affecting settings compared by
+    /// [`matches_for_reuse`](Self::matches_for_reuse); two configs with equal digests analyze
+    /// identically. Part of the remote analysis cache's version fingerprint.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let Self {
+            registered_toolchains,
+            extra_execution_platforms,
+            toolchain_patterns,
+            extra_toolchain_pattern_count,
+            execution_platform_patterns,
+            platform_mapping,
+            expander: _,
+            allow_unresolved_symlinks,
+            no_compact_repo_mapping,
+            check_visibility,
+            host_platform,
+            platforms_repo,
+            shell_executable,
+            sibling_repository_layout,
+            workspace_name,
+            expansion_cache: _,
+            lazy_macro_expansion_packages,
+        } = self;
+        let text = format!(
+            "{registered_toolchains:?}|{extra_execution_platforms:?}|{toolchain_patterns:?}|\
+             {extra_toolchain_pattern_count}|{execution_platform_patterns:?}|{platform_mapping:?}|\
+             {allow_unresolved_symlinks}|{no_compact_repo_mapping}|{check_visibility}|\
+             {host_platform:?}|{platforms_repo}|{shell_executable:?}|{sibling_repository_layout}|\
+             {workspace_name}|{lazy_macro_expansion_packages:?}"
+        );
+        zel_util::sha256::digest(text.as_bytes())
+    }
+
     /// Whether another command's `AnalysisConfig` has identical analysis-affecting settings,
     /// allowing an existing `TargetResolver` (and its toolchain/platform expansion caches) to be
     /// reused across commands when no inputs changed.
@@ -273,6 +336,7 @@ impl AnalysisConfig {
             toolchain_patterns,
             extra_toolchain_pattern_count,
             execution_platform_patterns,
+            platform_mapping,
             expander,
             allow_unresolved_symlinks,
             no_compact_repo_mapping,
@@ -282,6 +346,7 @@ impl AnalysisConfig {
             shell_executable,
             sibling_repository_layout,
             workspace_name,
+            lazy_macro_expansion_packages,
             // Derived memoization cache invalidated via `state_generation` whenever inputs change.
             expansion_cache: _,
         } = self;
@@ -291,6 +356,7 @@ impl AnalysisConfig {
             toolchain_patterns: o_toolchain_patterns,
             extra_toolchain_pattern_count: o_extra_toolchain_pattern_count,
             execution_platform_patterns: o_execution_platform_patterns,
+            platform_mapping: o_platform_mapping,
             expander: o_expander,
             allow_unresolved_symlinks: o_allow_unresolved_symlinks,
             no_compact_repo_mapping: o_no_compact_repo_mapping,
@@ -300,6 +366,7 @@ impl AnalysisConfig {
             shell_executable: o_shell_executable,
             sibling_repository_layout: o_sibling_repository_layout,
             workspace_name: o_workspace_name,
+            lazy_macro_expansion_packages: o_lazy_macro_expansion_packages,
             expansion_cache: _,
         } = other;
         let expander_matches = match (expander, o_expander) {
@@ -316,6 +383,7 @@ impl AnalysisConfig {
             && toolchain_patterns == o_toolchain_patterns
             && extra_toolchain_pattern_count == o_extra_toolchain_pattern_count
             && execution_platform_patterns == o_execution_platform_patterns
+            && platform_mapping == o_platform_mapping
             && expander_matches
             && allow_unresolved_symlinks == o_allow_unresolved_symlinks
             && no_compact_repo_mapping == o_no_compact_repo_mapping
@@ -325,13 +393,24 @@ impl AnalysisConfig {
             && shell_executable == o_shell_executable
             && sibling_repository_layout == o_sibling_repository_layout
             && workspace_name == o_workspace_name
+            && lazy_macro_expansion_packages == o_lazy_macro_expansion_packages
     }
 }
 
+mod analysis_cache;
+pub use analysis_cache::{
+    AnalysisCache, AnalysisKey, AnalysisNode, AnalysisNodeExport, RestoredAnalysis,
+};
+
 pub struct TargetResolver {
+    /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
+    analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
+    project_inputs: Mutex<HashMap<zel_vfs::PathFragment, ProjectInput>>,
+    project_directories: Mutex<HashMap<Label, Option<Vec<String>>>>,
+    package_pieces: Mutex<HashMap<(PackageIdentifier, String), Arc<Package>>>,
     cache: Mutex<HashMap<(String, String), Arc<ConfiguredTarget>>>,
     stack: Mutex<Vec<(String, String)>>,
     /// The configurations of `stack` (for the full checksums printed in cycle reports).
@@ -360,6 +439,9 @@ pub struct TargetResolver {
     /// key -> deps in attribute order); used by `cquery`.
     #[allow(clippy::type_complexity)]
     edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
+    /// Direct dependency edges with their attribute names for environment refinement.
+    #[allow(clippy::type_complexity)]
+    constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -369,16 +451,48 @@ pub struct TargetResolver {
     me: Weak<TargetResolver>,
 }
 
+/// What a file read while scoping configuration (`PROJECT.scl`, `BUILD` probes, observed
+/// `.bzl` files) looked like, following symlinks.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProjectInput {
+    Missing,
+    File(Vec<u8>),
+    Other,
+}
+
+impl ProjectInput {
+    /// Observes `path` exactly as project scoping does.
+    pub fn read(
+        fs: &dyn zel_vfs::FileSystem,
+        path: &zel_vfs::PathFragment,
+    ) -> Result<Self, String> {
+        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
+            None => Ok(Self::Missing),
+            Some(status) if status.is_file => fs
+                .read_file(path)
+                .map(Self::File)
+                .map_err(|e| e.to_string()),
+            Some(_) => Ok(Self::Other),
+        }
+    }
+
+    /// Stable digest of the observation, for dependency validation.
+    pub fn fingerprint(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Missing => bytes.push(0),
+            Self::File(content) => {
+                bytes.push(1);
+                bytes.extend_from_slice(content);
+            }
+            Self::Other => bytes.push(2),
+        }
+        zel_util::sha256::digest(&bytes).to_vec()
+    }
+}
+
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    (
-        label.canonical_form(),
-        format!(
-            "{}#{}{}",
-            cfg.mnemonic(),
-            cfg.checksum(),
-            cfg.semantics_cache_key()
-        ),
-    )
+    zel_analysis::serialization::analysis_node_key(label, cfg)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
@@ -394,7 +508,12 @@ impl std::fmt::Debug for LoaderExpander {
 }
 
 impl LoaderExpander {
-    fn expand_one(&self, p: &str, rule_class: &str) -> Result<Vec<(Label, Option<Label>)>, String> {
+    fn expand_one(
+        &self,
+        p: &str,
+        rule_class: &str,
+        negative: bool,
+    ) -> Result<Vec<(Label, Label, Option<Label>)>, String> {
         let pr =
             zel_packages::PatternResolver::new(self.loader.clone(), zel_vfs::PathFragment::empty());
         let explicit = !(p.ends_with(":all")
@@ -447,6 +566,11 @@ impl LoaderExpander {
         }
         let mut out = Vec::new();
         for t in outcome.targets {
+            let original = t.label().clone();
+            if negative {
+                out.push((original.clone(), original, None));
+                continue;
+            }
             let mut resolved_rule: Option<RuleInstance> = match &t {
                 Target::Rule(r) => Some(r.clone()),
                 _ => None,
@@ -483,7 +607,7 @@ impl LoaderExpander {
             }
             match resolved_rule {
                 Some(r) if r.rule_class == rule_class => {
-                    if !out.iter().any(|(l, _)| *l == r.label) {
+                    if !out.iter().any(|(l, _, _)| *l == original) {
                         let raw_ty = if rule_class == "toolchain" {
                             match r.attr_or_default("toolchain_type") {
                                 Some(AttrValue::Label(Some(tl))) => Some(tl),
@@ -492,7 +616,7 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((r.label.clone(), raw_ty));
+                        out.push((original, r.label.clone(), raw_ty));
                     }
                 }
                 _ if explicit => {
@@ -517,24 +641,85 @@ impl LoaderExpander {
 
 impl PatternExpander for LoaderExpander {
     fn expand(&self, patterns: &[String], rule_class: &str) -> Result<Vec<Label>, String> {
-        let mut out = Vec::new();
+        if rule_class == "toolchain" && patterns.iter().any(|p| p.starts_with('-')) {
+            let mut labels = Vec::new();
+            for tc in self
+                .expand_toolchain_patterns(patterns)?
+                .into_iter()
+                .flatten()
+            {
+                if !labels.contains(&tc.label) {
+                    labels.push(tc.label);
+                }
+            }
+            return Ok(labels);
+        }
+        let mut out: Vec<(Label, Label)> = Vec::new();
         for p in patterns {
-            for (l, _) in self.expand_one(p, rule_class)? {
-                if !out.contains(&l) {
-                    out.push(l);
+            let (negative, pattern) = if rule_class == "platform" {
+                match p.strip_prefix('-') {
+                    Some(pattern) => (true, pattern),
+                    None => (false, p.as_str()),
+                }
+            } else {
+                (false, p.as_str())
+            };
+            for (original, resolved, _) in self.expand_one(pattern, rule_class, negative)? {
+                if negative {
+                    out.retain(|(existing, _)| existing != &original);
+                } else if !out.iter().any(|(existing, _)| existing == &original) {
+                    out.push((original, resolved));
                 }
             }
         }
-        Ok(out)
+        let mut resolved = Vec::new();
+        for (_, label) in out {
+            if !resolved.contains(&label) {
+                resolved.push(label);
+            }
+        }
+        Ok(resolved)
     }
 
     fn expand_toolchain_pattern(&self, pattern: &str) -> Result<Vec<RegisteredToolchain>, String> {
         Ok(self
-            .expand_one(pattern, "toolchain")?
+            .expand_one(pattern, "toolchain", false)?
             .into_iter()
-            .map(|(label, raw_toolchain_type)| RegisteredToolchain {
+            .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
                 label,
                 raw_toolchain_type,
+            })
+            .collect())
+    }
+
+    fn expand_toolchain_patterns(
+        &self,
+        patterns: &[String],
+    ) -> Result<Vec<Vec<RegisteredToolchain>>, String> {
+        let mut groups: Vec<Vec<(Label, Label, Option<Label>)>> = Vec::new();
+        for pattern in patterns {
+            if let Some(exclusion) = pattern.strip_prefix('-') {
+                let excluded = self.expand_one(exclusion, "toolchain", true)?;
+                for group in &mut groups {
+                    group.retain(|(original, _, _)| {
+                        !excluded.iter().any(|(other, _, _)| other == original)
+                    });
+                }
+                groups.push(Vec::new());
+            } else {
+                groups.push(self.expand_one(pattern, "toolchain", false)?);
+            }
+        }
+        Ok(groups
+            .into_iter()
+            .map(|group| {
+                group
+                    .into_iter()
+                    .map(|(_, label, raw_toolchain_type)| RegisteredToolchain {
+                        label,
+                        raw_toolchain_type,
+                    })
+                    .collect()
             })
             .collect())
     }
@@ -552,9 +737,13 @@ impl TargetResolver {
             }));
         }
         Arc::new_cyclic(|me| Self {
+            analysis_cache: Mutex::new(None),
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
+            project_inputs: Mutex::new(HashMap::new()),
+            project_directories: Mutex::new(HashMap::new()),
+            package_pieces: Mutex::new(HashMap::new()),
             cache: Mutex::new(HashMap::new()),
             stack: Mutex::new(Vec::new()),
             stack_cfg: Mutex::new(Vec::new()),
@@ -568,6 +757,7 @@ impl TargetResolver {
             has_cli_aspects: std::sync::atomic::AtomicBool::new(false),
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
+            constraint_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             me: me.clone(),
@@ -610,22 +800,74 @@ impl TargetResolver {
         Ok(pkg)
     }
 
+    fn package_for_target(&self, label: &Label) -> Result<Arc<Package>, String> {
+        if let Some(package) = self
+            .packages
+            .lock()
+            .unwrap()
+            .get(label.package_identifier())
+        {
+            return Ok(package.clone());
+        }
+        let piece_key = (label.package_identifier().clone(), label.name().to_string());
+        if let Some(package) = self.package_pieces.lock().unwrap().get(&piece_key) {
+            return Ok(package.clone());
+        }
+        let package = self
+            .loader
+            .load_package_for_target(label.package_identifier(), label.name())
+            .map_err(|error| {
+                let mut lines: Vec<String> = error
+                    .events
+                    .iter()
+                    .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                    .map(|event| event.render())
+                    .collect();
+                lines.push(error.message.clone());
+                lines.join("\n")
+            })?;
+        if package.contains_errors {
+            let messages: Vec<String> = package
+                .events
+                .iter()
+                .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
+                .map(|event| event.render())
+                .collect();
+            return Err(format!(
+                "error loading package '{}': {}",
+                label.package_identifier().package_fragment(),
+                messages.join("\n")
+            ));
+        }
+        let package = Arc::new(package);
+        self.package_pieces
+            .lock()
+            .unwrap()
+            .insert(piece_key, package.clone());
+        Ok(package)
+    }
+
     fn me(&self) -> Arc<TargetResolver> {
         self.me.upgrade().expect("resolver alive")
     }
 
-    fn apply_platform_flags(&self, cfg: &BuildConfigurationKey) -> Option<BuildConfigurationKey> {
-        let plat_raw = cfg.platforms.first()?;
-        let plat_lbl = Label::parse_canonical(plat_raw).ok()?;
-        let core_cfg = BuildConfigurationKey::target(&cfg.cpu, "fastbuild").to_core_only();
-        let plat_ct = self.analyze(&plat_lbl, &core_cfg).ok()?;
-        let zel_starlark::Value::ProviderInstance { fields, .. } =
-            plat_ct.providers.get("PlatformInfo")?
-        else {
-            return None;
+    fn apply_platform_flags(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<Option<BuildConfigurationKey>, String> {
+        let Some(plat_raw) = cfg.platforms.first() else {
+            return Ok(None);
         };
-        let zel_starlark::Value::List(fl) = fields.get("flags")? else {
-            return None;
+        let resolver: Arc<dyn DepResolver> = self.me();
+        let plat_ct = crate::toolchain::target_platform(cfg, &resolver, &self.config)?
+            .ok_or_else(|| format!("No platform found for {plat_raw}"))?;
+        let Some(zel_starlark::Value::ProviderInstance { fields, .. }) =
+            plat_ct.providers.get("PlatformInfo")
+        else {
+            return Err(format!("Target {plat_raw} does not provide PlatformInfo"));
+        };
+        let Some(zel_starlark::Value::List(fl)) = fields.get("flags") else {
+            return Ok(None);
         };
         let flag_strs: Vec<String> = fl
             .lock()
@@ -635,7 +877,7 @@ impl TargetResolver {
             .filter_map(|v| v.as_str().map(str::to_string))
             .collect();
         if flag_strs.is_empty() {
-            return None;
+            return Ok(None);
         }
         let pkg = plat_ct.actual_target_label().package_identifier().clone();
         let mapping = self
@@ -645,78 +887,404 @@ impl TargetResolver {
             .resolver
             .mapping(pkg.repository());
         let mut out = cfg.clone();
-        let mut changed = false;
-        for raw_flag in flag_strs {
-            let trimmed = raw_flag.strip_prefix("--").unwrap_or(&raw_flag);
-            let (fk, fv) = match trimmed.split_once('=') {
-                Some((k, v)) => (k, v.to_string()),
-                None => {
-                    if let Some(rest) = trimmed.strip_prefix("no") {
-                        (rest, "false".to_string())
-                    } else {
-                        (trimmed, "true".to_string())
-                    }
-                }
-            };
-            if fk.starts_with("//") || fk.starts_with('@') || fk.starts_with(':') {
-                if let Ok(flbl) = Label::parse_with_package_context(fk, &pkg, &mapping) {
-                    let cf = flbl.canonical_form();
-                    out.flag_values.entry(cf).or_insert_with(|| {
-                        changed = true;
-                        fv
-                    });
-                }
-            } else if fk == "define" {
-                if let Some((dk, dv)) = fv.split_once('=') {
-                    out.user_defines.entry(dk.to_string()).or_insert_with(|| {
-                        changed = true;
-                        dv.to_string()
-                    });
-                }
-            } else if fk == "compilation_mode" || fk == "c" {
-                if !out.native.contains_key("compilation_mode") {
-                    out.compilation_mode = fv;
-                    changed = true;
-                }
-            } else if fk == "cpu" {
-                if !out.native.contains_key("cpu") {
-                    out.cpu = fv;
-                    changed = true;
-                }
-            } else if !cfg.native.contains_key(fk) && !cfg.options.contains_key(fk) {
-                let repeatable_list =
-                    zel_analysis::build_options::find_option(fk).and_then(|(_, opt)| {
-                        if opt.multiple && zel_analysis::build_options::is_list_option(opt) {
-                            Some(zel_analysis::build_options::splits_commas_in_options_map(
-                                fk, opt,
-                            ))
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(splits_commas) = repeatable_list {
-                    let sep = if splits_commas { "," } else { "\x1f" };
-                    match out.options.get_mut(fk) {
-                        Some(existing) => {
-                            existing.push_str(sep);
-                            existing.push_str(&fv);
-                        }
-                        None => {
-                            out.options.insert(fk.to_string(), fv);
-                        }
-                    }
-                    changed = true;
-                } else {
-                    out.options.insert(fk.to_string(), fv);
-                    changed = true;
-                }
+        let canonical = |raw: &str| {
+            Label::parse_with_package_context(raw, &pkg, &mapping)
+                .map(|l| l.canonical_form())
+                .map_err(|e| e.to_string())
+        };
+        let flags = crate::platform_mapping::MappingFlags::parse(
+            &flag_strs,
+            &self.loader,
+            pkg.package_fragment(),
+            &canonical,
+        )?;
+        flags.apply(&mut out)?;
+        Ok(Some(out))
+    }
+
+    fn project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        ProjectInput::read(self.loader.config().lookup.fs.as_ref(), path)
+    }
+
+    fn record_project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
+        let input = self.project_input(path)?;
+        self.project_inputs
+            .lock()
+            .unwrap()
+            .insert(path.clone(), input.clone());
+        Ok(input)
+    }
+
+    /// What was read while scoping configuration, as observed during analysis.
+    pub fn project_input_states(&self) -> Vec<(zel_vfs::PathFragment, ProjectInput)> {
+        let mut states: Vec<_> = self
+            .project_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, input)| (path.clone(), input.clone()))
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
+    }
+
+    pub fn project_inputs_changed(&self) -> Result<bool, String> {
+        for (path, previous) in self.project_inputs.lock().unwrap().iter() {
+            if self.project_input(path)? != *previous {
+                return Ok(true);
             }
         }
-        if changed {
-            Some(out)
-        } else {
-            None
+        Ok(false)
+    }
+
+    fn project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let mut cached = self.project_directories.lock().unwrap();
+        if let Some(directories) = cached.get(flag) {
+            return Ok(directories.clone());
         }
+        let directories = self.load_project_directories(flag)?;
+        cached.insert(flag.clone(), directories.clone());
+        Ok(directories)
+    }
+
+    fn load_project_directories(&self, flag: &Label) -> Result<Option<Vec<String>>, String> {
+        let package = flag.package_identifier();
+        let root = self
+            .loader
+            .config()
+            .lookup
+            .resolver
+            .repo_root(package.repository())
+            .ok_or_else(|| format!("Cannot find repository for {}", flag.canonical_form()))?;
+        let mut dir = Some(package.package_fragment().clone());
+        let mut project = None;
+        while let Some(path) = dir {
+            let package_dir = root.get_relative(&path);
+            let has_build = ["BUILD.bazel", "BUILD"]
+                .iter()
+                .try_fold(false, |found, name| {
+                    let is_file = matches!(
+                        self.record_project_input(&package_dir.get_relative_str(name))?,
+                        ProjectInput::File(_)
+                    );
+                    Ok::<_, String>(found || is_file)
+                })?;
+            let file = package_dir.get_relative_str("PROJECT.scl");
+            let project_file = self.record_project_input(&file)?;
+            if has_build && project_file == ProjectInput::Other {
+                return Err(format!("{file} is not a file"));
+            }
+            if has_build && matches!(project_file, ProjectInput::File(_)) {
+                let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                    .map_err(|e| e.to_string())?;
+                project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
+                break;
+            }
+            dir = path.parent_directory();
+        }
+        let Some(mut label) = project else {
+            return Ok(None);
+        };
+        let mut seen = std::collections::BTreeSet::new();
+        loop {
+            if !seen.insert(label.clone()) {
+                return Err(format!(
+                    "PROJECT.scl alias cycle at {}",
+                    label.canonical_form()
+                ));
+            }
+            let root = self
+                .loader
+                .config()
+                .lookup
+                .resolver
+                .repo_root(label.repository())
+                .ok_or_else(|| format!("Cannot find repository for {}", label.canonical_form()))?;
+            let path = root
+                .get_relative(label.package_identifier().package_fragment())
+                .get_relative_str(label.name());
+            self.record_project_input(&path)?;
+            let project = self.loader.load_bzl_export(&label, "project")?;
+            for path in self.loader.bzl_observed_files(&label)? {
+                self.record_project_input(&path)?;
+            }
+            let entries = match project {
+                zel_starlark::Value::Dict(project) => project.lock().unwrap().items(),
+                zel_starlark::Value::Struct(project) => {
+                    let Some(zel_starlark::Value::List(units)) =
+                        project.fields.get("buildable_units")
+                    else {
+                        return Err(format!(
+                            "{}: buildable_units must be a list",
+                            label.canonical_form()
+                        ));
+                    };
+                    let mut names = std::collections::BTreeSet::new();
+                    for unit in &units.lock().unwrap().elements {
+                        let zel_starlark::Value::Struct(unit) = unit else {
+                            return Err(format!(
+                                "{}: buildable_units entries must be structured objects",
+                                label.canonical_form()
+                            ));
+                        };
+                        let Some(name) = unit.fields.get("name").and_then(|v| v.as_str()) else {
+                            return Err(format!(
+                                "{}: buildable_unit names must be strings",
+                                label.canonical_form()
+                            ));
+                        };
+                        if !names.insert(name.to_string()) {
+                            return Err(format!(
+                                "{}: duplicate buildable_unit name '{name}'",
+                                label.canonical_form()
+                            ));
+                        }
+                        if unit
+                            .fields
+                            .get("description")
+                            .is_some_and(|v| v.as_str().is_none())
+                            || unit
+                                .fields
+                                .get("is_default")
+                                .is_some_and(|v| !matches!(v, zel_starlark::Value::Bool(_)))
+                        {
+                            return Err(format!(
+                                "{}: invalid buildable_unit metadata",
+                                label.canonical_form()
+                            ));
+                        }
+                        for key in ["target_patterns", "flags"] {
+                            if let Some(value) = unit.fields.get(key) {
+                                let zel_starlark::Value::List(items) = value else {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                };
+                                if items
+                                    .lock()
+                                    .unwrap()
+                                    .elements
+                                    .iter()
+                                    .any(|v| v.as_str().is_none())
+                                {
+                                    return Err(format!(
+                                        "{}: buildable_unit {key} must be a list of strings",
+                                        label.canonical_form()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    project
+                        .fields
+                        .get("project_directories")
+                        .map(|value| {
+                            vec![(
+                                zel_starlark::Value::String("active_directories".to_string()),
+                                value.clone(),
+                            )]
+                        })
+                        .unwrap_or_default()
+                }
+                _ => {
+                    return Err(format!(
+                        "{}: project must be a dictionary or structured object",
+                        label.canonical_form()
+                    ));
+                }
+            };
+            let find = |name: &str| {
+                entries
+                    .iter()
+                    .find(|(k, _)| k.as_str() == Some(name))
+                    .map(|(_, v)| v)
+            };
+            if entries.iter().any(|(key, _)| key.as_str().is_none()) {
+                return Err(format!(
+                    "{}: project keys must be strings",
+                    label.canonical_form()
+                ));
+            }
+            if let Some(actual) = find("actual") {
+                if entries.len() != 1 {
+                    return Err(format!(
+                        "{}: project alias cannot contain other keys",
+                        label.canonical_form()
+                    ));
+                }
+                let raw = actual.as_str().ok_or_else(|| {
+                    format!(
+                        "{}: project actual must be a string",
+                        label.canonical_form()
+                    )
+                })?;
+                let mapping = self
+                    .loader
+                    .config()
+                    .lookup
+                    .resolver
+                    .mapping(label.repository());
+                label =
+                    Label::parse_with_package_context(raw, label.package_identifier(), &mapping)
+                        .map_err(|e| e.to_string())?;
+                continue;
+            }
+            let Some(directories) = find("active_directories") else {
+                return Ok(None);
+            };
+            if matches!(directories, zel_starlark::Value::None) {
+                return Ok(None);
+            }
+            if let zel_starlark::Value::List(directories) = directories {
+                let mut result = Vec::new();
+                for value in &directories.lock().unwrap().elements {
+                    result.push(
+                        value
+                            .as_str()
+                            .ok_or_else(|| {
+                                format!(
+                                    "{}: active_directories must contain strings",
+                                    label.canonical_form()
+                                )
+                            })?
+                            .to_string(),
+                    );
+                }
+                return Ok((!result.is_empty()).then_some(result));
+            }
+            let zel_starlark::Value::Dict(directories) = directories else {
+                return Err(format!(
+                    "{}: active_directories must be a dictionary",
+                    label.canonical_form()
+                ));
+            };
+            let entries = directories.lock().unwrap().items();
+            if entries.is_empty() {
+                return Ok(None);
+            }
+            for (name, value) in &entries {
+                if name.as_str().is_none() {
+                    return Err(format!(
+                        "{}: active_directories keys must be strings",
+                        label.canonical_form()
+                    ));
+                }
+                let zel_starlark::Value::List(dirs) = value else {
+                    return Err(format!(
+                        "{}: active_directories must contain lists of strings",
+                        label.canonical_form()
+                    ));
+                };
+                if dirs
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .any(|item| item.as_str().is_none())
+                {
+                    return Err(format!(
+                        "{}: active_directories must contain strings",
+                        label.canonical_form()
+                    ));
+                }
+            }
+            let Some((_, default)) = entries.iter().find(|(k, _)| k.as_str() == Some("default"))
+            else {
+                return Err(format!(
+                    "{}: active_directories must contain 'default'",
+                    label.canonical_form()
+                ));
+            };
+            let zel_starlark::Value::List(directories) = default else {
+                return Err(format!(
+                    "{}: active_directories must contain lists of strings",
+                    label.canonical_form()
+                ));
+            };
+            let mut result = Vec::new();
+            for value in &directories.lock().unwrap().elements {
+                result.push(
+                    value
+                        .as_str()
+                        .ok_or_else(|| {
+                            format!(
+                                "{}: active_directories must contain strings",
+                                label.canonical_form()
+                            )
+                        })?
+                        .to_string(),
+                );
+            }
+            return Ok((!result.is_empty()).then_some(result));
+        }
+    }
+
+    fn scoped_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let mut out = cfg.clone();
+        let flags: std::collections::BTreeSet<String> = cfg
+            .flag_values
+            .keys()
+            .chain(cfg.flag_transition_baseline.keys())
+            .cloned()
+            .collect();
+        for key in flags {
+            let flag = Label::parse_canonical(&key).map_err(|e| e.to_string())?;
+            let pkg = self.package(flag.package_identifier())?;
+            let Some(Target::Rule(rule)) = pkg.targets.get(flag.name()) else {
+                return Err(format!("No build setting found for {key}"));
+            };
+            let scope = match rule.extra.attr_values.get("scope") {
+                Some(AttrValue::Str(scope)) => match scope.to_ascii_uppercase().as_str() {
+                    "UNIVERSAL" => "UNIVERSAL",
+                    "TARGET" => "TARGET",
+                    "PROJECT" => "PROJECT",
+                    _ => return Err(format!("{key}: invalid scope '{scope}'")),
+                },
+                _ => continue,
+            };
+            if scope == "PROJECT" {
+                let in_scope = self.project_directories(&flag)?.is_some_and(|dirs| {
+                    let target = label.canonical_form();
+                    dirs.iter().any(|path| target.starts_with(path))
+                });
+                if !in_scope {
+                    if let Some(baseline) = cfg.flag_transition_baseline.get(&key) {
+                        match baseline {
+                            Some((value, ty, items)) => {
+                                out.flag_values.insert(key.clone(), value.clone());
+                                out.flag_types.insert(key.clone(), ty.clone());
+                                if let Some(items) = items {
+                                    out.flag_list_values.insert(key.clone(), items.clone());
+                                } else {
+                                    out.flag_list_values.remove(&key);
+                                }
+                            }
+                            None => {
+                                out.flag_values.remove(&key);
+                                out.flag_list_values.remove(&key);
+                                out.flag_types.remove(&key);
+                            }
+                        }
+                        out.transition_changes.remove(&key);
+                        out.flag_transition_baseline.remove(&key);
+                    }
+                }
+            }
+            if out.flag_values.contains_key(&key) {
+                out.flag_scopes.insert(key, scope.to_string());
+            } else {
+                out.flag_scopes.remove(&key);
+            }
+        }
+        Ok(out)
     }
 
     /// Analyses `label` in `cfg` (memoized).
@@ -754,26 +1322,36 @@ impl TargetResolver {
             _ => false,
         });
         let mut adj_cfg;
-        let plat_adj;
+        let mapped_cfg;
         let cfg = if is_noconfig {
             adj_cfg = cfg.to_core_only();
             &adj_cfg
         } else {
-            let cfg = if !cfg.core_only && !cfg.platforms.is_empty() {
-                if let Some(c) = self.apply_platform_flags(cfg) {
-                    plat_adj = c;
-                    &plat_adj
-                } else {
-                    cfg
-                }
+            mapped_cfg = if cfg.platform_mapping_applied {
+                cfg.clone()
             } else {
-                cfg
+                self.map_platform_configuration(cfg)?
             };
+            let cfg = &mapped_cfg;
+            let scoped = self.scoped_configuration(label, cfg)?;
+            adj_cfg = scoped;
+            let cfg = &adj_cfg;
             if !cfg.is_exec && !cfg.core_only {
                 let keep =
                     loaded_target
                         .map(|t| match t {
                             Target::Rule(r) => r.is_test_rule()
+                                || matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting")
+                                || (r.rule_class == "config_setting"
+                                    && matches!(r.attr_or_default("values"), Some(AttrValue::StrDict(ref values))
+                                        if values.keys().any(|name| {
+                                            zel_analysis::build_options::find_option(name.trim_start_matches("--"))
+                                                .is_some_and(|(fragment, _)| fragment == zel_analysis::build_options::TEST_OPTIONS)
+                                        })))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::StrList(ref values))
+                                    if values.iter().any(|v| v == "//command_line_option/fragment:test"))
+                                || matches!(r.attr_or_default("transitive_configs"), Some(AttrValue::LabelList(ref values))
+                                    if values.iter().any(|v| v.canonical_form() == "//command_line_option/fragment:test"))
                                 || (r.testonly
                                     && cfg.bool_option(
                                         "experimental_retain_test_configuration_across_testonly",
@@ -782,13 +1360,12 @@ impl TargetResolver {
                             _ => false,
                         })
                         .unwrap_or(false);
-                if keep != cfg.keep_test {
-                    adj_cfg = cfg.clone();
-                    adj_cfg.keep_test = keep;
-                    &adj_cfg
-                } else {
-                    cfg
-                }
+                let already_trimmed = cfg.test_options_trimmed;
+                let trimmed =
+                    already_trimmed || (!keep && cfg.bool_option("trim_test_configuration", true));
+                adj_cfg.keep_test = keep && !already_trimmed;
+                adj_cfg.test_options_trimmed = trimmed;
+                &adj_cfg
             } else {
                 cfg
             }
@@ -811,6 +1388,9 @@ impl TargetResolver {
         }
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
             return Ok(c.clone());
+        }
+        if let Some(restored) = self.try_restore(&k) {
+            return Ok(restored);
         }
         {
             let mut st = self.stack.lock().unwrap();
@@ -1012,6 +1592,7 @@ impl TargetResolver {
     pub fn prepare_for_reuse(&self) {
         self.stack.lock().unwrap().clear();
         self.stack_cfg.lock().unwrap().clear();
+        self.package_pieces.lock().unwrap().clear();
         self.aspect_owners.lock().unwrap().clear();
         self.reported_cycles.lock().unwrap().clear();
         self.warnings.lock().unwrap().clear();
@@ -1063,6 +1644,7 @@ impl TargetResolver {
         <TargetResolver as DepResolver>::push_aspect_owner(self, &ct.label, &ct.configuration);
         let _root_owner_guard = RootAspectOwnerGuard(self);
         let mut inputs = zel_analysis::starlark_rule::AnalysisInputs::new(me);
+        inputs.nested_set_depth_limit = self.loader.config().semantics.nested_set_depth_limit;
         inputs.workspace_name = self.config.workspace_name().to_string();
         inputs.target_cpu = Some(crate::toolchain::target_cpu(
             cfg,
@@ -1220,6 +1802,7 @@ impl TargetResolver {
         let mut cache = self.cache.lock().unwrap();
         let mut order = self.order.lock().unwrap();
         let mut edges = self.edges.lock().unwrap();
+        let mut constraint_edges = self.constraint_edges.lock().unwrap();
         let mut all_deps = self.all_deps.lock().unwrap();
         let mut pkg_sets = self.pkg_sets.lock().unwrap();
         for (k, ct) in other.cache.lock().unwrap().iter() {
@@ -1230,6 +1813,9 @@ impl TargetResolver {
                 order.push(ct.clone());
                 if let Some(e) = other.edges.lock().unwrap().get(k) {
                     edges.insert(k.clone(), e.clone());
+                }
+                if let Some(e) = other.constraint_edges.lock().unwrap().get(k) {
+                    constraint_edges.insert(k.clone(), e.clone());
                 }
                 let actual_k = key(&ct.label, &ct.configuration);
                 let other_all_deps = other.all_deps.lock().unwrap();
@@ -1266,6 +1852,10 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.constraint_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
         self.all_deps
             .lock()
             .unwrap()
@@ -1293,6 +1883,10 @@ impl TargetResolver {
                 || ct.configuration.core_only
         });
         self.edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
+        self.constraint_edges
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
@@ -1361,7 +1955,7 @@ impl TargetResolver {
         label: &Label,
         cfg: &BuildConfigurationKey,
     ) -> Result<ConfiguredTarget, String> {
-        let pkg = match self.package(label.package_identifier()) {
+        let pkg = match self.package_for_target(label) {
             Ok(p) => p,
             Err(e) => {
                 // `NoSuchPackageException` for a dependency: reported plain and once more at the
@@ -1416,6 +2010,12 @@ impl TargetResolver {
                 }
             }
         };
+        if let Some(macro_name) = pkg.macro_namespace_violating_targets.get(label.name()) {
+            return Err(format!(
+                "Target {} declared in symbolic macro '{}' violates macro naming rules and cannot be built. Name must be the same as the macro's name, or the macro's name followed by '_' (recommended), '-', or '.', and a non-empty string.",
+                label.canonical_form(), macro_name
+            ));
+        }
         let mut ct = analyze_target_with(
             &target,
             cfg,
@@ -1510,6 +2110,15 @@ impl TargetResolver {
             Target::OutputFile { .. } => ct.visibility.clone(),
             _ => Vec::new(),
         };
+        match &target {
+            Target::Rule(rule) => {
+                ct.created_in_symbolic_macro = rule.extra.macro_instance.is_some();
+            }
+            Target::InputFile { .. } => {
+                ct.created_in_symbolic_macro = pkg.macro_created_sources.contains(label.name());
+            }
+            _ => {}
+        }
         if std::env::var_os("ZEL_PHASE_TRACE").is_some() {
             eprintln!(
                 "ANALYZE_UNCACHED exit {} ({})",
@@ -1673,120 +2282,232 @@ impl TargetResolver {
     }
 
     fn is_visible(&self, spec: &Label, from: &PackageIdentifier) -> Result<bool, String> {
-        let mut visited = std::collections::HashSet::new();
-        self.is_visible_rec(spec, from, &mut visited)
+        self.is_visible_rec(spec, from)
     }
 
-    fn is_visible_rec(
-        &self,
-        spec: &Label,
-        from: &PackageIdentifier,
-        visited: &mut std::collections::HashSet<Label>,
-    ) -> Result<bool, String> {
+    fn is_visible_rec(&self, spec: &Label, from: &PackageIdentifier) -> Result<bool, String> {
         let name = spec.name();
-        let spkg = spec.package_identifier();
-        Ok(match name {
-            "public" if spec.package_name() == "visibility" => true,
-            "private" if spec.package_name() == "visibility" => false,
-            "__pkg__" => spkg == from,
-            "__subpackages__" => {
-                spkg.repository() == from.repository()
-                    && (spkg.package_fragment().path_string().is_empty()
-                        || from.package_fragment().path_string()
-                            == spkg.package_fragment().path_string()
-                        || from
-                            .package_fragment()
-                            .path_string()
-                            .starts_with(&format!("{}/", spkg.package_fragment().path_string())))
+        if spec.repository().is_main() && spec.package_name() == "visibility" {
+            match name {
+                "public" => return Ok(true),
+                "private" => return Ok(false),
+                _ => {}
             }
-            _ => {
-                if !visited.insert(spec.clone()) {
-                    return Ok(false);
-                }
-                // A package_group.
-                let pkg = self.package(spkg)?;
-                let mapping = self
-                    .loader
-                    .config()
-                    .lookup
-                    .resolver
-                    .mapping(spkg.repository());
-                match pkg.targets.get(name) {
-                    Some(Target::PackageGroup { packages, .. }) => {
-                        let mut ok = false;
-                        for p in packages {
-                            let (neg, p) = match p.strip_prefix('-') {
-                                Some(r) => (true, r),
-                                None => (false, p.as_str()),
-                            };
-                            let m = package_spec_matches(p, from, spkg.repository(), &mapping);
-                            if m {
-                                ok = !neg;
-                            }
-                        }
-                        if !ok {
-                            if let Some(incs) = pkg.group_includes.get(name) {
-                                for i in incs {
-                                    if self.is_visible_rec(i, from, visited)? {
-                                        ok = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                        ok
-                    }
-                    _ => false,
-                }
-            }
+        }
+        if name == "__pkg__" || name == "__subpackages__" {
+            let package = spec.package_identifier();
+            return Ok(if name == "__pkg__" {
+                package == from
+            } else {
+                zel_packages::pkg_spec::PackageSpec::AllBeneath(package.clone())
+                    .matches_positive(from)
+            });
+        }
+        Ok(self.package_group_contents(spec)?.contains(from))
+    }
+
+    fn package_group_contents(
+        &self,
+        group: &Label,
+    ) -> Result<zel_packages::pkg_spec::PackageGroupContents, String> {
+        zel_packages::pkg_spec::resolve_package_group(group, &mut |label: &Label| {
+            let package = self.package(label.package_identifier())?;
+            let Some(Target::PackageGroup { packages, .. }) = package.targets.get(label.name())
+            else {
+                return Err(format!(
+                    "Label '{}' does not refer to a package group",
+                    label.canonical_form()
+                ));
+            };
+            let mapping = self
+                .loader
+                .config()
+                .lookup
+                .resolver
+                .mapping(label.repository());
+            let specs = packages
+                .iter()
+                .map(|raw| {
+                    zel_packages::pkg_spec::PackageSpec::parse(&mapping, label.repository(), raw)
+                        .map_err(|e| format!("package group '{}': {e}", label.canonical_form()))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let includes = package
+                .group_includes
+                .get(label.name())
+                .cloned()
+                .unwrap_or_default();
+            Ok((specs, includes))
         })
     }
 }
 
-/// Whether `from` matches a package_group `packages` entry; unqualified specs name packages of
-/// the package_group's own repository (`group_repo`), and `@repo//...` uses `mapping`.
-fn package_spec_matches(
-    spec: &str,
-    from: &PackageIdentifier,
-    group_repo: &zel_cmdline::RepositoryName,
-    mapping: &zel_cmdline::RepositoryMapping,
-) -> bool {
-    let (repo_part, canonical, rest) = match spec.strip_prefix('@') {
-        Some(r) => {
-            let is_canon = r.starts_with('@');
-            let r = r.trim_start_matches('@');
-            match r.split_once("//") {
-                Some((repo, rest)) => (Some(repo), is_canon, rest),
-                None => (None, false, spec),
+fn merge_execution_properties(
+    platform: &BTreeMap<String, String>,
+    target: &BTreeMap<String, String>,
+    group: Option<&str>,
+) -> BTreeMap<String, String> {
+    let mut result = BTreeMap::new();
+    for (properties, scope) in [
+        (platform, None),
+        (platform, group),
+        (target, None),
+        (target, group),
+    ] {
+        for (key, value) in properties {
+            let (entry_group, name) = match key.split_once('.') {
+                Some((prefix, name)) => (Some(prefix), name),
+                None => (None, key.as_str()),
+            };
+            if entry_group == scope {
+                if value.is_empty() {
+                    result.remove(name);
+                } else {
+                    result.insert(name.to_string(), value.clone());
+                }
             }
         }
-        None => (None, false, spec.strip_prefix("//").unwrap_or(spec)),
-    };
-    if let Some(r) = repo_part {
-        let resolved = if canonical {
-            zel_cmdline::RepositoryName::create_unvalidated(r)
-        } else {
-            mapping.get(r)
-        };
-        if *from.repository() != resolved {
-            return false;
+    }
+    result
+}
+
+pub(crate) fn validate_execution_property_groups(
+    rule: &RuleInstance,
+    cfg: &BuildConfigurationKey,
+    resolver: &dyn DepResolver,
+    groups: impl IntoIterator<Item = String>,
+) -> Result<(), String> {
+    let groups: std::collections::BTreeSet<String> = groups.into_iter().collect();
+    if let Some(value) = rule.attr_or_default("exec_properties") {
+        if let AttrValue::StrDict(properties) =
+            zel_analysis::select::resolve_select(&value, "exec_properties", rule, cfg, resolver)?
+        {
+            for (key, _) in properties {
+                if let Some((group, _)) = key.split_once('.') {
+                    if !groups.contains(group) {
+                        return Err(format!(
+                            "in exec_properties attribute of {}: unknown execution group '{group}'",
+                            rule.label.canonical_form()
+                        ));
+                    }
+                }
+            }
         }
-    } else if from.repository() != group_repo {
-        return false;
     }
-    let pkg = from.package_fragment().path_string();
-    if rest == "..." {
-        return true;
-    }
-    if let Some(prefix) = rest.strip_suffix("/...") {
-        return pkg == prefix || pkg.starts_with(&format!("{prefix}/"));
-    }
-    pkg == rest
+    Ok(())
 }
 
 impl DepResolver for TargetResolver {
+    fn map_platform_configuration(
+        &self,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        if cfg.core_only {
+            return Ok(cfg.clone());
+        }
+        let initial = if cfg.platforms.is_empty() {
+            self.config.platform_mapping.map(cfg)?
+        } else {
+            cfg.clone()
+        };
+        let mut out = match self.apply_platform_flags(&initial)? {
+            Some(with_flags) => with_flags,
+            None => self.config.platform_mapping.map(&initial)?,
+        };
+        out.platform_mapping_applied = true;
+        Ok(out)
+    }
+
+    fn scope_configuration(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        self.scoped_configuration(label, cfg)
+    }
+
+    fn execution_properties(
+        &self,
+        rule: &RuleInstance,
+        cfg: &BuildConfigurationKey,
+        platform: Option<&str>,
+        group: Option<&str>,
+    ) -> Result<BTreeMap<String, String>, String> {
+        let resolver: Arc<dyn DepResolver> = self.me();
+        let platform = platform
+            .map(str::to_string)
+            .unwrap_or_else(|| self.config.default_exec_platform());
+        let default_host = format!(
+            "@@{}//host:host",
+            self.config.platforms_repo.trim_start_matches('@')
+        );
+        let ct = if platform == default_host {
+            crate::toolchain::configured_host_platform(cfg, &resolver, &self.config)?
+        } else {
+            let label = Label::parse_canonical(&platform).map_err(|e| e.to_string())?;
+            resolver.configured_target(&label, &cfg.to_core_only())?
+        };
+        let mut platform_properties = BTreeMap::new();
+        let Some(zel_starlark::Value::ProviderInstance { fields, .. }) =
+            ct.providers.get("PlatformInfo")
+        else {
+            return Err(format!("{platform} does not provide PlatformInfo"));
+        };
+        if let Some(zel_starlark::Value::Dict(properties)) = fields.get("exec_properties") {
+            for (key, value) in properties.lock().unwrap().items() {
+                if let (zel_starlark::Value::String(key), zel_starlark::Value::String(value)) =
+                    (key, value)
+                {
+                    platform_properties.insert(key, value);
+                }
+            }
+        }
+        let target_properties = match rule.attr_or_default("exec_properties") {
+            Some(value) => match zel_analysis::select::resolve_select(
+                &value,
+                "exec_properties",
+                rule,
+                cfg,
+                self,
+            )? {
+                AttrValue::StrDict(properties) => properties.into_iter().collect(),
+                _ => BTreeMap::new(),
+            },
+            None => BTreeMap::new(),
+        };
+        Ok(merge_execution_properties(
+            &platform_properties,
+            &target_properties,
+            group,
+        ))
+    }
+
     fn package_loader(&self) -> Option<Arc<PackageLoader>> {
         Some(self.loader.clone())
+    }
+
+    fn constraint_dependency_targets(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Vec<(String, Arc<ConfiguredTarget>)> {
+        let dependencies = self
+            .constraint_edges
+            .lock()
+            .unwrap()
+            .get(&key(label, cfg))
+            .cloned()
+            .unwrap_or_default();
+        let cache = self.cache.lock().unwrap();
+        dependencies
+            .iter()
+            .filter_map(|(attr, dep_label, dep_cfg)| {
+                cache
+                    .get(&key(dep_label, dep_cfg))
+                    .cloned()
+                    .map(|dependency| (attr.clone(), dependency))
+            })
+            .collect()
     }
 
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
@@ -1801,13 +2522,41 @@ impl DepResolver for TargetResolver {
             .collect()
     }
 
-    fn loaded_package_repos(&self) -> Vec<String> {
+    fn loaded_package_repos(&self, label: &Label, cfg: &BuildConfigurationKey) -> Vec<String> {
+        // Must be a pure function of the configured target: the global set of loaded
+        // packages/.bzl files grows during a build, which made the same target's
+        // `.repo_mapping` content differ between analyses ("conflicting actions").
         let mut repos = std::collections::BTreeSet::new();
-        for pkg in self.packages.lock().unwrap().keys() {
-            repos.insert(pkg.repository().name().to_string());
-        }
-        for r in self.loader.loaded_bzl_repos() {
-            repos.insert(r);
+        repos.insert(label.repository().name().to_string());
+        // Do not go through `transitive_packages(label, cfg)` itself: the target is mid-analysis,
+        // so its own entry in `pkg_sets` must not be cached from a partial edge list. Its direct
+        // dependencies are fully analysed.
+        // While `label` is being analyzed, its direct dependencies are recorded under its lookup
+        // key at the top of the analysis stack. Incoming rule-level transitions change the
+        // configuration after that key was recorded, so `cfg` may not match it; an entry under
+        // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
+        let top = self.stack.lock().unwrap().last().cloned();
+        let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
+        // Only a transitioned configuration (differing from the one the stack entry was pushed
+        // with) needs the stack lookup; otherwise `cfg` is the recorded key.
+        let transitioned = top_cfg
+            .as_ref()
+            .is_some_and(|c| key(label, c) != key(label, cfg));
+        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
+            Some(top) => self
+                .edges
+                .lock()
+                .unwrap()
+                .get(&top)
+                .cloned()
+                .unwrap_or_default(),
+            None => self.direct_deps(label, cfg),
+        };
+        deps.retain(|(l, _)| !self.is_platform_like(l, 0));
+        for (l, c) in deps {
+            for m in self.transitive_packages(&l, &c).to_vec() {
+                repos.insert(m.repo);
+            }
         }
         repos.into_iter().collect()
     }
@@ -2026,14 +2775,38 @@ impl DepResolver for TargetResolver {
         attr: &str,
         dep: &ConfiguredTarget,
     ) -> Result<(), String> {
+        self.check_dependency_with_private_attr_origin(consumer, attr, dep, None)
+    }
+
+    fn check_dependency_with_private_attr_origin(
+        &self,
+        consumer: &RuleInstance,
+        attr: &str,
+        dep: &ConfiguredTarget,
+        private_attr_visibility_origin: Option<&Label>,
+    ) -> Result<(), String> {
         if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
-            let mut e = self.edges.lock().unwrap();
+            {
+                let mut e = self.edges.lock().unwrap();
+                let v = e.entry(owner.clone()).or_default();
+                if !v
+                    .iter()
+                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                {
+                    v.push((dep.label.clone(), dep.configuration.clone()));
+                }
+            }
+            let mut e = self.constraint_edges.lock().unwrap();
             let v = e.entry(owner).or_default();
             if !v
                 .iter()
-                .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                .any(|(a, l, c)| a == attr && *l == dep.label && *c == dep.configuration)
             {
-                v.push((dep.label.clone(), dep.configuration.clone()));
+                v.push((
+                    attr.to_string(),
+                    dep.label.clone(),
+                    dep.configuration.clone(),
+                ));
             }
         }
         let prefix = || {
@@ -2144,41 +2917,48 @@ impl DepResolver for TargetResolver {
                 ));
             }
         }
-        // Visibility (`target_compatible_with`, `$toolchains`, `$target_platform`, `$exec_platform`,
-        // `$genrule_setup` are exempt).
-        let skip_vis = matches!(
-            attr,
-            "target_compatible_with"
-                | "$toolchains"
-                | "$target_platform"
-                | "$exec_platform"
-                | "$genrule_setup"
-                | "[toolchain dependency: test]"
-        );
-        if self.config.check_visibility && !skip_vis {
+        let is_late_bound = consumer
+            .extra
+            .rule_class
+            .as_ref()
+            .and_then(|rc| rc.attr_or_implicit(attr))
+            .is_some_and(|a| a.late_bound.is_some());
+        // Visibility for late-bound and internal toolchain dependencies is checked elsewhere.
+        let skip_vis = is_late_bound
+            || matches!(
+                attr,
+                "$toolchains"
+                    | "$target_platform"
+                    | "$exec_platform"
+                    | "$genrule_setup"
+                    | "[toolchain dependency: test]"
+            );
+        let skip_config_setting_visibility = dep.rule_class == "config_setting"
+            && !self
+                .loader
+                .config()
+                .incompatible_enforce_config_setting_visibility;
+        let mut errors = Vec::new();
+        if self.config.check_visibility && !skip_vis && !skip_config_setting_visibility {
             // Visibility of a private (underscore) attribute's default is checked from the
             // package of the rule's definition (--incompatible_visibility_private_attributes_at_definition),
             // with fallback to the consuming target's package.
-            let is_late_bound = consumer
-                .extra
-                .rule_class
-                .as_ref()
-                .and_then(|rc| rc.attrs.get(attr))
-                .is_some_and(|a| a.late_bound.is_some());
             let def_label = if attr.starts_with('_') && !is_late_bound {
-                consumer
-                    .extra
-                    .rule_class
-                    .as_ref()
-                    .and_then(|rc| rc.starlark.as_ref())
-                    .and_then(|sp| Label::parse_canonical(&sp.defined_in).ok())
+                private_attr_visibility_origin.cloned().or_else(|| {
+                    consumer
+                        .extra
+                        .rule_class
+                        .as_ref()
+                        .and_then(|rc| rc.starlark.as_ref())
+                        .and_then(|sp| Label::parse_canonical(&sp.defined_in).ok())
+                })
             } else {
                 None
             };
             let consumer_pkg = consumer.label.package_identifier();
-            let dep_pkg = dep.label.package_identifier();
+            let dep_pkg = dep.dependency_label().package_identifier();
             let check_from = |from: &PackageIdentifier| -> Result<bool, String> {
-                if dep_pkg == from {
+                if dep_pkg == from && !dep.created_in_symbolic_macro {
                     return Ok(true);
                 }
                 for spec in &dep.visibility {
@@ -2190,14 +2970,41 @@ impl DepResolver for TargetResolver {
             };
             // `package_group` targets are always visible (their visibility is implicitly public).
             if dep.rule_class != "package_group" {
-                let mut visible = match &def_label {
-                    Some(l) => check_from(l.package_identifier())?,
-                    None => false,
-                };
-                if !visible {
-                    visible = check_from(consumer_pkg)?;
+                let mut visible = false;
+                let mut visibility_error = None;
+                if let Some(l) = &def_label {
+                    match check_from(l.package_identifier()) {
+                        Ok(v) => visible = v,
+                        Err(e) => visibility_error = Some(e),
+                    }
                 }
-                if !visible {
+                if !visible && visibility_error.is_none() {
+                    let mut chain = consumer.extra.macro_visibility_chain.as_slice();
+                    while let Some((inner, outer)) = chain.split_last() {
+                        if !inner.delegated_labels.contains(dep.dependency_label()) {
+                            break;
+                        }
+                        chain = outer;
+                    }
+                    let declaration = chain.last();
+                    if declaration.is_some_and(|m| m.is_finalizer) {
+                        match check_from(consumer_pkg) {
+                            Ok(v) => visible = v,
+                            Err(e) => visibility_error = Some(e),
+                        }
+                    }
+                    if !visible && visibility_error.is_none() {
+                        match check_from(
+                            declaration.map_or(consumer_pkg, |m| &m.definition_package),
+                        ) {
+                            Ok(v) => visible = v,
+                            Err(e) => visibility_error = Some(e),
+                        }
+                    }
+                }
+                if let Some(e) = visibility_error {
+                    errors.push(e);
+                } else if !visible {
                     let reported_from = def_label
                         .as_ref()
                         .map(|l| l.canonical_form())
@@ -2216,7 +3023,7 @@ impl DepResolver for TargetResolver {
                         .clone()
                         .map(|l| format!("{l}: "))
                         .unwrap_or_default();
-                    return Err(format!(
+                    errors.push(format!(
                         "{loc}in {} rule {}: {msg}",
                         consumer.rule_class,
                         consumer.label.canonical_form()
@@ -2227,7 +3034,30 @@ impl DepResolver for TargetResolver {
         // testonly (skipped when consumer is an alias since alias advertises any provider and the
         // consumer of the alias checks both the alias and the underlying target's testonly).
         let dep_is_testonly = dep.testonly || dep.actual_testonly.unwrap_or(false);
-        if dep_is_testonly && !consumer.testonly && consumer.rule_class != "alias" {
+        let output_file_testonly_enabled = if dep.actual_rule_class_name() == "generated file" {
+            self.stack_cfg
+                .lock()
+                .unwrap()
+                .last()
+                .and_then(|cfg| {
+                    cfg.native
+                        .get("incompatible_check_testonly_for_output_files")
+                })
+                .is_some_and(|setting| {
+                    matches!(
+                        &setting.value,
+                        zel_analysis::build_options::ConfigValue::Scalar(value)
+                            if value == "true"
+                    )
+                })
+        } else {
+            true
+        };
+        if dep_is_testonly
+            && output_file_testonly_enabled
+            && !consumer.testonly
+            && consumer.rule_class != "alias"
+        {
             let head = if attr.starts_with('$') {
                 let loc = consumer
                     .extra
@@ -2243,13 +3073,42 @@ impl DepResolver for TargetResolver {
             } else {
                 prefix()
             };
-            return Err(format!(
+            errors.push(format!(
                 "{head}non-test target '{}' depends on testonly {} and doesn't have testonly attribute set",
                 consumer.label.canonical_form(),
                 dep.describe_with_aliases(false)
             ));
         }
-        Ok(())
+        let enforce_constraints = self
+            .stack_cfg
+            .lock()
+            .unwrap()
+            .last()
+            .map(|config| config.bool_option("enforce_constraints", true))
+            .unwrap_or_else(|| dep.configuration.bool_option("enforce_constraints", true));
+        if enforce_constraints
+            && !matches!(
+                attr,
+                "compatible_with"
+                    | "restricted_to"
+                    | "fulfills"
+                    | "visibility"
+                    | "includes"
+                    | "transitive_visibility"
+                    | "target_compatible_with"
+                    | "exec_compatible_with"
+                    | "exec_group_compatible_with"
+            )
+            && !attr.starts_with('$')
+            && !attr.starts_with("[toolchain dependency:")
+        {
+            crate::constraints::check_dependency(consumer, attr, dep, &self.loader)?;
+        }
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors.join("\n"))
+        }
     }
 }
 
@@ -2292,8 +3151,66 @@ pub(crate) fn source_file_target_with_layout(
 }
 
 #[cfg(test)]
+mod visibility_tests {
+    use super::*;
+    use zel_cmdline::RepositoryName;
+    use zel_packages::{LoaderConfig, SimpleRepoResolver};
+    use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
+
+    #[test]
+    fn subpackage_visibility_label_keeps_unresolved_repository_identity() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        let loader = PackageLoader::new(LoaderConfig::new(
+            fs,
+            Arc::new(SimpleRepoResolver::new(root)),
+        ));
+        let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+
+        let owner = RepositoryName::create_unvalidated("protobuf+");
+        let repository = RepositoryName::create_non_visible("io_kythe", &owner);
+        let group =
+            PackageIdentifier::create(repository.clone(), PathFragment::create("kythe/cxx/tools"))
+                .unwrap();
+        let subpackages = Label::create(group.clone(), "__subpackages__").unwrap();
+        let descendant =
+            PackageIdentifier::create(repository, PathFragment::create("kythe/cxx/tools/compiler"))
+                .unwrap();
+
+        assert!(resolver.is_visible(&subpackages, &descendant).unwrap());
+    }
+}
+
+#[cfg(test)]
 mod reuse_tests {
     use super::*;
+
+    #[test]
+    fn execution_properties_merge_platform_and_group_overrides() {
+        let platform = BTreeMap::from([
+            ("shared".into(), "platform".into()),
+            ("remove".into(), "platform".into()),
+            ("worker.shared".into(), "platform-group".into()),
+            ("worker.only".into(), "group-only".into()),
+        ]);
+        let target = BTreeMap::from([
+            ("shared".into(), "target".into()),
+            ("remove".into(), "".into()),
+            ("worker.shared".into(), "target-group".into()),
+        ]);
+        assert_eq!(
+            merge_execution_properties(&platform, &target, None),
+            BTreeMap::from([("shared".into(), "target".into())])
+        );
+        assert_eq!(
+            merge_execution_properties(&platform, &target, Some("worker")),
+            BTreeMap::from([
+                ("shared".into(), "target-group".into()),
+                ("only".into(), "group-only".into()),
+            ])
+        );
+    }
 
     #[derive(Debug)]
     struct CustomExpander;
@@ -2388,6 +3305,10 @@ mod reuse_tests {
 
         let mut c = base.clone();
         c.sibling_repository_layout = true;
+        assert!(!base.matches_for_reuse(&c));
+
+        let mut c = base.clone();
+        c.lazy_macro_expansion_packages.push("*".to_string());
         assert!(!base.matches_for_reuse(&c));
     }
 }

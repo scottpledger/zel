@@ -95,6 +95,726 @@ impl Drop for Ws {
     }
 }
 
+fn shell_flag() -> String {
+    let shell = if cfg!(windows) {
+        zel_exec::windows_env::resolve_bazel_sh(None, &Default::default())
+    } else {
+        "/bin/bash".to_string()
+    };
+    format!("--shell_executable={shell}")
+}
+
+#[test]
+fn transitive_validation_and_explicit_default_outputs_are_built() {
+    let w = Ws::new("validation-output-groups");
+    w.write(
+        "defs.bzl",
+        r#"
+def _leaf(ctx):
+    normal = ctx.actions.declare_file("normal.txt")
+    extra = ctx.actions.declare_file("extra.txt")
+    validation = ctx.actions.declare_file("validation.txt")
+    for f in [normal, extra, validation]:
+        ctx.actions.write(f, f.basename)
+    return [DefaultInfo(files = depset([normal])),
+            OutputGroupInfo(default = depset([extra]), _validation = depset([validation]))]
+leaf = rule(implementation = _leaf)
+def _parent(ctx):
+    return []
+parent = rule(implementation = _parent, attrs = {"deps": attr.label_list()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "leaf", "parent")
+leaf(name = "leaf")
+parent(name = "parent", deps = [":leaf"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&["build", "--norun_validations", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("validation.txt").exists());
+    let (code, _, err, _) = w.run(&["build", "//:leaf"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.bin_dir().join("normal.txt").exists());
+    assert!(w.bin_dir().join("extra.txt").exists());
+}
+
+#[test]
+fn action_listener_executes_extra_actions_and_writes_protobufs() {
+    let w = Ws::new("extra-action");
+    w.write(
+        "defs.bzl",
+        r#"
+def _gen(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.run_shell(
+        inputs = ctx.files.srcs,
+        outputs = [out],
+        command = "echo generated > " + out.path,
+        mnemonic = "MyGen",
+    )
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _gen, attrs = {
+    "srcs": attr.label_list(allow_files = True),
+    "deps": attr.label_list(),
+})
+"#,
+    );
+    w.write("source.txt", "input");
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "leaf", srcs = ["source.txt"])
+gen(name = "root", deps = [":leaf"])
+extra_action(
+    name = "inspect",
+    tools = ["processor.sh"],
+    cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)",
+    out_templates = ["$(ACTION_ID).pb"],
+    requires_action_output = True,
+)
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+extra_action(name = "fail", cmd = "false")
+action_listener(name = "bad", mnemonics = ["MyGen"], extra_actions = [":fail"])
+"#,
+    );
+    let shell = shell_flag();
+    let (code, _, _, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:bad",
+        "//:root",
+    ]);
+    assert_ne!(code, 0, "a failing extra action must fail the build");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:listener",
+        "--experimental_extra_action_top_level_only",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let dir = w.bin_dir().join("extra_actions/inspect");
+    assert_eq!(
+        std::fs::read_dir(&dir)
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "pb"))
+            .count(),
+        1
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--action_env=PATH=",
+        "--experimental_action_listener=//:listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    let protos: Vec<_> = files
+        .iter()
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(protos.len(), 2);
+    let mut owners = Vec::new();
+    for path in protos {
+        let bytes = std::fs::read(path).unwrap();
+        let mut pos = 0;
+        let mut mnemonic = String::new();
+        let mut has_spawn = false;
+        while pos < bytes.len() {
+            let (field, wire_type) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+            assert_eq!(wire_type, zel_proto::wire::WIRE_TYPE_LENGTH_DELIMITED);
+            let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+            match field {
+                1 => owners.push(String::from_utf8(value.to_vec()).unwrap()),
+                5 => mnemonic = String::from_utf8(value.to_vec()).unwrap(),
+                1003 => has_spawn = !value.is_empty(),
+                _ => {}
+            }
+        }
+        assert_eq!(mnemonic, "MyGen");
+        assert!(has_spawn);
+    }
+    owners.sort();
+    assert_eq!(owners, ["//:leaf", "//:root"]);
+    assert!(w.bin_dir().join("leaf.txt").exists());
+    assert!(w.bin_dir().join("root.txt").exists());
+}
+
+#[test]
+fn action_listener_shadows_top_level_aspect_actions() {
+    let w = Ws::new("extra-action-aspect");
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _aspect(target, ctx):
+    out = ctx.actions.declare_file(target.label.name + ".aspect.txt")
+    ctx.actions.run_shell(outputs = [out], command = "echo aspect > " + out.path, mnemonic = "AspectGen")
+    return [OutputGroupInfo(aspect_out = depset([out]))]
+observe = aspect(implementation = _aspect)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+exports_files(["defs.bzl"])
+filegroup(name = "root")
+extra_action(name = "aspect_inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "aspect_listener", mnemonics = ["AspectGen"], extra_actions = [":aspect_inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--action_env=PATH=",
+        "--aspects=//:defs.bzl%observe",
+        "--experimental_action_listener=//:aspect_listener",
+        "//:root",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let files: Vec<_> = std::fs::read_dir(w.bin_dir().join("extra_actions/aspect_inspect"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|x| x == "pb"))
+        .collect();
+    assert_eq!(files.len(), 1, "top-level aspect action must be shadowed");
+    let bytes = std::fs::read(&files[0]).unwrap();
+    let mut pos = 0;
+    let mut has_aspect = false;
+    while pos < bytes.len() {
+        let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+        let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+        if field == 6 {
+            has_aspect = !value.is_empty();
+        }
+    }
+    assert!(has_aspect);
+}
+
+#[test]
+fn action_listener_keeps_healthy_roots_after_action_conflicts() {
+    let w = Ws::new("extra-action-conflicts");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.attr.path)
+    ctx.actions.run_shell(outputs = [out], command = "echo " + ctx.label.name + " > " + out.path, mnemonic = "MyGen")
+    return [DefaultInfo(files = depset([out]))]
+gen = rule(implementation = _impl, attrs = {"path": attr.string()})
+"#,
+    );
+    w.write(
+        "processor.sh",
+        "PATH=\"${BASH%/*}:$PATH\"\ncp \"$1\" \"$2\"\n",
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "gen")
+gen(name = "a", path = "shared.txt")
+gen(name = "b", path = "shared.txt")
+gen(name = "healthy", path = "healthy.txt")
+extra_action(name = "inspect", tools = ["processor.sh"], cmd = "source $(location :processor.sh) $(EXTRA_ACTION_FILE) $(output $(ACTION_ID).pb)", out_templates = ["$(ACTION_ID).pb"])
+action_listener(name = "listener", mnemonics = ["MyGen"], extra_actions = [":inspect"])
+"#,
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--action_env=PATH=",
+        "--keep_going",
+        "--experimental_action_listener=//:listener",
+        "//:a",
+        "//:b",
+        "//:healthy",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("conflicting actions"), "{err}");
+    assert!(w.bin_dir().join("healthy.txt").exists(), "{err}");
+    let has_healthy_proto = std::fs::read_dir(w.bin_dir().join("extra_actions/inspect"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "pb"))
+        .any(|path| {
+            let bytes = std::fs::read(path).unwrap();
+            let mut pos = 0;
+            while pos < bytes.len() {
+                let (field, _) = zel_proto::wire::decode_tag(&bytes, &mut pos).unwrap();
+                let value = zel_proto::wire::decode_bytes(&bytes, &mut pos).unwrap();
+                if field == 1 && value == b"//:healthy" {
+                    return true;
+                }
+            }
+            false
+        });
+    assert!(has_healthy_proto, "healthy root's listener did not run");
+}
+
+#[test]
+fn select_unset_error_refinement_debug_and_visibility() {
+    let w = Ws::new("select-parity");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    if ctx.attr.expected != ctx.attr.x:
+        fail("expected " + ctx.attr.expected + " got " + ctx.attr.x)
+r = rule(implementation = _impl, attrs = {
+    "x": attr.string(default = "fallback"),
+    "expected": attr.string(),
+})
+nested = rule(implementation = _impl, attrs = {
+    "x": attr.string(default = select({"//:on": "nested", "//conditions:default": "other"})),
+    "expected": attr.string(),
+})
+nested_none = rule(implementation = _impl, attrs = {
+    "x": attr.string(default = select({"//:on": None, "//conditions:default": "other"}) + "-default"),
+    "expected": attr.string(),
+})
+required = rule(implementation = _impl, attrs = {
+    "x": attr.string(mandatory = True),
+    "expected": attr.string(),
+})
+def _computed(mode):
+    return Label("//:a") if mode in ["", "a", "a-suffix"] else Label("//:other")
+def _computed_impl(ctx):
+    if ctx.attr._x.label != Label("//:a"):
+        fail("wrong computed default")
+computed = rule(implementation = _computed_impl, attrs = {
+    "_x": attr.label(default = _computed),
+    "mode": attr.string(default = "a"),
+})
+"#,
+    );
+    w.write("BUILD", r#"
+load(":defs.bzl", "r", "nested", "nested_none", "required", "computed")
+config_setting(name = "on", values = {"define": "a=b"})
+config_setting(name = "refined", define_values = {"a": "b", "c": "d"})
+r(name = "unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "fallback")
+r(name = "concat_unset", x = select({"//conditions:default": "wrong", ":on": None}) + "-suffix", expected = "fallback-suffix")
+r(name = "both_unset", x = select({":on": None, "//conditions:default": "wrong"}) + select({":on": None, "//conditions:default": "wrong"}), expected = "fallbackfallback")
+nested(name = "nested_default", expected = "nested")
+nested(name = "nested_unset", x = select({":on": None, "//conditions:default": "wrong"}), expected = "nested")
+nested(name = "nested_concat_unset", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "nested-suffix")
+nested_none(name = "nested_default_none", expected = "-default")
+nested_none(name = "nested_unset_none", x = select({":on": None, "//conditions:default": "wrong"}), expected = "-default")
+nested_none(name = "nested_concat_none", x = select({":on": None, "//conditions:default": "wrong"}) + "-suffix", expected = "-default-suffix")
+filegroup(name = "a")
+filegroup(name = "other")
+# Bazel 9.3.2 precomputes this unset input as "" but resolves it to "a",
+# then crashes because the "a" case is missing.
+computed(name = "input_unset", mode = select({"//conditions:default": "other", ":on": None}))
+computed(name = "input_concat_unset", mode = select({"//conditions:default": "other", ":on": None}) + "-suffix")
+required(name = "required", x = select({":on": None, "//conditions:default": "ok"}), expected = "ok")
+required(name = "required_concat", x = select({":on": None, "//conditions:default": "ok"}) + "-suffix", expected = "-suffix")
+r(name = "refine", x = select({":on": "wrong", ":refined": "right"}), expected = "right")
+r(name = "missing", x = select({":on": "wrong"}, no_match_error = "custom select failure"))
+r(name = "debug", x = select({":on": "wrong"}), expected = "")
+"#);
+    w.write(
+        "other/BUILD",
+        r#"
+load("//:defs.bzl", "r")
+r(name = "uses", x = select({"//:on": "yes", "//conditions:default": "no"}), expected = "yes")
+"#,
+    );
+    for (target, flags) in [
+        ("//:unset", vec!["--define=a=b"]),
+        ("//:concat_unset", vec!["--define=a=b"]),
+        ("//:both_unset", vec!["--define=a=b"]),
+        ("//:nested_default", vec!["--define=a=b"]),
+        ("//:nested_unset", vec!["--define=a=b"]),
+        ("//:nested_concat_unset", vec!["--define=a=b"]),
+        ("//:nested_default_none", vec!["--define=a=b"]),
+        ("//:nested_unset_none", vec!["--define=a=b"]),
+        ("//:nested_concat_none", vec!["--define=a=b"]),
+        ("//:input_unset", vec!["--define=a=b"]),
+        ("//:input_concat_unset", vec!["--define=a=b"]),
+        ("//:refine", vec!["--define=a=b", "--define=c=d"]),
+        (
+            "//:debug",
+            vec!["--experimental_debug_selects_always_succeed"],
+        ),
+        ("//other:uses", vec!["--define=a=b"]),
+        (
+            "//other:uses",
+            vec![
+                "--define=a=b",
+                "--incompatible_config_setting_private_default_visibility",
+                "--noincompatible_enforce_config_setting_visibility",
+            ],
+        ),
+    ] {
+        let mut args = vec!["build", target];
+        args.extend(flags);
+        let (code, _, err, _) = w.run(&args);
+        assert_eq!(code, 0, "{target}: {err}");
+    }
+    let (code, _, err, _) = w.run(&["build", "//:missing"]);
+    assert_ne!(code, 0);
+    assert!(err.contains("custom select failure"), "{err}");
+    for target in ["//:required", "//:required_concat"] {
+        let (code, _, err, _) = w.run(&["build", target, "--define=a=b"]);
+        assert_ne!(code, 0, "{err}");
+        assert!(err.contains("mandatory"), "{err}");
+    }
+    let (code, _, err, _) = w.run(&[
+        "build",
+        "//other:uses",
+        "--define=a=b",
+        "--incompatible_config_setting_private_default_visibility",
+    ]);
+    assert_ne!(code, 0, "{err}");
+    assert!(err.contains("visibility"), "{err}");
+}
+
+#[test]
+fn extra_toolchains_subtract_in_command_line_order() {
+    let w = Ws::new("toolchain-subtraction");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo(value = ctx.attr.value)]
+tc_impl = rule(implementation = _impl, attrs = {"value": attr.string()})
+def _use(ctx):
+    out = ctx.actions.declare_file("selected.txt")
+    ctx.actions.write(out, ctx.toolchains["//:tt"].value)
+    return [DefaultInfo(files = depset([out]))]
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the test toolchain")
+tc_impl(name = "bad_impl", value = "bad")
+tc_impl(name = "good_impl", value = "good")
+toolchain(name = "bad", toolchain_type = ":tt", toolchain = ":bad_impl")
+toolchain(name = "good", toolchain_type = ":tt", toolchain = ":good_impl")
+alias(name = "good_alias", actual = ":good")
+use(name = "use")
+"#,
+    );
+    for (patterns, expected) in [
+        ("//:all,-//:bad,-//:good_alias", "good"),
+        ("-//:bad,//:bad", "bad"),
+    ] {
+        let (code, _, error, _) =
+            w.run(&["build", &format!("--extra_toolchains={patterns}"), "//:use"]);
+        assert_eq!(code, 0, "{patterns}: {error}");
+        assert_eq!(
+            std::fs::read_to_string(w.bin_dir().join("selected.txt")).unwrap(),
+            expected
+        );
+    }
+    let (code, _, error, _) = w.run(&["build", "--extra_toolchains=//:bad,-//:bad", "//:use"]);
+    assert_ne!(code, 0);
+    assert!(error.contains("install the test toolchain"), "{error}");
+}
+
+#[test]
+fn platform_mappings_apply_to_initial_and_transitioned_configurations() {
+    let w = Ws::new("platform-mapping");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True))
+multi = rule(implementation = _flag, build_setting = config.string(flag = True, allow_multiple = True))
+def _typed_probe(ctx):
+    values = ctx.attr._multi[Info].value
+    out = ctx.actions.declare_file("typed.txt")
+    ctx.actions.write(out, values[0] + ":" + values[1])
+    return [DefaultInfo(files = depset([out]))]
+typed_probe = rule(implementation = _typed_probe, attrs = {"_multi": attr.label(default = "//:multi")})
+def _probe(ctx):
+    value = ctx.attr.cpu + ":" + ctx.attr.status + ":" + ctx.attr._flag[Info].value
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, value)
+    return [Info(value = value), DefaultInfo(files = depset([out]))]
+probe = rule(implementation = _probe, attrs = {
+    "status": attr.string(),
+    "cpu": attr.string(),
+    "_flag": attr.label(default = "//:flag"),
+})
+def _transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p"]}
+to_p = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _flags_transition(settings, attr):
+    return {"//command_line_option:platforms": ["//:p_flags"]}
+to_p_flags = transition(implementation = _flags_transition, inputs = [], outputs = ["//command_line_option:platforms"])
+def _parent(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+parent_flags = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = to_p_flags),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "flag", "multi", "typed_probe", "probe", "parent", "parent_flags")
+constraint_setting(name = "os")
+constraint_value(name = "special", constraint_setting = ":os")
+platform(name = "p", constraint_values = [":special"])
+platform(name = "p_flags", constraint_values = [":special"], flags = ["--cpu=platform", "--//:flag=from_platform", "--//:multi=one,two", "--//:multi=three"])
+config_setting(name = "on_p", constraint_values = [":special"])
+config_setting(name = "mapped_cpu", values = {"cpu": "mapped"})
+config_setting(name = "trigger_cpu", values = {"cpu": "trigger"})
+config_setting(name = "platform_cpu", values = {"cpu": "platform"})
+flag(name = "flag", build_setting_default = "default")
+multi(name = "multi", build_setting_default = "")
+typed_probe(name = "typed")
+probe(name = "probe", cpu = select({":mapped_cpu": "mapped", ":trigger_cpu": "trigger", ":platform_cpu": "platform", "//conditions:default": "other"}), status = select({":on_p": "yes", "//conditions:default": "no"}))
+parent(name = "parent", dep = ":probe")
+parent_flags(name = "parent_flags", dep = ":probe")
+"#,
+    );
+    w.write(
+        "platform_mappings",
+        "platforms:\n  //:p\n    --cpu=mapped\n    --//:flag=from_mapping\n  //:p_flags\n    --cpu=mapped\n    --//:flag=from_mapping\nflags:\n  --cpu=trigger\n  //:p\n",
+    );
+    let read = |cpu: &str, name: &str| {
+        std::fs::read_to_string(w.root.join(format!(
+            "ob/execroot/_main/bazel-out/{cpu}-fastbuild/bin/{name}.txt"
+        )))
+        .unwrap()
+    };
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p",
+        "--cpu=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=trigger", "//:probe"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("mapped", "probe"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent"), "mapped:yes:from_mapping");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--cpu=command",
+        "--//:flag=command",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "probe"), "platform:yes:from_platform");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platforms=//:p_flags",
+        "--//:multi=command",
+        "//:typed",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("platform", "typed"), "one,two:three");
+
+    let (code, _, err, _) = w.run(&["build", &registry, "--cpu=other", "//:parent_flags"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "parent_flags"), "platform:yes:from_platform");
+
+    w.write(
+        "alternate_mappings",
+        "flags:\n  --//:flag=default\n  //:p\n",
+    );
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=alternate_mappings",
+        "--cpu=other",
+        "//:probe",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(read("other", "probe"), "other:yes:default");
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &registry,
+        "--platform_mappings=missing_mappings",
+        "//:probe",
+    ]);
+    assert_ne!(code, 0);
+    assert!(err.contains("missing_mappings"), "{err}");
+}
+
+#[test]
+fn project_scope_changes_invalidate_analysis() {
+    let w = Ws::new("project-scope-invalidation");
+    let registry = w.root.join("registry");
+    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/make_vendored_registry.py");
+    assert!(std::process::Command::new("python3")
+        .arg(script)
+        .arg(&registry)
+        .status()
+        .unwrap()
+        .success());
+    let registry = format!("--registry={}", zel_bzlmod::file_url_for_path(&registry));
+    w.write(
+        "defs.bzl",
+        r#"
+Info = provider(fields = ["value"])
+def _flag(ctx):
+    return [Info(value = ctx.build_setting_value)]
+flag = rule(implementation = _flag, build_setting = config.string(flag = True), attrs = {"scope": attr.string()})
+def _probe(ctx):
+    return [Info(value = ctx.attr._flag[Info].value)]
+probe = rule(implementation = _probe, attrs = {"_flag": attr.label(default = "//proj:flag")})
+def _transition(settings, attr):
+    return {"//proj:flag": "changed"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//proj:flag"])
+def _parent(ctx):
+    out = ctx.actions.declare_file("result.txt")
+    ctx.actions.write(out, ctx.attr.dep[0][Info].value)
+    return [DefaultInfo(files = depset([out]))]
+parent = rule(implementation = _parent, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "@bazel_tools//tools/allowlists/function_transition_allowlist"),
+})
+"#,
+    );
+    w.write(
+        "proj/BUILD",
+        "load('//:defs.bzl', 'flag', 'parent')\npackage(default_visibility = ['//visibility:public'])\nflag(name = 'flag', scope = 'project', build_setting_default = 'default')\nparent(name = 'parent', dep = '//outside:probe')\n",
+    );
+    w.write(
+        "outside/BUILD",
+        "load('//:defs.bzl', 'probe')\npackage(default_visibility = ['//visibility:public'])\nprobe(name = 'probe')\n",
+    );
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let args = [
+        "build",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    let output = w.bin_dir().join("proj/result.txt");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    std::fs::remove_file(w.ws.join("proj/PROJECT.scl")).unwrap();
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write(
+        "proj/PROJECT.scl",
+        "project = {'actual': '//:PROJECT.scl'}\n",
+    );
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj', '//outside']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+
+    w.write(
+        "PROJECT.scl",
+        "project = {'active_directories': ['//proj']}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    w.write(
+        "PROJECT.scl",
+        "load('//:project_data.scl', 'dirs')\nproject = {'active_directories': dirs}\n",
+    );
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "changed");
+    w.write("project_data.scl", "dirs = ['//proj']\n");
+    let (code, _, err, _) = w.run(&args);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(std::fs::read_to_string(&output).unwrap(), "baseline");
+
+    let query_args = [
+        "aquery",
+        &registry,
+        "--//proj:flag=baseline",
+        "//proj:parent",
+    ];
+    let (code, before, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    w.write("project_data.scl", "dirs = ['//proj', '//outside']\n");
+    let (code, after, err, _) = w.run(&query_args);
+    assert_eq!(code, 0, "{err}");
+    assert_ne!(
+        before, after,
+        "aquery reused stale project scopes: {before}"
+    );
+}
+
 #[test]
 fn target_compatible_with_wildcard_skip_and_explicit_fail_and_flag_override() {
     let w = Ws::new("tcw");
@@ -124,6 +844,106 @@ filegroup(name = "bad", srcs = [], target_compatible_with = [":cv"])
     let (code3, _, err3, _) = w.run(&["build", "--skip_incompatible_explicit_targets", "//:bad"]);
     assert_eq!(code3, 0, "{err3}");
     assert!(err3.contains("Target //:bad was skipped"), "{err3}");
+}
+
+#[test]
+fn target_compatible_with_select_constraint_value_and_alias() {
+    let w = Ws::new("tcw-select-cv");
+    w.write(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":linux"],
+    }),
+)
+alias(name = "native_alias", actual = ":native")
+filegroup(name = "plain", srcs = [])
+alias(
+    name = "select_alias",
+    actual = ":plain",
+    target_compatible_with = select({
+        ":linux": [],
+        "//conditions:default": [":linux"],
+    }),
+)
+"#,
+    );
+
+    for target in ["//:native", "//:native_alias", "//:select_alias"] {
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", target]);
+        assert_eq!(code, 0, "{target}: {err}");
+        let (code, _, err, _) = w.run(&["build", "--platforms=//:windows_platform", target]);
+        assert_ne!(code, 0, "{target}: {err}");
+        assert!(err.contains("incompatible"), "{target}: {err}");
+    }
+}
+
+#[test]
+fn target_compatible_with_uses_transitioned_target_platform() {
+    let w = Ws::new("tcw-transitioned-platform");
+    w.write(
+        "defs.bzl",
+        r#"
+def _to_windows_impl(settings, attr):
+    return {"//command_line_option:platforms": ["//:windows_platform"]}
+
+_to_windows = transition(
+    implementation = _to_windows_impl,
+    inputs = [],
+    outputs = ["//command_line_option:platforms"],
+)
+
+def _wrap_impl(ctx):
+    return [DefaultInfo(files = depset(ctx.files.dep))]
+
+wrap = rule(
+    implementation = _wrap_impl,
+    attrs = {"dep": attr.label(cfg = _to_windows)},
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "wrap")
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "windows", constraint_setting = ":os")
+platform(name = "linux_platform", constraint_values = [":linux"])
+platform(name = "windows_platform", constraint_values = [":windows"])
+
+filegroup(
+    name = "native",
+    srcs = [],
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":linux"],
+    }),
+)
+alias(
+    name = "native_alias",
+    actual = ":native",
+    target_compatible_with = select({
+        ":windows": [":windows"],
+        "//conditions:default": [":linux"],
+    }),
+)
+wrap(name = "wrapped", dep = ":native_alias")
+"#,
+    );
+
+    let (code, _, err, _) = w.run(&["build", "--platforms=//:linux_platform", "//:wrapped"]);
+    assert_eq!(code, 0, "{err}");
 }
 
 #[test]
@@ -1076,7 +1896,33 @@ tree_flag_rule = rule(implementation = _impl)
     let cache = CompactPersistentActionCache::new();
     let reporter = Reporter::new();
     let opts = ExecOptions::default();
-    for act in &ct.actions {
+    let spawn = ct
+        .typed_actions
+        .iter()
+        .find(|a| {
+            a.outputs
+                .iter()
+                .any(|o| o.exec_path.path_string().ends_with("/result.out"))
+        })
+        .expect("spawn action for result.out");
+    let expanded = spawn
+        .expand_command_line(&|dir| {
+            let root = execroot.get_relative(&PathFragment::create(dir));
+            let mut entries: Vec<String> = exec_fs
+                .readdir(&root)
+                .map_err(|e| e.to_string())?
+                .into_iter()
+                .map(|d| d.name)
+                .collect();
+            entries.sort();
+            Ok(entries
+                .into_iter()
+                .map(|name| format!("{dir}/{name}"))
+                .collect())
+        })
+        .unwrap();
+    let lowered = expanded.lower();
+    for act in &lowered {
         if act.mnemonic() == "FileWrite" {
             let res =
                 execute_action_with(act, &execroot, &exec_fs, &cache, &reporter, &opts).unwrap();
@@ -1106,8 +1952,7 @@ tree_flag_rule = rule(implementation = _impl)
         )
     );
 
-    let spawn_meta = ct
-        .actions
+    let spawn_meta = lowered
         .iter()
         .find(|a| {
             a.outputs()
@@ -1118,23 +1963,8 @@ tree_flag_rule = rule(implementation = _impl)
     let zel_analysis::ActionAnalysisMetadata::SpawnAction { ref argv, .. } = *spawn_meta else {
         panic!("expected SpawnAction");
     };
-    let expanded_argv = zel_analysis::expand_tree_artifact_args(argv, &|dir| {
-        let root = execroot.get_relative(&PathFragment::create(dir));
-        let mut entries: Vec<String> = exec_fs
-            .readdir(&root)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
-        entries.sort();
-        Ok(entries
-            .into_iter()
-            .map(|name| format!("{dir}/{name}"))
-            .collect())
-    })
-    .unwrap();
     assert_eq!(
-        &expanded_argv[1..],
+        &argv[1..],
         &[
             format!("@{}", params_rel.path_string()),
             "static_pos".to_string(),

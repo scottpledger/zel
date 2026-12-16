@@ -135,6 +135,10 @@ impl BlazeRuntime {
                 false,
             ),
             sibling_repository_layout: flag("experimental_sibling_repository_layout", false),
+            unambiguous_label_stringification: flag(
+                "incompatible_unambiguous_label_stringification",
+                true,
+            ),
             ..Default::default()
         };
         let has_cli_aspects = !crate::loading::opt_list(parsed, "aspects").is_empty()
@@ -146,6 +150,18 @@ impl BlazeRuntime {
                     r.config.matches_for_reuse(&acfg)
                 } else {
                     !has_cli_aspects && !r.has_cli_aspects() && r.config.matches_for_reuse(&acfg)
+                };
+                let can_reuse = if can_reuse {
+                    match r.project_inputs_changed() {
+                        Ok(changed) => !changed,
+                        Err(e) => {
+                            writeln_bytes(stderr, &format!("ERROR: {e}"));
+                            writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                            return ExitCode::BUILD_FAILURE;
+                        }
+                    }
+                } else {
+                    false
                 };
                 if can_reuse {
                     r.update_for_command(acfg);

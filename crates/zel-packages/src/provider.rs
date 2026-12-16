@@ -73,24 +73,40 @@ pub fn define_provider(
     let init = kw.get("init").cloned().or_else(|| pos.get(2).cloned());
     let init = match init {
         None | Some(Value::None) => None,
-        Some(v) => Some(v),
+        Some(v) if zel_starlark::eval::builtins::is_callable(&v) => Some(v),
+        Some(v) => {
+            return Err(err(
+                ctx,
+                format!("provider() init must be callable, got '{}'", v.type_name()),
+            ))
+        }
     };
     let fields = match fields_v {
         None | Some(Value::None) => None,
-        Some(Value::Dict(d)) => Some(
-            d.lock()
-                .unwrap()
-                .items()
-                .into_iter()
-                .filter_map(|(k, _)| k.as_str().map(str::to_string))
-                .collect(),
-        ),
+        Some(Value::Dict(d)) => {
+            let mut out = Vec::new();
+            for (key, doc) in d.lock().unwrap().items() {
+                let Some(name) = key.as_str() else {
+                    return Err(err(ctx, "provider() fields dict keys must be strings"));
+                };
+                if doc.as_str().is_none() {
+                    return Err(err(ctx, "provider() fields dict values must be strings"));
+                }
+                out.push(name.to_string());
+            }
+            Some(out)
+        }
         Some(v @ (Value::List(_) | Value::Tuple(_))) => {
             let items = zel_starlark::eval::builtins::value_to_sequence(&v)?;
             let mut out = Vec::new();
             for i in items {
                 match i.as_str() {
-                    Some(s) => out.push(s.to_string()),
+                    Some(s) => {
+                        if out.iter().any(|name| name == s) {
+                            return Err(err(ctx, format!("duplicate provider field '{s}'")));
+                        }
+                        out.push(s.to_string());
+                    }
                     None => {
                         return Err(err(
                             ctx,

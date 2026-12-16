@@ -113,8 +113,11 @@ pub fn run_bzlmod_command_with_env(
     let cfg = match BzlmodConfig::from_parsed(&parsed, workspace, output_base, env) {
         Ok(c) => c,
         Err(e) => {
-            let code = if e.contains("Parsing command line flag --allow_yanked_versions") {
-                37
+            let code = if e.starts_with(crate::session::YANKED_PARSE_ERROR_PREFIX)
+                && (e.contains("command line flag --allow_yanked_versions")
+                    || e.contains("environment variable BZLMOD_ALLOW_YANKED_VERSIONS"))
+            {
+                48
             } else {
                 2
             };
@@ -195,13 +198,7 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
                     .then(|| name.clone())
             });
             let Some(canonical) = canonical else {
-                let count = session
-                    .resolution
-                    .extension_ids()
-                    .into_iter()
-                    .filter(|id| !id.is_innate())
-                    .count()
-                    .saturating_sub(1);
+                let count = session.resolution.extension_ids().len().saturating_sub(1);
                 invisible_override = Some((name.clone(), count));
                 break;
             };
@@ -1391,5 +1388,103 @@ ext = module_extension(implementation = _ext_impl)
             std::fs::read_to_string(f.ob.join("external/+ext+r/out.txt")).unwrap(),
             "alpha|beta->gamma|delta"
         );
+    }
+
+    const INNATE_BZL: &str = r#"
+def _impl(rctx):
+    rctx.file("BUILD.bazel", "")
+    rctx.file("out.txt", rctx.attr.val)
+r_rule = repository_rule(implementation = _impl, attrs = {"val": attr.string()})
+"#;
+
+    fn innate_fixture(name: &str, val: &str) -> Fx {
+        let f = fixture(
+            name,
+            &format!(
+                "module(name = \"root\", version = \"0.1\")\nr_rule = use_repo_rule(\"//:r.bzl\", \"r_rule\")\nr_rule(name = \"inn\", val = \"{val}\")\n"
+            ),
+        );
+        write(&f.ws, "BUILD.bazel", "");
+        write(&f.ws, "r.bzl", INNATE_BZL);
+        f
+    }
+
+    fn set_innate_val(f: &Fx, val: &str) {
+        write(
+            &f.ws,
+            "MODULE.bazel",
+            &format!(
+                "module(name = \"root\", version = \"0.1\")\nr_rule = use_repo_rule(\"//:r.bzl\", \"r_rule\")\nr_rule(name = \"inn\", val = \"{val}\")\n"
+            ),
+        );
+    }
+
+    fn innate_lock_text(f: &Fx) -> String {
+        // Innate extensions are reproducible, so they live in the hidden lockfile.
+        let ws = std::fs::read_to_string(f.ws.join("MODULE.bazel.lock")).unwrap_or_default();
+        let hidden = std::fs::read_to_string(f.ob.join("MODULE.bazel.lock")).unwrap_or_default();
+        format!("{ws}\n{hidden}")
+    }
+
+    #[test]
+    fn innate_extension_is_recorded_hit_miss_and_update() {
+        let f = innate_fixture("innate_lock", "one");
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=update"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let lock = innate_lock_text(&f);
+        assert!(lock.contains("//:MODULE.bazel%//:r.bzl r_rule"), "{lock}");
+        assert!(lock.contains("\"usagesDigest\""), "{lock}");
+        assert!(lock.contains("\"general\""), "{lock}");
+        assert!(lock.contains("\"one\""), "{lock}");
+
+        // Hit: a second run reads the entry back and keeps it.
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=update"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(innate_lock_text(&f), lock);
+
+        // Miss/update: changed usages regenerate the entry.
+        set_innate_val(&f, "two");
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=update"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let lock2 = innate_lock_text(&f);
+        assert!(lock2.contains("\"two\""), "{lock2}");
+        assert!(!lock2.contains("\"one\""), "{lock2}");
+    }
+
+    #[test]
+    fn innate_extension_lockfile_modes() {
+        let f = innate_fixture("innate_modes", "one");
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=update"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        let lock = innate_lock_text(&f);
+
+        // error mode with an unchanged entry succeeds (hit) and does not rewrite it.
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=error"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(innate_lock_text(&f), lock);
+
+        // error mode with modified usages: the reproducible innate entry is stale and is
+        // regenerated without being written (Bazel never fails error mode on reproducible entries).
+        set_innate_val(&f, "two");
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=error"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert_eq!(innate_lock_text(&f), lock);
+        assert_eq!(
+            std::fs::read_to_string(f.ob.join("external/+_repo_rules+inn/out.txt"))
+                .or_else(|_| std::fs::read_to_string(f.ob.join("external/+r_rule+inn/out.txt")))
+                .unwrap_or_default(),
+            "two"
+        );
+
+        // off mode neither reads nor writes lockfile entries.
+        let f2 = innate_fixture("innate_off", "one");
+        let out = run(&f2, "fetch", &["--repo=@inn", "--lockfile_mode=off"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(!innate_lock_text(&f2).contains("r.bzl"), "off wrote entry");
+
+        // refresh rewrites the entry.
+        let out = run(&f, "fetch", &["--repo=@inn", "--lockfile_mode=refresh"]);
+        assert_eq!(out.exit_code, 0, "{}", out.stderr);
+        assert!(innate_lock_text(&f).contains("\"two\""));
     }
 }

@@ -10,30 +10,6 @@ fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     label.package_identifier().package_fragment().get_relative_str(label.name())
 }
 
-/// Substitutes `%{name}` and `%{attr}` in implicit output templates (`ImplicitOutputsFunction`).
-fn expand_output_template(tmpl: &str, rule: &RuleInstance) -> String {
-    let mut out = String::new();
-    let mut rest = tmpl;
-    while let Some(i) = rest.find("%{") {
-        out.push_str(&rest[..i]);
-        let after = &rest[i + 2..];
-        if let Some(j) = after.find('}') {
-            let key = &after[..j];
-            if key == "name" {
-                out.push_str(rule.label.name());
-            } else if let Some(AttrValue::Str(s)) = rule.extra.attr_values.get(key) {
-                out.push_str(s);
-            }
-            rest = &after[j + 1..];
-        } else {
-            out.push_str(&rest[i..]);
-            rest = "";
-        }
-    }
-    out.push_str(rest);
-    out
-}
-
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -81,7 +57,7 @@ fn attr_to_value(
             .has_exec_groups_context
             .then_some(&inputs.exec_group_platforms),
     };
-    let cfgs: Vec<(Option<String>, BuildConfigurationKey)> = if attr.cfg_exec {
+    let mut cfgs: Vec<(Option<String>, BuildConfigurationKey)> = if attr.cfg_exec {
         let plat = exec_ctx.resolve_exec_platform(attr.cfg_exec_group.as_deref())?;
         vec![(
             None,
@@ -101,6 +77,11 @@ fn attr_to_value(
     } else {
         vec![(None, cfg.clone())]
     };
+    if attr.cfg_exec || attr.cfg_transition.is_some() {
+        for (_, transitioned) in &mut cfgs {
+            *transitioned = inputs.resolver.map_platform_configuration(transitioned)?;
+        }
+    }
     if cfgs.len() == 1 && cfgs[0].0.is_none() {
         return attr_to_value_in(attr, av, rule, cfg, &cfgs[0].1, inputs, pkg_dir, out_root, attrs_for_transition, hook);
     }
@@ -156,7 +137,12 @@ fn attr_to_value_in(
     let cfg = _cfg;
     let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
         let mut ct = inputs.resolver.configured_target(l, dep_cfg)?;
-        inputs.resolver.check_dependency(rule, &attr.name, &ct)?;
+        inputs.resolver.check_dependency_with_private_attr_origin(
+            rule,
+            &attr.name,
+            &ct,
+            inputs.private_attr_visibility_origin.as_ref(),
+        )?;
         // Aspects declared on the attribute (`attr.label(aspects = [...])`), then the aspect
         // currently propagating along this attribute (`attr_aspects`).
         for asp in &attr.aspects {
@@ -346,7 +332,7 @@ fn attr_to_value_in(
             deps: vec![],
             split: None,
         },
-        AttrValue::Select(_) => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
+        AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
 }
 
@@ -430,11 +416,8 @@ fn convert_rule_attrs(
         } else {
             rule.extra.attr_values.get(name).cloned()
         };
-        let av = match explicit {
-            Some(v) => v,
-            None => match &attr.late_bound {
-                // `default = configuration_field(fragment, name)`: the label stored in the
-                // configuration option `name` (e.g. `--crosstool_top`), if any.
+        let default_value = || -> Result<AttrValue, String> {
+            Ok(match &attr.late_bound {
                 Some((frag, opt)) => {
                     let l = crate::fragments::late_bound_label(frag, opt, cfg);
                     match attr.ty {
@@ -443,21 +426,50 @@ fn convert_rule_attrs(
                     }
                 }
                 None => match &attr.computed_default {
-                    Some(f) => computed_default_value(
-                        f,
-                        attr,
-                        name,
-                        &raw_attrs,
-                        rule,
-                        &inputs.resolver,
-                        inputs.sibling_repository_layout,
-                    )
-                    .map_err(wrap)?,
+                    Some(Value::UserFunction(_)) => {
+                        let cases = rule.extra.computed_defaults.get(name).ok_or_else(|| {
+                            wrap(format!("computed default of attribute '{name}' was not precomputed"))
+                        })?;
+                        let mut result = None;
+                        for (inputs, value) in cases {
+                            let mut matches = true;
+                            for (input_name, expected) in inputs {
+                                let input = rule.attr_or_default(input_name).ok_or_else(|| {
+                                    wrap(format!("missing computed default input '{input_name}'"))
+                                })?;
+                                let resolved = crate::select::resolve_select(
+                                    &input, input_name, rule, cfg, resolver.as_ref(),
+                                ).map_err(wrap)?;
+                                if resolved != *expected {
+                                    matches = false;
+                                    break;
+                                }
+                            }
+                            if matches {
+                                result = Some(value.clone());
+                                break;
+                            }
+                        }
+                        result.ok_or_else(|| wrap(format!("no precomputed default for attribute '{name}'")))?
+                    }
+                    Some(f) => computed_default_value(f, name, rule).map_err(wrap)?,
                     None => attr.default_value(),
                 },
-            },
+            })
         };
-        let av = crate::select::resolve_select(&av, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
+        let av = if let Some(v) = explicit {
+            let resolved = crate::select::resolve_select_unset(&v, name, rule, cfg, resolver.as_ref()).map_err(wrap)?;
+            if matches!(resolved, AttrValue::Unset) {
+                if attr.mandatory {
+                    return Err(wrap(format!("missing value for mandatory attribute '{name}' in '{}' rule", rule.rule_class)));
+                }
+                crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
+            } else {
+                resolved
+            }
+        } else {
+            crate::select::resolve_default_value(&default_value()?, name, rule, cfg, resolver.as_ref()).map_err(wrap)?
+        };
         if attr.non_empty {
             let is_empty = match &av {
                 AttrValue::LabelList(l) | AttrValue::OutputList(l) => l.is_empty(),
@@ -665,7 +677,7 @@ pub fn build_transition_attr_struct(
                     .map(|(a, b)| (Value::String(a.clone()), Value::Label(b.clone())))
                     .collect(),
             ),
-            A::Select(_) => continue,
+            A::Select(_) | A::Unset => continue,
         };
         let skyname = k
             .strip_prefix('$')
@@ -850,13 +862,15 @@ pub fn analyze_starlark_rule(
         }
     }
     let cc_cov_script: Option<Artifact> = exe_fields.get("_collect_cc_coverage").and_then(artifact_of);
-    // Implicit outputs (`rule(outputs = {...})`).
-    for (key, tmpl) in &rc.implicit_outputs {
-        let fname = expand_output_template(tmpl, rule);
+    // Loading is the source of truth for both static and callback outputs.
+    for (key, labels) in &rule.extra.implicit_outputs {
+        let [output] = labels.as_slice() else {
+            return Err(wrap(format!("implicit output '{key}' must expand to exactly one file")));
+        };
         let a = Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
             out_root,
-            pkg_dir.get_relative_str(&fname),
+            pkg_dir.get_relative_str(output.name()),
             label.clone(),
             inputs.sibling_repository_layout,
         );
@@ -911,6 +925,7 @@ pub fn analyze_starlark_rule(
         declared_trees: Mutex::new(BTreeSet::new()),
         declared_files: Mutex::new(BTreeSet::new()),
         declared_artifacts: Mutex::new(Vec::new()),
+        artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(attr_errors),
         make_vars,
         frozen: Mutex::new(false),
@@ -924,6 +939,7 @@ pub fn analyze_starlark_rule(
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::Struct(Arc::new(StructValue::new(split_fields))),
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        super_state: Default::default(),
     });
 
     if let Err(e) = crate::fragments::validate_declared_fragments(&declared_fragments(&st), &st.cfg)
@@ -954,6 +970,8 @@ pub fn analyze_starlark_rule(
 
     // 3. Run the implementation function.
     let mut ectx = EvalContext::new(pkg_dir.clone(), None);
+    ectx.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
+    ectx.thread.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
     ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
     ectx.thread.semantics.experimental_sibling_repository_layout =
         st.inputs.sibling_repository_layout;
@@ -972,6 +990,17 @@ pub fn analyze_starlark_rule(
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
     let ret = ectx
         .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), "0".into())], BTreeMap::new());
+    // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
+    if ret.is_ok()
+        && !is_analysis_test
+        && !spec.parent_implementations.is_empty()
+        && !st.super_state.lock().unwrap().called
+    {
+        st.rule_errors
+            .lock()
+            .unwrap()
+            .push("'super' was not called.".to_string());
+    }
     *st.frozen.lock().unwrap() = true;
     ectx.mutability.freeze();
     let ret = match ret {
@@ -1001,16 +1030,11 @@ pub fn analyze_starlark_rule(
     }
 }
 
-/// Evaluates a computed attribute default (`default = fn`): the function's parameters are bound
-/// to the rule's (non-label) attribute values, as Bazel's `StarlarkComputedDefault` does.
+/// Evaluates built-in computed defaults that depend on analysis-specific behavior.
 fn computed_default_value(
     f: &Value,
-    attr: &Attribute,
     name: &str,
-    raw_attrs: &Value,
     rule: &RuleInstance,
-    resolver: &Arc<dyn DepResolver>,
-    sibling_repository_layout: bool,
 ) -> Result<AttrValue, String> {
     if let Value::BuiltinFunction(bn) = f {
         if bn == "cc_internal.stl_computed_default_fn" {
@@ -1031,69 +1055,7 @@ fn computed_default_value(
             };
         }
     }
-    let Value::UserFunction(def) = f else { return Err(format!("attribute '{name}': invalid computed default")) };
-    let mut kw = BTreeMap::new();
-    if let Value::Struct(s) = raw_attrs {
-        for p in &def.params {
-            if let Some(v) = s.fields.get(&p.name) {
-                kw.insert(p.name.clone(), v.clone());
-            }
-        }
-    }
-    let mut ctx = EvalContext::default();
-    ctx.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
-    ctx.thread.semantics.experimental_sibling_repository_layout = sibling_repository_layout;
-    let deprecated_label_apis = resolver.package_loader()
-        .map(|loader| loader.config().incompatible_enable_deprecated_label_apis)
-        .unwrap_or(true);
-    ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
-    ctx.thread.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;
-    ctx.host = Some(Arc::new(move |ctx, host_name, pos, _kw| {
-        if host_name == "Label" {
-            let v = pos.first().ok_or_else(|| {
-                zel_starlark::StarlarkError("Label() missing 1 required positional argument: input".into())
-            })?;
-            match v {
-                Value::Label(_) => Ok(v.clone()),
-                Value::String(s) => {
-                    let (pkg, mapping) = ctx.current_label_ctx().ok_or_else(|| {
-                        zel_starlark::StarlarkError("Label() requires a defining module or package context".into())
-                    })?;
-                    Label::parse_with_package_context(s, &pkg, &mapping)
-                        .map(Value::Label)
-                        .map_err(|e| zel_starlark::StarlarkError(e.to_string()))
-                }
-                other => Err(zel_starlark::StarlarkError(format!(
-                    "in call to Label(), parameter 'input' got value of type '{}', want 'string or Label'",
-                    other.type_name()
-                ))),
-            }
-        } else {
-            Err(zel_starlark::StarlarkError(format!("unknown builtin 'host:{host_name}'")))
-        }
-    }));
-    let r = ctx
-        .call_value(f.clone(), vec![], kw)
-        .map_err(|e| format!("in computed default of attribute '{name}': {}", e.0))?;
-    let bad = |r: &Value| format!("attribute '{name}': computed default returned {}", type_name(r));
-    Ok(match (&attr.ty, &r) {
-        (AttrType::Label, Value::None) => AttrValue::Label(None),
-        (AttrType::Label, Value::Label(l)) => AttrValue::Label(Some(l.clone())),
-        (AttrType::LabelList, v) => {
-            let items = sequence(v).ok_or_else(|| bad(&r))?;
-            let mut out = Vec::new();
-            for i in items {
-                match i {
-                    Value::Label(l) => out.push(l),
-                    _ => return Err(bad(&r)),
-                }
-            }
-            AttrValue::LabelList(out)
-        }
-        (AttrType::Bool, Value::Bool(b)) => AttrValue::Bool(*b),
-        (AttrType::String, Value::String(s)) => AttrValue::Str(s.clone()),
-        _ => return Err(bad(&r)),
-    })
+    Err(format!("attribute '{name}': invalid computed default"))
 }
 
 fn provider_key(v: &Value) -> Result<String, String> {
@@ -1542,7 +1504,35 @@ fn finish_target(
             groups.insert(g.clone(), files);
         }
     }
-    groups.entry("default".to_string()).or_insert_with(|| files_to_build.clone());
+    let mut default_files = files_to_build.clone();
+    if let Some(explicit) = groups.remove("default") {
+        default_files.extend(explicit);
+    }
+    let default_files = dedup(default_files);
+    if normalized_og_fields.contains_key("default") {
+        normalized_og_fields.insert("default".to_string(), files_depset(&default_files));
+    }
+    groups.insert("default".to_string(), default_files);
+    let mut validations = groups.remove("_validation").unwrap_or_default();
+    for (name, deps) in &st.deps {
+        if name.starts_with(['_', '$', ':']) {
+            continue;
+        }
+        let Some(attr) = rc.attrs.get(name) else { continue };
+        if attr.skip_validations || attr.cfg_exec || attr.tool_dep.unwrap_or(false) {
+            continue;
+        }
+        for dep in deps {
+            if let Some(files) = dep.output_groups.groups.get("_validation") {
+                validations.extend(files.iter().cloned());
+            }
+        }
+    }
+    if !validations.is_empty() || normalized_og_fields.contains_key("_validation") {
+        let validations = dedup(validations);
+        normalized_og_fields.insert("_validation".to_string(), files_depset(&validations));
+        groups.insert("_validation".to_string(), validations);
+    }
 
     // `provides`
     if let Some(p) = rc.starlark.as_ref().and_then(|s| s.kwargs.get("provides")) {

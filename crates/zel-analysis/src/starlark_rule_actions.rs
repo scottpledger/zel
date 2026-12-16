@@ -164,8 +164,7 @@ fn host_method(
                 st.cfg
                     .options
                     .get("stamp")
-                    .is_some_and(|v| parse_bazel_bool(v) == Some(true))
-                    && !st.cfg.is_exec,
+                    .is_some_and(|v| parse_bazel_bool(v) == Some(true)),
             )),
             "runfiles_enabled" => Ok(Value::Bool(st.cfg.env.runfiles_enabled)),
             "has_separate_genfiles_directory" => Ok(Value::Bool(st.cfg.has_separate_genfiles_directory())),
@@ -347,6 +346,72 @@ fn ctx_method(
     kw: &BTreeMap<String, Value>,
 ) -> HostResult {
     match method {
+        // `StarlarkRuleContext.callParent`: runs the parent rule's implementation function with
+        // this context and returns the providers it produced.
+        "super" => {
+            st.check_mutable("super")?;
+            check_kwargs("super", pos, kw, &[])?;
+            if st.rule_struct.is_some() {
+                return err("Can't use 'super' call in an aspect.");
+            }
+            let parents: Vec<Value> = st
+                .rule
+                .extra
+                .rule_class
+                .as_ref()
+                .and_then(|rc| rc.starlark.as_ref())
+                .map(|spec| spec.parent_implementations.clone())
+                .unwrap_or_default();
+            let depth = {
+                let ss = st.super_state.lock().unwrap();
+                if ss.depth >= parents.len() {
+                    return err("Can't use 'super' call, the rule has no parent.");
+                }
+                if ss.called {
+                    return err("'super' called the second time.");
+                }
+                ss.depth
+            };
+            {
+                let mut ss = st.super_state.lock().unwrap();
+                ss.depth = depth + 1;
+                ss.called = false;
+            }
+            let result = _ctx.call_value(
+                parents[depth].clone(),
+                vec![Value::Host("ctx".into(), "0".into())],
+                BTreeMap::new(),
+            );
+            let parent_called = {
+                let mut ss = st.super_state.lock().unwrap();
+                let called = ss.called;
+                ss.depth = depth;
+                ss.called = false;
+                called
+            };
+            // The parent itself has a parent that it must call (`ruleError` in Bazel).
+            if depth + 1 < parents.len() && !parent_called {
+                st.rule_errors
+                    .lock()
+                    .unwrap()
+                    .push("'super' was not called.".to_string());
+            }
+            let raw = result?;
+            let providers = match raw {
+                Value::Struct(_) => {
+                    return err(
+                        "Parent rule returned struct providers. Rules returning struct providers can't be extended.",
+                    )
+                }
+                Value::None => Value::List(Arc::new(Mutex::new(StarlarkList::new(Vec::new())))),
+                v @ Value::ProviderInstance { .. } => {
+                    Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![v]))))
+                }
+                other => other,
+            };
+            st.super_state.lock().unwrap().called = true;
+            Ok(providers)
+        }
         // `StarlarkRuleContext.tokenize`: ShellUtils.tokenize.
         "tokenize" => {
             st.check_mutable("tokenize")?;
@@ -870,14 +935,13 @@ fn declare_ext(
     if constant_metadata {
         a.is_constant_metadata = true;
     }
-    st.declared_artifacts.lock().unwrap().push(a.clone());
+    st.record_declared_artifact(a.clone());
     Ok(file_value(&a))
 }
 
 fn command_line(
     args: &Value,
     what: &str,
-    dir_inputs: &mut Vec<Artifact>,
 ) -> Result<Vec<CommandLineArgs>, StarlarkError> {
     let items = sequence(args).ok_or_else(|| {
         StarlarkError(format!(
@@ -892,11 +956,10 @@ fn command_line(
             Value::String(s) => strings.push(s.clone()),
             Value::Host(k, _) if k == "args" => {
                 if !strings.is_empty() {
-                    out.push(CommandLineArgs { args: std::mem::take(&mut strings), param_file: None });
+                    out.push(CommandLineArgs { args: std::mem::take(&mut strings), param_file: None, deferred: None });
                 }
                 let a = args_of(&v).unwrap();
                 let guard = a.lock().unwrap();
-                dir_inputs.extend(guard.directory_artifacts.iter().cloned());
                 out.push(guard.finish());
             }
             other => {
@@ -908,7 +971,7 @@ fn command_line(
         }
     }
     if !strings.is_empty() {
-        out.push(CommandLineArgs { args: strings, param_file: None });
+        out.push(CommandLineArgs { args: strings, param_file: None, deferred: None });
     }
     Ok(out)
 }
@@ -948,7 +1011,10 @@ fn actions_method(
         }
         "args" => {
             check_kwargs("args", pos, kw, &[])?;
-            Ok(args_value(ArgsBuilder::default()))
+            Ok(args_value(ArgsBuilder {
+                context_factory: Some(args_context_factory(st)),
+                ..ArgsBuilder::default()
+            }))
         }
         "do_nothing" => {
             st.check_mutable("actions.do_nothing")?;
@@ -997,6 +1063,7 @@ fn actions_method(
                         args: b.args.clone(),
                         format,
                         flag_groups: b.groups.clone(),
+                        deferred: b.deferred_plan(),
                     }
                 }
                 other => {
@@ -1369,12 +1436,10 @@ fn run_action(
     }
 
     // arguments
-    let mut dir_inputs: Vec<Artifact> = Vec::new();
     let arguments = match get("arguments") {
-        Some(v) => command_line(v, func, &mut dir_inputs)?,
+        Some(v) => command_line(v, func)?,
         None => Vec::new(),
     };
-    inputs.extend(dir_inputs);
 
     let mut spawn_exec: String;
     let mut spawn_args: Vec<CommandLineArgs> = Vec::new();
@@ -1396,11 +1461,40 @@ fn run_action(
                 if pad {
                     head.push(String::new());
                 }
-                spawn_args.push(CommandLineArgs { args: head, param_file: None });
+                spawn_args.push(CommandLineArgs { args: head, param_file: None, deferred: None });
                 shell_command = Some(c.clone());
             }
             Value::List(_) | Value::Tuple(_) => {
-                return err("'command' must be of type string. passing a sequence of strings as 'command' is deprecated. To temporarily disable this check, set --incompatible_run_shell_command_string=false.");
+                if st.cfg.bool_option("incompatible_run_shell_command_string", true) {
+                    return err("'command' must be of type string. passing a sequence of strings as 'command' is deprecated. To temporarily disable this check, set --incompatible_run_shell_command_string=false.");
+                }
+                if !arguments.is_empty() {
+                    return err("'arguments' must be empty if 'command' is a sequence of strings");
+                }
+                // `StarlarkActionFactory.runShell`: the sequence is the whole command line
+                // (`SpawnAction.Builder.setShellCommand(List<String>)`).
+                let items = match cmd {
+                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
+                    Value::Tuple(t) => t.clone(),
+                    _ => unreachable!(),
+                };
+                let mut argv = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        Value::String(s) => argv.push(s.clone()),
+                        other => {
+                            return err(format!(
+                                "at index {i} of command, got element of type {}, want string",
+                                type_name(other)
+                            ))
+                        }
+                    }
+                }
+                if argv.is_empty() {
+                    return err("'command' must not be an empty sequence");
+                }
+                spawn_exec = argv.remove(0);
+                spawn_args.push(CommandLineArgs { args: argv, param_file: None, deferred: None });
             }
             other => {
                 return err(format!(
@@ -1802,8 +1896,8 @@ fn fingerprint_starlark_value(
                         fp.add_str("Native");
                         min_anc = merge_min_anc(min_anc, fingerprint_starlark_value(fp, v, state));
                     }
-                    zel_starlark::SelectorElement::Select(entries) => {
-                        fp.add_str("Select").add_u64(entries.len() as u64);
+                    zel_starlark::SelectorElement::Select { entries, no_match_error } => {
+                        fp.add_str("Select").add_str(no_match_error).add_u64(entries.len() as u64);
                         for (k, v) in entries {
                             fp.add_str(k);
                             min_anc =
@@ -2139,42 +2233,7 @@ impl crate::MapDirectoryExpander for StarlarkMapDirectoryExpander {
         discovered_children: &BTreeMap<String, Vec<(String, Artifact)>>,
     ) -> Result<Vec<crate::ActionAnalysisMetadata>, String> {
         let b = &self.base_state;
-        let sub_st = Arc::new(CtxState {
-            rule: b.rule.clone(),
-            label: b.label.clone(),
-            cfg: b.cfg.clone(),
-            inputs: b.inputs.clone(),
-            pkg_dir: b.pkg_dir.clone(),
-            output_to_genfiles: b.output_to_genfiles,
-            exec_groups: b.exec_groups.clone(),
-            deps: b.deps.clone(),
-            attr_struct: b.attr_struct.clone(),
-            file_struct: b.file_struct.clone(),
-            files_struct: b.files_struct.clone(),
-            executable_struct: b.executable_struct.clone(),
-            outputs_struct: b.outputs_struct.clone(),
-            predeclared: Vec::new(),
-            default_executable: None,
-            default_executable_accessed: Mutex::new(false),
-            actions: Mutex::new(Vec::new()),
-            graph: Mutex::new(ActionGraph::new()),
-            declared_trees: Mutex::new(BTreeSet::new()),
-            declared_files: Mutex::new(BTreeSet::new()),
-            declared_artifacts: Mutex::new(Vec::new()),
-            rule_errors: Mutex::new(Vec::new()),
-            make_vars: b.make_vars.clone(),
-            frozen: Mutex::new(false),
-            rule_struct: None,
-            aspect_ids: Vec::new(),
-            aspect_fragments: Vec::new(),
-            aspect_toolchains_declared: Vec::new(),
-            base_toolchains: BTreeMap::new(),
-            base_exec_groups: BTreeSet::new(),
-            base_exec_group_toolchains: BTreeMap::new(),
-            base_exec_group_platforms: BTreeMap::new(),
-            split_attr: Value::None,
-            in_subrule: std::sync::atomic::AtomicBool::new(false),
-        });
+        let sub_st = fresh_execution_state(b);
 
         let allowed_output_dirs: BTreeSet<String> = self
             .output_directories
@@ -2280,6 +2339,136 @@ impl crate::MapDirectoryExpander for StarlarkMapDirectoryExpander {
             lowered.extend(a.lower());
         }
         Ok(lowered)
+    }
+}
+
+fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
+    Arc::new(CtxState {
+        rule: b.rule.clone(),
+        label: b.label.clone(),
+        cfg: b.cfg.clone(),
+        inputs: b.inputs.clone(),
+        pkg_dir: b.pkg_dir.clone(),
+        output_to_genfiles: b.output_to_genfiles,
+        exec_groups: b.exec_groups.clone(),
+        deps: b.deps.clone(),
+        attr_struct: b.attr_struct.clone(),
+        file_struct: b.file_struct.clone(),
+        files_struct: b.files_struct.clone(),
+        executable_struct: b.executable_struct.clone(),
+        outputs_struct: b.outputs_struct.clone(),
+        predeclared: Vec::new(),
+        default_executable: None,
+        default_executable_accessed: Mutex::new(false),
+        actions: Mutex::new(Vec::new()),
+        graph: Mutex::new(ActionGraph::new()),
+        declared_trees: Mutex::new(BTreeSet::new()),
+        declared_files: Mutex::new(BTreeSet::new()),
+        declared_artifacts: Mutex::new(Vec::new()),
+        artifact_origins: Mutex::new(BTreeMap::new()),
+        rule_errors: Mutex::new(Vec::new()),
+        make_vars: b.make_vars.clone(),
+        frozen: Mutex::new(false),
+        rule_struct: None,
+        aspect_ids: Vec::new(),
+        aspect_fragments: Vec::new(),
+        aspect_toolchains_declared: Vec::new(),
+        base_toolchains: BTreeMap::new(),
+        base_exec_groups: BTreeSet::new(),
+        base_exec_group_toolchains: BTreeMap::new(),
+        base_exec_group_platforms: BTreeMap::new(),
+        split_attr: Value::None,
+        in_subrule: std::sync::atomic::AtomicBool::new(false),
+        super_state: Default::default(),
+    })
+}
+
+pub(crate) type ArgsContextFactory = Arc<
+    dyn Fn(&EvalContext) -> Result<Arc<ArgsExecutionContext>, StarlarkError> + Send + Sync,
+>;
+
+fn args_context_factory(st: &Arc<CtxState>) -> ArgsContextFactory {
+    let state = Arc::downgrade(st);
+    Arc::new(move |ctx| {
+        let state = state
+            .upgrade()
+            .ok_or_else(|| StarlarkError("Args analysis context is no longer available".into()))?;
+        Ok(Arc::new(ArgsExecutionContext::snapshot(&state, ctx)))
+    })
+}
+
+pub(crate) fn fingerprint_args_values(pos: &[Value], kw: &BTreeMap<String, Value>) -> String {
+    let mut fp = zel_util::Fingerprint::new();
+    let mut state = StarlarkFingerprintState::default();
+    for v in pos {
+        fingerprint_starlark_value(&mut fp, v, &mut state);
+    }
+    for (key, value) in kw {
+        fp.add_str(key);
+        fingerprint_starlark_value(&mut fp, value, &mut state);
+    }
+    fp.hex_digest_and_reset()
+}
+
+pub(crate) struct ArgsExecutionContext {
+    state: Arc<CtxState>,
+    semantics: zel_starlark::StarlarkSemantics,
+    globals: BTreeMap<String, Value>,
+    main_repo_mapping: Option<Arc<BTreeMap<String, String>>>,
+    file_name: String,
+}
+
+impl ArgsExecutionContext {
+    fn snapshot(st: &CtxState, ctx: &EvalContext) -> Self {
+        let state = fresh_execution_state(st);
+        *state.frozen.lock().unwrap() = true;
+        Self {
+            state,
+            semantics: ctx.semantics.clone(),
+            globals: ctx.globals.clone(),
+            main_repo_mapping: ctx.main_repo_mapping.clone(),
+            file_name: ctx.file_name.clone(),
+        }
+    }
+
+    pub(crate) fn evaluator(
+        &self,
+        inputs: Arc<BTreeSet<String>>,
+        trees: Arc<BTreeMap<String, Vec<Value>>>,
+    ) -> EvalContext {
+        let mut ctx = EvalContext::new(self.state.pkg_dir.clone(), None);
+        ctx.semantics = self.semantics.clone();
+        ctx.thread.semantics = self.semantics.clone();
+        ctx.globals.extend(self.globals.clone());
+        ctx.main_repo_mapping = self.main_repo_mapping.clone();
+        ctx.file_name = self.file_name.clone();
+        ctx.captured_prints = Some(Vec::new());
+        let state = self.state.clone();
+        ctx.host = Some(Arc::new(move |ctx, name, pos, kw| {
+            if name == "method:tree_expander.expand" {
+                if pos.len() != 2 || !kw.is_empty() {
+                    return err("DirectoryExpander.expand() requires exactly one positional File");
+                }
+                let file = &pos[1];
+                let artifact = artifact_of(file)
+                    .ok_or_else(|| StarlarkError("DirectoryExpander.expand() expects a File".into()))?;
+                let path = artifact.exec_path.path_string();
+                return if artifact.is_tree_artifact {
+                    if !inputs.contains(path) {
+                        return err(format!(
+                            "Failed to expand directory '{}'. Only directories that are action inputs can be expanded.",
+                            artifact.root_relative_path
+                        ));
+                    }
+                    trees.get(path).cloned().map(mk_list)
+                        .ok_or_else(|| StarlarkError(format!("DirectoryExpander.expand: no contents for '{path}'")))
+                } else {
+                    Ok(mk_list(vec![file.clone()]))
+                };
+            }
+            dispatch(&state, ctx, name, pos, kw)
+        }));
+        ctx
     }
 }
 
@@ -2717,7 +2906,7 @@ fn eval_template_ctx_method(
                 .lock()
                 .unwrap()
                 .insert(a.exec_path.path_string().to_string());
-            st.declared_artifacts.lock().unwrap().push(a.clone());
+            st.record_declared_artifact(a.clone());
             Ok(crate::objects::tree_file_value(&a, norm))
         }
         "args" => {

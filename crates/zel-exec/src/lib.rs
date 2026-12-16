@@ -26,6 +26,7 @@ pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
 pub mod file_cache;
+pub mod include_scanning;
 pub mod input_expander;
 pub mod java_compile;
 pub mod junit_runner;
@@ -52,6 +53,7 @@ pub use digest::DigestFunction;
 
 /// Plants the `$EXECROOT/_main` directory and workspace convenience symlinks
 /// (`bazel-bin`, `bazel-out`, `bazel-testlogs`).
+#[allow(clippy::too_many_arguments)]
 pub fn plant_symlink_forest(
     fs: &dyn FileSystem,
     workspace_dir: &PathFragment,
@@ -60,6 +62,7 @@ pub fn plant_symlink_forest(
     bazel_bin: &PathFragment,
     bazel_testlogs: &PathFragment,
     source_artifacts: &[Artifact],
+    package_roots: &[PathFragment],
 ) -> io::Result<()> {
     fs.create_directory_and_parents(execroot)?;
     // `SymlinkForest`: one symlink per top-level workspace entry (so every source file is
@@ -69,7 +72,30 @@ pub fn plant_symlink_forest(
         let ws = std::path::Path::new(workspace_dir.path_string());
         if ws.is_dir() && er.is_absolute() {
             let ignored = layout::read_bazelignore(ws);
-            layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+            if package_roots.len() > 1
+                || package_roots
+                    .first()
+                    .is_some_and(|root| root != workspace_dir)
+            {
+                let roots: Vec<_> = package_roots
+                    .iter()
+                    .map(|root| std::path::PathBuf::from(root.path_string()))
+                    .collect();
+                let required_sources: Vec<_> = source_artifacts
+                    .iter()
+                    .filter(|artifact| artifact.is_source)
+                    .map(|artifact| std::path::PathBuf::from(artifact.exec_path.path_string()))
+                    .collect();
+                layout::plant_multi_root_symlink_forest(
+                    er,
+                    &roots,
+                    "bazel-",
+                    &ignored,
+                    &required_sources,
+                )?;
+            } else {
+                layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+            }
             if let Some(ob) = er.parent().and_then(|p| p.parent()) {
                 layout::plant_external_repo_links(er, ob)?;
             }
@@ -84,7 +110,13 @@ pub fn plant_symlink_forest(
         if art.is_source {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);
             let exec_file = execroot.get_relative(&art.exec_path);
-            if !fs.exists(&exec_file, true) && fs.exists(&ws_file, true) {
+            if package_roots.len() <= 1
+                && package_roots
+                    .first()
+                    .is_none_or(|root| root == workspace_dir)
+                && !fs.exists(&exec_file, true)
+                && fs.exists(&ws_file, true)
+            {
                 if let Some(parent) = exec_file.parent_directory() {
                     fs.create_directory_and_parents(&parent)?;
                 }
@@ -228,6 +260,32 @@ impl std::fmt::Debug for ExecRuntime {
             "ExecRuntime {{ default_strategies: {:?} }}",
             self.registry.default_strategies()
         )
+    }
+}
+
+/// Race statistics of dynamically executed spawns (`DynamicExecutionFinishedEvent`), keyed by
+/// `(mnemonic, local runner, remote runner)`, valued `(local wins, remote wins)`.
+static DYNAMIC_RACES: Mutex<BTreeMap<RaceKey, (i32, i32)>> = Mutex::new(BTreeMap::new());
+
+/// `(mnemonic, local runner, remote runner)`.
+pub type RaceKey = (String, String, String);
+
+/// Drains the race statistics recorded since the last call
+/// (`BuildMetrics.DynamicExecutionMetrics.race_statistics`).
+pub fn take_dynamic_race_stats() -> Vec<(RaceKey, (i32, i32))> {
+    std::mem::take(&mut *DYNAMIC_RACES.lock().unwrap())
+        .into_iter()
+        .collect()
+}
+
+fn record_dynamic_race(mnemonic: &str, local: &str, remote: &str, winner: Branch) {
+    let mut m = DYNAMIC_RACES.lock().unwrap();
+    let e = m
+        .entry((mnemonic.into(), local.into(), remote.into()))
+        .or_default();
+    match winner {
+        Branch::Local => e.0 += 1,
+        Branch::Remote => e.1 += 1,
     }
 }
 
@@ -450,6 +508,24 @@ impl ExecRuntime {
         fs: &dyn FileSystem,
         hooks: &zel_sandbox::ExecHooks,
     ) -> Result<io::Result<zel_sandbox::SpawnResult>, String> {
+        // Only local execution needs the Windows Bash path; remote spawns keep `/bin/bash`.
+        if cfg!(windows) {
+            let mut local = spawn.clone();
+            let client_env = local.client_env.clone().unwrap_or_default();
+            windows_env::resolve_posix_shell_argv0(&mut local.argv, &client_env);
+            return self.run_local_kind_inner(kind, &local, execroot, fs, hooks);
+        }
+        self.run_local_kind_inner(kind, spawn, execroot, fs, hooks)
+    }
+
+    fn run_local_kind_inner(
+        &self,
+        kind: strategy::StrategyKind,
+        spawn: &Spawn,
+        execroot: &PathFragment,
+        fs: &dyn FileSystem,
+        hooks: &zel_sandbox::ExecHooks,
+    ) -> Result<io::Result<zel_sandbox::SpawnResult>, String> {
         Ok(match kind {
             strategy::StrategyKind::Standalone => {
                 // `LocalSpawnRunner`: `--allowed_local_actions_regex` (`RegexPatternOption.matcher()`).
@@ -658,6 +734,13 @@ impl ExecRuntime {
             reporter.handle(Event::progress(p));
         }
         let chosen = strategies.remove(0);
+        if let Some(id) = spawn.outputs.first() {
+            reporter.action_phase(
+                id.path_string(),
+                zel_events::SpawnPhase::Running,
+                chosen.name(),
+            );
+        }
         if chosen == strategy::StrategyKind::Dynamic {
             return self.exec_dynamic_with_hooks(spawn, execroot, fs, hooks);
         }
@@ -798,7 +881,9 @@ impl ExecRuntime {
                     if race2.is_cancelled(Branch::Local) {
                         return Err(zel_sandbox::cancelled_error());
                     }
-                    match self.run_strategy(local, spawn, execroot, fs, &hooks) {
+                    // `LocalBranch`: the speculative local branch never consults or populates
+                    // the caches; only the remote branch does.
+                    match self.run_local_kind(local, spawn, execroot, fs, &hooks) {
                         Ok(r) => r,
                         Err(m) => Err(io::Error::other(m)),
                     }
@@ -827,7 +912,10 @@ impl ExecRuntime {
                 return Ok(Err(zel_sandbox::cancelled_error()));
             }
             let res = match o.result.take() {
-                Some((_, r)) => Ok(r),
+                Some((winner, r)) => {
+                    record_dynamic_race(&spawn.mnemonic, local.name(), remote.name(), winner);
+                    Ok(r)
+                }
                 None => Err(format!("Neither branch of {} completed.", spawn.mnemonic)),
             };
             drop(o);
@@ -1871,6 +1959,78 @@ pub fn parse_depfile(text: &str) -> Vec<String> {
     out
 }
 
+fn cpp_compile_roots(spawn: &zel_sandbox::Spawn) -> Vec<PathFragment> {
+    let include_header = spawn.mnemonic == "CppCompileHeader";
+    spawn
+        .inputs
+        .iter()
+        .filter(|path| !spawn.tool_inputs.contains(path))
+        .filter(|path| {
+            let name = path.base_name();
+            let extension = name.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
+            matches!(
+                extension.to_ascii_lowercase().as_str(),
+                "c" | "cc" | "cpp" | "cxx" | "c++" | "m" | "mm" | "i"
+            ) || (include_header
+                && matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "h" | "hh" | "hpp" | "hxx"
+                ))
+        })
+        .cloned()
+        .collect()
+}
+
+fn scan_compile_inputs(
+    mnemonic: &str,
+    argv: &[String],
+    execution_info: &BTreeMap<String, String>,
+    inputs: &[Artifact],
+    tools: &[Artifact],
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+) -> Option<std::collections::HashSet<PathFragment>> {
+    if !execution_info.contains_key("zel-include-scanning") {
+        return None;
+    }
+    let spawn = zel_sandbox::Spawn {
+        mnemonic: mnemonic.to_string(),
+        argv: argv.to_vec(),
+        inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
+        tool_inputs: tools.iter().map(|tool| tool.exec_path.clone()).collect(),
+        execution_info: execution_info.clone(),
+        ..Default::default()
+    };
+    let roots = cpp_compile_roots(&spawn);
+    if roots.is_empty() {
+        return None;
+    }
+    let Ok(reachable) = include_scanning::scan_transitive_includes(
+        fs,
+        execroot,
+        &spawn.argv,
+        &roots,
+        &spawn.inputs,
+    ) else {
+        return None;
+    };
+    Some(reachable)
+}
+
+fn prune_scanned_include_inputs(
+    spawn: &mut zel_sandbox::Spawn,
+    reachable: Option<&std::collections::HashSet<PathFragment>>,
+) {
+    let Some(reachable) = reachable else {
+        return;
+    };
+    spawn.inputs.retain(|path| {
+        !include_scanning::is_prunable_header(path)
+            || reachable.contains(path)
+            || spawn.tool_inputs.contains(path)
+    });
+}
+
 /// The parts of `action` that define it for the action cache key.
 pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
     let mut p = ActionKeyParts {
@@ -1935,6 +2095,10 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                 for &(s, e) in &spec.flag_groups {
                     p.payload.extend_from_slice(&(s as u32).to_le_bytes());
                     p.payload.extend_from_slice(&(e as u32).to_le_bytes());
+                }
+                if let Some(deferred) = &spec.deferred {
+                    p.payload
+                        .extend_from_slice(deferred.fingerprint().as_bytes());
                 }
             }
         }
@@ -2060,11 +2224,23 @@ fn expand_tree_dir_via_fs(
     fs: &dyn FileSystem,
     execroot: &PathFragment,
     dir: &str,
+    remote: Option<&RemoteSpawnRunner>,
 ) -> Result<Vec<String>, String> {
     let dir_norm = dir.replace('\\', "/").trim_end_matches('/').to_string();
     let root = execroot.get_relative(&PathFragment::create(&dir_norm));
-    let mut files = Vec::new();
-    let mut stack: Vec<(PathFragment, String)> = vec![(root, dir_norm.clone())];
+    let remote_entries = remote
+        .map(|r| r.remote_tree_entries(&dir_norm))
+        .unwrap_or_default();
+    let mut files = std::collections::BTreeSet::new();
+    let mut stack: Vec<(PathFragment, String)> = if fs.exists(&root, true) {
+        vec![(root.clone(), dir_norm.clone())]
+    } else if remote_entries.is_empty() {
+        return Err(format!(
+            "cannot expand directory '{dir_norm}': directory does not exist"
+        ));
+    } else {
+        Vec::new()
+    };
     while let Some((abs_dir, rel_prefix)) = stack.pop() {
         let entries = fs
             .readdir(&abs_dir)
@@ -2087,12 +2263,31 @@ fn expand_tree_dir_via_fs(
             if is_dir {
                 stack.push((child_abs, child_rel));
             } else {
-                files.push(child_rel);
+                files.insert(child_rel);
             }
         }
     }
-    files.sort();
-    Ok(files)
+    for (rel, _, _) in remote_entries {
+        let path = format!("{dir_norm}/{rel}");
+        let mut ancestor = execroot.get_relative_str(&path);
+        let mut shadowed = false;
+        while let Some(parent) = ancestor.parent_directory() {
+            if parent == root {
+                break;
+            }
+            if let Ok(stat) = fs.stat(&parent, true) {
+                if !stat.is_directory {
+                    shadowed = true;
+                    break;
+                }
+            }
+            ancestor = parent;
+        }
+        if !shadowed {
+            files.insert(path);
+        }
+    }
+    Ok(files.into_iter().collect())
 }
 
 pub fn execute_action_with(
@@ -2129,6 +2324,105 @@ fn execute_action_with_rewind(
     let digest = opts.digest;
     let outputs = action.outputs();
     let started = std::time::Instant::now();
+    if let ActionAnalysisMetadata::SpawnAction {
+        deferred_command_line: Some(original),
+        ..
+    } = action
+    {
+        let remote = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
+        let missing: Vec<String> = original
+            .inputs
+            .iter()
+            .filter(|input| {
+                input.is_tree_artifact
+                    && !input.is_source
+                    && !exists_in_action_fs(
+                        fs,
+                        execroot,
+                        input.exec_path.path_string(),
+                        true,
+                        remote,
+                    )
+            })
+            .map(|input| input.exec_path.path_string().to_string())
+            .collect();
+        if !missing.is_empty() {
+            for output in &outputs {
+                delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+            }
+            if let Some(primary) = outputs.first() {
+                action_cache.remove(primary.exec_path.path_string());
+            }
+            let detail = if opts.rewind_lost_inputs {
+                "attempting action rewinding"
+            } else {
+                "action rewinding is disabled"
+            };
+            return Ok(ActionExecutionOutcome {
+                cache_hit: false,
+                exit_code: 1,
+                stdout: Vec::new(),
+                stderr: Vec::new(),
+                failure: Some(ActionFailure {
+                    messages: vec![format!(
+                        "ERROR: {}: Unexpected lost inputs ({detail}): {}",
+                        build_file_location(opts.workspace_dir.as_ref(), action.owner()),
+                        missing.join(", ")
+                    )],
+                    exit_code: 1,
+                    catastrophic: false,
+                    lost_inputs: if opts.rewind_lost_inputs {
+                        missing
+                    } else {
+                        Vec::new()
+                    },
+                }),
+                wall_time_ms: started.elapsed().as_millis() as u64,
+                runner: None,
+                progress: String::new(),
+            });
+        }
+        let expanded = match original
+            .expand_command_line(&|dir| expand_tree_dir_via_fs(fs, execroot, dir, remote))
+        {
+            Ok(expanded) => expanded,
+            Err(message) => {
+                for output in &outputs {
+                    delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
+                }
+                if let Some(primary) = outputs.first() {
+                    action_cache.remove(primary.exec_path.path_string());
+                }
+                return Ok(ActionExecutionOutcome {
+                    cache_hit: false,
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    failure: Some(ActionFailure {
+                        messages: vec![format!(
+                            "ERROR: {}: {} failed: {message}",
+                            build_file_location(opts.workspace_dir.as_ref(), action.owner()),
+                            action.mnemonic()
+                        )],
+                        exit_code: 1,
+                        catastrophic: false,
+                        lost_inputs: Vec::new(),
+                    }),
+                    wall_time_ms: started.elapsed().as_millis() as u64,
+                    runner: None,
+                    progress: String::new(),
+                });
+            }
+        };
+        let mut outcome = ActionExecutionOutcome::ok(false);
+        for lowered in expanded.lower() {
+            outcome = execute_action_with(&lowered, execroot, fs, action_cache, reporter, opts)?;
+            if outcome.failure.is_some() {
+                break;
+            }
+        }
+        return Ok(outcome);
+    }
     let abs = |p: &PathFragment| execroot.get_relative(p);
 
     let mut parts = action_key_parts(action);
@@ -2187,6 +2481,23 @@ fn execute_action_with_rewind(
         .filter(|a| a.is_source && !a.is_tree_artifact && !a.is_unresolved_symlink)
         .map(|a| (a.exec_path.path_string(), a))
         .collect();
+    let include_scan_reachable = match action {
+        ActionAnalysisMetadata::SpawnAction {
+            mnemonic,
+            argv,
+            execution_info,
+            ..
+        } => scan_compile_inputs(
+            mnemonic,
+            argv,
+            execution_info,
+            &action_inputs,
+            action_tools,
+            execroot,
+            fs,
+        ),
+        _ => None,
+    };
     let remote_runner = opts.runtime.as_ref().and_then(|rt| rt.remote.as_deref());
     let builtin_ijar_exe = match action {
         ActionAnalysisMetadata::SpawnAction { argv, mnemonic, .. }
@@ -2260,13 +2571,35 @@ fn execute_action_with_rewind(
         }
     );
     let md_digest_with = |discovered: &[String], check_ttl: bool| -> String {
+        if let Some(reachable) = &include_scan_reachable {
+            let current_headers: std::collections::HashSet<String> = reachable
+                .iter()
+                .filter(|path| include_scanning::is_prunable_header(path))
+                .map(|path| path.path_string().to_string())
+                .collect();
+            let cached_headers: std::collections::HashSet<String> = discovered
+                .iter()
+                .filter(|path| include_scanning::is_prunable_header(&PathFragment::create(path)))
+                .cloned()
+                .collect();
+            if current_headers != cached_headers {
+                return action_cache.compute_md_digest(&[(
+                    "__zel_include_scan_dependencies_changed__".to_string(),
+                    Some("changed".to_string()),
+                )]);
+            }
+        }
         let mut all: Vec<(String, Option<String>)> = Vec::new();
-        let base_inputs: &[String] = if has_unused_inputs_list {
-            &[]
-        } else {
-            &declared_inputs
-        };
-        for p in base_inputs.iter().chain(discovered.iter()) {
+        let base_inputs = declared_inputs.iter().filter(|path| {
+            if has_unused_inputs_list {
+                return false;
+            }
+            include_scan_reachable.as_ref().is_none_or(|reachable| {
+                !include_scanning::is_prunable_header(&PathFragment::create(path))
+                    || reachable.contains(&PathFragment::create(path))
+            })
+        });
+        for p in base_inputs.chain(discovered.iter()) {
             all.push((p.clone(), input_digest_with(p, check_ttl)));
         }
         all.extend(tool_rf_entries.iter().cloned());
@@ -2561,6 +2894,7 @@ fn execute_action_with_rewind(
             content,
             is_executable,
             param_file_spec,
+            inputs,
             ..
         } => {
             let out_path = execroot.get_relative(&output.exec_path);
@@ -2581,7 +2915,9 @@ fn execute_action_with_rewind(
             }
             let final_bytes: Vec<u8> =
                 if let Some(spec) = param_file_spec.as_ref().filter(|s| s.has_tree_artifacts()) {
-                    match spec.render_expanded(&|dir| expand_tree_dir_via_fs(fs, execroot, dir)) {
+                    match spec.render_expanded(inputs, &|dir| {
+                        expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
+                    }) {
                         Ok(bytes) => bytes,
                         Err(msg) => {
                             return Ok(fail(
@@ -2604,7 +2940,7 @@ fn execute_action_with_rewind(
                         let had_trailing_nl = text.ends_with('\n');
                         let raw_lines: Vec<String> = text.lines().map(str::to_string).collect();
                         match zel_analysis::expand_tree_artifact_args(&raw_lines, &|dir| {
-                            expand_tree_dir_via_fs(fs, execroot, dir)
+                            expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
                         }) {
                             Ok(expanded) => {
                                 let mut joined = expanded.join("\n");
@@ -3005,6 +3341,7 @@ fn execute_action_with_rewind(
             tools,
             unused_inputs_list,
             java_compile,
+            ..
         } => {
             for so in spawn_outputs {
                 let rel = execroot.get_relative(&so.exec_path);
@@ -3036,7 +3373,7 @@ fn execute_action_with_rewind(
             // `add_all(tree_artifact)` placeholders expand to the files of the (now produced)
             // directory (`expand_directories`).
             let argv_expanded = match zel_analysis::expand_tree_artifact_args(argv, &|dir| {
-                expand_tree_dir_via_fs(fs, execroot, dir)
+                expand_tree_dir_via_fs(fs, execroot, dir, remote_runner)
             }) {
                 Ok(a) => a,
                 Err(msg) => {
@@ -3199,7 +3536,7 @@ fn execute_action_with_rewind(
                 if force_rewind {
                     spawn_execution_info.insert("zel-rewind".to_string(), String::new());
                 }
-                let spawn = Spawn {
+                let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
                     argv: argv_expanded.clone(),
@@ -3219,6 +3556,7 @@ fn execute_action_with_rewind(
                     client_env: Some(opts.client_env.clone()),
                     ..Default::default()
                 };
+                prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
                 if let Err(err_msg) = spawn.parse_timeout() {
                     return Ok(fail(
                         vec![format!("ERROR: {loc}: {progress} failed: {err_msg}")],
@@ -3260,11 +3598,32 @@ fn execute_action_with_rewind(
                         }
                     )));
                 }
+                // Live phases (`SpawnCheckingCacheEvent`, `SpawnSchedulingEvent`): the action id is
+                // its primary output.
+                let phase_id = spawn_outputs
+                    .first()
+                    .map(|o| o.exec_path.path_string().to_string());
+                let announce = |phase: zel_events::SpawnPhase, strategy: &str| {
+                    if let Some(id) = &phase_id {
+                        reporter.action_phase(id, phase, strategy);
+                    }
+                };
+                if opts
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.remote.as_ref().is_some_and(|x| x.has_cache()))
+                {
+                    announce(zel_events::SpawnPhase::CheckingCache, "");
+                }
+                announce(zel_events::SpawnPhase::Scheduling, "");
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 let _held = opts.runtime.as_ref().map(|r| {
                     r.resources
                         .acquire(&resources::ResourceSet::default_action())
                 });
+                if builtin_ijar || opts.runtime.is_none() {
+                    announce(zel_events::SpawnPhase::Running, "local");
+                }
                 let run = if builtin_ijar {
                     if let Some(rr) = remote_runner {
                         let need_paths: Vec<String> = spawn
@@ -3314,7 +3673,12 @@ fn execute_action_with_rewind(
                                 ))
                             }
                         },
-                        None => execute_spawn_local(&spawn, execroot, fs),
+                        None => {
+                            let mut local = spawn.clone();
+                            let client_env = local.client_env.clone().unwrap_or_default();
+                            windows_env::resolve_posix_shell_argv0(&mut local.argv, &client_env);
+                            execute_spawn_local(&local, execroot, fs)
+                        }
                     }
                 };
                 let res = match run {
@@ -3642,6 +4006,27 @@ fn execute_action_with_rewind(
                         ));
                     }
                     SpawnStatus::NonZeroExit | SpawnStatus::ExecutionFailed => {
+                        // `JavaCompileAction`: JavaBuilder exits non-zero when the reduced classpath
+                        // misses transitive jars, but it still writes `.jdeps` with
+                        // `requires_reduced_classpath_fallback = true`; that retry must win over
+                        // reporting the failure.
+                        if res.status == SpawnStatus::NonZeroExit && !java_fallback {
+                            if let Some(spec) = jc {
+                                let jdeps_path = execroot.get_relative_str(&spec.deps_proto);
+                                let wants_fallback = fs
+                                    .read_file(&jdeps_path)
+                                    .ok()
+                                    .and_then(|b| java_compile::parse_jdeps(&b).ok())
+                                    .is_some_and(|d| d.requires_reduced_classpath_fallback);
+                                if wants_fallback {
+                                    for o in spawn_outputs {
+                                        let _ = fs.delete(&execroot.get_relative(&o.exec_path));
+                                    }
+                                    java_fallback = true;
+                                    continue;
+                                }
+                            }
+                        }
                         if res.status == SpawnStatus::ExecutionFailed {
                             if let Some(fm) =
                                 res.failure_message.as_deref().filter(|s| !s.is_empty())
@@ -3717,31 +4102,44 @@ fn execute_action_with_rewind(
                         }
                         Err(e) => Err(e),
                     };
-                    if !java_fallback {
-                        match jdeps {
-                            Ok(d) if d.requires_reduced_classpath_fallback => {
-                                // Delete the outputs of the reduced attempt and re-run with the full classpath.
-                                for o in spawn_outputs {
-                                    let _ = fs.delete(&execroot.get_relative(&o.exec_path));
-                                }
-                                outcome.stdout.clear();
-                                outcome.stderr.clear();
-                                java_fallback = true;
-                                continue;
+                    match jdeps {
+                        Ok(d) if !java_fallback && d.requires_reduced_classpath_fallback => {
+                            // Delete the outputs of the reduced attempt and re-run with the full classpath.
+                            for o in spawn_outputs {
+                                let _ = fs.delete(&execroot.get_relative(&o.exec_path));
                             }
-                            Ok(_) => {}
-                            Err(e) => {
-                                return Ok(fail(
-                                    vec![format!(
+                            outcome.stdout.clear();
+                            outcome.stderr.clear();
+                            java_fallback = true;
+                            continue;
+                        }
+                        // `JavaCompileAction.readFullOutputDeps`: a `.jdeps` with `success = false`
+                        // fails the action even when JavaBuilder exited 0.
+                        Ok(d) if d.success == Some(false) => {
+                            return Ok(fail(
+                                vec![format!(
+                                    "ERROR: {loc}: {progress} failed: JavaBuilder reported compilation failure in {}",
+                                    spec.deps_proto
+                                )],
+                                1,
+                                outcome.stdout.clone(),
+                                outcome.stderr.clone(),
+                                outcome.runner.clone(),
+                            ))
+                        }
+                        Ok(_) => {}
+                        Err(e) if !java_fallback => {
+                            return Ok(fail(
+                                vec![format!(
                                     "ERROR: {loc}: {progress} failed: .jdeps read IOException: {e}"
                                 )],
-                                    1,
-                                    Vec::new(),
-                                    Vec::new(),
-                                    outcome.runner.clone(),
-                                ))
-                            }
+                                1,
+                                Vec::new(),
+                                Vec::new(),
+                                outcome.runner.clone(),
+                            ))
                         }
+                        Err(_) => {}
                     }
                 }
                 break;
@@ -4090,6 +4488,14 @@ fn execute_action_with_rewind(
     // the metadata digest over declared + discovered inputs (from `.d` depfiles and `/showIncludes`).
     if let Some(primary) = outputs.first() {
         let mut discovered: Vec<String> = Vec::new();
+        if let Some(reachable) = &include_scan_reachable {
+            discovered.extend(
+                reachable
+                    .iter()
+                    .filter(|path| include_scanning::is_prunable_header(path))
+                    .map(|path| path.path_string().to_string()),
+            );
+        }
         if let ActionAnalysisMetadata::SpawnAction {
             unused_inputs_list, ..
         } = action
@@ -4145,6 +4551,11 @@ fn execute_action_with_rewind(
             } else {
                 let mut base: Vec<(String, Option<String>)> = pre_exec_inputs
                     .iter()
+                    .filter(|(path, _)| {
+                        include_scan_reachable.as_ref().is_none_or(|_| {
+                            !include_scanning::is_prunable_header(&PathFragment::create(path))
+                        })
+                    })
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
                 if declared_inputs
@@ -4480,6 +4891,53 @@ mod tests {
     use zel_vfs::InMemoryFileSystem;
 
     #[test]
+    fn include_scanning_prunes_only_unreferenced_header_inputs() {
+        let fs = InMemoryFileSystem::default();
+        let execroot = PathFragment::create("/execroot");
+        fs.create_directory_and_parents(&execroot).unwrap();
+        for (path, content) in [
+            ("src.cc", b"#include \"used.h\"\n".as_slice()),
+            ("used.h", b"".as_slice()),
+            ("unused.h", b"".as_slice()),
+            ("tool.h", b"".as_slice()),
+        ] {
+            fs.write_file(&execroot.get_relative_str(path), content)
+                .unwrap();
+        }
+        let owner = Label::parse_canonical("//pkg:compile").unwrap();
+        let source = Artifact::source(PathFragment::create("src.cc"), owner.clone());
+        let used = Artifact::source(PathFragment::create("used.h"), owner.clone());
+        let unused = Artifact::source(PathFragment::create("unused.h"), owner.clone());
+        let tool = Artifact::source(PathFragment::create("tool.h"), owner);
+        let inputs = vec![source, used, unused, tool.clone()];
+        let tools = vec![tool.clone()];
+        let execution_info = BTreeMap::from([("zel-include-scanning".to_string(), String::new())]);
+        let argv = vec!["cc".into(), "-I.".into()];
+        let reachable = scan_compile_inputs(
+            "CppCompile",
+            &argv,
+            &execution_info,
+            &inputs,
+            &tools,
+            &execroot,
+            &fs,
+        )
+        .unwrap();
+        let mut spawn = Spawn {
+            argv,
+            mnemonic: "CppCompile".into(),
+            inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
+            tool_inputs: vec![tool.exec_path.clone()],
+            ..Default::default()
+        };
+        prune_scanned_include_inputs(&mut spawn, Some(&reachable));
+        assert!(spawn.inputs.contains(&PathFragment::create("src.cc")));
+        assert!(spawn.inputs.contains(&PathFragment::create("used.h")));
+        assert!(spawn.inputs.contains(&PathFragment::create("tool.h")));
+        assert!(!spawn.inputs.contains(&PathFragment::create("unused.h")));
+    }
+
+    #[test]
     fn test_incremental_action_cache_hit() {
         let fs = InMemoryFileSystem::default();
         let execroot = PathFragment::create("/execroot/_main");
@@ -4625,6 +5083,7 @@ mod tests {
             tools: vec![tool_art],
             unused_inputs_list: None,
             java_compile: None,
+            deferred_command_line: None,
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -4676,6 +5135,7 @@ mod tests {
                     args: vec!["--header".into(), placeholder],
                     format: zel_analysis::ParamFileFormat::Shell,
                     flag_groups: Vec::new(),
+                    deferred: None,
                 },
                 is_executable: false,
             },
@@ -4980,6 +5440,7 @@ mod tests {
                         tools: Vec::new(),
                         unused_inputs_list: None,
                         java_compile: None,
+                        deferred_command_line: None,
                     });
                 }
                 Ok(acts)
@@ -5112,5 +5573,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&log_file).unwrap(), "");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod dynamic_race_stats_tests {
+    use super::*;
+
+    #[test]
+    fn race_wins_are_grouped_by_mnemonic_and_runners() {
+        let _ = take_dynamic_race_stats();
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Local);
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Remote);
+        record_dynamic_race("CppCompile", "worker", "remote", Branch::Remote);
+        record_dynamic_race("Genrule", "sandboxed", "remote", Branch::Local);
+        let stats = take_dynamic_race_stats();
+        assert_eq!(
+            stats,
+            vec![
+                (
+                    ("CppCompile".into(), "worker".into(), "remote".into()),
+                    (1, 2)
+                ),
+                (
+                    ("Genrule".into(), "sandboxed".into(), "remote".into()),
+                    (1, 0)
+                ),
+            ]
+        );
+        assert!(take_dynamic_race_stats().is_empty());
     }
 }

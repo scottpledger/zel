@@ -28,6 +28,7 @@ pub mod provider;
 pub mod resolve;
 pub mod rule_class;
 pub mod rule_defs_gen;
+mod serialization;
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,6 +47,17 @@ pub use resolve::{PackageErrors, PatternError, PatternResolver, ResolveOutcome};
 pub use rule_class::RuleClass;
 pub use zel_cmdline::{InvalidPackageNameError, RelativePackageNameResolver};
 
+/// Visibility context of one symbolic macro in an enclosing macro chain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MacroVisibilityContext {
+    pub definition_package: PackageIdentifier,
+    pub delegated_labels: Vec<Label>,
+    pub is_finalizer: bool,
+}
+
+/// Input attribute values and the corresponding result of a computed default.
+pub type ComputedDefaultCase = (Vec<(String, AttrValue)>, AttrValue);
+
 /// Extra per-rule information of the typed model (`Rule.java`).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct RuleExtra {
@@ -54,6 +66,10 @@ pub struct RuleExtra {
     /// Explicitly-set, type-converted attribute values (defaults are *not* stored; see
     /// [`RuleInstance::attr_or_default`]).
     pub attr_values: BTreeMap<String, AttrValue>,
+    /// Implicit output names and labels, expanded during loading in declaration order.
+    pub implicit_outputs: Vec<(String, Vec<Label>)>,
+    /// Precomputed values indexed by the input attribute values used for each computation.
+    pub computed_defaults: BTreeMap<String, Vec<ComputedDefaultCase>>,
     /// `/path/BUILD:line:col` of the call that created the rule.
     pub location: Option<String>,
     /// `generator_name` (the enclosing macro's `name`), if created by a macro.
@@ -66,6 +82,8 @@ pub struct RuleExtra {
     pub instantiation_stack: Vec<(String, String)>,
     /// Name of the symbolic macro instance that declared this rule.
     pub macro_instance: Option<String>,
+    /// Symbolic macro contexts, outermost first.
+    pub macro_visibility_chain: Vec<MacroVisibilityContext>,
     /// Visibility after applying `package(default_visibility = ...)`.
     pub effective_visibility: Vec<Label>,
     /// `true` if the `visibility` attribute was set explicitly.
@@ -136,6 +154,15 @@ impl RuleInstance {
             for l in v.labels() {
                 if !out.contains(&l) {
                     out.push(l);
+                }
+            }
+        }
+        for values in self.extra.computed_defaults.values() {
+            for (_, value) in values {
+                for label in value.labels() {
+                    if !out.contains(&label) {
+                        out.push(label);
+                    }
                 }
             }
         }
@@ -406,6 +433,8 @@ pub struct Package {
     /// Targets declared by a symbolic macro outside that macro's namespace
     /// (`target name → macro instance name`); enforced at analysis time.
     pub macro_namespace_violating_targets: BTreeMap<String, String>,
+    /// Source files originally declared by symbolic macros.
+    pub macro_created_sources: std::collections::BTreeSet<String>,
     /// Messages produced while loading (errors, warnings, `print()` output).
     pub events: Vec<PackageEvent>,
     /// `true` if loading reported errors (the package may be partial).

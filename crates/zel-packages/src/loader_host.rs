@@ -330,14 +330,14 @@ fn starlarkify(v: &AttrValue, pkg: &PackageIdentifier) -> Option<Value> {
                                 elems.push(zel_starlark::SelectorElement::Native(sv));
                             }
                         }
-                        SelectPart::Select { entries, .. } => {
+                        SelectPart::Select { entries, no_match_error } => {
                             let map = entries
                                 .iter()
                                 .map(|(cond, ev)| {
                                     (cond.canonical_form(), inner(ev, pkg).unwrap_or(Value::None))
                                 })
                                 .collect();
-                            elems.push(zel_starlark::SelectorElement::Select(map));
+                            elems.push(zel_starlark::SelectorElement::Select { entries: map, no_match_error: no_match_error.clone() });
                         }
                     }
                 }
@@ -775,6 +775,7 @@ impl PackageLoader {
                     rc.outputs_fn = r.outputs_fn.clone();
                     rc.starlark = Some(Arc::new(crate::rule_class::StarlarkRuleSpec {
                         implementation: r.implementation.clone(),
+                        parent_implementations: r.parent_implementations.clone(),
                         kwargs: r.kwargs.clone(),
                         defined_in: format!("{}//BUILD", owner.canonical_form()),
                         definition_digest: String::new(),
@@ -1013,6 +1014,9 @@ impl PackageLoader {
             "exports_files" => self.native_exports_files(ctx, st, &pos, &kw),
             "package_group" => self.native_package_group(ctx, st, &pos, &kw),
             "licenses" => {
+                if !st.lock().unwrap().macro_stack.is_empty() {
+                    return Err(herr(ctx, "licenses() cannot be used inside a symbolic macro"));
+                }
                 check_kwargs("licenses", &kw, &["license_strings", "license_types"])
                     .map_err(|e| herr(ctx, e))?;
                 if pos.len() > 1 {
@@ -1034,10 +1038,10 @@ impl PackageLoader {
                             "licenses() missing 1 required positional argument: license_strings",
                         )
                     })?;
-                let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
-                let loc = fmt_loc(&ctx.last_call_loc);
-                let mut s = st.lock().unwrap();
-                let id = s.id.clone();
+                        let l = str_list_arg(l, "'licenses' operand").map_err(|e| herr(ctx, e))?;
+                        let loc = fmt_loc(&ctx.last_call_loc);
+                        let mut s = st.lock().unwrap();
+                        let id = s.id.clone();
                 let mapping = s.mapping.clone();
                 let cctx = ConvertCtx {
                     pkg: &id,
@@ -1778,6 +1782,9 @@ impl PackageLoader {
                     s.any_target_declared = true;
                 }
             }
+            if !s.macro_stack.is_empty() {
+                s.macro_created_sources.insert(f.clone());
+            }
             s.exported_files.insert(f.clone(), visibility.clone());
             if let Some(lic) = &explicit_licenses {
                 s.exported_licenses.insert(f, lic.clone());
@@ -1886,6 +1893,9 @@ impl PackageLoader {
         check_kwargs("environment_group", kw, &["name", "environments", "defaults"])
             .map_err(|e| herr(ctx, e))?;
         let mut s = st.lock().unwrap();
+        if !s.macro_stack.is_empty() {
+            return Err(herr(ctx, "environment_group() cannot be used inside a symbolic macro"));
+        }
         let id = s.id.clone();
         let mapping = s.mapping.clone();
         let cctx = ConvertCtx {
@@ -1914,6 +1924,18 @@ impl PackageLoader {
         };
         let environments = get_labels("environments")?;
         let defaults = get_labels("defaults")?;
+        if environments.is_empty() {
+            return Err(herr(ctx, "environment_group() requires at least one environment"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for environment in &environments {
+            if !seen.insert(environment) {
+                return Err(herr(
+                    ctx,
+                    format!("duplicate environment '{}' in environment group '{name}'", environment.canonical_form()),
+                ));
+            }
+        }
         for d in &defaults {
             if !environments.contains(d) {
                 return Err(herr(
@@ -2117,7 +2139,9 @@ impl PackageLoader {
         let mut effective_vis: Vec<Label> = match values.get("visibility") {
             Some(AttrValue::LabelList(l)) => l.clone(),
             Some(AttrValue::Select(_)) => Vec::new(),
-            _ if rc.name == "config_setting" => {
+            _ if rc.name == "config_setting"
+                && !(self.cfg.incompatible_enforce_config_setting_visibility
+                    && self.cfg.incompatible_config_setting_private_default_visibility) => {
                 vec![Label::parse_canonical("//visibility:public").unwrap()]
             }
             _ if macro_ctx.is_some() => {
@@ -2129,7 +2153,9 @@ impl PackageLoader {
             effective_vis = crate::pkg_spec::concat_visibility_with_package(&effective_vis, def_pkg);
         }
         if !visibility_explicit {
-            if rc.name == "config_setting" {
+            if rc.name == "config_setting"
+                && !(self.cfg.incompatible_enforce_config_setting_visibility
+                    && self.cfg.incompatible_config_setting_private_default_visibility) {
                 let pub_vis = vec![Label::parse_canonical("//visibility:public").unwrap()];
                 values.insert("visibility".into(), AttrValue::LabelList(pub_vis));
             } else if macro_ctx.is_none() {
@@ -2206,6 +2232,73 @@ impl PackageLoader {
             pkg_default_attrs.push("package_metadata".into());
         }
 
+        // Evaluate each possible configurable input during loading. Analysis selects from these
+        // results, while query sees dependencies from every possible result.
+        let mut computed_defaults = BTreeMap::new();
+        for (attr_name, attr) in &rc.attrs {
+            let Some(Value::UserFunction(def)) = &attr.computed_default else { continue };
+            if values.contains_key(attr_name) {
+                continue;
+            }
+            let mut combinations: Vec<Vec<(String, AttrValue)>> = vec![Vec::new()];
+            for param in &def.params {
+                if param.is_args || param.is_kwargs {
+                    return Err(herr(ctx, format!("invalid parameter '{}' in computed default", param.name)));
+                }
+                let param_value = if param.name == "name" {
+                    AttrValue::Str(name.clone())
+                } else {
+                    let Some(dep) = rc.attr(&param.name).filter(|_| !param.name.starts_with('_')) else {
+                        return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such attribute {} in rule", label.canonical_form(), param.name)));
+                    };
+                    if dep.computed_default.is_some() || dep.late_bound.is_some() || (rc.is_test && param.name == "timeout") {
+                        return Err(herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': No such regular (non computed) attribute '{}'", label.canonical_form(), param.name)));
+                    }
+                    values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
+                };
+                let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
+                let default = rc.attr(&param.name).map(|a| a.default_value()).unwrap_or_else(|| AttrValue::Str(String::new()));
+                let choices = crate::attr::possible_values(&param_value, ty, &default).map_err(|e| herr(ctx, e))?;
+                if combinations.len().saturating_mul(choices.len()) > 64 {
+                    return Err(herr(ctx, format!("computed default of attribute '{attr_name}' exceeds the maximum of 64 combinations")));
+                }
+                let mut next = Vec::new();
+                for combination in &combinations {
+                    for choice in &choices {
+                        let mut combination = combination.clone();
+                        combination.push((param.name.clone(), choice.clone()));
+                        next.push(combination);
+                    }
+                }
+                combinations = next;
+            }
+            let mut results = Vec::new();
+            for combination in combinations {
+                let args = combination.iter().map(|(name, value)| (name.clone(), value.to_starlark_value())).collect();
+                drop(s);
+                let result = ctx.call_value(attr.computed_default.clone().unwrap(), Vec::new(), args)
+                    .map_err(|e| herr(ctx, format!("Cannot compute default value of attribute '{attr_name}' in rule '{}': {}", label.canonical_form(), e.0)))?;
+                s = st.lock().unwrap();
+                let converted = if matches!(result, Value::None) {
+                    attr.default_value()
+                } else {
+                    match (&attr.ty, &result) {
+                        (AttrType::Label, Value::Label(_)) => {}
+                        (AttrType::LabelList, Value::List(_) | Value::Tuple(_)) => {
+                            let items = zel_starlark::eval::builtins::value_to_sequence(&result).map_err(|e| herr(ctx, e.to_string()))?;
+                            if items.iter().any(|v| !matches!(v, Value::Label(_))) {
+                                return Err(herr(ctx, format!("computed default of attribute '{attr_name}' expected a list of labels")));
+                            }
+                        }
+                        _ => return Err(herr(ctx, format!("computed default of attribute '{attr_name}' returned {}, expected {}", result.type_name(), attr.ty.name()))),
+                    }
+                    convert_plain(&result, attr.ty, attr_name, &cctx).map_err(|e| herr(ctx, e))?
+                };
+                results.push((combination, converted));
+            }
+            computed_defaults.insert(attr_name.clone(), results);
+        }
+
         // Non-fatal validations.
         let mut soft_errors: Vec<String> = Vec::new();
         if rc.attr("size").is_some() {
@@ -2263,29 +2356,27 @@ impl PackageLoader {
         // rule-class attribute declaration order (`Rule.java`, `ImplicitOutputsFunction.java`).
         let mut out_labels: Vec<Label> = Vec::new();
         let implicit_templates: Vec<(String, String)> = if let Some(cb) = &rc.outputs_fn {
-            let mut attr_fields: BTreeMap<String, Value> = BTreeMap::new();
-            attr_fields.insert("name".to_string(), Value::String(name.clone()));
-            for an in &rc.attr_order {
-                if an == "name" {
-                    continue;
-                }
-                let Some(attr_def) = rc.attr_or_implicit(an) else {
-                    continue;
+            let Value::UserFunction(def) = cb else {
+                return Err(herr(ctx, "invalid implicit outputs function"));
+            };
+            let mut args = BTreeMap::new();
+            for param in &def.params {
+                let an = &param.name;
+                let val = if an == "name" {
+                    AttrValue::Str(name.clone())
+                } else {
+                    let Some(attr_def) = rc.attr_or_implicit(an) else {
+                        return Err(herr(ctx, format!("Attribute '{an}' either doesn't exist or uses a select()")));
+                    };
+                    if matches!(values.get(an), Some(AttrValue::Select(_))) {
+                        return Err(herr(ctx, format!("Attribute '{an}' either doesn't exist or uses a select()")));
+                    }
+                    values.get(an).cloned().unwrap_or_else(|| attr_def.default_value())
                 };
-                // `AttributeMap.isConfigurable`: an attribute is configurable on an instance
-                // only when its stored value is a `select()` (`SelectorList`).
-                if !matches!(values.get(an), Some(AttrValue::Select(_))) {
-                    let val = values
-                        .get(an)
-                        .cloned()
-                        .unwrap_or_else(|| attr_def.default_value());
-                    let pub_name = an.replace(['$', ':'], "_");
-                    attr_fields.insert(pub_name, val.to_value());
-                }
+                args.insert(an.clone(), val.to_starlark_value());
             }
-            let attrs_struct = Value::Struct(Arc::new(StructValue::new(attr_fields)));
             drop(s);
-            let res = ctx.call_value(cb.clone(), vec![attrs_struct], BTreeMap::new())?;
+            let res = ctx.call_value(cb.clone(), vec![], args)?;
             s = st.lock().unwrap();
             let Value::Dict(d) = res else {
                 return Err(herr(
@@ -2313,24 +2404,28 @@ impl PackageLoader {
             rc.implicit_outputs.clone()
         };
         let mut seen_implicit: BTreeSet<String> = BTreeSet::new();
+        let mut implicit_outputs = Vec::new();
         for (okey, tmpl) in &implicit_templates {
             let expanded = expand_implicit_outputs(tmpl, &name, &values, rc)
                 .map_err(|e| herr(ctx, format!("For attribute '{okey}' in outputs: {e}")))?;
-            if rc.outputs_fn.is_some() && expanded.len() != 1 {
+            if rc.is_starlark && expanded.len() != 1 {
                 return Err(herr(
                     ctx,
                     format!("For attribute '{okey}' in outputs: Invalid placeholder(s) in template"),
                 ));
             }
+            let mut labels = Vec::new();
             for text in expanded {
                 if text == "." {
                     return Err(herr(ctx, "output file name can't be equal '.'"));
                 }
-                if seen_implicit.insert(text.clone()) {
-                    let l = Label::create(id.clone(), &text).map_err(|e| herr(ctx, e.to_string()))?;
-                    out_labels.push(l);
+                let l = Label::create(id.clone(), &text).map_err(|e| herr(ctx, e.to_string()))?;
+                if seen_implicit.insert(text) {
+                    out_labels.push(l.clone());
                 }
+                labels.push(l);
             }
+            implicit_outputs.push((okey.clone(), labels));
         }
         for an in &rc.attr_order {
             match values.get(an) {
@@ -2430,7 +2525,9 @@ impl PackageLoader {
             }
         }
         // Same file as input and output.
-        for v in values.values() {
+        for v in values.values().chain(
+            computed_defaults.values().flat_map(|cases| cases.iter().map(|(_, value)| value)),
+        ) {
             for l in v.labels() {
                 if l.package_identifier() == &id && seen_outs.contains_key(l.name()) {
                     return Err(herr(
@@ -2585,12 +2682,15 @@ impl PackageLoader {
             extra: RuleExtra {
                 rule_class: Some(Arc::clone(rc)),
                 attr_values: values,
+                implicit_outputs,
+                computed_defaults,
                 location: Some(rule_loc.clone()),
                 generator_name: generator_name.clone(),
                 generator_function,
                 generator_location,
                 instantiation_stack,
                 macro_instance: symbolic_macro_instance,
+                macro_visibility_chain: s.macro_visibility_chain.clone(),
                 effective_visibility: effective_vis,
                 visibility_explicit,
                 pkg_default_attrs,
@@ -2755,6 +2855,11 @@ impl PackageLoader {
         check_positional_args(&fname, &pos, &kw, positional).map_err(|e| herr(ctx, e))?;
         for (name, value) in positional.iter().zip(pos) {
             kw.insert((*name).to_string(), value);
+        }
+        if !matches!(kind, "label" | "label_list")
+            && matches!(kw.get("default"), Some(Value::UserFunction(_)))
+        {
+            return Err(herr(ctx, format!("function defaults are not allowed for attr.{kind}")));
         }
         for bkey in ["mandatory", "allow_empty", "executable", "skip_validations"] {
             if let Some(v) = kw.get(bkey) {
@@ -3001,6 +3106,9 @@ impl PackageLoader {
         }
         if let Some(Value::Bool(true)) = s.fields.get("executable") {
             a.executable = true;
+        }
+        if let Some(Value::Bool(true)) = s.fields.get("skip_validations") {
+            a.skip_validations = true;
         }
         match s.fields.get("cfg") {
             Some(Value::String(c)) if c == "exec" || c == "host" => a.cfg_exec = true,
@@ -3383,6 +3491,9 @@ impl PackageLoader {
                     return Err(herr(ctx, "attrs keys must be strings"));
                 };
                 let attr = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if attr.computed_default.is_some() {
+                    return Err(herr(ctx, format!("Aspect attribute '{k}' ({}) with computed default value is unsupported.", attr.ty.name())));
+                }
                 if !k.starts_with('_') {
                     let simple = matches!(attr.ty, AttrType::Bool | AttrType::Int | AttrType::String);
                     if !simple {
@@ -3716,6 +3827,7 @@ impl PackageLoader {
         let mut outputs: Vec<(String, String)> = Vec::new();
         let mut outputs_fn: Option<Value> = None;
         let mut parent_kwargs: BTreeMap<String, Value> = BTreeMap::new();
+        let mut parent_implementations: Vec<Value> = Vec::new();
         if let Some(p) = kw.get("parent") {
             if !matches!(p, Value::None) {
                 let Value::Host(kind, pid) = p else {
@@ -3754,6 +3866,8 @@ impl PackageLoader {
                 outputs.extend(pr.outputs.clone());
                 outputs_fn = pr.outputs_fn.clone();
                 parent_kwargs = pr.kwargs.clone();
+                parent_implementations.push(pr.implementation.clone());
+                parent_implementations.extend(pr.parent_implementations.iter().cloned());
             }
         }
         if let Some(init) = kw.get("initializer") {
@@ -3931,6 +4045,17 @@ impl PackageLoader {
                     }
                 }
                 let parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if matches!(parsed.computed_default, Some(Value::UserFunction(_))) {
+                    if !matches!(parsed.ty, AttrType::Label | AttrType::LabelList) {
+                        return Err(herr(ctx, format!("function defaults are not allowed for attribute type '{}'", parsed.ty.name())));
+                    }
+                    if !k.starts_with('_') {
+                        return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
+                    }
+                }
+                if parsed.late_bound.is_some() && !k.starts_with('_') {
+                    return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
+                }
                 if let Some(pos) = attrs.iter().position(|existing| existing.name == k) {
                     attrs[pos] = parsed;
                 } else {
@@ -3955,6 +4080,15 @@ impl PackageLoader {
                 }
                 other => return Err(herr(ctx, type_mismatch("outputs", other, "dict or function", "rule"))),
             }
+        }
+        if attrs.len() > 200 {
+            return Err(herr(
+                ctx,
+                format!(
+                    "rule() may not declare more than 200 attributes (got {})",
+                    attrs.len()
+                ),
+            ));
         }
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
@@ -4039,6 +4173,7 @@ impl PackageLoader {
             initializers,
             class: None,
             implementation,
+            parent_implementations,
             kwargs: rest_kwargs,
             definition_stack,
         });
@@ -4361,12 +4496,12 @@ impl PackageLoader {
         };
         pos.remove(0);
         let idx: usize = id.parse().unwrap_or(usize::MAX);
-        let (mname, attrs, is_finalizer) = {
+        let (mname, attrs, is_finalizer, definition_package) = {
             let reg = self.registry.lock().unwrap();
             let Some(m) = reg.macros.get(idx) else {
                 return Err(herr(ctx, "unknown macro"));
             };
-            (m.name.clone(), m.attrs.clone(), m.finalizer)
+            (m.name.clone(), m.attrs.clone(), m.finalizer, m.def_pkg.clone())
         };
         let Some(mname) = mname else {
             return Err(herr(ctx, "Invalid macro hasn't been exported by a bzl file"));
@@ -4512,7 +4647,7 @@ impl PackageLoader {
                     ));
                 }
             }
-            if s.macro_stack.is_empty() {
+            if s.macro_stack.is_empty() && s.lazy_target.is_none() {
                 for (k, v) in &values {
                     if k == "visibility"
                         || k == "compatible_with"
@@ -4540,6 +4675,37 @@ impl PackageLoader {
                     }
                 }
             }
+            fn delegation_labels(value: &AttrValue) -> Vec<Label> {
+                match value {
+                    AttrValue::Select(parts) => parts
+                        .iter()
+                        .flat_map(|part| match part {
+                            crate::attr::SelectPart::Plain(value) => delegation_labels(value),
+                            crate::attr::SelectPart::Select { entries, .. } => entries
+                                .iter()
+                                .flat_map(|(_, value)| delegation_labels(value))
+                                .collect(),
+                        })
+                        .collect(),
+                    _ => value.labels(),
+                }
+            }
+            let delegated_labels = attrs
+                .iter()
+                .filter(|a| {
+                    !a.name.starts_with('_')
+                        && !matches!(a.name.as_str(), "visibility" | "compatible_with" | "restricted_to" | "package_metadata")
+                        && matches!(a.ty, AttrType::Label | AttrType::LabelList | AttrType::LabelListDict | AttrType::LabelKeyedStringDict | AttrType::StringKeyedLabelDict)
+                })
+                .filter_map(|a| values.get(&a.name))
+                .flat_map(delegation_labels)
+                .collect();
+            let mut visibility_chain = s.macro_visibility_chain.clone();
+            visibility_chain.push(crate::MacroVisibilityContext {
+                definition_package,
+                delegated_labels,
+                is_finalizer,
+            });
             // `MacroClass.instantiateAndAddMacro`: the macro's `visibility` is what was passed (else the
             // package default, or private inside another macro) concatenated with the instantiation
             // site's package (`RuleVisibility.concatWithPackage`).
@@ -4585,6 +4751,7 @@ impl PackageLoader {
                 name: inst_name,
                 values,
                 parent,
+                visibility_chain,
                 location: loc,
             };
             s.any_target_declared = true;
@@ -4592,6 +4759,10 @@ impl PackageLoader {
             let top = s.macro_stack.is_empty();
             if defer {
                 s.finalizer_queue.push_back(call);
+                return Ok(Value::None);
+            }
+            if top && s.lazy_target.is_some() {
+                s.macro_queue.push_back(call);
                 return Ok(Value::None);
             }
             (call, top)
@@ -4631,7 +4802,7 @@ impl PackageLoader {
                 m.attrs.iter().map(|a| a.name.clone()).collect::<Vec<_>>(),
             )
         };
-        {
+        let previous_visibility_chain = {
             let mut s = st.lock().unwrap();
             let pkg_id = s.id.clone();
             s.macro_stack
@@ -4640,7 +4811,8 @@ impl PackageLoader {
                 .push((call.location.clone(), def_name.clone(), dloc, false));
             s.active_macro_ids
                 .push((call.macro_id, call.name.clone(), pkg_id, macro_type_str));
-        }
+            std::mem::replace(&mut s.macro_visibility_chain, call.visibility_chain.clone())
+        };
         let mut kwargs: BTreeMap<String, Value> = BTreeMap::new();
         for k in &attr_names {
             kwargs.insert(k.clone(), Value::None);
@@ -4656,6 +4828,7 @@ impl PackageLoader {
             s.macro_stack.pop();
             s.macro_frames.pop();
             s.active_macro_ids.pop();
+            s.macro_visibility_chain = previous_visibility_chain;
         }
         match res {
             Ok(Value::None) => Ok(()),
@@ -4703,6 +4876,157 @@ impl PackageLoader {
                 let (loc, msg) = split_location(&dedup_location(&e.0));
                 st.lock().unwrap().error(loc, msg);
                 all_ok = false;
+            }
+        }
+    }
+
+    fn run_macro_queue_for_target(
+        self: &Arc<Self>,
+        ctx: &mut EvalContext,
+        st: &Arc<Mutex<PackageState>>,
+        target_name: &str,
+    ) -> bool {
+        fn needs_full_expansion(state: &PackageState) -> bool {
+            !state.finalizer_queue.is_empty()
+                || !state.environment_groups.is_empty()
+                || state.targets.values().any(
+                    |target| matches!(target, Target::Rule(rule) if rule.rule_class == "test_suite"),
+                )
+        }
+
+        fn add_references(
+            state: &PackageState,
+            target_name: &str,
+            needed_names: &mut BTreeSet<String>,
+        ) {
+            let Some(Target::Rule(rule)) = state.targets.get(target_name) else {
+                return;
+            };
+            for (attr_name, value) in &rule.extra.attr_values {
+                let output = rule
+                    .extra
+                    .rule_class
+                    .as_ref()
+                    .and_then(|class| class.attr(attr_name))
+                    .is_some_and(|attr| {
+                        matches!(
+                            attr.ty,
+                            AttrType::Output | AttrType::OutputList
+                        )
+                    });
+                if !output {
+                    for label in value.labels() {
+                        if label.package_identifier() == &state.id {
+                            needed_names.insert(label.name().to_string());
+                        }
+                    }
+                }
+            }
+            for cases in rule.extra.computed_defaults.values() {
+                for (_, value) in cases {
+                    for label in value.labels() {
+                        if label.package_identifier() == &state.id {
+                            needed_names.insert(label.name().to_string());
+                        }
+                    }
+                }
+            }
+        }
+
+        {
+            let state = st.lock().unwrap();
+            if needs_full_expansion(&state) {
+                drop(state);
+                return self.run_macro_queue(ctx, st);
+            }
+        }
+
+        let mut needed_names = BTreeSet::from([target_name.to_string()]);
+        {
+            let state = st.lock().unwrap();
+            add_references(&state, target_name, &mut needed_names);
+        }
+
+        let mut all_ok = true;
+        loop {
+            let calls = {
+                let mut state = st.lock().unwrap();
+                std::mem::take(&mut state.macro_queue)
+            };
+            if calls.is_empty() {
+                return all_ok;
+            }
+
+            let mut pending = std::collections::VecDeque::new();
+            let mut expanded = false;
+            for call in calls {
+                if !needed_names
+                    .iter()
+                    .any(|target| name_within_macro_namespace(target, &call.name))
+                {
+                    pending.push_back(call);
+                    continue;
+                }
+
+                {
+                    let mut state = st.lock().unwrap();
+                    for (name, value) in &call.values {
+                        if matches!(
+                            name.as_str(),
+                            "visibility" | "compatible_with" | "restricted_to" | "package_metadata"
+                        ) {
+                            continue;
+                        }
+                        for label in value.labels() {
+                            if label.package_identifier() == &state.id {
+                                needed_names.insert(label.name().to_string());
+                            }
+                            state
+                                .top_level_macro_labels
+                                .push((label, call.location.clone()));
+                        }
+                    }
+                }
+
+                let previous_targets: BTreeSet<String> = st
+                    .lock()
+                    .unwrap()
+                    .targets
+                    .keys()
+                    .cloned()
+                    .collect();
+                if let Err(error) = self.invoke_macro_call(ctx, st, call) {
+                    let (location, message) = split_location(&dedup_location(&error.0));
+                    st.lock().unwrap().error(location, message);
+                    all_ok = false;
+                }
+                {
+                    let state = st.lock().unwrap();
+                    let new_targets: Vec<String> = state
+                        .targets
+                        .keys()
+                        .filter(|name| !previous_targets.contains(*name))
+                        .cloned()
+                        .collect();
+                    for name in new_targets {
+                        add_references(&state, &name, &mut needed_names);
+                    }
+                    if needs_full_expansion(&state) {
+                        drop(state);
+                        let mut state = st.lock().unwrap();
+                        state.macro_queue = pending;
+                        drop(state);
+                        return all_ok && self.run_macro_queue(ctx, st);
+                    }
+                }
+                expanded = true;
+            }
+
+            let mut state = st.lock().unwrap();
+            state.macro_queue = pending;
+            if !expanded {
+                state.macro_queue.clear();
+                return all_ok;
             }
         }
     }
@@ -4762,8 +5086,14 @@ impl PackageLoader {
         // Collect in-package label references from non-symbolic-macro rules and top-level macro
         // explicit attributes (`Package.java` / `TargetRecorder.java`).
         let mut refs: Vec<(Label, String)> = Vec::new();
-        for (_, t) in s.targets.iter() {
+        for (target_name, t) in s.targets.iter() {
             if let Target::Rule(r) = t {
+                if s.lazy_target
+                    .as_deref()
+                    .is_some_and(|lazy_target| lazy_target != target_name)
+                {
+                    continue;
+                }
                 if r.extra.macro_instance.is_some() {
                     continue;
                 }
@@ -4781,6 +5111,13 @@ impl PackageLoader {
                     }
                     for l in v.labels() {
                         refs.push((l, rloc.clone()));
+                    }
+                }
+                for cases in r.extra.computed_defaults.values() {
+                    for (_, value) in cases {
+                        for label in value.labels() {
+                            refs.push((label, rloc.clone()));
+                        }
                     }
                 }
             }
@@ -4806,7 +5143,12 @@ impl PackageLoader {
                 l.name().to_string(),
                 Target::InputFile { label: l.clone() },
             );
-            if let Some(dv) = &default_vis {
+            if self.cfg.semantics.incompatible_no_implicit_file_export {
+                s.exported_files.insert(
+                    l.name().to_string(),
+                    vec![Label::parse_canonical("//visibility:private").unwrap()],
+                );
+            } else if let Some(dv) = &default_vis {
                 s.exported_files
                     .entry(l.name().to_string())
                     .or_insert_with(|| dv.clone());

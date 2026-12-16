@@ -436,6 +436,7 @@ pub fn acquire_lock(
     let start = Instant::now();
     let mut multiple_attempts = false;
     let mut owner: Option<String> = None;
+    let mut missing_parent_retries = 0;
     loop {
         let mut oo = OpenOptions::new();
         oo.read(true).write(true).create(true).truncate(false);
@@ -455,6 +456,16 @@ pub fn acquire_lock(
         let mut file = match oo.open(path) {
             Ok(f) => f,
             Err(e) => {
+                // The directory can vanish between its creation and this open, e.g. when an
+                // `--expunge_async` leftover helper removes the empty output base. Recreate it.
+                if e.kind() == io::ErrorKind::NotFound && missing_parent_retries < 5 {
+                    if let Some(parent) = path.parent() {
+                        if fs::create_dir_all(parent).is_ok() {
+                            missing_parent_retries += 1;
+                            continue;
+                        }
+                    }
+                }
                 let _ = writeln!(
                     err,
                     "FATAL: open failed for {name} lock: {}",
@@ -550,6 +561,60 @@ pub fn acquire_lock(
         multiple_attempts = true;
         drop(file);
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// Finishes `--expunge_async` on Windows (see `zel_server::commands::clean`).
+///
+/// Waits for the old server (`server_pid`, the process that ran the clean) to exit, so it can no
+/// longer write below the output base, then takes the output-base lock so no command is starting
+/// up there, and deletes only the directories stamped with this expunge's marker. Anything a
+/// later command created at the same paths has no marker and is left alone.
+#[cfg(windows)]
+pub fn run_async_expunge_leftover(
+    output_base: &Path,
+    server_pid: i32,
+    token: &str,
+) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while zel_server::sys::process_alive(server_pid) {
+        if Instant::now() >= deadline {
+            return Err(io::Error::other(format!(
+                "server {server_pid} is still running"
+            )));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let (lock, _) =
+        acquire_output_base_lock(output_base, false, true, &mut io::sink()).map_err(|code| {
+            io::Error::other(format!(
+                "cannot lock {} (exit code {code})",
+                output_base.display()
+            ))
+        })?;
+    let marker = zel_server::commands::clean::leftover_marker_name(token);
+    for entry in fs::read_dir(output_base)?.flatten() {
+        let path = entry.path();
+        let is_plain_dir = entry
+            .file_type()
+            .is_ok_and(|t| t.is_dir() && !t.is_symlink());
+        if is_plain_dir && path.join(&marker).exists() {
+            zel_server::commands::clean::run_async_deletion(&path)?;
+        }
+    }
+    // Remove the lock file and the output base only if nothing else lives there now. The lock file
+    // may be removed while held (it is opened with FILE_SHARE_DELETE).
+    let only_lock_left = fs::read_dir(output_base)?
+        .flatten()
+        .all(|e| e.file_name() == "lock");
+    if only_lock_left {
+        let _ = fs::remove_file(output_base.join("lock"));
+    }
+    drop(lock);
+    match fs::remove_dir(output_base) {
+        Ok(()) => Ok(()),
+        // Not empty (a later command is using it) or already gone: nothing more to do.
+        Err(_) => Ok(()),
     }
 }
 
@@ -1217,57 +1282,7 @@ fn random_cookie() -> String {
 }
 
 #[cfg(windows)]
-pub(crate) fn spawn_without_inherited_stdio(cmd: &mut Command) -> io::Result<std::process::Child> {
-    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetStdHandle(n_std_handle: u32) -> *mut core::ffi::c_void;
-        fn GetHandleInformation(h_object: *mut core::ffi::c_void, lpdw_flags: *mut u32) -> i32;
-        fn SetHandleInformation(
-            h_object: *mut core::ffi::c_void,
-            dw_mask: u32,
-            dw_flags: u32,
-        ) -> i32;
-    }
-    const STD_INPUT_HANDLE: u32 = (-10i32) as u32;
-    const STD_OUTPUT_HANDLE: u32 = (-11i32) as u32;
-    const STD_ERROR_HANDLE: u32 = (-12i32) as u32;
-    const HANDLE_FLAG_INHERIT: u32 = 0x0000_0001;
-    let invalid = (-1isize) as *mut core::ffi::c_void;
-
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    struct Restore([(*mut core::ffi::c_void, u32); 3]);
-    impl Drop for Restore {
-        fn drop(&mut self) {
-            for &(h, old) in &self.0 {
-                if !h.is_null() {
-                    unsafe {
-                        let _ =
-                            SetHandleInformation(h, HANDLE_FLAG_INHERIT, old & HANDLE_FLAG_INHERIT);
-                    }
-                }
-            }
-        }
-    }
-    let mut saved = [(std::ptr::null_mut(), 0u32); 3];
-    for (i, id) in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE]
-        .into_iter()
-        .enumerate()
-    {
-        let h = unsafe { GetStdHandle(id) };
-        if !h.is_null() && h != invalid {
-            let mut flags = 0u32;
-            if unsafe { GetHandleInformation(h, &mut flags) } != 0 {
-                saved[i] = (h, flags);
-                unsafe {
-                    let _ = SetHandleInformation(h, HANDLE_FLAG_INHERIT, 0);
-                }
-            }
-        }
-    }
-    let _restore = Restore(saved);
-    cmd.spawn()
-}
+pub(crate) use zel_server::sys::spawn_without_inherited_stdio;
 
 fn start_server(
     spec: &ServerSpec<'_>,
@@ -1278,6 +1293,18 @@ fn start_server(
     let env_err = |m: String| (ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code(), m);
     fs::create_dir_all(&server_dir)
         .map_err(|e| env_err(format!("cannot create {}: {e}", server_dir.display())))?;
+    // This directory is now in use again: tell a pending `--expunge_async` helper (Windows) not to
+    // delete it.
+    if let Ok(rd) = fs::read_dir(&server_dir) {
+        for e in rd.flatten() {
+            if e.file_name()
+                .to_string_lossy()
+                .starts_with(zel_server::commands::clean::LEFTOVER_MARKER_PREFIX)
+            {
+                let _ = fs::remove_file(e.path());
+            }
+        }
+    }
     // Minimal install base: marker with the key (the binary's digest).
     let ib = Path::new(spec.install_base);
     let _ = fs::create_dir_all(ib);
@@ -1675,7 +1702,9 @@ pub fn await_server_exit(server_dir: &Path, pid: i32) {
 /// Environment passed to the server in `RunRequest` is the daemon's own; we only need this to
 /// keep the signature tidy for callers.
 pub fn client_env() -> HashMap<String, String> {
-    std::env::vars().collect()
+    std::env::vars()
+        .filter(|(k, _)| crate::is_forwardable_env_name(k))
+        .collect()
 }
 
 #[cfg(test)]

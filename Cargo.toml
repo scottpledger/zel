@@ -59,6 +59,7 @@ rustls-rustcrypto = "0.0.2-alpha"
 ruzstd = "=0.8.1"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
+libc = "0.2"
 
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.

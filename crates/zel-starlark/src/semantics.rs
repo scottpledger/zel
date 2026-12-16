@@ -32,7 +32,7 @@ pub struct StarlarkSemantics {
 
     // Depset and Collection Semantics Flags
     pub incompatible_always_check_depset_elements: bool,
-    pub nested_set_depth_limit: u32,
+    pub nested_set_depth_limit: i32,
     pub nested_set_count_limit: u32,
     pub nested_set_count_limit_allowlist: Vec<String>,
 
@@ -101,7 +101,7 @@ pub struct StarlarkSemantics {
 impl Default for StarlarkSemantics {
     fn default() -> Self {
         Self {
-            experimental_starlark_type_syntax: false,
+            experimental_starlark_type_syntax: true,
             experimental_starlark_types: false,
             experimental_starlark_static_type_checking: false,
             experimental_starlark_dynamic_type_checking: false,
@@ -133,7 +133,7 @@ impl Default for StarlarkSemantics {
             incompatible_simplify_unconditional_selects_in_rule_attrs: true,
             incompatible_unambiguous_label_stringification: false,
 
-            experimental_builtins_bzl_path: String::new(),
+            experimental_builtins_bzl_path: "%bundled%".to_string(),
             experimental_builtins_injection_override: Vec::new(),
             experimental_builtins_dummy: false,
             experimental_google_legacy_api: false,

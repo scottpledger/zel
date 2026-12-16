@@ -188,6 +188,7 @@ toolchain(
         downloader_rewriter: None,
         semantics_fingerprint: vec![],
         download_retries: 0,
+        experimental_scale_timeouts: "1.0".into(),
         force: false,
         bazel_version: "9.3.2".into(),
         repo_contents_cache: None,
@@ -196,10 +197,12 @@ toolchain(
         incompatible_enable_deprecated_label_apis: true,
         incompatible_no_implicit_watch_label: true,
         isolated_extension_usages: false,
+        single_package_toolchain_binding: false,
         main_mapping_errors: false,
         nofetch: false,
         credential_helpers: vec![],
         incompatible_use_cc_configure_from_rules_cc: true,
+        incompatible_require_repo_extension_metadata: "false".to_string(),
     };
 
     let session = Session::open(cfg).unwrap_or_else(|e| panic!("Session::open: {}", e.message));

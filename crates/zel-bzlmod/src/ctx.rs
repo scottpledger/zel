@@ -43,6 +43,7 @@ pub struct CtxData {
 }
 
 pub struct PendingDownload {
+    pub owner: usize,
     #[allow(clippy::type_complexity)]
     pub receiver: Option<
         std::sync::mpsc::Receiver<(Result<crate::download::DownloadResult, String>, Vec<String>)>,
@@ -56,6 +57,8 @@ pub struct PendingDownload {
     pub extract_opts: Option<ExtractOptions>,
     pub deferred: Option<String>,
     pub canonical: String,
+    pub urls: Vec<String>,
+    pub report_cache_hit: bool,
 }
 
 fn register_pending_download(rt: &Arc<Rt>, pd: PendingDownload) -> usize {
@@ -88,6 +91,30 @@ fn wait_pending_download(rt: &Arc<Rt>, id_str: &str) -> Result<Value, StarlarkEr
         Err(_) => return err("Download thread terminated unexpectedly"),
     };
     finish_download(rt, pd, r, warnings)
+}
+
+pub(crate) fn finish_pending_downloads(rt: &Arc<Rt>, owner: usize) -> Result<(), StarlarkError> {
+    let ids: Vec<usize> = rt
+        .state
+        .lock()
+        .unwrap()
+        .pending_downloads
+        .iter()
+        .enumerate()
+        .filter_map(|(id, download)| download.as_ref().filter(|d| d.owner == owner).map(|_| id))
+        .collect();
+    let mut first_error = None;
+    for id in ids {
+        if let Err(e) = wait_pending_download(rt, &id.to_string()) {
+            if first_error.is_none() {
+                first_error = Some(e);
+            }
+        }
+    }
+    match first_error {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Completes a download like `StarlarkBaseExternalContext.completeDownload` (plus extraction for
@@ -123,10 +150,13 @@ fn finish_download(
             return err(e);
         }
     };
-    if res.from_cache {
-        let url = res.url.clone();
-        let hit_url = if url.is_empty() { String::new() } else { url };
-        CTX_CACHE_HITS.with(|h| h.borrow_mut().push((res.sha256.clone(), hit_url)));
+    if res.from_cache && pd.report_cache_hit {
+        let hit_url = if res.url.is_empty() {
+            pd.urls.first().cloned().unwrap_or_default()
+        } else {
+            res.url.clone()
+        };
+        record_cache_hit(res.sha256.clone(), hit_url);
     }
     if let Some(m) = pd.deferred {
         return err(m);
@@ -157,6 +187,15 @@ thread_local! {
     /// Repository-cache hits of downloads done by repository rules of the repo currently being fetched
     /// (`CacheHitReportingModule`): `(hash, url)`.
     pub(crate) static CTX_CACHE_HITS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_cache_hit(hash: String, url: String) {
+    CTX_CACHE_HITS.with(|hits| {
+        let mut hits = hits.borrow_mut();
+        if !hits.iter().any(|hit| hit.0 == hash && hit.1 == url) {
+            hits.push((hash, url));
+        }
+    });
 }
 
 /// Frames an archive extraction failure the way Bazel's `DecompressorValue` reports it.
@@ -1128,9 +1167,9 @@ pub fn build_attr_struct(
         out.push((n.clone(), v));
     }
     let m: BTreeMap<String, Value> = out.into_iter().collect();
-    Ok(Value::Struct(Arc::new(
-        zel_starlark::StructValue::new_attr(m),
-    )))
+    let value = Value::Struct(Arc::new(zel_starlark::StructValue::new_attr(m)));
+    value.freeze();
+    Ok(value)
 }
 
 pub fn host_os_name() -> &'static str {
@@ -1179,7 +1218,15 @@ pub fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::ParentDir => {
-                out.pop();
+                // Only a normal component can be cancelled; a leading `..` on a relative path is
+                // kept, and `..` at a root stays at the root (`StarlarkPath`/`PathFragment`).
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                }
             }
             Component::CurDir => {}
             o => out.push(o.as_os_str()),
@@ -1642,7 +1689,13 @@ fn dispatch_object_inner(
                     names.into_iter().map(|n| path_value(&p.join(n))).collect(),
                 ))
             }
-            "exists" | "is_dir" | "realpath" | "basename" | "dirname" => path_attr(&p, member),
+            "exists" | "is_dir" | "realpath" | "basename" | "dirname" => {
+                let value = path_attr(&p, member)?;
+                err(format!(
+                    "{NOFN}'{}' object is not callable",
+                    value.type_name()
+                ))
+            }
             other => err(format!("'path' value has no field or method '{other}'")),
         };
     }
@@ -1658,6 +1711,28 @@ fn dispatch_object_inner(
         return err(format!(
             "'pending_download' object has no member '{member}'"
         ));
+    }
+    if kind == "wasm_module" {
+        let entry = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_module(i));
+        return match (member, entry) {
+            ("path", Some(e)) => Ok(e.path),
+            (_, None) => err("invalid wasm_module"),
+            (other, _) => err(format!(
+                "'wasm_module' value has no field or method '{other}'"
+            )),
+        };
+    }
+    if kind == "wasm_exec_result" {
+        let r = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_result(i));
+        return match (member, r) {
+            ("return_code", Some((c, _, _))) => Ok(int_value(c)),
+            ("output", Some((_, o, _))) => Ok(str_value(o)),
+            ("error_message", Some((_, _, e))) => Ok(str_value(e)),
+            (_, None) => err("invalid wasm_exec_result"),
+            (other, _) => err(format!(
+                "'wasm_exec_result' value has no field or method '{other}'"
+            )),
+        };
     }
     if kind == "exec_result" {
         let idx: usize = id.parse().unwrap_or(usize::MAX);
@@ -1697,7 +1772,12 @@ fn dispatch_object_inner(
                 Ok(Value::Bool(data.root_has_non_dev))
             }
             "facts" if kind == "module_ctx" => Ok(data.facts.clone()),
-            "is_isolated" if kind == "module_ctx" => Ok(Value::Bool(data.is_isolated)),
+            "is_isolated" if kind == "module_ctx" && rt.opts.isolated_extension_usages => {
+                Ok(Value::Bool(data.is_isolated))
+            }
+            "is_isolated" if kind == "module_ctx" => err(
+                "is_isolated is experimental and unavailable without --experimental_isolated_extension_usages",
+            ),
             "path"
             | "file"
             | "read"
@@ -1784,7 +1864,13 @@ fn dispatch_object_inner(
             })
         }
         "report_progress" => {
-            let _m = str_arg(args, kwr, 0, "status", "")?;
+            let status = str_arg(args, kwr, 0, "status", "")?;
+            let what = if kind == "module_ctx" {
+                "Evaluating module extension"
+            } else {
+                "Fetching repository"
+            };
+            rt.report_progress(format!("{what} {}; {status}", data.name));
             Ok(Value::None)
         }
         "watch" => {
@@ -1839,7 +1925,7 @@ fn dispatch_object_inner(
                     errno_text(&e)
                 ))
             })?;
-            Ok(str_value(latin1_bytes_to_string(&b)))
+            Ok(str_value(decode_file_bytes(&b)))
         }
         "file" => {
             let v = kwr.get("path").unwrap();
@@ -1847,7 +1933,7 @@ fn dispatch_object_inner(
             data.check_writable(&p)?;
             let content = str_arg(args, kwr, 1, "content", "")?;
             let exec = bool_arg(args, kwr, 2, "executable", true);
-            write_file(&p, content.as_bytes(), exec)?;
+            write_file(&p, &encode_file_string(&content), exec)?;
             Ok(Value::None)
         }
         "template" => {
@@ -1876,7 +1962,8 @@ fn dispatch_object_inner(
                 ))
             })?;
             for (k, val) in subs {
-                content = replace_bytes(&content, k.as_bytes(), val.as_bytes());
+                content =
+                    replace_bytes(&content, &encode_file_string(&k), &encode_file_string(&val));
             }
             let exec = bool_arg(args, kwr, 3, "executable", true);
             write_file(&p, &content, exec)?;
@@ -1885,27 +1972,59 @@ fn dispatch_object_inner(
         "delete" => {
             let v = kwr.get("path").unwrap();
             let p = data.resolve(rt, v)?;
-            if !p.starts_with(&data.dir) {
+            let ignored = if p.starts_with(&data.dir) {
+                false
+            } else if let Ok(rel) = p.strip_prefix(&rt.opts.workspace_root) {
+                let ignore_file = rt.opts.workspace_root.join(".bazelignore");
+                match std::fs::read_to_string(&ignore_file) {
+                    Ok(contents) => zel_packages::lookup::parse_bazelignore(&contents)
+                        .map_err(StarlarkError)?
+                        .iter()
+                        .any(|prefix| !prefix.is_empty() && rel.starts_with(prefix.path_string())),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => return err(format!("error reading {}: {e}", ignore_file.display())),
+                }
+            } else {
+                false
+            };
+            if !p.starts_with(&data.dir) && !ignored {
                 return Ok(Value::Bool(false));
             }
-            let existed = p.symlink_metadata().is_ok();
-            let r = if p.is_dir() && !p.is_symlink() {
-                std::fs::remove_dir_all(&p).is_ok()
-            } else if p.is_symlink() {
-                std::fs::remove_file(&p)
-                    .or_else(|_| std::fs::remove_dir(&p))
-                    .is_ok()
-            } else {
-                std::fs::remove_file(&p).is_ok()
+            let metadata = match p.symlink_metadata() {
+                Ok(metadata) => metadata,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(Value::Bool(false))
+                }
+                Err(e) => {
+                    return err(format!(
+                        "java.io.IOException: {} ({})",
+                        p.display(),
+                        errno_text(&e)
+                    ))
+                }
             };
-            Ok(Value::Bool(existed && r))
+            let r = if metadata.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else if metadata.is_symlink() {
+                std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p))
+            } else {
+                std::fs::remove_file(&p)
+            };
+            r.map_err(|e| {
+                StarlarkError(format!(
+                    "java.io.IOException: {} ({})",
+                    p.display(),
+                    errno_text(&e)
+                ))
+            })?;
+            Ok(Value::Bool(true))
         }
         "rename" => {
             let a = data.resolve(rt, kwr.get("src").unwrap())?;
             let b = data.resolve(rt, kwr.get("dst").unwrap())?;
             data.check_writable(&a)?;
             data.check_writable(&b)?;
-            if b.symlink_metadata().is_ok() {
+            if b.exists() {
                 return err(format!(
                     "java.io.IOException: Could not rename {} to {}: already exists",
                     a.display(),
@@ -2032,9 +2151,14 @@ fn dispatch_object_inner(
                 out
             };
             let timeout = match arg(args, kwr, 1, "timeout") {
-                Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
+                Some(Value::Int(i)) => i
+                    .to_i64()
+                    .ok_or_else(|| StarlarkError("execute timeout is out of range".into()))?,
                 _ => 600,
             };
+            validate_process_args(&argv, timeout)?;
+            let timeout =
+                crate::rt::scale_timeout_seconds(timeout, rt.opts.experimental_scale_timeouts);
             let envm = arg(args, kwr, 2, "environment");
             let quiet = bool_arg(args, kwr, 3, "quiet", true);
             let wd = match arg(args, kwr, 4, "working_directory") {
@@ -2074,11 +2198,7 @@ fn dispatch_object_inner(
                     }
                 }
             }
-            let (code, out, errs) = if argv.is_empty() {
-                (0, vec![], vec![])
-            } else {
-                run_process(&argv, &wd, &env, timeout)?
-            };
+            let (code, out, errs) = run_process(&argv, &wd, &env, timeout)?;
             if !quiet {
                 if !out.is_empty() {
                     rt.info(
@@ -2192,7 +2312,7 @@ fn dispatch_object_inner(
             };
             let extract_opts = if extract_after {
                 Some(ExtractOptions {
-                    strip_prefix,
+                    strip_prefix: (!strip_prefix.is_empty()).then_some(strip_prefix),
                     strip_components: strip_components.max(0) as usize,
                     add_prefix: String::new(),
                     rename_files: rename_files.into_iter().collect(),
@@ -2204,6 +2324,7 @@ fn dispatch_object_inner(
             };
             let downloader = rt.downloader();
             let pd = PendingDownload {
+                owner: idx,
                 receiver: None,
                 output: output.clone(),
                 target: target.clone(),
@@ -2213,6 +2334,8 @@ fn dispatch_object_inner(
                 extract_opts,
                 deferred,
                 canonical: data.canonical.clone(),
+                urls: urls.clone(),
+                report_cache_hit: data.kind == CtxKind::Repository,
             };
             if !block {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -2282,7 +2405,7 @@ fn dispatch_object_inner(
                 .filter(|s| !s.trim().is_empty())
                 .map(String::from);
             let opts = ExtractOptions {
-                strip_prefix,
+                strip_prefix: (!strip_prefix.is_empty()).then_some(strip_prefix),
                 strip_components: strip_components.max(0) as usize,
                 add_prefix: String::new(),
                 rename_files: rename_files.into_iter().collect(),
@@ -2522,10 +2645,12 @@ fn dispatch_object_inner(
                     "WebAssembly module doesn't contain an export named \"{alloc_fn}\""
                 ));
             }
-            Ok(Value::Host(
-                "wasm_module".into(),
-                format!("{}|{}", p.to_string_lossy(), alloc_fn),
-            ))
+            let idx = rt.register_wasm_module(crate::rt::WasmModuleEntry {
+                path: path_value(&p),
+                module: Arc::new(module),
+                allocate_fn: alloc_fn,
+            });
+            Ok(Value::Host("wasm_module".into(), idx.to_string()))
         }
         "execute_wasm" => {
             if !rt.opts.experimental_repository_ctx_execute_wasm {
@@ -2535,46 +2660,91 @@ fn dispatch_object_inner(
                 .ok_or_else(|| StarlarkError("execute_wasm() missing 'module'".into()))?;
             let func_name = str_arg(args, kwr, 1, "function", "")?;
             let input_str = str_arg(args, kwr, 2, "input", "")?;
+            let timeout_secs = match kwr.get("timeout") {
+                Some(Value::Int(i)) => i.to_i64().unwrap_or(i64::MAX),
+                None | Some(Value::None) => 600,
+                Some(other) => {
+                    return err(format!(
+                        "execute_wasm(): for timeout, got {}, want int",
+                        other.type_name()
+                    ))
+                }
+            };
             let mem_limit = match kwr.get("memory_limit").or_else(|| args.get(4)) {
-                Some(Value::Int(i)) => i.to_i64().unwrap_or(64 * 1024 * 1024) as usize,
-                _ => 64 * 1024 * 1024,
+                Some(Value::Int(i)) => {
+                    let n = i.to_i64().unwrap_or(i64::MAX);
+                    if n < 0 {
+                        return err(format!(
+                            "execute_wasm(): memory_limit must not be negative, got {n}"
+                        ));
+                    }
+                    usize::try_from(n).unwrap_or(usize::MAX)
+                }
+                None | Some(Value::None) => 64 * 1024 * 1024,
+                Some(other) => {
+                    return err(format!(
+                        "execute_wasm(): for memory_limit, got {}, want int",
+                        other.type_name()
+                    ))
+                }
             };
 
-            let (path_str, alloc_fn) = match module_arg {
-                Value::Host(k, s) if k == "wasm_module" => {
-                    let parts: Vec<&str> = s.splitn(2, '|').collect();
-                    (
-                        parts[0].to_string(),
-                        parts.get(1).copied().unwrap_or("allocate").to_string(),
-                    )
+            // A `wasm_module` carries its parsed module; a path is read and parsed here.
+            let (module, alloc_fn) = match module_arg {
+                Value::Host(k, id) if k == "wasm_module" => {
+                    let entry = id
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| rt.get_wasm_module(i))
+                        .ok_or_else(|| StarlarkError("invalid wasm_module".into()))?;
+                    ((*entry.module).clone(), entry.allocate_fn)
                 }
                 other => {
                     let watch = str_arg(&[], kwr, 99, "watch", "auto")?;
                     let p = data.resolve(rt, other)?;
                     maybe_watch(rt, &data, &p, &watch)?;
-                    (p.to_string_lossy().to_string(), "allocate".to_string())
+                    if !p.exists() {
+                        return err(format!("execute_wasm(): file not found: {}", p.display()));
+                    }
+                    let content = std::fs::read(&p).map_err(|e| {
+                        StarlarkError(format!(
+                            "execute_wasm(): error reading {}: {e}",
+                            p.display()
+                        ))
+                    })?;
+                    let mut parser = crate::wasm::Parser::new(&content);
+                    match parser.parse_module() {
+                        Ok(m) => (m, "allocate".to_string()),
+                        Err(e) => {
+                            let idx = rt.register_wasm_result((
+                                -1,
+                                String::new(),
+                                format!("Error parsing WebAssembly module: {e}"),
+                            ));
+                            return Ok(Value::Host("wasm_exec_result".into(), idx.to_string()));
+                        }
+                    }
                 }
             };
 
-            let p = std::path::Path::new(&path_str);
-            if !p.exists() {
-                return err(format!("execute_wasm(): file not found: {path_str}"));
-            }
-            let content = std::fs::read(p).map_err(|e| {
-                StarlarkError(format!("execute_wasm(): error reading {path_str}: {e}"))
-            })?;
-
-            let (return_code, output_str, error_msg) = crate::wasm::run_wasm_execution(
-                &content, &func_name, &input_str, &alloc_fn, mem_limit,
-            );
-
-            let mut fields = BTreeMap::new();
-            fields.insert("return_code".into(), int_value(return_code));
-            fields.insert("output".into(), Value::String(output_str));
-            fields.insert("error_message".into(), Value::String(error_msg));
-            Ok(Value::Struct(Arc::new(zel_starlark::StructValue::new(
-                fields,
-            ))))
+            let result = if timeout_secs <= 0 {
+                (
+                    -1,
+                    String::new(),
+                    format!("Error executing {func_name}: timed out"),
+                )
+            } else {
+                crate::wasm::run_wasm_module(
+                    module,
+                    &func_name,
+                    &input_str,
+                    &alloc_fn,
+                    mem_limit,
+                    Some(std::time::Duration::from_secs(timeout_secs as u64)),
+                )
+            };
+            let idx = rt.register_wasm_result(result);
+            Ok(Value::Host("wasm_exec_result".into(), idx.to_string()))
         }
         "repo_metadata" if kind == "repository_ctx" => {
             let reproducible = bool_arg(args, kwr, 0, "reproducible", false);
@@ -2588,12 +2758,10 @@ fn dispatch_object_inner(
                     "attrs_for_reproducibility can only be specified if reproducible is False",
                 );
             }
-            let mut fields = BTreeMap::new();
-            fields.insert("reproducible".into(), Value::Bool(reproducible));
-            fields.insert("attrs_for_reproducibility".into(), attrs.clone());
-            Ok(Value::Struct(Arc::new(zel_starlark::StructValue::new(
-                fields,
-            ))))
+            let mut state = rt.state.lock().unwrap();
+            let id = state.repo_metadata.len();
+            state.repo_metadata.push((reproducible, attrs.clone()));
+            Ok(Value::Host("repo_metadata".into(), id.to_string()))
         }
         "extension_metadata" if kind == "module_ctx" => {
             rt.host_dispatch(_ctx, "extension_metadata", args.to_vec(), kw.clone())
@@ -2613,13 +2781,46 @@ fn errno_text(e: &std::io::Error) -> String {
     }
 }
 
-/// Decodes raw file bytes as Bazel does (ISO-8859-1 chars holding the raw bytes), then re-exposes the
-/// original bytes as the string's UTF-8 content when they are valid UTF-8.
-fn latin1_bytes_to_string(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b.iter().map(|&c| c as char).collect(),
+/// Start of the private-use block that carries bytes which are not valid UTF-8.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+/// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
+/// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
+/// (Bazel keeps raw bytes as ISO-8859-1 chars, which Rust strings cannot round-trip next to Unicode).
+fn decode_file_bytes(mut b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    loop {
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let (good, rest) = b.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap());
+                let bad = e.error_len().unwrap_or(rest.len());
+                for &c in &rest[..bad] {
+                    out.push(char::from_u32(RAW_BYTE_BASE + c as u32).unwrap());
+                }
+                b = &rest[bad..];
+            }
+        }
     }
+}
+
+/// Inverse of [`decode_file_bytes`] for `rctx.file()` / `rctx.template()`.
+fn encode_file_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&cp) {
+            out.push((cp - RAW_BYTE_BASE) as u8);
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 fn is_path_entry_absolute(d: &str, is_windows: bool) -> bool {
@@ -3015,6 +3216,16 @@ fn write_file(p: &Path, content: &[u8], exec: bool) -> Result<(), StarlarkError>
     Ok(())
 }
 
+fn validate_process_args(argv: &[String], timeout_secs: i64) -> Result<(), StarlarkError> {
+    if argv.is_empty() {
+        return err("execute requires at least one argument");
+    }
+    if timeout_secs <= 0 {
+        return err("execute timeout must be greater than zero");
+    }
+    Ok(())
+}
+
 pub fn run_process(
     argv: &[String],
     wd: &Path,
@@ -3023,20 +3234,25 @@ pub fn run_process(
 ) -> Result<(i32, Vec<u8>, Vec<u8>), StarlarkError> {
     use std::io::Read;
     use std::process::{Command, Stdio};
-    if argv.is_empty() {
-        return Ok((0, vec![], vec![]));
-    }
+    validate_process_args(argv, timeout_secs)?;
     let _ = std::fs::create_dir_all(wd);
     #[cfg(windows)]
     let mut cmd = {
         use std::os::windows::process::CommandExt;
-        let prog = if argv[0].contains('/') || argv[0].contains('\\') {
+        let has_sep = argv[0].contains('/') || argv[0].contains('\\');
+        let mut prog = std::path::PathBuf::from(if has_sep {
             argv[0].replace('/', "\\")
         } else {
             argv[0].clone()
-        };
+        });
+        // CreateProcess resolves a relative program path against *this* process's directory, not
+        // the child's `current_dir`, but POSIX (and Bazel) resolve it against the working
+        // directory: rules_cc runs `./get_env.bat` in the repository directory.
+        if has_sep && prog.is_relative() {
+            prog = wd.join(prog);
+        }
         let mut c = Command::new(&prog);
-        if prog == "cmd.exe" {
+        if argv[0] == "cmd.exe" {
             for arg in &argv[1..] {
                 c.raw_arg(arg);
             }
@@ -3105,6 +3321,17 @@ pub fn run_process(
         match child.try_wait() {
             Ok(Some(st)) => {
                 #[cfg(unix)]
+                let terminated_by_sigterm = {
+                    use std::os::unix::process::ExitStatusExt;
+                    st.signal() == Some(15)
+                };
+                #[cfg(unix)]
+                if terminated_by_sigterm {
+                    let _ = t1.join();
+                    let _ = t2.join();
+                    return err("execute command terminated by SIGTERM");
+                }
+                #[cfg(unix)]
                 let exit_code = st.code().unwrap_or_else(|| {
                     use std::os::unix::process::ExitStatusExt;
                     // Java reports a signal death as 128 + signal.
@@ -3152,6 +3379,7 @@ impl Rt {
         let mut d = Downloader::new();
         d.distdirs = self.opts.distdirs.clone();
         d.disable_download = self.opts.disable_download;
+        d.timeout = crate::rt::scale_timeout(d.timeout, self.opts.experimental_scale_timeouts);
         if let Some(c) = &self.opts.repository_cache {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }
@@ -3178,6 +3406,277 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_leading_parent_dirs() {
+        assert_eq!(normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(
+            normalize(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn file_bytes_round_trip_through_string() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        for bytes in [
+            all.clone(),
+            b"caf\xc3\xa9 ok".to_vec(),
+            b"\xff\xfe\xc3".to_vec(),
+            b"a\xe2\x82".to_vec(),
+        ] {
+            assert_eq!(encode_file_string(&decode_file_bytes(&bytes)), bytes);
+        }
+        assert_eq!(decode_file_bytes("é".as_bytes()), "é");
+    }
+
+    fn test_context(dir: PathBuf) -> CtxData {
+        CtxData {
+            kind: CtxKind::Repository,
+            name: "test+".into(),
+            original_name: "test".into(),
+            canonical: "test+".into(),
+            dir,
+            attr: Value::None,
+            modules: Value::None,
+            root_has_non_dev: false,
+            env_seen: Arc::new(Mutex::new(BTreeMap::new())),
+            file_inputs: Arc::new(Mutex::new(BTreeMap::new())),
+            rec: Arc::new(Mutex::new(Vec::new())),
+            label_repo: "test".into(),
+            label_pkg: String::new(),
+            reproducible: Arc::new(Mutex::new(false)),
+            facts: Value::None,
+            is_isolated: false,
+            extension_id: None,
+        }
+    }
+
+    #[test]
+    fn delete_handles_ignored_paths_and_io_errors() {
+        let root = std::env::temp_dir().join(format!("zel-ctx-delete-{}", std::process::id()));
+        let ws = root.join("ws");
+        let repo = root.join("repo");
+        std::fs::create_dir_all(ws.join("ignored")).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(ws.join(".bazelignore"), "ignored\n").unwrap();
+        std::fs::write(ws.join("ignored/file"), "ignored").unwrap();
+        std::fs::write(ws.join("keep"), "keep").unwrap();
+        std::fs::write(repo.join("file"), "file").unwrap();
+        let rt = Rt::new(
+            ExternalOptions {
+                workspace_root: ws.clone(),
+                ..Default::default()
+            },
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let idx = rt.register_ctx(test_context(repo.clone()));
+        let mut ctx = EvalContext::default();
+        let mut delete = |path: &Path| {
+            dispatch_object(
+                &rt,
+                &mut ctx,
+                "method:repository_ctx.delete",
+                vec![
+                    Value::Host("repository_ctx".into(), idx.to_string()),
+                    str_value(path.to_string_lossy()),
+                ],
+                BTreeMap::new(),
+            )
+        };
+        assert_eq!(delete(&ws.join("ignored/file")).unwrap(), Value::Bool(true));
+        assert_eq!(
+            delete(&ws.join("ignored/file")).unwrap(),
+            Value::Bool(false)
+        );
+        assert_eq!(delete(&ws.join("keep")).unwrap(), Value::Bool(false));
+        #[cfg(unix)]
+        assert!(delete(&repo.join("file/child")).is_err());
+        #[cfg(windows)]
+        assert_eq!(
+            delete(&repo.join("file/child")).unwrap(),
+            Value::Bool(false)
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_replaces_dangling_symlink() {
+        let dir = std::env::temp_dir().join(format!("zel-ctx-rename-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("src"), "content").unwrap();
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("dst")).unwrap();
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let idx = rt.register_ctx(test_context(dir.clone()));
+        dispatch_object(
+            &rt,
+            &mut EvalContext::default(),
+            "method:repository_ctx.rename",
+            vec![
+                Value::Host("repository_ctx".into(), idx.to_string()),
+                str_value("src"),
+                str_value("dst"),
+            ],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(dir.join("dst")).unwrap(), "content");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn execute_rejects_empty_arguments_and_nonpositive_timeout() {
+        let env = BTreeMap::new();
+        let dir = std::env::temp_dir();
+        assert!(run_process(&[], &dir, &env, 1).is_err());
+        for timeout in [0, -1] {
+            assert!(run_process(&["unused".into()], &dir, &env, timeout).is_err());
+        }
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let idx = rt.register_ctx(test_context(dir));
+        let mut kw = BTreeMap::new();
+        kw.insert("arguments".into(), list_value(vec![str_value("unused")]));
+        kw.insert(
+            "timeout".into(),
+            Value::Int(zel_starlark::BigInt::from_str_auto("-999999999999999999999").unwrap()),
+        );
+        assert!(dispatch_object(
+            &rt,
+            &mut EvalContext::default(),
+            "method:repository_ctx.execute",
+            vec![Value::Host("repository_ctx".into(), idx.to_string())],
+            kw,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn pending_downloads_are_drained_by_context() {
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        for owner in [1, 2] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send((Err("download failed".to_string()), vec![]))
+                .unwrap();
+            register_pending_download(
+                &rt,
+                PendingDownload {
+                    owner,
+                    receiver: Some(rx),
+                    output: PathBuf::new(),
+                    target: PathBuf::new(),
+                    allow_fail: false,
+                    extract_after: false,
+                    tmp_dir: None,
+                    extract_opts: None,
+                    deferred: None,
+                    canonical: "test+".into(),
+                    urls: vec![],
+                    report_cache_hit: false,
+                },
+            );
+        }
+        assert!(finish_pending_downloads(&rt, 1).is_err());
+        assert!(rt.state.lock().unwrap().pending_downloads[0].is_none());
+        assert!(rt.state.lock().unwrap().pending_downloads[1].is_some());
+        assert!(finish_pending_downloads(&rt, 2).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn execute_aborts_on_sigterm_but_not_exit_143() {
+        let dir = std::env::temp_dir();
+        let env = BTreeMap::new();
+        let signal = vec!["/bin/sh".into(), "-c".into(), "kill -TERM $$".into()];
+        assert!(run_process(&signal, &dir, &env, 10)
+            .unwrap_err()
+            .0
+            .contains("SIGTERM"));
+        let exit = vec!["/bin/sh".into(), "-c".into(), "exit 143".into()];
+        assert_eq!(run_process(&exit, &dir, &env, 10).unwrap().0, 143);
+    }
+
+    #[test]
+    fn attribute_collections_are_frozen_and_not_structs() {
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let defs = vec![(
+            "items".to_string(),
+            AttrDef {
+                kind: "string_list".into(),
+                default: None,
+                mandatory: false,
+                values: vec![],
+                allow_empty: true,
+            },
+        )];
+        let attrs = build_attr_struct(&rt, &defs, &[], "", "", ("", "")).unwrap();
+        let Value::Struct(attrs) = attrs else {
+            panic!("expected attributes");
+        };
+        assert!(attrs.fields["items"].is_immutable());
+        assert!(attrs.add(&StructValue::new(BTreeMap::new())).is_err());
+        assert!(StructValue::new(BTreeMap::new()).add(&attrs).is_err());
+    }
+
+    #[test]
+    fn path_fields_are_not_callable() {
+        let rt = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let mut ctx = EvalContext::default();
+        let path = path_value(&std::env::temp_dir());
+        for field in ["exists", "basename", "dirname", "is_dir", "realpath"] {
+            assert!(dispatch_object(
+                &rt,
+                &mut ctx,
+                &format!("attr:path.{field}"),
+                vec![path.clone()],
+                BTreeMap::new(),
+            )
+            .is_ok());
+            let err = dispatch_object(
+                &rt,
+                &mut ctx,
+                &format!("method:path.{field}"),
+                vec![path.clone()],
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+            assert!(err.0.contains("object is not callable"), "{}", err.0);
+        }
+    }
+
+    #[test]
+    fn cache_hit_reports_are_deduplicated_by_hash_and_url() {
+        CTX_CACHE_HITS.with(|hits| hits.borrow_mut().clear());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/b".into());
+        let hits = CTX_CACHE_HITS.with(|hits| hits.borrow().clone());
+        assert_eq!(
+            hits,
+            vec![
+                ("abc".into(), "https://example.test/a".into()),
+                ("abc".into(), "https://example.test/b".into())
+            ]
+        );
+    }
 
     #[test]
     fn test_repo_metadata_rules() {
@@ -3230,6 +3729,26 @@ mod tests {
             .unwrap_err()
             .0
             .contains("attrs_for_reproducibility can only be specified if reproducible is False"));
+        let metadata = dispatch_object(
+            &rt,
+            &mut eval_ctx,
+            "method:repository_ctx.repo_metadata",
+            vec![Value::Host("repository_ctx".into(), idx.to_string())],
+            BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(metadata.type_name(), "repo_metadata");
+        assert!(!metadata.is_hashable());
+        assert_eq!(metadata.repr(), "<repo_metadata>");
+        assert_eq!(metadata.to_string(), "<repo_metadata>");
+        assert!(dispatch_object(
+            &rt,
+            &mut eval_ctx,
+            "attr:repo_metadata.reproducible",
+            vec![metadata],
+            BTreeMap::new(),
+        )
+        .is_err());
     }
 
     #[test]
@@ -3287,7 +3806,10 @@ mod tests {
     #[test]
     fn test_ctx_tag_sort_key() {
         let rt = Rt::new(
-            ExternalOptions::default(),
+            ExternalOptions {
+                isolated_extension_usages: true,
+                ..Default::default()
+            },
             Arc::new(crate::resolve::Resolution::empty()),
         );
         let dir = std::env::temp_dir().join("test_ctx_tag_sort");
@@ -3313,6 +3835,19 @@ mod tests {
             is_isolated: true,
             extension_id: Some("@@//:e.bzl%ext".into()),
         };
+        let disabled = Rt::new(
+            ExternalOptions::default(),
+            Arc::new(crate::resolve::Resolution::empty()),
+        );
+        let disabled_idx = disabled.register_ctx(data.clone());
+        assert!(dispatch_object(
+            &disabled,
+            &mut EvalContext::default(),
+            "attr:module_ctx.is_isolated",
+            vec![Value::Host("module_ctx".into(), disabled_idx.to_string())],
+            BTreeMap::new(),
+        )
+        .is_err());
         let idx = rt.register_ctx(data);
 
         // Verify module_ctx.facts and is_isolated

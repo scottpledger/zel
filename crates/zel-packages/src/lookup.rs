@@ -381,6 +381,8 @@ pub struct PackageLookupConfig {
     pub fs: Arc<dyn FileSystem>,
     pub resolver: Arc<dyn RepoResolver>,
     pub deleted_packages: BTreeSet<PackageIdentifier>,
+    /// Ordered roots of main-repository packages; empty uses the repository root.
+    pub package_roots: Vec<PathFragment>,
 }
 
 impl PackageLookupConfig {
@@ -464,12 +466,21 @@ impl PackageLookupConfig {
         if let Some(reason) = self.ignored_reason(pkg, &root) {
             return PackageLookup::Deleted(reason);
         }
-        let dir = root.get_relative(pkg.package_fragment());
-        match find_build_file_checked(self.fs.as_ref(), &dir) {
-            Ok(Some(build_file)) => PackageLookup::Found { build_file },
-            Ok(None) => PackageLookup::NoBuildFile,
-            Err(e) => PackageLookup::IoError(e),
+        let roots: &[PathFragment] = if pkg.repository().is_main() && !self.package_roots.is_empty()
+        {
+            &self.package_roots
+        } else {
+            std::slice::from_ref(&root)
+        };
+        for root in roots {
+            let dir = root.get_relative(pkg.package_fragment());
+            match find_build_file_checked(self.fs.as_ref(), &dir) {
+                Ok(Some(build_file)) => return PackageLookup::Found { build_file },
+                Ok(None) => {}
+                Err(e) => return PackageLookup::IoError(e),
+            }
         }
+        PackageLookup::NoBuildFile
     }
 
     /// `PackageLookupFunction.explainNoBuildFileValue`.
@@ -592,6 +603,7 @@ mod tests {
                 err: fetch_err.clone(),
             }),
             deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
         };
 
         let bad_pkg = PackageIdentifier::create(

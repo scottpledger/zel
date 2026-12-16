@@ -758,7 +758,7 @@ fn corruption_fuzz() {
 
 fn opts() -> zel_bzlmod::archive::ExtractOptions {
     zel_bzlmod::archive::ExtractOptions {
-        strip_prefix: String::new(),
+        strip_prefix: None,
         strip_components: 0,
         add_prefix: String::new(),
         rename_files: Default::default(),
@@ -872,12 +872,20 @@ fn sevenz_matrix() {
             .arg(&arc)
             .arg(".");
         let o = cmd
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
             .unwrap();
-        if !o.success() {
-            eprintln!("note: 7z could not create {name} archive; skipping");
+        if !o.status.success() {
+            if must {
+                failures.push(format!(
+                    "7z could not create {name} archive: {}\n{}",
+                    String::from_utf8_lossy(&o.stderr),
+                    String::from_utf8_lossy(&o.stdout)
+                ));
+            } else {
+                eprintln!("note: 7z could not create {name} archive; skipping");
+            }
             continue;
         }
         CASES.fetch_add(1, Ordering::Relaxed);

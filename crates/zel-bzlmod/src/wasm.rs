@@ -28,6 +28,182 @@ impl WasmVal {
             _ => Err("Expected I32 value".into()),
         }
     }
+
+    pub fn as_i64(&self) -> Result<i64, String> {
+        match self {
+            WasmVal::I64(v) => Ok(*v),
+            _ => Err("Expected I64 value".into()),
+        }
+    }
+
+    pub fn as_f32(&self) -> Result<f32, String> {
+        match self {
+            WasmVal::F32(v) => Ok(*v),
+            _ => Err("Expected F32 value".into()),
+        }
+    }
+
+    pub fn as_f64(&self) -> Result<f64, String> {
+        match self {
+            WasmVal::F64(v) => Ok(*v),
+            _ => Err("Expected F64 value".into()),
+        }
+    }
+}
+
+/// Number of bytes of the LEB128 integer starting at `pc`.
+fn leb_len(code: &[u8], pc: usize) -> Result<usize, String> {
+    let mut n = 0;
+    loop {
+        let b = *code.get(pc + n).ok_or("Unexpected end of code")?;
+        n += 1;
+        if b & 0x80 == 0 {
+            return Ok(n);
+        }
+        if n > 10 {
+            return Err("Invalid LEB128".into());
+        }
+    }
+}
+
+/// Position after the immediates of the instruction whose opcode `op` was just read at `pc - 1`.
+/// Block scanning must skip immediates, because an immediate byte can equal `end` or `else`.
+fn skip_immediates(code: &[u8], op: u8, mut pc: usize) -> Result<usize, String> {
+    match op {
+        0x02..=0x04 | 0x0C | 0x0D | 0x10 | 0x20..=0x26 | 0x41 | 0x42 | 0xD2 => {
+            pc += leb_len(code, pc)?;
+        }
+        0x0E => {
+            let mut p = Parser::new(&code[pc..]);
+            let count = p.read_u32_leb128()? as usize;
+            pc += leb_len(code, pc)?;
+            for _ in 0..=count {
+                pc += leb_len(code, pc)?;
+            }
+        }
+        0x11 => {
+            pc += leb_len(code, pc)?;
+            pc += leb_len(code, pc)?;
+        }
+        0x1C => {
+            let mut p = Parser::new(&code[pc..]);
+            let count = p.read_u32_leb128()? as usize;
+            pc += leb_len(code, pc)? + count;
+        }
+        0x28..=0x3E => {
+            pc += leb_len(code, pc)?;
+            pc += leb_len(code, pc)?;
+        }
+        0x3F | 0x40 | 0xD0 => pc += 1,
+        0x43 => pc += 4,
+        0x44 => pc += 8,
+        0xFC => {
+            let mut p = Parser::new(&code[pc..]);
+            let sub = p.read_u32_leb128()?;
+            pc += leb_len(code, pc)?;
+            let lebs = match sub {
+                0..=7 => 0,
+                9 | 11 | 13 | 15..=17 => 1,
+                8 | 10 | 12 | 14 => 2,
+                _ => return Err(format!("Unsupported WASM opcode: 0xFC {sub}")),
+            };
+            for _ in 0..lebs {
+                pc += leb_len(code, pc)?;
+            }
+        }
+        _ => {}
+    }
+    if pc > code.len() {
+        return Err("Unexpected end of code".into());
+    }
+    Ok(pc)
+}
+
+/// For a block whose body starts at `start`: the position of its top-level `else` (if any) and of
+/// its matching `end`.
+fn find_block_end(code: &[u8], start: usize) -> Result<(Option<usize>, usize), String> {
+    let mut depth = 1usize;
+    let mut pc = start;
+    let mut else_pos = None;
+    while pc < code.len() {
+        let at = pc;
+        let op = code[pc];
+        pc = skip_immediates(code, op, pc + 1)?;
+        match op {
+            0x02..=0x04 => depth += 1,
+            0x05 if depth == 1 => else_pos = Some(at),
+            0x0B => {
+                depth -= 1;
+                if depth == 0 {
+                    return Ok((else_pos, at));
+                }
+            }
+            _ => {}
+        }
+    }
+    Err("Unterminated block".into())
+}
+
+/// Truncates a float toward zero for `iN.trunc_fM_{s,u}`, trapping on NaN and out-of-range values.
+fn trunc_checked(x: f64, signed: bool, bits: u32) -> Result<i128, String> {
+    if x.is_nan() {
+        return Err("Invalid conversion to integer".into());
+    }
+    let (lo, hi) = match (signed, bits) {
+        (true, 32) => (-2147483649.0, 2147483648.0),
+        (false, 32) => (-1.0, 4294967296.0),
+        (true, _) => (-9223372036854775808.0, 9223372036854775808.0),
+        (false, _) => (-1.0, 18446744073709551616.0),
+    };
+    let below = if signed && bits == 64 {
+        x < lo
+    } else {
+        x <= lo
+    };
+    if below || x >= hi {
+        return Err("Integer overflow".into());
+    }
+    Ok(x.trunc() as i128)
+}
+
+/// `feq`, `fne`, `flt`, `fgt`, `fle`, `fge` (indexed 0..=5 from the first opcode of the group).
+fn float_cmp<T: PartialOrd>(kind: u8, a: T, b: T) -> bool {
+    match kind {
+        0 => a == b,
+        1 => a != b,
+        2 => a < b,
+        3 => a > b,
+        4 => a <= b,
+        _ => a >= b,
+    }
+}
+
+fn fmin(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() {
+            a
+        } else {
+            b
+        }
+    } else {
+        a.min(b)
+    }
+}
+
+fn fmax(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == 0.0 && b == 0.0 {
+        if a.is_sign_negative() {
+            b
+        } else {
+            a
+        }
+    } else {
+        a.max(b)
+    }
 }
 
 impl fmt::Display for WasmVal {
@@ -41,7 +217,7 @@ impl fmt::Display for WasmVal {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FuncType {
     pub params: Vec<ValType>,
     pub results: Vec<ValType>,
@@ -113,6 +289,8 @@ pub struct DataDef {
     pub mem_idx: u32,
     pub offset_code: Vec<u8>,
     pub data: Vec<u8>,
+    /// Passive segments are only copied by `memory.init`.
+    pub passive: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -443,14 +621,27 @@ impl<'a> Parser<'a> {
                     // Data section
                     let count = self.read_u32_leb128()?;
                     for _ in 0..count {
-                        let mem_idx = self.read_u32_leb128()?;
-                        let offset_code = self.read_init_expr()?;
+                        // Segment flags: 0 = active (memory 0), 1 = passive, 2 = active with an
+                        // explicit memory index.
+                        let flags = self.read_u32_leb128()?;
+                        let passive = flags == 1;
+                        let mem_idx = if flags == 2 {
+                            self.read_u32_leb128()?
+                        } else {
+                            0
+                        };
+                        let offset_code = if passive {
+                            Vec::new()
+                        } else {
+                            self.read_init_expr()?
+                        };
                         let data_len = self.read_u32_leb128()? as usize;
                         let bytes = self.read_bytes(data_len)?.to_vec();
                         module.data.push(DataDef {
                             mem_idx,
                             offset_code,
                             data: bytes,
+                            passive,
                         });
                     }
                 }
@@ -473,6 +664,11 @@ pub struct Instance {
     pub tables: Vec<Vec<Option<u32>>>,
     pub globals: Vec<WasmVal>,
     pub imported_funcs: Vec<(String, String, u32)>, // (mod, name, type_idx)
+    /// Execution deadline (`execute_wasm(timeout = ...)`); checked every 1024 instructions.
+    pub deadline: Option<std::time::Instant>,
+    ticks: u32,
+    /// Data segments dropped by `data.drop` (and by `memory.init` of an active segment).
+    dropped_data: std::collections::HashSet<usize>,
 }
 
 impl Instance {
@@ -520,6 +716,9 @@ impl Instance {
             tables,
             globals: Vec::new(),
             imported_funcs,
+            deadline: None,
+            ticks: 0,
+            dropped_data: Default::default(),
         };
 
         // Initialize globals
@@ -542,7 +741,16 @@ impl Instance {
         }
 
         // Initialize data
-        for data in &instance.module.data.clone() {
+        for (idx, data) in instance
+            .module
+            .data
+            .clone()
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.passive)
+        {
+            // Active segments are dropped once they have been copied in.
+            instance.dropped_data.insert(idx);
             let offset = instance.eval_init_expr(&data.offset_code)?.as_i32()? as usize;
             if offset + data.data.len() > instance.memory.len() {
                 instance.memory.resize(offset + data.data.len(), 0);
@@ -746,6 +954,14 @@ impl Instance {
         let mut pc = 0usize;
 
         while pc < code.len() {
+            self.ticks = self.ticks.wrapping_add(1);
+            if self.ticks % 1024 == 0
+                && self
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err("timed out".into());
+            }
             let op = code[pc];
             pc += 1;
 
@@ -755,24 +971,11 @@ impl Instance {
                 0x02 | 0x03 => {
                     // 0x02 = block, 0x03 = loop
                     let is_loop = op == 0x03;
-                    let _block_type = code[pc];
-                    pc += 1;
-
-                    // Find matching end opcode taking nesting into account
+                    pc = skip_immediates(code, op, pc)?; // block type
                     let block_start = pc;
-                    let mut depth = 1usize;
-                    let mut block_end = pc;
-                    while depth > 0 && block_end < code.len() {
-                        let b = code[block_end];
-                        block_end += 1;
-                        if b == 0x02 || b == 0x03 || b == 0x04 {
-                            depth += 1;
-                        } else if b == 0x0B {
-                            depth -= 1;
-                        }
-                    }
-                    let inner_code = &code[block_start..block_end - 1];
-                    pc = block_end;
+                    let (_, block_end) = find_block_end(code, block_start)?;
+                    let inner_code = &code[block_start..block_end];
+                    pc = block_end + 1;
 
                     loop {
                         match self.execute_code(inner_code, locals, stack)? {
@@ -791,38 +994,25 @@ impl Instance {
                 }
                 0x04 => {
                     // if
-                    let _block_type = code[pc];
-                    pc += 1;
+                    pc = skip_immediates(code, op, pc)?; // block type
                     let cond = stack.pop().ok_or("Stack underflow in if")?.as_i32()? != 0;
 
-                    // Find then and else parts
-                    let mut depth = 1usize;
-                    let mut scan = pc;
-                    let mut else_pos = None;
-                    while depth > 0 && scan < code.len() {
-                        let b = code[scan];
-                        scan += 1;
-                        if b == 0x02 || b == 0x03 || b == 0x04 {
-                            depth += 1;
-                        } else if b == 0x05 && depth == 1 {
-                            else_pos = Some(scan - 1);
-                        } else if b == 0x0B {
-                            depth -= 1;
-                        }
-                    }
-                    let end_pos = scan - 1;
+                    // Find the then and else parts (immediates are skipped, so a literal byte
+                    // equal to `else`/`end` cannot end the block early).
+                    let (else_pos, end_pos) = find_block_end(code, pc)?;
                     let (then_code, else_code) = match else_pos {
                         Some(ep) => (&code[pc..ep], &code[ep + 1..end_pos]),
                         None => (&code[pc..end_pos], &code[end_pos..end_pos]),
                     };
-                    pc = scan;
+                    pc = end_pos + 1;
 
                     let target = if cond { then_code } else { else_code };
                     if !target.is_empty() {
+                        // The `if` is itself a label: `br 0` leaves it, `br n` leaves n outer ones.
                         match self.execute_code(target, locals, stack)? {
-                            ControlFlow::Next => {}
+                            ControlFlow::Next | ControlFlow::Branch(0) => {}
                             ControlFlow::Return => return Ok(ControlFlow::Return),
-                            ControlFlow::Branch(n) => return Ok(ControlFlow::Branch(n)),
+                            ControlFlow::Branch(n) => return Ok(ControlFlow::Branch(n - 1)),
                         }
                     }
                 }
@@ -881,7 +1071,7 @@ impl Instance {
                     // call_indirect
                     let mut p = Parser::new(&code[pc..]);
                     let type_idx = p.read_u32_leb128()? as usize;
-                    let _table_idx = p.read_u32_leb128()?;
+                    let table_idx = p.read_u32_leb128()? as usize;
                     pc += p.pos;
 
                     let table_elem_idx = stack
@@ -890,7 +1080,7 @@ impl Instance {
                         .as_i32()? as usize;
                     let fidx = self
                         .tables
-                        .first()
+                        .get(table_idx)
                         .and_then(|t| t.get(table_elem_idx))
                         .copied()
                         .flatten()
@@ -898,7 +1088,20 @@ impl Instance {
                             format!("Uninitialized element {table_elem_idx} in call_indirect")
                         })?;
 
-                    let param_count = self.module.types[type_idx].params.len();
+                    let expected_type = self
+                        .module
+                        .types
+                        .get(type_idx)
+                        .ok_or("Invalid function type index in call_indirect")?;
+                    let actual_type = self
+                        .module
+                        .types
+                        .get(self.get_func_type_idx(fidx)?)
+                        .ok_or("Invalid function type index in call_indirect")?;
+                    if expected_type != actual_type {
+                        return Err("Indirect call type mismatch".into());
+                    }
+                    let param_count = expected_type.params.len();
                     if stack.len() < param_count {
                         return Err("Stack underflow in call_indirect arguments".into());
                     }
@@ -1354,7 +1557,20 @@ impl Instance {
                         0x84 => a.wrapping_shl((b as u32) & 63),
                         0x85 => a.wrapping_shr((b as u32) & 63),
                         0x86 => ((a as u64).wrapping_shr((b as u32) & 63)) as i64,
-                        _ => a.wrapping_add(b),
+                        0x87 => {
+                            if b == 0 {
+                                return Err("Division by zero".into());
+                            }
+                            a.wrapping_rem(b)
+                        }
+                        0x88 => {
+                            if b == 0 {
+                                return Err("Division by zero".into());
+                            }
+                            ((a as u64) % (b as u64)) as i64
+                        }
+                        0x89 => a.rotate_left((b as u32) & 63),
+                        _ => a.rotate_right((b as u32) & 63),
                     };
                     stack.push(WasmVal::I64(res));
                 }
@@ -1376,6 +1592,259 @@ impl Instance {
                     // i64.extend_i32_u
                     let val = stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as i64;
                     stack.push(WasmVal::I64(val));
+                }
+                // i64 comparisons
+                0x50 => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    stack.push(WasmVal::I32(i32::from(a == 0)));
+                }
+                0x51..=0x5A => {
+                    let b = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    let res = match op {
+                        0x51 => a == b,
+                        0x52 => a != b,
+                        0x53 => a < b,
+                        0x54 => (a as u64) < (b as u64),
+                        0x55 => a > b,
+                        0x56 => (a as u64) > (b as u64),
+                        0x57 => a <= b,
+                        0x58 => (a as u64) <= (b as u64),
+                        0x59 => a >= b,
+                        _ => (a as u64) >= (b as u64),
+                    };
+                    stack.push(WasmVal::I32(i32::from(res)));
+                }
+                // f32 / f64 comparisons
+                0x5B..=0x60 => {
+                    let b = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    stack.push(WasmVal::I32(i32::from(float_cmp(op - 0x5B, a, b))));
+                }
+                0x61..=0x66 => {
+                    let b = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    stack.push(WasmVal::I32(i32::from(float_cmp(op - 0x61, a, b))));
+                }
+                // i64 unary
+                0x79..=0x7B => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    stack.push(WasmVal::I64(match op {
+                        0x79 => a.leading_zeros(),
+                        0x7A => a.trailing_zeros(),
+                        _ => a.count_ones(),
+                    } as i64));
+                }
+                // f32 arithmetic
+                0x8B..=0x91 => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    stack.push(WasmVal::F32(match op {
+                        0x8B => a.abs(),
+                        0x8C => -a,
+                        0x8D => a.ceil(),
+                        0x8E => a.floor(),
+                        0x8F => a.trunc(),
+                        0x90 => a.round_ties_even(),
+                        _ => a.sqrt(),
+                    }));
+                }
+                0x92..=0x98 => {
+                    let b = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    stack.push(WasmVal::F32(match op {
+                        0x92 => a + b,
+                        0x93 => a - b,
+                        0x94 => a * b,
+                        0x95 => a / b,
+                        0x96 => fmin(f64::from(a), f64::from(b)) as f32,
+                        0x97 => fmax(f64::from(a), f64::from(b)) as f32,
+                        _ => a.copysign(b),
+                    }));
+                }
+                // f64 arithmetic
+                0x99..=0x9F => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    stack.push(WasmVal::F64(match op {
+                        0x99 => a.abs(),
+                        0x9A => -a,
+                        0x9B => a.ceil(),
+                        0x9C => a.floor(),
+                        0x9D => a.trunc(),
+                        0x9E => a.round_ties_even(),
+                        _ => a.sqrt(),
+                    }));
+                }
+                0xA0..=0xA6 => {
+                    let b = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    stack.push(WasmVal::F64(match op {
+                        0xA0 => a + b,
+                        0xA1 => a - b,
+                        0xA2 => a * b,
+                        0xA3 => a / b,
+                        0xA4 => fmin(a, b),
+                        0xA5 => fmax(a, b),
+                        _ => a.copysign(b),
+                    }));
+                }
+                // Float to integer conversions (trapping)
+                0xA8 | 0xA9 | 0xAA | 0xAB | 0xAE | 0xAF | 0xB0 | 0xB1 => {
+                    let x = match stack.pop().ok_or("Stack underflow")? {
+                        WasmVal::F32(v) => f64::from(v),
+                        WasmVal::F64(v) => v,
+                        _ => return Err("Expected float".into()),
+                    };
+                    let (signed, bits) = match op {
+                        0xA8 | 0xAA => (true, 32),
+                        0xA9 | 0xAB => (false, 32),
+                        0xAE | 0xB0 => (true, 64),
+                        _ => (false, 64),
+                    };
+                    let v = trunc_checked(x, signed, bits)?;
+                    stack.push(if bits == 32 {
+                        WasmVal::I32(v as i32)
+                    } else {
+                        WasmVal::I64(v as i64)
+                    });
+                }
+                // Integer to float conversions
+                0xB2..=0xB5 | 0xB7..=0xBA => {
+                    let v = stack.pop().ok_or("Stack underflow")?;
+                    stack.push(match (op, v) {
+                        (0xB2, WasmVal::I32(a)) => WasmVal::F32(a as f32),
+                        (0xB3, WasmVal::I32(a)) => WasmVal::F32(a as u32 as f32),
+                        (0xB4, WasmVal::I64(a)) => WasmVal::F32(a as f32),
+                        (0xB5, WasmVal::I64(a)) => WasmVal::F32(a as u64 as f32),
+                        (0xB7, WasmVal::I32(a)) => WasmVal::F64(f64::from(a)),
+                        (0xB8, WasmVal::I32(a)) => WasmVal::F64(f64::from(a as u32)),
+                        (0xB9, WasmVal::I64(a)) => WasmVal::F64(a as f64),
+                        (0xBA, WasmVal::I64(a)) => WasmVal::F64(a as u64 as f64),
+                        _ => return Err("Type mismatch in conversion".into()),
+                    });
+                }
+                0xB6 => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    stack.push(WasmVal::F32(a as f32));
+                }
+                0xBB => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    stack.push(WasmVal::F64(f64::from(a)));
+                }
+                // Reinterpretations
+                0xBC => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f32()?;
+                    stack.push(WasmVal::I32(a.to_bits() as i32));
+                }
+                0xBD => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_f64()?;
+                    stack.push(WasmVal::I64(a.to_bits() as i64));
+                }
+                0xBE => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i32()?;
+                    stack.push(WasmVal::F32(f32::from_bits(a as u32)));
+                }
+                0xBF => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    stack.push(WasmVal::F64(f64::from_bits(a as u64)));
+                }
+                // Sign-extension operators
+                0xC0 | 0xC1 => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i32()?;
+                    stack.push(WasmVal::I32(if op == 0xC0 {
+                        a as i8 as i32
+                    } else {
+                        a as i16 as i32
+                    }));
+                }
+                0xC2..=0xC4 => {
+                    let a = stack.pop().ok_or("Stack underflow")?.as_i64()?;
+                    stack.push(WasmVal::I64(match op {
+                        0xC2 => a as i8 as i64,
+                        0xC3 => a as i16 as i64,
+                        _ => a as i32 as i64,
+                    }));
+                }
+                // Saturating truncation and bulk memory operations
+                0xFC => {
+                    let mut p = Parser::new(&code[pc..]);
+                    let sub = p.read_u32_leb128()?;
+                    pc += p.pos;
+                    match sub {
+                        0..=7 => {
+                            let x = match stack.pop().ok_or("Stack underflow")? {
+                                WasmVal::F32(v) => f64::from(v),
+                                WasmVal::F64(v) => v,
+                                _ => return Err("Expected float".into()),
+                            };
+                            // Rust's float-to-int casts saturate and map NaN to zero.
+                            stack.push(match sub {
+                                0 | 2 => WasmVal::I32(x as i32),
+                                1 | 3 => WasmVal::I32(x as u32 as i32),
+                                4 | 6 => WasmVal::I64(x as i64),
+                                _ => WasmVal::I64(x as u64 as i64),
+                            });
+                        }
+                        8 => {
+                            // memory.init <data index> <memory index>
+                            let mut p = Parser::new(&code[pc..]);
+                            let idx = p.read_u32_leb128()? as usize;
+                            pc += p.pos + 1;
+                            let n = stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let src =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let dst =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let segment = self
+                                .module
+                                .data
+                                .get(idx)
+                                .ok_or("Unknown data segment")?
+                                .data
+                                .clone();
+                            let available = if self.dropped_data.contains(&idx) {
+                                0
+                            } else {
+                                segment.len()
+                            };
+                            if src.checked_add(n).is_none_or(|end| end > available) {
+                                return Err("Out of bounds memory access".into());
+                            }
+                            self.check_mem(dst, n)?;
+                            self.memory[dst..dst + n].copy_from_slice(&segment[src..src + n]);
+                        }
+                        9 => {
+                            // data.drop <data index>
+                            let mut p = Parser::new(&code[pc..]);
+                            let idx = p.read_u32_leb128()? as usize;
+                            pc += p.pos;
+                            self.dropped_data.insert(idx);
+                        }
+                        10 => {
+                            // memory.copy (destination and source memory indices follow)
+                            pc += 2;
+                            let n = stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let src =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let dst =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            self.check_mem(src, n)?;
+                            self.check_mem(dst, n)?;
+                            self.memory.copy_within(src..src + n, dst);
+                        }
+                        11 => {
+                            // memory.fill (memory index follows)
+                            pc += 1;
+                            let n = stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            let val = stack.pop().ok_or("Stack underflow")?.as_i32()? as u8;
+                            let dst =
+                                stack.pop().ok_or("Stack underflow")?.as_i32()? as u32 as usize;
+                            self.check_mem(dst, n)?;
+                            self.memory[dst..dst + n].fill(val);
+                        }
+                        other => {
+                            return Err(format!("Unsupported WASM opcode: 0xFC {other}"));
+                        }
+                    }
                 }
                 other => {
                     return Err(format!("Unsupported WASM opcode: 0x{:02X}", other));
@@ -1445,8 +1914,28 @@ pub fn run_wasm_execution(
             )
         }
     };
+    run_wasm_module(
+        module,
+        function_name,
+        input_str,
+        alloc_fn_name,
+        memory_limit,
+        None,
+    )
+}
 
-    let mut instance = match Instance::new(module, memory_limit) {
+/// Instantiates an already parsed module and runs `function_name` (`StarlarkWasmModule.execute`).
+/// `memory_limit == 0` still allows one page, as in Bazel's `getMemLimitPages`.
+pub fn run_wasm_module(
+    module: Module,
+    function_name: &str,
+    input_str: &str,
+    alloc_fn_name: &str,
+    memory_limit: usize,
+    timeout: Option<std::time::Duration>,
+) -> (i64, String, String) {
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut instance = match Instance::new(module, memory_limit.max(1)) {
         Ok(inst) => inst,
         Err(e) => {
             return (
@@ -1456,6 +1945,8 @@ pub fn run_wasm_execution(
             )
         }
     };
+
+    instance.deadline = deadline;
 
     // 1. Allocate input buffer
     let input_bytes = input_str.as_bytes();
@@ -1537,7 +2028,8 @@ pub fn run_wasm_execution(
 
     let return_code = match exec_res {
         Ok(res) => match res.first() {
-            Some(WasmVal::I32(rc)) => *rc as i64,
+            Some(WasmVal::I32(rc)) => u32::try_from(*rc).map_or(u32::MAX as i64, i64::from),
+            Some(WasmVal::I64(rc)) => u32::try_from(*rc).map_or(u32::MAX as i64, i64::from),
             _ => 0,
         },
         Err(e) => {
@@ -1561,13 +2053,14 @@ pub fn run_wasm_execution(
             .unwrap(),
     ) as usize;
 
-    let output_str = if out_len > 0 && out_ptr + out_len <= instance.memory.len() {
-        let bytes = &instance.memory[out_ptr..out_ptr + out_len];
-        // ISO-8859-1 string decode as Bazel does
-        bytes.iter().map(|&b| b as char).collect::<String>()
-    } else {
-        String::new()
+    let Some(end) = out_ptr.checked_add(out_len) else {
+        return (-1, String::new(), "Output pointer out of bounds".into());
     };
+    let Some(bytes) = instance.memory.get(out_ptr..end) else {
+        return (-1, String::new(), "Output pointer out of bounds".into());
+    };
+    // ISO-8859-1 string decode as Bazel does
+    let output_str = bytes.iter().map(|&b| b as char).collect::<String>();
 
     (return_code, output_str, String::new())
 }
@@ -1575,6 +2068,314 @@ pub fn run_wasm_execution(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn execution_module(body: &[u8], result_type: u8) -> Vec<u8> {
+        fn section(wasm: &mut Vec<u8>, id: u8, data: &[u8]) {
+            assert!(data.len() < 128);
+            wasm.extend_from_slice(&[id, data.len() as u8]);
+            wasm.extend_from_slice(data);
+        }
+
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        section(
+            &mut wasm,
+            1,
+            &[
+                2,
+                0x60,
+                2,
+                0x7f,
+                0x7f,
+                1,
+                0x7f,
+                0x60,
+                4,
+                0x7f,
+                0x7f,
+                0x7f,
+                0x7f,
+                1,
+                result_type,
+            ],
+        );
+        section(&mut wasm, 3, &[2, 0, 1]);
+        section(&mut wasm, 5, &[1, 0, 1]);
+        section(
+            &mut wasm,
+            7,
+            &[
+                2, 8, b'a', b'l', b'l', b'o', b'c', b'a', b't', b'e', 0, 0, 3, b'r', b'u', b'n', 0,
+                1,
+            ],
+        );
+        let allocator = [0, 0x41, 8, 0x0b];
+        let mut code = vec![2, allocator.len() as u8];
+        code.extend_from_slice(&allocator);
+        code.push((body.len() + 1) as u8);
+        code.push(0);
+        code.extend_from_slice(body);
+        section(&mut wasm, 10, &code);
+        wasm
+    }
+
+    #[test]
+    fn test_execution_return_codes_and_output_bounds() {
+        for (result_type, body, expected) in [
+            (0x7f, &[0x41, 0x7f, 0x0b][..], u32::MAX as i64),
+            (0x7f, &[0x41, 42, 0x0b][..], 42),
+            (
+                0x7e,
+                &[0x42, 0x80, 0x80, 0x80, 0x80, 0x10, 0x0b][..],
+                u32::MAX as i64,
+            ),
+        ] {
+            let wasm = execution_module(body, result_type);
+            assert_eq!(
+                run_wasm_execution(&wasm, "run", "", "allocate", 65536),
+                (expected, String::new(), String::new())
+            );
+        }
+
+        // Store an output pointer at the end of memory and a nonzero length.
+        let wasm = execution_module(
+            &[
+                0x20, 2, 0x41, 0x80, 0x80, 0x04, 0x36, 2, 0, 0x20, 3, 0x41, 1, 0x36, 2, 0, 0x41, 0,
+                0x0b,
+            ],
+            0x7f,
+        );
+        let (code, output, error) = run_wasm_execution(&wasm, "run", "", "allocate", 65536);
+        assert_eq!(code, -1);
+        assert!(output.is_empty());
+        assert!(error.contains("out of bounds"), "{error}");
+    }
+
+    fn exec(instance: &mut Instance, code: &[u8]) -> Result<Vec<WasmVal>, String> {
+        let mut locals = vec![];
+        let mut stack = vec![];
+        instance.execute_code(code, &mut locals, &mut stack)?;
+        Ok(stack)
+    }
+
+    fn f32c(v: f32) -> Vec<u8> {
+        let mut c = vec![0x43];
+        c.extend_from_slice(&v.to_le_bytes());
+        c
+    }
+
+    fn f64c(v: f64) -> Vec<u8> {
+        let mut c = vec![0x44];
+        c.extend_from_slice(&v.to_le_bytes());
+        c
+    }
+
+    #[test]
+    fn test_float_conversion_sign_extension_and_bulk_memory_opcodes() {
+        let mut i = Instance::new(Module::default(), 65536).unwrap();
+
+        let mut code = f32c(1.5);
+        code.extend(f32c(2.25));
+        code.push(0x92); // f32.add
+        assert_eq!(exec(&mut i, &code).unwrap(), vec![WasmVal::F32(3.75)]);
+
+        let mut code = f64c(-0.0);
+        code.extend(f64c(0.0));
+        code.push(0xA4); // f64.min
+        let r = exec(&mut i, &code).unwrap();
+        assert!(matches!(r[0], WasmVal::F64(v) if v == 0.0 && v.is_sign_negative()));
+
+        let mut code = f64c(2.5);
+        code.extend(f64c(2.5));
+        code.push(0x61); // f64.eq
+        assert_eq!(exec(&mut i, &code).unwrap(), vec![WasmVal::I32(1)]);
+
+        // Conversions: unsigned i32 -> f64, trapping and saturating truncation.
+        assert_eq!(
+            exec(&mut i, &[0x41, 0x7F, 0xB8]).unwrap(),
+            vec![WasmVal::F64(4294967295.0)]
+        );
+        let mut code = f32c(f32::NAN);
+        code.push(0xA8);
+        assert!(exec(&mut i, &code)
+            .unwrap_err()
+            .contains("Invalid conversion"));
+        let mut code = f64c(3e9);
+        code.push(0xAA);
+        assert!(exec(&mut i, &code).unwrap_err().contains("overflow"));
+        let mut code = f64c(3e9);
+        code.extend([0xFC, 0x02]); // i32.trunc_sat_f64_s
+        assert_eq!(exec(&mut i, &code).unwrap(), vec![WasmVal::I32(i32::MAX)]);
+        let mut code = f64c(-5.9);
+        code.extend([0xFC, 0x03]); // i32.trunc_sat_f64_u
+        assert_eq!(exec(&mut i, &code).unwrap(), vec![WasmVal::I32(0)]);
+        let mut code = f64c(-5.9);
+        code.push(0xAA);
+        assert_eq!(exec(&mut i, &code).unwrap(), vec![WasmVal::I32(-5)]);
+
+        // Sign extension and the i64 remainder/unary operators.
+        assert_eq!(
+            exec(&mut i, &[0x41, 0x80, 0x01, 0xC0]).unwrap(),
+            vec![WasmVal::I32(-128)]
+        );
+        assert_eq!(
+            exec(&mut i, &[0x42, 7, 0x42, 3, 0x87]).unwrap(),
+            vec![WasmVal::I64(1)]
+        );
+        assert_eq!(
+            exec(&mut i, &[0x42, 1, 0x79]).unwrap(),
+            vec![WasmVal::I64(63)]
+        );
+
+        // memory.fill and memory.copy.
+        exec(
+            &mut i,
+            &[0x41, 16, 0x41, 0xAB, 0x01, 0x41, 4, 0xFC, 0x0B, 0x00],
+        )
+        .unwrap();
+        assert_eq!(&i.memory[16..20], &[0xAB; 4]);
+        exec(&mut i, &[0x41, 32, 0x41, 16, 0x41, 4, 0xFC, 0x0A, 0, 0]).unwrap();
+        assert_eq!(&i.memory[32..36], &[0xAB; 4]);
+        assert!(exec(
+            &mut i,
+            &[0x41, 0xFF, 0xFF, 0x03, 0x41, 0, 0x41, 4, 0xFC, 0x0A, 0, 0]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn test_memory_init_and_data_drop_use_passive_segments() {
+        let module = Module {
+            data: vec![DataDef {
+                mem_idx: 0,
+                offset_code: vec![],
+                data: vec![1, 2, 3, 4],
+                passive: true,
+            }],
+            ..Module::default()
+        };
+        let mut i = Instance::new(module, 65536).unwrap();
+        // memory.init: dst 8, src 1, len 2 from data segment 0.
+        exec(&mut i, &[0x41, 8, 0x41, 1, 0x41, 2, 0xFC, 0x08, 0x00, 0x00]).unwrap();
+        assert_eq!(&i.memory[8..10], &[2, 3]);
+        assert!(exec(&mut i, &[0x41, 8, 0x41, 3, 0x41, 2, 0xFC, 0x08, 0x00, 0x00]).is_err());
+        exec(&mut i, &[0xFC, 0x09, 0x00]).unwrap(); // data.drop 0
+        assert!(exec(&mut i, &[0x41, 8, 0x41, 0, 0x41, 1, 0xFC, 0x08, 0x00, 0x00]).is_err());
+        // A zero-length init from a dropped segment is still valid.
+        exec(&mut i, &[0x41, 8, 0x41, 0, 0x41, 0, 0xFC, 0x08, 0x00, 0x00]).unwrap();
+    }
+
+    #[test]
+    fn test_blocks_skip_immediates_and_if_is_a_branch_target() {
+        let mut i = Instance::new(Module::default(), 65536).unwrap();
+        // `i32.const 11` has the immediate byte 0x0B, which is not an `end`.
+        assert_eq!(
+            exec(&mut i, &[0x02, 0x40, 0x41, 0x0B, 0x1A, 0x0B, 0x41, 7]).unwrap(),
+            vec![WasmVal::I32(7)]
+        );
+        // `br 0` inside an `if` leaves only the `if`, not the enclosing code.
+        assert_eq!(
+            exec(
+                &mut i,
+                &[0x41, 1, 0x04, 0x40, 0x0C, 0x00, 0x41, 99, 0x0B, 0x41, 5]
+            )
+            .unwrap(),
+            vec![WasmVal::I32(5)]
+        );
+        // `br 1` inside an `if` nested in a block leaves the block too.
+        assert_eq!(
+            exec(
+                &mut i,
+                &[
+                    0x02, 0x40, 0x41, 1, 0x04, 0x40, 0x0C, 0x01, 0x0B, 0x41, 99, 0x1A, 0x0B, 0x41,
+                    5
+                ]
+            )
+            .unwrap(),
+            vec![WasmVal::I32(5)]
+        );
+        // The else arm runs when the condition is zero.
+        assert_eq!(
+            exec(&mut i, &[0x41, 0, 0x04, 0x7F, 0x41, 1, 0x05, 0x41, 2, 0x0B]).unwrap(),
+            vec![WasmVal::I32(2)]
+        );
+    }
+
+    #[test]
+    fn test_execution_times_out_and_zero_memory_limit_keeps_one_page() {
+        // `loop br 0 end` never terminates.
+        let wasm = execution_module(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0, 0x0b], 0x7f);
+        let module = Parser::new(&wasm).parse_module().unwrap();
+        let started = std::time::Instant::now();
+        let (code, output, error) = run_wasm_module(
+            module,
+            "run",
+            "",
+            "allocate",
+            65536,
+            Some(std::time::Duration::from_millis(100)),
+        );
+        assert_eq!(code, -1);
+        assert!(output.is_empty());
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+
+        // A zero memory limit still gets the single page Bazel's `getMemLimitPages` returns.
+        let wasm = execution_module(&[0x41, 42, 0x0b], 0x7f);
+        let module = Parser::new(&wasm).parse_module().unwrap();
+        assert_eq!(
+            run_wasm_module(module, "run", "", "allocate", 0, None),
+            (42, String::new(), String::new())
+        );
+    }
+
+    #[test]
+    fn test_indirect_call_checks_signature_and_table() {
+        let module = Module {
+            types: vec![
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I64],
+                },
+                FuncType {
+                    params: vec![],
+                    results: vec![ValType::I32],
+                },
+            ],
+            func_types: vec![0],
+            bodies: vec![FuncBody {
+                locals: vec![],
+                code: vec![0x41, 42, 0x0b],
+            }],
+            tables: vec![
+                TableType { min: 1, max: None },
+                TableType { min: 1, max: None },
+            ],
+            ..Module::default()
+        };
+        let mut instance = Instance::new(module, 65536).unwrap();
+        instance.tables[1][0] = Some(0);
+
+        let mut locals = vec![];
+        let mut stack = vec![WasmVal::I32(0)];
+        instance
+            .execute_code(&[0x11, 2, 1], &mut locals, &mut stack)
+            .unwrap();
+        assert_eq!(stack, vec![WasmVal::I32(42)]);
+        let mut stack = vec![WasmVal::I32(0)];
+        assert!(instance
+            .execute_code(&[0x11, 1, 1], &mut locals, &mut stack)
+            .err()
+            .unwrap()
+            .contains("type mismatch"));
+        let mut stack = vec![WasmVal::I32(0)];
+        assert!(instance
+            .execute_code(&[0x11, 0, 0], &mut locals, &mut stack)
+            .is_err());
+    }
 
     #[test]
     fn test_wasm_wat_execution() {

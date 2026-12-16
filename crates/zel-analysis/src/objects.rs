@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zel_cmdline::Label;
 use zel_starlark::{StructValue, Value};
 
+mod codec;
+pub use codec::register_host_codec;
+
 #[derive(Clone)]
 pub(crate) enum TemplateDictEntry {
     Literal(String, String),
@@ -63,6 +66,7 @@ fn table() -> &'static Mutex<Table> {
     static T: OnceLock<Mutex<Table>> = OnceLock::new();
     T.get_or_init(|| {
         let _ = zel_starlark::HOST_REPR.set(host_repr);
+        register_host_codec();
         Mutex::new(Table::default())
     })
 }
@@ -76,6 +80,9 @@ fn format_file_repr(a: &Artifact) -> String {
 }
 
 fn host_repr(kind: &str, id: &str) -> Option<String> {
+    if kind == "toolchains" {
+        return Some(format!("<toolchain_context.resolved_labels: {id}>"));
+    }
     let idx: usize = id.parse().ok()?;
     let t = table().lock().unwrap();
     if kind == "expanded_directory" {
@@ -191,6 +198,21 @@ pub fn artifact_of(v: &Value) -> Option<Artifact> {
     }
 }
 
+pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value {
+    let kind = match root {
+        crate::ArtifactRoot::Source => "source",
+        crate::ArtifactRoot::Bin => "bin",
+        crate::ArtifactRoot::Genfiles | crate::ArtifactRoot::SeparateGenfiles => "genfiles",
+    };
+    Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+        ("path".to_string(), Value::String(path)),
+        (
+            "_artifact_root".to_string(),
+            Value::String(kind.to_string()),
+        ),
+    ]))))
+}
+
 pub fn runfiles_value(r: Runfiles) -> Value {
     let mut t = table().lock().unwrap();
     t.items.push(Obj::Runfiles(Arc::new(r)));
@@ -254,7 +276,6 @@ pub(crate) fn args_of(v: &Value) -> Option<Arc<Mutex<ArgsBuilder>>> {
 
 /// `File.<attr>` (`FileApi`).
 pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
-    use std::collections::BTreeMap;
     Ok(match attr {
         "path" => Value::String(a.exec_path.path_string().to_string()),
         "short_path" => Value::String(a.short_path()),
@@ -265,11 +286,7 @@ pub(crate) fn file_attr(a: &Artifact, attr: &str) -> Result<Value, String> {
         "is_directory" => Value::Bool(a.is_tree_artifact),
         "is_symlink" => Value::Bool(a.is_unresolved_symlink),
         "owner" => Value::Label(a.owner_label.clone()),
-        "root" => {
-            let mut m = BTreeMap::new();
-            m.insert("path".to_string(), Value::String(a.root_path()));
-            Value::Struct(Arc::new(StructValue::new(m)))
-        }
+        "root" => file_root_value(a.root_path(), a.root),
         "tree_relative_path" => {
             if let Some(rel) = table()
                 .lock()

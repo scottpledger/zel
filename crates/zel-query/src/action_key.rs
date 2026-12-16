@@ -541,6 +541,7 @@ mod tests {
             ActionKind::Spawn {
                 executable: "/bin/bash".into(),
                 arguments: vec![CommandLineArgs {
+                    deferred: None,
                     args: args.into_iter().map(String::from).collect(),
                     param_file: None,
                 }],
@@ -627,6 +628,7 @@ mod tests {
                 ActionKind::Spawn {
                     executable: "/bin/tar_tool".into(),
                     arguments: vec![CommandLineArgs {
+                        deferred: None,
                         args: vec!["--output".into(), "out.tar".into(), "pos_input".into()],
                         param_file: Some(zel_analysis::ParamFileInfo {
                             flag_format: "@%s".into(),
@@ -667,6 +669,7 @@ mod tests {
                 ActionKind::Spawn {
                     executable: "/bin/tool".into(),
                     arguments: vec![CommandLineArgs {
+                        deferred: None,
                         args: vec!["--flag".into(), "v".into()],
                         param_file: Some(zel_analysis::ParamFileInfo {
                             flag_format: "@%s".into(),

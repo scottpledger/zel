@@ -134,7 +134,7 @@ impl Ws {
         configure: impl FnOnce(&mut QueryOpts, &mut FormatOpts, &mut PostOpts),
     ) -> PostOutcome {
         let resolver = self.resolver();
-        let tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+        let tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
         let mut qopts = QueryOpts::default();
         let mut fopts = FormatOpts::default();
         let mut popts = PostOpts::default();
@@ -149,6 +149,12 @@ impl Ws {
             &popts,
         )
     }
+}
+
+fn query_analysis_config() -> AnalysisConfig {
+    let mut config = AnalysisConfig::default();
+    config.platforms_repo = "platforms".into();
+    config
 }
 
 pub(crate) fn tree() -> Ws {
@@ -566,6 +572,41 @@ fn order_output_deps_and_full() {
 }
 
 #[test]
+fn no_lexicographical_auto_disables_graphless_query() {
+    let ws = tree();
+    let resolver = ws.resolver();
+    let env = crate::target_env::TargetEnv::new(&resolver, QueryOpts::default());
+    let nodes: Vec<_> = ["//app:other", "//app:app"]
+        .iter()
+        .map(|s| crate::engine::Node::new(zel_cmdline::Label::parse_canonical(s).unwrap()))
+        .collect();
+    let mut fmt = FormatOpts::default();
+    assert_eq!(
+        crate::format::order_nodes(&env, &nodes, &fmt, false)[0],
+        nodes[1]
+    );
+    fmt.incompatible_lexicographical_output = false;
+    assert_eq!(crate::format::order_nodes(&env, &nodes, &fmt, false), nodes);
+
+    let result = q(&ws, "//app:app", |q, f| {
+        q.graphless_query = Some(true);
+        f.incompatible_lexicographical_output = false;
+    });
+    assert_eq!(result.exit_code, 2);
+    assert!(result
+        .stderr
+        .iter()
+        .any(|e| e.contains("requires --order_output")));
+
+    let result = q(&ws, "//app:app", |q, f| {
+        q.graphless_query = Some(true);
+        f.incompatible_lexicographical_output = false;
+        f.order = OrderOutput::No;
+    });
+    assert_eq!(result.exit_code, 0, "{:?}", result.stderr);
+}
+
+#[test]
 fn minrank_maxrank() {
     let ws = tree();
     let o = q(&ws, "deps(//app:other)", |_, f| f.output = "minrank".into());
@@ -606,6 +647,78 @@ fn graph_output() {
         String::from_utf8_lossy(&o.stdout),
         "digraph mygraph {\n  node [shape=box];\n  \"//app:app\"\n  \"//app:app\" -> \"//app:in.txt\"\n  \"//app:app\" -> \"//lib:l\"\n  \"//app:app\" -> \"@@bazel_tools//tools/genrule:genrule-setup.sh\"\n  \"//lib:l\"\n  \"//lib:l\" -> \"//lib:data.txt\"\n  \"//lib:l\" -> \"@@bazel_tools//tools/genrule:genrule-setup.sh\"\n  \"@@bazel_tools//tools/genrule:genrule-setup.sh\"\n  \"//lib:data.txt\"\n  \"//app:in.txt\"\n}\n"
     );
+}
+
+#[test]
+fn graph_rejects_conditional_edges_limit_below_minus_one() {
+    let ws = tree();
+    let result = q(&ws, "//app:app", |_, f| {
+        f.output = "graph".into();
+        f.graph_conditional_edges_limit = -2;
+    });
+    assert_eq!(result.exit_code, 2);
+    assert!(result
+        .stderr
+        .iter()
+        .any(|e| e.contains("must be at least -1")));
+}
+
+#[test]
+fn factored_dot_preserves_self_edges() {
+    let node = crate::engine::Node::new(zel_cmdline::Label::parse_canonical("//:a").unwrap());
+    let graph =
+        crate::engine::Digraph::build(std::slice::from_ref(&node), &mut |n| vec![n.clone()]);
+    let dot = crate::format::write_dot(
+        &graph,
+        &|n| n.label.to_string(),
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        -1,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"//:a\" -> \"//:a\""), "{dot}");
+}
+
+#[test]
+fn factored_dot_node_limit_counts_utf16_units() {
+    let nodes: Vec<_> = ["//:a", "//:b"]
+        .iter()
+        .map(|s| crate::engine::Node::new(zel_cmdline::Label::parse_canonical(s).unwrap()))
+        .collect();
+    let graph = crate::engine::Digraph::build(&nodes, &mut |_| Vec::new());
+    let label = |n: &crate::engine::Node| {
+        if n.label.name() == "a" {
+            "éé"
+        } else {
+            "😀"
+        }
+        .to_string()
+    };
+    let limit = "\\n...and 9999999 more items".len() as i32 + 6;
+    let dot = crate::format::write_dot(
+        &graph,
+        &label,
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        limit,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"éé\\n😀\""), "{dot}");
+    let dot = crate::format::write_dot(
+        &graph,
+        &label,
+        &|a, b| a.cmp(b),
+        true,
+        true,
+        limit - 1,
+        "\n",
+        &|_, _| String::new(),
+    );
+    assert!(dot.contains("\"éé\\n...and 1 more items\""), "{dot}");
 }
 
 fn rich() -> Ws {
@@ -745,6 +858,30 @@ fn xml_output_has_java_layout() {
         "{out}"
     );
     assert!(out.trim_end().ends_with("</query>"), "{out}");
+}
+
+#[test]
+fn xml_rule_default_settings_normalize_package_features() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "package(features = ['z', 'a', 'z', 'no_layering_check', '-a'])\nfilegroup(name = 'x')\n",
+    )]);
+    let o = q(&ws, "//:x", |_, f| f.output = "xml".into());
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    let settings: Vec<_> = out
+        .lines()
+        .filter(|line| line.contains("rule-default-setting"))
+        .map(str::trim)
+        .collect();
+    assert_eq!(
+        settings,
+        vec![
+            "<rule-default-setting name=\"z\"/>",
+            "<rule-default-setting name=\"-a\"/>",
+            "<rule-default-setting name=\"-layering_check\"/>",
+        ]
+    );
 }
 
 #[test]
@@ -1532,6 +1669,24 @@ fn run_genquery_formats_expression_with_opts() {
 }
 
 #[test]
+fn genquery_validates_conditional_edges_limit() {
+    let ws = tree();
+    let loader = ws.resolver().loader().clone();
+    let scope = ["//lib:l".to_string()];
+    for value in ["-1", "0", "4"] {
+        let opts = [format!("--graph:conditional_edges_limit={value}")];
+        assert!(crate::run_genquery(&loader, "//lib:l", &scope, true, &opts).is_ok());
+    }
+    for value in ["-2", "invalid", "", "2147483648"] {
+        let opts = [format!("--graph:conditional_edges_limit={value}")];
+        assert!(
+            crate::run_genquery(&loader, "//lib:l", &scope, true, &opts).is_err(),
+            "{value}"
+        );
+    }
+}
+
+#[test]
 fn aquery_expands_top_level_test_suites_without_analysing_them() {
     // `//:s` depends on a private test of another package: analysing the suite would be a visibility
     // error, but aquery expands the suite into its tests and never analyses it.
@@ -1920,7 +2075,7 @@ fn aquery_filter_chain_and_top_level_test_suite_behavior() {
 
     // Top-level test_suite is excluded even if a configured target for it already exists in TargetResolver.
     let resolver = ws.resolver();
-    let tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+    let tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
     let top = BuildConfigurationKey::default();
     let _ = crate::post_analysis::run_post_analysis(
         &resolver,
@@ -2274,11 +2429,8 @@ fn visibility_environment_group_config_setting_javatests_and_included_negations(
         vec!["//java/com/foo:internal_lib"]
     );
 
-    // Sibling included package_group negative spec does not cancel sibling positive spec
-    assert_eq!(
-        ql(&ws, "visible(//a/sub:consumer, //vis:guarded)"),
-        vec!["//vis:guarded"]
-    );
+    // A negative spec in one included package_group blocks a sibling group's positive spec.
+    assert!(ql(&ws, "visible(//a/sub:consumer, //vis:guarded)").is_empty());
 
     // Invalid visibility label reports error
     let o_bad = q(&ws, "visible(//a/sub:consumer, //badvis:t)", |_, _| {});
@@ -2701,7 +2853,7 @@ fn cquery_and_aquery_formatters_skyframe_state_and_starlark_validation() {
     );
 
     let resolver = ws.resolver();
-    let shared_tr = TargetResolver::new(resolver.loader().clone(), AnalysisConfig::default());
+    let shared_tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
     let seed_popts = PostOpts {
         aquery: true,
         output: "summary".into(),

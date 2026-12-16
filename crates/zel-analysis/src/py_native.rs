@@ -51,7 +51,25 @@ fn py_native(
             }
             _ => err("get_label_repo_runfiles_path: expected a Label"),
         },
-        "add_py_extra_pseudo_action" => Ok(Value::None),
+        "add_py_extra_pseudo_action" => (|| {
+            let deps = a(1, "dependency_transitive_python_sources")
+                .ok_or_else(|| StarlarkError("add_py_extra_pseudo_action: missing dependency_transitive_python_sources".into()))?;
+            if !matches!(deps, Value::Depset(_)) {
+                return err("add_py_extra_pseudo_action: dependency_transitive_python_sources must be a depset");
+            }
+            let deps = files_in(deps, "dependency_transitive_python_sources")?;
+            let sources: Vec<_> = st.deps.get("srcs").into_iter().flatten()
+                .flat_map(|ct| ct.default_info.files.iter().cloned()).collect();
+            let mut action = Action::new(
+                st.label.clone(), "Python",
+                ActionKind::Spawn { executable: String::new(), arguments: Vec::new(), shell_command: None },
+            );
+            action.is_pseudo = true;
+            action.inputs = sources.iter().chain(&deps).cloned().collect();
+            action.python_extra_action = Some((sources, deps));
+            st.register(action)?;
+            Ok(Value::None)
+        })(),
         "declare_constant_metadata_file" => {
             if let Err(e) = st.check_mutable("declare_constant_metadata_file") {
                 return Some(Err(e));
@@ -82,7 +100,7 @@ fn py_native(
                 return Some(err(format!("'{fname}' has already been declared as a directory, not a regular file.")));
             }
             st.declared_files.lock().unwrap().insert(artifact.exec_path.path_string().to_string());
-            st.declared_artifacts.lock().unwrap().push(artifact.clone());
+            st.record_declared_artifact(artifact.clone());
             Ok(file_value(&artifact))
         }
         "copy_without_caching" => (|| {
@@ -93,7 +111,7 @@ fn py_native(
                 "PyCopyWithoutCaching",
                 ActionKind::Spawn {
                     executable: "/bin/cp".to_string(),
-                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None }],
+                    arguments: vec![CommandLineArgs { args: vec![jpath(&from), jpath(&to)], param_file: None, deferred: None }],
                     shell_command: None,
                 },
             );
@@ -201,15 +219,6 @@ fn py_native(
     })
 }
 
-fn artifact_root_value(path: String, root: ArtifactRoot) -> Value {
-    let kind = match root {
-        ArtifactRoot::Bin => "bin",
-        ArtifactRoot::Genfiles | ArtifactRoot::SeparateGenfiles => "genfiles",
-        ArtifactRoot::Source => unreachable!("source is not an output root"),
-    };
-    mk_struct(vec![("path", Value::String(path)), ("_artifact_root", Value::String(kind.into()))])
-}
-
 #[cfg(test)]
 mod py_native_tests {
     use super::*;
@@ -260,7 +269,7 @@ mod py_native_tests {
             let value = call(&st, "declare_constant_metadata_file", vec![
                 Value::None,
                 Value::String("metadata.txt".into()),
-                artifact_root_value(st.bin_dir(), root),
+                file_root_value(st.bin_dir(), root),
             ]).unwrap();
             let artifact = artifact_of(&value).unwrap();
             assert_eq!(artifact.root, root);
@@ -268,7 +277,7 @@ mod py_native_tests {
             assert_eq!(artifact.root_relative_path.path_string(), "pkg/metadata.txt");
         }
         assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("x".into()), Value::None]).is_err());
-        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), artifact_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
+        assert!(call(&st, "declare_constant_metadata_file", vec![Value::None, Value::String("/outside".into()), file_root_value(st.bin_dir(), ArtifactRoot::Bin)]).is_err());
         assert!(st.validate_artifacts().unwrap_err().contains("pkg/metadata.txt"));
     }
 
@@ -346,6 +355,7 @@ def ordinary_orphan(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: ctx.globals.get(name).unwrap().clone(),
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),
@@ -364,5 +374,20 @@ def ordinary_orphan(ctx):
             let error = analyze(name).unwrap_err();
             assert!(error.contains("have no generating action") && error.contains(filename), "{error}");
         }
+
+        let mut extended_cfg = state.cfg.clone();
+        extended_cfg
+            .options
+            .insert("experimental_extended_sanity_checks".into(), "true".into());
+        let error = analyze_starlark_rule(
+            &make_rule("ordinary_orphan"),
+            &extended_cfg,
+            state.inputs.clone(),
+        )
+        .unwrap_err();
+        assert!(
+            error.contains("Origin stack:\n") && error.contains("record_declared_artifact"),
+            "{error}"
+        );
     }
 }

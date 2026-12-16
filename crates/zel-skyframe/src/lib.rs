@@ -18,9 +18,10 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use zel_analysis::{BuildConfigurationKey, ConfiguredTarget};
 use zel_cmdline::{Label, PackageIdentifier};
+use zel_events::profiler::{Profiler, ProfilerTask};
 use zel_packages::{Package, Target};
 use zel_rules::analyze_target;
 use zel_vfs::{FileSystem, PathFragment, RootedPath};
@@ -29,16 +30,35 @@ pub mod cycles;
 pub mod diff;
 pub mod engine;
 pub mod executor;
+pub mod frontier;
 pub mod recording_fs;
+pub mod serialization;
 pub mod watcher;
 
 pub use cycles::{CycleInfo, CyclesReporter};
 pub use engine::{
-    Environment, ErrorInfo, EvaluationOptions, EvaluationResult, EvaluationStats,
-    InMemoryMemoizingEvaluator, Version,
+    ChangeLog, Environment, ErrorInfo, EvaluationChange, EvaluationOptions, EvaluationResult,
+    EvaluationStats, FocusResult, InMemoryMemoizingEvaluator, Version,
 };
 pub use executor::{loading_signature, SkyframeExecutor, SyncReport};
 pub use watcher::{WatchFsDiffAwareness, WatchView};
+
+pub type ProfilerSlot = Arc<RwLock<Option<Arc<Profiler>>>>;
+
+fn with_profiled_operation<T>(
+    profiler: Option<&ProfilerSlot>,
+    task: ProfilerTask,
+    description: &str,
+    operation: impl FnOnce() -> T,
+) -> T {
+    let active = profiler.and_then(|slot| slot.read().unwrap().clone());
+    if let Some(profiler) = active {
+        let _scope = profiler.profile(task, description);
+        operation()
+    } else {
+        operation()
+    }
+}
 
 /// Whether a [`SkyFunction`] reads external/untracked state (`FunctionHermeticity.java`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -58,7 +78,11 @@ impl SkyFunctionName {
     pub const CONTAINING_PACKAGE_LOOKUP: Self = Self("CONTAINING_PACKAGE_LOOKUP");
     pub const BZL_LOAD: Self = Self("BZL_LOAD");
     pub const PACKAGE: Self = Self("PACKAGE");
+    pub const GLOB: Self = Self("GLOB");
+    pub const GLOBS: Self = Self("GLOBS");
+    pub const ASPECT: Self = Self("ASPECT");
     pub const PACKAGE_LOAD: Self = Self("PACKAGE_LOAD");
+    pub const PACKAGE_PIECE: Self = Self("PACKAGE_PIECE");
     pub const PACKAGE_ERROR: Self = Self("PACKAGE_ERROR");
     pub const PACKAGE_ERROR_MESSAGE: Self = Self("PACKAGE_ERROR_MESSAGE");
     pub const CONFIGURED_TARGET: Self = Self("CONFIGURED_TARGET");
@@ -94,6 +118,8 @@ pub enum SkyKey {
     /// Loads a package through the server's `PackageLoader`, yielding the loader's exact
     /// `Result<Package, PackageLoadError>` (see [`PackageLoadValue`]).
     PackageLoad(PackageIdentifier),
+    /// Loads one target-scoped symbolic macro piece through the server's `PackageLoader`.
+    PackagePiece(PackageIdentifier, String),
     PackageError(PackageIdentifier),
     PackageErrorMessage(PackageIdentifier),
     ConfiguredTarget {
@@ -122,6 +148,7 @@ impl SkyKey {
             Self::ContainingPackageLookup(_) => SkyFunctionName::CONTAINING_PACKAGE_LOOKUP,
             Self::Package(_) => SkyFunctionName::PACKAGE,
             Self::PackageLoad(_) => SkyFunctionName::PACKAGE_LOAD,
+            Self::PackagePiece(_, _) => SkyFunctionName::PACKAGE_PIECE,
             Self::PackageError(_) => SkyFunctionName::PACKAGE_ERROR,
             Self::PackageErrorMessage(_) => SkyFunctionName::PACKAGE_ERROR_MESSAGE,
             Self::ConfiguredTarget { .. } => SkyFunctionName::CONFIGURED_TARGET,
@@ -145,6 +172,7 @@ impl SkyKey {
             | Self::PackageLoad(pkg)
             | Self::PackageError(pkg)
             | Self::PackageErrorMessage(pkg) => pkg.to_string(),
+            Self::PackagePiece(pkg, target) => format!("{pkg}:{target}"),
             Self::ConfiguredTarget { label, config_hash } => format!("{label}@{config_hash}"),
             Self::Precomputed(name) => name.clone(),
             Self::RepositoryDirectory(repo) => format!("@@{}", repo.name()),
@@ -169,6 +197,7 @@ impl fmt::Display for SkyKey {
             }
             Self::Package(pkg) => write!(f, "PACKAGE:[{pkg}]"),
             Self::PackageLoad(pkg) => write!(f, "PACKAGE_LOAD:[{pkg}]"),
+            Self::PackagePiece(pkg, target) => write!(f, "PACKAGE_PIECE:[{pkg}:{target}]"),
             Self::PackageError(pkg) => write!(f, "PACKAGE_ERROR:[{pkg}]"),
             Self::PackageErrorMessage(pkg) => write!(f, "PACKAGE_ERROR_MESSAGE:[{pkg}]"),
             Self::ConfiguredTarget { label, config_hash } => {
@@ -713,6 +742,7 @@ pub struct FileStateFunction {
     #[allow(clippy::type_complexity)]
     digests: std::sync::Mutex<std::collections::HashMap<PathFragment, (u64, u64, Vec<u8>)>>,
     watch_hook: Option<WatchHook>,
+    profiler: Option<ProfilerSlot>,
 }
 
 impl FileStateFunction {
@@ -721,6 +751,7 @@ impl FileStateFunction {
             fs,
             digests: Default::default(),
             watch_hook: None,
+            profiler: None,
         }
     }
 
@@ -729,6 +760,20 @@ impl FileStateFunction {
             fs,
             digests: Default::default(),
             watch_hook: Some(watch_hook),
+            profiler: None,
+        }
+    }
+
+    pub fn with_watch_hook_and_profiler(
+        fs: Arc<dyn FileSystem>,
+        watch_hook: WatchHook,
+        profiler: ProfilerSlot,
+    ) -> Self {
+        Self {
+            fs,
+            digests: Default::default(),
+            watch_hook: Some(watch_hook),
+            profiler: Some(profiler),
         }
     }
 
@@ -739,10 +784,22 @@ impl FileStateFunction {
     ) -> Result<FileStateValue, SkyFunctionError> {
         // Taken *before* the stat so that "racy" detection is conservative.
         let observed_ms = diff::now_ms();
-        match self.fs.stat(full_path, false) {
+        let stat = with_profiled_operation(
+            self.profiler.as_ref(),
+            ProfilerTask::VFS_STAT,
+            full_path.path_string(),
+            || self.fs.stat(full_path, false),
+        );
+        match stat {
             Ok(st) => {
                 if st.is_symlink {
-                    let target = self.fs.read_symbolic_link(full_path).map_err(|e| {
+                    let target = with_profiled_operation(
+                        self.profiler.as_ref(),
+                        ProfilerTask::VFS_READLINK,
+                        full_path.path_string(),
+                        || self.fs.read_symbolic_link(full_path),
+                    )
+                    .map_err(|e| {
                         if matches!(
                             e.kind(),
                             std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidInput
@@ -1021,6 +1078,7 @@ impl SkyFunction for FileFunction {
 pub struct DirectoryListingStateFunction {
     pub fs: Arc<dyn FileSystem>,
     watch_hook: Option<WatchHook>,
+    profiler: Option<ProfilerSlot>,
 }
 
 impl DirectoryListingStateFunction {
@@ -1028,6 +1086,7 @@ impl DirectoryListingStateFunction {
         Self {
             fs,
             watch_hook: None,
+            profiler: None,
         }
     }
 
@@ -1035,6 +1094,19 @@ impl DirectoryListingStateFunction {
         Self {
             fs,
             watch_hook: Some(watch_hook),
+            profiler: None,
+        }
+    }
+
+    pub fn with_watch_hook_and_profiler(
+        fs: Arc<dyn FileSystem>,
+        watch_hook: WatchHook,
+        profiler: ProfilerSlot,
+    ) -> Self {
+        Self {
+            fs,
+            watch_hook: Some(watch_hook),
+            profiler: Some(profiler),
         }
     }
 
@@ -1095,10 +1167,13 @@ impl SkyFunction for DirectoryListingStateFunction {
                 hook(rp.root(), &path, true);
             }
         }
-        Ok(Some(Arc::new(Self::compute_state(
-            self.fs.as_ref(),
-            &path,
-        )?)))
+        let value = with_profiled_operation(
+            self.profiler.as_ref(),
+            ProfilerTask::VFS_DIR,
+            path.path_string(),
+            || Self::compute_state(self.fs.as_ref(), &path),
+        )?;
+        Ok(Some(Arc::new(value)))
     }
 }
 
@@ -1508,6 +1583,70 @@ impl SkyFunction for PackageLoadFunction {
             PackageLoadValue(loader.load_package_uncached(pkg_id))
         });
         Ok(out.map(|v| Arc::new(v) as Arc<dyn SkyValue>))
+    }
+}
+
+/// Value of a `PACKAGE_PIECE` node: the result of one target-scoped package evaluation.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackagePieceValue(pub Result<Package, zel_packages::PackageLoadError>);
+
+impl SkyValue for PackagePieceValue {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn eq_value(&self, other: &dyn SkyValue) -> bool {
+        other.as_any().downcast_ref::<Self>() == Some(self)
+    }
+}
+
+/// Evaluates and records the file dependencies of one lazy macro package piece.
+pub struct PackagePieceFunction {
+    pub ctx: Arc<PackageLoadContext>,
+    pending: std::sync::Mutex<std::collections::HashMap<SkyKey, Discovered<PackagePieceValue>>>,
+}
+
+impl PackagePieceFunction {
+    pub fn new(ctx: Arc<PackageLoadContext>) -> Self {
+        Self {
+            ctx,
+            pending: Default::default(),
+        }
+    }
+}
+
+impl SkyFunction for PackagePieceFunction {
+    fn compute(
+        &self,
+        key: &SkyKey,
+        env: &mut Environment<'_>,
+    ) -> Result<Option<Arc<dyn SkyValue>>, SkyFunctionError> {
+        let SkyKey::PackagePiece(pkg_id, target_name) = key else {
+            return Err(SkyFunctionError::persistent("Expected PackagePiece SkyKey"));
+        };
+        if env
+            .get_value(&SkyKey::Precomputed(LOADING_OPTIONS_KEY.to_string()))
+            .is_none()
+        {
+            return Ok(None);
+        }
+        let loader = self
+            .ctx
+            .loader
+            .lock()
+            .unwrap()
+            .as_ref()
+            .and_then(|weak| weak.upgrade())
+            .ok_or_else(|| {
+                SkyFunctionError::persistent("no PackageLoader installed for PACKAGE_PIECE")
+            })?;
+        let out = load_with_recording(&self.pending, key, env, || {
+            self.ctx
+                .loads
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            PackagePieceValue(loader.load_package_piece_uncached(pkg_id, target_name))
+        });
+        Ok(out.map(|value| Arc::new(value) as Arc<dyn SkyValue>))
     }
 }
 

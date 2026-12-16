@@ -118,6 +118,18 @@ fn alive(pid: i32) -> bool {
     zel_server::sys::process_alive(pid)
 }
 
+#[cfg(any(unix, windows))]
+fn wait_gone(p: &std::path::Path, secs: u64) -> bool {
+    let end = Instant::now() + Duration::from_secs(secs);
+    while p.exists() {
+        if Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    true
+}
+
 fn wait_dead(pid: i32, secs: u64) -> bool {
     let end = Instant::now() + Duration::from_secs(secs);
     while Instant::now() < end {
@@ -127,6 +139,170 @@ fn wait_dead(pid: i32, secs: u64) -> bool {
         std::thread::sleep(Duration::from_millis(50));
     }
     false
+}
+
+#[cfg(unix)]
+#[test]
+fn computed_default_dependencies_and_implicit_outputs() {
+    let e = Env::new("computed-outputs");
+    let registry = format!("--registry=file://{}", local_registry().display());
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    ctx.actions.write(ctx.outputs.out, ctx.attr._computed[0].label.name)
+
+def _computed(mode):
+    if mode in ["ab", "ba"]:
+        fail("unreachable selector pairing")
+    return [Label(":" + mode)]
+
+def _outputs(suffix):
+    return {"out": "%{dirname}%{basename}." + suffix}
+
+r = rule(implementation = _impl, attrs = {
+    "mode": attr.string(),
+    "suffix": attr.string(default = "gen"),
+    "_computed": attr.label_list(default = _computed),
+}, outputs = _outputs)
+
+def _static_impl(ctx):
+    ctx.actions.write(ctx.outputs.out, "static")
+
+static = rule(implementation = _static_impl, attrs = {
+    "src": attr.label(default = Label(":thing.cc"), allow_single_file = True),
+}, outputs = {"out": "%{dirname}%{basename}_%{src}.txt"})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
+load(":defs.bzl", "r", "static")
+r(name = "sub/x", mode = select({"//:opt": "a", "//conditions:default": "b"}))
+r(name = "sub/z", mode = select({"//:opt": "a", "//conditions:default": "b"}) + select({"//conditions:default": "b", "//:opt": "a"}))
+static(name = "sub/y")
+config_setting(name = "opt", values = {"compilation_mode": "opt"})
+filegroup(name = "a")
+filegroup(name = "b")
+filegroup(name = "aa")
+filegroup(name = "bb")
+"#,
+    )
+    .unwrap();
+    fs::write(e.ws.join("thing.cc"), "").unwrap();
+    let query = e.run(&["--batch"], &["query", &registry, "deps(//:sub/x)"]);
+    assert!(query.status.success(), "{}", s(&query.stderr));
+    let labels: Vec<_> = s(&query.stdout).lines().map(str::to_owned).collect();
+    for label in ["//:a", "//:b", "//:opt", "//:sub/x"] {
+        assert!(labels.contains(&label.to_owned()), "{labels:?}");
+    }
+    let query = e.run(
+        &["--batch"],
+        &["query", &registry, "labels('$computed', //:sub/x)"],
+    );
+    assert!(query.status.success(), "{}", s(&query.stderr));
+    let labels: Vec<_> = s(&query.stdout).lines().map(str::to_owned).collect();
+    assert!(labels.contains(&"//:a".to_owned()), "{labels:?}");
+    assert!(labels.contains(&"//:b".to_owned()), "{labels:?}");
+    let filtered = e.run(
+        &["--batch"],
+        &["query", &registry, "--noimplicit_deps", "deps(//:sub/x)"],
+    );
+    assert!(filtered.status.success(), "{}", s(&filtered.stderr));
+    assert!(!s(&filtered.stdout).contains("//:a"));
+    assert!(!s(&filtered.stdout).contains("//:b"));
+
+    for (options, expected) in [(vec![], "b"), (vec!["-c", "opt"], "a")] {
+        let mut args = vec!["build", &registry, "//:sub/x", "//:sub/y", "//:sub/z"];
+        args.extend(options);
+        let build = e.run(&["--batch"], &args);
+        assert!(build.status.success(), "{}", s(&build.stderr));
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/x.gen")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/y_thing.txt")).unwrap(),
+            "static"
+        );
+        assert_eq!(
+            fs::read_to_string(e.ws.join("bazel-bin/sub/z.gen")).unwrap(),
+            expected.repeat(2)
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn implicit_output_default_files_preserve_declaration_order() {
+    let e = Env::new("implicit-output-order");
+    let registry = format!("--registry=file://{}", local_registry().display());
+    fs::write(
+        e.ws.join("defs.bzl"),
+        r#"
+def _impl(ctx):
+    ctx.actions.write(ctx.outputs.z_first, "first")
+    ctx.actions.write(ctx.outputs.a_second, "second")
+
+def _outputs(name):
+    return {"z_first": name + ".first", "a_second": name + ".second"}
+
+static = rule(implementation = _impl, outputs = {
+    "z_first": "%{name}.first",
+    "a_second": "%{name}.second",
+})
+callback = rule(implementation = _impl, outputs = _outputs)
+
+def _override_impl(ctx):
+    _impl(ctx)
+    return [DefaultInfo(files = depset([ctx.outputs.a_second, ctx.outputs.z_first]))]
+
+override = rule(implementation = _override_impl, outputs = _outputs)
+
+def _inspect_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, "\n".join([f.basename for f in ctx.attr.src[DefaultInfo].files.to_list()]))
+    return [DefaultInfo(files = depset([out]))]
+
+inspect = rule(implementation = _inspect_impl, attrs = {"src": attr.label()})
+"#,
+    )
+    .unwrap();
+    fs::write(
+        e.ws.join("BUILD"),
+        r#"
+load(":defs.bzl", "static", "callback", "override", "inspect")
+static(name = "static")
+callback(name = "callback")
+override(name = "override")
+inspect(name = "static_order", src = ":static")
+inspect(name = "callback_order", src = ":callback")
+inspect(name = "override_order", src = ":override")
+"#,
+    )
+    .unwrap();
+    let build = e.run(
+        &["--batch"],
+        &[
+            "build",
+            &registry,
+            "//:static_order",
+            "//:callback_order",
+            "//:override_order",
+        ],
+    );
+    assert!(build.status.success(), "{}", s(&build.stderr));
+    for name in ["static", "callback"] {
+        assert_eq!(
+            fs::read_to_string(e.ws.join(format!("bazel-bin/{name}_order.txt"))).unwrap(),
+            format!("{name}.first\n{name}.second")
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(e.ws.join("bazel-bin/override_order.txt")).unwrap(),
+        "override.second\noverride.first"
+    );
 }
 
 #[test]
@@ -357,10 +533,17 @@ fn help_topics() {
     assert!(comp.starts_with("BAZEL_COMMAND_LIST=\""), "{comp}");
     let compb = s(&e.run(&["--batch"], &["help", "completion", "bash"]).stdout);
     assert!(compb.contains("BAZEL_COMMAND_BUILD_FLAGS=\""));
-    let bad = e.run(&["--batch"], &["help", "completion", "zsh"]);
+    let compf = s(&e.run(&["--batch"], &["help", "completion", "fish"]).stdout);
+    assert!(compf.contains("complete -c zel"));
+    assert!(compf.contains("complete -c bazel"));
+    let compz = s(&e.run(&["--batch"], &["help", "completion", "zsh"]).stdout);
+    assert!(compz.starts_with("#compdef zel bazel"));
+    assert!(compz.contains("query --output=label //..."));
+    let bad = e.run(&["--batch"], &["help", "completion", "fishy"]);
     assert_eq!(bad.status.code(), Some(2));
-    assert!(s(&bad.stderr)
-        .contains("The completion command only supports 'bash' as an argument, got 'zsh'"));
+    assert!(s(&bad.stderr).contains(
+        "The completion command only supports 'bash', 'fish', or 'zsh' as an argument, got 'fishy'"
+    ));
     let nc = e.run(&["--batch"], &["help", "nosuch"]);
     assert_eq!(nc.status.code(), Some(2));
     assert!(s(&nc.stderr).contains("ERROR: 'nosuch' is not a known command"));
@@ -449,14 +632,14 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let o = e.run(&[], &["clean", "--async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let err = s(&o.stderr);
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         err.contains("INFO: Starting clean.\n")
             && err.contains("INFO: Output tree moved to ")
             && err.contains("for deletion"),
         "{err}"
     );
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     assert!(
         err.contains("INFO: --async cannot be used on non-Linux platforms"),
         "{err}"
@@ -477,15 +660,17 @@ fn clean_removes_outputs_symlinks_and_expunge_stops_server() {
     let pid2 = e2.pid().unwrap();
     let o = e2.run(&[], &["clean", "--expunge_async"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     assert!(
         s(&o.stderr).contains("INFO: Output base moved to "),
         "{}",
         s(&o.stderr)
     );
     assert!(wait_dead(pid2, 10));
-    #[cfg(unix)]
-    assert!(!e2.ob.exists());
+    // On Windows the server's and client's own files stay until they exit; a detached helper
+    // removes them right after.
+    #[cfg(any(unix, windows))]
+    assert!(wait_gone(&e2.ob, 10), "output base deleted");
 
     let bad = e2.run(&["--batch"], &["clean", "foo"]);
     assert_eq!(bad.status.code(), Some(2));

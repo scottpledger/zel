@@ -26,6 +26,7 @@ pub struct ExternalOptions {
     /// `BuildLanguageOptions.stableFingerprint` of the command's Starlark semantics.
     pub semantics_fingerprint: Vec<u8>,
     pub download_retries: u32,
+    pub experimental_scale_timeouts: f64,
     pub client_env: BTreeMap<String, String>,
     pub vendor_dir: Option<PathBuf>,
     pub force: bool,
@@ -33,10 +34,13 @@ pub struct ExternalOptions {
     pub nofetch: bool,
     pub verbose: bool,
     pub experimental_repository_ctx_execute_wasm: bool,
+    pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
+    /// `--incompatible_require_repo_extension_metadata`: `false`, `all` or `root`.
+    pub require_repo_extension_metadata: String,
     pub credential_helpers: Vec<(String, PathBuf)>,
 }
 
@@ -53,17 +57,35 @@ impl Default for ExternalOptions {
             downloader_rewriter: None,
             semantics_fingerprint: Vec::new(),
             download_retries: 5,
+            experimental_scale_timeouts: 1.0,
             client_env: BTreeMap::new(),
             vendor_dir: None,
             force: false,
             nofetch: false,
             verbose: false,
             experimental_repository_ctx_execute_wasm: false,
+            isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
+            require_repo_extension_metadata: "false".to_string(),
             credential_helpers: Vec::new(),
+        }
+    }
+}
+
+/// Most `report_progress` events retained per runtime until drained by `Rt::take_progress`.
+const MAX_PROGRESS_EVENTS: usize = 64;
+
+impl ExternalOptions {
+    /// Whether `--incompatible_require_repo_extension_metadata` requires metadata from a repo
+    /// rule / extension defined in the root module (`in_root`) or elsewhere.
+    pub fn requires_repo_extension_metadata(&self, in_root: bool) -> bool {
+        match self.require_repo_extension_metadata.as_str() {
+            "all" => true,
+            "root" => in_root,
+            _ => false,
         }
     }
 }
@@ -269,12 +291,23 @@ pub(crate) enum RevalidateOutcome {
     MustReopen,
 }
 
+/// A module loaded by `repository_ctx.load_wasm` (`StarlarkWasmModule`).
+#[derive(Clone)]
+pub struct WasmModuleEntry {
+    /// The `path` argument as given (`wasm_module.path`).
+    pub path: Value,
+    pub module: std::sync::Arc<crate::wasm::Module>,
+    pub allocate_fn: String,
+}
+
 pub struct Rt {
     pub opts: ExternalOptions,
     pub lock: Mutex<LockState>,
     pub resolution: Arc<Resolution>,
     pub(crate) state: Mutex<RtState>,
     pub(crate) log: Mutex<Vec<String>>,
+    /// `report_progress` status events (UI-only; not part of the command log).
+    pub(crate) progress: Mutex<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -358,6 +391,13 @@ pub(crate) struct RtState {
     pub collectors: Vec<RepoCollector>,
     pub ctxs: Vec<Option<crate::ctx::CtxData>>,
     pub exec_results: Vec<(i32, Vec<u8>, Vec<u8>)>,
+    /// `repository_ctx.load_wasm` modules (`wasm_module`): parsed once, then reused by every
+    /// `execute_wasm` call that receives the module.
+    pub wasm_modules: Vec<WasmModuleEntry>,
+    /// `repository_ctx.execute_wasm` results (`wasm_exec_result`):
+    /// `(return_code, output, error_message)`.
+    pub wasm_results: Vec<(i64, String, String)>,
+    pub repo_metadata: Vec<(bool, Value)>,
     /// bzl key -> (sha256 of source, keys of directly loaded bzl files)
     pub bzl_deps: HashMap<String, (String, Vec<String>)>,
     /// Memoized transitive `.bzl` digests, parsed load lists, load-graph repo mappings, and
@@ -539,8 +579,64 @@ const BZL_BUILTIN_NAMES: &[&str] = &[
     "__do_not_use_fail_with_incompatible_use_cc_configure_from_rules_cc",
 ];
 
+pub(crate) fn scale_timeout(timeout: std::time::Duration, scale: f64) -> std::time::Duration {
+    if !scale.is_finite() || scale <= 0.0 {
+        return timeout;
+    }
+    let seconds = timeout.as_secs_f64() * scale;
+    if !seconds.is_finite() || seconds >= u64::MAX as f64 {
+        return std::time::Duration::MAX;
+    }
+    std::time::Duration::from_secs_f64(seconds)
+}
+
+pub(crate) fn scale_timeout_seconds(timeout: i64, scale: f64) -> i64 {
+    if timeout <= 0 || !scale.is_finite() || scale <= 0.0 {
+        return timeout;
+    }
+    let seconds = (timeout as f64 * scale).ceil();
+    if seconds >= i64::MAX as f64 {
+        i64::MAX
+    } else {
+        seconds as i64
+    }
+}
+
+#[cfg(test)]
+mod timeout_scaling_tests {
+    use super::{scale_timeout, scale_timeout_seconds};
+    use std::time::Duration;
+
+    #[test]
+    fn scales_repository_timeouts_and_preserves_invalid_factors() {
+        assert_eq!(
+            scale_timeout(Duration::from_secs(10), 1.5),
+            Duration::from_secs(15)
+        );
+        assert_eq!(
+            scale_timeout(Duration::from_secs(1), 0.25),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            scale_timeout(Duration::from_secs(10), f64::NAN),
+            Duration::from_secs(10)
+        );
+        assert_eq!(scale_timeout_seconds(3, 1.5), 5);
+        assert_eq!(scale_timeout_seconds(3, 0.0), 3);
+    }
+}
+
 impl Rt {
-    pub fn new(opts: ExternalOptions, resolution: Arc<Resolution>) -> Arc<Rt> {
+    pub fn new(mut opts: ExternalOptions, resolution: Arc<Resolution>) -> Arc<Rt> {
+        let mut initial_log = Vec::new();
+        if !opts.experimental_scale_timeouts.is_finite() || opts.experimental_scale_timeouts <= 0.0
+        {
+            initial_log.push(
+                "WARNING: Ignoring request to scale repository timeouts by a non-positive or invalid factor"
+                    .to_string(),
+            );
+            opts.experimental_scale_timeouts = 1.0;
+        }
         Arc::new_cyclic(|me| Rt {
             opts,
             lock: Mutex::new(LockState::default()),
@@ -549,7 +645,8 @@ impl Rt {
                 me: me.clone(),
                 ..Default::default()
             }),
-            log: Mutex::new(vec![]),
+            log: Mutex::new(initial_log),
+            progress: Mutex::new(vec![]),
         })
     }
 
@@ -566,6 +663,21 @@ impl Rt {
 
     pub fn take_log(&self) -> Vec<String> {
         std::mem::take(&mut *self.log.lock().unwrap())
+    }
+
+    /// Drains the progress events emitted by `report_progress` since the last call.
+    pub fn take_progress(&self) -> Vec<String> {
+        std::mem::take(&mut *self.progress.lock().unwrap())
+    }
+
+    pub(crate) fn report_progress(&self, msg: impl Into<String>) {
+        // Progress is advisory UI state: keep only the most recent events so that an unread queue
+        // on a long-lived runtime cannot grow without bound.
+        let mut q = self.progress.lock().unwrap();
+        if q.len() >= MAX_PROGRESS_EVENTS {
+            q.remove(0);
+        }
+        q.push(msg.into());
     }
 
     pub(crate) fn info(&self, msg: impl Into<String>) {
@@ -585,15 +697,26 @@ impl Rt {
     /// repository (`None` if `canonical` no longer exists).
     pub fn try_repo_mapping_of(&self, canonical: &str) -> Option<BTreeMap<String, String>> {
         let res = &self.resolution;
-        if canonical.is_empty() || canonical == "bazel_tools" {
+        if canonical.is_empty() {
             return Some(
                 res.repo_mapping_ordered(&ModuleKey::root())
                     .into_iter()
                     .collect(),
             );
         }
+        // `bazel_tools` is a module of its own with its own mapping (`rules_cc`, `platforms`, ...);
+        // extension inputs recorded `REPO_MAPPING:bazel_tools,...` against that mapping, so the
+        // root module's mapping must not stand in for it (it made such extensions look stale on
+        // every command whenever the root module does not depend on the same repos).
         if let Some(k) = res.canonical_repo_names.get(&canonical.to_string()) {
             return Some(res.repo_mapping_ordered(k).into_iter().collect());
+        }
+        if canonical == "bazel_tools" {
+            return Some(
+                res.repo_mapping_ordered(&ModuleKey::root())
+                    .into_iter()
+                    .collect(),
+            );
         }
         let (id, exported) = self.owning_extension_for_canonical(canonical)?;
         let exists = {
@@ -779,6 +902,26 @@ impl Rt {
             Ok(l) => Value::Label(l),
             Err(_) => Value::String(s),
         }
+    }
+
+    pub fn register_wasm_module(&self, entry: WasmModuleEntry) -> usize {
+        let mut st = self.state.lock().unwrap();
+        st.wasm_modules.push(entry);
+        st.wasm_modules.len() - 1
+    }
+
+    pub fn get_wasm_module(&self, idx: usize) -> Option<WasmModuleEntry> {
+        self.state.lock().unwrap().wasm_modules.get(idx).cloned()
+    }
+
+    pub fn register_wasm_result(&self, result: (i64, String, String)) -> usize {
+        let mut st = self.state.lock().unwrap();
+        st.wasm_results.push(result);
+        st.wasm_results.len() - 1
+    }
+
+    pub fn get_wasm_result(&self, idx: usize) -> Option<(i64, String, String)> {
+        self.state.lock().unwrap().wasm_results.get(idx).cloned()
     }
 
     pub fn register_exec_result(&self, code: i32, stdout: Vec<u8>, stderr: Vec<u8>) -> usize {
@@ -2324,12 +2467,8 @@ impl Rt {
         };
         let l = self.lock.lock().unwrap();
         let res = &self.resolution;
-        let live: std::collections::HashSet<String> = res
-            .extension_ids()
-            .iter()
-            .filter(|i| !i.is_innate())
-            .map(extension_key)
-            .collect();
+        let live: std::collections::HashSet<String> =
+            res.extension_ids().iter().map(extension_key).collect();
         let mut ws = Lockfile::default();
         let mut hid = Lockfile::default();
         // BazelLockFileModule drops `file:` registry hashes (commit 9d961b96f5).

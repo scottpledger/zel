@@ -365,6 +365,7 @@ impl BidiStream {
 #[derive(Default)]
 struct ConnPool {
     conns: Vec<Conn>,
+    closed: bool,
     /// In-flight dials belonging to the current `close_gen`.
     dialing: usize,
     close_gen: u64,
@@ -546,7 +547,7 @@ impl Channel {
             let mut p = self.pool.lock().unwrap();
             let initial_gen = p.close_gen;
             loop {
-                if p.close_gen != initial_gen {
+                if p.closed || p.close_gen != initial_gen {
                     return Err(GrpcStatus::new(code::UNAVAILABLE, "channel closed"));
                 }
                 p.conns.retain(|c| !c.is_closed());
@@ -639,6 +640,7 @@ impl Channel {
     pub fn close(&self) {
         let to_close: Vec<Conn> = {
             let mut p = self.pool.lock().unwrap();
+            p.closed = true;
             p.close_gen = p.close_gen.wrapping_add(1);
             p.dialing = 0;
             p.conns.drain(..).collect()
@@ -1383,7 +1385,7 @@ mod tests {
     }
 
     #[test]
-    fn channel_close_while_dialing_closes_new_conn_and_allows_subsequent_rpc() {
+    fn channel_close_while_dialing_permanently_rejects_subsequent_rpcs() {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let connector = Arc::new(GatedConnector {
@@ -1420,9 +1422,7 @@ mod tests {
         assert_eq!(err2.code, code::UNAVAILABLE);
         assert!(err2.message.contains("closed"), "{err2}");
 
-        // A subsequent RPC started AFTER `close()` succeeds immediately by opening a fresh
-        // connection, even while the stale pre-close dial is still blocked.
-        let reply = ch
+        let err = ch
             .unary(
                 "/test.Svc/AfterClose",
                 b"fresh",
@@ -1431,12 +1431,12 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .expect("post-close RPC must succeed on a fresh connection");
-        assert_eq!(reply, b"fresh");
-        assert_eq!(ch.connections_opened.load(Ordering::SeqCst), 1);
+            .unwrap_err();
+        assert_eq!(err.code, code::UNAVAILABLE);
+        assert!(err.message.contains("closed"), "{err}");
+        assert_eq!(ch.connections_opened.load(Ordering::SeqCst), 0);
 
-        // Once the stale pre-close dial unblocks, it discards its connection without disrupting
-        // the post-close pool or its active connection.
+        // Once the stale pre-close dial unblocks, it discards its connection.
         release_tx.send(()).unwrap();
         let err1 = match t1.join().unwrap() {
             Ok(_) => panic!("expected stale pre-close dial to fail after close"),
@@ -1445,8 +1445,7 @@ mod tests {
         assert_eq!(err1.code, code::UNAVAILABLE);
         assert!(err1.message.contains("closed"), "{err1}");
 
-        // Pool still holds the healthy post-close connection and serves subsequent RPCs on it.
-        let reply2 = ch
+        let err2 = ch
             .unary(
                 "/test.Svc/ReuseAfterClose",
                 b"still-good",
@@ -1455,13 +1454,13 @@ mod tests {
                     ..Default::default()
                 },
             )
-            .unwrap();
-        assert_eq!(reply2, b"still-good");
-        assert_eq!(connector.calls.load(Ordering::SeqCst), 2);
-        assert_eq!(ch.connections_opened.load(Ordering::SeqCst), 1);
+            .unwrap_err();
+        assert_eq!(err2.code, code::UNAVAILABLE);
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(ch.connections_opened.load(Ordering::SeqCst), 0);
         {
             let p = ch.pool.lock().unwrap();
-            assert_eq!(p.conns.len(), 1);
+            assert_eq!(p.conns.len(), 0);
             assert_eq!(p.dialing, 0);
         }
         ch.close();

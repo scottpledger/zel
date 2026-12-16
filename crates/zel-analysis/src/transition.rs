@@ -846,6 +846,17 @@ fn set_setting_with_spec(
         None
     };
 
+    cfg.flag_transition_baseline
+        .entry(resolved.clone())
+        .or_insert_with(|| {
+            cfg.flag_values.get(resolved).map(|v| {
+                (
+                    v.clone(),
+                    spec.ty.clone(),
+                    cfg.flag_list_values.get(resolved).cloned(),
+                )
+            })
+        });
     let is_default = match (&list_new, &def_val) {
         (Some(items), Value::Set(set)) => {
             let default = set.lock().unwrap();

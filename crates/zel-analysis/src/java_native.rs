@@ -765,10 +765,10 @@ fn java_register_ext(
     let (exe, rest) = exe_line.split_first().ok_or_else(|| StarlarkError("empty java tool command line".into()))?;
     let mut arguments: Vec<CommandLineArgs> = Vec::new();
     if !rest.is_empty() {
-        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None });
+        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
     for l in param_lines {
-        arguments.push(CommandLineArgs { args: l, param_file: Some(param_info()) });
+        arguments.push(CommandLineArgs { args: l, param_file: Some(param_info()), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
@@ -846,9 +846,9 @@ fn java_register_compile(
     let dep_artifacts = if mode == "OFF" { Vec::new() } else { dep_artifacts };
     let mut arguments: Vec<CommandLineArgs> = Vec::new();
     if !rest.is_empty() {
-        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None });
+        arguments.push(CommandLineArgs { args: rest.to_vec(), param_file: None, deferred: None });
     }
-    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(param_info()) });
+    arguments.push(CommandLineArgs { args: flag_line, param_file: Some(param_info()), deferred: None });
     let classpath_arg_index = arguments.len();
     if !classpath.is_empty() || mode != "OFF" {
         let mut cpl = JCmd::default();
@@ -858,7 +858,7 @@ fn java_register_compile(
             cpl.0.push("JAVABUILDER_REDUCED".into());
             cpl.exec_paths("--deps_artifacts", &dep_artifacts);
         }
-        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(param_info()) });
+        arguments.push(CommandLineArgs { args: cpl.0, param_file: Some(param_info()), deferred: None });
     }
     for mut e in extra_lines {
         if e.param_file.is_none() {
@@ -1005,7 +1005,7 @@ fn java_create_jvm_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeM
     if mode == "OFF" {
         dep_artifacts = Vec::new();
     }
-    let flag_line = if arg_lines.is_empty() { CommandLineArgs { args: vec![], param_file: None } } else { arg_lines.remove(0) };
+    let flag_line = if arg_lines.is_empty() { CommandLineArgs { args: vec![], param_file: None, deferred: None } } else { arg_lines.remove(0) };
     java_register_compile(
         st,
         &mnemonic,
@@ -1144,8 +1144,9 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
 
     let mut coverage_inputs: Vec<Artifact> = Vec::new();
     let mut post_processor_args: Vec<String> = Vec::new();
-    if jopts.b("collect_code_coverage", false) && !sources.is_empty() {
+    if jopts.b("collect_code_coverage", false) {
         let jacoco_art = jf(toolchain, "_jacocorunner")
+            .or_else(|| jf(toolchain, "jacocorunner"))
             .and_then(|jr| {
                 artifact_of(&jr).or_else(|| {
                     jf(&jr, "executable")
@@ -1154,32 +1155,32 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
                 })
             });
         if let Some(jrunner) = jacoco_art {
-            let out_rel = output.root_relative_path.path_string().to_string();
-            let cov_rel = match out_rel.rsplit_once('.') {
-                Some((stem, _)) => format!("{stem}-paths-for-coverage.txt"),
-                None => format!("{out_rel}-paths-for-coverage.txt"),
-            };
-            let cov_file = st.derived(PathFragment::create(&cov_rel));
-            let mut cov_body = sources.iter().map(jpath).collect::<Vec<_>>().join("\n");
-            if !cov_body.is_empty() {
-                cov_body.push('\n');
-            }
-            let mut fw = Action::new(
-                st.label.clone(),
-                "FileWrite",
-                ActionKind::FileWrite {
-                    content: crate::action::FileContent::Literal(cov_body),
-                    is_executable: false,
-                },
-            );
-            fw.outputs = vec![cov_file.clone()];
-            st.register(fw)?;
-            post_processor_args.push("--post_processor".into());
-            post_processor_args.push(jpath(&jrunner));
-            post_processor_args.push(jpath(&cov_file));
             coverage_inputs.push(jrunner);
-            coverage_inputs.push(cov_file);
         }
+        let out_rel = output.root_relative_path.path_string().to_string();
+        let cov_rel = match out_rel.rsplit_once('.') {
+            Some((stem, _)) => format!("{stem}-paths-for-coverage.txt"),
+            None => format!("{out_rel}-paths-for-coverage.txt"),
+        };
+        let cov_file = st.derived(PathFragment::create(&cov_rel));
+        let mut cov_body = sources.iter().map(jpath).collect::<Vec<_>>().join("\n");
+        if !cov_body.is_empty() {
+            cov_body.push('\n');
+        }
+        let mut fw = Action::new(
+            st.label.clone(),
+            "FileWrite",
+            ActionKind::FileWrite {
+                content: crate::action::FileContent::Literal(cov_body),
+                is_executable: false,
+            },
+        );
+        fw.outputs = vec![cov_file.clone()];
+        st.register(fw)?;
+        post_processor_args.push("--post_processor".into());
+        post_processor_args.push("jacoco".into());
+        post_processor_args.push(jpath(&cov_file));
+        coverage_inputs.push(cov_file);
     }
 
     let fix_deps_tool = st
@@ -1444,6 +1445,7 @@ fn java_resource_jar_action(
                     flag_groups: Vec::new(),
                     explicit_path: None,
                 }),
+                deferred: None,
             }],
             shell_command: None,
         },
@@ -1499,7 +1501,7 @@ fn java_gen_jar_action(
         "JavaSourceJar",
         ActionKind::Spawn {
             executable: java,
-            arguments: vec![CommandLineArgs { args, param_file: None }],
+            arguments: vec![CommandLineArgs { args, param_file: None, deferred: None }],
             shell_command: None,
         },
     );
@@ -1570,6 +1572,7 @@ mod java_compile_lowering_tests {
             declared_trees: Mutex::new(BTreeSet::new()),
             declared_files: Mutex::new(BTreeSet::new()),
             declared_artifacts: Mutex::new(Vec::new()),
+            artifact_origins: Mutex::new(BTreeMap::new()),
             rule_errors: Mutex::new(Vec::new()),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),
@@ -1583,7 +1586,94 @@ mod java_compile_lowering_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            super_state: Default::default(),
         })
+    }
+
+    #[test]
+    fn coverage_compile_uses_jacoco_processor_and_declares_inputs() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let builder = Artifact::source(PathFragment::create("tools/JavaBuilder"), label.clone());
+        let runner = Artifact::source(PathFragment::create("tools/jacocorunner.jar"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        let ftr = Value::ProviderInstance {
+            provider_name: "FilesToRunProvider".into(),
+            fields: BTreeMap::from([("executable".into(), file_value(&builder))]),
+        };
+        let builder_tool = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("tool".into(), ftr),
+        ]))));
+        let toolchain = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("_javabuilder".into(), builder_tool),
+            ("_jacocorunner".into(), file_value(&runner)),
+        ]))));
+
+        for enabled in [false, true] {
+            let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+            state.cfg.options.insert("collect_code_coverage".into(), enabled.to_string());
+            let st = Arc::new(state);
+            let kw = BTreeMap::from([
+                ("java_toolchain".into(), toolchain.clone()),
+                ("output".into(), file_value(&output)),
+                ("sources".into(), mk_list(vec![file_value(&src)])),
+            ]);
+            java_create_compile_action(&st, &[], &kw).unwrap();
+            let actions = st.actions.lock().unwrap();
+            let compile = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+            let ActionKind::Spawn { arguments, .. } = &compile.kind else { panic!("expected spawn") };
+            let args = &arguments[0].args;
+            if enabled {
+                let i = args.iter().position(|a| a == "--post_processor").unwrap();
+                assert_eq!(args[i + 1], "jacoco");
+                let coverage = actions.iter().find(|a| a.mnemonic == "FileWrite").unwrap();
+                let cov_file = &coverage.outputs[0];
+                assert_eq!(args[i + 2], jpath(cov_file));
+                assert!(compile.inputs.contains(&runner));
+                assert!(compile.inputs.contains(cov_file));
+                assert!(matches!(&coverage.kind, ActionKind::FileWrite { content: crate::action::FileContent::Literal(s), .. } if s == "pkg/A.java\n"));
+            } else {
+                assert!(!args.iter().any(|a| a == "--post_processor"));
+                assert!(!compile.inputs.contains(&runner));
+            }
+        }
+    }
+
+    #[test]
+    fn coverage_compile_requests_jacoco_for_source_jars_without_runner() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let srcjar = Artifact::source(PathFragment::create("pkg/src.srcjar"), label.clone());
+        let builder = Artifact::source(PathFragment::create("tools/JavaBuilder"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        let ftr = Value::ProviderInstance {
+            provider_name: "FilesToRunProvider".into(),
+            fields: BTreeMap::from([("executable".into(), file_value(&builder))]),
+        };
+        let builder_tool = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("tool".into(), ftr),
+        ]))));
+        let toolchain = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("_javabuilder".into(), builder_tool),
+        ]))));
+        let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+        state.cfg.options.insert("collect_code_coverage".into(), "true".into());
+        let st = Arc::new(state);
+        let kw = BTreeMap::from([
+            ("java_toolchain".into(), toolchain),
+            ("output".into(), file_value(&output)),
+            ("source_jars".into(), mk_list(vec![file_value(&srcjar)])),
+        ]);
+        java_create_compile_action(&st, &[], &kw).unwrap();
+        let actions = st.actions.lock().unwrap();
+        let compile = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+        let ActionKind::Spawn { arguments, .. } = &compile.kind else { panic!("expected spawn") };
+        let args = &arguments[0].args;
+        let i = args.iter().position(|a| a == "--post_processor").unwrap();
+        assert_eq!(args[i + 1], "jacoco");
+        let coverage = actions.iter().find(|a| a.mnemonic == "FileWrite").unwrap();
+        assert_eq!(args[i + 2], jpath(&coverage.outputs[0]));
+        assert!(compile.inputs.contains(&coverage.outputs[0]));
+        assert!(compile.inputs.contains(&srcjar));
     }
 
     #[test]

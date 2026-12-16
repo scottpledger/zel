@@ -364,6 +364,7 @@ fn executable_actions(
             ActionKind::Spawn {
                 executable: format!("{tools_prefix}/tools/test/test-setup.sh"),
                 arguments: vec![zel_analysis::CommandLineArgs {
+                    deferred: None,
                     args: vec![short.clone()],
                     param_file: None,
                 }],
@@ -605,7 +606,7 @@ fn collect(
         let mut cts = vec![(ct, None)];
         if env.tenv.opts.include_aspects {
             for asp in env.tr.aspects_for(&n.label) {
-                if asp.configuration != cfg {
+                if asp.configuration.checksum() != cfg.checksum() {
                     continue;
                 }
                 let asp_name = asp
@@ -945,7 +946,7 @@ fn write_text(
     s
 }
 
-/// `AqueryUtils.getTemplateContent`: the file's text for source templates, `ARTIFACT:<path>` for
+/// `AqueryUtils.getTemplateContent`: the file's text for source templates, `ARTIFACT: <path>` for
 /// generated ones.
 fn template_content(t: &Artifact, templates: &HashMap<String, String>) -> String {
     if t.is_source {
@@ -954,11 +955,11 @@ fn template_content(t: &Artifact, templates: &HashMap<String, String>) -> String
             .cloned()
             .unwrap_or_default()
     } else {
-        format!("ARTIFACT:{}", t.exec_path.path_string())
+        format!("ARTIFACT: {}", t.exec_path.path_string())
     }
 }
 
-fn read_templates(env: &PostEnv<'_>, entries: &[Entry]) -> HashMap<String, String> {
+fn read_templates(env: &PostEnv<'_>, entries: &[Entry]) -> Result<HashMap<String, String>, String> {
     let lookup = &env.tenv.resolver.loader().config().lookup;
     let mut out = HashMap::new();
     for e in entries {
@@ -966,17 +967,26 @@ fn read_templates(env: &PostEnv<'_>, entries: &[Entry]) -> HashMap<String, Strin
             if template.is_source {
                 if let Some(root) = lookup.resolver.repo_root(template.owner_label.repository()) {
                     let path = root.get_relative(&template.root_relative_path);
-                    if let Ok(bytes) = lookup.fs.read_file(&path) {
-                        out.insert(
-                            template.exec_path.path_string().to_string(),
-                            String::from_utf8_lossy(&bytes).to_string(),
-                        );
+                    match lookup.fs.read_file(&path) {
+                        Ok(bytes) => {
+                            out.insert(
+                                template.exec_path.path_string().to_string(),
+                                String::from_utf8_lossy(&bytes).to_string(),
+                            );
+                        }
+                        // `AqueryUtils.getTemplateContent` propagates the `IOException`.
+                        Err(err) => {
+                            return Err(format!(
+                                "Error while reading template '{}': {err}",
+                                template.exec_path.path_string()
+                            ));
+                        }
                     }
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn param_files(entries: &[Entry]) -> BTreeMap<String, String> {
@@ -1057,7 +1067,11 @@ pub(crate) fn format_aquery(
     } else {
         BTreeMap::new()
     };
-    let templates = read_templates(env, &entries);
+    let templates = if matches!(popts.output.as_str(), "commands" | "summary") {
+        HashMap::new()
+    } else {
+        read_templates(env, &entries)?
+    };
     match popts.output.as_str() {
         "text" => {
             let mut out = String::new();
@@ -1222,7 +1236,11 @@ impl Ids {
         let id = self.next_path_id;
         self.next_path_id += 1;
         self.paths.insert(path.to_string(), id);
+        // The root (`/`) and a drive (`C:/`) are not path fragments of their own.
         let (parent, label) = match path.rsplit_once('/') {
+            Some((p, l)) if p.is_empty() || (p.len() == 2 && p.ends_with(':')) => {
+                (0, l.to_string())
+            }
             Some((p, l)) => (self.path_id(p), l.to_string()),
             None => (0, path.to_string()),
         };
@@ -1295,7 +1313,7 @@ fn proto_output(
         next_artifact_id: 1,
         events: Vec::new(),
     };
-    let mut target_ids: HashMap<String, u32> = HashMap::new();
+    let mut target_ids: HashMap<(String, String), u32> = HashMap::new();
     let mut targets: Vec<Msg> = Vec::new();
     let mut class_ids: HashMap<String, u32> = HashMap::new();
     let mut classes: Vec<Msg> = Vec::new();
@@ -1303,6 +1321,7 @@ fn proto_output(
     let mut cfgs: Vec<Msg> = Vec::new();
     let mut dep_sets: Vec<Msg> = Vec::new();
     let mut dep_set_next: u32 = 1;
+    let mut dep_set_memo: HashMap<String, u32> = HashMap::new();
     let mut setup_dep_set_id: Option<u32> = None;
     let mut aspect_descriptors: Vec<Msg> = Vec::new();
     let mut aspect_desc_ids: HashMap<String, u32> = HashMap::new();
@@ -1318,34 +1337,39 @@ fn proto_output(
             m.str(
                 2,
                 "name",
-                e.owner_kind.trim_end_matches(" rule").to_string(),
+                e.owner_kind
+                    .strip_suffix(" rule")
+                    .unwrap_or(&e.owner_kind)
+                    .to_string(),
             );
             ids.events.push((7, "rule_classes", m.clone()));
             classes.push(m);
             id
         });
-        let target_id = *target_ids.entry(label.clone()).or_insert_with(|| {
-            let id = targets.len() as u32 + 1;
-            let mut m = Msg::new();
-            m.add(1, "id", PbVal::Uint32(id));
-            // `Label.toString()`: canonical form, `//pkg:name` for the main repository.
-            m.str(2, "label", {
-                let c = e.owner.canonical_form();
-                c.strip_prefix("@@//")
-                    .map(|r| format!("//{r}"))
-                    .unwrap_or(c)
+        let target_id = *target_ids
+            .entry((label.clone(), e.owner_kind.clone()))
+            .or_insert_with(|| {
+                let id = targets.len() as u32 + 1;
+                let mut m = Msg::new();
+                m.add(1, "id", PbVal::Uint32(id));
+                // `Label.toString()`: canonical form, `//pkg:name` for the main repository.
+                m.str(2, "label", {
+                    let c = e.owner.canonical_form();
+                    c.strip_prefix("@@//")
+                        .map(|r| format!("//{r}"))
+                        .unwrap_or(c)
+                });
+                m.add(3, "rule_class_id", PbVal::Uint32(class_id));
+                ids.events.push((3, "targets", m.clone()));
+                targets.push(m);
+                id
             });
-            m.add(3, "rule_class_id", PbVal::Uint32(class_id));
-            ids.events.push((3, "targets", m.clone()));
-            targets.push(m);
-            id
-        });
         let cfg_id = *cfg_ids.entry(e.cfg_id.clone()).or_insert_with(|| {
             let id = cfgs.len() as u32 + 1;
             let mut m = Msg::new();
             m.add(1, "id", PbVal::Uint32(id));
             m.str(2, "mnemonic", e.cfg.mnemonic());
-            m.str(3, "platform_name", e.cfg.cpu.clone());
+            m.str(3, "platform_name", e.cfg.platform_name());
             m.str(4, "checksum", e.cfg.checksum());
             if e.cfg.is_exec {
                 m.bool(5, "is_tool", true);
@@ -1395,14 +1419,31 @@ fn proto_output(
             if !a.inputs.is_empty() {
                 // `KnownNestedSets`: the id of a set is allocated first, then its transitive sets
                 // and its direct artifacts are visited (leaves keep the action's input order),
-                // then the proto is streamed. Every action owns its input set.
+                // then the proto is streamed. Identical input sets (same shape and artifacts) are
+                // emitted once and shared between actions (`KnownNestedSets` dedupes by set).
                 fn dedup(v: Vec<&Artifact>) -> Vec<&Artifact> {
                     let mut seen = std::collections::HashSet::new();
                     v.into_iter()
                         .filter(|x| seen.insert(x.exec_path.path_string().to_string()))
                         .collect()
                 }
-                let dsid = if a.mnemonic == "Genrule" {
+                let set_key = format!(
+                    "{}|{}|{}|{:?}|{:?}",
+                    a.mnemonic,
+                    e.owner_kind,
+                    e.synth as u8,
+                    a.inputs
+                        .iter()
+                        .map(|x| x.exec_path.path_string())
+                        .collect::<Vec<_>>(),
+                    a.tools
+                        .iter()
+                        .map(|x| x.exec_path.path_string())
+                        .collect::<Vec<_>>(),
+                );
+                let dsid = if let Some(&existing) = dep_set_memo.get(&set_key) {
+                    existing
+                } else if a.mnemonic == "Genrule" {
                     // `GenRuleBase`: inputs = {transitive: srcs, tools(+runfiles); direct: genrule-setup.sh}.
                     let is_setup =
                         |x: &&Artifact| x.exec_path.path_string().ends_with("genrule-setup.sh");
@@ -1535,6 +1576,7 @@ fn proto_output(
                     push_set(&mut ids, &mut dep_sets, id, &all, &[]);
                     id
                 };
+                dep_set_memo.insert(set_key, dsid);
                 m.rep(8, "input_dep_set_ids", PbVal::Uint32(dsid));
             }
             for o in &a.outputs {
@@ -1676,4 +1718,27 @@ fn proto_output(
             s.into_bytes()
         }
     })
+}
+
+#[cfg(test)]
+mod path_id_tests {
+    use super::*;
+
+    #[test]
+    fn absolute_and_drive_paths_have_no_synthetic_parents() {
+        let mut ids = Ids {
+            paths: HashMap::new(),
+            path_msgs: Vec::new(),
+            artifacts: HashMap::new(),
+            artifact_msgs: Vec::new(),
+            next_path_id: 1,
+            next_artifact_id: 1,
+            events: Vec::new(),
+        };
+        ids.path_id("/foo");
+        ids.path_id("C:/bar");
+        assert_eq!(ids.path_msgs.len(), 2);
+        assert!(!ids.paths.contains_key(""));
+        assert!(!ids.paths.contains_key("C:"));
+    }
 }

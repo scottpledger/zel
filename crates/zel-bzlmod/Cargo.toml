@@ -17,6 +17,7 @@ rustls = { workspace = true }
 rustls-native-certs = { workspace = true }
 rustls-rustcrypto = { workspace = true }
 ureq = { workspace = true }
+libc = { workspace = true }
 
 
 [dev-dependencies]

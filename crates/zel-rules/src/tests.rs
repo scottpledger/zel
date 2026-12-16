@@ -151,6 +151,130 @@ greet = rule(implementation = _impl, attrs = {"who": attr.string(default = "worl
 }
 
 #[test]
+fn ctx_toolchains_repr_shows_resolved_labels() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("repr.txt")
+    ctx.actions.write(out, str(ctx.toolchains))
+    return [DefaultInfo(files = depset([out]))]
+
+show = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'show')\nshow(name = 'show')\n"),
+    ]);
+    let ct = ws.analyze("//:show").unwrap();
+    assert_eq!(ct.typed_actions.len(), 1);
+    match &ct.typed_actions[0].kind {
+        ActionKind::FileWrite { content, .. } => {
+            assert_eq!(content.render(), b"<toolchain_context.resolved_labels: []>")
+        }
+        other => panic!("expected file write action, got {other:?}"),
+    }
+}
+
+#[test]
+fn validation_groups_propagate_and_default_groups_are_unioned() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _leaf(ctx):
+    a = ctx.actions.declare_file(ctx.label.name + ".normal")
+    b = ctx.actions.declare_file(ctx.label.name + ".extra")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    for f in [a, b, v]:
+        ctx.actions.write(f, "")
+    return [DefaultInfo(files = depset([a])), OutputGroupInfo(default = depset([b, a]), _validation = depset([v]))]
+leaf = rule(implementation = _leaf)
+def _parent(ctx):
+    return []
+parent = rule(implementation = _parent, attrs = {
+    "deps": attr.label_list(),
+    "skipped": attr.label(skip_validations = True),
+    "tool": attr.label(cfg = "exec"),
+    "_implicit": attr.label(default = ":implicit"),
+})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "leaf", "parent")
+leaf(name = "leaf")
+leaf(name = "skip")
+leaf(name = "tool")
+leaf(name = "implicit")
+parent(name = "mid", deps = [":leaf"], skipped = ":skip", tool = ":tool")
+parent(name = "top", deps = [":mid"])
+filegroup(name = "native", srcs = [":top"])
+"#,
+        ),
+    ]);
+    let leaf = ws.analyze("//:leaf").unwrap();
+    let names = |ct: &ConfiguredTarget, group: &str| -> Vec<String> {
+        ct.output_groups.groups[group]
+            .iter()
+            .map(|a| a.root_relative_path.to_string())
+            .collect()
+    };
+    assert_eq!(names(&leaf, "default"), vec!["leaf.normal", "leaf.extra"]);
+    for label in ["//:mid", "//:top", "//:native"] {
+        let ct = ws.analyze(label).unwrap();
+        assert_eq!(
+            names(&ct, "_validation"),
+            vec!["leaf.validation"],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn generated_file_forwards_validation_and_instrumentation() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _gen(ctx):
+    ctx.actions.write(ctx.outputs.out, "generated")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    ctx.actions.write(v, "")
+    return [
+        OutputGroupInfo(_validation = depset([v])),
+        coverage_common.instrumented_files_info(ctx, source_attributes = ["srcs"]),
+    ]
+gen = rule(implementation = _gen, attrs = {
+    "out": attr.output(mandatory = True),
+    "srcs": attr.label_list(allow_files = True),
+})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "gen")
+gen(name = "gen", out = "generated.txt", srcs = ["source.c"])
+"#,
+        ),
+        ("source.c", ""),
+    ]);
+    let gen = ws.analyze("//:gen").unwrap();
+    let output = ws.analyze("//:generated.txt").unwrap();
+    assert_eq!(
+        output.output_groups.groups["_validation"],
+        gen.output_groups.groups["_validation"]
+    );
+    assert_eq!(output.instrumented_files, gen.instrumented_files);
+    assert_eq!(
+        output.providers.get("InstrumentedFilesInfo"),
+        gen.providers.get("InstrumentedFilesInfo")
+    );
+}
+
+#[test]
 fn run_shell_and_args_with_deps_and_providers() {
     let ws = Ws::new(&[
         (
@@ -719,6 +843,309 @@ fn visibility_and_testonly_enforced() {
 }
 
 #[test]
+fn package_group_visibility_uses_parsed_specs_and_transitive_includes() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+package_group(name = "public_group", packages = ["public"])
+package_group(name = "private_group", packages = ["private"])
+package_group(name = "pkg_group", packages = ["//client:__pkg__"])
+package_group(name = "subpackages_group", packages = ["//tree:__subpackages__"])
+package_group(name = "ordered_group", packages = ["-//secret/...", "//..."])
+package_group(name = "deny_secret", packages = ["-//secret/..."])
+package_group(name = "nested_deny", includes = [":deny_secret"])
+package_group(name = "included_group", packages = ["//..."], includes = [":nested_deny"])
+"#,
+        ),
+        (
+            "target/BUILD",
+            r#"
+filegroup(name = "public_dep", srcs = [], visibility = ["//:public_group"])
+filegroup(name = "private_dep", srcs = [], visibility = ["//:private_group"])
+filegroup(name = "pkg_dep", srcs = [], visibility = ["//:pkg_group"])
+filegroup(name = "subpackages_dep", srcs = [], visibility = ["//:subpackages_group"])
+filegroup(name = "ordered_dep", srcs = [], visibility = ["//:ordered_group"])
+filegroup(name = "included_dep", srcs = [], visibility = ["//:included_group"])
+"#,
+        ),
+        (
+            "client/BUILD",
+            r#"
+filegroup(name = "public_ok", srcs = ["//target:public_dep"])
+filegroup(name = "pkg_ok", srcs = ["//target:pkg_dep"])
+"#,
+        ),
+        (
+            "client/sub/BUILD",
+            "filegroup(name = \"pkg_bad\", srcs = [\"//target:pkg_dep\"])\n",
+        ),
+        (
+            "tree/sub/BUILD",
+            "filegroup(name = \"subpackages_ok\", srcs = [\"//target:subpackages_dep\"])\n",
+        ),
+        (
+            "secret/BUILD",
+            r#"
+filegroup(name = "private_bad", srcs = ["//target:private_dep"])
+filegroup(name = "ordered_bad", srcs = ["//target:ordered_dep"])
+filegroup(name = "included_bad", srcs = ["//target:included_dep"])
+"#,
+        ),
+        (
+            "friend/BUILD",
+            r#"
+filegroup(name = "ordered_ok", srcs = ["//target:ordered_dep"])
+filegroup(name = "included_ok", srcs = ["//target:included_dep"])
+"#,
+        ),
+    ]);
+
+    for label in [
+        "//client:public_ok",
+        "//client:pkg_ok",
+        "//tree/sub:subpackages_ok",
+        "//friend:ordered_ok",
+        "//friend:included_ok",
+    ] {
+        ws.analyze(label).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+    for label in [
+        "//client/sub:pkg_bad",
+        "//secret:private_bad",
+        "//secret:ordered_bad",
+        "//secret:included_bad",
+    ] {
+        let err = ws.analyze(label).unwrap_err();
+        assert!(err.contains("Visibility error"), "{label}: {err}");
+    }
+}
+
+#[test]
+fn visibility_rejects_labels_that_are_not_package_groups() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = \"not_group\", srcs = [])\n"),
+        (
+            "target/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//:not_group\"])\n",
+        ),
+        (
+            "client/BUILD",
+            "filegroup(name = \"consumer\", srcs = [\"//target:dep\"])\n",
+        ),
+    ]);
+    let err = ws.analyze("//client:consumer").unwrap_err();
+    assert!(
+        err.contains("Label '//:not_group' does not refer to a package group"),
+        "{err}"
+    );
+}
+
+#[test]
+fn aspect_private_attribute_visibility_uses_aspect_definition_package() {
+    let ws = Ws::new(&[
+        (
+            "base/defs.bzl",
+            r#"
+def _rule_impl(ctx):
+    return []
+
+base_rule = rule(implementation = _rule_impl)
+"#,
+        ),
+        (
+            "base/BUILD",
+            "load(\":defs.bzl\", \"base_rule\")\nbase_rule(name = \"subject\")\n",
+        ),
+        (
+            "aspect/defs.bzl",
+            r#"
+def _aspect_impl(target, ctx):
+    return []
+
+aspect_with_private_dep = aspect(
+    implementation = _aspect_impl,
+    attrs = {"_dep": attr.label(default = "//secret:dep")},
+)
+"#,
+        ),
+        ("aspect/BUILD", ""),
+        (
+            "secret/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//aspect:__pkg__\"])\n",
+        ),
+    ]);
+    let (resolver, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let aspect = resolver
+        .loader()
+        .load_bzl_export(
+            &Label::parse_canonical("//aspect:defs.bzl").unwrap(),
+            "aspect_with_private_dep",
+        )
+        .unwrap();
+    resolver
+        .analyze_with_aspects(
+            &Label::parse_canonical("//base:subject").unwrap(),
+            &cfg,
+            &[aspect],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn required_base_aspect_private_attribute_uses_aspect_definition_package() {
+    let ws = Ws::new(&[
+        (
+            "rule/defs.bzl",
+            "def _impl(ctx):\n    return []\n\nbase_rule = rule(implementation = _impl)\n",
+        ),
+        (
+            "rule/BUILD",
+            "load(\":defs.bzl\", \"base_rule\")\nbase_rule(name = \"subject\")\n",
+        ),
+        (
+            "aspect/defs.bzl",
+            r#"
+def _base_impl(target, ctx):
+    return []
+
+base_aspect = aspect(
+    implementation = _base_impl,
+    attrs = {"_dep": attr.label(default = "//secret:dep")},
+)
+
+def _outer_impl(target, ctx):
+    return []
+
+outer_aspect = aspect(implementation = _outer_impl, requires = [base_aspect])
+"#,
+        ),
+        ("aspect/BUILD", ""),
+        (
+            "secret/BUILD",
+            "filegroup(name = \"dep\", srcs = [], visibility = [\"//aspect:__pkg__\"])\n",
+        ),
+    ]);
+    let (resolver, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let aspect = resolver
+        .loader()
+        .load_bzl_export(
+            &Label::parse_canonical("//aspect:defs.bzl").unwrap(),
+            "outer_aspect",
+        )
+        .unwrap();
+    resolver
+        .analyze_with_aspects(
+            &Label::parse_canonical("//rule:subject").unwrap(),
+            &cfg,
+            &[aspect],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+}
+
+#[test]
+fn target_compatible_with_checks_visibility_and_late_bound_attrs_are_exempt() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "defs.bzl",
+            "def _impl(ctx):\n    return []\n\ncustom = rule(implementation = _impl)\n",
+        ),
+        ("secret/BUILD", "constraint_setting(name = \"setting\")\nconstraint_value(name = \"private_value\", constraint_setting = \":setting\")\n"),
+        (
+            "client/BUILD",
+            "load(\"//:defs.bzl\", \"custom\")\ncustom(name = \"bad\", target_compatible_with = [\"//secret:private_value\"])\nfilegroup(name = \"consumer\", srcs = [])\n",
+        ),
+    ]);
+
+    let incompatible_err = ws.analyze("//client:bad").unwrap_err();
+    assert!(
+        incompatible_err.contains("Visibility error"),
+        "{incompatible_err}"
+    );
+
+    let resolver = ws.resolver();
+    let package = resolver
+        .loader()
+        .load_package(&zel_cmdline::PackageIdentifier::create_in_main_repo("client").unwrap())
+        .unwrap();
+    let Some(Target::Rule(mut consumer)) = package.targets.get("consumer").cloned() else {
+        panic!("expected consumer rule");
+    };
+    let mut rule_class = (**consumer.extra.rule_class.as_ref().unwrap()).clone();
+    let mut late_bound =
+        zel_packages::attr::Attribute::new("_late", zel_packages::attr::AttrType::Label);
+    late_bound.late_bound = Some(("CoreOptions".into(), "late_bound_option".into()));
+    rule_class.attrs.insert("_late".into(), late_bound);
+    consumer.extra.rule_class = Some(Arc::new(rule_class));
+    let mut dep = ConfiguredTarget::new(
+        Label::parse_canonical("//secret:dep").unwrap(),
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        "filegroup".into(),
+    );
+    dep.visibility = vec![Label::parse_canonical("//visibility:private").unwrap()];
+    zel_analysis::starlark_rule::DepResolver::check_dependency(
+        resolver.as_ref(),
+        &consumer,
+        "_late",
+        &dep,
+    )
+    .unwrap();
+}
+
+#[test]
+fn output_file_testonly_is_flagged_and_visibility_and_testonly_both_report() {
+    let ws = Ws::new(&[
+        (
+            "target/BUILD",
+            "genrule(name = \"test_gen\", srcs = [], outs = [\"out.txt\"], cmd = \"touch $@\", testonly = True)\n",
+        ),
+        (
+            "client/BUILD",
+            "filegroup(name = \"consumer\", srcs = [\"//target:out.txt\"])\n",
+        ),
+    ]);
+    let (resolver, default_cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let default_err = resolver
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &default_cfg,
+        )
+        .unwrap_err();
+    assert!(default_err.contains("Visibility error"), "{default_err}");
+    assert!(!default_err.contains("testonly"), "{default_err}");
+
+    let mut enabled_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    enabled_cfg.native.insert(
+        "incompatible_check_testonly_for_output_files".into(),
+        zel_analysis::NativeSetting {
+            raw: "true".into(),
+            value: zel_analysis::build_options::ConfigValue::Scalar("true".into()),
+        },
+    );
+    let (resolver, enabled_cfg) = ws.resolver_with(enabled_cfg, AnalysisConfig::new());
+    let enabled_err = resolver
+        .analyze(
+            &Label::parse_canonical("//client:consumer").unwrap(),
+            &enabled_cfg,
+        )
+        .unwrap_err();
+    assert!(enabled_err.contains("Visibility error"), "{enabled_err}");
+    assert!(enabled_err.contains("testonly"), "{enabled_err}");
+}
+
+#[test]
 fn language_rules_are_not_native() {
     let ws = Ws::new(&[
         ("BUILD", "cc_library(name = \"l\", srcs = [\"a.cc\"])\n"),
@@ -851,7 +1278,7 @@ my_toolchain = rule(implementation = _tc, attrs = {"tool": attr.string()})
 
 def _use(ctx):
     out = ctx.actions.declare_file("u.txt")
-    ctx.actions.write(out, ctx.toolchains["//tc:t"].tool)
+    ctx.actions.write(out, str(ctx.toolchains) + "|" + ctx.toolchains["//tc:t"].tool)
     return [DefaultInfo(files = depset([out]))]
 use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
 "#,
@@ -865,7 +1292,10 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
     let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
         panic!()
     };
-    assert_eq!(content.render(), b"mytool");
+    assert_eq!(
+        content.render(),
+        b"<toolchain_context.resolved_labels: [//tc:impl]>|mytool"
+    );
 
     // No registered toolchains → Bazel's error text.
     let (r, cfg) = ws.resolver_with(
@@ -876,6 +1306,126 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
         .analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
         .unwrap_err();
     assert!(e.contains("While resolving toolchains for target //:u: No matching toolchains found for target platform @@platforms//host:host:\n  //tc:t\nTo debug, rerun with --toolchain_resolution_debug='//tc:t'"), "{e}");
+}
+
+#[test]
+fn toolchain_resolution_reports_type_message_and_broken_target_settings() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl)
+def _use(ctx):
+    return []
+use = rule(implementation = _use, toolchains = ["//:tt"])
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "tc_impl", "use")
+toolchain_type(name = "tt", no_match_error = "install the custom toolchain")
+tc_impl(name = "impl")
+config_setting(name = "bad", values = {"not_an_option": "x"})
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", target_settings = [":bad"])
+use(name = "u")
+"#,
+        ),
+    ]);
+    let label = Label::parse_canonical("//:u").unwrap();
+    let (r, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        AnalysisConfig::new(),
+    );
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("install the custom toolchain"), "{err}");
+
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:tc").unwrap()];
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let err = r.analyze(&label, &cfg).unwrap_err();
+    assert!(err.contains("unknown option: 'not_an_option'"), "{err}");
+}
+
+#[test]
+fn test_fragment_is_retained_for_config_settings_that_reference_test_options() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+config_setting(name = "test_option", values = {"test_filter": "foo"})
+config_setting(name = "other_option", values = {"cpu": "k8"})
+filegroup(name = "ordinary")
+filegroup(name = "test_fragment", transitive_configs = ["//command_line_option/fragment:test"])
+alias(name = "alias", actual = ":ordinary")
+label_flag(name = "flag", build_setting_default = ":ordinary")
+label_setting(name = "setting", build_setting_default = ":ordinary")
+label_flag(name = "selected_flag", build_setting_default = ":test_option")
+label_setting(name = "selected_setting", build_setting_default = ":test_option")
+"#,
+    )]);
+    let r = ws.resolver();
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options.insert("test_filter".into(), "foo".into());
+    let has_test_options = |label: &str| {
+        r.analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap()
+            .configuration
+            .build_options()
+            .fragments
+            .contains_key(zel_analysis::build_options::TEST_OPTIONS)
+    };
+    assert!(has_test_options("//:test_option"));
+    assert!(!has_test_options("//:other_option"));
+    assert!(!has_test_options("//:ordinary"));
+    assert!(has_test_options("//:test_fragment"));
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        assert!(has_test_options(label), "{label}");
+    }
+    let ct = r
+        .analyze(&Label::parse_canonical("//:test_option").unwrap(), &cfg)
+        .unwrap();
+    assert!(
+        zel_analysis::select::matching_info(&ct.providers["ConfigMatchingProvider"])
+            .unwrap()
+            .0
+    );
+    for label in ["//:selected_flag", "//:selected_setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert!(
+            zel_analysis::select::matching_info(&ct.providers["ConfigMatchingProvider"])
+                .unwrap()
+                .0,
+            "{label}"
+        );
+    }
+    let trimmed = r
+        .analyze(&Label::parse_canonical("//:ordinary").unwrap(), &cfg)
+        .unwrap()
+        .configuration
+        .clone();
+    for label in ["//:test_option", "//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &trimmed)
+            .unwrap();
+        assert!(
+            !ct.configuration
+                .build_options()
+                .fragments
+                .contains_key(zel_analysis::build_options::TEST_OPTIONS),
+            "{label}"
+        );
+    }
+    cfg.keep_test = true;
+    for label in ["//:alias", "//:flag", "//:setting"] {
+        let ct = r
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert!(ct.configuration.keep_test, "{label}");
+    }
 }
 
 #[test]
@@ -990,6 +1540,24 @@ fn alias_and_filegroup_forward_providers() {
     let ct = ws.analyze("//:al").unwrap();
     assert_eq!(ct.label.canonical_form(), "//:al");
     assert_eq!(ct.default_info.files[0].exec_path.to_string(), "a.txt");
+}
+
+#[test]
+fn input_files_and_environment_groups_use_null_configuration() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "environment(name='env')\nenvironment_group(name='envs', environments=[':env'], defaults=[])",
+        ),
+        ("source.txt", "source"),
+    ]);
+    let source = ws.analyze("//:source.txt").unwrap();
+    assert!(source.configuration.core_only);
+    assert_eq!(source.configuration.mnemonic(), "fastbuild-noconfig");
+
+    let group = ws.analyze("//:envs").unwrap();
+    assert!(group.configuration.core_only);
+    assert_eq!(group.configuration.mnemonic(), "fastbuild-noconfig");
 }
 
 #[test]
@@ -1142,7 +1710,10 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         ("e/c.h", ""),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (argv, params) = ct.typed_actions[0].command_line();
+    let expanded = ct.typed_actions[0]
+        .expand_command_line(&|dir| Err(format!("unexpected tree: {dir}")))
+        .unwrap();
+    let (argv, params) = expanded.command_line();
     assert_eq!(
         argv,
         vec![
@@ -1155,11 +1726,12 @@ r = rule(implementation = _i, attrs = {"srcs": attr.label_list(allow_files = Tru
         String::from_utf8(params[0].1.clone()).unwrap(),
         "-Id\n-Ie\n--out\nbazel-out/k8-fastbuild/bin/o\n"
     );
-    // The lowered flat model writes the param file first and feeds it to the spawn.
-    assert_eq!(ct.actions.len(), 2);
-    assert_eq!(ct.actions[0].mnemonic(), "FileWrite");
-    assert_eq!(ct.actions[1].mnemonic(), "Tool");
-    assert!(ct.actions[1]
+    // Runtime lowering writes the param file first and feeds it to the spawn.
+    let lowered = expanded.lower();
+    assert_eq!(lowered.len(), 2);
+    assert_eq!(lowered[0].mnemonic(), "FileWrite");
+    assert_eq!(lowered[1].mnemonic(), "Tool");
+    assert!(lowered[1]
         .inputs()
         .iter()
         .any(|i| i.exec_path.to_string().ends_with("o-0.params")));
@@ -2032,7 +2604,7 @@ undeclared = rule(implementation = _bad)
 }
 
 #[test]
-fn tree_artifact_args_use_expansion_markers() {
+fn tree_artifact_args_expand_at_execution() {
     let ws = Ws::new(&[
         (
             "defs.bzl",
@@ -2052,16 +2624,15 @@ r = rule(implementation = _impl)
         ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n"),
     ]);
     let ct = ws.analyze("//:r").unwrap();
-    let (_, argv, _, _) = spawn_of(&ct, 1);
-    let marker = &argv[4];
-    assert!(marker.starts_with(zel_analysis::TREE_MARKER), "{argv:?}");
-    let expanded = zel_analysis::expand_tree_artifact_args(&argv, &|d| {
-        assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
-        Ok(vec![format!("{d}/a"), format!("{d}/b")])
-    })
-    .unwrap();
+    let expanded = ct.typed_actions[1]
+        .expand_command_line(&|d| {
+            assert_eq!(d, "bazel-out/k8-fastbuild/bin/d");
+            Ok(vec![format!("{d}/a"), format!("{d}/b")])
+        })
+        .unwrap();
+    let (argv, _) = expanded.command_line();
     assert_eq!(
-        &expanded[4..],
+        &argv[4..],
         &[
             "--in=bazel-out/k8-fastbuild/bin/d/a".to_string(),
             "--in=bazel-out/k8-fastbuild/bin/d/b".to_string(),
@@ -2115,6 +2686,63 @@ r(name = "wants_blue", cv = ":blue")
 }
 
 #[test]
+fn genrule_script_actions_use_selected_execution_platform() {
+    let ws = Ws::new(&[(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+my_toolchain = rule(implementation = _impl)
+"#,
+    )]);
+    let long_command = format!("echo {} > $@", "x".repeat(70_000));
+    ws.write(
+        "BUILD",
+        &format!(
+            r#"
+load(":defs.bzl", "my_toolchain")
+constraint_setting(name = "kind")
+constraint_value(name = "special", constraint_setting = ":kind")
+platform(name = "default_exec", exec_properties = {{"platform": "default"}})
+platform(name = "special_exec", constraint_values = [":special"], exec_properties = {{"platform": "special", "removed": "platform"}})
+toolchain_type(name = "tt")
+my_toolchain(name = "impl")
+toolchain(name = "tc", toolchain_type = ":tt", toolchain = ":impl", exec_compatible_with = [":special"])
+genrule(name = "constraint", outs = ["constraint.txt"], cmd = "{long_command}", exec_compatible_with = [":special"], exec_properties = {{"removed": "", "target": "value"}})
+genrule(name = "toolchain", outs = ["toolchain.txt"], cmd = "{long_command}", toolchains = [":tt"], exec_properties = {{"removed": "", "target": "value"}})
+"#
+        ),
+    );
+    let mut acfg = AnalysisConfig::new();
+    acfg.execution_platform_patterns = vec!["//:default_exec".into(), "//:special_exec".into()];
+    acfg.toolchain_patterns = vec!["//:tc".into()];
+    let (resolver, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    for label in ["//:constraint", "//:toolchain"] {
+        let ct = resolver
+            .analyze(&Label::parse_canonical(label).unwrap(), &cfg)
+            .unwrap();
+        assert_eq!(ct.typed_actions.len(), 2);
+        for action in &ct.typed_actions {
+            assert_eq!(
+                action.exec_platform.as_deref(),
+                Some("//:special_exec"),
+                "{label}: {}",
+                action.mnemonic
+            );
+            assert_eq!(
+                action.exec_properties.get("platform").map(String::as_str),
+                Some("special")
+            );
+            assert_eq!(
+                action.exec_properties.get("target").map(String::as_str),
+                Some("value")
+            );
+            assert!(!action.exec_properties.contains_key("removed"));
+        }
+    }
+}
+
+#[test]
 fn registered_execution_platforms_and_toolchain_patterns_expand_lazily() {
     let files: &[(&str, &str)] = &[
         (
@@ -2163,6 +2791,15 @@ use(name = "u")
     acfg.toolchain_patterns = vec!["//:all".to_string()];
     acfg.execution_platform_patterns = vec!["//:gizmo_exec".to_string()];
     assert_eq!(analyze(acfg).unwrap(), "bazel-out/k8-fastbuild/bin/o");
+    // Negative platform patterns remove preceding matches, but a later positive restores them.
+    let mut acfg = AnalysisConfig::new();
+    acfg.toolchain_patterns = vec!["//:all".to_string()];
+    acfg.execution_platform_patterns =
+        vec!["//:gizmo_exec".to_string(), "-//:gizmo_exec".to_string()];
+    assert!(analyze(acfg.clone()).is_err());
+    acfg.execution_platform_patterns
+        .push("//:gizmo_exec".to_string());
+    assert!(analyze(acfg).is_ok());
     // A pattern naming a non-toolchain target is an error (and only when toolchains are needed).
     let mut acfg = AnalysisConfig::new();
     acfg.toolchain_patterns = vec!["//:impl".to_string()];
@@ -3734,8 +4371,20 @@ solib_iface_with_valid_dyn(name = "iface_with_dyn")
     );
 }
 
+/// Analysis recurses deeply through the builtin C++ rules; the production server runs it on a large
+/// command stack, so run this test on one too instead of the 2 MiB libtest default (which Bazel
+/// builds of this test overflow).
 #[test]
 fn builtin_cc_common_link_windows_dll_and_interface_library_workflow() {
+    std::thread::Builder::new()
+        .stack_size(64 << 20)
+        .spawn(builtin_cc_common_link_windows_dll_and_interface_library_workflow_body)
+        .unwrap()
+        .join()
+        .unwrap_or_else(|e| std::panic::resume_unwind(e));
+}
+
+fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
     let ws = LocalWs::new(
         "win-dll",
         &[
@@ -4239,6 +4888,201 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
 }
 
 #[test]
+fn legacy_environment_constraints_check_dependencies_and_fulfills() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _dependency_impl(ctx):
+    return []
+def _consumer_impl(ctx):
+    _ = ctx.attr.dep
+    return []
+dependency = rule(implementation = _dependency_impl)
+consumer = rule(implementation = _consumer_impl, attrs = {"dep": attr.label()})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "consumer", "dependency")
+environment(name = "a")
+environment(name = "b", fulfills = [":a"])
+environment(name = "c", fulfills = [":b"])
+environment(name = "other")
+environment_group(name = "envs", environments = [":a", ":b", ":c", ":other"], defaults = [":a"])
+dependency(name = "transitive", restricted_to = [":c"])
+consumer(name = "compatible", restricted_to = [":a"], dep = ":transitive")
+dependency(name = "incompatible", restricted_to = [":other"])
+consumer(name = "incompatible_consumer", dep = ":incompatible")
+"#,
+        ),
+    ]);
+
+    let result = ws.analyze("//:compatible");
+    assert!(result.is_ok(), "{result:?}");
+    let target = result.unwrap();
+    let loader = PackageLoader::new(LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    ));
+    assert!(constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:a").unwrap()],
+        &loader
+    )
+    .is_ok());
+    let target_environment_error = constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:b").unwrap()],
+        &loader,
+    )
+    .unwrap_err();
+    assert!(
+        target_environment_error.contains("does not support target environment //:b"),
+        "{target_environment_error}"
+    );
+    let error = ws.analyze("//:incompatible_consumer").unwrap_err();
+    assert!(
+        error.contains("does not support environment //:a"),
+        "{error}"
+    );
+
+    let mut config = BuildConfigurationKey::target("k8", "fastbuild");
+    config
+        .options
+        .insert("enforce_constraints".into(), "false".into());
+    let (resolver, config) = ws.resolver_with(config, AnalysisConfig::new());
+    let target = resolver
+        .analyze(
+            &Label::parse_canonical("//:incompatible_consumer").unwrap(),
+            &config,
+        )
+        .unwrap();
+    assert_eq!(target.label.canonical_form(), "//:incompatible_consumer");
+}
+
+#[test]
+fn legacy_environment_constraints_refine_selected_dependencies() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    _ = ctx.attr.deps
+    return []
+rule_with_deps = rule(implementation = _impl, attrs = {"deps": attr.label_list()})
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "rule_with_deps")
+environment(name = "a")
+environment(name = "b")
+environment_group(name = "envs", environments = [":a", ":b"], defaults = [":a"])
+config_setting(name = "is_k8", values = {"cpu": "k8"})
+config_setting(name = "is_arm", values = {"cpu": "arm"})
+rule_with_deps(name = "dep_a", restricted_to = [":a"])
+rule_with_deps(name = "dep_b", restricted_to = [":b"])
+rule_with_deps(
+    name = "selected",
+    compatible_with = [":b"],
+    deps = select({":is_k8": [":dep_b"], "//conditions:default": [":dep_a"]}),
+)
+rule_with_deps(name = "root", compatible_with = [":b"], deps = [":selected"])
+rule_with_deps(
+    name = "overrefined",
+    restricted_to = [":b"],
+    deps = select({":is_arm": [":dep_b"], "//conditions:default": [":dep_a"]}),
+)
+"#,
+        ),
+    ]);
+    let config = BuildConfigurationKey::target("k8", "fastbuild");
+    let (resolver, config) = ws.resolver_with(config, AnalysisConfig::new());
+    let target = resolver
+        .analyze(&Label::parse_canonical("//:root").unwrap(), &config)
+        .unwrap();
+    let loader = PackageLoader::new(LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    ));
+    assert!(constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:b").unwrap()],
+        &loader,
+    )
+    .is_ok());
+    let error = constraints::check_target_environment(
+        &target,
+        &[Label::parse_canonical("//:a").unwrap()],
+        &loader,
+    )
+    .unwrap_err();
+    assert!(
+        error.contains("does not support target environment //:a"),
+        "{error}"
+    );
+
+    let error = resolver
+        .analyze(&Label::parse_canonical("//:overrefined").unwrap(), &config)
+        .unwrap_err();
+    assert!(
+        error.contains("disqualify all supported environments"),
+        "{error}"
+    );
+}
+
+#[test]
+fn lazy_macro_expansion_resolves_only_relevant_macro_targets() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _consumer_impl(ctx):
+    _ = ctx.attr.deps
+    return []
+consumer = rule(implementation = _consumer_impl, attrs = {"deps": attr.label_list()})
+
+def _macro_impl(name, should_fail, visibility):
+    if should_fail:
+        fail("unrequested macro piece was expanded")
+    native.filegroup(name = name + "_child", visibility = visibility)
+
+make = macro(
+    implementation = _macro_impl,
+    attrs = {"should_fail": attr.bool(default = False, configurable = False)},
+)
+"#,
+        ),
+        (
+            "BUILD",
+            r#"
+load(":defs.bzl", "consumer", "make")
+make(name = "wanted")
+make(name = "unused", should_fail = True)
+consumer(name = "root", deps = [":wanted_child"])
+"#,
+        ),
+    ]);
+    let mut loader_config = LoaderConfig::new(
+        ws.fs.clone(),
+        Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+    );
+    loader_config.lazy_macro_expansion_packages = vec!["*".into()];
+    let loader = PackageLoader::new(loader_config);
+    let mut analysis_config = AnalysisConfig::new();
+    analysis_config.lazy_macro_expansion_packages = vec!["*".into()];
+    let resolver = TargetResolver::new(loader, analysis_config);
+    let result = resolver.analyze(
+        &Label::parse_canonical("//:root").unwrap(),
+        &BuildConfigurationKey::target("k8", "fastbuild"),
+    );
+    assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
 fn package_specification_info_contains_matches_specs_and_includes() {
     let ws = Ws::new(&[
         (
@@ -4268,12 +5112,12 @@ load(":defs.bzl", "check_group")
 
 package_group(
     name = "inc",
-    packages = ["//extra"],
+    packages = ["//extra", "-//allowed/secret/..."],
 )
 
 package_group(
     name = "grp",
-    packages = ["//allowed/...", "-//allowed/secret/..."],
+    packages = ["//allowed/..."],
     includes = [":inc"],
 )
 
@@ -5276,6 +6120,210 @@ check_rule = rule(
 }
 
 #[test]
+fn java_fragment_exposes_bytecode_optimization_and_test_support_fields() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    j = ctx.fragments.java
+    out = ctx.actions.declare_file("info.txt")
+    ctx.actions.write(out, "{}|{}|{}|{}|{}".format(
+        j.add_test_support_to_compile_deps,
+        j.bytecode_optimizer_mnemonic,
+        j.split_bytecode_optimization_pass,
+        j.bytecode_optimization_pass_actions,
+        j.enforce_proguard_file_extension,
+    ))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl, fragments = ["java"])
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    // Bazel 9 defaults.
+    assert_eq!(
+        analyze(&BuildConfigurationKey::target("k8", "fastbuild")),
+        "True|Proguard|False|1|False"
+    );
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    for (k, v) in [
+        (
+            "experimental_add_test_support_to_compile_time_deps",
+            "false",
+        ),
+        ("split_bytecode_optimization_pass", "true"),
+        ("bytecode_optimization_pass_actions", "4"),
+        ("enforce_proguard_file_extension", "true"),
+    ] {
+        cfg.options.insert(k.into(), v.into());
+    }
+    assert_eq!(analyze(&cfg), "False|Proguard|True|4|True");
+}
+
+#[test]
+fn ctx_features_stay_mutable_and_run_shell_accepts_sequences_when_not_incompatible() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _mutate_impl(ctx):
+    # rules_cc `cc_binary` appends to `ctx.features`; Bazel returns a thread-owned mutable copy.
+    ctx.features.append("x")
+    ctx.disabled_features.append("y")
+    return []
+
+mutate = rule(implementation = _mutate_impl)
+
+def _shell_impl(ctx):
+    out = ctx.actions.declare_file("o.txt")
+    ctx.actions.run_shell(outputs = [out], command = ["/bin/echo", "hi"])
+    return [DefaultInfo(files = depset([out]))]
+
+shell = rule(implementation = _shell_impl)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'mutate', 'shell')\nmutate(name = 'm')\nshell(name = 's')\n",
+        ),
+    ]);
+    let resolver = || {
+        TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        )
+    };
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver()
+        .analyze(&Label::parse_canonical("//:m").unwrap(), &cfg)
+        .unwrap();
+
+    // Default: sequences are rejected.
+    let err = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("--incompatible_run_shell_command_string=false"),
+        "{err}"
+    );
+
+    // `--noincompatible_run_shell_command_string`: the sequence is the whole command line.
+    let mut cfg = cfg.clone();
+    cfg.options.insert(
+        "incompatible_run_shell_command_string".into(),
+        "false".into(),
+    );
+    let ct = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::Spawn {
+        executable,
+        arguments,
+        ..
+    } = &ct.typed_actions[0].kind
+    else {
+        panic!("expected Spawn");
+    };
+    assert_eq!(executable, "/bin/echo");
+    assert_eq!(arguments[0].args, vec!["hi".to_string()]);
+}
+
+#[test]
+fn configuration_test_env_is_empty_for_non_test_rules_under_trim_test_configuration() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("env.txt")
+    ctx.actions.write(out, ",".join(["%s=%s" % kv for kv in sorted(ctx.configuration.test_env.items())]))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.env.test_env = vec![zel_util::action_env::EnvVar::Set(
+        "FOO".into(),
+        "bar".into(),
+    )];
+    // `--trim_test_configuration` (default): non-test rules do not see `--test_env`.
+    assert_eq!(analyze(&cfg), "");
+    cfg.options
+        .insert("trim_test_configuration".into(), "false".into());
+    assert_eq!(analyze(&cfg), "FOO=bar");
+}
+
+#[test]
+fn instrumented_files_info_rejects_invalid_coverage_support_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [coverage_common.instrumented_files_info(ctx, coverage_support_files = depset(["not a file"]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let r = TargetResolver::new(
+        PackageLoader::new(LoaderConfig::new(
+            ws.fs.clone(),
+            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        )),
+        AnalysisConfig::new(),
+    );
+    let err = r
+        .analyze(&Label::parse_canonical("//:p").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("coverage_support_files"), "{err}");
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (
@@ -5531,10 +6579,11 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     // - `//exc:lib`, `//inc:alias_to_exc_lib`, and `//exc:fg` are excluded by actual label -> False!
     // - `//inc:plain` lacks InstrumentedFilesInfo -> False.
     // - `//inc:my_test` and `//exc:chain_to_inc_test` (chained alias of a test) are excluded with --noinstrument_test_targets -> False.
-    // - `//inc:src.c` (source file) and `//inc:gen` (rule without InstrumentedFilesInfo) -> False.
+    // - `//inc:src.c` (source file) is False; `//inc:gen_out.c` forwards its
+    //   genrule's InstrumentedFilesInfo and is True.
     assert_eq!(
         run_with(true, Some("^//inc"), false),
-        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=True|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=False"
+        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=True|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=True"
     );
 
     // Coverage enabled with negative filter exclusion `-//inc:excluded_fg` and `--instrument_test_targets`:
@@ -5542,7 +6591,17 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     // - `//inc:excluded_fg` becomes False despite carrying InstrumentedFilesInfo.
     assert_eq!(
         run_with(true, Some("^//inc,-^//inc:excluded_fg$"), true),
-        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=True|alias_test=True|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=False"
+        "self=True|inc_cov=True|exc_cov=False|inc_fg=True|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=True|alias_test=True|alias_inc_cov=True|alias_exc_cov=False|src_file=False|gen_file=True"
+    );
+
+    // Generated-file filtering uses the output label, not its generating rule's label.
+    assert_eq!(
+        run_with(true, Some("^//inc:gen_out[.]c$"), false),
+        "self=False|inc_cov=False|exc_cov=False|inc_fg=False|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=False|alias_exc_cov=False|src_file=False|gen_file=True"
+    );
+    assert_eq!(
+        run_with(true, Some("^//inc:gen$"), false),
+        "self=False|inc_cov=False|exc_cov=False|inc_fg=False|exc_fg=False|sub_fg=False|inc_plain=False|inc_test=False|alias_test=False|alias_inc_cov=False|alias_exc_cov=False|src_file=False|gen_file=False"
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
@@ -8470,4 +9529,214 @@ ORIG_CONST = 42
     assert_eq!(others.len(), 1);
     assert_eq!(others[0].get_str("name"), "ALIASED_CONST");
     assert_eq!(others[0].get_str("doc"), "Original documented constant.");
+}
+
+#[test]
+fn analysis_config_fingerprint_is_stable_and_tracks_settings() {
+    let base = AnalysisConfig::default();
+    assert_eq!(base.fingerprint(), AnalysisConfig::default().fingerprint());
+    let mut changed = AnalysisConfig::default();
+    changed
+        .registered_toolchains
+        .push(Label::parse_canonical("@@//tc:tc").unwrap());
+}
+
+/// The `<name>.repo_mapping` manifest of a target must depend only on the target's own
+/// transitive packages, not on which unrelated packages happen to have been loaded so far;
+/// otherwise the same output written by two analyses differs ("conflicting actions for
+/// python3.repo_mapping").
+#[test]
+fn repo_mapping_manifest_is_independent_of_unrelated_loaded_packages() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _i(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(exe, "echo hi\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = ctx.files.data))]
+r = rule(implementation = _i, executable = True, attrs = {"data": attr.label_list(allow_files = True)})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"r\")\nr(name = \"r\", data = [\"d.txt\"])\n",
+        ),
+        ("d.txt", "d"),
+        ("other/BUILD", "filegroup(name = \"x\")\n"),
+    ]);
+    let mut repo = SimpleRepoResolver::new(ws.root.clone());
+    repo.external
+        .insert("other+".into(), ws.root.get_relative_str("other"));
+    repo.apparent
+        .insert("other".into(), RepositoryName::create_unvalidated("other+"));
+    // A repo mapping that points back at the main repository makes `other+` a visible source line.
+    repo.apparent
+        .insert("mainrepo".into(), RepositoryName::main());
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+    let manifest = |ct: &ConfiguredTarget| -> String {
+        let a = ct
+            .typed_actions
+            .iter()
+            .find(|a| a.mnemonic == "RepoMappingManifest")
+            .expect("RepoMappingManifest action");
+        let ActionKind::FileWrite { content, .. } = &a.kind else {
+            panic!()
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let r = Label::parse_canonical("//:r").unwrap();
+    let before = manifest(
+        &resolver
+            .analyze(&r, &BuildConfigurationKey::target("k8", "fastbuild"))
+            .unwrap(),
+    );
+    // Load an unrelated package from another repository.
+    resolver
+        .analyze(
+            &Label::parse_canonical("@@other+//:x").unwrap(),
+            &BuildConfigurationKey::target("k8", "fastbuild"),
+        )
+        .unwrap();
+    let after = manifest(
+        &resolver
+            .analyze(&r, &BuildConfigurationKey::target("k8", "opt"))
+            .unwrap(),
+    );
+    assert_eq!(before, after);
+}
+
+#[test]
+fn repo_mapping_manifest_includes_dependency_repos_of_transitioned_targets() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _t(settings, attr):
+    return {"//command_line_option:compilation_mode": "opt"}
+t = transition(implementation = _t, inputs = [], outputs = ["//command_line_option:compilation_mode"])
+
+def _i(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name)
+    ctx.actions.write(exe, "echo hi\n", is_executable = True)
+    return [DefaultInfo(executable = exe, runfiles = ctx.runfiles(files = ctx.files.data))]
+plain = rule(implementation = _i, executable = True, attrs = {"data": attr.label_list(allow_files = True)})
+moved = rule(implementation = _i, executable = True, cfg = t, attrs = {"data": attr.label_list(allow_files = True)})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"plain\", \"moved\")\nplain(name = \"plain\", data = [\"@other//:x\"])\nmoved(name = \"moved\", data = [\"@other//:x\"])\n",
+        ),
+        ("other/BUILD", "filegroup(name = \"x\", visibility = [\"//visibility:public\"])\n"),
+    ]);
+    let mut repo = SimpleRepoResolver::new(ws.root.clone());
+    repo.external
+        .insert("other+".into(), ws.root.get_relative_str("other"));
+    repo.apparent
+        .insert("other".into(), RepositoryName::create_unvalidated("other+"));
+    repo.apparent
+        .insert("mainrepo".into(), RepositoryName::main());
+    let loader = PackageLoader::new(LoaderConfig::new(ws.fs.clone(), Arc::new(repo)));
+    let resolver = TargetResolver::new(loader, AnalysisConfig::new());
+    let manifest = |name: &str| -> String {
+        let ct = resolver
+            .analyze(
+                &Label::parse_canonical(&format!("//:{name}")).unwrap(),
+                &BuildConfigurationKey::target("k8", "fastbuild"),
+            )
+            .unwrap();
+        let a = ct
+            .typed_actions
+            .iter()
+            .find(|a| a.mnemonic == "RepoMappingManifest")
+            .expect("RepoMappingManifest action");
+        let ActionKind::FileWrite { content, .. } = &a.kind else {
+            panic!()
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let plain = manifest("plain");
+    let moved = manifest("moved");
+    assert!(plain.contains("other+"), "plain manifest: {plain:?}");
+    assert_eq!(plain, moved);
+}
+
+const SUPER_DEFS_BZL: &str = r#"
+def _base_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".base")
+    ctx.actions.write(out, "base")
+    return [DefaultInfo(files = depset([out]))]
+
+base = rule(implementation = _base_impl, extendable = True)
+
+def _mid_impl(ctx):
+    parent = ctx.super()
+    out = ctx.actions.declare_file(ctx.label.name + ".mid")
+    ctx.actions.write(out, "mid")
+    return [DefaultInfo(files = depset([out], transitive = [parent[0].files]))]
+
+mid = rule(implementation = _mid_impl, parent = base, extendable = True)
+
+def _leaf_impl(ctx):
+    parent = ctx.super()
+    out = ctx.actions.declare_file(ctx.label.name + ".leaf")
+    ctx.actions.write(out, "leaf")
+    return [DefaultInfo(files = depset([out], transitive = [parent[0].files]))]
+
+leaf = rule(implementation = _leaf_impl, parent = mid)
+
+def _forgot_impl(ctx):
+    return []
+
+forgot = rule(implementation = _forgot_impl, parent = base)
+
+def _twice_impl(ctx):
+    ctx.super()
+    ctx.super()
+    return []
+
+twice = rule(implementation = _twice_impl, parent = base)
+
+def _orphan_impl(ctx):
+    ctx.super()
+    return []
+
+orphan = rule(implementation = _orphan_impl)
+"#;
+
+#[test]
+fn ctx_super_runs_parent_implementations_through_single_and_multi_level_inheritance() {
+    let ws = Ws::new(&[
+        ("defs.bzl", SUPER_DEFS_BZL),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"base\", \"mid\", \"leaf\")\nbase(name = \"b\")\nmid(name = \"m\")\nleaf(name = \"l\")\n",
+        ),
+    ]);
+    // base: only its own action; mid: parent + own; leaf: grandparent + parent + own.
+    assert_eq!(ws.analyze("//:b").unwrap().typed_actions.len(), 1);
+    assert_eq!(ws.analyze("//:m").unwrap().typed_actions.len(), 2);
+    assert_eq!(ws.analyze("//:l").unwrap().typed_actions.len(), 3);
+}
+
+#[test]
+fn ctx_super_misuse_errors_match_bazel() {
+    let ws = Ws::new(&[
+        ("defs.bzl", SUPER_DEFS_BZL),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"forgot\", \"twice\", \"orphan\")\nforgot(name = \"f\")\ntwice(name = \"t\")\norphan(name = \"o\")\n",
+        ),
+    ]);
+    let e = ws.analyze("//:f").unwrap_err();
+    assert!(e.contains("'super' was not called."), "{e}");
+    let e = ws.analyze("//:t").unwrap_err();
+    assert!(e.contains("'super' called the second time."), "{e}");
+    let e = ws.analyze("//:o").unwrap_err();
+    assert!(
+        e.contains("Can't use 'super' call, the rule has no parent."),
+        "{e}"
+    );
 }

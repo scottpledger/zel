@@ -587,19 +587,25 @@ fn apply_delta(content: &mut Vec<String>, d: &Delta, max_fuzz: i64) -> Result<()
     }
 }
 
-fn owner_perm(p: &Path) -> i32 {
+fn owner_perm(p: &Path) -> R<i32> {
     #[cfg(unix)]
     {
-        match std::fs::metadata(p) {
-            Ok(m) => ((m.permissions().mode() >> 6) & 7) as i32,
-            Err(_) => -1,
-        }
+        let m = std::fs::metadata(p).map_err(|e| io_msg(p, &e))?;
+        Ok(((m.permissions().mode() >> 6) & 7) as i32)
     }
     #[cfg(not(unix))]
     {
         let _ = p;
-        -1
+        Ok(-1)
     }
+}
+
+#[cfg(unix)]
+fn set_owner_perm(out: &Path, perm: u32) -> R<()> {
+    let m = std::fs::metadata(out).map_err(|e| io_msg(out, &e))?;
+    let mode = (m.permissions().mode() & !0o700) | ((perm & 7) << 6);
+    std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode))
+        .map_err(|e| io_msg(out, &e))
 }
 
 fn apply_to_file(
@@ -618,7 +624,7 @@ fn apply_to_file(
         None => vec![],
         Some(f) => {
             if perm == -1 {
-                perm = owner_perm(f);
+                perm = owner_perm(f)?;
             }
             read_lines(f)?
         }
@@ -651,16 +657,7 @@ fn apply_to_file(
         write_lines(out, &content)?;
         if perm != -1 {
             #[cfg(unix)]
-            if let Ok(m) = std::fs::metadata(out) {
-                let mut mode = m.permissions().mode();
-                // `PatchUtil.setFilePermission`: `Path.setReadable/Writable/Executable` modify only 0400 / 0200 / 0111.
-                let p = perm as u32;
-                let upd = |m: u32, bits: u32, on: bool| if on { m | bits } else { m & !bits };
-                mode = upd(mode, 0o400, p & 4 != 0);
-                mode = upd(mode, 0o200, p & 2 != 0);
-                mode = upd(mode, 0o111, p & 1 != 0);
-                let _ = std::fs::set_permissions(out, std::fs::Permissions::from_mode(mode));
-            }
+            set_owner_perm(out, perm as u32)?;
         }
     }
     Ok(())
@@ -1032,6 +1029,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn patch_executable_mode_only_changes_owner_execute() {
+        let d = tmp("owner-executable");
+        std::fs::write(d.join("file"), "old\n").unwrap();
+        std::fs::write(
+            d.join("p.diff"),
+            "diff --git a/file b/file\nold mode 100644\nnew mode 100755\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n",
+        )
+        .unwrap();
+        apply(&d.join("p.diff"), 1, &d).unwrap();
+        let mode = std::fs::metadata(d.join("file"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o111, 0o100);
+        std::fs::set_permissions(d.join("file"), std::fs::Permissions::from_mode(0o6775)).unwrap();
+        set_owner_perm(&d.join("file"), 6).unwrap();
+        assert_eq!(
+            std::fs::metadata(d.join("file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o6675
+        );
+        let error = set_owner_perm(&d.join("missing"), 7).unwrap_err();
+        assert!(matches!(patch_error(error), PatchError::Io(_)));
+        assert!(owner_perm(&d.join("missing")).is_err());
     }
 
     #[test]

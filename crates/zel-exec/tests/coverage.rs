@@ -43,7 +43,20 @@ fn lcov(
 }
 
 fn run_merger(m: &Path, args: &[String]) -> (i32, String, String) {
-    let o = std::process::Command::new(m).args(args).output().unwrap();
+    // The merger script was just written by this test; a concurrently forking test thread can
+    // briefly hold its write descriptor open in a child, which makes `exec` fail with ETXTBSY
+    // ("Text file busy"). Retry until that child has exec'"'"'d.
+    let mut attempts = 0;
+    let o = loop {
+        match std::process::Command::new(m).args(args).output() {
+            Ok(o) => break o,
+            Err(e) if e.raw_os_error() == Some(26) && attempts < 50 => {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(e) => panic!("failed to run {}: {e}", m.display()),
+        }
+    };
     (
         o.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&o.stdout).into(),
@@ -199,6 +212,7 @@ fn coverage_spec(d: &Path, script_body: &str, shards: u32) -> TestSpec {
         runs_per_test: 1,
         flaky_attempts: 1,
         runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: CancelConcurrentTests::Never,
         run_under: None,
         args: vec![],
         env: BTreeMap::new(),

@@ -17,10 +17,14 @@
 //! Mirrors `src/main/java/net/starlark/java` and `build/lib/packages`.
 
 pub mod bigint;
+pub mod debug;
 pub mod eval;
 pub mod profiler;
 pub mod semantics;
+mod serialization;
+pub use serialization::{set_host_codec, HostCodec};
 pub mod syntax;
+pub mod typecheck;
 pub mod types;
 
 pub use bigint::BigInt;
@@ -58,13 +62,25 @@ pub use types::range::RangeList;
 pub use types::select::{SelectorElement, SelectorList};
 pub use types::set::StarlarkSet;
 pub use types::struct_value::StructValue;
-pub use types::value::{format_float, int_equals_float, Value, HOST_IS_IMMUTABLE, HOST_REPR};
+pub use types::value::{
+    format_float, int_equals_float, set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE,
+    HOST_REPR,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use zel_cmdline::Label;
 use zel_vfs::{evaluate_glob, FileSystem, PathFragment};
+
+/// Whether `--experimental_starlark_type_checking` is on (the flag is a string internally:
+/// anything other than `off`/`false`/`0`/empty enables the static checker).
+pub fn type_checking_enabled(semantics: &StarlarkSemantics) -> bool {
+    !matches!(
+        semantics.experimental_starlark_type_checking.as_str(),
+        "" | "off" | "false" | "0"
+    )
+}
 
 /// Recorded rule call during `BUILD` file evaluation (e.g. `cc_binary(name = "foo", ...)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,10 +167,10 @@ pub struct EvalContext {
     /// `true` if the last [`EvalContext::eval_file_checked`] failed before executing any
     /// statement (Bazel: "compilation" failed, as opposed to "initialization").
     pub static_failure: bool,
-    /// Skip the Bazel scanner/parser port (which, like Bazel without
-    /// `--experimental_starlark_type_syntax`, rejects type annotations): set for `@_builtins`,
-    /// which Bazel always parses with type syntax enabled.
+    /// Accept type annotations in the Bazel scanner/parser.
     pub allow_type_syntax: bool,
+    /// Skip the Bazel scanner/parser for embedded builtins.
+    pub skip_bazel_parser: bool,
     /// Canonical label of each `load()` label string (filled by the preload hook).
     pub canonical_loads: BTreeMap<String, String>,
     /// Globals of this module as seen by functions defined here but called from other modules.
@@ -211,6 +227,8 @@ pub struct EvalContext {
     pub post_assign_hook: Option<PostAssignHook>,
     /// Nesting depth inside top-level `if` / `for` statement blocks.
     pub stmt_block_depth: usize,
+    /// Debugger hook invoked before every statement (see [`debug::Debugger`]).
+    pub debugger: Option<Arc<dyn debug::Debugger>>,
 }
 
 impl Default for EvalContext {
@@ -243,6 +261,7 @@ impl EvalContext {
             load_symbol_positions: BTreeMap::new(),
             static_failure: false,
             allow_type_syntax: false,
+            skip_bazel_parser: false,
             canonical_loads: BTreeMap::new(),
             module_env: Arc::new(ModuleEnv::default()),
             strict_names: false,
@@ -255,6 +274,7 @@ impl EvalContext {
             pending_dup_kw: None,
             captured_prints: None,
             print_handler: None,
+            debugger: None,
             locate_errors: std::env::var("ZEL_LOCATE_ERRORS").is_ok(),
             builtin_error: None,
             cur_call_loc: Location::default(),
@@ -268,6 +288,7 @@ impl EvalContext {
             stmt_block_depth: 0,
         };
         ctx.init_builtins();
+        ctx.debugger = debug::global_debugger();
         ctx
     }
 
@@ -311,7 +332,7 @@ impl EvalContext {
         let tokens = lex.lex_all().map_err(|e| StarlarkError(e.to_string()))?;
         let comments = std::mem::take(&mut lex.comments);
         let standalone_lines = std::mem::take(&mut lex.standalone_comment_lines);
-        let mut parser = Parser::new(tokens);
+        let mut parser = Parser::new(tokens).with_type_syntax(self.allow_type_syntax);
         let stmts = parser.parse_module()?;
         let (doc_map, unused_docs) = extract_doc_comments(&stmts, &comments, &standalone_lines);
         *self.module_env.doc_comments.lock().unwrap() = doc_map;
@@ -388,8 +409,13 @@ impl EvalContext {
         self.static_failure = true;
         self.load_symbol_positions.clear();
         // Bazel's scanner/parser errors (recovering, capped at five parser errors) come first.
-        let parsed = if self.allow_type_syntax {
+        let parsed = if self.skip_bazel_parser {
             syntax::bazel_syntax::ParseOutput::empty()
+        } else if self.allow_type_syntax {
+            syntax::bazel_syntax::parse_bytes_with_type_syntax(
+                &self.file_name,
+                raw_bytes.unwrap_or(source.as_bytes()),
+            )
         } else if let Some(bytes) = raw_bytes {
             syntax::bazel_syntax::parse_bytes(&self.file_name, bytes)
         } else {
@@ -498,7 +524,7 @@ impl EvalContext {
                 }
             }
         }
-        let mut parser = Parser::new(tokens);
+        let mut parser = Parser::new(tokens).with_type_syntax(self.allow_type_syntax);
         let stmts = match parser.parse_module() {
             Ok(s) => s,
             Err(e) => {
@@ -511,6 +537,15 @@ impl EvalContext {
         let (doc_map, unused_docs) = extract_doc_comments(&stmts, &comments, &standalone_lines);
         *self.module_env.doc_comments.lock().unwrap() = doc_map;
         *self.module_env.unused_doc_comments.lock().unwrap() = unused_docs;
+        if type_checking_enabled(&self.semantics) {
+            let errors: Vec<String> = typecheck::check_module(&stmts)
+                .iter()
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+        }
         if let (Some((where_, can_load)), true) = (dot_bazel, module_file) {
             let errors: Vec<String> = check_dot_bazel_file_syntax(&stmts, where_, can_load, true)
                 .iter()
@@ -681,8 +716,11 @@ impl EvalContext {
         self.thread
             .check_step(self.semantics.max_computation_steps)?;
         crate::profiler::record_sample(&self.thread);
+        if let Some(debugger) = self.debugger.clone() {
+            debugger.before_statement(self, &stmt.location());
+        }
         match stmt {
-            Stmt::Pass(_) => Ok(ControlFlow::None),
+            Stmt::Pass(_) | Stmt::Var { .. } | Stmt::TypeAlias { .. } => Ok(ControlFlow::None),
             Stmt::Break(_) => Ok(ControlFlow::Break),
             Stmt::Continue(_) => Ok(ControlFlow::Continue),
             Stmt::Return(opt_expr, _) => {
@@ -780,6 +818,7 @@ impl EvalContext {
                 value,
                 location,
                 op_location,
+                ..
             } => {
                 let is_top_level_stmt = self.thread.frames.is_empty() && self.stmt_block_depth == 0;
                 match target {
@@ -885,6 +924,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -895,6 +935,7 @@ impl EvalContext {
                 let new_def = Arc::new(UserFunctionDef {
                     name: func.name.clone(),
                     params: evaluated_params,
+                    return_type: func.return_type.clone(),
                     body: func.body.clone(),
                     location: func.location.clone(),
                     module: Some(self.current_module_env()),
@@ -1910,6 +1951,15 @@ impl EvalContext {
                     ))),
                 }
             }
+            Expr::Cast { value, .. } => self.eval_expr(value),
+            Expr::IsInstance {
+                value, type_expr, ..
+            } => {
+                let v = self.eval_expr(value)?;
+                let ty = typecheck::resolve_type(type_expr, &Default::default())
+                    .map_err(|e| StarlarkError(e.to_string()))?;
+                Ok(Value::Bool(ty.matches(&v)))
+            }
             Expr::Lambda {
                 params,
                 body,
@@ -1925,6 +1975,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -1934,6 +1985,7 @@ impl EvalContext {
                 let user_def = Arc::new(UserFunctionDef {
                     name: "lambda".to_string(),
                     params: evaluated_params,
+                    return_type: None,
                     body: vec![Stmt::Return(Some((**body).clone()), loc.clone())],
                     location: loc.clone(),
                     module: Some(self.current_module_env()),
@@ -1975,6 +2027,7 @@ impl EvalContext {
         };
         let param = |name: &str, is_args: bool, is_kwargs: bool| ParamDef {
             name: name.to_string(),
+            type_annotation: None,
             default: None,
             is_args,
             is_kwargs,
@@ -1983,6 +2036,7 @@ impl EvalContext {
         Value::UserFunction(Arc::new(UserFunctionDef {
             name: attr.to_string(),
             params: vec![param("$args", true, false), param("$kwargs", false, true)],
+            return_type: None,
             body: vec![Stmt::Return(Some(call), loc.clone())],
             location: loc.clone(),
             module: Some(self.current_module_env()),
@@ -2822,12 +2876,55 @@ impl EvalContext {
         }
         match func_name {
             "select" => {
+                if eval_pos.len() > 2 {
+                    return Err(StarlarkError(format!(
+                        "{loc}: select() accepts at most 2 positional arguments"
+                    )));
+                }
+                for k in eval_kw.keys() {
+                    if k != "no_match_error" {
+                        return Err(StarlarkError(format!(
+                            "{loc}: select() got unexpected keyword argument '{k}'"
+                        )));
+                    }
+                }
+                if eval_pos.len() > 1 && eval_kw.contains_key("no_match_error") {
+                    return Err(StarlarkError(format!(
+                        "{loc}: select() got multiple values for an argument"
+                    )));
+                }
+                let no_match_error = match eval_pos.get(1).or_else(|| eval_kw.get("no_match_error"))
+                {
+                    None => String::new(),
+                    Some(Value::String(s)) => s.clone(),
+                    Some(v) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: select() no_match_error must be a string, got {}",
+                            v.type_name()
+                        )))
+                    }
+                };
                 let entries = match eval_pos.first() {
                     Some(Value::Dict(d)) => {
                         let guard = d.lock().unwrap();
+                        if guard.entries.is_empty() {
+                            return Err(StarlarkError(format!(
+                                "{loc}: select({{}}) with an empty dictionary can never resolve"
+                            )));
+                        }
                         let mut list = Vec::new();
                         for (k, v) in &guard.entries {
-                            list.push((k.to_string(), v.clone()));
+                            let key = match k {
+                                Value::String(s) => s.clone(),
+                                Value::Label(l) => l.canonical_form(),
+                                _ => {
+                                    return Err(StarlarkError(format!(
+                                        "{loc}: select() keys must be strings or Labels, got {}",
+                                        k.type_name()
+                                    )))
+                                }
+                            };
+                            list.push((key, v.clone()));
                         }
                         list
                     }
@@ -2837,7 +2934,10 @@ impl EvalContext {
                         )));
                     }
                 };
-                return Ok(Ok(Value::SelectorList(SelectorList::from_select(entries))));
+                return Ok(Ok(Value::SelectorList(SelectorList::from_select(
+                    entries,
+                    no_match_error,
+                ))));
             }
             "depset" => {
                 if eval_pos.len() > 2 {
@@ -2924,12 +3024,20 @@ impl EvalContext {
                         )));
                     }
                 };
-                return Ok(Ok(Value::Depset(Arc::new(Depset::new_checked(
+                let depset = Depset::new_checked(
                     order,
                     direct,
                     transitive,
                     self.semantics.incompatible_always_check_depset_elements,
-                )?))));
+                )?;
+                if i64::from(depset.depth()) > i64::from(self.semantics.nested_set_depth_limit) {
+                    return Err(StarlarkError(format!(
+                        "depset depth {} exceeds limit ({})",
+                        depset.depth(),
+                        self.semantics.nested_set_depth_limit
+                    )));
+                }
+                return Ok(Ok(Value::Depset(Arc::new(depset))));
             }
             "glob" => {
                 let include = eval_pos
@@ -4839,6 +4947,37 @@ fn slice_sequence_i64<T: Clone>(
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn select_arguments_and_equality() {
+        let mut ctx = EvalContext::default();
+        ctx.eval_str(
+            r#"
+a = select({":a": 1, ":b": 2}, no_match_error = "custom")
+b = select({":b": 2, ":a": 1}, "custom")
+same = a == b
+different = a == select({":a": 1, ":b": 2}, "other")
+text = str(a)
+"#,
+        )
+        .unwrap();
+        assert_eq!(ctx.globals.get("same"), Some(&Value::Bool(true)));
+        assert_eq!(ctx.globals.get("different"), Some(&Value::Bool(false)));
+        assert_eq!(
+            ctx.globals.get("text"),
+            Some(&Value::String("select({\":a\": 1, \":b\": 2})".into()))
+        );
+        for source in [
+            "x = select({})",
+            "x = select({1: 'x'})",
+            "x = select({':a': 'x'}, unknown = 'x')",
+            "x = select({':a': 'x'}, 3)",
+            "x = select({':a': 'x'}, 'a', 'b')",
+            "x = select(x = {':a': 'x'})",
+        ] {
+            assert!(EvalContext::default().eval_str(source).is_err(), "{source}");
+        }
+    }
 
     #[test]
     fn test_starlark_depset_and_comprehensions() {

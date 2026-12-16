@@ -58,6 +58,9 @@ pub struct RuleClass {
 pub struct StarlarkRuleSpec {
     /// The `implementation` callable.
     pub implementation: Value,
+    /// Implementation functions of the `rule(parent = ...)` chain, nearest parent first
+    /// (`RuleClass.getStarlarkParent()`), invoked by `ctx.super()`.
+    pub parent_implementations: Vec<Value>,
     /// Remaining `rule()` keyword arguments (`toolchains`, `provides`, `fragments`, `cfg`,
     /// `exec_groups`, `exec_compatible_with`, `output_to_genfiles`, `analysis_test`,
     /// `build_setting`, ...), unparsed.

@@ -206,6 +206,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
@@ -280,6 +281,7 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
     let opts = ExecOptions {
@@ -403,6 +405,7 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             execution_info: BTreeMap::new(),
             tools: Vec::new(),
             java_compile: None,
+            deferred_command_line: None,
             unused_inputs_list: None,
         };
         let reporter = Reporter::new();
@@ -511,6 +514,7 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
             execution_info: BTreeMap::new(),
             tools: Vec::new(),
             java_compile: None,
+            deferred_command_line: None,
             unused_inputs_list: None,
         }
     };
@@ -603,6 +607,95 @@ fn remote_strategy_executes_remotely_then_hits_the_remote_cache() {
     let r = run(&rt, &root, &s).unwrap();
     assert_eq!(r.runner_name, "remote cache hit");
     assert_eq!(server.executions(), 1);
+}
+
+#[test]
+fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
+    let root = tmp("coverage-materialize");
+    let er = root.join("ob/execroot/_main");
+    let server = FakeReapiServer::new();
+    server.set_executor(|ctx| {
+        let path = ctx
+            .command
+            .output_paths
+            .iter()
+            .find(|path| path.ends_with("coverage.dat"))
+            .expect("coverage output")
+            .clone();
+        let digest = ctx.server.put_blob(b"remote coverage");
+        Ok(ActionResult {
+            output_files: vec![OutputFile {
+                path,
+                digest: Some(digest),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    let opts = StrategyOptions {
+        spawn_strategy: vec!["remote".into()],
+        ..Default::default()
+    };
+    let rt = runtime(
+        &root,
+        &server,
+        true,
+        &["--remote_download_outputs=minimal"],
+        opts,
+        DynamicOptions::default(),
+    );
+    let setup = er.join("test-setup.sh");
+    zel_exec::test_runner::install_test_setup(&setup).unwrap();
+    let spec = zel_exec::test_runner::TestSpec {
+        label: "//pkg:coverage_test".into(),
+        exe_path: er.join("bin/coverage_test"),
+        exe_runfiles_path: "bin/coverage_test".into(),
+        runfiles_dir: er.join("bin/coverage_test.runfiles"),
+        exec_root: er.clone(),
+        workspace_name: "_main".into(),
+        test_log_dir: er.join("bazel-out/testlogs/pkg/coverage_test"),
+        size: "small".into(),
+        timeout_secs: 30,
+        shard_count: 0,
+        runs_per_test: 1,
+        flaky_attempts: 1,
+        runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: zel_exec::test_runner::CancelConcurrentTests::Never,
+        run_under: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        base_env: Default::default(),
+        test_filter: None,
+        coverage: true,
+        coverage_script: None,
+        lcov_merger: None,
+        coverage_manifest: None,
+        zip_undeclared_outputs: false,
+        setup_script: setup,
+        kill_delay_ms: None,
+        test_tmpdir: None,
+        check_sharding_support: false,
+        test_runner_fail_fast: false,
+    };
+    let reporter = Reporter::new();
+    let test_exec = zel_exec::test_runner::TestExec {
+        runtime: &rt,
+        reporter: &reporter,
+        inputs: vec![],
+        execution_info: BTreeMap::new(),
+        resources: zel_exec::resources::ResourceSet::default(),
+        announce_subcommands: false,
+        config_checksum: "deadbeef".into(),
+        cache_results: false,
+        streamed_out: None,
+    };
+
+    let result = zel_exec::test_runner::run_test_in(&spec, Some(&test_exec)).unwrap();
+    assert!(result.status.is_passed());
+    assert_eq!(
+        std::fs::read(spec.test_log_dir.join("coverage.dat")).unwrap(),
+        b"remote coverage"
+    );
 }
 
 #[test]
@@ -1250,6 +1343,7 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
 
@@ -1379,6 +1473,37 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
                 ..Default::default()
             });
         }
+        if path.ends_with("args_consumer.txt") {
+            let param = ctx.command.arguments.last().unwrap().strip_prefix('@').unwrap();
+            let mut digest = ctx.action.input_root_digest.clone().unwrap();
+            let mut parts = param.split('/').peekable();
+            while let Some(part) = parts.next() {
+                let bytes = ctx.server.get_blob(&digest).unwrap();
+                let directory = Directory::decode(bytes.as_slice()).unwrap();
+                if parts.peek().is_none() {
+                    let file = directory.files.iter().find(|f| f.name == part).unwrap();
+                    let content = ctx.server.get_blob(file.digest.as_ref().unwrap()).unwrap();
+                    assert_eq!(
+                        String::from_utf8(content).unwrap(),
+                        "bazel-out/k8-fastbuild/bin/out_tree/empty.txt\nbazel-out/k8-fastbuild/bin/out_tree/matched.log\nbazel-out/k8-fastbuild/bin/out_tree/remote_top.bin\nbazel-out/k8-fastbuild/bin/out_tree/sub/remote_nested.bin\n"
+                    );
+                } else {
+                    digest = directory
+                        .directories
+                        .iter()
+                        .find(|d| d.name == part)
+                        .unwrap()
+                        .digest
+                        .clone()
+                        .unwrap();
+                }
+            }
+            let digest = ctx.server.put_blob(b"ok\n");
+            return Ok(ActionResult {
+                output_files: vec![OutputFile { path, digest: Some(digest), ..Default::default() }],
+                ..Default::default()
+            });
+        }
         let d_empty = ctx.server.put_blob(b"");
         let d_matched = ctx.server.put_blob(b"matched-log-bytes");
         let d_remote_top = ctx.server.put_blob(b"remote-top-payload");
@@ -1484,6 +1609,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
 
@@ -1510,6 +1636,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
 
@@ -1535,6 +1662,84 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
     assert!(!tree_disk.join("remote_top.bin").exists());
     assert!(!tree_disk.join("sub/remote_nested.bin").exists());
     assert_eq!(rt.remote.as_ref().unwrap().pending_remote_outputs(), 2);
+
+    let args_out = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("expanded_args.txt"),
+        tree_art.owner_label.clone(),
+    );
+    let args_action = ActionAnalysisMetadata::FileWriteAction {
+        owner: tree_art.owner_label.clone(),
+        output: args_out.clone(),
+        content: Vec::new(),
+        is_executable: false,
+        inputs: vec![tree_art.clone()],
+        param_file_spec: Some(zel_analysis::ParamFileWriteSpec {
+            args: vec![format!("{}\x01\x01{tree_rel}", zel_analysis::TREE_MARKER)],
+            format: zel_analysis::ParamFileFormat::Multiline,
+            flag_groups: Vec::new(),
+            flags_only: false,
+            deferred: None,
+        }),
+    };
+    let expanded =
+        execute_action_with(&args_action, &er, &fs, &ac, &Reporter::new(), &exec_opts).unwrap();
+    assert!(expanded.failure.is_none(), "{:?}", expanded.failure);
+    let expanded = std::fs::read_to_string(
+        root.join("ob/execroot/_main")
+            .join(args_out.exec_path.path_string()),
+    )
+    .unwrap();
+    assert_eq!(
+        expanded,
+        format!(
+            "{tree_rel}/empty.txt\n{tree_rel}/matched.log\n{tree_rel}/remote_top.bin\n{tree_rel}/sub/remote_nested.bin\n"
+        )
+    );
+    assert!(!tree_disk.join("remote_top.bin").exists());
+    assert!(!tree_disk.join("sub/remote_nested.bin").exists());
+
+    let remote_out = Artifact::derived(
+        "k8-fastbuild",
+        PathFragment::create("args_consumer.txt"),
+        tree_art.owner_label.clone(),
+    );
+    let mut remote_args_action = zel_analysis::Action::new(
+        tree_art.owner_label.clone(),
+        "ConsumeExpandedTree",
+        zel_analysis::ActionKind::Spawn {
+            executable: "/bin/tool".into(),
+            arguments: vec![zel_analysis::CommandLineArgs {
+                args: vec![format!("{}\x01\x01{tree_rel}", zel_analysis::TREE_MARKER)],
+                param_file: Some(zel_analysis::ParamFileInfo {
+                    use_always: true,
+                    format: zel_analysis::ParamFileFormat::Multiline,
+                    ..Default::default()
+                }),
+                deferred: None,
+            }],
+            shell_command: None,
+        },
+    );
+    remote_args_action.inputs.push(tree_art.clone());
+    remote_args_action.outputs.push(remote_out);
+    let remote_args_action = remote_args_action.lower().remove(0);
+    let remote_args_result = execute_action_with(
+        &remote_args_action,
+        &er,
+        &fs,
+        &ac,
+        &Reporter::new(),
+        &exec_opts,
+    )
+    .unwrap();
+    assert!(
+        remote_args_result.failure.is_none(),
+        "{:?}",
+        remote_args_result.failure
+    );
+    assert!(!tree_disk.join("remote_top.bin").exists());
+    assert!(!tree_disk.join("sub/remote_nested.bin").exists());
 
     let recorded_hybrid_digest = ac.get_entry(&tree_rel).unwrap().files[&tree_rel].clone();
     assert!(!recorded_hybrid_digest.is_empty());
@@ -1784,6 +1989,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
     let act_ext_tree = ActionAnalysisMetadata::SpawnAction {
@@ -1799,6 +2005,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
     let act_my_tree = ActionAnalysisMetadata::SpawnAction {
@@ -1814,6 +2021,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         execution_info: BTreeMap::new(),
         tools: Vec::new(),
         java_compile: None,
+        deferred_command_line: None,
         unused_inputs_list: None,
     };
 
