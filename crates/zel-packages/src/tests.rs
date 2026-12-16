@@ -606,6 +606,122 @@ fn environment_group_declaration() {
 }
 
 #[test]
+fn environment_group_and_licenses_validation() {
+    for (build, expected) in [
+        (
+            "environment_group(name='g', environments=[], defaults=[])",
+            "requires at least one environment",
+        ),
+        (
+            "environment_group(name='g', environments=[':a', '//:a'], defaults=[])",
+            "duplicate environment '//:a'",
+        ),
+    ] {
+        let ws = Ws::new(&[("BUILD", build)]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{actual}");
+    }
+    for (call, expected) in [
+        (
+            "native.environment_group(name=name, environments=[':a'], defaults=[])",
+            "environment_group() cannot be used inside a symbolic macro",
+        ),
+        (
+            "native.licenses(['notice'])",
+            "licenses() cannot be used inside a symbolic macro",
+        ),
+    ] {
+        let bzl =
+            format!("def _impl(name, **kwargs):\n    {call}\nm = macro(implementation=_impl)\n");
+        let ws = Ws::new(&[
+            ("BUILD", "load(':m.bzl', 'm')\nm(name='x')"),
+            ("m.bzl", &bzl),
+        ]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{actual}");
+    }
+}
+
+#[test]
+fn provider_definition_validation() {
+    for (definition, expected) in [
+        (
+            "provider(fields=['x', 'x'])",
+            "duplicate provider field 'x'",
+        ),
+        (
+            "provider(fields={1: 'doc'})",
+            "fields dict keys must be strings",
+        ),
+        (
+            "provider(fields={'x': 1})",
+            "fields dict values must be strings",
+        ),
+        ("provider(init=1)", "init must be callable"),
+    ] {
+        let bzl = format!("p = {definition}\n");
+        let ws = Ws::new(&[("BUILD", "load(':p.bzl', 'p')"), ("p.bzl", &bzl)]);
+        let actual = load_errors(&ws, "").join("\n");
+        assert!(actual.contains(expected), "{definition}: {actual}");
+    }
+    let ws = Ws::new(&[
+        ("BUILD", "load(':p.bzl', 'p', 'q')"),
+        ("p.bzl", "def _init(**kwargs):\n    return kwargs\np, _raw = provider(fields={'x': 'doc'}, init=_init)\nq = provider(fields=['x', 'y'])\n"),
+    ]);
+    assert!(load_errors(&ws, "").is_empty());
+}
+
+#[test]
+fn starlark_rule_attribute_and_name_limits() {
+    let attrs = (0..201)
+        .map(|i| format!("'a{i}': attr.string()"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, attrs = {{{attrs}}})\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("more than 200 attributes"), "{actual}");
+
+    let boundary_name = "a".repeat(128);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{boundary_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let errors = load_errors(&ws, "");
+    assert!(errors.is_empty(), "{errors:?}");
+
+    let long_name = "a".repeat(129);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{long_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("128 UTF-16 code units"), "{actual}");
+
+    let utf16_over_limit_name = "😀".repeat(65);
+    let bzl = format!(
+        "def _impl(ctx): pass\nmy_rule = rule(implementation = _impl, name = '{utf16_over_limit_name}')\n"
+    );
+    let ws = Ws::new(&[
+        ("BUILD", "load(':rules.bzl', 'my_rule')"),
+        ("rules.bzl", &bzl),
+    ]);
+    let actual = load_errors(&ws, "").join("\n");
+    assert!(actual.contains("128 UTF-16 code units"), "{actual}");
+}
+
+#[test]
 fn bzl_load_macros_helpers_and_constants() {
     let ws = Ws::new(&[
         (
@@ -955,6 +1071,63 @@ m = macro(implementation = _impl, attrs = {"deps": attr.label_list(default = [La
     };
     assert_eq!(labels("defaults"), vec!["//:default_dep"]);
     assert_eq!(labels("selected"), vec!["//:chosen", "//:fallback"]);
+}
+
+#[test]
+fn lazy_macro_expansion_loads_only_requested_package_pieces() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+load(":m.bzl", "make")
+make(name = "wanted")
+make(name = "unused", should_fail = True)
+filegroup(name = "root", srcs = [":wanted_child"])
+"#,
+        ),
+        (
+            "m.bzl",
+            r#"
+def _impl(name, should_fail, visibility):
+    if should_fail:
+        fail("unrequested macro piece was expanded")
+    native.filegroup(name = name + "_child", visibility = visibility)
+
+make = macro(
+    implementation = _impl,
+    attrs = {"should_fail": attr.bool(default = False, configurable = False)},
+)
+"#,
+        ),
+    ]);
+    let loader = ws.loader_with(|config| {
+        config.lazy_macro_expansion_packages = vec!["*".into()];
+    });
+    let package = loader.load_package_for_target(&pid(""), "root").unwrap();
+    assert!(!package.contains_errors, "{:?}", errors(&package));
+    assert!(package.targets.contains_key("wanted_child"));
+    assert!(!package.targets.contains_key("unused_child"));
+    let outcome = PatternResolver::new(loader.clone(), PathFragment::empty())
+        .resolve_patterns(&["//:root".to_string()]);
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(outcome
+        .targets
+        .iter()
+        .any(|target| target.label().canonical_form() == "//:root"));
+
+    let eager = ws.load("");
+    assert!(eager.contains_errors);
+    assert!(errors(&eager)
+        .join("\n")
+        .contains("unrequested macro piece was expanded"));
+
+    let unselected_loader = ws.loader_with(|config| {
+        config.lazy_macro_expansion_packages = vec!["another_package".into()];
+    });
+    let unselected = unselected_loader
+        .load_package_for_target(&pid(""), "root")
+        .unwrap();
+    assert!(unselected.contains_errors);
 }
 
 #[test]

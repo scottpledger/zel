@@ -199,6 +199,7 @@ fn coverage_spec(d: &Path, script_body: &str, shards: u32) -> TestSpec {
         runs_per_test: 1,
         flaky_attempts: 1,
         runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: CancelConcurrentTests::Never,
         run_under: None,
         args: vec![],
         env: BTreeMap::new(),

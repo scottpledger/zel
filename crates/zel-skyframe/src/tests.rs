@@ -466,6 +466,67 @@ fn packages_are_cached_across_commands_and_invalidated_by_file_changes() {
 }
 
 #[test]
+fn lazy_package_pieces_are_cached_and_invalidated_by_file_changes() {
+    let build = r#"
+load(":m.bzl", "make")
+make(name = "wanted")
+make(name = "unused", should_fail = True)
+filegroup(name = "root", srcs = [":wanted_child"])
+"#;
+    let macro_source = r#"
+def _impl(name, should_fail, visibility):
+    if should_fail:
+        fail("unrequested macro piece was expanded")
+    native.filegroup(name = name + "_child", visibility = visibility)
+
+make = macro(
+    implementation = _impl,
+    attrs = {"should_fail": attr.bool(default = False, configurable = False)},
+)
+"#;
+    let (fs, ws) = mem_world(&[("BUILD", build), ("m.bzl", macro_source)]);
+    let exec = SkyframeExecutor::new(fs.clone() as Arc<dyn FileSystem>, ws.clone());
+    exec.sync("lazy-options");
+    let loader = || {
+        let mut config = LoaderConfig::new(
+            exec.recording_fs(),
+            Arc::new(SimpleRepoResolver::new(ws.clone())),
+        );
+        config.package_cache = Some(exec.package_cache());
+        config.lazy_macro_expansion_packages = vec!["*".to_string()];
+        PackageLoader::new(config)
+    };
+
+    let first = loader().load_package_for_target(&pkg(""), "root").unwrap();
+    assert!(!first.contains_errors, "{:?}", first.events);
+    assert!(first.targets.contains_key("wanted_child"));
+    assert_eq!(exec.package_loads(), 1);
+
+    let cached = loader().load_package_for_target(&pkg(""), "root").unwrap();
+    assert!(!cached.contains_errors, "{:?}", cached.events);
+    assert_eq!(exec.package_loads(), 1, "piece is served from Skyframe");
+
+    fs.write_file(
+        &ws.get_relative_str("BUILD"),
+        build
+            .replace(
+                "make(name = \"wanted\")",
+                "make(name = \"wanted\", should_fail = True)",
+            )
+            .as_bytes(),
+    )
+    .unwrap();
+    exec.sync("lazy-options");
+    let changed = loader().load_package_for_target(&pkg(""), "root").unwrap();
+    assert!(changed.contains_errors);
+    assert_eq!(
+        exec.package_loads(),
+        2,
+        "edited BUILD invalidates the piece"
+    );
+}
+
+#[test]
 fn unchanged_bzl_file_is_not_reread_but_changed_bzl_invalidates_dependents_only() {
     let dir = tmpdir("exec-bzl");
     std::fs::create_dir_all(dir.join("x")).unwrap();

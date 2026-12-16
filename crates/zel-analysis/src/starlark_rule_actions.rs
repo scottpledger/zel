@@ -870,7 +870,7 @@ fn declare_ext(
     if constant_metadata {
         a.is_constant_metadata = true;
     }
-    st.declared_artifacts.lock().unwrap().push(a.clone());
+    st.record_declared_artifact(a.clone());
     Ok(file_value(&a))
 }
 
@@ -2271,6 +2271,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         declared_trees: Mutex::new(BTreeSet::new()),
         declared_files: Mutex::new(BTreeSet::new()),
         declared_artifacts: Mutex::new(Vec::new()),
+        artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(Vec::new()),
         make_vars: b.make_vars.clone(),
         frozen: Mutex::new(false),
@@ -2810,7 +2811,7 @@ fn eval_template_ctx_method(
                 .lock()
                 .unwrap()
                 .insert(a.exec_path.path_string().to_string());
-            st.declared_artifacts.lock().unwrap().push(a.clone());
+            st.record_declared_artifact(a.clone());
             Ok(crate::objects::tree_file_value(&a, norm))
         }
         "args" => {

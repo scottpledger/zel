@@ -40,6 +40,7 @@ pub struct BzlmodConfig {
     /// `fetch`/`vendor`/build: registry errors surface through `RepositoryMappingValue` (prefixed, other exit codes).
     pub main_mapping_errors: bool,
     pub download_retries: u32,
+    pub experimental_scale_timeouts: String,
     pub force: bool,
     /// `--nofetch` (`--fetch=false`).
     pub nofetch: bool,
@@ -574,6 +575,10 @@ impl BzlmodConfig {
                 .get_int("experimental_repository_downloader_retries")
                 .map(|v| v.max(0) as u32)
                 .unwrap_or(5),
+            experimental_scale_timeouts: raw(parsed, "experimental_scale_timeouts")
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "1.0".to_string()),
             force: parsed.get_bool("force").unwrap_or(false),
             nofetch: parsed.get_bool("fetch") == Some(false),
             bazel_version: crate::resolve::default_bazel_version(),
@@ -634,6 +639,7 @@ impl BzlmodConfig {
             semantics_fingerprint,
             main_mapping_errors,
             download_retries,
+            experimental_scale_timeouts,
             force,
             nofetch,
             bazel_version,
@@ -671,6 +677,7 @@ impl BzlmodConfig {
             semantics_fingerprint: o_semantics_fingerprint,
             main_mapping_errors: o_main_mapping_errors,
             download_retries: o_download_retries,
+            experimental_scale_timeouts: o_experimental_scale_timeouts,
             force: o_force,
             nofetch: o_nofetch,
             bazel_version: o_bazel_version,
@@ -709,6 +716,7 @@ impl BzlmodConfig {
             && semantics_fingerprint == o_semantics_fingerprint
             && main_mapping_errors == o_main_mapping_errors
             && download_retries == o_download_retries
+            && experimental_scale_timeouts == o_experimental_scale_timeouts
             && force == o_force
             && nofetch == o_nofetch
             && bazel_version == o_bazel_version
@@ -737,6 +745,11 @@ impl BzlmodConfig {
             downloader_rewriter: self.downloader_rewriter.clone(),
             semantics_fingerprint: self.semantics_fingerprint.clone(),
             download_retries: self.download_retries,
+            experimental_scale_timeouts: self
+                .experimental_scale_timeouts
+                .parse::<f64>()
+                .ok()
+                .unwrap_or(f64::NAN),
             client_env: self.client_env.clone(),
             vendor_dir: self.vendor_dir.clone(),
             force: self.force,
@@ -2449,6 +2462,12 @@ mod repo_env_tests {
         let parsed = ParsedCommandOptions::parse_for_command("build", &[]).unwrap();
         let base = BzlmodConfig::from_parsed(&parsed, &ws, &ob, BTreeMap::new()).unwrap();
         assert!(base.matches_for_reuse(&base.clone()));
+
+        let scale_args = vec!["--experimental_scale_timeouts=2.5".to_string()];
+        let parsed = ParsedCommandOptions::parse_for_command("build", &scale_args).unwrap();
+        let scaled = BzlmodConfig::from_parsed(&parsed, &ws, &ob, BTreeMap::new()).unwrap();
+        assert_eq!(scaled.external_options().experimental_scale_timeouts, 2.5);
+        assert!(!base.matches_for_reuse(&scaled));
 
         let mut c = base.clone();
         c.lockfile_mode = LockfileMode::Error;

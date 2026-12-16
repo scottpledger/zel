@@ -76,6 +76,9 @@ fn format_file_repr(a: &Artifact) -> String {
 }
 
 fn host_repr(kind: &str, id: &str) -> Option<String> {
+    if kind == "toolchains" {
+        return Some(format!("<toolchain_context.resolved_labels: {id}>"));
+    }
     let idx: usize = id.parse().ok()?;
     let t = table().lock().unwrap();
     if kind == "expanded_directory" {

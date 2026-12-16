@@ -21,6 +21,7 @@
 //! `proto_library`, ...) are reported as analysis errors; no placeholder outputs are produced.
 
 mod config;
+mod constraints;
 pub mod failure;
 mod legacy;
 mod native;
@@ -103,7 +104,7 @@ pub fn analyze_target_with(
     match target {
         Target::InputFile { label } => Ok(resolver::source_file_target_with_layout(
             label,
-            config,
+            &config.to_core_only(),
             sibling_layout,
         )),
         Target::OutputFile {
@@ -236,15 +237,24 @@ pub fn analyze_target_with(
             Ok(ct)
         }
         Target::EnvironmentGroup { label, .. } => {
-            // Not configurable: environment groups are only used by the (legacy) constraint checks.
+            // Input files and environment groups are analyzed in Bazel's null configuration.
             Ok(ConfiguredTarget::new(
                 label.clone(),
-                config.clone(),
+                config.to_core_only(),
                 "environment_group".to_string(),
             ))
         }
         Target::Rule(rule) => analyze_rule(rule, config, resolver, acfg),
     }
+}
+
+/// Checks a configured target against `--target_environment` selections.
+pub fn check_target_environment(
+    target: &ConfiguredTarget,
+    environments: &[Label],
+    loader: &Arc<zel_packages::PackageLoader>,
+) -> Result<(), String> {
+    constraints::check_target_environment(target, environments, loader)
 }
 
 fn label_list(v: &Value) -> Vec<Label> {
@@ -528,8 +538,14 @@ fn analyze_rule(
         .and_then(|rc| rc.starlark.as_ref())
         .and_then(|sp| sp.kwargs.get("analysis_test"))
         .is_some_and(|v| matches!(v, Value::Bool(true)));
-    match analyze_rule_inner(rule, config, resolver, acfg) {
-        Ok(ct) => Ok(ct),
+    match analyze_rule_inner(rule, config, resolver.clone(), acfg) {
+        Ok(mut ct) => {
+            if let Some(loader) = resolver.package_loader() {
+                let dependencies = resolver.constraint_dependency_targets(&rule.label, config);
+                constraints::attach_supported_environments(rule, &mut ct, &loader, &dependencies)?;
+            }
+            Ok(ct)
+        }
         Err(e) if config.bool_option("allow_analysis_failures", false) && !is_analysis_test => {
             let is_test = rule.extra.rule_class.as_ref().is_some_and(|rc| rc.is_test);
             Ok(zel_analysis::starlark_rule::make_analysis_failure_target(
@@ -1029,6 +1045,10 @@ fn analyze_output_file(
     ct.testonly = generator.testonly;
     ct.visibility = generator.visibility.clone();
     ct.created_in_symbolic_macro = generator.created_in_symbolic_macro;
+    if let Some(provider) = generator.providers.get("SupportedEnvironmentsProvider") {
+        ct.providers
+            .insert("SupportedEnvironmentsProvider".into(), provider.clone());
+    }
     Ok(ct)
 }
 
