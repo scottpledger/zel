@@ -5765,6 +5765,12 @@ genrule(
             &rt,
             &["dump", "--skyframe=active_directories_frontier_deps"],
         );
+        let (_, changed, _) = run(&rt, &["dump", "--skyframe=changed"]);
+        assert!(
+            changed.contains("Values created or changed by the last command:"),
+            "{changed}"
+        );
+        assert!(changed.contains("PACKAGE"), "{changed}");
         assert!(!out.contains("/workspace/src/BUILD"), "{out}");
     }
 
