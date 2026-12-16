@@ -13,7 +13,14 @@ fn host_method(
 ) -> HostResult {
     match kind {
         "actions" => actions_method(st, ctx, method, pos, kw),
-        "ctx" => ctx_method(st, ctx, method, pos, kw),
+        "ctx" => {
+            if matches!(recv, Value::Host(_, id) if id != "0" && *id != st.ctx_id) {
+                return err(format!(
+                    "cannot call {method}() on a rule context from outside of its own rule implementation function"
+                ));
+            }
+            ctx_method(st, ctx, method, pos, kw)
+        }
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
