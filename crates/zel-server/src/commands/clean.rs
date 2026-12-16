@@ -64,6 +64,114 @@ fn move_to_temp(path: &Path) -> std::io::Result<PathBuf> {
     Ok(temp)
 }
 
+/// `--expunge_async` on the output base.
+#[cfg(not(windows))]
+fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
+    move_to_temp(output_base)
+}
+
+/// Windows refuses to rename a directory while any file below it is open, and during the
+/// command the server (`server/jvm.out`) holds handles inside the output base. Move every entry
+/// that can be moved into a fresh sibling temp directory now and leave `lock` (the client's
+/// output-base lock; renaming it would let another command lock a new file) and whatever is still
+/// open for a detached helper. Each directory left behind is stamped with a one-off marker file;
+/// the helper waits for this process (the old server) to exit, takes the output-base lock, and
+/// deletes only the directories that carry the marker, so it can never remove files that a later
+/// command created at the same paths.
+#[cfg(windows)]
+fn move_output_base_to_temp(output_base: &Path) -> std::io::Result<PathBuf> {
+    match move_to_temp(output_base) {
+        Ok(tmp) => return Ok(tmp),
+        Err(e) if e.kind() != std::io::ErrorKind::PermissionDenied => return Err(e),
+        Err(_) => {}
+    }
+    let parent = output_base.parent().unwrap_or(Path::new("/"));
+    let base = output_base
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temp = parent.join(format!(
+        "{base}_tmp_{}_{}",
+        std::process::id(),
+        random_uuid_string()
+    ));
+    std::fs::create_dir(&temp)?;
+    let mut moved = Vec::new();
+    let mut left_behind = Vec::new();
+    let entries = match std::fs::read_dir(output_base) {
+        Ok(rd) => rd.flatten().collect::<Vec<_>>(),
+        Err(e) => {
+            let _ = std::fs::remove_dir(&temp);
+            return Err(e);
+        }
+    };
+    for entry in entries {
+        if entry.file_name() == "lock" {
+            continue;
+        }
+        let to = temp.join(entry.file_name());
+        if std::fs::rename(entry.path(), &to).is_ok() {
+            moved.push((entry.path(), to));
+        } else {
+            left_behind.push(entry.path());
+        }
+    }
+    let token = random_uuid_string();
+    let marker = leftover_marker_name(&token);
+    // Only the server's own directory (it holds the open `jvm.out`) may stay behind, and only as a
+    // real directory: anything else (another entry, a file, a junction) cannot be tracked safely.
+    let mut result = Ok(());
+    for path in &left_behind {
+        let is_server_dir = path.file_name().is_some_and(|n| n == "server")
+            && std::fs::symlink_metadata(path)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        result = if is_server_dir {
+            std::fs::write(path.join(&marker), b"")
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("cannot move {} out of the output base", path.display()),
+            ))
+        };
+        if result.is_err() {
+            break;
+        }
+    }
+    if result.is_ok() {
+        result = spawn_helper(
+            "--internal_async_expunge_leftover",
+            &[
+                output_base.as_os_str(),
+                std::ffi::OsStr::new(&std::process::id().to_string()),
+                std::ffi::OsStr::new(&token),
+            ],
+            &parent.join("async-clean.log"),
+        );
+    }
+    if let Err(e) = result {
+        // Put everything back so a failed command leaves the output base as it found it.
+        for path in &left_behind {
+            let _ = std::fs::remove_file(path.join(&marker));
+        }
+        for (from, to) in moved.into_iter().rev() {
+            let _ = std::fs::rename(to, from);
+        }
+        let _ = std::fs::remove_dir(&temp);
+        return Err(e);
+    }
+    Ok(temp)
+}
+
+/// Prefix of the marker file stamped into the `server` directory that `--expunge_async` left
+/// behind. `start_server` removes stale markers, so a marker means the directory was not reused.
+pub const LEFTOVER_MARKER_PREFIX: &str = ".zel_expunge_leftover_";
+
+/// Name of the marker file for one expunge.
+#[cfg(windows)]
+pub fn leftover_marker_name(token: &str) -> String {
+    format!("{LEFTOVER_MARKER_PREFIX}{token}")
+}
+
 /// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: a detached
 /// shell (own process group) that makes directories writable and removes the tree.
 #[cfg(unix)]
@@ -85,12 +193,78 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
         .map(|_| ())
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
+    spawn_helper(
+        "--internal_async_clean",
+        &[parent.join(name).as_os_str()],
+        &parent.join("async-clean.log"),
+    )
+}
+
+/// Runs this binary detached with `<flag> <args...>` (see `zel-client`'s `main`).
+#[cfg(windows)]
+fn spawn_helper(flag: &str, args: &[&std::ffi::OsStr], log: &Path) -> std::io::Result<()> {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    // Never start inside the directories being deleted: a working directory is an open handle.
+    let cwd = Path::new(args[0])
+        .parent()
+        .and_then(Path::parent)
+        .or_else(|| Path::new(args[0]).parent())
+        .unwrap_or(Path::new(args[0]));
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg(flag)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::from(log))
+        .creation_flags(DETACHED_PROCESS | CREATE_NO_WINDOW);
+    // The server's own stdout/stderr are `server/jvm.out`; the helper must not inherit them or it
+    // would keep the log open and block the deletion it exists to perform.
+    crate::sys::spawn_without_inherited_stdio(&mut cmd).map(|_| ())
+}
+
+#[cfg(windows)]
+pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        make_writable_tree(target);
+        let is_dir = std::fs::symlink_metadata(target)
+            .map(|m| m.is_dir())
+            .unwrap_or(true);
+        let res = if is_dir {
+            std::fs::remove_dir_all(target)
+        } else {
+            std::fs::remove_file(target)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(all(not(unix), not(windows)))]
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
     let target = parent.join(name);
     std::thread::spawn(move || {
         make_writable_tree(&target);
-        let _ = std::fs::remove_dir_all(&target);
+        if let Err(e) = std::fs::remove_dir_all(&target) {
+            eprintln!("Failed to delete {}: {e}", target.display());
+        }
     });
     Ok(())
 }
@@ -118,6 +292,9 @@ fn delete_trees_below(dir: &Path) -> std::io::Result<()> {
 /// Output trees may be read-only (`chmod -w` on artifacts); make directories writable first.
 fn make_writable_tree(p: &Path) {
     if let Ok(md) = std::fs::symlink_metadata(p) {
+        if zel_vfs::is_junction_or_symlink(p) {
+            return;
+        }
         #[cfg(unix)]
         if md.is_dir() {
             use std::os::unix::fs::PermissionsExt;
@@ -232,8 +409,7 @@ impl BlazeRuntime {
         let expunge =
             parsed.expunge || parsed.expunge_async || parsed.get_bool("expunge").unwrap_or(false);
         let r#async = parsed.get_bool("async").unwrap_or(false) || parsed.expunge_async;
-        // `canUseAsync`: asynchronous deletion is unavailable on Windows.
-        let async_ok = !cfg!(windows);
+        let async_ok = cfg!(any(unix, windows));
         let r#async = if r#async && !async_ok {
             let fallback = if expunge {
                 "--expunge"
@@ -316,7 +492,7 @@ impl BlazeRuntime {
         } else if expunge {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
-            match move_to_temp(&output_base) {
+            match move_output_base_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
                     writeln_bytes(
