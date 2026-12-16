@@ -3448,3 +3448,20 @@ fn rbuildfiles_workspace_seed_covers_universe_closure() {
         o.stderr
     );
 }
+
+#[test]
+fn same_pkg_direct_rdeps_stays_package_local_and_genrule_executables() {
+    let ws = Ws::new(&[
+        (
+            "a/BUILD",
+            "filegroup(name='dep')\nfilegroup(name='user', srcs=[':dep', '//bad:x'])\n\
+             genrule(name='one', outs=['o.sh'], cmd='true', executable=True)\n\
+             genrule(name='two', outs=['p', 'q'], cmd='true', executable=True)",
+        ),
+        ("bad/BUILD", "this is not valid starlark ((("),
+    ]);
+    let o = q(&ws, "same_pkg_direct_rdeps(//a:dep)", |_, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    assert_eq!(lines(&o), vec!["//a:user"]);
+    assert_eq!(ql(&ws, "executables(//a:all)"), vec!["//a:one"]);
+}
