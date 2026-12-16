@@ -585,14 +585,13 @@ pub fn windows_sandbox_supported(binary: &Path) -> bool {
 }
 
 /// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):
-/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-N (no network)] [-w writable]... [-b blocked]... -- <argv>`.
+/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-w writable]... [-b blocked]... -- <argv>`.
 #[derive(Debug, Clone, Default)]
 pub struct WindowsSandboxCommandLineBuilder {
     pub binary: String,
     pub working_directory: Option<String>,
     pub timeout: Option<Duration>,
     pub kill_delay: Option<Duration>,
-    pub allow_network: bool,
     pub writable_paths: Vec<String>,
     pub blocked_paths: Vec<String>,
 }
@@ -611,10 +610,6 @@ impl WindowsSandboxCommandLineBuilder {
         if let Some(k) = self.kill_delay {
             out.push("-t".into());
             out.push(k.as_secs().to_string());
-        }
-        // `-N` disables network access in the Windows sandbox binary.
-        if !self.allow_network {
-            out.push("-N".into());
         }
         for w in &self.writable_paths {
             out.push("-w".into());
@@ -2175,7 +2170,15 @@ impl SandboxRunner {
                         if target.is_file() {
                             std::fs::copy(target, &dest)?;
                         } else {
-                            std::fs::write(&dest, b"")?;
+                            // Never silently replace an unresolved symlink input with an empty file.
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!(
+                                    "cannot stage symlink input {} -> {}: symlink creation failed and the target is not a file",
+                                    dest.display(),
+                                    target.display()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2532,6 +2535,22 @@ impl SandboxRunner {
             }
         }
         if self.kind == SandboxKind::Windows {
+            // The helper has no network isolation option, so refuse to run a spawn that needs it
+            // instead of silently leaving the network enabled.
+            if !requires_network(spawn, self.options.default_allow_network) {
+                if !self.options.debug {
+                    let _ = delete_tree(&layout.sandbox_path);
+                }
+                let msg = "windows-sandbox cannot disable network access (block-network or --nosandbox_default_allow_network); use another strategy".to_string();
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    1,
+                    Vec::new(),
+                    format!("{msg}\n").into_bytes(),
+                );
+                r.failure_message = Some(msg);
+                return Ok(r);
+            }
             if let Some(bin) = self.options.windows_sandbox_path.clone() {
                 let b = WindowsSandboxCommandLineBuilder {
                     binary: bin,
@@ -2540,7 +2559,6 @@ impl SandboxRunner {
                     ),
                     timeout: timeout_dur,
                     kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
-                    allow_network: requires_network(spawn, self.options.default_allow_network),
                     writable_paths: layout.writable_dirs.iter().cloned().collect(),
                     blocked_paths: self.inaccessible_paths().into_iter().collect(),
                 };
@@ -3507,7 +3525,6 @@ mod windows_sandbox_tests {
             working_directory: Some("sb/execroot".into()),
             timeout: Some(Duration::from_secs(5)),
             kill_delay: Some(Duration::from_secs(2)),
-            allow_network: false,
             writable_paths: vec!["out".into()],
             blocked_paths: vec!["secret".into()],
         };
@@ -3521,7 +3538,6 @@ mod windows_sandbox_tests {
                 "5",
                 "-t",
                 "2",
-                "-N",
                 "-w",
                 "out",
                 "-b",

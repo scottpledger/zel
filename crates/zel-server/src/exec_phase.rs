@@ -149,6 +149,23 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
     exec_config_with_env(parsed, None)
 }
 
+/// `--experimental_use_windows_sandbox` as a tri-state; the flag defaults to off.
+fn windows_sandbox_mode(parsed: &ParsedCommandOptions) -> Result<WindowsSandboxMode, String> {
+    let Some(raw) = opt_last(parsed, "experimental_use_windows_sandbox") else {
+        return Ok(WindowsSandboxMode::No);
+    };
+    match zel_options::converters::convert_tristate(&raw) {
+        Ok(zel_options::TriState::Auto) => Ok(WindowsSandboxMode::Auto),
+        Ok(zel_options::TriState::Yes) => Ok(WindowsSandboxMode::Yes),
+        Ok(zel_options::TriState::No) => Ok(WindowsSandboxMode::No),
+        Err(e) => Err(flag_err(
+            "experimental_use_windows_sandbox",
+            &raw,
+            e.to_string(),
+        )),
+    }
+}
+
 /// Resolves `--experimental_windows_sandbox_path` (a bare name is searched on the client's
 /// `PATH`, like `SandboxModule`) and applies `--experimental_use_windows_sandbox`
 /// (`SandboxModule.shouldUseWindowsSandbox`). Returns the binary to use, if the Windows sandbox
@@ -157,19 +174,11 @@ fn resolve_windows_sandbox(
     parsed: &ParsedCommandOptions,
     client_env: &BTreeMap<String, String>,
 ) -> Result<Option<PathBuf>, String> {
-    let raw = opt_last(parsed, "experimental_use_windows_sandbox").unwrap_or_default();
-    // The flag defaults to off, so an unset value never enables the sandbox.
-    let mode = if raw.is_empty() {
-        WindowsSandboxMode::No
-    } else {
-        WindowsSandboxMode::parse(&raw).map_err(|_| {
-            flag_err(
-                "experimental_use_windows_sandbox",
-                &raw,
-                "not a tri-state".to_string(),
-            )
-        })?
-    };
+    let mode = windows_sandbox_mode(parsed)?;
+    // Do not touch PATH or the helper when the sandbox is off.
+    if mode == WindowsSandboxMode::No {
+        return Ok(None);
+    }
     let name = opt_last(parsed, "experimental_windows_sandbox_path")
         .unwrap_or_else(|| "BazelSandbox.exe".to_string());
     let path = if Path::new(&name).components().count() > 1 || Path::new(&name).is_absolute() {
@@ -259,11 +268,7 @@ pub(crate) fn exec_config_with_env(
         // Flag validation only: assume the binary exists unless the sandbox is off, so that
         // `--spawn_strategy=windows-sandbox` is not rejected before the real lookup.
         None => cfg!(windows)
-            .then(|| {
-                opt_last(parsed, "experimental_use_windows_sandbox")
-                    .and_then(|v| WindowsSandboxMode::parse(&v).ok())
-                    .is_some_and(|m| m != WindowsSandboxMode::No)
-            })
+            .then(|| windows_sandbox_mode(parsed).is_ok_and(|m| m != WindowsSandboxMode::No))
             .unwrap_or(false)
             .then(PathBuf::new),
     };
@@ -370,7 +375,7 @@ pub(crate) fn exec_config_with_env(
         .iter()
         .chain(&sandbox_opts.block_paths)
     {
-        if !p.starts_with('/') {
+        if !(p.starts_with('/') || (cfg!(windows) && Path::new(p).is_absolute())) {
             return Err(format!(
                 "Invalid value for sandbox path: '{p}': path must be absolute"
             ));
