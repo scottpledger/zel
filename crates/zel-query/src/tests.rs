@@ -3429,3 +3429,22 @@ fn let_variable_names_are_validated() {
     }
     assert_eq!(ql(&ws, "let _a1 = //lib:l in $_a1"), vec!["//lib:l"]);
 }
+
+#[test]
+fn rbuildfiles_workspace_seed_covers_universe_closure() {
+    let ws = tree();
+    let o = q(&ws, "rbuildfiles(WORKSPACE)", |o, _| {
+        o.universe_scope = vec!["//app:app".into()];
+    });
+    let out = lines(&o);
+    assert!(
+        out.contains(&"//app:BUILD".to_string()),
+        "{out:?} {:?}",
+        o.stderr
+    );
+    assert!(
+        out.contains(&"//lib:BUILD".to_string()),
+        "{out:?} {:?}",
+        o.stderr
+    );
+}

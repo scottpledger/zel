@@ -3139,10 +3139,18 @@ impl QueryEnv for TargetEnv<'_> {
         } else {
             let pats = self.universe_patterns(&["//...".to_string()]);
             let roots = self.universe_roots(expr, &pats, diag)?;
-            for r in &roots {
-                if let Some(i) = self.info_of(r) {
+            // The universe is the transitive closure of its roots.
+            let mut visited: HashSet<Node> = roots.iter().cloned().collect();
+            let mut queue: Vec<Node> = roots;
+            while let Some(r) = queue.pop() {
+                if let Some(i) = self.info_of(&r) {
                     if seen.insert(i.pkg.id.clone()) {
                         pkgs.push(i.pkg.clone());
+                    }
+                }
+                for d in self.direct_deps(expr, &r, diag)? {
+                    if visited.insert(d.clone()) {
+                        queue.push(d);
                     }
                 }
             }
