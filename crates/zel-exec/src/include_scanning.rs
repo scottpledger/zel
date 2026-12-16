@@ -110,8 +110,9 @@ fn parse_include_directives_with(
     text: &str,
     lenient: bool,
 ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    // Computed `include_next` is never skipped: its search-path origin cannot be reconstructed.
     let literal = |operand: &str, next: bool| match parse_literal_include(operand, next) {
-        Err(_) if lenient => Ok(None),
+        Err(_) if lenient && !next => Ok(None),
         other => other,
     };
     let text = text.replace("\\\r\n", "").replace("\\\n", "");
@@ -151,7 +152,7 @@ fn parse_include_directives_with(
                 if let Some(include) = literal(operand, false)? {
                     includes.push(include);
                 }
-            } else if !lenient {
+            } else {
                 return Err(IncludeScanError(
                     "unsupported __has_include expression".to_string(),
                 ));
@@ -405,6 +406,7 @@ pub fn scan_transitive_includes_with(
     hints: &IncludeHints,
     extractor: &dyn IncludeExtractor,
 ) -> Result<HashSet<PathFragment>, IncludeScanError> {
+    hints.clear_listing_cache();
     let declared: HashSet<PathFragment> = inputs.iter().cloned().collect();
     let paths = compiler_search_paths(argv)?;
     let cache = PathExistenceCache::new(fs);
@@ -645,20 +647,16 @@ impl IncludeExtractor for LocalIncludeExtractor {
         let bytes = fs
             .read_file(&execroot.get_relative(path))
             .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
-        let text = decode_source(&bytes);
+        let text = decode_source(&bytes, path)?;
         parse_include_directives(&text)
     }
 }
 
-/// Sources are scanned as UTF-8; stray non-UTF-8 bytes (e.g. in comments) are replaced rather than
-/// failing the scan.
-fn decode_source(bytes: &[u8]) -> String {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        // Invalid bytes become U+FFFD: valid UTF-8 operands survive intact, and an operand with
-        // invalid bytes cannot resolve, so the scan fails closed instead of mis-resolving.
-        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
-    }
+/// Sources must be valid UTF-8: without the compiler's `-finput-charset` we cannot decode other
+/// encodings faithfully, and mis-decoding can hide or change includes, so the scan fails closed.
+fn decode_source(bytes: &[u8], path: &PathFragment) -> Result<String, IncludeScanError> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| IncludeScanError(format!("source is not UTF-8: {path}")))
 }
 
 impl LocalIncludeExtractor {
@@ -671,7 +669,7 @@ impl LocalIncludeExtractor {
         let bytes = fs
             .read_file(&execroot.get_relative(path))
             .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
-        let text = decode_source(&bytes);
+        let text = decode_source(&bytes, path)?;
         parse_include_directives_with(&text, true)
     }
 }
@@ -703,10 +701,17 @@ impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
         if should_extract_remotely(size, self.threshold) {
             // grep-includes only reports literal includes. When the file is readable locally,
             // keep the conservative check so computed includes still force the full input set.
-            if size.is_some() {
-                LocalIncludeExtractor.extract(fs, execroot, path)?;
+            let mut directives = if size.is_some() {
+                LocalIncludeExtractor.extract(fs, execroot, path)?
+            } else {
+                Vec::new()
+            };
+            for directive in self.remote.extract(fs, execroot, path)? {
+                if !directives.contains(&directive) {
+                    directives.push(directive);
+                }
             }
-            self.remote.extract(fs, execroot, path)
+            Ok(directives)
         } else {
             LocalIncludeExtractor.extract(fs, execroot, path)
         }
@@ -822,6 +827,11 @@ pub struct IncludeHints {
 impl IncludeHints {
     pub fn empty() -> Self {
         Self::default()
+    }
+
+    /// Listings are valid for a single scan; each scan starts with an empty cache.
+    fn clear_listing_cache(&self) {
+        self.listings.lock().unwrap().clear();
     }
 
     /// `Hints.getRules`.
@@ -1014,6 +1024,12 @@ impl IncludeHints {
                     }
                 };
                 for relative in files {
+                    // `glob_matches` is byte-oriented for `?`; refuse to guess for non-ASCII names.
+                    if filter.contains('?') && !relative.path_string().is_ascii() {
+                        return Err(IncludeScanError(format!(
+                            "non-ASCII hinted file with `?` glob: {relative}"
+                        )));
+                    }
                     if glob_matches(filter, relative.path_string()) {
                         found.insert(root.get_relative(&relative).path_string().to_string());
                     }
@@ -1408,7 +1424,7 @@ mod tests {
         )
         .unwrap();
         assert!(found.contains(&PathFragment::create("remote.h")));
-        assert!(!found.contains(&PathFragment::create("local.h")));
+        assert!(found.contains(&PathFragment::create("local.h")));
     }
 
     #[test]
@@ -1708,14 +1724,14 @@ mod tests {
             b"// caf\xe9\n#include \"b.h\"\n",
         )
         .unwrap();
-        let found = LocalIncludeExtractor
+        // Undecodable sources fail closed.
+        assert!(LocalIncludeExtractor
             .extract(
                 &fs,
                 &PathFragment::create("/w"),
                 &PathFragment::create("a.h"),
             )
-            .unwrap();
-        assert_eq!(found[0].path, "b.h");
+            .is_err());
         let hints = IncludeHints::parse("file third_party/lib/.* elsewhere/dir *.h\n").unwrap();
         assert!(!hints.covers(&PathFragment::create("third_party/lib/a.h")));
         let hints = IncludeHints::parse("file third_party/lib/.* third_party/dir *.h\n").unwrap();
