@@ -130,7 +130,10 @@ pub fn run_bzlmod_command_with_env(
     struct LeaseGuard<'a>(&'a Path);
     impl Drop for LeaseGuard<'_> {
         fn drop(&mut self) {
-            crate::repo_contents_cache::release_gc_lease(self.0);
+            // Under the server, the command dispatch owns the lease until the command ends.
+            if !crate::repo_contents_cache::lease_managed(self.0) {
+                crate::repo_contents_cache::release_gc_lease(self.0);
+            }
         }
     }
     let _lease_guard = LeaseGuard(output_base);

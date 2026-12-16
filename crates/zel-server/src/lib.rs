@@ -593,12 +593,14 @@ impl BlazeRuntime {
         struct GcLeaseGuard(std::path::PathBuf);
         impl Drop for GcLeaseGuard {
             fn drop(&mut self) {
+                zel_bzlmod::repo_contents_cache::set_lease_managed(&self.0, false);
                 zel_bzlmod::repo_contents_cache::release_gc_lease(&self.0);
             }
         }
         let _gc_lease_guard = GcLeaseGuard(std::path::PathBuf::from(
             self.dirs.output_base.path_string(),
         ));
+        zel_bzlmod::repo_contents_cache::set_lease_managed(&_gc_lease_guard.0, true);
         let args: Vec<String> = req
             .arg
             .iter()

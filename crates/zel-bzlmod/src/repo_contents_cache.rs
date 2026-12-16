@@ -68,6 +68,31 @@ fn gc_leases() -> &'static std::sync::Mutex<LeaseMap> {
     L.get_or_init(Default::default)
 }
 
+fn managed_scopes() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Marks whether an outer scope (the server's command dispatch) owns the lease lifetime of
+/// `output_base`; inner entry points then leave releasing to it.
+pub fn set_lease_managed(output_base: &Path, managed: bool) {
+    if let Ok(mut m) = managed_scopes().lock() {
+        if managed {
+            m.insert(output_base.to_path_buf());
+        } else {
+            m.remove(output_base);
+        }
+    }
+}
+
+/// Whether an outer scope owns the lease lifetime of `output_base`.
+pub fn lease_managed(output_base: &Path) -> bool {
+    managed_scopes()
+        .lock()
+        .is_ok_and(|m| m.contains(output_base))
+}
+
 /// Releases every cache lease of `output_base` (end of its command).
 pub fn release_gc_lease(output_base: &Path) {
     if let Ok(mut m) = gc_leases().lock() {
