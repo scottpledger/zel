@@ -1060,7 +1060,13 @@ impl ReapiClient {
                     .query_write_status_disabled
                     .load(std::sync::atomic::Ordering::Relaxed)
             {
-                match self.query_write_status(&resource, &opts) {
+                // Transient status errors get their own retry budget, so the write itself is
+                // still attempted on this retry.
+                match self
+                    .cfg
+                    .retry
+                    .run(|| self.query_write_status(&resource, &opts))
+                {
                     Ok(st) if st.complete && st.committed_size == d.size_bytes => return Ok(()),
                     Ok(st) if st.complete => {
                         return Err(GrpcStatus::new(
@@ -1081,8 +1087,12 @@ impl ReapiClient {
                         uuid = zel_util::uuid_v4();
                         resource = self.write_resource_name_ext(&uuid, d, compress);
                     }
-                    // Transient failure: keep the upload id and let the retry policy decide.
-                    Err(e) => return Err(e),
+                    // Still failing after its own retries: start over on a fresh id so this
+                    // attempt is not wasted.
+                    Err(_) => {
+                        uuid = zel_util::uuid_v4();
+                        resource = self.write_resource_name_ext(&uuid, d, compress);
+                    }
                 }
             } else if attempt > 1 {
                 uuid = zel_util::uuid_v4();
