@@ -1262,7 +1262,10 @@ use_a(name = "u2")
     // `RegisteredToolchainsFunction` as a whole); a target that needs no toolchain is unaffected.
     let mut bad = AnalysisConfig::new();
     bad.expander = Some(expander.clone());
-    bad.toolchain_patterns = vec!["//:all".to_string(), "//:no_such_toolchain".to_string()];
+    bad.toolchain_patterns = vec![
+        "//:all".to_string(),
+        "@@no_such_toolchain_repo//:all".to_string(),
+    ];
     let r = TargetResolver::new(loader, bad);
     let err = r
         .analyze(&Label::parse_canonical("//:u1").unwrap(), &cfg)
