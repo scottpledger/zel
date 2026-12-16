@@ -2,35 +2,51 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::fs::File;
-use std::io::{BufRead, BufReader, BufWriter, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use zel_proto::dynamic::Msg;
 use zel_proto::exec_log;
 
-fn read(path: &str, runner: Option<&str>) -> Result<Vec<Msg>, String> {
+fn read_each(
+    path: &str,
+    runner: Option<&str>,
+    emit: &mut dyn FnMut(Msg) -> Result<(), String>,
+) -> Result<(), String> {
     let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
     let mut input = BufReader::new(file);
     let prefix = input.fill_buf().map_err(|e| e.to_string())?;
     let maybe_json = prefix.iter().copied().find(|c| !c.is_ascii_whitespace()) == Some(b'{');
-    let mut records = if prefix.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
-        exec_log::read("compact", &mut input)?
+    let mut filtered = |record: Msg| {
+        if runner.is_none_or(|runner| record.get_str("runner") == runner) {
+            emit(record)
+        } else {
+            Ok(())
+        }
+    };
+    if prefix.starts_with(&[0x28, 0xb5, 0x2f, 0xfd]) {
+        exec_log::read_each("compact", &mut input, &mut filtered)
     } else if maybe_json {
         // A leading `{` (0x7b) can also be the length byte of a binary log, so
         // fall back to delimited binary parsing when it is not valid JSON.
-        match exec_log::read("json", &mut input) {
-            Ok(records) => records,
-            Err(json_err) => {
-                let file = File::open(path).map_err(|e| format!("{path}: {e}"))?;
-                exec_log::read("binary", &mut BufReader::new(file)).map_err(|binary_err| {
+        let mut data = Vec::new();
+        input.read_to_end(&mut data).map_err(|e| e.to_string())?;
+        match exec_log::read("json", &mut data.as_slice()) {
+            Ok(records) => records.into_iter().try_for_each(filtered),
+            Err(json_err) => exec_log::read_each("binary", &mut data.as_slice(), &mut filtered)
+                .map_err(|binary_err| {
                     format!("not valid JSON ({json_err}) or binary ({binary_err})")
-                })?
-            }
+                }),
         }
     } else {
-        exec_log::read("binary", &mut input)?
-    };
-    if let Some(runner) = runner {
-        records.retain(|record| record.get_str("runner") == runner);
+        exec_log::read_each("binary", &mut input, &mut filtered)
     }
+}
+
+fn read(path: &str, runner: Option<&str>) -> Result<Vec<Msg>, String> {
+    let mut records = Vec::new();
+    read_each(path, runner, &mut |record| {
+        records.push(record);
+        Ok(())
+    })?;
     Ok(records)
 }
 
@@ -83,6 +99,19 @@ fn run() -> Result<(), String> {
         return Err(
             "two logs require two output paths; too many output paths are not allowed".into(),
         );
+    }
+    if logs.len() == 1 {
+        // Single log: stream records straight to the output.
+        let mut writer: Box<dyn Write> = match outputs.first() {
+            Some(path) => Box::new(BufWriter::new(
+                File::create(path).map_err(|e| format!("{path}: {e}"))?,
+            )),
+            None => Box::new(BufWriter::new(std::io::stdout().lock())),
+        };
+        read_each(&logs[0], runner.as_deref(), &mut |record| {
+            exec_log::write_text(&mut writer, std::slice::from_ref(&record))
+        })?;
+        return writer.flush().map_err(|e| e.to_string());
     }
     let first = read(&logs[0], runner.as_deref())?;
     output(outputs.first().map(String::as_str), &first)?;

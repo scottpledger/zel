@@ -376,7 +376,8 @@ fn compact_runfiles_reconstructs_collisions_empty_files_and_sibling_paths() {
     assert!(files.contains_key("bazel-out/k8-fastbuild/bin/app.runfiles/root.txt"));
     assert!(files.contains_key("bazel-out/k8-fastbuild/bin/app.runfiles/_repo_mapping"));
     assert!(files.contains_key("bazel-out/k8-fastbuild/bin/empty.runfiles/_main/empty.txt"));
-    assert!(!files.contains_key("bazel-out/k8-fastbuild/bin/empty.runfiles/_main/.runfile"));
+    // Bazel still emits `<workspace>/.runfile` for an empty-files-only tree.
+    assert!(files.contains_key("bazel-out/k8-fastbuild/bin/empty.runfiles/_main/.runfile"));
 }
 
 #[test]

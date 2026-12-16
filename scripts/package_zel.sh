@@ -129,7 +129,9 @@ if [[ -n "${TARGET_TRIPLE}" ]]; then
 fi
 
 TARGET_ROOT="${CARGO_TARGET_DIR:-${WORKSPACE_ROOT}/target}"
-if [[ "${TARGET_ROOT}" != /* ]]; then
+if [[ "${TARGET_ROOT}" =~ ^[A-Za-z]:[\\/] ]]; then
+  TARGET_ROOT="${TARGET_ROOT//\\//}" # Windows absolute path (D:/x or D:\x)
+elif [[ "${TARGET_ROOT}" != /* ]]; then
   TARGET_ROOT="${WORKSPACE_ROOT}/${TARGET_ROOT}"
 fi
 

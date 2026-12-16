@@ -56,16 +56,24 @@ fn run() -> Result<(), String> {
         return Err("compact output is not supported".into());
     }
     let file = File::open(input_path).map_err(|e| format!("{input_path}: {e}"))?;
-    let mut records = exec_log::read(input_format, &mut BufReader::new(file))?;
-    if sort {
-        exec_log::stable_sort(&mut records)?;
-    }
+    let mut input = BufReader::new(file);
     let file = File::create(output_path).map_err(|e| format!("{output_path}: {e}"))?;
     let mut writer = BufWriter::new(file);
-    match output_format {
-        "binary" => exec_log::write_binary(&mut writer, &records)?,
-        "json" => exec_log::write_json(&mut writer, &records)?,
-        _ => unreachable!(),
+    let write =
+        |writer: &mut BufWriter<File>, records: &[zel_proto::dynamic::Msg]| match output_format {
+            "binary" => exec_log::write_binary(writer, records),
+            "json" => exec_log::write_json(writer, records),
+            _ => unreachable!(),
+        };
+    if sort {
+        // Sorting needs the whole log; everything else is streamed record by record.
+        let mut records = exec_log::read(input_format, &mut input)?;
+        exec_log::stable_sort(&mut records)?;
+        write(&mut writer, &records)?;
+    } else {
+        exec_log::read_each(input_format, &mut input, &mut |record| {
+            write(&mut writer, std::slice::from_ref(&record))
+        })?;
     }
     writer.flush().map_err(|e| e.to_string())
 }

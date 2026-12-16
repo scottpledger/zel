@@ -235,7 +235,6 @@ impl Reconstructor {
                 .strip_prefix("../")
                 .map(str::to_owned)
                 .unwrap_or_else(|| format!("{}/{path}", self.workspace));
-            has_workspace |= relative.starts_with(&format!("{}/", self.workspace));
             let mut file = Msg::new("tools.protos.File");
             file.set_str("path", format!("{}/{relative}", tree.get_str("path")));
             files.insert(file);
@@ -360,10 +359,22 @@ impl OrderedFiles {
 }
 
 pub(crate) fn read<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
+    let mut spawns = Vec::new();
+    read_each(input, &mut |spawn| {
+        spawns.push(spawn);
+        Ok(())
+    })?;
+    Ok(spawns)
+}
+
+/// Reconstructs spawns one at a time, handing each to `emit` as soon as it is built.
+pub(crate) fn read_each<R: Read>(
+    input: &mut R,
+    emit: &mut dyn FnMut(Msg) -> Result<(), String>,
+) -> Result<(), String> {
     let mut decoder = ruzstd::decoding::StreamingDecoder::new(input)
         .map_err(|e| format!("invalid zstd frame: {e}"))?;
     let mut reconstructor = Reconstructor::default();
-    let mut spawns = Vec::new();
     let mut first = true;
     while let Some(bytes) = crate::delimited::read(&mut decoder).map_err(|e| e.to_string())? {
         let entry = Msg::decode("tools.protos.ExecLogEntry", &bytes).map_err(|e| e.to_string())?;
@@ -455,13 +466,13 @@ pub(crate) fn read<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
                 let input = reconstructor.runfiles(payload)?;
                 reconstructor.add(id, Entry::Input(input))?;
             }
-            "spawn" => spawns.push(reconstructor.spawn(payload)?),
+            "spawn" => emit(reconstructor.spawn(payload)?)?,
             "symlink_action" => {}
             _ => return Err(format!("unknown compact entry type {kind}")),
         }
         first = false;
     }
-    Ok(spawns)
+    Ok(())
 }
 
 #[cfg(test)]

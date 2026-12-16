@@ -17,6 +17,34 @@ pub fn read_compact<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
     crate::exec_log_compact::read(input)
 }
 
+/// Streams records to `emit` without retaining the whole log (binary and compact
+/// logs are decoded incrementally; JSON logs are parsed, then handed over one by one).
+pub fn read_each<R: Read>(
+    format: &str,
+    input: &mut R,
+    emit: &mut dyn FnMut(Msg) -> Result<(), String>,
+) -> Result<(), String> {
+    match format {
+        "binary" => {
+            while let Some(bytes) = crate::delimited::read(input).map_err(|e| e.to_string())? {
+                emit(
+                    Msg::decode("tools.protos.SpawnExec", &bytes)
+                        .map_err(|e| format!("invalid SpawnExec: {e}"))?,
+                )?;
+            }
+            Ok(())
+        }
+        "compact" => crate::exec_log_compact::read_each(input, emit),
+        "json" => {
+            for record in read_json(input)? {
+                emit(record)?;
+            }
+            Ok(())
+        }
+        _ => Err(format!("unknown execution log format: {format}")),
+    }
+}
+
 pub fn read<R: Read>(format: &str, input: &mut R) -> Result<Vec<Msg>, String> {
     match format {
         "binary" => read_binary(input),
