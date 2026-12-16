@@ -317,6 +317,12 @@ pub trait QueryEnv {
     fn is_test_rule(&mut self, n: &Node) -> bool;
     fn is_test_suite(&mut self, n: &Node) -> bool;
     fn is_executable_non_test_rule(&mut self, n: &Node) -> bool;
+    /// Direct dependencies of `n` that live in `n`'s own package, without aspect-default edges
+    /// and without loading any other package (`same_pkg_direct_rdeps`). `None` means the
+    /// environment cannot answer and the generic dependency edges are used instead.
+    fn same_pkg_direct_deps(&mut self, _n: &Node) -> Option<Vec<Node>> {
+        None
+    }
     fn package_name(&mut self, n: &Node) -> String;
     /// `attr()` filter strings (`TargetUtils.getAttrAsString`).
     fn attr_strings(&mut self, n: &Node, attr: &str) -> Vec<String>;
@@ -1267,19 +1273,22 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             "deps" => {
                 let input = self.eval(Self::expr_arg(args, 0))?;
                 let depth = Self::int_arg(args, 1);
-                let depth = match depth {
-                    Some(d) if d < 0 => Some(0usize),
-                    Some(d) => Some(d as usize),
-                    None => None,
-                };
-                // `deps(x, d)` with a negative depth behaves like depth 0 would in the BFS.
+                // Bazel: a negative depth bound yields an empty result.
+                if depth.is_some_and(|d| d < 0) {
+                    return Ok(NodeSet::new());
+                }
+                let depth = depth.map(|d| d as usize);
                 let roots = input.to_vec();
                 self.closure(expr, &roots, depth)
             }
             "rdeps" => {
                 let universe = self.eval(Self::expr_arg(args, 0))?;
                 let targets = self.eval(Self::expr_arg(args, 1))?;
-                let depth = Self::int_arg(args, 2).map(|d| d.max(0) as usize);
+                let depth = Self::int_arg(args, 2);
+                if depth.is_some_and(|d| d < 0) {
+                    return Ok(NodeSet::new());
+                }
+                let depth = depth.map(|d| d as usize);
                 let ur = universe.to_vec();
                 let (closure, emit_out_of_universe) = if self.env.is_sky_query() {
                     let c = self.unfiltered_closure_impl(expr, &ur)?;
@@ -1304,7 +1313,11 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             }
             "allrdeps" => {
                 let targets = self.eval(Self::expr_arg(args, 0))?;
-                let depth = Self::int_arg(args, 1).map(|d| d.max(0) as usize);
+                let depth = Self::int_arg(args, 1);
+                if depth.is_some_and(|d| d < 0) {
+                    return Ok(NodeSet::new());
+                }
+                let depth = depth.map(|d| d as usize);
                 let (mut nodes, edges) = self.universe(expr)?;
                 for t in targets.iter() {
                     nodes.insert(t.clone());
@@ -1359,10 +1372,11 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
             }
             "some" => {
                 let input = self.eval(Self::expr_arg(args, 0))?;
-                let max = Self::int_arg(args, 1).unwrap_or(1).max(0) as usize;
-                if input.is_empty() {
+                let max = Self::int_arg(args, 1).unwrap_or(1);
+                if input.is_empty() || max <= 0 {
                     return Err(QueryError::for_expr(expr, "argument set is empty"));
                 }
+                let max = max as usize;
                 Ok(input.iter().take(max).cloned().collect())
             }
             "kind" | "filter" | "attr" => self.eval_regex_filter(expr, spec.name, args),
@@ -1404,8 +1418,11 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 for t in input.iter() {
                     let sibs = self.env.siblings(t, &mut self.diag)?;
                     for s in sibs {
-                        let deps = self.deps_of(expr, &s)?;
-                        if deps.contains(t) {
+                        let contains = match self.env.same_pkg_direct_deps(&s) {
+                            Some(d) => d.contains(t),
+                            None => self.deps_of(expr, &s)?.contains(t),
+                        };
+                        if contains {
                             out.insert(s);
                         }
                     }
