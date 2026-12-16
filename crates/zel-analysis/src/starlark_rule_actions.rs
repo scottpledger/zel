@@ -1474,7 +1474,7 @@ fn run_action(
                 // `StarlarkActionFactory.runShell`: the sequence is the whole command line
                 // (`SpawnAction.Builder.setShellCommand(List<String>)`).
                 let items = match cmd {
-                    Value::List(l) => l.lock().unwrap().elements.iter().cloned().collect::<Vec<_>>(),
+                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
                     Value::Tuple(t) => t.clone(),
                     _ => unreachable!(),
                 };
@@ -1485,7 +1485,7 @@ fn run_action(
                         other => {
                             return err(format!(
                                 "at index {i} of command, got element of type {}, want string",
-                                type_name(&other)
+                                type_name(other)
                             ))
                         }
                     }
