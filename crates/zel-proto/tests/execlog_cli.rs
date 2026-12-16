@@ -440,3 +440,37 @@ fn converter_can_rewrite_its_input_in_place_and_keeps_output_on_failure() {
     assert_eq!(std::fs::read(&log).unwrap(), BAZEL_LOG);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(unix)]
+#[test]
+fn converter_output_preserves_symlink_and_mode() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".execlog-symlink-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let input = dir.join("in.log");
+    let target = dir.join("target.json");
+    let link = dir.join("link.json");
+    std::fs::write(&input, BAZEL_LOG).unwrap();
+    std::fs::write(&target, "stale").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o600)).unwrap();
+    symlink(&target, &link).unwrap();
+    let result = Command::new(env!("CARGO_BIN_EXE_zel-execlog-converter"))
+        .args([
+            format!("--input=binary:{}", input.display()),
+            format!("--output=json:{}", link.display()),
+        ])
+        .output()
+        .unwrap();
+    assert!(result.status.success());
+    assert!(std::fs::symlink_metadata(&link)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_ne!(std::fs::read_to_string(&target).unwrap(), "stale");
+    assert_eq!(
+        std::fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -45,9 +45,11 @@ pub fn read_each<R: Read>(
     }
 }
 
-/// Writes to a sibling temp file and renames it over `path` only on success, so
-/// the output is never truncated while the input (which may alias it) is read,
-/// and a failed conversion leaves any existing output untouched.
+/// Writes to a sibling temp file and copies it over `path` only on success, so the
+/// output is never truncated while the input (which may alias it) is read, and a
+/// failed conversion leaves any existing output untouched. The final copy writes
+/// through the destination (not a rename), preserving symlinks, permissions and
+/// ownership, and avoids replacing a file that may still be open on Windows.
 pub fn write_atomic(
     path: &str,
     body: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
@@ -59,11 +61,14 @@ pub fn write_atomic(
         body(&mut writer)?;
         writer.flush().map_err(|e| e.to_string())?;
         drop(writer);
-        std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+        // Not `fs::copy`, which would overwrite the destination's permissions.
+        let mut src = std::fs::File::open(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+        let mut dst = std::fs::File::create(path).map_err(|e| format!("{path}: {e}"))?;
+        std::io::copy(&mut src, &mut dst)
+            .map(|_| ())
+            .map_err(|e| format!("{path}: {e}"))
     })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
+    let _ = std::fs::remove_file(&tmp);
     result
 }
 
