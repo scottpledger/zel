@@ -1205,7 +1205,7 @@ fn windows_network_bytes() -> Option<(u64, u64)> {
     Some(guard.get_or_insert_with(IfTotals::default).add(&rows))
 }
 
-/// Per-interface 64-bit running totals built from wrapping 32-bit `MIB_IFROW` octet counters.
+/// Per-interface 64-bit running totals built from the 32-bit `MIB_IFROW` octet counters.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Default)]
 struct IfTotals {
@@ -1216,15 +1216,22 @@ struct IfTotals {
 
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 impl IfTotals {
-    /// Adds the wrap-aware delta of every interface since the previous call and returns the
-    /// cumulative `(rx, tx)`. A newly seen interface contributes only from its next sample on.
+    /// Adds each interface's growth since the previous call and returns the cumulative
+    /// `(rx, tx)`. Deltas are per interface so one adapter's counter never masks another's. A
+    /// counter that went backwards is a reset (adapter restarted) and rebaselines without
+    /// adding traffic: a genuine 32-bit wrap within one sampling interval would need over
+    /// 100 Gbps. Interfaces missing from the table are forgotten, so a reused interface index
+    /// is never differenced against another adapter's old counters.
     fn add(&mut self, rows: &[(u32, u32, u32)]) -> (u64, u64) {
+        let mut seen = std::collections::HashMap::with_capacity(rows.len());
         for &(index, rx, tx) in rows {
-            if let Some((last_rx, last_tx)) = self.last.insert(index, (rx, tx)) {
-                self.rx += rx.wrapping_sub(last_rx) as u64;
-                self.tx += tx.wrapping_sub(last_tx) as u64;
+            if let Some(&(last_rx, last_tx)) = self.last.get(&index) {
+                self.rx += rx.saturating_sub(last_rx) as u64;
+                self.tx += tx.saturating_sub(last_tx) as u64;
             }
+            seen.insert(index, (rx, tx));
         }
+        self.last = seen;
         (self.rx, self.tx)
     }
 }
@@ -1460,11 +1467,14 @@ mod proc_parser_tests {
     }
 
     #[test]
-    fn if_totals_handle_32_bit_wrap_per_interface() {
+    fn if_totals_are_per_interface_and_ignore_resets_and_reused_indexes() {
         let mut t = IfTotals::default();
-        assert_eq!(t.add(&[(1, u32::MAX - 9, 0), (2, 50, 50)]), (0, 0));
-        // Interface 1 wraps past 2^32 while interface 2 advances normally.
-        assert_eq!(t.add(&[(1, 10, 5), (2, 60, 70)]), (20 + 10, 5 + 20));
+        assert_eq!(t.add(&[(1, 100, 0), (2, 50, 50)]), (0, 0));
+        // Interface 1 reset (counter went backwards); interface 2 advanced normally.
+        assert_eq!(t.add(&[(1, 10, 5), (2, 60, 70)]), (10, 25));
+        // Interface 2 disappears and index 2 comes back as a different adapter.
+        assert_eq!(t.add(&[(1, 20, 5)]), (20, 25));
+        assert_eq!(t.add(&[(1, 20, 5), (2, 9_000, 9_000)]), (20, 25));
     }
 
     #[test]
