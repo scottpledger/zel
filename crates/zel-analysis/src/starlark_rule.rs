@@ -432,6 +432,18 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// `ctx.super()` bookkeeping (`StarlarkRuleContext.ruleClassUnderEvaluation` / `superCalled`).
+    super_state: Mutex<SuperState>,
+}
+
+/// Position in a rule's `parent` chain while its implementation functions run.
+#[derive(Default)]
+struct SuperState {
+    /// Number of `ctx.super()` calls currently on the stack: 0 while the rule's own
+    /// implementation runs, `n` while the `n`-th ancestor's implementation runs.
+    depth: usize,
+    /// Whether the implementation running at `depth` has called `ctx.super()`.
+    called: bool,
 }
 
 impl CtxState {
@@ -1033,6 +1045,7 @@ def _bad_kwargs_impl(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: func,
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),
@@ -1214,6 +1227,7 @@ def _cross_sib(ctx):
                     build_setting_is_flag: false,
                     starlark: Some(Arc::new(StarlarkRuleSpec {
                         implementation: func,
+                        parent_implementations: Vec::new(),
                         kwargs: BTreeMap::new(),
                         defined_in: "@@ext//:defs.bzl".into(),
                         definition_digest: String::new(),
@@ -1411,6 +1425,7 @@ def _rule_impl(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: rule_impl.clone(),
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),

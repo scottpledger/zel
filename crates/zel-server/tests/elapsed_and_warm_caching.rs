@@ -179,6 +179,19 @@ impl Ws {
         }
     }
 
+    /// Simulates a daemon restart: a fresh runtime over the same workspace and output base.
+    fn restart(&mut self) {
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+        let p = |s: &str| PathFragment::create(self.root.join(s).to_str().unwrap());
+        let dirs = BlazeDirectories {
+            workspace_dir: PathFragment::create(self.ws.to_str().unwrap()),
+            output_base: p("ob"),
+            install_base: p("ib"),
+            output_user_root: p("ur"),
+        };
+        self.rt = BlazeRuntime::new(dirs, fs, 1);
+    }
+
     fn write(&self, rel: &str, content: &str) {
         let p = self.ws.join(rel);
         if let Some(parent) = p.parent() {
@@ -640,6 +653,118 @@ use_repo(ext, "local_data")
         line_count(&fetch_log),
         5,
         "build after clean must re-fetch local = True repo"
+    );
+}
+
+#[test]
+fn first_warm_build_after_lockfile_writing_cold_build_reuses_cached_extensions() {
+    let w = Ws::new("warm-after-lockfile-write");
+    let fetch_log = w.root.join("fetch_count.log");
+    let ext_log = w.root.join("ext_count.log");
+
+    w.write("watched.txt", "v1");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "local_data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    val = rctx.read(Label("//:watched.txt")).strip()
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", "PREFIX:" + val + "\n")
+
+_local_repo = repository_rule(
+    implementation = _repo_impl,
+    local = True,
+)
+
+def _ext_impl(mctx):
+    {append_ext}
+    _local_repo(name = "local_data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "fetch"),
+            append_ext = starlark_append_line_exec("mctx", &ext_log, "ext"),
+        ),
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _emit_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    inp = ctx.file.src
+    ctx.actions.expand_template(
+        template = inp,
+        output = out,
+        substitutions = {"PREFIX:": ctx.attr.tag + ":"},
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+emit = rule(
+    implementation = _emit_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True),
+        "tag": attr.string(),
+    },
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load("//:defs.bzl", "emit")
+exports_files(["watched.txt"])
+emit(name = "app", src = "@local_data//:val.txt", tag = "t1")
+"#,
+    );
+
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. Cold build under the default `--lockfile_mode=update` writes MODULE.bazel.lock.
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        w.ws.join("MODULE.bazel.lock").exists(),
+        "cold build must write MODULE.bazel.lock: {err}"
+    );
+    assert_eq!(line_count(&ext_log), 1, "extension should run once cold");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+
+    // 2. The first warm build must not re-evaluate the extension or drop the analysis cache
+    //    because of the lockfile the previous command wrote itself.
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !w.rt.repo_resolver.was_invalidated_this_command(),
+        "first warm build must reuse the cached Bzlmod session"
+    );
+    assert_eq!(
+        line_count(&ext_log),
+        1,
+        "first warm build must not re-evaluate module extensions"
+    );
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "no re-fetch on the first warm build"
+    );
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "first warm build must reuse the TargetResolver analysis cache"
     );
 }
 
@@ -1477,4 +1602,252 @@ consumer(name = "app")
         "//:process_wrapper_like",
     ]);
     assert_eq!(code3, 0, "direct root build failed:\n{err3}");
+}
+
+#[test]
+fn first_build_after_daemon_restart_reuses_extension_results_from_lockfile() {
+    let mut w = Ws::new("restart-after-lockfile-write");
+    let ext_log = w.root.join("ext_count.log");
+    w.write("watched.txt", "v1");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "local_data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    val = rctx.read(Label("//:watched.txt")).strip()
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", "PREFIX:" + val + "\n")
+
+_local_repo = repository_rule(implementation = _repo_impl, local = True)
+
+def _ext_impl(mctx):
+    {append_ext}
+    _local_repo(name = "local_data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_ext = starlark_append_line_exec("mctx", &ext_log, "ext"),
+        ),
+    );
+    w.write("BUILD", "exports_files([\"x\"])\n");
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let (code, _, err) = w.run(&["build", "@local_data//:val.txt"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.ws.join("MODULE.bazel.lock").exists());
+    assert_eq!(line_count(&ext_log), 1);
+    w.restart();
+    let (code, _, err) = w.run(&["build", "@local_data//:val.txt"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&ext_log),
+        1,
+        "a restarted daemon must take the extension result from MODULE.bazel.lock"
+    );
+}
+
+#[test]
+fn fetch_target_patterns_fetch_toolchain_only_repositories() {
+    let w = Ws::new("fetch-toolchain-repo");
+    let fetch_log = w.root.join("tc_fetch.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "tc_repo")
+register_toolchains("@tc_repo//:tc")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    rctx.file("BUILD.bazel", """
+toolchain(
+    name = "tc",
+    toolchain_type = "@@//:tt",
+    toolchain = "@@//:impl",
+)
+""")
+
+_tc_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _tc_repo(name = "tc_repo")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "tc_repo"),
+        ),
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl_impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl_impl)
+
+def _use_impl(ctx):
+    _ = ctx.toolchains["//:tt"]
+    return []
+use_tc = rule(implementation = _use_impl, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use_tc")
+package(default_visibility = ["//visibility:public"])
+toolchain_type(name = "tt")
+tc_impl(name = "impl")
+use_tc(name = "app")
+"#,
+    );
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    // `//:app` does not mention `@tc_repo` anywhere; only toolchain resolution reaches it.
+    let (code, _, err) = w.run(&["fetch", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "fetch //:app must fetch the repository that only provides the resolved toolchain: {err}"
+    );
+    assert!(
+        err.contains("All external dependencies for the requested targets fetched successfully."),
+        "{err}"
+    );
+}
+
+fn bep_cache_hits_and_misses(bep: &Path) -> (i64, i64) {
+    let text = std::fs::read_to_string(bep).unwrap();
+    let field = |name: &str| -> i64 {
+        let needle = format!("\"{name}\":\"");
+        text.find(&needle)
+            .map(|i| {
+                let rest = &text[i + needle.len()..];
+                rest[..rest.find('"').unwrap()].parse().unwrap()
+            })
+            .unwrap_or(0)
+    };
+    (field("cacheHits"), field("cacheMisses"))
+}
+
+/// `--experimental_remote_analysis_cache_mode=upload` in one workspace and `download` in
+/// another workspace (different path, fresh server) restores analysis from the store; editing a
+/// file the analysis depended on makes the affected nodes miss.
+#[test]
+fn remote_analysis_cache_upload_then_download_restores_and_invalidates() {
+    let cache = std::env::temp_dir().join(format!("zel-skycache-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&cache);
+    let setup = |name: &str| {
+        let w = Ws::new(name);
+        w.write(
+            "a/BUILD",
+            "filegroup(name = 'a', srcs = ['x.txt'], visibility = ['//visibility:public'])\n",
+        );
+        w.write("a/x.txt", "hello\n");
+        w.write("b/BUILD", "filegroup(name = 'b', srcs = ['//a:a'])\n");
+        w
+    };
+    let cache_flag = format!("--experimental_remote_analysis_cache={}", cache.display());
+
+    let up = setup("skycache-upload");
+    let (code, _, err) = up.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=upload",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        err.contains("Remote analysis cache: uploaded 5") || err.contains("uploaded 7"),
+        "{err}"
+    );
+
+    let down = setup("skycache-download");
+    let bep = down.ws.join("bep1.json");
+    let bep_flag = format!("--build_event_json_file={}", bep.display());
+    let (code, _, err) = down.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=download",
+        &bep_flag,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let (hits, _) = bep_cache_hits_and_misses(&bep);
+    assert!(
+        hits >= 1,
+        "expected analysis cache hits in BEP: {err}\n{}",
+        std::fs::read_to_string(&bep)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains("emoteAnalysis"))
+            .collect::<String>()
+    );
+
+    // A different input invalidates the entries that depend on it.
+    let changed = setup("skycache-changed");
+    changed.write(
+        "a/BUILD",
+        "filegroup(name = 'a', srcs = ['x.txt', 'y.txt'], visibility = ['//visibility:public'])\n",
+    );
+    changed.write("a/y.txt", "y\n");
+    let bep2 = changed.ws.join("bep2.json");
+    let bep2_flag = format!("--build_event_json_file={}", bep2.display());
+    let (code, _, err) = changed.run(&[
+        "build",
+        "--nobuild",
+        "//b:b",
+        &cache_flag,
+        "--experimental_remote_analysis_cache_mode=download",
+        &bep2_flag,
+    ]);
+    assert_eq!(code, 0, "{err}");
+    let (_, misses) = bep_cache_hits_and_misses(&bep2);
+    assert!(misses >= 1, "edited package must miss: {err}");
+    let _ = std::fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn fetch_with_nofetch_or_empty_pattern_file_keeps_classic_behavior() {
+    let w = Ws::new("fetch-nofetch-empty-patterns");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write("BUILD", "exports_files([\"x\"])\n");
+    w.write("patterns.txt", "# only a comment\n\n");
+    let (code, _, err) = w.run(&["fetch", "--nofetch", "//:x"]);
+    assert_ne!(code, 0, "{err}");
+    assert!(
+        err.contains("You cannot run fetch with --nofetch"),
+        "target fetch must still reject --nofetch: {err}"
+    );
+    let pf = format!(
+        "--target_pattern_file={}",
+        w.root.join("patterns.txt").display()
+    );
+    let (code, _, err) = w.run(&["fetch", &pf]);
+    assert!(
+        !err.contains("requested targets fetched successfully"),
+        "an empty pattern file must not take the target-fetch path: {err} (code {code})"
+    );
 }

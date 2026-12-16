@@ -347,6 +347,72 @@ fn ctx_method(
     kw: &BTreeMap<String, Value>,
 ) -> HostResult {
     match method {
+        // `StarlarkRuleContext.callParent`: runs the parent rule's implementation function with
+        // this context and returns the providers it produced.
+        "super" => {
+            st.check_mutable("super")?;
+            check_kwargs("super", pos, kw, &[])?;
+            if st.rule_struct.is_some() {
+                return err("Can't use 'super' call in an aspect.");
+            }
+            let parents: Vec<Value> = st
+                .rule
+                .extra
+                .rule_class
+                .as_ref()
+                .and_then(|rc| rc.starlark.as_ref())
+                .map(|spec| spec.parent_implementations.clone())
+                .unwrap_or_default();
+            let depth = {
+                let ss = st.super_state.lock().unwrap();
+                if ss.depth >= parents.len() {
+                    return err("Can't use 'super' call, the rule has no parent.");
+                }
+                if ss.called {
+                    return err("'super' called the second time.");
+                }
+                ss.depth
+            };
+            {
+                let mut ss = st.super_state.lock().unwrap();
+                ss.depth = depth + 1;
+                ss.called = false;
+            }
+            let result = _ctx.call_value(
+                parents[depth].clone(),
+                vec![Value::Host("ctx".into(), "0".into())],
+                BTreeMap::new(),
+            );
+            let parent_called = {
+                let mut ss = st.super_state.lock().unwrap();
+                let called = ss.called;
+                ss.depth = depth;
+                ss.called = false;
+                called
+            };
+            // The parent itself has a parent that it must call (`ruleError` in Bazel).
+            if depth + 1 < parents.len() && !parent_called {
+                st.rule_errors
+                    .lock()
+                    .unwrap()
+                    .push("'super' was not called.".to_string());
+            }
+            let raw = result?;
+            let providers = match raw {
+                Value::Struct(_) => {
+                    return err(
+                        "Parent rule returned struct providers. Rules returning struct providers can't be extended.",
+                    )
+                }
+                Value::None => Value::List(Arc::new(Mutex::new(StarlarkList::new(Vec::new())))),
+                v @ Value::ProviderInstance { .. } => {
+                    Value::List(Arc::new(Mutex::new(StarlarkList::new(vec![v]))))
+                }
+                other => other,
+            };
+            st.super_state.lock().unwrap().called = true;
+            Ok(providers)
+        }
         // `StarlarkRuleContext.tokenize`: ShellUtils.tokenize.
         "tokenize" => {
             st.check_mutable("tokenize")?;
@@ -2285,6 +2351,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::None,
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        super_state: Default::default(),
     })
 }
 

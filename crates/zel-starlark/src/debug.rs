@@ -325,11 +325,13 @@ impl Shared {
                         value_id: int_field(&body, 2),
                     },
                 };
-                let is_continue = matches!(command, Command::Continue(_));
+                // The response must precede the thread's `ThreadContinuedEvent`, which it emits
+                // as soon as it receives the command, so reply before handing the command over.
+                if matches!(command, Command::Continue(_)) {
+                    self.send(seq, EV_CONTINUE, &[]);
+                }
                 if thread.tx.lock().unwrap().send(command).is_err() {
                     self.send_error(seq, "thread has ended");
-                } else if is_continue {
-                    self.send(seq, EV_CONTINUE, &[]);
                 }
             }
             105 => {

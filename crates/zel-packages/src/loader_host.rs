@@ -775,6 +775,7 @@ impl PackageLoader {
                     rc.outputs_fn = r.outputs_fn.clone();
                     rc.starlark = Some(Arc::new(crate::rule_class::StarlarkRuleSpec {
                         implementation: r.implementation.clone(),
+                        parent_implementations: r.parent_implementations.clone(),
                         kwargs: r.kwargs.clone(),
                         defined_in: format!("{}//BUILD", owner.canonical_form()),
                         definition_digest: String::new(),
@@ -3826,6 +3827,7 @@ impl PackageLoader {
         let mut outputs: Vec<(String, String)> = Vec::new();
         let mut outputs_fn: Option<Value> = None;
         let mut parent_kwargs: BTreeMap<String, Value> = BTreeMap::new();
+        let mut parent_implementations: Vec<Value> = Vec::new();
         if let Some(p) = kw.get("parent") {
             if !matches!(p, Value::None) {
                 let Value::Host(kind, pid) = p else {
@@ -3864,6 +3866,8 @@ impl PackageLoader {
                 outputs.extend(pr.outputs.clone());
                 outputs_fn = pr.outputs_fn.clone();
                 parent_kwargs = pr.kwargs.clone();
+                parent_implementations.push(pr.implementation.clone());
+                parent_implementations.extend(pr.parent_implementations.iter().cloned());
             }
         }
         if let Some(init) = kw.get("initializer") {
@@ -4169,6 +4173,7 @@ impl PackageLoader {
             initializers,
             class: None,
             implementation,
+            parent_implementations,
             kwargs: rest_kwargs,
             definition_stack,
         });

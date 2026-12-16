@@ -1471,9 +1471,9 @@ impl SandboxHelpers {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(e),
             };
-            delete_tree(&target)?;
+            io_context(delete_tree(&target), "deleting stale output", &target)?;
             if let Some(p) = target.parent() {
-                std::fs::create_dir_all(p)?;
+                io_context(std::fs::create_dir_all(p), "creating output directory", p)?;
             }
             if std::fs::rename(&source, &target).is_err() {
                 if md.file_type().is_symlink() {
@@ -1485,9 +1485,17 @@ impl SandboxHelpers {
                     #[cfg(not(unix))]
                     std::fs::copy(&source, &target)?;
                 } else if md.is_file() {
-                    copy_file_with_chmod_retry(&source, &target)?;
+                    io_context(
+                        copy_file_with_chmod_retry(&source, &target),
+                        "moving sandbox output (copy fallback) from",
+                        &source,
+                    )?;
                 } else if md.is_dir() {
-                    copy_dir_with_chmod_retry(&source, &target)?;
+                    io_context(
+                        copy_dir_with_chmod_retry(&source, &target),
+                        "moving sandbox output directory (copy fallback) from",
+                        &source,
+                    )?;
                 } else {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -1502,6 +1510,12 @@ impl SandboxHelpers {
         }
         Ok(())
     }
+}
+
+/// Adds the failing operation and path to an I/O error, keeping its kind. Bare OS errors such as
+/// "No such file or directory (os error 2)" otherwise give no hint which sandbox step failed.
+fn io_context<T>(r: io::Result<T>, op: &str, path: &Path) -> io::Result<T> {
+    r.map_err(|e| io::Error::new(e.kind(), format!("{op} {}: {e}", path.display())))
 }
 
 fn copy_file_with_chmod_retry(source: &Path, target: &Path) -> io::Result<()> {
@@ -1734,8 +1748,12 @@ fn materialize_hardlinked_input(
     dest: &Path,
     force_copy_for_debug: bool,
 ) -> io::Result<()> {
-    let resolved = std::fs::canonicalize(src)?;
-    let md = std::fs::metadata(&resolved)?;
+    let resolved = io_context(std::fs::canonicalize(src), "resolving sandbox input", src)?;
+    let md = io_context(
+        std::fs::metadata(&resolved),
+        "reading sandbox input",
+        &resolved,
+    )?;
     if md.is_dir() {
         std::fs::create_dir_all(dest)?;
         for entry in std::fs::read_dir(&resolved)? {
@@ -1747,7 +1765,11 @@ fn materialize_hardlinked_input(
         Ok(())
     } else if md.is_file() {
         if force_copy_for_debug || std::fs::hard_link(&resolved, dest).is_err() {
-            std::fs::copy(&resolved, dest)?;
+            io_context(
+                std::fs::copy(&resolved, dest),
+                "copying sandbox input",
+                &resolved,
+            )?;
         }
         Ok(())
     } else {
@@ -2018,7 +2040,11 @@ impl SandboxRunner {
                             materialize_hardlinked_input(src, &dest, self.options.debug)?;
                         } else {
                             #[cfg(unix)]
-                            std::os::unix::fs::symlink(src, &dest)?;
+                            io_context(
+                                std::os::unix::fs::symlink(src, &dest),
+                                "linking sandbox input",
+                                &dest,
+                            )?;
                             #[cfg(windows)]
                             {
                                 let linked = if src.is_dir() {

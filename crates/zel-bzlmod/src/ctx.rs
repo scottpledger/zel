@@ -1218,7 +1218,15 @@ pub fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::ParentDir => {
-                out.pop();
+                // Only a normal component can be cancelled; a leading `..` on a relative path is
+                // kept, and `..` at a root stays at the root (`StarlarkPath`/`PathFragment`).
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                }
             }
             Component::CurDir => {}
             o => out.push(o.as_os_str()),
@@ -1704,6 +1712,28 @@ fn dispatch_object_inner(
             "'pending_download' object has no member '{member}'"
         ));
     }
+    if kind == "wasm_module" {
+        let entry = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_module(i));
+        return match (member, entry) {
+            ("path", Some(e)) => Ok(e.path),
+            (_, None) => err("invalid wasm_module"),
+            (other, _) => err(format!(
+                "'wasm_module' value has no field or method '{other}'"
+            )),
+        };
+    }
+    if kind == "wasm_exec_result" {
+        let r = id.parse::<usize>().ok().and_then(|i| rt.get_wasm_result(i));
+        return match (member, r) {
+            ("return_code", Some((c, _, _))) => Ok(int_value(c)),
+            ("output", Some((_, o, _))) => Ok(str_value(o)),
+            ("error_message", Some((_, _, e))) => Ok(str_value(e)),
+            (_, None) => err("invalid wasm_exec_result"),
+            (other, _) => err(format!(
+                "'wasm_exec_result' value has no field or method '{other}'"
+            )),
+        };
+    }
     if kind == "exec_result" {
         let idx: usize = id.parse().unwrap_or(usize::MAX);
         let Some((code, stdout, stderr)) = rt.get_exec_result(idx) else {
@@ -1895,7 +1925,7 @@ fn dispatch_object_inner(
                     errno_text(&e)
                 ))
             })?;
-            Ok(str_value(latin1_bytes_to_string(&b)))
+            Ok(str_value(decode_file_bytes(&b)))
         }
         "file" => {
             let v = kwr.get("path").unwrap();
@@ -1903,7 +1933,7 @@ fn dispatch_object_inner(
             data.check_writable(&p)?;
             let content = str_arg(args, kwr, 1, "content", "")?;
             let exec = bool_arg(args, kwr, 2, "executable", true);
-            write_file(&p, content.as_bytes(), exec)?;
+            write_file(&p, &encode_file_string(&content), exec)?;
             Ok(Value::None)
         }
         "template" => {
@@ -1932,7 +1962,8 @@ fn dispatch_object_inner(
                 ))
             })?;
             for (k, val) in subs {
-                content = replace_bytes(&content, k.as_bytes(), val.as_bytes());
+                content =
+                    replace_bytes(&content, &encode_file_string(&k), &encode_file_string(&val));
             }
             let exec = bool_arg(args, kwr, 3, "executable", true);
             write_file(&p, &content, exec)?;
@@ -2614,10 +2645,12 @@ fn dispatch_object_inner(
                     "WebAssembly module doesn't contain an export named \"{alloc_fn}\""
                 ));
             }
-            Ok(Value::Host(
-                "wasm_module".into(),
-                format!("{}|{}", p.to_string_lossy(), alloc_fn),
-            ))
+            let idx = rt.register_wasm_module(crate::rt::WasmModuleEntry {
+                path: path_value(&p),
+                module: Arc::new(module),
+                allocate_fn: alloc_fn,
+            });
+            Ok(Value::Host("wasm_module".into(), idx.to_string()))
         }
         "execute_wasm" => {
             if !rt.opts.experimental_repository_ctx_execute_wasm {
@@ -2627,46 +2660,91 @@ fn dispatch_object_inner(
                 .ok_or_else(|| StarlarkError("execute_wasm() missing 'module'".into()))?;
             let func_name = str_arg(args, kwr, 1, "function", "")?;
             let input_str = str_arg(args, kwr, 2, "input", "")?;
+            let timeout_secs = match kwr.get("timeout") {
+                Some(Value::Int(i)) => i.to_i64().unwrap_or(i64::MAX),
+                None | Some(Value::None) => 600,
+                Some(other) => {
+                    return err(format!(
+                        "execute_wasm(): for timeout, got {}, want int",
+                        other.type_name()
+                    ))
+                }
+            };
             let mem_limit = match kwr.get("memory_limit").or_else(|| args.get(4)) {
-                Some(Value::Int(i)) => i.to_i64().unwrap_or(64 * 1024 * 1024) as usize,
-                _ => 64 * 1024 * 1024,
+                Some(Value::Int(i)) => {
+                    let n = i.to_i64().unwrap_or(i64::MAX);
+                    if n < 0 {
+                        return err(format!(
+                            "execute_wasm(): memory_limit must not be negative, got {n}"
+                        ));
+                    }
+                    usize::try_from(n).unwrap_or(usize::MAX)
+                }
+                None | Some(Value::None) => 64 * 1024 * 1024,
+                Some(other) => {
+                    return err(format!(
+                        "execute_wasm(): for memory_limit, got {}, want int",
+                        other.type_name()
+                    ))
+                }
             };
 
-            let (path_str, alloc_fn) = match module_arg {
-                Value::Host(k, s) if k == "wasm_module" => {
-                    let parts: Vec<&str> = s.splitn(2, '|').collect();
-                    (
-                        parts[0].to_string(),
-                        parts.get(1).copied().unwrap_or("allocate").to_string(),
-                    )
+            // A `wasm_module` carries its parsed module; a path is read and parsed here.
+            let (module, alloc_fn) = match module_arg {
+                Value::Host(k, id) if k == "wasm_module" => {
+                    let entry = id
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| rt.get_wasm_module(i))
+                        .ok_or_else(|| StarlarkError("invalid wasm_module".into()))?;
+                    ((*entry.module).clone(), entry.allocate_fn)
                 }
                 other => {
                     let watch = str_arg(&[], kwr, 99, "watch", "auto")?;
                     let p = data.resolve(rt, other)?;
                     maybe_watch(rt, &data, &p, &watch)?;
-                    (p.to_string_lossy().to_string(), "allocate".to_string())
+                    if !p.exists() {
+                        return err(format!("execute_wasm(): file not found: {}", p.display()));
+                    }
+                    let content = std::fs::read(&p).map_err(|e| {
+                        StarlarkError(format!(
+                            "execute_wasm(): error reading {}: {e}",
+                            p.display()
+                        ))
+                    })?;
+                    let mut parser = crate::wasm::Parser::new(&content);
+                    match parser.parse_module() {
+                        Ok(m) => (m, "allocate".to_string()),
+                        Err(e) => {
+                            let idx = rt.register_wasm_result((
+                                -1,
+                                String::new(),
+                                format!("Error parsing WebAssembly module: {e}"),
+                            ));
+                            return Ok(Value::Host("wasm_exec_result".into(), idx.to_string()));
+                        }
+                    }
                 }
             };
 
-            let p = std::path::Path::new(&path_str);
-            if !p.exists() {
-                return err(format!("execute_wasm(): file not found: {path_str}"));
-            }
-            let content = std::fs::read(p).map_err(|e| {
-                StarlarkError(format!("execute_wasm(): error reading {path_str}: {e}"))
-            })?;
-
-            let (return_code, output_str, error_msg) = crate::wasm::run_wasm_execution(
-                &content, &func_name, &input_str, &alloc_fn, mem_limit,
-            );
-
-            let mut fields = BTreeMap::new();
-            fields.insert("return_code".into(), int_value(return_code));
-            fields.insert("output".into(), Value::String(output_str));
-            fields.insert("error_message".into(), Value::String(error_msg));
-            Ok(Value::Struct(Arc::new(zel_starlark::StructValue::new(
-                fields,
-            ))))
+            let result = if timeout_secs <= 0 {
+                (
+                    -1,
+                    String::new(),
+                    format!("Error executing {func_name}: timed out"),
+                )
+            } else {
+                crate::wasm::run_wasm_module(
+                    module,
+                    &func_name,
+                    &input_str,
+                    &alloc_fn,
+                    mem_limit,
+                    Some(std::time::Duration::from_secs(timeout_secs as u64)),
+                )
+            };
+            let idx = rt.register_wasm_result(result);
+            Ok(Value::Host("wasm_exec_result".into(), idx.to_string()))
         }
         "repo_metadata" if kind == "repository_ctx" => {
             let reproducible = bool_arg(args, kwr, 0, "reproducible", false);
@@ -2703,13 +2781,46 @@ fn errno_text(e: &std::io::Error) -> String {
     }
 }
 
-/// Decodes raw file bytes as Bazel does (ISO-8859-1 chars holding the raw bytes), then re-exposes the
-/// original bytes as the string's UTF-8 content when they are valid UTF-8.
-fn latin1_bytes_to_string(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b.iter().map(|&c| c as char).collect(),
+/// Start of the private-use block that carries bytes which are not valid UTF-8.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+/// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
+/// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
+/// (Bazel keeps raw bytes as ISO-8859-1 chars, which Rust strings cannot round-trip next to Unicode).
+fn decode_file_bytes(mut b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    loop {
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let (good, rest) = b.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap());
+                let bad = e.error_len().unwrap_or(rest.len());
+                for &c in &rest[..bad] {
+                    out.push(char::from_u32(RAW_BYTE_BASE + c as u32).unwrap());
+                }
+                b = &rest[bad..];
+            }
+        }
     }
+}
+
+/// Inverse of [`decode_file_bytes`] for `rctx.file()` / `rctx.template()`.
+fn encode_file_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&cp) {
+            out.push((cp - RAW_BYTE_BASE) as u8);
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 fn is_path_entry_absolute(d: &str, is_windows: bool) -> bool {
@@ -3295,6 +3406,32 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_leading_parent_dirs() {
+        assert_eq!(normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(
+            normalize(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn file_bytes_round_trip_through_string() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        for bytes in [
+            all.clone(),
+            b"caf\xc3\xa9 ok".to_vec(),
+            b"\xff\xfe\xc3".to_vec(),
+            b"a\xe2\x82".to_vec(),
+        ] {
+            assert_eq!(encode_file_string(&decode_file_bytes(&bytes)), bytes);
+        }
+        assert_eq!(decode_file_bytes("é".as_bytes()), "é");
+    }
 
     fn test_context(dir: PathBuf) -> CtxData {
         CtxData {

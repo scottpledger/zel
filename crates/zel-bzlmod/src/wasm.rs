@@ -473,6 +473,9 @@ pub struct Instance {
     pub tables: Vec<Vec<Option<u32>>>,
     pub globals: Vec<WasmVal>,
     pub imported_funcs: Vec<(String, String, u32)>, // (mod, name, type_idx)
+    /// Execution deadline (`execute_wasm(timeout = ...)`); checked every 1024 instructions.
+    pub deadline: Option<std::time::Instant>,
+    ticks: u32,
 }
 
 impl Instance {
@@ -520,6 +523,8 @@ impl Instance {
             tables,
             globals: Vec::new(),
             imported_funcs,
+            deadline: None,
+            ticks: 0,
         };
 
         // Initialize globals
@@ -746,6 +751,14 @@ impl Instance {
         let mut pc = 0usize;
 
         while pc < code.len() {
+            self.ticks = self.ticks.wrapping_add(1);
+            if self.ticks % 1024 == 0
+                && self
+                    .deadline
+                    .is_some_and(|d| std::time::Instant::now() >= d)
+            {
+                return Err("timed out".into());
+            }
             let op = code[pc];
             pc += 1;
 
@@ -1458,8 +1471,28 @@ pub fn run_wasm_execution(
             )
         }
     };
+    run_wasm_module(
+        module,
+        function_name,
+        input_str,
+        alloc_fn_name,
+        memory_limit,
+        None,
+    )
+}
 
-    let mut instance = match Instance::new(module, memory_limit) {
+/// Instantiates an already parsed module and runs `function_name` (`StarlarkWasmModule.execute`).
+/// `memory_limit == 0` still allows one page, as in Bazel's `getMemLimitPages`.
+pub fn run_wasm_module(
+    module: Module,
+    function_name: &str,
+    input_str: &str,
+    alloc_fn_name: &str,
+    memory_limit: usize,
+    timeout: Option<std::time::Duration>,
+) -> (i64, String, String) {
+    let deadline = timeout.map(|t| std::time::Instant::now() + t);
+    let mut instance = match Instance::new(module, memory_limit.max(1)) {
         Ok(inst) => inst,
         Err(e) => {
             return (
@@ -1469,6 +1502,8 @@ pub fn run_wasm_execution(
             )
         }
     };
+
+    instance.deadline = deadline;
 
     // 1. Allocate input buffer
     let input_bytes = input_str.as_bytes();
@@ -1670,6 +1705,34 @@ mod tests {
         assert_eq!(code, -1);
         assert!(output.is_empty());
         assert!(error.contains("out of bounds"), "{error}");
+    }
+
+    #[test]
+    fn test_execution_times_out_and_zero_memory_limit_keeps_one_page() {
+        // `loop br 0 end` never terminates.
+        let wasm = execution_module(&[0x03, 0x40, 0x0c, 0x00, 0x0b, 0x41, 0, 0x0b], 0x7f);
+        let module = Parser::new(&wasm).parse_module().unwrap();
+        let started = std::time::Instant::now();
+        let (code, output, error) = run_wasm_module(
+            module,
+            "run",
+            "",
+            "allocate",
+            65536,
+            Some(std::time::Duration::from_millis(100)),
+        );
+        assert_eq!(code, -1);
+        assert!(output.is_empty());
+        assert!(error.contains("timed out"), "{error}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(30));
+
+        // A zero memory limit still gets the single page Bazel's `getMemLimitPages` returns.
+        let wasm = execution_module(&[0x41, 42, 0x0b], 0x7f);
+        let module = Parser::new(&wasm).parse_module().unwrap();
+        assert_eq!(
+            run_wasm_module(module, "run", "", "allocate", 0, None),
+            (42, String::new(), String::new())
+        );
     }
 
     #[test]

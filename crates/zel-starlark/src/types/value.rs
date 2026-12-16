@@ -192,6 +192,8 @@ impl Value {
                 "pending_download" => "PendingDownload",
                 "repo_metadata" => "repo_metadata",
                 "exec_result" => "exec_result",
+                "wasm_module" => "wasm_module",
+                "wasm_exec_result" => "wasm_exec_result",
                 "module_extension" => "ModuleExtension",
                 "tag_class" => "TagClass",
                 "repository_rule" => "repository_rule",
