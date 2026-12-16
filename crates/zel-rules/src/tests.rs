@@ -324,11 +324,17 @@ bin(name = "x", deps = [":a", ":b"])
     ]);
     let ct = ws.analyze("//:x").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
+    let default_shell = zel_analysis::command_helper::resolve_shell_with(
+        None,
+        &Default::default(),
+        std::env::var("BAZEL_SH").ok().as_deref(),
+        std::env::consts::OS,
+    );
     assert_eq!(mn, "MyGen");
     assert_eq!(
         argv,
         vec![
-            "/bin/bash",
+            default_shell.as_str(),
             "-c",
             "echo hi > $1",
             "",
@@ -632,7 +638,15 @@ genrule(
     let ct = ws.analyze("//p:g").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
     assert_eq!(mn, "Genrule");
-    assert_eq!(argv[0], "/bin/bash");
+    assert_eq!(
+        argv[0],
+        zel_analysis::command_helper::resolve_shell_with(
+            None,
+            &Default::default(),
+            std::env::var("BAZEL_SH").ok().as_deref(),
+            std::env::consts::OS,
+        )
+    );
     assert_eq!(argv[1], "-c");
     assert_eq!(
         argv[2],
