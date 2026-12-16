@@ -948,6 +948,9 @@ pub fn serve_grpc(
         cancel.store(true, Ordering::SeqCst);
         let _ = h.join();
     }
+    zel_bzlmod::repo_contents_cache::release_gc_lease(std::path::Path::new(
+        d.rt.dirs.output_base.path_string(),
+    ));
     zel_bzlmod::repo_contents_cache::register_idle_gc(
         std::path::Path::new(d.rt.dirs.output_base.path_string()),
         None,

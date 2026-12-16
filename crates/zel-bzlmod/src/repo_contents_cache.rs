@@ -57,12 +57,14 @@ fn idle_gc_registry() -> &'static IdleGcRegistry {
     R.get_or_init(Default::default)
 }
 
-/// Shared `gc_lock` leases held by the running command of each output base. While a command
-/// runs, its `external/*` repositories stay symlinked into the shared cache, so no other
-/// daemon's idle GC may evict them (their exclusive, non-blocking lock attempt then skips).
-fn gc_leases() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, GcLock>> {
-    static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, GcLock>>> =
-        std::sync::OnceLock::new();
+/// Shared `gc_lock` leases held by the running command of each output base, with the cache path
+/// they cover. While a command runs, its `external/*` repositories stay symlinked into the shared
+/// cache, so no other daemon's idle GC may evict them (their exclusive, non-blocking lock attempt
+/// then skips).
+type LeaseMap = std::collections::HashMap<PathBuf, (PathBuf, GcLock)>;
+
+fn gc_leases() -> &'static std::sync::Mutex<LeaseMap> {
+    static L: std::sync::OnceLock<std::sync::Mutex<LeaseMap>> = std::sync::OnceLock::new();
     L.get_or_init(Default::default)
 }
 
@@ -73,17 +75,28 @@ pub fn release_gc_lease(output_base: &Path) {
     }
 }
 
-/// Records (or, with `None`, clears) the idle GC settings of `output_base`. Recording also takes
-/// a shared lease on the cache until [`release_gc_lease`] (or the next call) so concurrent idle
-/// GCs of other output bases cannot evict repositories this command is using.
-pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
-    release_gc_lease(output_base);
-    if let Some(c) = &cfg {
-        if let Ok(Some(lease)) = GcLock::acquire(&c.cache_path, false, true) {
-            if let Ok(mut m) = gc_leases().lock() {
-                m.insert(output_base.to_path_buf(), lease);
-            }
+/// Takes a shared lease on `cache_path` for `output_base`'s running command (a lease on the same
+/// path is kept; a different path is leased before the old one is dropped).
+pub fn acquire_gc_lease(output_base: &Path, cache_path: &Path) {
+    if gc_leases()
+        .lock()
+        .is_ok_and(|m| m.get(output_base).is_some_and(|(p, _)| p == cache_path))
+    {
+        return;
+    }
+    if let Ok(Some(lease)) = GcLock::acquire(cache_path, false, true) {
+        if let Ok(mut m) = gc_leases().lock() {
+            m.insert(output_base.to_path_buf(), (cache_path.to_path_buf(), lease));
         }
+    }
+}
+
+/// Records (or, with `None`, clears) the idle GC settings of `output_base`. Recording also takes
+/// a shared lease on the cache until [`release_gc_lease`] so concurrent idle GCs of other output
+/// bases cannot evict repositories this command is using. Clearing leaves a held lease alone.
+pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
+    if let Some(c) = &cfg {
+        acquire_gc_lease(output_base, &c.cache_path);
     }
     if let Ok(mut map) = idle_gc_registry().lock() {
         match cfg {

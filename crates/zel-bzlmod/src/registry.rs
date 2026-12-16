@@ -354,7 +354,7 @@ fn native_http_get_once(
                             auth_for(&u, &u_str).map_err(|m| crate::download::fe(m, false))?;
                         hdrs.extend(extra.iter().cloned());
                         let r = hop_to(&u, &hdrs)?;
-                        if !matches!(r.code, 301 | 302 | 303 | 307) {
+                        if !matches!(r.code, 301 | 302 | 303 | 307 | 308) {
                             return Ok(r);
                         }
                         let loc = r

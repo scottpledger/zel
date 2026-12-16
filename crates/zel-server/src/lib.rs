@@ -580,10 +580,15 @@ impl BlazeRuntime {
         // Idle repo contents cache GC settings are (re)registered by commands that open a module
         // session; clearing them here keeps a stale cache path from outliving the command that
         // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).
-        zel_bzlmod::repo_contents_cache::register_idle_gc(
-            std::path::Path::new(self.dirs.output_base.path_string()),
-            None,
-        );
+        // Lease the cache the previous command used before forgetting its settings, so the
+        // repositories this output base links to stay protected while the command sets up.
+        {
+            let ob = std::path::Path::new(self.dirs.output_base.path_string());
+            if let Some(prev) = zel_bzlmod::repo_contents_cache::idle_gc_config(ob) {
+                zel_bzlmod::repo_contents_cache::acquire_gc_lease(ob, &prev.cache_path);
+            }
+            zel_bzlmod::repo_contents_cache::register_idle_gc(ob, None);
+        }
         // The shared cache lease taken by this command's registration ends with the command.
         struct GcLeaseGuard(std::path::PathBuf);
         impl Drop for GcLeaseGuard {
