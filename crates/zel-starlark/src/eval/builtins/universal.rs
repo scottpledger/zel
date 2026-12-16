@@ -498,7 +498,7 @@ pub fn eval_universal_function_with_semantics(
             };
             let val = match x {
                 Value::Float(f) => *f,
-                Value::Int(i) => i.to_f64(),
+                Value::Int(i) => i.to_f64_checked().map_err(StarlarkError)?,
                 Value::Bool(b) => {
                     if *b {
                         1.0
@@ -506,13 +506,27 @@ pub fn eval_universal_function_with_semantics(
                         0.0
                     }
                 }
-                Value::String(s) => match s.trim() {
-                    "NaN" | "nan" => f64::NAN,
+                Value::String(s) => match s.as_str() {
+                    "NaN" | "nan" | "+NaN" | "+nan" | "-NaN" | "-nan" => f64::NAN,
                     "+Inf" | "+inf" | "Inf" | "inf" => f64::INFINITY,
                     "-Inf" | "-inf" => f64::NEG_INFINITY,
-                    other => other.parse::<f64>().map_err(|e| {
-                        StarlarkError(format!("could not convert string to float: {other:?}: {e}"))
-                    })?,
+                    other => {
+                        let err = || {
+                            StarlarkError(format!("could not convert string to float: {other:?}"))
+                        };
+                        // Rust's parser accepts "infinity"/"nan" spellings that Bazel
+                        // rejects; only digits, sign, '.', and exponent are valid here.
+                        if !other.bytes().all(|c| {
+                            c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')
+                        }) {
+                            return Err(err());
+                        }
+                        let f = other.parse::<f64>().map_err(|_| err())?;
+                        if !f.is_finite() {
+                            return Err(err());
+                        }
+                        f
+                    }
                 },
                 other => {
                     return Err(StarlarkError(format!(
@@ -936,6 +950,9 @@ pub fn eval_universal_function_with_semantics(
             )))))
         }
         "set" => {
+            if !semantics.experimental_enable_starlark_set {
+                return Err(StarlarkError("name 'set' is not defined".to_string()));
+            }
             let x = bind_1pos("set", "elements", pos_args, kw_args, true)?;
             let Some(v) = x else {
                 return Ok(Some(Value::Set(Arc::new(Mutex::new(StarlarkSet::new_in(

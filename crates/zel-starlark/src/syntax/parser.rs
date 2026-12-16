@@ -258,6 +258,13 @@ impl Parser {
             };
 
             let default = if matches!(self.peek(), TokenKind::Assign) {
+                if is_args || is_kwargs {
+                    // `*args` / `**kwargs` cannot take defaults (Bazel: expected ',').
+                    return Err(StarlarkError(format!(
+                        "{}: syntax error at '=': expected ,",
+                        self.loc()
+                    )));
+                }
                 self.next();
                 Some(self.parse_expr()?)
             } else {

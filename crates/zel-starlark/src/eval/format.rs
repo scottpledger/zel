@@ -142,7 +142,10 @@ fn format_one_value(
         }
         'e' | 'f' | 'g' | 'E' | 'F' | 'G' => match arg {
             Value::Float(f) => out.push_str(&format_float_conv(*f, conv)),
-            Value::Int(n) => out.push_str(&format_float_conv(n.to_f64(), conv)),
+            Value::Int(n) => out.push_str(&format_float_conv(
+                n.to_f64_checked().map_err(StarlarkError)?,
+                conv,
+            )),
             _ => {
                 return Err(StarlarkError(format!(
                     "got {} for '%{conv}' format, want int or float",
@@ -200,15 +203,6 @@ pub fn str_format(
             let field: String = chars[start..end].iter().collect();
             i = end + 1; // move past `}`
 
-            // Check field contents
-            for fc in field.chars() {
-                if !fc.is_ascii_alphanumeric() && fc != '_' && fc != '(' && fc != ')' && fc != '-' {
-                    return Err(StarlarkError(format!(
-                        "Invalid character '{fc}' inside replacement field"
-                    )));
-                }
-            }
-
             if field.is_empty() {
                 // Automatic numbering
                 if mode == Some(false) {
@@ -225,13 +219,7 @@ pub fn str_format(
                 }
                 output.push_str(&args[auto_idx].to_string());
                 auto_idx += 1;
-            } else if let Ok(idx) = field.parse::<isize>() {
-                if idx < 0 {
-                    return Err(StarlarkError(format!(
-                        "No replacement found for index {idx}"
-                    )));
-                }
-                let idx = idx as usize;
+            } else if let Ok(idx) = field.parse::<i32>() {
                 // Manual numbering
                 if mode == Some(true) {
                     return Err(StarlarkError(
@@ -240,6 +228,12 @@ pub fn str_format(
                     ));
                 }
                 mode = Some(false);
+                if idx < 0 {
+                    return Err(StarlarkError(format!(
+                        "No replacement found for index {idx}"
+                    )));
+                }
+                let idx = idx as usize;
                 if idx >= args.len() {
                     return Err(StarlarkError(format!(
                         "No replacement found for index {idx}"

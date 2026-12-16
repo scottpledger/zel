@@ -101,7 +101,6 @@ impl Resolver {
                         }
                     }
                 }
-                Stmt::Pass(_) => {}
                 // A leading docstring (string-literal expression statement) is not a statement
                 // for this check.
                 Stmt::Expr(Expr::Literal(crate::types::value::Value::String(_)))

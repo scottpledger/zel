@@ -312,9 +312,13 @@ pub fn json_indent(s: &str, prefix: &str, indent: &str) -> Result<String, Starla
     Ok(out)
 }
 
+/// Maximum container nesting accepted by `json.decode`.
+const MAX_JSON_DEPTH: usize = 1000;
+
 struct JsonDecoder {
     chars: Vec<char>,
     pos: usize,
+    depth: usize,
 }
 
 impl JsonDecoder {
@@ -322,11 +326,14 @@ impl JsonDecoder {
         Self {
             chars: src.chars().collect(),
             pos: 0,
+            depth: 0,
         }
     }
 
     fn skip_ws(&mut self) {
-        while self.pos < self.chars.len() && self.chars[self.pos].is_whitespace() {
+        while self.pos < self.chars.len()
+            && matches!(self.chars[self.pos], ' ' | '\t' | '\r' | '\n')
+        {
             self.pos += 1;
         }
     }
@@ -365,8 +372,18 @@ impl JsonDecoder {
             't' => self.parse_literal("true", Value::Bool(true)),
             'f' => self.parse_literal("false", Value::Bool(false)),
             '"' => Ok(Value::String(self.parse_string()?)),
-            '[' => self.parse_array(),
-            '{' => self.parse_object(),
+            '[' => {
+                self.enter()?;
+                let r = self.parse_array();
+                self.depth -= 1;
+                r
+            }
+            '{' => {
+                self.enter()?;
+                let r = self.parse_object();
+                self.depth -= 1;
+                r
+            }
             '-' | '0'..='9' => self.parse_number(),
             other => Err(StarlarkError(format!(
                 "unexpected character '{other}' in JSON"
@@ -445,6 +462,11 @@ impl JsonDecoder {
                         return Err(StarlarkError(format!("invalid escape '\\{other}' in JSON")));
                     }
                 }
+            } else if (c as u32) <= 0x1F {
+                return Err(StarlarkError(format!(
+                    "invalid control character U+{:04X} in JSON string",
+                    c as u32
+                )));
             } else {
                 out.push(c);
             }
@@ -453,23 +475,53 @@ impl JsonDecoder {
     }
 
     fn parse_number(&mut self) -> Result<Value, StarlarkError> {
+        // RFC 8259: -? (0 | [1-9][0-9]*) (. [0-9]+)? ([eE] [+-]? [0-9]+)?
         let start = self.pos;
         let mut is_float = false;
         if self.peek() == Some('-') {
             self.next();
         }
-        while let Some(c) = self.peek() {
-            if c.is_ascii_digit() {
+        match self.peek() {
+            Some('0') => {
                 self.next();
-            } else if c == '.' || c == 'e' || c == 'E' || c == '+' || c == '-' {
-                is_float = true;
-                self.next();
-            } else {
-                break;
+            }
+            Some('1'..='9') => {
+                while matches!(self.peek(), Some('0'..='9')) {
+                    self.next();
+                }
+            }
+            _ => {
+                return Err(StarlarkError("invalid number in JSON".to_string()));
             }
         }
-        let end = self.pos;
-        let num_str: String = self.chars[start..end].iter().collect();
+        if self.peek() == Some('.') {
+            is_float = true;
+            self.next();
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(StarlarkError(
+                    "invalid number in JSON: digit required after '.'".to_string(),
+                ));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            is_float = true;
+            self.next();
+            if matches!(self.peek(), Some('+' | '-')) {
+                self.next();
+            }
+            if !matches!(self.peek(), Some('0'..='9')) {
+                return Err(StarlarkError(
+                    "invalid number in JSON: digit required in exponent".to_string(),
+                ));
+            }
+            while matches!(self.peek(), Some('0'..='9')) {
+                self.next();
+            }
+        }
+        let num_str: String = self.chars[start..self.pos].iter().collect();
 
         if is_float {
             let f = num_str
@@ -481,6 +533,16 @@ impl JsonDecoder {
                 .map_err(|e| StarlarkError(format!("invalid integer in JSON '{num_str}': {e}")))?;
             Ok(Value::Int(bi))
         }
+    }
+
+    fn enter(&mut self) -> Result<(), StarlarkError> {
+        self.depth += 1;
+        if self.depth > MAX_JSON_DEPTH {
+            return Err(StarlarkError(format!(
+                "JSON nesting exceeds maximum depth of {MAX_JSON_DEPTH}"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_array(&mut self) -> Result<Value, StarlarkError> {
