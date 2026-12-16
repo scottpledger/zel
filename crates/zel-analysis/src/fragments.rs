@@ -980,6 +980,28 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                 f("default_jvm_opts", o.list_unsplit_v("jvmopt")),
                 f("plugins", mk_list(plugin_labels)),
                 f("launcher", o.label("java_launcher")),
+                f(
+                    "add_test_support_to_compile_deps",
+                    Value::Bool(o.b("experimental_add_test_support_to_compile_time_deps", true)),
+                ),
+                f("bytecode_optimizer_mnemonic", sv(opt_mnemonic)),
+                f(
+                    "split_bytecode_optimization_pass",
+                    Value::Bool(o.b("split_bytecode_optimization_pass", false)),
+                ),
+                f(
+                    "bytecode_optimization_pass_actions",
+                    Value::Int(zel_starlark::BigInt::from(
+                        o.s("bytecode_optimization_pass_actions", "1")
+                            .trim()
+                            .parse::<i64>()
+                            .unwrap_or(1),
+                    )),
+                ),
+                f(
+                    "enforce_proguard_file_extension",
+                    Value::Bool(o.b("enforce_proguard_file_extension", false)),
+                ),
                 // Methods.
                 m("use_ijars", Value::Bool(o.b("use_ijars", true))),
                 m(

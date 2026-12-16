@@ -6120,6 +6120,65 @@ check_rule = rule(
 }
 
 #[test]
+fn java_fragment_exposes_bytecode_optimization_and_test_support_fields() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    j = ctx.fragments.java
+    out = ctx.actions.declare_file("info.txt")
+    ctx.actions.write(out, "{}|{}|{}|{}|{}".format(
+        j.add_test_support_to_compile_deps,
+        j.bytecode_optimizer_mnemonic,
+        j.split_bytecode_optimization_pass,
+        j.bytecode_optimization_pass_actions,
+        j.enforce_proguard_file_extension,
+    ))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl, fragments = ["java"])
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    // Bazel 9 defaults.
+    assert_eq!(
+        analyze(&BuildConfigurationKey::target("k8", "fastbuild")),
+        "True|Proguard|False|1|False"
+    );
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    for (k, v) in [
+        (
+            "experimental_add_test_support_to_compile_time_deps",
+            "false",
+        ),
+        ("split_bytecode_optimization_pass", "true"),
+        ("bytecode_optimization_pass_actions", "4"),
+        ("enforce_proguard_file_extension", "true"),
+    ] {
+        cfg.options.insert(k.into(), v.into());
+    }
+    assert_eq!(analyze(&cfg), "False|Proguard|True|4|True");
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (
