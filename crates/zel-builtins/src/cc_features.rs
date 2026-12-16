@@ -279,7 +279,10 @@ fn parse_flag_group(v: &Value) -> Res<FlagGroup> {
 
 /// Feature and action_config names must match `^[_a-z0-9+\-.]*$` (`CcToolchainFeatures`).
 fn validate_config_name(kind: &str, name: &str) -> Res<()> {
-    if name.chars().all(|c| matches!(c, '_' | 'a'..='z' | '0'..='9' | '+' | '-' | '.')) {
+    if name
+        .chars()
+        .all(|c| matches!(c, '_' | 'a'..='z' | '0'..='9' | '+' | '-' | '.'))
+    {
         Ok(())
     } else {
         err(format!(
@@ -1417,7 +1420,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_vars_bad_names_empty_actions_and_mixed_flag_groups() {
-        assert!(parse_chunks("a%{}b").unwrap_err().0.contains("empty variable name"));
+        assert!(parse_chunks("a%{}b")
+            .unwrap_err()
+            .0
+            .contains("empty variable name"));
         let fg = mk_struct(vec![("flags", mk_list(vec![Value::String("-O2".into())]))]);
         let mixed = mk_struct(vec![
             ("flags", mk_list(vec![Value::String("-a".into())])),
@@ -1427,17 +1433,40 @@ mod tests {
         let feature = |name: &str, actions: Vec<Value>| {
             mk_struct(vec![
                 ("name", Value::String(name.into())),
-                ("flag_sets", mk_list(vec![mk_struct(vec![
-                    ("actions", mk_list(actions)),
-                    ("flag_groups", mk_list(vec![fg.clone()])),
-                ])])),
+                (
+                    "flag_sets",
+                    mk_list(vec![mk_struct(vec![
+                        ("actions", mk_list(actions)),
+                        ("flag_groups", mk_list(vec![fg.clone()])),
+                    ])]),
+                ),
             ])
         };
-        let e = ToolchainFeatures::new(&[feature("Bad Name", vec![Value::String("c-compile".into())])], &[], &[], "", &|_| None).err().unwrap();
+        let e = ToolchainFeatures::new(
+            &[feature("Bad Name", vec![Value::String("c-compile".into())])],
+            &[],
+            &[],
+            "",
+            &|_| None,
+        )
+        .err()
+        .unwrap();
         assert!(e.0.contains("must match"), "{}", e.0);
-        let e = ToolchainFeatures::new(&[feature("ok-name_1.x+", vec![])], &[], &[], "", &|_| None).err().unwrap();
+        let e = ToolchainFeatures::new(&[feature("ok-name_1.x+", vec![])], &[], &[], "", &|_| None)
+            .err()
+            .unwrap();
         assert!(e.0.contains("at least one action"), "{}", e.0);
-        ToolchainFeatures::new(&[feature("ok-name_1.x+", vec![Value::String("c-compile".into())])], &[], &[], "", &|_| None).unwrap();
+        ToolchainFeatures::new(
+            &[feature(
+                "ok-name_1.x+",
+                vec![Value::String("c-compile".into())],
+            )],
+            &[],
+            &[],
+            "",
+            &|_| None,
+        )
+        .unwrap();
     }
 
     #[test]
