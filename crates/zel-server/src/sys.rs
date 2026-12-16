@@ -1205,6 +1205,22 @@ fn windows_network_bytes() -> Option<(u64, u64)> {
     Some(guard.get_or_insert_with(IfTotals::default).add(&rows))
 }
 
+/// Growth of a 32-bit octet counter between two samples. A decrease is a rollover only when the
+/// previous value was near `u32::MAX` and the wrapped growth is plausible for one sampling
+/// interval (under 1 GiB); any other decrease is an adapter reset and adds nothing.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn counter_delta(last: u32, now: u32) -> u64 {
+    if now >= last {
+        return (now - last) as u64;
+    }
+    let wrapped = now.wrapping_sub(last);
+    if last > u32::MAX / 4 * 3 && wrapped < (1 << 30) {
+        wrapped as u64
+    } else {
+        0
+    }
+}
+
 /// Per-interface 64-bit running totals built from the 32-bit `MIB_IFROW` octet counters.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
 #[derive(Default)]
@@ -1218,16 +1234,15 @@ struct IfTotals {
 impl IfTotals {
     /// Adds each interface's growth since the previous call and returns the cumulative
     /// `(rx, tx)`. Deltas are per interface so one adapter's counter never masks another's. A
-    /// counter that went backwards is a reset (adapter restarted) and rebaselines without
-    /// adding traffic: a genuine 32-bit wrap within one sampling interval would need over
-    /// 100 Gbps. Interfaces missing from the table are forgotten, so a reused interface index
+    /// counter that went backwards is either a 32-bit rollover or an adapter reset (see
+    /// `counter_delta`). Interfaces missing from the table are forgotten, so a reused interface index
     /// is never differenced against another adapter's old counters.
     fn add(&mut self, rows: &[(u32, u32, u32)]) -> (u64, u64) {
         let mut seen = std::collections::HashMap::with_capacity(rows.len());
         for &(index, rx, tx) in rows {
             if let Some(&(last_rx, last_tx)) = self.last.get(&index) {
-                self.rx += rx.saturating_sub(last_rx) as u64;
-                self.tx += tx.saturating_sub(last_tx) as u64;
+                self.rx += counter_delta(last_rx, rx);
+                self.tx += counter_delta(last_tx, tx);
             }
             seen.insert(index, (rx, tx));
         }
@@ -1464,6 +1479,16 @@ mod proc_parser_tests {
         assert_eq!(parse_if_table(&buf), Some(vec![(2, 100, 200), (3, 5, 7)]));
         assert_eq!(parse_if_table(&buf[..4 + 100]), None);
         assert_eq!(parse_if_table(&[]), None);
+    }
+
+    #[test]
+    fn counter_delta_distinguishes_rollover_from_reset() {
+        assert_eq!(counter_delta(100, 160), 60);
+        // Crossing 2^32: 4,284,967,296 -> 15,000,000 transferred 25,000,000 bytes.
+        assert_eq!(counter_delta(4_284_967_296, 15_000_000), 25_000_000);
+        // Reset from a mid-range value, or to zero from a large one, adds nothing.
+        assert_eq!(counter_delta(1_000_000, 10), 0);
+        assert_eq!(counter_delta(2_000_000_000, 5), 0);
     }
 
     #[test]
