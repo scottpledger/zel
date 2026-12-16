@@ -77,11 +77,12 @@ Honored: `--sandbox_base`, `--sandbox_debug`, `--sandbox_default_allow_network`,
 `--sandbox_writable_path`, `--sandbox_block_path`, `--sandbox_add_mount_pair`, `--sandbox_fake_hostname`,
 `--sandbox_fake_username`, `--sandbox_explicit_pseudoterminal`, `--worker_max_instances`, `--worker_max_multiplex_instances`,
 `--worker_multiplex`, `--worker_sandboxing`, `--worker_verbose`, `--worker_quit_after_build`, `--worker_extra_flag`,
-`--experimental_worker_*` (cancellation, strict flagfiles, multiplex sandboxing).
+`--experimental_worker_*` (cancellation, strict flagfiles, multiplex sandboxing),
+`--experimental_use_windows_sandbox` / `--experimental_windows_sandbox_path` (external `windows-sandbox` binary; Windows-only,
+`yes` fails when the binary is missing, `auto` falls back to `local`, `sandboxed` stays out of the default list).
 
 Unhonored flags:
 - `--experimental_use_hermetic_linux_sandbox`: Linux unshare / namespaces sandbox runner.
-- `--experimental_use_windows_sandbox`: Windows process isolation sandbox.
 - `--reuse_sandbox_directories`: Fast recycling of persistent sandbox directories.
 
 ---

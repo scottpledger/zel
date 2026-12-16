@@ -10,7 +10,10 @@ use zel_events::Reporter;
 use zel_exec::digest::{server_digest_function, DigestFunction};
 use zel_exec::resources::{self, HostResources, ResourceManager};
 use zel_exec::runfiles_tree::{build_runfiles_tree, RunfilesTreeOptions};
-use zel_exec::strategy::{SpawnStrategyRegistry, StrategyAvailability, StrategyOptions};
+use zel_exec::strategy::{
+    should_use_windows_sandbox, SpawnStrategyRegistry, StrategyAvailability, StrategyOptions,
+    WindowsSandboxMode,
+};
 use zel_exec::test_runner::{
     default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
     read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
@@ -143,6 +146,44 @@ fn flag_err(flag: &str, value: &str, e: String) -> String {
 }
 
 pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, String> {
+    exec_config_with_env(parsed, None)
+}
+
+/// Resolves `--experimental_windows_sandbox_path` (a bare name is searched on the client's
+/// `PATH`, like `SandboxModule`) and applies `--experimental_use_windows_sandbox`
+/// (`SandboxModule.shouldUseWindowsSandbox`). Returns the binary to use, if the Windows sandbox
+/// is enabled.
+fn resolve_windows_sandbox(
+    parsed: &ParsedCommandOptions,
+    client_env: &BTreeMap<String, String>,
+) -> Result<Option<PathBuf>, String> {
+    let raw = opt_last(parsed, "experimental_use_windows_sandbox").unwrap_or_default();
+    let mode = if raw.is_empty() {
+        WindowsSandboxMode::Auto
+    } else {
+        WindowsSandboxMode::parse(&raw).map_err(|_| {
+            flag_err(
+                "experimental_use_windows_sandbox",
+                &raw,
+                "not a tri-state".to_string(),
+            )
+        })?
+    };
+    let name = opt_last(parsed, "experimental_windows_sandbox_path")
+        .unwrap_or_else(|| "BazelSandbox.exe".to_string());
+    let path = if Path::new(&name).components().count() > 1 || Path::new(&name).is_absolute() {
+        PathBuf::from(&name)
+    } else {
+        zel_exec::windows_env::resolve_windows_executable(&name, client_env)
+            .unwrap_or_else(|| PathBuf::from(&name))
+    };
+    Ok(should_use_windows_sandbox(mode, &path)?.then_some(path))
+}
+
+pub(crate) fn exec_config_with_env(
+    parsed: &ParsedCommandOptions,
+    client_env: Option<&BTreeMap<String, String>>,
+) -> Result<ExecConfig, String> {
     let host = HostResources::detect();
     let jobs = match opt_last(parsed, "jobs") {
         Some(v) => resources::convert_jobs(&v, &host).map_err(|e| flag_err("jobs", &v, e))?,
@@ -201,7 +242,14 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
     av.dynamic = opt_bool(parsed, "internal_spawn_scheduler", true);
     // `RemoteModule`: the executor makes `remote` usable and part of the default strategy list.
     av.remote_exec = remote.remote_executor.is_some();
-    let any_sandbox = av.linux_sandbox || av.darwin_sandbox || av.process_wrapper_sandbox;
+    // Without a client environment (flag validation only) the binary cannot be located.
+    let windows_sandbox = match client_env {
+        Some(env) => resolve_windows_sandbox(parsed, env)?,
+        None => None,
+    };
+    av.windows_sandbox = windows_sandbox.is_some();
+    let any_sandbox =
+        av.linux_sandbox || av.darwin_sandbox || av.process_wrapper_sandbox || av.windows_sandbox;
     if !any_sandbox && strategy_opts.spawn_strategy.is_empty() {
         let mut defaults = Vec::new();
         if av.remote_exec {
@@ -294,6 +342,7 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
             "experimental_process_wrapper_graceful_sigterm",
             false,
         ),
+        windows_sandbox_path: windows_sandbox.map(|p| p.to_string_lossy().into_owned()),
         ..Default::default()
     };
     for p in sandbox_opts
@@ -631,6 +680,18 @@ pub(crate) fn build_runtime(
             Some(cfg.kill_delay),
         ));
     }
+    if let Some(ws) = cfg.sandbox.windows_sandbox_path.as_deref() {
+        if sandbox::windows_sandbox_supported(Path::new(ws)) {
+            runners.push(SandboxRunner::new(
+                SandboxKind::Windows,
+                &exec_root,
+                &sandbox_base,
+                cfg.sandbox.clone(),
+                client_env.clone(),
+                Some(cfg.kill_delay),
+            ));
+        }
+    }
     let host = HostResources::detect();
     let resources = ResourceManager::from_options(&cfg.local_resources, cfg.local_test_jobs, &host)
         .map_err(RuntimeError::Config)?;
@@ -867,7 +928,7 @@ pub(crate) fn run_build_actions(
     let invocation_id = reporter.invocation_id();
     let build_request_id = reporter.build_request_id();
     let mut fatal: Option<i32> = None;
-    let (jobs, runtime, quit_workers) = match exec_config(parsed)
+    let (jobs, runtime, quit_workers) = match exec_config_with_env(parsed, Some(client_env))
         .map_err(RuntimeError::Config)
         .and_then(|mut cfg| {
             cfg.remote.workspace = Some(PathBuf::from(workspace_dir.path_string()));
@@ -5263,6 +5324,44 @@ mod remote_setup_error_tests {
             format_remote_setup_error("unix:/tmp/remote.sock", unix_err),
             unix_err
         );
+    }
+
+    #[test]
+    fn windows_sandbox_flag_selection_and_errors() {
+        use super::{exec_config, exec_config_with_env};
+        use std::collections::BTreeMap;
+        use zel_options::ParsedCommandOptions;
+        let env = BTreeMap::new();
+        let parse = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            ParsedCommandOptions::parse_for_command("build", &a).unwrap()
+        };
+        // Default (auto) and `no` never register windows-sandbox without a usable binary, and
+        // `local` stays the default strategy.
+        for flags in [
+            &[][..],
+            &["--experimental_use_windows_sandbox=no"][..],
+            &["--experimental_use_windows_sandbox=auto"][..],
+        ] {
+            let cfg = exec_config_with_env(&parse(flags), Some(&env)).unwrap();
+            assert!(cfg.sandbox.windows_sandbox_path.is_none(), "{flags:?}");
+        }
+        // `yes` without a valid binary is a configuration error.
+        let err = exec_config_with_env(
+            &parse(&[
+                "--experimental_use_windows_sandbox=yes",
+                "--experimental_windows_sandbox_path=/no/such/windows-sandbox.exe",
+            ]),
+            Some(&env),
+        )
+        .err()
+        .expect("yes without binary must fail");
+        assert!(
+            err.contains("windows-sandbox explicitly requested but"),
+            "{err}"
+        );
+        // Flag validation without a client environment does not probe for the binary.
+        assert!(exec_config(&parse(&["--experimental_use_windows_sandbox=yes"])).is_ok());
     }
 
     #[test]

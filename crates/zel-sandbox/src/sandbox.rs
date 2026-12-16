@@ -54,6 +54,10 @@ pub struct SandboxOptions {
     pub process_wrapper_path: Option<String>,
     /// Optional path to `linux-sandbox` binary (`LinuxSandboxUtil.getLinuxSandbox`).
     pub linux_sandbox_path: Option<String>,
+    /// `--experimental_windows_sandbox_path`: the external `windows-sandbox` binary
+    /// (`WindowsSandboxUtil`). When unset, the Windows runner isolates through its sandbox
+    /// directory and the Job Object of the in-process wrapper only.
+    pub windows_sandbox_path: Option<String>,
 }
 
 impl Default for SandboxOptions {
@@ -74,6 +78,7 @@ impl Default for SandboxOptions {
             process_wrapper_graceful_sigterm: false,
             process_wrapper_path: None,
             linux_sandbox_path: None,
+            windows_sandbox_path: None,
         }
     }
 }
@@ -120,6 +125,8 @@ pub enum SandboxKind {
     ProcessWrapper,
     Darwin,
     Linux,
+    /// `WindowsSandboxedSpawnRunner` (`--experimental_use_windows_sandbox`).
+    Windows,
 }
 
 impl SandboxKind {
@@ -128,6 +135,7 @@ impl SandboxKind {
             SandboxKind::ProcessWrapper => "processwrapper-sandbox",
             SandboxKind::Darwin => "darwin-sandbox",
             SandboxKind::Linux => "linux-sandbox",
+            SandboxKind::Windows => "windows-sandbox",
         }
     }
 }
@@ -541,6 +549,57 @@ pub fn darwin_sandbox_supported() -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     })
+}
+
+/// `WindowsSandboxedSpawnRunner.isSupported`: only on Windows, and only when `binary` (the
+/// `--experimental_windows_sandbox_path` value) names an existing file.
+pub fn windows_sandbox_supported(binary: &Path) -> bool {
+    cfg!(windows) && binary.is_file()
+}
+
+/// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):
+/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-N] [-w writable]... [-b blocked]... -- <argv>`.
+#[derive(Debug, Clone, Default)]
+pub struct WindowsSandboxCommandLineBuilder {
+    pub binary: String,
+    pub working_directory: Option<String>,
+    pub timeout: Option<Duration>,
+    pub kill_delay: Option<Duration>,
+    pub allow_network: bool,
+    pub writable_paths: Vec<String>,
+    pub blocked_paths: Vec<String>,
+}
+
+impl WindowsSandboxCommandLineBuilder {
+    pub fn build(&self, argv: &[String]) -> Vec<String> {
+        let mut out = vec![self.binary.clone()];
+        if let Some(w) = &self.working_directory {
+            out.push("-W".into());
+            out.push(w.clone());
+        }
+        if let Some(t) = self.timeout {
+            out.push("-T".into());
+            out.push(t.as_secs().to_string());
+        }
+        if let Some(k) = self.kill_delay {
+            out.push("-t".into());
+            out.push(k.as_secs().to_string());
+        }
+        if self.allow_network {
+            out.push("-N".into());
+        }
+        for w in &self.writable_paths {
+            out.push("-w".into());
+            out.push(w.clone());
+        }
+        for b in &self.blocked_paths {
+            out.push("-b".into());
+            out.push(b.clone());
+        }
+        out.push("--".into());
+        out.extend(argv.iter().cloned());
+        out
+    }
 }
 
 /// `ProcessWrapperSandboxedSpawnRunner.isSupported`: any POSIX system with the wrapper.
@@ -2201,6 +2260,7 @@ impl SandboxRunner {
         let mut argv = spawn.argv.clone();
         let mut debug_output: Option<String> = None;
         let mut linux_sandbox_used = false;
+        let mut windows_sandbox_used = false;
         let pw_bin = self
             .options
             .process_wrapper_path
@@ -2434,7 +2494,24 @@ impl SandboxRunner {
                 }
             }
         }
-        let use_external_timeout = linux_sandbox_used || external_pw_used;
+        if self.kind == SandboxKind::Windows {
+            if let Some(bin) = self.options.windows_sandbox_path.clone() {
+                let b = WindowsSandboxCommandLineBuilder {
+                    binary: bin,
+                    working_directory: Some(
+                        layout.sandbox_exec_root.to_string_lossy().into_owned(),
+                    ),
+                    timeout: timeout_dur,
+                    kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
+                    allow_network: requires_network(spawn, self.options.default_allow_network),
+                    writable_paths: layout.writable_dirs.iter().cloned().collect(),
+                    blocked_paths: self.inaccessible_paths().into_iter().collect(),
+                };
+                argv = b.build(&argv);
+                windows_sandbox_used = true;
+            }
+        }
+        let use_external_timeout = linux_sandbox_used || external_pw_used || windows_sandbox_used;
         let opt = ProcessWrapperOptions {
             graceful_sigterm: graceful,
             timeout_secs: if use_external_timeout {
@@ -3379,5 +3456,51 @@ mod tests {
         let r_custom = rewrite_windows_local_env(&custom, &client, "C:/Fallback");
         assert_eq!(r_custom["SYSTEMROOT"], r"D:\Win");
         assert!(!r_custom.contains_key("SystemRoot"));
+    }
+}
+
+#[cfg(test)]
+mod windows_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn windows_sandbox_command_line() {
+        let b = WindowsSandboxCommandLineBuilder {
+            binary: "ws.exe".into(),
+            working_directory: Some("sb/execroot".into()),
+            timeout: Some(Duration::from_secs(5)),
+            kill_delay: Some(Duration::from_secs(2)),
+            allow_network: true,
+            writable_paths: vec!["out".into()],
+            blocked_paths: vec!["secret".into()],
+        };
+        assert_eq!(
+            b.build(&["cmd".into(), "/c".into()]),
+            [
+                "ws.exe",
+                "-W",
+                "sb/execroot",
+                "-T",
+                "5",
+                "-t",
+                "2",
+                "-N",
+                "-w",
+                "out",
+                "-b",
+                "secret",
+                "--",
+                "cmd",
+                "/c"
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_sandbox_unsupported_off_windows_or_missing_binary() {
+        assert!(!windows_sandbox_supported(Path::new(
+            "/definitely/missing/ws.exe"
+        )));
+        assert_eq!(SandboxKind::Windows.name(), "windows-sandbox");
     }
 }
