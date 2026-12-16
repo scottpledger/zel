@@ -338,6 +338,7 @@ fn native_http_get_once(
                     retry_wait: std::time::Duration::from_millis(100),
                     retry_max_timeout: ctx.tuning.http_connector_retry_max_timeout,
                 };
+                crate::download::reset_resume_failures();
                 crate::download::resume_partial(&cfg, 0, None, e, &mut |extra, _| {
                     let mut hdrs = auth_hdrs.clone();
                     hdrs.extend(extra.iter().cloned());

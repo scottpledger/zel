@@ -187,6 +187,16 @@ fn sys_lock(_file: &fs::File, _exclusive: bool, _blocking: bool) -> io::Result<b
     Ok(true)
 }
 
+/// How a garbage-collection pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcOutcome {
+    Completed,
+    /// Stopped early because cancellation was requested.
+    Cancelled,
+    /// Another process holds the cache lock, or there is no cache yet.
+    Skipped,
+}
+
 impl RepoContentsCache {
     pub fn new(path: &Path) -> Self {
         Self {
@@ -303,7 +313,7 @@ impl RepoContentsCache {
 
     /// Garbage collection: deletes entries older than `max_age` as well as identical duplicate entries.
     pub fn run_gc(&self, max_age: Duration) -> io::Result<()> {
-        self.run_gc_cancellable(max_age, None)
+        self.run_gc_cancellable(max_age, None).map(|_| ())
     }
 
     /// Like [`run_gc`](Self::run_gc), but stops early (keeping everything not yet visited) once
@@ -312,14 +322,14 @@ impl RepoContentsCache {
         &self,
         max_age: Duration,
         cancel: Option<&std::sync::atomic::AtomicBool>,
-    ) -> io::Result<()> {
+    ) -> io::Result<GcOutcome> {
         let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
         if !self.path.exists() {
-            return Ok(());
+            return Ok(GcOutcome::Skipped);
         }
         // Exclude concurrent cache users; if another process is using or collecting the cache, skip.
         let Some(lock) = GcLock::acquire(&self.path, true, false)? else {
-            return Ok(());
+            return Ok(GcOutcome::Skipped);
         };
         let cutoff = if max_age.is_zero() {
             None
@@ -351,7 +361,7 @@ impl RepoContentsCache {
 
         let entries = match fs::read_dir(&self.path) {
             Ok(e) => e,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(GcOutcome::Skipped),
         };
 
         for entry in entries.flatten() {
@@ -417,9 +427,15 @@ impl RepoContentsCache {
 
         // Everything evictable has been renamed into the trash; release the lock before the
         // (slow) recursive delete so cache users are not blocked behind it.
+        // Sampled before the slow delete: a later cancel request does not make this pass partial.
+        let was_cancelled = cancelled();
         drop(lock);
         let _ = remove_dir_all(&trash_dir);
-        Ok(())
+        Ok(if was_cancelled {
+            GcOutcome::Cancelled
+        } else {
+            GcOutcome::Completed
+        })
     }
 }
 

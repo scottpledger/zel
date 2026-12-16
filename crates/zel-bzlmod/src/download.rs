@@ -1212,6 +1212,11 @@ pub(crate) fn resume_partial(
     })
 }
 
+/// Starts a fresh resume budget (one per fetched URL).
+pub(crate) fn reset_resume_failures() {
+    RESUME_FAILURES.with(|c| c.set(0));
+}
+
 thread_local! {
     /// Failed `Range` continuations of the URL currently being fetched.
     static RESUME_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1617,7 +1622,7 @@ impl Downloader {
             let mut any_retryable = false;
             for url in &urls {
                 // Each URL gets its own resume budget.
-                RESUME_FAILURES.with(|c| c.set(0));
+                reset_resume_failures();
                 match self.fetch_one(url, req, attempt) {
                     Ok(data) => {
                         if let Some(c) = &checksum {
