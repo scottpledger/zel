@@ -28,13 +28,41 @@ pub struct LiveSink {
     terminal_size: Mutex<Option<(usize, usize)>>,
     history: Mutex<(Vec<u8>, Vec<u8>)>,
     /// `<output_base>/command.log` while the command runs (`CommandLogModule` live tee).
-    command_log: Mutex<Option<std::fs::File>>,
+    command_log: Mutex<CommandLog>,
+}
+
+/// State of the live `command.log` tee. The file is only created (truncated) once the command
+/// produces output or finishes, so a command that bails out early leaves the previous log alone.
+#[derive(Default)]
+enum CommandLog {
+    #[default]
+    Off,
+    Pending(std::path::PathBuf),
+    Open(std::fs::File),
+}
+
+impl CommandLog {
+    fn file(&mut self) -> Option<&mut std::fs::File> {
+        if let CommandLog::Pending(p) = self {
+            match std::fs::File::create(&*p) {
+                Ok(f) => *self = CommandLog::Open(f),
+                Err(_) => *self = CommandLog::Off,
+            }
+        }
+        match self {
+            CommandLog::Open(f) => Some(f),
+            _ => None,
+        }
+    }
 }
 
 impl LiveSink {
     /// Drains everything written so far: `(stdout, stderr)`.
     pub fn drain(&self) -> (Vec<u8>, Vec<u8>) {
         let (mut out, mut err) = (Vec::new(), Vec::new());
+        // Hold the log lock across take + write so `finish_command_log` can never close the log
+        // between the two and lose the bytes.
+        let mut log = self.command_log.lock().unwrap_or_else(|e| e.into_inner());
         for b in self
             .buffers
             .lock()
@@ -45,16 +73,12 @@ impl LiveSink {
             err.extend(b.take_err());
         }
         if !out.is_empty() || !err.is_empty() {
-            if let Some(f) = self
-                .command_log
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-            {
+            if let Some(f) = log.file() {
                 use std::io::Write;
                 let _ = f.write_all(&err);
                 let _ = f.write_all(&out);
             }
+            drop(log);
             let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
             h.0.extend_from_slice(&out);
             h.1.extend_from_slice(&err);
@@ -117,9 +141,8 @@ pub fn set_current(sink: Option<Arc<LiveSink>>) {
 pub fn start_command_log(path: &std::path::Path) {
     CURRENT.with(|c| {
         if let Some(s) = c.borrow().as_ref() {
-            if let Ok(f) = std::fs::File::create(path) {
-                *s.command_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
-            }
+            *s.command_log.lock().unwrap_or_else(|e| e.into_inner()) =
+                CommandLog::Pending(path.to_path_buf());
         }
     });
 }
@@ -132,12 +155,15 @@ pub fn finish_command_log(stderr: &[u8], stdout: &[u8]) -> bool {
             return false;
         };
         let mut guard = s.command_log.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(mut f) = guard.take() else {
+        if matches!(*guard, CommandLog::Off) {
             return false;
-        };
+        }
         use std::io::Write;
-        let _ = f.write_all(stderr);
-        let _ = f.write_all(stdout);
+        if let Some(f) = guard.file() {
+            let _ = f.write_all(stderr);
+            let _ = f.write_all(stdout);
+        }
+        *guard = CommandLog::Off;
         true
     })
 }
@@ -175,6 +201,29 @@ pub fn register_ui(ui: Arc<UiEventHandler>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn command_log_is_created_lazily_and_keeps_old_log_on_early_exit() {
+        let dir = std::env::temp_dir().join(format!("zel-live-log-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("command.log");
+        std::fs::write(&path, b"previous").unwrap();
+        let sink = Arc::new(LiveSink::default());
+        set_current(Some(Arc::clone(&sink)));
+        start_command_log(&path);
+        // A command that exits before producing output must not clobber the previous log.
+        assert_eq!(std::fs::read(&path).unwrap(), b"previous");
+        let buf = Arc::new(BufferOutErr::default());
+        register(buf.clone());
+        use zel_events::ui::OutErr;
+        buf.err(b"e\n");
+        buf.out(b"o\n");
+        let _ = sink.drain();
+        assert!(finish_command_log(b"tail-e\n", b"tail-o\n"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"e\no\ntail-e\ntail-o\n");
+        set_current(None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use zel_events::ui::UiOptions;
 
     #[test]

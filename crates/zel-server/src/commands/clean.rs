@@ -546,6 +546,9 @@ impl BlazeRuntime {
         } else if expunge {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
+            // The move takes `server/server.pid.txt` with it: tell the PidFileWatcher this is an
+            // intentional shutdown before it can notice the file is gone.
+            self.shutdown_requested.store(true, Ordering::SeqCst);
             match move_output_base_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
@@ -564,7 +567,11 @@ impl BlazeRuntime {
                         return fail(stderr, format!("{}: {e}", real_tmp.display()));
                     }
                 }
-                Err(e) => return fail(stderr, format!("{}: {e}", output_base.display())),
+                Err(e) => {
+                    // Nothing moved: the server keeps running.
+                    self.shutdown_requested.store(false, Ordering::SeqCst);
+                    return fail(stderr, format!("{}: {e}", output_base.display()));
+                }
             }
         } else {
             self.skyframe.evaluator.clear();
