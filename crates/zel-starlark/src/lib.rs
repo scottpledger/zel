@@ -17,6 +17,7 @@
 //! Mirrors `src/main/java/net/starlark/java` and `build/lib/packages`.
 
 pub mod bigint;
+pub mod debug;
 pub mod eval;
 pub mod profiler;
 pub mod semantics;
@@ -224,6 +225,8 @@ pub struct EvalContext {
     pub post_assign_hook: Option<PostAssignHook>,
     /// Nesting depth inside top-level `if` / `for` statement blocks.
     pub stmt_block_depth: usize,
+    /// Debugger hook invoked before every statement (see [`debug::Debugger`]).
+    pub debugger: Option<Arc<dyn debug::Debugger>>,
 }
 
 impl Default for EvalContext {
@@ -269,6 +272,7 @@ impl EvalContext {
             pending_dup_kw: None,
             captured_prints: None,
             print_handler: None,
+            debugger: None,
             locate_errors: std::env::var("ZEL_LOCATE_ERRORS").is_ok(),
             builtin_error: None,
             cur_call_loc: Location::default(),
@@ -282,6 +286,7 @@ impl EvalContext {
             stmt_block_depth: 0,
         };
         ctx.init_builtins();
+        ctx.debugger = debug::global_debugger();
         ctx
     }
 
@@ -709,6 +714,9 @@ impl EvalContext {
         self.thread
             .check_step(self.semantics.max_computation_steps)?;
         crate::profiler::record_sample(&self.thread);
+        if let Some(debugger) = self.debugger.clone() {
+            debugger.before_statement(self, &stmt.location());
+        }
         match stmt {
             Stmt::Pass(_) | Stmt::Var { .. } | Stmt::TypeAlias { .. } => Ok(ControlFlow::None),
             Stmt::Break(_) => Ok(ControlFlow::Break),

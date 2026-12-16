@@ -267,6 +267,15 @@ pub struct EvaluationStats {
     pub function_calls: usize,
     /// Rebuilt nodes whose new value equalled the old one (change pruning).
     pub pruned: Vec<SkyKey>,
+    /// Rebuilt nodes whose value changed, with the dependencies that changed since their
+    /// previous evaluation.
+    pub changed: Vec<EvaluationChange>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EvaluationChange {
+    pub key: SkyKey,
+    pub changed_deps: Vec<SkyKey>,
 }
 
 #[derive(Debug)]
@@ -468,6 +477,29 @@ struct Core {
     graph: Graph,
     run: RunState,
     transient_errors: HashSet<SkyKey>,
+    /// Changes accumulated by every evaluation since the last [`InMemoryMemoizingEvaluator::reset_change_log`]
+    /// (`dump --skyframe=changed` reports on the whole command, which evaluates several times).
+    change_log: ChangeLog,
+}
+
+/// Evaluation-level change report accumulated over one command.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ChangeLog {
+    /// Nodes whose value changed, with the dependencies that changed since their last evaluation.
+    pub changed: Vec<EvaluationChange>,
+    /// Rebuilt nodes that evaluated to an equal value, which stopped the invalidation.
+    pub pruned: Vec<SkyKey>,
+}
+
+/// Result of [`InMemoryMemoizingEvaluator::focus`] (`SkyframeFocuser`).
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct FocusResult {
+    /// Active leaves and everything that transitively depends on them (kept in full).
+    pub working_set: Vec<SkyKey>,
+    /// Direct dependencies of the working set outside of it, kept as value-only leaves.
+    pub frontier: Vec<SkyKey>,
+    /// Number of nodes swept from the graph.
+    pub removed: usize,
 }
 
 struct LookupView<'a> {
@@ -511,6 +543,7 @@ impl InMemoryMemoizingEvaluator {
                 graph: Graph::default(),
                 run: RunState::empty(),
                 transient_errors: HashSet::new(),
+                change_log: ChangeLog::default(),
             }),
             cv: Condvar::new(),
             eval_lock: Mutex::new(()),
@@ -725,6 +758,82 @@ impl InMemoryMemoizingEvaluator {
         victims.len()
     }
 
+    /// Changes recorded by all evaluations since the last [`Self::reset_change_log`].
+    pub fn change_log(&self) -> ChangeLog {
+        self.core.lock().unwrap().change_log.clone()
+    }
+
+    /// Starts a new change report (called at the start of every command).
+    pub fn reset_change_log(&self) {
+        self.core.lock().unwrap().change_log = ChangeLog::default();
+    }
+
+    /// Skyfocus (`SkyframeFocuser`): keeps only the nodes a developer working on `is_active`
+    /// leaves needs for incremental builds and drops the rest of the graph.
+    ///
+    /// The *working set* is every active node plus its transitive reverse dependencies. The
+    /// *frontier* is the set of direct dependencies of the working set that are outside of it;
+    /// they keep their values but lose their own dependency edges, so everything below them is
+    /// swept. Returns the computed sets and the number of removed nodes.
+    pub fn focus(&self, is_active: impl Fn(&SkyKey) -> bool) -> FocusResult {
+        let _serial = self.eval_lock.lock().unwrap();
+        let mut core = self.core.lock().unwrap();
+        let mut working: HashSet<SkyKey> = core
+            .graph
+            .nodes
+            .keys()
+            .filter(|k| is_active(k))
+            .cloned()
+            .collect();
+        let mut stack: Vec<SkyKey> = working.iter().cloned().collect();
+        while let Some(k) = stack.pop() {
+            let rdeps: Vec<SkyKey> = core.graph.nodes[&k].rdeps.iter().cloned().collect();
+            for r in rdeps {
+                if core.graph.nodes.contains_key(&r) && working.insert(r.clone()) {
+                    stack.push(r);
+                }
+            }
+        }
+        let mut frontier: HashSet<SkyKey> = HashSet::new();
+        for k in &working {
+            for d in core.graph.nodes[k].deps.iter().flatten() {
+                if !working.contains(d) && core.graph.nodes.contains_key(d) {
+                    frontier.insert(d.clone());
+                }
+            }
+        }
+        let doomed: Vec<SkyKey> = core
+            .graph
+            .nodes
+            .keys()
+            .filter(|k| !working.contains(*k) && !frontier.contains(*k))
+            .cloned()
+            .collect();
+        for k in &doomed {
+            core.graph.nodes.remove(k);
+            core.transient_errors.remove(k);
+        }
+        for k in &frontier {
+            if let Some(n) = core.graph.nodes.get_mut(k) {
+                n.deps.clear();
+            }
+        }
+        // No surviving node may reference a swept node (frontier nodes lost all their deps).
+        for n in core.graph.nodes.values_mut() {
+            n.rdeps
+                .retain(|r| working.contains(r) || frontier.contains(r));
+        }
+        let mut working_set: Vec<SkyKey> = working.into_iter().collect();
+        let mut frontier: Vec<SkyKey> = frontier.into_iter().collect();
+        working_set.sort();
+        frontier.sort();
+        FocusResult {
+            working_set,
+            frontier,
+            removed: doomed.len(),
+        }
+    }
+
     /// Drops the entire graph (`clean` / `--discard_graph_edges`-style full reset).
     pub fn clear(&self) {
         let mut core = self.core.lock().unwrap();
@@ -915,6 +1024,12 @@ impl InMemoryMemoizingEvaluator {
         });
         let mut core = self.core.lock().unwrap();
         let run = std::mem::replace(&mut core.run, RunState::empty());
+        core.change_log
+            .changed
+            .extend(run.stats.changed.iter().cloned());
+        core.change_log
+            .pruned
+            .extend(run.stats.pruned.iter().cloned());
         let mut result = EvaluationResult {
             values: HashMap::new(),
             errors: HashMap::new(),
@@ -1302,6 +1417,24 @@ impl InMemoryMemoizingEvaluator {
             .map(|n| n.deps.iter().flatten().cloned().collect())
             .unwrap_or_default();
         let new_deps: HashSet<SkyKey> = groups.iter().flatten().cloned().collect();
+        let last_evaluated = core
+            .graph
+            .nodes
+            .get(key)
+            .map(|n| n.last_evaluated)
+            .unwrap_or(0);
+        let mut changed_deps: Vec<SkyKey> = new_deps
+            .iter()
+            .filter(|dep| {
+                core.graph
+                    .nodes
+                    .get(*dep)
+                    .map(|node| node.last_changed > last_evaluated)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        changed_deps.sort();
         for d in old_deps.difference(&new_deps) {
             if let Some(dn) = core.graph.nodes.get_mut(d) {
                 dn.rdeps.remove(key);
@@ -1323,6 +1456,10 @@ impl InMemoryMemoizingEvaluator {
             .unwrap_or(false);
         if !unchanged {
             node.last_changed = version;
+            core.run.stats.changed.push(EvaluationChange {
+                key: key.clone(),
+                changed_deps,
+            });
         } else {
             core.run.stats.pruned.push(key.clone());
         }

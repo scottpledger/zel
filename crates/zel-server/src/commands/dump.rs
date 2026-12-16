@@ -24,7 +24,7 @@ use zel_util::ExitCode;
 
 const WARNING_MESSAGE: &str = "This information is intended for consumption by developers only, and may change at any time. Script against it at your own risk!";
 
-const SKY_FUNCTIONS: &[SkyFunctionName] = &[
+pub(crate) const SKY_FUNCTIONS: &[SkyFunctionName] = &[
     SkyFunctionName::FILE_STATE,
     SkyFunctionName::FILE,
     SkyFunctionName::DIRECTORY_LISTING,
@@ -420,23 +420,18 @@ impl BlazeRuntime {
                     }
                 }
             }
-            "changed" => {
-                let _ = writeln!(out, "Values created or changed by the last command:");
-                let _ = writeln!(out);
-                let _ = writeln!(
-                    out,
-                    "Values re-evaluated to an equal value, which stopped the invalidation:"
-                );
-                let _ = writeln!(out);
-                let _ = writeln!(
-                    out,
-                    "Changed values without changed dependencies, the origins of the changes:"
-                );
-                let _ = writeln!(out);
-                let _ = writeln!(
-                    out,
-                    "Changed values and the changed dependencies that caused them:"
-                );
+            "changed" => crate::introspection::render_changed(ev, out),
+            "active_directories" => {
+                let state = self.focus_state.lock().unwrap();
+                for d in &state.active_directories {
+                    let _ = writeln!(out, "{d}");
+                }
+            }
+            "active_directories_frontier_deps" => {
+                let state = self.focus_state.lock().unwrap();
+                for k in state.frontier.iter().filter(|k| filter.find(&name(k))) {
+                    let _ = writeln!(out, "{}", name(k));
+                }
             }
             "function_graph" => {
                 let mut g: BTreeMap<String, BTreeMap<String, usize>> = BTreeMap::new();
@@ -592,15 +587,12 @@ impl BlazeRuntime {
                 writeln_bytes(stderr, "ERROR: No display mode specified");
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-            // Native Rust values are not object graphs: report per-function node counts, the
-            // measurable analog of "count"/"summary".
-            let mut c: BTreeMap<String, usize> = BTreeMap::new();
-            for k in self.skyframe.evaluator.keys_by_function(SKY_FUNCTIONS) {
-                *c.entry(k.function_name().to_string()).or_default() += 1;
-            }
-            for (f, n) in c {
-                writeln_bytes(stdout, &format!("{n:>12} {f}"));
-            }
+            // Native Rust values are not object graphs: nodes are accounted per SkyFunction, with
+            // the debug rendering length standing in for retained bytes.
+            let opts = crate::introspection::parse_memory_words(&mode);
+            let rows =
+                crate::introspection::memory_stats(&self.skyframe.evaluator, SKY_FUNCTIONS, &opts);
+            stdout.extend_from_slice(crate::introspection::render_memory(&rows, &opts).as_bytes());
         }
         if skyframe != "off" {
             let filter_src = val("skykey_filter").unwrap_or_else(|| ".*".into());
