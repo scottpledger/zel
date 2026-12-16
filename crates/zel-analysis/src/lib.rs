@@ -34,6 +34,7 @@ pub mod objects;
 pub mod repo_mapping;
 pub mod runfiles;
 pub mod select;
+pub mod serialization;
 pub mod starlark_rule;
 pub mod transition;
 

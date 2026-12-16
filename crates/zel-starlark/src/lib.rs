@@ -21,6 +21,8 @@ pub mod debug;
 pub mod eval;
 pub mod profiler;
 pub mod semantics;
+mod serialization;
+pub use serialization::{set_host_codec, HostCodec};
 pub mod syntax;
 pub mod typecheck;
 pub mod types;

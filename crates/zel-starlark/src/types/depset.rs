@@ -249,6 +249,36 @@ impl Depset {
         self.depth
     }
 
+    /// Internal layout (`node_order`, `depth`, compacted leaf) needed to serialize this node.
+    pub(crate) fn layout(&self) -> (DepsetOrder, u32, Option<&Value>) {
+        (self.node_order, self.depth, self.singleton.as_ref())
+    }
+
+    /// Rebuilds a node from its serialized layout. `id` must not collide with ids handed out by
+    /// this process; the serialization layer derives a content-addressed id with the high bit set.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_layout(
+        id: u64,
+        order: DepsetOrder,
+        node_order: DepsetOrder,
+        direct: Vec<Value>,
+        transitive: Vec<Arc<Depset>>,
+        elem_type: Option<String>,
+        depth: u32,
+        singleton: Option<Value>,
+    ) -> Self {
+        Self {
+            id,
+            order,
+            node_order,
+            direct,
+            transitive,
+            elem_type,
+            depth,
+            singleton,
+        }
+    }
+
     /// Whether the set has no elements at all (Depset.truth() is !isEmpty()).
     pub fn is_empty(&self) -> bool {
         self.direct.is_empty() && self.transitive.iter().all(|t| t.is_empty())

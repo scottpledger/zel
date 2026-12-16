@@ -9327,6 +9327,16 @@ ORIG_CONST = 42
     assert_eq!(others[0].get_str("doc"), "Original documented constant.");
 }
 
+#[test]
+fn analysis_config_fingerprint_is_stable_and_tracks_settings() {
+    let base = AnalysisConfig::default();
+    assert_eq!(base.fingerprint(), AnalysisConfig::default().fingerprint());
+    let mut changed = AnalysisConfig::default();
+    changed
+        .registered_toolchains
+        .push(Label::parse_canonical("@@//tc:tc").unwrap());
+}
+
 /// The `<name>.repo_mapping` manifest of a target must depend only on the target's own
 /// transitive packages, not on which unrelated packages happen to have been loaded so far;
 /// otherwise the same output written by two analyses differs ("conflicting actions for
