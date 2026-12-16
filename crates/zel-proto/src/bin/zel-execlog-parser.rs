@@ -102,16 +102,19 @@ fn run() -> Result<(), String> {
     }
     if logs.len() == 1 {
         // Single log: stream records straight to the output.
-        let mut writer: Box<dyn Write> = match outputs.first() {
-            Some(path) => Box::new(BufWriter::new(
-                File::create(path).map_err(|e| format!("{path}: {e}"))?,
-            )),
-            None => Box::new(BufWriter::new(std::io::stdout().lock())),
+        let stream = |mut writer: &mut dyn Write| {
+            read_each(&logs[0], runner.as_deref(), &mut |record| {
+                exec_log::write_text(&mut writer, std::slice::from_ref(&record))
+            })
         };
-        read_each(&logs[0], runner.as_deref(), &mut |record| {
-            exec_log::write_text(&mut writer, std::slice::from_ref(&record))
-        })?;
-        return writer.flush().map_err(|e| e.to_string());
+        return match outputs.first() {
+            Some(path) => exec_log::write_atomic(path, |writer| stream(writer)),
+            None => {
+                let mut writer = BufWriter::new(std::io::stdout().lock());
+                stream(&mut writer)?;
+                writer.flush().map_err(|e| e.to_string())
+            }
+        };
     }
     let first = read(&logs[0], runner.as_deref())?;
     output(outputs.first().map(String::as_str), &first)?;

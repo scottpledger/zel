@@ -414,3 +414,29 @@ fn parser_reads_binary_log_whose_first_byte_is_an_open_brace() {
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("//:brace"));
 }
+
+#[test]
+fn converter_can_rewrite_its_input_in_place_and_keeps_output_on_failure() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join(format!(".execlog-inplace-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("bazel.log");
+    std::fs::write(&log, BAZEL_LOG).unwrap();
+    let run = |input: &std::path::Path, output: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_zel-execlog-converter"))
+            .args([
+                format!("--input=binary:{}", input.display()),
+                format!("--output=binary:{}", output.display()),
+            ])
+            .output()
+            .unwrap()
+    };
+    assert!(run(&log, &log).status.success());
+    assert_eq!(std::fs::read(&log).unwrap(), BAZEL_LOG);
+
+    let bad = dir.join("bad.log");
+    std::fs::write(&bad, [0xffu8; 8]).unwrap();
+    assert!(!run(&bad, &log).status.success());
+    assert_eq!(std::fs::read(&log).unwrap(), BAZEL_LOG);
+    let _ = std::fs::remove_dir_all(&dir);
+}

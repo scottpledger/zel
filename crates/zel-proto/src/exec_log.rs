@@ -45,6 +45,28 @@ pub fn read_each<R: Read>(
     }
 }
 
+/// Writes to a sibling temp file and renames it over `path` only on success, so
+/// the output is never truncated while the input (which may alias it) is read,
+/// and a failed conversion leaves any existing output untouched.
+pub fn write_atomic(
+    path: &str,
+    body: impl FnOnce(&mut std::io::BufWriter<std::fs::File>) -> Result<(), String>,
+) -> Result<(), String> {
+    let tmp = format!("{path}.tmp-{}", std::process::id());
+    let result = (|| {
+        let file = std::fs::File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?;
+        let mut writer = std::io::BufWriter::new(file);
+        body(&mut writer)?;
+        writer.flush().map_err(|e| e.to_string())?;
+        drop(writer);
+        std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 pub fn read<R: Read>(format: &str, input: &mut R) -> Result<Vec<Msg>, String> {
     match format {
         "binary" => read_binary(input),
