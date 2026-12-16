@@ -624,6 +624,13 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        if let Some(threshold) = st
+            .cfg
+            .option_str("experimental_remote_include_extraction_size_threshold")
+            .filter(|value| value.parse::<u64>().is_ok())
+        {
+            exec_reqs.insert("zel-include-extraction-threshold".to_string(), threshold);
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
 
@@ -748,6 +755,13 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
         cc_build_exec_reqs(&fc, &action_name, cc_kw(pos, kw, 100, "execution_requirements"));
     if st.cfg.bool_option("cc_include_scanning", false) {
         exec_reqs.insert("zel-include-scanning".to_string(), String::new());
+        if let Some(threshold) = st
+            .cfg
+            .option_str("experimental_remote_include_extraction_size_threshold")
+            .filter(|value| value.parse::<u64>().is_ok())
+        {
+            exec_reqs.insert("zel-include-extraction-threshold".to_string(), threshold);
+        }
     }
     let env = cc_build_compile_env(&fc, &action_name, &vars, &exec_reqs)?;
     let param_file = if fc.is_enabled("compiler_param_file") {

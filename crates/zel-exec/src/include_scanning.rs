@@ -653,6 +653,47 @@ impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
     }
 }
 
+/// Extracts inclusions by running `grep-includes <input> <output> <c++|swig>` through `run`
+/// (`SpawnIncludeScanner.extractInclusions`). `run` receives the command line and executes it
+/// against the exec root, locally or through a remote strategy; the output file is then read back.
+pub struct GrepIncludesExtractor<'a> {
+    pub grep_includes: String,
+    pub file_type: &'a str,
+    pub run: &'a (dyn Fn(&[String]) -> io::Result<()> + Sync),
+}
+
+impl IncludeExtractor for GrepIncludesExtractor<'_> {
+    fn extract(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        let output = PathFragment::create(&format!("zel-grepped_includes_{}", self.file_type))
+            .get_relative(path);
+        let output_abs = execroot.get_relative(&output);
+        if let Some(parent) = output_abs.parent_directory() {
+            fs.create_directory_and_parents(&parent)
+                .map_err(|error| IncludeScanError(format!("cannot create {parent}: {error}")))?;
+        }
+        let command = vec![
+            self.grep_includes.clone(),
+            path.path_string().to_string(),
+            output.path_string().to_string(),
+            self.file_type.to_string(),
+        ];
+        (self.run)(&command).map_err(|error| {
+            IncludeScanError(format!("grep-includes failed on {path}: {error}"))
+        })?;
+        let bytes = fs.read_file(&output_abs).map_err(|error| {
+            IncludeScanError(format!("Error reading include file {output}: {error}"))
+        })?;
+        // grep-includes output is Latin-1.
+        let text: String = bytes.iter().map(|&b| b as char).collect();
+        parse_grep_includes_output(&text)
+    }
+}
+
 /// Parses `grep-includes` output: one inclusion per line, the first character giving the kind
 /// (`"` quote, `<` angle, `q` next-quote, `a` next-angle).
 pub fn parse_grep_includes_output(output: &str) -> Result<Vec<IncludeDirective>, IncludeScanError> {
@@ -1234,5 +1275,39 @@ mod tests {
             .unwrap()
             .rules
             .is_empty());
+    }
+
+    #[test]
+    fn grep_includes_extractor_runs_tool_and_reads_output() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/workspace"))
+            .unwrap();
+        fs.write_file(&PathFragment::create("/workspace/gen.h"), b"")
+            .unwrap();
+        let root = PathFragment::create("/workspace");
+        let run = |command: &[String]| -> io::Result<()> {
+            assert_eq!(command[0], "tools/grep-includes");
+            assert_eq!(command[1], "gen.h");
+            assert_eq!(command[3], "c++");
+            fs.write_file(&root.get_relative_str(&command[2]), b"\"dep.h\n")
+        };
+        let extractor = GrepIncludesExtractor {
+            grep_includes: "tools/grep-includes".into(),
+            file_type: "c++",
+            run: &run,
+        };
+        let found = extractor
+            .extract(&fs, &root, &PathFragment::create("gen.h"))
+            .unwrap();
+        assert_eq!(found[0].path, "dep.h");
+        let failing = |_: &[String]| -> io::Result<()> { Err(io::Error::other("boom")) };
+        let extractor = GrepIncludesExtractor {
+            grep_includes: "g".into(),
+            file_type: "c++",
+            run: &failing,
+        };
+        assert!(extractor
+            .extract(&fs, &root, &PathFragment::create("gen.h"))
+            .is_err());
     }
 }

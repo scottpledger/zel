@@ -2022,6 +2022,40 @@ fn scan_compile_inputs(
         }
         _ => include_scanning::IncludeHints::empty(),
     };
+    // Files over `zel-include-extraction-threshold` bytes (0 = all files) are extracted by running
+    // the toolchain's `grep-includes` (`zel-grep-includes`) instead of the in-process parser.
+    let run_tool = |command: &[String]| -> std::io::Result<()> {
+        let status = std::process::Command::new(command[0].as_str())
+            .args(&command[1..])
+            .current_dir(execroot.path_string())
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other(format!("exit status {status}")))
+        }
+    };
+    let grep = include_scanning::GrepIncludesExtractor {
+        grep_includes: execution_info
+            .get("zel-grep-includes")
+            .cloned()
+            .unwrap_or_default(),
+        file_type: "c++",
+        run: &run_tool,
+    };
+    let threshold = execution_info
+        .get("zel-include-extraction-threshold")
+        .and_then(|value| value.parse::<u64>().ok());
+    let threshold_extractor = include_scanning::ThresholdIncludeExtractor {
+        threshold: threshold.unwrap_or(0),
+        remote: &grep,
+    };
+    let extractor: &dyn include_scanning::IncludeExtractor =
+        if threshold.is_some() && execution_info.contains_key("zel-grep-includes") {
+            &threshold_extractor
+        } else {
+            &include_scanning::LocalIncludeExtractor
+        };
     let Ok(reachable) = include_scanning::scan_transitive_includes_with(
         fs,
         execroot,
@@ -2029,7 +2063,7 @@ fn scan_compile_inputs(
         &roots,
         &spawn.inputs,
         &hints,
-        &include_scanning::LocalIncludeExtractor,
+        extractor,
     ) else {
         return None;
     };
