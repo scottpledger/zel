@@ -2135,6 +2135,25 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
         Some(FileStateValue::RegularFile { size, .. }) if *size == 7
     ));
 
+    // FSEvents can still deliver the earlier `a.txt` edit and the `late_dir` creation. Let those
+    // settle (applying and re-evaluating after each report) before the edit under test.
+    let all = [k_a.clone(), k_b.clone(), k_missing.clone()];
+    let mut settled = false;
+    for _ in 0..40 {
+        let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
+        if diff == ModifiedFileSet::Nothing {
+            settled = true;
+            break;
+        }
+        crate::diff::apply_diff(&exec.evaluator, &diff);
+        assert!(!exec.evaluator.evaluate(&all).has_error());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    assert!(
+        settled,
+        "watcher kept reporting changes for untouched files"
+    );
+
     std::fs::write(
         dir.join("late_dir").join("item.txt"),
         "edited-after-upgrade",
