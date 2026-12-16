@@ -1151,8 +1151,8 @@ impl ReapiClient {
                     );
                     Ok(())
                 });
-            match r {
-                Ok(()) => match committed {
+            let check = |committed: Option<i64>, total_wire: i64| -> std::result::Result<(), GrpcStatus> {
+                match committed {
                     Some(c) if compress && (c == -1 || c == total_wire || c == d.size_bytes) => {
                         Ok(())
                     }
@@ -1165,7 +1165,10 @@ impl ReapiClient {
                         ),
                     )),
                     None => Err(GrpcStatus::new(code::INTERNAL, "no WriteResponse")),
-                },
+                }
+            };
+            match r {
+                Ok(()) => check(committed, total_wire),
                 Err(e) if e.code == code::ALREADY_EXISTS => Ok(()),
                 Err(e)
                     if e.code == code::UNAUTHENTICATED
@@ -1182,10 +1185,12 @@ impl ReapiClient {
                     uuid = uuid2.clone();
                     chunker.reset();
                     let mut msgs2 = Vec::new();
+                    let mut total_wire2: i64 = 0;
                     while let Some((off, bytes, is_last)) = chunker
                         .next_chunk()
                         .map_err(|ie| GrpcStatus::new(code::INTERNAL, ie.to_string()))?
                     {
+                        total_wire2 += bytes.len() as i64;
                         msgs2.push(
                             WriteRequest {
                                 resource_name: if off == 0 {
@@ -1205,7 +1210,8 @@ impl ReapiClient {
                     }
                     let mut it2 = msgs2.into_iter();
                     let mut c2 = None;
-                    self.cache
+                    let r2 = self
+                        .cache
                         .call(&format!("{BS}Write"), &mut it2, &opts, &mut |m| {
                             c2 = Some(
                                 WriteResponse::decode(&m)
@@ -1213,7 +1219,12 @@ impl ReapiClient {
                                     .committed_size,
                             );
                             Ok(())
-                        })
+                        });
+                    match r2 {
+                        Ok(()) => check(c2, total_wire2),
+                        Err(e) if e.code == code::ALREADY_EXISTS => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             }
