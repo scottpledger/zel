@@ -45,9 +45,16 @@ cargo test --workspace
 
 The experimental standalone Starlark interpreter is available with
 `cargo run -p zel-starlark --features cli --bin zel-starlark`. Pass `-- -c 'print(1)'`
-to execute a command, or omit `-c` for the basic REPL. Compound statements in the
-REPL are terminated by a blank line. The REPL does not yet support all multiline
-input forms, and the Starlark debugger server is not implemented.
+to execute a command, a file path to execute a file, or omit both for the REPL. The REPL
+accepts multiline input (open brackets, triple-quoted strings, `\` continuations); compound
+statements such as `def` and `for` are terminated by a blank line.
+
+Pass `--debug_port=PORT` (`0` picks a free port) to start the Starlark debugger server: the
+interpreter waits for a client speaking Bazel's length-delimited `starlark_debugging.proto`
+(breakpoints with optional conditions, stepping, pause, frame listing, value inspection and
+expression evaluation) to connect and send `StartDebugging`. The hook is the
+`zel_starlark::debug` module (`DebugServer`, `Debugger`). Wiring it to the
+`--experimental_skylark_debug*` build flags and analysis reset is not done yet.
 
 ### With Bazel (`@rules_rs`) or Zel (Self-Hosted)
 
