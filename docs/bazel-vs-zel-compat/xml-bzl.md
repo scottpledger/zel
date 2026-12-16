@@ -71,7 +71,7 @@ Exit codes match Bazel 9.3.2 (`7` for `query`, `1` for `build` and `test`), and 
 
 `zel test //tests/... --test_output=errors` passes **`136/136`** tests in `4.01s` elapsed / `4.13s` wall with `681` total actions (identical to Bazel 9.3.2's `681` actions under `--ignore_dev_dependency`), and now prints the full `Executed 136 out of 136 tests: 136 tests pass.` summary line.
 
-Minor behavioral difference (non-blocking): Bazel 9.3.2 fails `test //tests/...` unless `--ignore_dev_dependency` is passed because Bazel eagerly parses all registered toolchains (including `@go_toolchains//:all` from the `gazelle` dev dependency, hitting `cgo.bzl`'s removed `CcInfo`) even for targets that do not request a Go toolchain. Zel evaluates registered toolchains lazily, so `//tests/...` passes both with and without `--ignore_dev_dependency` (`0.38s` warm elapsed).
+Resolved difference: Bazel 9.3.2 fails `test //tests/...` unless `--ignore_dev_dependency` is passed because Bazel eagerly loads every registered toolchain pattern (including `@go_toolchains//:all` from the `gazelle` dev dependency, hitting `cgo.bzl`'s removed `CcInfo`) as soon as any target needs a toolchain. Zel now expands all registered toolchain patterns on first toolchain resolution too (`RegisteredToolchainsFunction`), so it fails the same way and passes with `--ignore_dev_dependency`.
 
 ## Root cause and remaining status
 

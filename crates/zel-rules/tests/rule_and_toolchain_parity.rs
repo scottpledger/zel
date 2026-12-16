@@ -1101,7 +1101,7 @@ top_rule(name = "top", dep = ":d")
 }
 
 #[test]
-fn lazy_toolchain_resolution_skips_unrelated_toolchains_and_later_external_patterns() {
+fn toolchain_resolution_expands_every_registered_pattern_but_analyzes_only_matching_toolchains() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use zel_rules::PatternExpander;
 
@@ -1224,13 +1224,10 @@ use_a(name = "u2")
     });
     let mut acfg = AnalysisConfig::new();
     acfg.expander = Some(expander.clone());
-    // Main-repo pattern satisfies `type_a`; trailing external pattern for a nonexistent repo must
-    // never be expanded because `type_a` is already matched.
-    acfg.toolchain_patterns = vec![
-        "//:all".to_string(),
-        "@@unrelated_external_repo//:all".to_string(),
-    ];
-    let r = TargetResolver::new(loader, acfg);
+    // `RegisteredToolchainsFunction`: the first pattern already satisfies `type_a`, but every
+    // registered pattern is still expanded (and its packages loaded) once a toolchain is needed.
+    acfg.toolchain_patterns = vec!["//:all".to_string(), "//:tc_b".to_string()];
+    let r = TargetResolver::new(loader.clone(), acfg);
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
 
     for target in ["//:u1", "//:u2"] {
@@ -1243,11 +1240,11 @@ use_a(name = "u2")
         assert_eq!(fields["val"].as_str(), Some("alpha"));
     }
 
-    // Pattern expansion is memoized across targets and never touched the trailing external repo.
-    assert_eq!(expander.calls.load(Ordering::SeqCst), 1);
+    // Pattern expansion is memoized across targets: each registered pattern is expanded once.
+    assert_eq!(expander.calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         *expander.expanded_patterns.lock().unwrap(),
-        vec!["//:all".to_string()]
+        vec!["//:all".to_string(), "//:tc_b".to_string()]
     );
     // Unrelated toolchain `//:tc_b` (different toolchain_type) must never have been analyzed.
     let analyzed_labels: Vec<String> = r
@@ -1259,6 +1256,20 @@ use_a(name = "u2")
         !analyzed_labels.iter().any(|l| l == "//:tc_b"),
         "unrelated toolchain //:tc_b should not be analyzed: {analyzed_labels:?}"
     );
+
+    // A registered pattern that cannot be loaded fails every target that needs a toolchain, even
+    // though an earlier pattern already provides the requested type (Bazel evaluates
+    // `RegisteredToolchainsFunction` as a whole); a target that needs no toolchain is unaffected.
+    let mut bad = AnalysisConfig::new();
+    bad.expander = Some(expander.clone());
+    bad.toolchain_patterns = vec!["//:all".to_string(), "//:no_such_toolchain".to_string()];
+    let r = TargetResolver::new(loader, bad);
+    let err = r
+        .analyze(&Label::parse_canonical("//:u1").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("no_such_toolchain"), "{err}");
+    r.analyze(&Label::parse_canonical("//:impl_a").unwrap(), &cfg)
+        .unwrap();
 }
 
 #[test]
