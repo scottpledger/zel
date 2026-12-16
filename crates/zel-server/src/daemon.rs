@@ -120,12 +120,14 @@ fn run_repo_contents_cache_gc_task(
     cancel: &AtomicBool,
     output_base: &std::path::Path,
     server_pid: u32,
-) {
+) -> bool {
     let started = Instant::now();
     let cache = zel_bzlmod::repo_contents_cache::RepoContentsCache::new(&cfg.cache_path);
+    let mut skipped = false;
     let msg = match cache.run_gc_cancellable(cfg.max_age, Some(cancel)) {
         Ok(outcome) => {
             use zel_bzlmod::repo_contents_cache::GcOutcome;
+            skipped = outcome == GcOutcome::Skipped;
             let status = match outcome {
                 GcOutcome::Completed => "completed",
                 GcOutcome::Cancelled => "cancelled",
@@ -149,6 +151,7 @@ fn run_repo_contents_cache_gc_task(
         zel_exec::layout::server_start_secs(),
         &msg,
     );
+    skipped
 }
 
 fn run_disk_cache_gc_task(
@@ -717,8 +720,10 @@ pub fn serve_grpc(
     let mut idle_tasks_done = false;
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
-    let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
+    let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<bool>)> = None;
     let mut repo_cache_gc_done_epoch: Option<u64> = None;
+    // A pass that found the cache busy is retried after this instant.
+    let mut repo_cache_gc_retry_at: Option<Instant> = None;
     let mut pid_file_lost = false;
     loop {
         let mut accepted_client = false;
@@ -882,7 +887,11 @@ pub fn serve_grpc(
         // per idle period after `repo_contents_cache_gc_idle_delay`.
         if repo_cache_gc.as_ref().is_some_and(|(_, h)| h.is_finished()) {
             if let Some((_, h)) = repo_cache_gc.take() {
-                let _ = h.join();
+                if h.join().unwrap_or(false) {
+                    // Another server holds a lease on the cache: try again later this period.
+                    repo_cache_gc_done_epoch = None;
+                    repo_cache_gc_retry_at = Some(Instant::now() + Duration::from_secs(60));
+                }
             }
         }
         // Renewed activity cancels a running pass so it never holds the cache lock against it.
@@ -897,6 +906,7 @@ pub fn serve_grpc(
             && no_running_cmd
             && repo_cache_gc.is_none()
             && d.active_connections.load(Ordering::SeqCst) == 0
+            && repo_cache_gc_retry_at.is_none_or(|t| Instant::now() >= t)
         {
             let epoch = d.activity_epoch.load(Ordering::SeqCst);
             if repo_cache_gc_done_epoch != Some(epoch) {

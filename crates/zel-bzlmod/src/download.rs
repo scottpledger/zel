@@ -1251,16 +1251,11 @@ fn hardlink_output(src: &Path, out: &Path) -> bool {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // A link shares the entry's mode, so only entries that are fine as an output are linked
+        // (never relaxing the entry's permissions): no exec bits, not world-writable.
         match fs::metadata(src).map(|m| m.permissions().mode() & 0o777) {
-            Ok(0o644) => {}
-            // Entries are only replaced by rename, never rewritten, so normalising the mode
-            // (e.g. 0664 under umask 002) is safe; copy if we are not allowed to.
-            Ok(_) => {
-                if fs::set_permissions(src, fs::Permissions::from_mode(0o644)).is_err() {
-                    return false;
-                }
-            }
-            Err(_) => return false,
+            Ok(m) if m & 0o111 == 0 && m & 0o002 == 0 => {}
+            _ => return false,
         }
     }
     if let Some(parent) = out.parent() {
@@ -1527,9 +1522,10 @@ impl Downloader {
         if let Some(c) = &checksum {
             if let Ok(existing) = fs::read(&req.output) {
                 if c.matches(&existing) {
-                    if req.executable && is_shared_file(&req.output) {
-                        // The output may be a hardlink of the cache entry; chmod must not touch it.
-                        self.write_output(&req.output, &existing, true)?;
+                    if (req.executable || !req.may_hardlink) && is_shared_file(&req.output) {
+                        // The output may be a hardlink of the cache entry; neither chmod nor a
+                        // later in-place write by the rule may touch it.
+                        self.write_output(&req.output, &existing, req.executable)?;
                     } else {
                         self.set_mode(&req.output, req.executable)?;
                     }
@@ -1990,6 +1986,16 @@ impl Downloader {
                     .map(|(_, v)| v.clone())
                     .filter(|v| !v.is_empty())
                     .ok_or_else(|| fe("Redirect without Location header", false))?;
+                // A strong ETag does not prove that a different URL serves the same entity, so
+                // a continuation is only moved to another URL when the checksum verifies the
+                // assembled body; otherwise this attempt fails and the download restarts.
+                if request_checksum(&req.sha256, &req.integrity)
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    return Err(fe("Range continuation was redirected", true));
+                }
                 let next = url.join(&loc).map_err(|e| fe(e, false))?;
                 if !matches!(next.scheme.as_str(), "http" | "https") {
                     return Err(fe("Redirect to unsupported scheme", false));
@@ -3558,11 +3564,10 @@ mod tests {
         });
         let mut dl = quick();
         dl.retries = 2;
-        dl.download(&req(
-            vec![format!("http://127.0.0.1:{port}/f")],
-            d.join("out"),
-        ))
-        .unwrap();
+        // The redirect is only followed because the checksum verifies the assembled body.
+        let mut r = req(vec![format!("http://127.0.0.1:{port}/f")], d.join("out"));
+        r.sha256 = crate::hash::sha256_hex(b"abcdef");
+        dl.download(&r).unwrap();
         assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
     }
 

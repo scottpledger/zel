@@ -344,42 +344,18 @@ fn native_http_get_once(
                 };
                 crate::download::reset_resume_failures();
                 crate::download::resume_partial(&cfg, 0, None, e, &mut |extra, _| {
-                    // Continuations follow redirects too, re-resolving credentials per hop and
-                    // keeping the Range/If-Range headers.
-                    let mut u = current.clone();
-                    let mut u_str = current_url_str.clone();
-                    let mut seen = vec![u.to_url_string()];
-                    for _ in 0..=REGISTRY_MAX_REDIRECTS {
-                        let mut hdrs =
-                            auth_for(&u, &u_str).map_err(|m| crate::download::fe(m, false))?;
-                        hdrs.extend(extra.iter().cloned());
-                        let r = hop_to(&u, &hdrs)?;
-                        if !matches!(r.code, 301 | 302 | 303 | 307 | 308) {
-                            return Ok(r);
-                        }
-                        let loc = r
-                            .headers
-                            .iter()
-                            .rev()
-                            .find(|(k, _)| k == "location")
-                            .map(|(_, v)| v.clone())
-                            .filter(|v| !v.is_empty())
-                            .ok_or_else(|| {
-                                crate::download::fe("Redirect without Location header", false)
-                            })?;
-                        let next = u.join(&loc).map_err(|m| crate::download::fe(m, false))?;
-                        if !matches!(next.scheme.as_str(), "http" | "https") {
-                            return Err(crate::download::fe(format!("Bad Location: {loc}"), false));
-                        }
-                        let next_str = next.to_url_string();
-                        if seen.contains(&next_str) {
-                            return Err(crate::download::fe("Redirect loop detected", false));
-                        }
-                        seen.push(next_str.clone());
-                        u_str = next_str;
-                        u = next;
+                    // Registry files carry no checksum, so a redirect cannot be shown to serve
+                    // the same entity: the continuation fails and the fetch restarts.
+                    let mut hdrs = auth_hdrs.clone();
+                    hdrs.extend(extra.iter().cloned());
+                    let r = hop(&hdrs)?;
+                    if matches!(r.code, 301 | 302 | 303 | 307 | 308) {
+                        return Err(crate::download::fe(
+                            "Range continuation was redirected",
+                            true,
+                        ));
                     }
-                    Err(crate::download::fe("Redirect loop detected", false))
+                    Ok(r)
                 })
                 .map_err(|e| (e.retryable, e.msg))?
             }

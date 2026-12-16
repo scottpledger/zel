@@ -61,32 +61,45 @@ fn idle_gc_registry() -> &'static IdleGcRegistry {
 /// they cover. While a command runs, its `external/*` repositories stay symlinked into the shared
 /// cache, so no other daemon's idle GC may evict them (their exclusive, non-blocking lock attempt
 /// then skips).
-type LeaseMap = std::collections::HashMap<PathBuf, (PathBuf, GcLock)>;
+type LeaseMap = std::collections::HashMap<PathBuf, Vec<(PathBuf, GcLock)>>;
 
 fn gc_leases() -> &'static std::sync::Mutex<LeaseMap> {
     static L: std::sync::OnceLock<std::sync::Mutex<LeaseMap>> = std::sync::OnceLock::new();
     L.get_or_init(Default::default)
 }
 
-/// Releases the cache lease of `output_base` (end of its command).
+/// Releases every cache lease of `output_base` (end of its command).
 pub fn release_gc_lease(output_base: &Path) {
     if let Ok(mut m) = gc_leases().lock() {
         m.remove(output_base);
     }
 }
 
-/// Takes a shared lease on `cache_path` for `output_base`'s running command (a lease on the same
-/// path is kept; a different path is leased before the old one is dropped).
-pub fn acquire_gc_lease(output_base: &Path, cache_path: &Path) {
-    if gc_leases()
-        .lock()
-        .is_ok_and(|m| m.get(output_base).is_some_and(|(p, _)| p == cache_path))
-    {
-        return;
+/// Adds a shared lease on `cache_path` to the running command of `output_base`. Leases on the
+/// caches of earlier commands stay: reused `external/*` repositories may still link into them.
+/// Returns `false` when the cache cannot be leased (the caller may then not rely on it).
+pub fn acquire_gc_lease(output_base: &Path, cache_path: &Path) -> bool {
+    if gc_leases().lock().is_ok_and(|m| {
+        m.get(output_base)
+            .is_some_and(|v| v.iter().any(|(p, _)| p == cache_path))
+    }) {
+        return true;
     }
-    if let Ok(Some(lease)) = GcLock::acquire(cache_path, false, true) {
-        if let Ok(mut m) = gc_leases().lock() {
-            m.insert(output_base.to_path_buf(), (cache_path.to_path_buf(), lease));
+    match GcLock::acquire(cache_path, false, true) {
+        Ok(Some(lease)) => {
+            if let Ok(mut m) = gc_leases().lock() {
+                m.entry(output_base.to_path_buf())
+                    .or_default()
+                    .push((cache_path.to_path_buf(), lease));
+            }
+            true
+        }
+        _ => {
+            eprintln!(
+                "WARNING: could not take a lease on repository contents cache {}; background cleanup by other servers may evict repositories in use",
+                cache_path.display()
+            );
+            false
         }
     }
 }
@@ -96,7 +109,7 @@ pub fn acquire_gc_lease(output_base: &Path, cache_path: &Path) {
 /// bases cannot evict repositories this command is using. Clearing leaves a held lease alone.
 pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
     if let Some(c) = &cfg {
-        acquire_gc_lease(output_base, &c.cache_path);
+        let _ = acquire_gc_lease(output_base, &c.cache_path);
     }
     if let Ok(mut map) = idle_gc_registry().lock() {
         match cfg {
@@ -130,12 +143,20 @@ struct GcLock {
 impl GcLock {
     fn acquire(dir: &Path, exclusive: bool, blocking: bool) -> io::Result<Option<GcLock>> {
         fs::create_dir_all(dir)?;
-        let file = fs::OpenOptions::new()
+        let lock_path = dir.join(LOCK_PATH);
+        let file = match fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(dir.join(LOCK_PATH))?;
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            // A cache this user can read but not write (e.g. owned by another user) can still be
+            // leased: advisory shared locks only need a readable file.
+            Err(_) if !exclusive => fs::File::open(&lock_path)?,
+            Err(e) => return Err(e),
+        };
         if sys_lock(&file, exclusive, blocking)? {
             Ok(Some(GcLock { _file: file }))
         } else {

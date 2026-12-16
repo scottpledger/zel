@@ -585,7 +585,7 @@ impl BlazeRuntime {
         {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             if let Some(prev) = zel_bzlmod::repo_contents_cache::idle_gc_config(ob) {
-                zel_bzlmod::repo_contents_cache::acquire_gc_lease(ob, &prev.cache_path);
+                let _ = zel_bzlmod::repo_contents_cache::acquire_gc_lease(ob, &prev.cache_path);
             }
             zel_bzlmod::repo_contents_cache::register_idle_gc(ob, None);
         }
