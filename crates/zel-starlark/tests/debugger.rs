@@ -16,7 +16,7 @@ fn varint(out: &mut Vec<u8>, mut v: u64) {
 }
 
 fn field_bytes(out: &mut Vec<u8>, field: u32, b: &[u8]) {
-    varint(out, u64::from(field) << 3 | 2);
+    varint(out, (u64::from(field) << 3) | 2);
     varint(out, b.len() as u64);
     out.extend_from_slice(b);
 }
