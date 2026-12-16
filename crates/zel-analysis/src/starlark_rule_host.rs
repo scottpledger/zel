@@ -533,7 +533,7 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
             cov_env.extend(str_dict(v, "coverage_environment")?);
         }
         if let Some(v) = none_or(arg(pos, kw, 6, "coverage_support_files")) {
-            support.extend(files_in(v, "coverage_support_files").unwrap_or_default());
+            support.extend(files_in(v, "coverage_support_files")?);
         }
     }
     let support = dedup(support);
@@ -1318,6 +1318,10 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
                 .collect(),
         ),
         "fragments" => Value::Host("fragments".into(), "0".into()),
+        // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
+        // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the
+        // result is mutable (rules_cc `cc_binary` does `ctx.features.append(...)`), so it must
+        // not be frozen here.
         "features" => Value::List(Arc::new(Mutex::new(StarlarkList::new(
             feature_list(st, false).into_iter().map(Value::String).collect(),
         )))),

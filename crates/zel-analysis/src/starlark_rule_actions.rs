@@ -164,8 +164,7 @@ fn host_method(
                 st.cfg
                     .options
                     .get("stamp")
-                    .is_some_and(|v| parse_bazel_bool(v) == Some(true))
-                    && !st.cfg.is_exec,
+                    .is_some_and(|v| parse_bazel_bool(v) == Some(true)),
             )),
             "runfiles_enabled" => Ok(Value::Bool(st.cfg.env.runfiles_enabled)),
             "has_separate_genfiles_directory" => Ok(Value::Bool(st.cfg.has_separate_genfiles_directory())),
@@ -1466,7 +1465,36 @@ fn run_action(
                 shell_command = Some(c.clone());
             }
             Value::List(_) | Value::Tuple(_) => {
-                return err("'command' must be of type string. passing a sequence of strings as 'command' is deprecated. To temporarily disable this check, set --incompatible_run_shell_command_string=false.");
+                if st.cfg.bool_option("incompatible_run_shell_command_string", true) {
+                    return err("'command' must be of type string. passing a sequence of strings as 'command' is deprecated. To temporarily disable this check, set --incompatible_run_shell_command_string=false.");
+                }
+                if !arguments.is_empty() {
+                    return err("'arguments' must be empty if 'command' is a sequence of strings");
+                }
+                // `StarlarkActionFactory.runShell`: the sequence is the whole command line
+                // (`SpawnAction.Builder.setShellCommand(List<String>)`).
+                let items = match cmd {
+                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
+                    Value::Tuple(t) => t.clone(),
+                    _ => unreachable!(),
+                };
+                let mut argv = Vec::with_capacity(items.len());
+                for (i, item) in items.iter().enumerate() {
+                    match item {
+                        Value::String(s) => argv.push(s.clone()),
+                        other => {
+                            return err(format!(
+                                "at index {i} of command, got element of type {}, want string",
+                                type_name(other)
+                            ))
+                        }
+                    }
+                }
+                if argv.is_empty() {
+                    return err("'command' must not be an empty sequence");
+                }
+                spawn_exec = argv.remove(0);
+                spawn_args.push(CommandLineArgs { args: argv, param_file: None, deferred: None });
             }
             other => {
                 return err(format!(

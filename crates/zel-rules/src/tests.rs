@@ -6120,6 +6120,210 @@ check_rule = rule(
 }
 
 #[test]
+fn java_fragment_exposes_bytecode_optimization_and_test_support_fields() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    j = ctx.fragments.java
+    out = ctx.actions.declare_file("info.txt")
+    ctx.actions.write(out, "{}|{}|{}|{}|{}".format(
+        j.add_test_support_to_compile_deps,
+        j.bytecode_optimizer_mnemonic,
+        j.split_bytecode_optimization_pass,
+        j.bytecode_optimization_pass_actions,
+        j.enforce_proguard_file_extension,
+    ))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl, fragments = ["java"])
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    // Bazel 9 defaults.
+    assert_eq!(
+        analyze(&BuildConfigurationKey::target("k8", "fastbuild")),
+        "True|Proguard|False|1|False"
+    );
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    for (k, v) in [
+        (
+            "experimental_add_test_support_to_compile_time_deps",
+            "false",
+        ),
+        ("split_bytecode_optimization_pass", "true"),
+        ("bytecode_optimization_pass_actions", "4"),
+        ("enforce_proguard_file_extension", "true"),
+    ] {
+        cfg.options.insert(k.into(), v.into());
+    }
+    assert_eq!(analyze(&cfg), "False|Proguard|True|4|True");
+}
+
+#[test]
+fn ctx_features_stay_mutable_and_run_shell_accepts_sequences_when_not_incompatible() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _mutate_impl(ctx):
+    # rules_cc `cc_binary` appends to `ctx.features`; Bazel returns a thread-owned mutable copy.
+    ctx.features.append("x")
+    ctx.disabled_features.append("y")
+    return []
+
+mutate = rule(implementation = _mutate_impl)
+
+def _shell_impl(ctx):
+    out = ctx.actions.declare_file("o.txt")
+    ctx.actions.run_shell(outputs = [out], command = ["/bin/echo", "hi"])
+    return [DefaultInfo(files = depset([out]))]
+
+shell = rule(implementation = _shell_impl)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'mutate', 'shell')\nmutate(name = 'm')\nshell(name = 's')\n",
+        ),
+    ]);
+    let resolver = || {
+        TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        )
+    };
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver()
+        .analyze(&Label::parse_canonical("//:m").unwrap(), &cfg)
+        .unwrap();
+
+    // Default: sequences are rejected.
+    let err = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("--incompatible_run_shell_command_string=false"),
+        "{err}"
+    );
+
+    // `--noincompatible_run_shell_command_string`: the sequence is the whole command line.
+    let mut cfg = cfg.clone();
+    cfg.options.insert(
+        "incompatible_run_shell_command_string".into(),
+        "false".into(),
+    );
+    let ct = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::Spawn {
+        executable,
+        arguments,
+        ..
+    } = &ct.typed_actions[0].kind
+    else {
+        panic!("expected Spawn");
+    };
+    assert_eq!(executable, "/bin/echo");
+    assert_eq!(arguments[0].args, vec!["hi".to_string()]);
+}
+
+#[test]
+fn configuration_test_env_is_empty_for_non_test_rules_under_trim_test_configuration() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file("env.txt")
+    ctx.actions.write(out, ",".join(["%s=%s" % kv for kv in sorted(ctx.configuration.test_env.items())]))
+    return [DefaultInfo(files = depset([out]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let analyze = |cfg: &BuildConfigurationKey| {
+        let r = TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        );
+        let ct = r
+            .analyze(&Label::parse_canonical("//:p").unwrap(), cfg)
+            .unwrap();
+        let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+            panic!("expected FileWrite");
+        };
+        String::from_utf8(content.render()).unwrap()
+    };
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.env.test_env = vec![zel_util::action_env::EnvVar::Set(
+        "FOO".into(),
+        "bar".into(),
+    )];
+    // `--trim_test_configuration` (default): non-test rules do not see `--test_env`.
+    assert_eq!(analyze(&cfg), "");
+    cfg.options
+        .insert("trim_test_configuration".into(), "false".into());
+    assert_eq!(analyze(&cfg), "FOO=bar");
+}
+
+#[test]
+fn instrumented_files_info_rejects_invalid_coverage_support_files() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    return [coverage_common.instrumented_files_info(ctx, coverage_support_files = depset(["not a file"]))]
+
+probe = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(':defs.bzl', 'probe')\nprobe(name = 'p')\n"),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let r = TargetResolver::new(
+        PackageLoader::new(LoaderConfig::new(
+            ws.fs.clone(),
+            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        )),
+        AnalysisConfig::new(),
+    );
+    let err = r
+        .analyze(&Label::parse_canonical("//:p").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("coverage_support_files"), "{err}");
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (
