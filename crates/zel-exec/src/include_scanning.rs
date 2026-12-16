@@ -650,12 +650,14 @@ impl IncludeExtractor for LocalIncludeExtractor {
     }
 }
 
-/// Sources are scanned as UTF-8 when valid and as Latin-1 otherwise (as Bazel's scanner does), so
-/// stray non-UTF-8 bytes in comments or strings do not defeat pruning.
+/// Sources are scanned as UTF-8; stray non-UTF-8 bytes (e.g. in comments) are replaced rather than
+/// failing the scan.
 fn decode_source(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(text) => text.to_string(),
-        Err(_) => bytes.iter().map(|&byte| byte as char).collect(),
+        // Invalid bytes become U+FFFD: valid UTF-8 operands survive intact, and an operand with
+        // invalid bytes cannot resolve, so the scan fails closed instead of mis-resolving.
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -870,6 +872,17 @@ impl IncludeHints {
                     IncludeScanError(format!("Invalid hint replacement on: {line}\n  {error}"))
                 })?;
             }
+            if let Some(filter) = tokens.get(3) {
+                // A recursive wildcard must occupy a whole path segment (`**/x`, not `**.h`).
+                if filter
+                    .split('/')
+                    .any(|segment| segment.contains("**") && segment != "**")
+                {
+                    return Err(IncludeScanError(format!(
+                        "Invalid hint glob on: {line}\n  recursive wildcard must be its own segment"
+                    )));
+                }
+            }
             let pattern = Regex::new(&format!("^(?:{})$", tokens[1])).map_err(|error| {
                 IncludeScanError(format!("Malformed hint regex on: {line}\n  {error:?}"))
             })?;
@@ -1026,6 +1039,14 @@ fn capture_group_count(pattern: &str) -> usize {
     let (mut count, mut in_class, mut i) = (0, false, 0);
     while i < chars.len() {
         match chars[i] {
+            '\\' if chars.get(i + 1) == Some(&'Q') => {
+                // Skip a `\Q...\E` literal.
+                i += 2;
+                while i < chars.len() && !(chars[i] == '\\' && chars.get(i + 1) == Some(&'E')) {
+                    i += 1;
+                }
+                i += 1;
+            }
             '\\' => i += 1,
             '[' => in_class = true,
             ']' => in_class = false,
@@ -1454,6 +1475,8 @@ mod tests {
     fn malformed_hints_are_rejected() {
         assert!(IncludeHints::parse("file onlytwo tokens\n").is_err());
         assert!(IncludeHints::parse("bogus a b\n").is_err());
+        assert!(IncludeHints::parse("file third_party/a third_party **.h\n").is_err());
+        assert!(IncludeHints::parse("file third_party/\\Q(a)\\E third_party/\\1 *.h\n").is_err());
         assert!(IncludeHints::parse("file src/.* root *.h\n").is_err());
         assert!(IncludeHints::parse("file third_party/( root *.h\n").is_err());
         assert!(IncludeHints::parse("\n# only comments\n")

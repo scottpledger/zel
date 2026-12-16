@@ -2025,6 +2025,13 @@ fn scan_compile_inputs(
     // the full input set.
     let hints = match execution_info.get("zel-include-hints") {
         Some(path) if !path.is_empty() => {
+            // The hints file must be a declared input so its producer ran and changes are tracked.
+            if !inputs
+                .iter()
+                .any(|input| input.exec_path.path_string() == path)
+            {
+                return None;
+            }
             let Ok(bytes) = fs.read_file(&execroot.get_relative_str(path)) else {
                 return None;
             };
@@ -2041,9 +2048,13 @@ fn scan_compile_inputs(
     // Files over `zel-include-extraction-threshold` bytes (0 = all files) are extracted by running
     // the toolchain's `grep-includes` (`zel-grep-includes`) instead of the in-process parser.
     let run_tool = |command: &[String]| -> std::io::Result<()> {
-        let status = std::process::Command::new(command[0].as_str())
+        // Resolve the tool against the exec root (not the server's directory) and run it with a
+        // cleared environment.
+        let tool = execroot.get_relative_str(&command[0]);
+        let status = std::process::Command::new(tool.path_string())
             .args(&command[1..])
             .current_dir(execroot.path_string())
+            .env_clear()
             .status()?;
         if status.success() {
             Ok(())
@@ -2062,16 +2073,20 @@ fn scan_compile_inputs(
     let threshold = execution_info
         .get("zel-include-extraction-threshold")
         .and_then(|value| value.parse::<u64>().ok());
+    // The extraction tool must be a declared tool of the action.
+    let grep_declared = tools
+        .iter()
+        .any(|tool| tool.exec_path.path_string() == grep.grep_includes);
     let threshold_extractor = include_scanning::ThresholdIncludeExtractor {
         threshold: threshold.unwrap_or(0),
         remote: &grep,
     };
-    let extractor: &dyn include_scanning::IncludeExtractor =
-        if threshold.is_some() && execution_info.contains_key("zel-grep-includes") {
-            &threshold_extractor
-        } else {
-            &include_scanning::LocalIncludeExtractor
-        };
+    let extractor: &dyn include_scanning::IncludeExtractor = if threshold.is_some() && grep_declared
+    {
+        &threshold_extractor
+    } else {
+        &include_scanning::LocalIncludeExtractor
+    };
     let Ok(reachable) = include_scanning::scan_transitive_includes_with(
         fs,
         execroot,
