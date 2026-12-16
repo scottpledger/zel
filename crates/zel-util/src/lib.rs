@@ -43,6 +43,7 @@ pub mod java_regex;
 pub mod json;
 pub mod param_escaper;
 pub mod resource_converter;
+pub mod serialization;
 pub mod singlejar;
 pub mod terminal;
 pub mod zip;

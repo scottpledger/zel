@@ -2060,3 +2060,114 @@ mod tests {
         assert_eq!(fb.repository().name(), "unmapped");
     }
 }
+
+mod serialization_codecs {
+    use super::{Label, PackageIdentifier, RepositoryName};
+    use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError, Writer};
+
+    impl Encode for RepositoryName {
+        fn encode(&self, w: &mut Writer) -> Result<()> {
+            w.write_str(&self.name);
+            self.owner_repo_if_not_visible.encode(w)?;
+            w.write_str(&self.did_you_mean_suffix);
+            Ok(())
+        }
+    }
+
+    impl Decode for RepositoryName {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            Ok(Self {
+                name: r.read_string()?,
+                owner_repo_if_not_visible: Option::<Box<RepositoryName>>::decode(r)?,
+                did_you_mean_suffix: r.read_string()?,
+            })
+        }
+    }
+
+    impl Encode for PackageIdentifier {
+        fn encode(&self, w: &mut Writer) -> Result<()> {
+            self.repository.encode(w)?;
+            self.pkg_fragment.encode(w)
+        }
+    }
+
+    impl Decode for PackageIdentifier {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            let repository = RepositoryName::decode(r)?;
+            let pkg_fragment = zel_vfs::PathFragment::decode(r)?;
+            PackageIdentifier::create(repository, pkg_fragment)
+                .map_err(|e| SerializationError::malformed(e.to_string()))
+        }
+    }
+
+    impl Encode for Label {
+        fn encode(&self, w: &mut Writer) -> Result<()> {
+            self.package_identifier.encode(w)?;
+            w.write_str(&self.name);
+            w.write_bool(self.unambiguous_display);
+            Ok(())
+        }
+    }
+
+    impl Decode for Label {
+        fn decode(r: &mut Reader<'_>) -> Result<Self> {
+            let package = PackageIdentifier::decode(r)?;
+            let name = r.read_string()?;
+            let unambiguous = r.read_bool()?;
+            let label = Label::create(package, &name)
+                .map_err(|e| SerializationError::malformed(e.to_string()))?;
+            Ok(if unambiguous {
+                label.with_unambiguous_display()
+            } else {
+                label
+            })
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn roundtrip<T: Encode + Decode>(v: &T) -> T {
+            let mut w = Writer::new();
+            v.encode(&mut w).unwrap();
+            let bytes = w.into_bytes();
+            let mut r = Reader::new(&bytes);
+            let out = T::decode(&mut r).unwrap();
+            r.finish().unwrap();
+            out
+        }
+
+        #[test]
+        fn labels_roundtrip_including_repositories() {
+            for raw in [
+                "//pkg/sub:target",
+                "@@rules_cc+//cc:defs.bzl",
+                "@@//:root",
+                "@@bazel_tools//tools/build_defs:x",
+            ] {
+                let label = Label::parse_canonical(raw).unwrap();
+                assert_eq!(roundtrip(&label), label, "{raw}");
+                assert_eq!(
+                    roundtrip(&label).canonical_form(),
+                    label.canonical_form()
+                );
+            }
+            let unambiguous = Label::parse_canonical("//a:b")
+                .unwrap()
+                .with_unambiguous_display();
+            assert_eq!(
+                roundtrip(&unambiguous).unambiguous_canonical_form(),
+                unambiguous.unambiguous_canonical_form()
+            );
+        }
+
+        #[test]
+        fn non_visible_repository_roundtrips() {
+            let repo = RepositoryName::create_non_visible("missing", &RepositoryName::main());
+            let back = roundtrip(&repo);
+            assert_eq!(back, repo);
+            assert_eq!(back.owner_repo_if_not_visible(), repo.owner_repo_if_not_visible());
+        }
+    }
+}

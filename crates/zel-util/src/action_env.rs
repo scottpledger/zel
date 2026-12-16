@@ -930,3 +930,21 @@ mod tests {
         );
     }
 }
+
+impl crate::serialization::Encode for ActionEnvironment {
+    fn encode(&self, w: &mut crate::serialization::Writer) -> crate::serialization::Result<()> {
+        self.fixed.encode(w)?;
+        self.inherited.encode(w)?;
+        self.unset.encode(w)
+    }
+}
+
+impl crate::serialization::Decode for ActionEnvironment {
+    fn decode(r: &mut crate::serialization::Reader<'_>) -> crate::serialization::Result<Self> {
+        Ok(Self {
+            fixed: crate::serialization::Decode::decode(r)?,
+            inherited: crate::serialization::Decode::decode(r)?,
+            unset: crate::serialization::Decode::decode(r)?,
+        })
+    }
+}
