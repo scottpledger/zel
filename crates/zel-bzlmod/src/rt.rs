@@ -639,16 +639,6 @@ impl Rt {
             );
             opts.experimental_scale_timeouts = 1.0;
         }
-        crate::repo_contents_cache::register_idle_gc(
-            &opts.output_base,
-            opts.repo_contents_cache.clone().map(|cache_path| {
-                crate::repo_contents_cache::IdleGcConfig {
-                    cache_path,
-                    max_age: opts.download_tuning.repo_contents_cache_gc_max_age,
-                    idle_delay: opts.download_tuning.repo_contents_cache_gc_idle_delay,
-                }
-            }),
-        );
         Arc::new_cyclic(|me| Rt {
             opts,
             lock: Mutex::new(LockState::default()),

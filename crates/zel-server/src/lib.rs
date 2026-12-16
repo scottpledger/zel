@@ -577,6 +577,13 @@ impl BlazeRuntime {
             self.dirs.install_base.path_string(),
         )));
         self.command_seq.fetch_add(1, Ordering::SeqCst);
+        // Idle repo contents cache GC settings are (re)registered by commands that open a module
+        // session; clearing them here keeps a stale cache path from outliving the command that
+        // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).
+        zel_bzlmod::repo_contents_cache::register_idle_gc(
+            std::path::Path::new(self.dirs.output_base.path_string()),
+            None,
+        );
         let args: Vec<String> = req
             .arg
             .iter()

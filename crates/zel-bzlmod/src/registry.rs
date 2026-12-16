@@ -317,16 +317,36 @@ fn native_http_get_once(
         } else {
             crate::netrc::resolve_netrc_headers(&current_url_str, &ctx.client_env)
         };
-        let resp = crate::download::native_http_get_single_hop(
-            &current,
-            &auth_hdrs,
-            &ctx.client_env,
-            connect_timeout,
-            io_timeout,
-            Some(io_timeout),
-            ctx.tls_config.as_deref(),
-        )
-        .map_err(|e| (e.retryable, e.msg))?;
+        let hop = |hdrs: &[(String, String)]| {
+            crate::download::native_http_get_single_hop(
+                &current,
+                hdrs,
+                &ctx.client_env,
+                connect_timeout,
+                io_timeout,
+                Some(io_timeout),
+                ctx.tls_config.as_deref(),
+            )
+        };
+        let resp = match hop(&auth_hdrs) {
+            Ok(r) => r,
+            // A body that broke off mid-transfer is continued with a `Range` request when the
+            // server supports it (`RetryingInputStream`).
+            Err(e) if e.partial.is_some() => {
+                let cfg = crate::download::ResumeConfig {
+                    retries: 2,
+                    retry_wait: std::time::Duration::from_millis(100),
+                    retry_max_timeout: ctx.tuning.http_connector_retry_max_timeout,
+                };
+                crate::download::resume_partial(&cfg, 0, None, e, &mut |extra, _| {
+                    let mut hdrs = auth_hdrs.clone();
+                    hdrs.extend(extra.iter().cloned());
+                    hop(&hdrs)
+                })
+                .map_err(|e| (e.retryable, e.msg))?
+            }
+            Err(e) => return Err((e.retryable, e.msg)),
+        };
         let code = u32::from(resp.code);
         if matches!(resp.code, 301 | 302 | 303 | 307 | 308) {
             let loc = resp

@@ -2309,6 +2309,8 @@ fn dispatch_object_inner(
                 canonical_id,
                 context: urls.first().cloned().unwrap_or_default(),
                 archive_type: type_suffix.clone().unwrap_or_default(),
+                // Only extracted archives are never touched by the rule afterwards.
+                may_hardlink: extract_after,
             };
             let extract_opts = if extract_after {
                 Some(ExtractOptions {

@@ -1018,6 +1018,193 @@ fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+/// The retry knobs `resume_partial` needs.
+pub(crate) struct ResumeConfig {
+    pub(crate) retries: u32,
+    pub(crate) retry_wait: Duration,
+    pub(crate) retry_max_timeout: Duration,
+}
+
+/// Mid-body resume (`RetryingInputStream`): when a transfer broke off after some bytes and the
+/// server advertised `Accept-Ranges: bytes`, re-request `Range: bytes=<offset>-` and append the
+/// `206` continuation. Resuming needs a way to know the entity did not change: a strong `ETag`
+/// (sent as `If-Range`) or a checksum (`verified_later`) that the assembled body is checked
+/// against. Any other outcome is the original error. The attempts come out of the same budget
+/// as the outer retry loop (`cfg.retries - attempt`).
+pub(crate) fn resume_partial(
+    cfg: &ResumeConfig,
+    attempt: u32,
+    checksum: Option<&Checksum>,
+    mut err: FetchError,
+    hop: &mut dyn FnMut(&[(String, String)], u32) -> Result<SingleHopResponse, FetchError>,
+) -> Result<SingleHopResponse, FetchError> {
+    let Some(partial) = err.partial.take() else {
+        return Err(err);
+    };
+    let SingleHopResponse {
+        code,
+        reason,
+        headers: resp_headers,
+        mut body,
+    } = *partial;
+    let header = |h: &[(String, String)], k: &str| {
+        h.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone())
+    };
+    let accepts_ranges = header(&resp_headers, "accept-ranges")
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
+    let etag = header(&resp_headers, "etag").filter(|v| !v.starts_with("W/"));
+    // The checksum describes the decoded file, so it cannot vouch for an encoded body.
+    let encoded = header(&resp_headers, "content-encoding")
+        .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"));
+    if code != 200
+        || body.is_empty()
+        || !accepts_ranges
+        || (etag.is_none() && (checksum.is_none() || encoded))
+    {
+        return Err(err);
+    }
+    // The total entity size, from `Content-Length` and later `Content-Range` totals.
+    let mut total =
+        header(&resp_headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+    // `bytes <start>-<end>/<total>` -> (start, end, total)
+    let parse_range = |r: &SingleHopResponse| -> Option<(usize, usize, Option<u64>)> {
+        if r.code != 206 {
+            return None;
+        }
+        let v = header(&r.headers, "content-range")?;
+        let v = v.trim().strip_prefix("bytes ")?;
+        let (span, tot) = v.split_once('/')?;
+        let (start, end) = span.split_once('-')?;
+        Some((
+            start.trim().parse().ok()?,
+            end.trim().parse().ok()?,
+            tot.trim().parse().ok(),
+        ))
+    };
+    let mut finished_cleanly = false;
+    let mut last_err = err;
+    // Only failed continuations are charged, and they come out of the budget the outer retry
+    // loop also draws on, so a flaky server cannot multiply the request count.
+    // Every attempt may still try one continuation, so the final retry is never left without
+    // recovery; the shared count only limits the extra ones.
+    let budget = (cfg.retries + 1)
+        .saturating_sub(attempt)
+        .saturating_sub(RESUME_FAILURES.with(|c| c.get()))
+        .max(u32::from(cfg.retries > 0));
+    let mut failures = 0u32;
+    let mut hops = 0u32;
+    while failures < budget && hops < 100_000 {
+        if total.is_some_and(|n| body.len() as u64 >= n) {
+            break;
+        }
+        hops += 1;
+        let mut wait = cfg.retry_wait;
+        if !cfg.retry_max_timeout.is_zero() {
+            wait = wait.min(cfg.retry_max_timeout);
+        }
+        std::thread::sleep(wait);
+        let mut h: Vec<(String, String)> =
+            vec![("Range".to_string(), format!("bytes={}-", body.len()))];
+        if let Some(e) = &etag {
+            h.push(("If-Range".to_string(), e.clone()));
+        }
+        let mut failed = true;
+        match hop(&h, attempt.saturating_add(failures + 1)) {
+            Ok(r) => {
+                if let Some((start, end, tot)) = parse_range(&r) {
+                    // A complete continuation covers exactly its advertised span, and its
+                    // total must agree with what is already known.
+                    let consistent = start == body.len()
+                        && end
+                            .checked_add(1)
+                            .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
+                        && tot.is_none_or(|t| {
+                            total.is_none_or(|k| k == t) && t >= (end as u64).saturating_add(1)
+                        })
+                        // An unknown total (`*`) is only safe with a checksum to verify.
+                        && (tot.is_some() || total.is_some() || checksum.is_some());
+                    if !consistent {
+                        return Err(fe("Inconsistent Content-Range in resumed response", true));
+                    }
+                    total = total.or(tot);
+                    failed = r.body.is_empty();
+                    body.extend_from_slice(&r.body);
+                    finished_cleanly = true;
+                } else if r.code == 200 {
+                    // The server ignored the range (or the entity changed): take the fresh body.
+                    return Ok(r);
+                } else if r.code == 403
+                    || r.code == 408
+                    || r.code == 429
+                    || ((500..600).contains(&r.code) && r.code != 501 && r.code != 505)
+                {
+                    // Retryable statuses are retried like transport failures.
+                    last_err = fe(format!("GET returned {}", r.code), true);
+                } else {
+                    return Err(last_err);
+                }
+            }
+            Err(mut e) => {
+                if let Some(p) = e.partial.take() {
+                    // A truncated continuation must still lie within its advertised span.
+                    let valid = parse_range(&p).is_some_and(|(start, end, tot)| {
+                        start == body.len()
+                            && end.checked_add(1).is_some_and(|e| {
+                                start.checked_add(p.body.len()).is_some_and(|got| got <= e)
+                            })
+                            && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                            && (tot.is_some() || total.is_some() || checksum.is_some())
+                    });
+                    if valid {
+                        if total.is_none() {
+                            total = parse_range(&p).and_then(|(_, _, t)| t);
+                        }
+                        failed = p.body.is_empty();
+                        body.extend_from_slice(&p.body);
+                    }
+                }
+                last_err = e;
+            }
+        }
+        if failed {
+            failures += 1;
+            RESUME_FAILURES.with(|c| c.set(c.get() + 1));
+        }
+        if finished_cleanly && total.is_none_or(|n| body.len() as u64 >= n) {
+            break;
+        }
+        finished_cleanly = false;
+    }
+    let complete = match total {
+        Some(n) => body.len() as u64 == n,
+        None => finished_cleanly,
+    };
+    if !complete {
+        if let Some(n) = total {
+            return Err(fe(
+                format!(
+                    "Download size mismatch: Content-Length was {} but got {} bytes",
+                    n,
+                    body.len()
+                ),
+                true,
+            ));
+        }
+        return Err(fe(last_err.msg, true));
+    }
+    // Without a validator the pieces may come from different entity versions: let the
+    // checksum decide, and retry the whole download if it disagrees.
+    if etag.is_none() && checksum.is_some_and(|c| !c.matches(&body)) {
+        return Err(fe("Resumed download failed checksum verification", true));
+    }
+    Ok(SingleHopResponse {
+        code,
+        reason,
+        headers: resp_headers,
+        body,
+    })
+}
+
 thread_local! {
     /// Failed `Range` continuations of the current `Downloader::download` call.
     static RESUME_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1100,6 +1287,10 @@ pub struct DownloadRequest {
     pub context: String,
     /// Optional archive type (`gz`, `tgz`, `tar.gz`, ...) used to suppress double gunzip.
     pub archive_type: String,
+    /// The output is known not to be modified after the download (`download_and_extract`
+    /// archives), so `--experimental_repository_cache_hardlinks` may link it
+    /// (`DownloadManager`'s `mayHardlink`).
+    pub may_hardlink: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1330,6 +1521,7 @@ impl Downloader {
                             // An executable output must not share its inode with the cache entry
                             // (chmod would change the entry too), so it is always copied.
                             if !(self.cache_hardlinks
+                                && req.may_hardlink
                                 && !req.executable
                                 && hardlink_output(&f, &req.output))
                             {
@@ -1740,191 +1932,51 @@ impl Downloader {
         }
     }
 
-    /// Mid-body resume (`RetryingInputStream`): when a transfer broke off after some bytes and the
-    /// server advertised `Accept-Ranges: bytes`, re-request `Range: bytes=<offset>-` and append the
-    /// `206` continuation. Resuming needs a way to know the entity did not change: a strong `ETag`
-    /// (sent as `If-Range`) or a checksum (`verified_later`) that the assembled body is checked
-    /// against. Any other outcome is the original error. The attempts come out of the same budget
-    /// as the outer retry loop (`self.retries - attempt`).
-    fn resume_partial(
+    /// One continuation request: `extra` (`Range`/`If-Range`) is added to the headers of every hop,
+    /// and redirects are followed with per-hop credentials like the initial request.
+    fn range_get(
         &self,
-        url: &Url,
-        headers: &[(String, String)],
+        start: &Url,
+        orig_url: &str,
+        req: &DownloadRequest,
+        extra: &[(String, String)],
         attempt: u32,
-        checksum: Option<&Checksum>,
-        mut err: FetchError,
     ) -> Result<SingleHopResponse, FetchError> {
-        let Some(partial) = err.partial.take() else {
-            return Err(err);
-        };
-        let SingleHopResponse {
-            code,
-            reason,
-            headers: resp_headers,
-            mut body,
-        } = *partial;
-        let header = |h: &[(String, String)], k: &str| {
-            h.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone())
-        };
-        let accepts_ranges = header(&resp_headers, "accept-ranges")
-            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
-        let etag = header(&resp_headers, "etag").filter(|v| !v.starts_with("W/"));
-        // The checksum describes the decoded file, so it cannot vouch for an encoded body.
-        let encoded = header(&resp_headers, "content-encoding")
-            .is_some_and(|v| !v.trim().eq_ignore_ascii_case("identity"));
-        if code != 200
-            || body.is_empty()
-            || !accepts_ranges
-            || (etag.is_none() && (checksum.is_none() || encoded))
-        {
-            return Err(err);
-        }
-        // The total entity size, from `Content-Length` and later `Content-Range` totals.
-        let mut total =
-            header(&resp_headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
-        // `bytes <start>-<end>/<total>` -> (start, end, total)
-        let parse_range = |r: &SingleHopResponse| -> Option<(usize, usize, Option<u64>)> {
-            if r.code != 206 {
-                return None;
+        let mut url = start.clone();
+        let mut current_url_str = orig_url.to_string();
+        let mut visited: Vec<String> = vec![url.to_url_string()];
+        for _ in 0..=self.max_redirects {
+            let mut headers = self.headers_for(&current_url_str, req, &url)?;
+            if is_compressed_extension(url.path()) {
+                headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
             }
-            let v = header(&r.headers, "content-range")?;
-            let v = v.trim().strip_prefix("bytes ")?;
-            let (span, tot) = v.split_once('/')?;
-            let (start, end) = span.split_once('-')?;
-            Some((
-                start.trim().parse().ok()?,
-                end.trim().parse().ok()?,
-                tot.trim().parse().ok(),
-            ))
-        };
-        let mut finished_cleanly = false;
-        let mut last_err = err;
-        // Only failed continuations are charged, and they come out of the budget the outer retry
-        // loop also draws on, so a flaky server cannot multiply the request count.
-        // Every attempt may still try one continuation, so the final retry is never left without
-        // recovery; the shared count only limits the extra ones.
-        let budget = (self.retries + 1)
-            .saturating_sub(attempt)
-            .saturating_sub(RESUME_FAILURES.with(|c| c.get()))
-            .max(u32::from(self.retries > 0));
-        let mut failures = 0u32;
-        let mut hops = 0u32;
-        while failures < budget && hops < 100_000 {
-            if total.is_some_and(|n| body.len() as u64 >= n) {
-                break;
-            }
-            hops += 1;
-            let mut wait = self.retry_wait;
-            if !self.retry_max_timeout.is_zero() {
-                wait = wait.min(self.retry_max_timeout);
-            }
-            std::thread::sleep(wait);
-            let mut h: Vec<(String, String)> = headers
-                .iter()
-                .filter(|(k, _)| {
-                    !k.eq_ignore_ascii_case("range") && !k.eq_ignore_ascii_case("if-range")
-                })
-                .cloned()
-                .collect();
-            h.push(("Range".to_string(), format!("bytes={}-", body.len())));
-            if let Some(e) = &etag {
-                h.push(("If-Range".to_string(), e.clone()));
-            }
-            let mut failed = true;
-            match self.single_hop(url, &h, attempt.saturating_add(failures + 1)) {
-                Ok(r) => {
-                    if let Some((start, end, tot)) = parse_range(&r) {
-                        // A complete continuation covers exactly its advertised span, and its
-                        // total must agree with what is already known.
-                        let consistent = start == body.len()
-                            && end
-                                .checked_add(1)
-                                .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
-                            && tot.is_none_or(|t| {
-                                total.is_none_or(|k| k == t) && t >= (end as u64).saturating_add(1)
-                            })
-                            // An unknown total (`*`) is only safe with a checksum to verify.
-                            && (tot.is_some() || total.is_some() || checksum.is_some());
-                        if !consistent {
-                            return Err(fe("Inconsistent Content-Range in resumed response", true));
-                        }
-                        total = total.or(tot);
-                        failed = r.body.is_empty();
-                        body.extend_from_slice(&r.body);
-                        finished_cleanly = true;
-                    } else if r.code == 200 {
-                        // The server ignored the range (or the entity changed): take the fresh body.
-                        return Ok(r);
-                    } else if r.code == 403
-                        || r.code == 408
-                        || r.code == 429
-                        || ((500..600).contains(&r.code) && r.code != 501 && r.code != 505)
-                    {
-                        // Retryable statuses are retried like transport failures.
-                        last_err = fe(format!("GET returned {}", r.code), true);
-                    } else {
-                        return Err(last_err);
-                    }
+            headers.extend(extra.iter().cloned());
+            let resp = self.single_hop(&url, &headers, attempt)?;
+            if matches!(resp.code, 301 | 302 | 303 | 307) {
+                let loc = resp
+                    .headers
+                    .iter()
+                    .rev()
+                    .find(|(n, _)| n == "location")
+                    .map(|(_, v)| v.clone())
+                    .filter(|v| !v.is_empty())
+                    .ok_or_else(|| fe("Redirect without Location header", false))?;
+                let next = url.join(&loc).map_err(|e| fe(e, false))?;
+                if !matches!(next.scheme.as_str(), "http" | "https") {
+                    return Err(fe("Redirect to unsupported scheme", false));
                 }
-                Err(mut e) => {
-                    if let Some(p) = e.partial.take() {
-                        // A truncated continuation must still lie within its advertised span.
-                        let valid = parse_range(&p).is_some_and(|(start, end, tot)| {
-                            start == body.len()
-                                && end.checked_add(1).is_some_and(|e| {
-                                    start.checked_add(p.body.len()).is_some_and(|got| got <= e)
-                                })
-                                && tot.is_none_or(|t| total.is_none_or(|k| k == t))
-                                && (tot.is_some() || total.is_some() || checksum.is_some())
-                        });
-                        if valid {
-                            if total.is_none() {
-                                total = parse_range(&p).and_then(|(_, _, t)| t);
-                            }
-                            failed = p.body.is_empty();
-                            body.extend_from_slice(&p.body);
-                        }
-                    }
-                    last_err = e;
+                let next_str = next.to_url_string();
+                if visited.contains(&next_str) {
+                    return Err(fe("Redirect loop detected", false));
                 }
+                visited.push(next_str.clone());
+                current_url_str = next_str;
+                url = next;
+                continue;
             }
-            if failed {
-                failures += 1;
-                RESUME_FAILURES.with(|c| c.set(c.get() + 1));
-            }
-            if finished_cleanly && total.is_none_or(|n| body.len() as u64 >= n) {
-                break;
-            }
-            finished_cleanly = false;
+            return Ok(resp);
         }
-        let complete = match total {
-            Some(n) => body.len() as u64 == n,
-            None => finished_cleanly,
-        };
-        if !complete {
-            if let Some(n) = total {
-                return Err(fe(
-                    format!(
-                        "Download size mismatch: Content-Length was {} but got {} bytes",
-                        n,
-                        body.len()
-                    ),
-                    true,
-                ));
-            }
-            return Err(fe(last_err.msg, true));
-        }
-        // Without a validator the pieces may come from different entity versions: let the
-        // checksum decide, and retry the whole download if it disagrees.
-        if etag.is_none() && checksum.is_some_and(|c| !c.matches(&body)) {
-            return Err(fe("Resumed download failed checksum verification", true));
-        }
-        Ok(SingleHopResponse {
-            code,
-            reason,
-            headers: resp_headers,
-            body,
-        })
+        Err(fe("Too many redirects", false))
     }
 
     fn http_or_https_get(
@@ -1948,16 +2000,17 @@ impl Downloader {
             let resp = match url.scheme.as_str() {
                 "http" | "https" => match self.single_hop(&url, &headers, attempt) {
                     Ok(r) => r,
-                    Err(e) => self.resume_partial(
-                        &url,
-                        &headers,
-                        attempt,
-                        request_checksum(&req.sha256, &req.integrity)
-                            .ok()
-                            .flatten()
-                            .as_ref(),
-                        e,
-                    )?,
+                    Err(e) => {
+                        let checksum = request_checksum(&req.sha256, &req.integrity).ok().flatten();
+                        let cfg = ResumeConfig {
+                            retries: self.retries,
+                            retry_wait: self.retry_wait,
+                            retry_max_timeout: self.retry_max_timeout,
+                        };
+                        resume_partial(&cfg, attempt, checksum.as_ref(), e, &mut |extra, att| {
+                            self.range_get(&url, &current_url_str, req, extra, att)
+                        })?
+                    }
                 },
                 other => {
                     return Err(fe(
@@ -3458,6 +3511,33 @@ mod tests {
     }
 
     #[test]
+    fn http_resume_follows_redirect_on_continuation() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-redirect");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(3, move |path, _| {
+            match (n.fetch_add(1, std::sync::atomic::Ordering::SeqCst), path) {
+                (0, _) => b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"v\"\r\n\r\nabc"
+                    .to_vec(),
+                (1, "/f") => b"HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n".to_vec(),
+                (2, "/moved") => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-5/6\r\nContent-Length: 3\r\n\r\ndef"
+                    .to_vec(),
+                _ => b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            }
+        });
+        let mut dl = quick();
+        dl.retries = 2;
+        dl.download(&req(
+            vec![format!("http://127.0.0.1:{port}/f")],
+            d.join("out"),
+        ))
+        .unwrap();
+        assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
+    }
+
+    #[test]
     fn http_resume_requires_validator_and_consistent_content_range() {
         if !net_ok() {
             return;
@@ -3592,19 +3672,30 @@ mod tests {
         let cache = RepositoryCache::new(d.join("cache"));
         let c = request_checksum(&sum, "").unwrap().unwrap();
         cache.put(&c, data, "").unwrap();
-        for (hardlinks, executable) in [(true, false), (false, false), (true, true)] {
+        // `may_hardlink == false`: the rule may modify the output, so it is never linked.
+        for (hardlinks, executable, may) in [
+            (true, false, true),
+            (false, false, true),
+            (true, true, true),
+            (true, false, false),
+        ] {
             let mut dl = quick();
             dl.repo_cache = Some(cache.clone());
             dl.cache_hardlinks = hardlinks;
-            let out = d.join(format!("out-{hardlinks}-{executable}"));
+            let out = d.join(format!("out-{hardlinks}-{executable}-{may}"));
             let mut r = req(vec!["http://unused.invalid/f".into()], out.clone());
+            r.may_hardlink = may;
             r.sha256 = sum.clone();
             r.executable = executable;
             dl.download(&r).unwrap();
             assert_eq!(fs::read(&out).unwrap(), data);
             let linked = fs::metadata(&out).unwrap().ino()
                 == fs::metadata(cache.entry_file(&c)).unwrap().ino();
-            assert_eq!(linked, hardlinks && !executable, "{hardlinks} {executable}");
+            assert_eq!(
+                linked,
+                hardlinks && !executable && may,
+                "{hardlinks} {executable} {may}"
+            );
         }
     }
 
