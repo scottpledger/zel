@@ -117,15 +117,21 @@ pub fn write_atomic(
         }
         Err(_) => {
             // New output: take the mode a normally created file would get (umask
-            // applied) by creating the destination first, without needing libc.
+            // applied) by probing with a scratch file next to it, so the destination
+            // itself never appears before the commit.
+            let mut probe_name = tmp.clone().into_os_string();
+            probe_name.push(".mode");
+            let probe = std::path::PathBuf::from(probe_name);
             if let Ok(placeholder) = std::fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
-                .open(&target)
+                .open(&probe)
             {
                 if let Ok(meta) = placeholder.metadata() {
                     let _ = std::fs::set_permissions(&tmp, meta.permissions());
                 }
+                drop(placeholder);
+                let _ = std::fs::remove_file(&probe);
             }
         }
     }
