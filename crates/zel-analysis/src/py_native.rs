@@ -355,6 +355,7 @@ def ordinary_orphan(ctx):
                 build_setting_is_flag: false,
                 starlark: Some(Arc::new(StarlarkRuleSpec {
                     implementation: ctx.globals.get(name).unwrap().clone(),
+                    parent_implementations: Vec::new(),
                     kwargs: BTreeMap::new(),
                     defined_in: "//:defs.bzl".into(),
                     definition_digest: String::new(),

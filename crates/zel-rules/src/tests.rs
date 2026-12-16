@@ -9458,3 +9458,81 @@ moved = rule(implementation = _i, executable = True, cfg = t, attrs = {"data": a
     assert!(plain.contains("other+"), "plain manifest: {plain:?}");
     assert_eq!(plain, moved);
 }
+
+const SUPER_DEFS_BZL: &str = r#"
+def _base_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".base")
+    ctx.actions.write(out, "base")
+    return [DefaultInfo(files = depset([out]))]
+
+base = rule(implementation = _base_impl, extendable = True)
+
+def _mid_impl(ctx):
+    parent = ctx.super()
+    out = ctx.actions.declare_file(ctx.label.name + ".mid")
+    ctx.actions.write(out, "mid")
+    return [DefaultInfo(files = depset([out], transitive = [parent[0].files]))]
+
+mid = rule(implementation = _mid_impl, parent = base, extendable = True)
+
+def _leaf_impl(ctx):
+    parent = ctx.super()
+    out = ctx.actions.declare_file(ctx.label.name + ".leaf")
+    ctx.actions.write(out, "leaf")
+    return [DefaultInfo(files = depset([out], transitive = [parent[0].files]))]
+
+leaf = rule(implementation = _leaf_impl, parent = mid)
+
+def _forgot_impl(ctx):
+    return []
+
+forgot = rule(implementation = _forgot_impl, parent = base)
+
+def _twice_impl(ctx):
+    ctx.super()
+    ctx.super()
+    return []
+
+twice = rule(implementation = _twice_impl, parent = base)
+
+def _orphan_impl(ctx):
+    ctx.super()
+    return []
+
+orphan = rule(implementation = _orphan_impl)
+"#;
+
+#[test]
+fn ctx_super_runs_parent_implementations_through_single_and_multi_level_inheritance() {
+    let ws = Ws::new(&[
+        ("defs.bzl", SUPER_DEFS_BZL),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"base\", \"mid\", \"leaf\")\nbase(name = \"b\")\nmid(name = \"m\")\nleaf(name = \"l\")\n",
+        ),
+    ]);
+    // base: only its own action; mid: parent + own; leaf: grandparent + parent + own.
+    assert_eq!(ws.analyze("//:b").unwrap().typed_actions.len(), 1);
+    assert_eq!(ws.analyze("//:m").unwrap().typed_actions.len(), 2);
+    assert_eq!(ws.analyze("//:l").unwrap().typed_actions.len(), 3);
+}
+
+#[test]
+fn ctx_super_misuse_errors_match_bazel() {
+    let ws = Ws::new(&[
+        ("defs.bzl", SUPER_DEFS_BZL),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"forgot\", \"twice\", \"orphan\")\nforgot(name = \"f\")\ntwice(name = \"t\")\norphan(name = \"o\")\n",
+        ),
+    ]);
+    let e = ws.analyze("//:f").unwrap_err();
+    assert!(e.contains("'super' was not called."), "{e}");
+    let e = ws.analyze("//:t").unwrap_err();
+    assert!(e.contains("'super' called the second time."), "{e}");
+    let e = ws.analyze("//:o").unwrap_err();
+    assert!(
+        e.contains("Can't use 'super' call, the rule has no parent."),
+        "{e}"
+    );
+}
