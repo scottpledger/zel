@@ -73,10 +73,11 @@ pub fn write_atomic(
     options.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Same as a normally created file (0666 & !umask); `create_new` already
-        // guarantees we never follow or truncate a pre-existing path.
-        options.mode(0o666);
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+        // Never wider than the final file: reuse an existing destination's mode from
+        // the moment of creation, otherwise a normal new file's 0666 & !umask.
+        let mode = std::fs::metadata(&target).map_or(0o666, |m| m.mode() & 0o7777);
+        options.mode(mode);
     }
     // If creation fails we do not own `tmp`, so return without touching it.
     let file = options
@@ -93,13 +94,14 @@ pub fn write_atomic(
     if let Ok(meta) = std::fs::metadata(&target) {
         let _ = std::fs::set_permissions(&tmp, meta.permissions());
     }
-    // A rename would give the output our uid/gid, so when the existing destination
-    // belongs to someone else (or its metadata is unreadable) write through it instead.
+    // A rename would give the output our uid, so when the existing destination belongs
+    // to someone else (or its metadata is unreadable) write through it instead. Only
+    // the group may change, to ours, which keeps owner-writable files replaceable.
     #[cfg(unix)]
     let same_owner = {
         use std::os::unix::fs::MetadataExt;
         match (std::fs::metadata(&target), std::fs::metadata(&tmp)) {
-            (Ok(old), Ok(new)) => old.uid() == new.uid() && old.gid() == new.gid(),
+            (Ok(old), Ok(new)) => old.uid() == new.uid(),
             (Err(_), _) => true, // new output: nothing to preserve
             _ => false,
         }
