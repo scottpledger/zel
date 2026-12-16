@@ -119,9 +119,7 @@ fn cmp_label(a: &str, b: &str) -> Ordering {
     }
     let (ra, pa, na) = split(a);
     let (rb, pb, nb) = split(b);
-    ra.cmp(rb)
-        .then_with(|| pa.cmp(pb))
-        .then_with(|| na.cmp(nb))
+    ra.cmp(rb).then_with(|| pa.cmp(pb)).then_with(|| na.cmp(nb))
 }
 
 /// `ModuleExtensionId.LEXICOGRAPHIC_COMPARATOR`.
