@@ -963,12 +963,30 @@ impl BlazeRuntime {
             "clean" => {
                 *self.last_build_options.lock().unwrap() = None;
                 *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
-                self.cmd_clean(
+                let code = self.cmd_clean(
                     cmd_args,
                     &mut stdout,
                     &mut stderr,
                     &mut termination_expected,
-                )
+                );
+                // `CleanCommand.Code.OUTPUT_BASE_DELETE_FAILURE` for a failed synchronous expunge.
+                if code == ExitCode::LOCAL_ENVIRONMENTAL_ERROR {
+                    let text = String::from_utf8_lossy(&stderr).into_owned();
+                    if let Some(line) = text
+                        .lines()
+                        .find(|l| l.starts_with("ERROR: Cannot delete output base:"))
+                    {
+                        if let Some(cat) =
+                            Category::named("clean_command", "OUTPUT_BASE_DELETE_FAILURE")
+                        {
+                            failure_detail = Some(FailureDetail::new(
+                                line.trim_start_matches("ERROR: ").to_string(),
+                                cat,
+                            ));
+                        }
+                    }
+                }
+                code
             }
             "fetch" if self.fetch_requests_targets(command, cmd_args) => {
                 // `cmd_build_or_test` owns the build observer (terminal UI, BEP, profile).

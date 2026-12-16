@@ -1928,8 +1928,8 @@ impl UiEventHandler {
             EventKind::Stdout | EventKind::Stderr => {
                 let stripped;
                 let mut bytes = event.raw_bytes();
-                // `--color=no`: text streams must not carry ANSI escapes (binary data is left alone).
-                if self.s.opts.color == TriState::No && bytes.contains(&0x1b) {
+                // Color disabled (`--color=no`, or `auto` without a terminal): text streams must not carry ANSI escapes (binary data is left alone).
+                if !self.s.opts.use_color() && bytes.contains(&0x1b) {
                     if let Some(clean) = strip_ansi_text(bytes) {
                         stripped = clean;
                         bytes = &stripped;

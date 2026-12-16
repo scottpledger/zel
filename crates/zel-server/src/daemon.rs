@@ -961,11 +961,12 @@ pub fn serve_grpc(
     }
     *d.active_gc_cancel.lock().unwrap() = None;
     crate::exec_phase::clear_disk_cache_gc_config(d.rt.dirs.output_base.path_string());
-    crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
     if pid_file_lost {
-        // Exit like `PidFileWatcher` (halt): leave every status file alone.
+        // Exit like `PidFileWatcher` (halt): leave every status file alone, and do not wait on
+        // (possibly stalled) workers first.
         return Err(io::Error::other(PidFileLost));
     }
+    crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
     if !pid_file_lost
         && !d.rt.expunge_requested.load(Ordering::SeqCst)
         && !d.rt.skip_action_cache_save.load(Ordering::SeqCst)
