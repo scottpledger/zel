@@ -315,15 +315,27 @@ fn call_subrule(
     let recv = if pos.is_empty() { Value::None } else { pos.remove(0) };
     let def = zel_packages::aspect::subrule_of(&recv)
         .ok_or_else(|| StarlarkError("internal error: call on an unknown subrule".into()))?;
-    let declared: Vec<String> = st
-        .rule
-        .extra
-        .rule_class
-        .as_ref()
-        .and_then(|rc| rc.starlark.as_ref())
-        .and_then(|sp| sp.kwargs.get("subrules"))
-        .and_then(sequence)
-        .unwrap_or_default()
+    // Declaration check (`StarlarkSubrule.call`): the caller (a rule, an aspect, or an enclosing
+    // subrule) must list the subrule in its `subrules`.
+    let parent_scope = st.subrule_scopes.lock().unwrap().last().map(|(_, d)| d.clone());
+    let (declared_vals, caller): (Vec<Value>, String) = if let Some(p) = &parent_scope {
+        (p.subrules.clone(), "subrule".to_string())
+    } else if st.rule_struct.is_some() {
+        (st.aspect_subrules.clone(), "aspect".to_string())
+    } else {
+        (
+            st.rule
+                .extra
+                .rule_class
+                .as_ref()
+                .and_then(|rc| rc.starlark.as_ref())
+                .and_then(|sp| sp.kwargs.get("subrules"))
+                .and_then(sequence)
+                .unwrap_or_default(),
+            format!("rule '{}'", st.rule.rule_class),
+        )
+    };
+    let declared: Vec<String> = declared_vals
         .iter()
         .filter_map(|v| match v {
             Value::Host(k, id) if k == "subrule" => Some(id.clone()),
@@ -331,10 +343,9 @@ fn call_subrule(
         })
         .collect();
     if let Value::Host(_, id) = &recv {
-        if st.rule_struct.is_none() && !declared.contains(id) {
+        if !declared.contains(id) {
             return err(format!(
-                "rule '{}' must declare subrule in 'subrules' (subrule called from rule '{}' which does not declare it in 'subrules')",
-                st.rule.rule_class, st.rule.rule_class
+                "{caller} must declare subrule in 'subrules' (subrule called from {caller} which does not declare it in 'subrules')"
             ));
         }
     }
@@ -355,23 +366,66 @@ fn call_subrule(
             .map_err(StarlarkError)?;
         for a in &def.attrs {
             let v = if a.executable {
-                bundle.exe_fields.get(&a.name)
+                bundle
+                    .exe_fields
+                    .get(&a.name)
+                    .map(|exe| files_to_run_for(bundle.deps_by_attr.get(&a.name), exe))
             } else if a.allow_single_file {
-                bundle.file_fields.get(&a.name)
+                bundle.file_fields.get(&a.name).cloned()
             } else {
-                bundle.attr_fields.get(&a.name)
+                bundle.attr_fields.get(&a.name).cloned()
             };
             if let Some(v) = v {
-                kw.entry(a.name.clone()).or_insert_with(|| v.clone());
+                kw.entry(a.name.clone()).or_insert(v);
             }
         }
     }
-    let mut args = vec![Value::Host("ctx".into(), "0".into())];
+    // The subrule receives an isolated `subrule_ctx` (label/actions/toolchains/fragments only),
+    // which is locked as soon as the subrule returns.
+    static NEXT_SUBRULE_CTX: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let ctx_id = NEXT_SUBRULE_CTX.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut args = vec![Value::Host("subrule_ctx".into(), ctx_id.to_string())];
     args.extend(pos);
+    st.subrule_scopes.lock().unwrap().push((ctx_id, def.clone()));
     let prev = st.in_subrule.swap(true, std::sync::atomic::Ordering::Relaxed);
     let res = ctx.call_value(def.implementation.clone(), args, kw);
     st.in_subrule.store(prev, std::sync::atomic::Ordering::Relaxed);
+    st.subrule_scopes.lock().unwrap().retain(|(id, _)| *id != ctx_id);
     res
+}
+
+/// Wraps an executable implicit attribute of a subrule as a `FilesToRunProvider` (the target's
+/// own, when it has one; otherwise one holding just the executable file).
+fn files_to_run_for(deps: Option<&Vec<Arc<ConfiguredTarget>>>, exe: &Value) -> Value {
+    if matches!(exe, Value::None) {
+        return Value::None;
+    }
+    if let Some(Value::ProviderInstance { fields, .. }) = deps
+        .and_then(|d| d.first())
+        .and_then(|d| d.providers.get("DefaultInfo"))
+    {
+        if let Some(ftr @ Value::ProviderInstance { provider_name, .. }) = fields.get("files_to_run") {
+            if provider_name == "FilesToRunProvider" {
+                return ftr.clone();
+            }
+        }
+    }
+    Value::ProviderInstance {
+        provider_name: "FilesToRunProvider".to_string(),
+        fields: BTreeMap::from([("executable".to_string(), exe.clone())]),
+    }
+}
+
+/// The scope (subrule definition) of a live `subrule_ctx`, or the "locked" error.
+fn subrule_scope(st: &CtxState, id: &str) -> Result<Arc<zel_packages::aspect::SubruleDef>, StarlarkError> {
+    let id: u64 = id.parse().unwrap_or(0);
+    st.subrule_scopes
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(i, _)| *i == id)
+        .map(|(_, d)| d.clone())
+        .ok_or_else(|| StarlarkError("subrule_ctx is locked: it cannot be used after the subrule has returned".into()))
 }
 
 /// Whether `--collect_code_coverage` is on in `cfg`.
@@ -579,18 +633,27 @@ fn is_known_fragment(name: &str) -> bool {
 }
 
 fn fragment_value(st: &CtxState, name: &str) -> Result<Value, StarlarkError> {
-    let declared = declared_fragments(st);
+    fragment_value_in(st, name, &declared_fragments(st), &st.rule.rule_class)
+}
+
+/// `ctx.fragments[name]` against an explicit declared list (a subrule's own `fragments`).
+fn fragment_value_in(
+    st: &CtxState,
+    name: &str,
+    declared: &[String],
+    owner: &str,
+) -> Result<Value, StarlarkError> {
     let universal = matches!(name, "coverage");
     if !universal && !declared.iter().any(|d| d == name) {
         if is_known_fragment(name) {
             return err(format!(
                 "{} has to declare '{name}' as a required fragment in order to access it. Please update the 'fragments' argument of the rule definition (for example: fragments = [\"{name}\"])",
-                st.rule.rule_class
+                owner
             ));
         }
         return err(format!(
             "{} has to declare '{name}' as a required fragment in order to access it.",
-            st.rule.rule_class
+            owner
         ));
     }
     match crate::fragments::fragment(name, &st.cfg) {
@@ -856,6 +919,23 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             }
         }
         "ctx" => ctx_attr(st, attr),
+        "subrule_ctx" => {
+            let Value::Host(_, id) = recv else { return err("invalid subrule_ctx") };
+            subrule_scope(st, id)?;
+            match attr {
+                "label" => Ok(Value::Label(st.label.clone())),
+                "actions" => Ok(Value::Host("actions".into(), "0".into())),
+                "toolchains" => Ok(Value::Host("subrule_toolchains".into(), id.clone())),
+                "fragments" => Ok(Value::Host("subrule_fragments".into(), id.clone())),
+                other => err(format!("'subrule_ctx' value has no field or method '{other}'")),
+            }
+        }
+        "subrule_toolchains" => err(format!("'toolchains' value has no field or method '{attr}'")),
+        "subrule_fragments" => {
+            let Value::Host(_, id) = recv else { return err("invalid subrule fragments") };
+            let def = subrule_scope(st, id)?;
+            fragment_value_in(st, attr, &def.fragments, "subrule")
+        }
         other => err(format!("'{other}' value has no field or method '{attr}'")),
     }
 }
@@ -1041,12 +1121,28 @@ fn host_index(
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
             crate::constraint_collection_get(&cc, key).map_err(StarlarkError)
         }
-        "toolchains" => {
+        "toolchains" | "subrule_toolchains" => {
             let st = _st;
             if !has_toolchain_context(st) {
                 return err("Toolchains are not valid in this context");
             }
             let k = transform_toolchain_key(st, ctx, key)?;
+            if kind == "subrule_toolchains" {
+                let Value::Host(_, id) = recv else { return err("invalid subrule toolchains") };
+                let def = subrule_scope(st, id)?;
+                let declared: Vec<String> = def
+                    .toolchains
+                    .iter()
+                    .filter_map(|d| transform_toolchain_key(st, ctx, d).ok())
+                    .collect();
+                let matches = |d: &String| *d == k || (k.starts_with("//") && d.starts_with("@@") && d.ends_with(&k));
+                if !declared.iter().any(matches) {
+                    return err(format!(
+                        "In subrule, toolchain type {k} was requested but only types [{}] are declared by the subrule",
+                        declared.join(", ")
+                    ));
+                }
+            }
             let k = if k.starts_with("//") {
                 st.inputs.toolchains.keys().find(|c| c.starts_with("@@") && c.ends_with(&k)).cloned().unwrap_or(k)
             } else {

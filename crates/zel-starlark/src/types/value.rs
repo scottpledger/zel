@@ -187,6 +187,7 @@ impl Value {
                 "args" => "Args",
                 "actions" => "actions",
                 "ctx" => "ctx",
+                "subrule_ctx" => "subrule_ctx",
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
                 "pending_download" => "PendingDownload",

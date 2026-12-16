@@ -1582,6 +1582,15 @@ fn run_action(
             }
         }
     }
+    if st.in_subrule.load(std::sync::atomic::Ordering::Relaxed) {
+        for k in ["exec_group", "toolchain"] {
+            if get(k).is_some_and(|v| !matches!(v, Value::None)) {
+                return err(format!(
+                    "in call to {func}(), parameter '{k}' cannot be used inside a subrule (subrule actions run in the parent rule's default exec group)"
+                ));
+            }
+        }
+    }
     let mut exec_group = match get("exec_group") {
         Some(g) => {
             let g = want_str(g, func, "exec_group")?;
@@ -2379,6 +2388,8 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::None,
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        subrule_scopes: Default::default(),
+        aspect_subrules: Vec::new(),
         super_state: Default::default(),
     })
 }
@@ -2642,6 +2653,15 @@ fn map_directory_action(
         }
     }
 
+    if st.in_subrule.load(std::sync::atomic::Ordering::Relaxed) {
+        for k in ["exec_group", "toolchain"] {
+            if get(k).is_some_and(|v| !matches!(v, Value::None)) {
+                return err(format!(
+                    "in call to map_directory(), parameter '{k}' cannot be used inside a subrule (subrule actions run in the parent rule's default exec group)"
+                ));
+            }
+        }
+    }
     let mut exec_group = match get("exec_group") {
         Some(g) => {
             let g = want_str(g, "map_directory", "exec_group")?;

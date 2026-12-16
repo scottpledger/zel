@@ -271,9 +271,13 @@ fn label_list(v: &Value) -> Vec<Label> {
 
 fn toolchain_requests(v: Option<&Value>) -> Vec<ToolchainTypeRequest> {
     let Some(v) = v else { return Vec::new() };
-    zel_starlark::eval::builtins::value_to_sequence(v)
-        .unwrap_or_default()
-        .into_iter()
+    toolchain_requests_from(&zel_starlark::eval::builtins::value_to_sequence(v).unwrap_or_default())
+}
+
+fn toolchain_requests_from(items: &[Value]) -> Vec<ToolchainTypeRequest> {
+    items
+        .iter()
+        .cloned()
         .filter_map(|x| match &x {
             Value::Struct(s)
                 if s.fields.contains_key("toolchain_type")
@@ -641,7 +645,29 @@ fn analyze_rule_inner(
             let _ = resolver.check_dependency(rule, "$target_platform", &plat_ct);
             toolchain::record_exec_platform_edge(rule, &cfg, &resolver, acfg);
         }
-        let types = toolchain_requests(spec.kwargs.get("toolchains"));
+        let mut types = toolchain_requests(spec.kwargs.get("toolchains"));
+        // Subrules own toolchains too: resolve those of every subrule the rule declares
+        // (transitively) alongside the rule's own.
+        let mut seen_subrules = std::collections::BTreeSet::new();
+        let mut pending: Vec<Value> = spec
+            .kwargs
+            .get("subrules")
+            .and_then(|v| zel_starlark::eval::builtins::value_to_sequence(v).ok())
+            .unwrap_or_default();
+        while let Some(sr) = pending.pop() {
+            let Value::Host(_, id) = &sr else { continue };
+            if !seen_subrules.insert(id.clone()) {
+                continue;
+            }
+            if let Some(def) = zel_packages::aspect::subrule_of(&sr) {
+                for t in toolchain_requests_from(&def.toolchains) {
+                    if !types.iter().any(|x| x.toolchain_type == t.toolchain_type) {
+                        types.push(t);
+                    }
+                }
+                pending.extend(def.subrules.iter().cloned());
+            }
+        }
         let mut rule_ecw: Vec<Label> = spec
             .kwargs
             .get("exec_compatible_with")

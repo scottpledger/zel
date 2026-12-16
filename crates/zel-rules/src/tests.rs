@@ -2604,6 +2604,85 @@ undeclared = rule(implementation = _bad)
 }
 
 #[test]
+fn subrule_ctx_is_isolated_and_locked() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _ok_impl(ctx, _tool = None):
+    out = ctx.actions.declare_file(ctx.label.name + ".ok")
+    ctx.actions.write(out, type(ctx) + ":" + _tool.executable.basename)
+    return out
+ok_sub = subrule(implementation = _ok_impl, attrs = {"_tool": attr.label(default = "//:tool.sh", executable = True, cfg = "exec", allow_single_file = True)})
+
+def _attr_impl(ctx):
+    return ctx.attr
+attr_sub = subrule(implementation = _attr_impl)
+
+def _frag_impl(ctx):
+    return ctx.fragments.cpp
+frag_sub = subrule(implementation = _frag_impl)
+
+def _eg_impl(ctx):
+    out = ctx.actions.declare_file("eg.out")
+    ctx.actions.run_shell(outputs = [out], command = "true", exec_group = "foo")
+    return out
+eg_sub = subrule(implementation = _eg_impl)
+
+def _leak_impl(ctx):
+    return ctx
+leak_sub = subrule(implementation = _leak_impl)
+
+def _inner_impl(ctx):
+    return None
+inner_sub = subrule(implementation = _inner_impl)
+def _outer_impl(ctx):
+    inner_sub()
+outer_sub = subrule(implementation = _outer_impl)
+
+def _mk(sub, uses = None):
+    def _impl(ctx):
+        r = sub()
+        if uses == "leak":
+            r.label
+        return [DefaultInfo(files = depset([r] if type(r) == "File" else []))]
+    return rule(implementation = _impl, subrules = [sub], exec_groups = {"foo": exec_group()})
+
+ok = _mk(ok_sub)
+bad_attr = _mk(attr_sub)
+bad_frag = _mk(frag_sub)
+bad_eg = _mk(eg_sub)
+leak = _mk(leak_sub, "leak")
+nested = _mk(outer_sub)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"ok\", \"bad_attr\", \"bad_frag\", \"bad_eg\", \"leak\", \"nested\")\nexports_files([\"tool.sh\"])\nok(name = \"ok\")\nbad_attr(name = \"bad_attr\")\nbad_frag(name = \"bad_frag\")\nbad_eg(name = \"bad_eg\")\nleak(name = \"leak\")\nnested(name = \"nested\")\n",
+        ),
+        ("tool.sh", ""),
+    ]);
+    let ct = ws.analyze("//:ok").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"subrule_ctx:tool.sh");
+    let e = ws.analyze("//:bad_attr").unwrap_err();
+    assert!(
+        e.contains("'subrule_ctx' value has no field or method 'attr'"),
+        "{e}"
+    );
+    let e = ws.analyze("//:bad_frag").unwrap_err();
+    assert!(e.contains("has to declare 'cpp'"), "{e}");
+    let e = ws.analyze("//:bad_eg").unwrap_err();
+    assert!(e.contains("cannot be used inside a subrule"), "{e}");
+    let e = ws.analyze("//:leak").unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    let e = ws.analyze("//:nested").unwrap_err();
+    assert!(e.contains("must declare subrule in 'subrules'"), "{e}");
+}
+
+#[test]
 fn tree_artifact_args_expand_at_execution() {
     let ws = Ws::new(&[
         (
