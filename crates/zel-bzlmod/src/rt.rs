@@ -1371,6 +1371,11 @@ impl Rt {
         // Predeclared names (`json`, `proto`, `attr`, ...) are not exports of the module unless the module
         // rebinds them (`json = struct(...)` in rules_jvm_external's `specs.bzl` is a real export).
         let pristine = self.new_context("", repo, pkg).globals;
+        let assigned: std::collections::HashSet<&str> = ctx
+            .exported_assignments
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
         let mut exports = BTreeMap::new();
         for (k, v) in ctx.globals {
             let predeclared = matches!(
@@ -1394,6 +1399,7 @@ impl Rt {
             }
             // Provider names bound by `new_context` are predeclared, not exports, unless rebound.
             if matches!(k.as_str(), "AnalysisFailureInfo" | "AnalysisTestResultInfo")
+                && !assigned.contains(k.as_str())
                 && matches!(v, Value::Provider { .. })
                 && pristine
                     .get(&k)
