@@ -320,13 +320,14 @@ impl AnalysisConfig {
             sibling_repository_layout,
             workspace_name,
             expansion_cache: _,
+            lazy_macro_expansion_packages,
         } = self;
         let text = format!(
             "{registered_toolchains:?}|{extra_execution_platforms:?}|{toolchain_patterns:?}|\
              {extra_toolchain_pattern_count}|{execution_platform_patterns:?}|{platform_mapping:?}|\
              {allow_unresolved_symlinks}|{no_compact_repo_mapping}|{check_visibility}|\
              {host_platform:?}|{platforms_repo}|{shell_executable:?}|{sibling_repository_layout}|\
-             {workspace_name}"
+             {workspace_name}|{lazy_macro_expansion_packages:?}"
         );
         zel_util::sha256::digest(text.as_bytes())
     }
