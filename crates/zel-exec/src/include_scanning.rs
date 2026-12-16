@@ -679,8 +679,15 @@ impl IncludeExtractor for GrepIncludesExtractor<'_> {
         execroot: &PathFragment,
         path: &PathFragment,
     ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        // A private scratch file per extraction: independent of the input path (which may be
+        // absolute or contain `..`) and unique across concurrent scans.
+        static NEXT_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let output = PathFragment::create(&format!("zel-grepped_includes_{}", self.file_type))
-            .get_relative(path);
+            .get_relative_str(&format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT_OUTPUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
         let output_abs = execroot.get_relative(&output);
         if let Some(parent) = output_abs.parent_directory() {
             fs.create_directory_and_parents(&parent)
@@ -697,7 +704,9 @@ impl IncludeExtractor for GrepIncludesExtractor<'_> {
         })?;
         let bytes = fs.read_file(&output_abs).map_err(|error| {
             IncludeScanError(format!("Error reading include file {output}: {error}"))
-        })?;
+        });
+        let _ = fs.delete(&output_abs);
+        let bytes = bytes?;
         // grep-includes output is Latin-1.
         let text: String = bytes.iter().map(|&b| b as char).collect();
         parse_grep_includes_output(&text)

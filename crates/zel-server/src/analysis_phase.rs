@@ -165,6 +165,8 @@ fn cache_invalidating_options(
 /// Native options copied from the command line into `BuildConfigurationKey::options` (the ones
 /// that can be read by `config_setting(values = ...)` and Starlark transitions).
 const CONFIG_OPTIONS: &[&str] = &[
+    // Read by C++ include scanning to route large headers to `grep-includes`.
+    "experimental_remote_include_extraction_size_threshold",
     "copt",
     "cxxopt",
     "conlyopt",
