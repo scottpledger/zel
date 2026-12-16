@@ -714,15 +714,28 @@ pub fn worker_resident_bytes() -> Option<u64> {
     if pids.is_empty() {
         return Some(0);
     }
-    let (total, count) =
-        pids.into_iter().fold(
-            (0u64, 0usize),
-            |(sum, count), pid| match process_resident_bytes(pid) {
-                Some(bytes) => (sum.saturating_add(bytes), count + 1),
-                None => (sum, count),
-            },
-        );
-    (count > 0).then_some(total)
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        // One `ps` invocation covers every worker, so overhead does not grow with their count.
+        let list: Vec<String> = pids.iter().map(|p| p.to_string()).collect();
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &list.join(",")])
+            .output()
+            .ok()?;
+        return parse_ps_rss_sum(&String::from_utf8_lossy(&out.stdout));
+    }
+    #[cfg(not(all(unix, not(target_os = "linux"))))]
+    {
+        let (total, count) =
+            pids.into_iter().fold(
+                (0u64, 0usize),
+                |(sum, count), pid| match process_resident_bytes(pid) {
+                    Some(bytes) => (sum.saturating_add(bytes), count + 1),
+                    None => (sum, count),
+                },
+            );
+        (count > 0).then_some(total)
+    }
 }
 
 /// CPU, memory and I/O `some avg10` pressure values on Linux.
@@ -1225,6 +1238,20 @@ fn parse_ps_rss(text: &str) -> Option<u64> {
     Some(kb.saturating_mul(1024))
 }
 
+/// Sums the kibibyte values of `ps -o rss=` output with one line per process, as bytes.
+#[cfg_attr(not(any(all(unix, not(target_os = "linux")), test)), allow(dead_code))]
+fn parse_ps_rss_sum(text: &str) -> Option<u64> {
+    let mut total = 0u64;
+    let mut found = false;
+    for line in text.lines() {
+        if let Ok(kb) = line.trim().parse::<u64>() {
+            total = total.saturating_add(kb.saturating_mul(1024));
+            found = true;
+        }
+    }
+    found.then_some(total)
+}
+
 /// Sums `Ibytes`/`Obytes` over the `<Link#N>` row of every non-loopback interface in
 /// `netstat -ib` output. Columns are indexed from the end because `Address` can be empty.
 #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
@@ -1408,6 +1435,8 @@ mod proc_parser_tests {
     fn parses_ps_rss_kib() {
         assert_eq!(parse_ps_rss("  2048\n"), Some(2048 * 1024));
         assert_eq!(parse_ps_rss(""), None);
+        assert_eq!(parse_ps_rss_sum("  10\n 5\n"), Some(15 * 1024));
+        assert_eq!(parse_ps_rss_sum("\n"), None);
     }
 
     #[test]
