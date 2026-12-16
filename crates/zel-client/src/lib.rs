@@ -929,20 +929,21 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         .is_none();
     // `--announce_rc` is an option of the invoked command: arguments after a `--` terminator are residue
     // (e.g. the flags `canonicalize-flags` is asked to canonicalize) and never set it.
-    // Boolean semantics: the last occurrence wins (`--noannounce_rc` turns it back off).
-    let announce_rc = !shutdown_without_server
-        && expanded_cmd_args
+    // The effective value comes from the command's own option parser (last occurrence wins,
+    // all boolean spellings, option arguments are not mistaken for flags).
+    let announce_rc = !shutdown_without_server && {
+        let tokens: Vec<String> = expanded_cmd_args
             .iter()
             .take_while(|a| a.as_str() != "--")
-            .fold(false, |acc, a| match a.as_str() {
-                "--announce_rc" | "--announce_rc=true" | "--announce_rc=1"
-                | "--announce_rc=yes" => true,
-                "--noannounce_rc"
-                | "--announce_rc=false"
-                | "--announce_rc=0"
-                | "--announce_rc=no" => false,
-                _ => acc,
-            });
+            .cloned()
+            .collect();
+        match zel_options::ParsedCommandOptions::parse_for_command(&effective_cmd, &tokens) {
+            Ok(parsed) => parsed.get_bool("announce_rc").unwrap_or(false),
+            // Unparseable here (e.g. an unknown option the server reports later): fall back to
+            // the plain spelling.
+            Err(_) => tokens.iter().any(|a| a == "--announce_rc"),
+        }
+    };
     let is_emacs = std::env::var("EMACS").ok().as_deref() == Some("t")
         || std::env::var_os("INSIDE_EMACS").is_some();
     if announce_rc {
