@@ -3415,7 +3415,7 @@ fn negative_depth_and_some_nonpositive() {
 fn let_variable_names_are_validated() {
     let ws = tree();
     for e in [
-        "let 1x = //lib:l in $1x",
+        "let 1x = //lib:l in //lib:l",
         "let a-b = //lib:l in //lib:l",
         "let é = //lib:l in //lib:l",
     ] {

@@ -2705,7 +2705,21 @@ impl QueryEnv for TargetEnv<'_> {
             Target::OutputFile {
                 generating_rule, ..
             } => push(generating_rule.clone()),
-            _ => {}
+            Target::InputFile { .. } => {
+                if self.opts.nodep_deps {
+                    for l in visibility_group_labels(&self.visibility_labels(&info)) {
+                        push(l);
+                    }
+                }
+            }
+            Target::PackageGroup { label, .. } => {
+                if let Some(incl) = info.pkg.group_includes.get(label.name()) {
+                    for l in incl {
+                        push(l.clone());
+                    }
+                }
+            }
+            Target::EnvironmentGroup { .. } => {}
         }
         Some(out)
     }

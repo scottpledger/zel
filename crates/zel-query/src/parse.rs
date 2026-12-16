@@ -611,16 +611,6 @@ impl Parser<'_> {
             TokenKind::Let => {
                 self.consume(TokenKind::Let)?;
                 let name = self.consume(TokenKind::Word)?.unwrap_or_default();
-                let mut chars = name.chars();
-                let valid = chars
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
-                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
-                if !valid {
-                    return Err(QuerySyntaxError(format!(
-                        "invalid variable name '{name}' in let expression"
-                    )));
-                }
                 self.consume(TokenKind::Equals)?;
                 let var = self.parse_expression()?;
                 self.consume(TokenKind::In)?;

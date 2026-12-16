@@ -1133,6 +1133,18 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                 Ok(out)
             }
             Expr::Let { name, var, body } => {
+                // Bazel's `LetExpression` rejects illegal names at evaluation time.
+                let mut chars = name.chars();
+                let valid = chars
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                    && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+                if !valid {
+                    return Err(QueryError::for_expr(
+                        expr,
+                        format!("invalid variable name '{name}' in let expression"),
+                    ));
+                }
                 let v = self.eval(var)?;
                 self.vars.entry(name.clone()).or_default().push(v);
                 let r = self.eval(body);
