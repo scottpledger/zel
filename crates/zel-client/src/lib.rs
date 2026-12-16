@@ -940,8 +940,16 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         match zel_options::ParsedCommandOptions::parse_for_command(&effective_cmd, &tokens) {
             Ok(parsed) => parsed.get_bool("announce_rc").unwrap_or(false),
             // Unparseable here (e.g. an unknown option the server reports later): fall back to
-            // the plain spelling.
-            Err(_) => tokens.iter().any(|a| a == "--announce_rc"),
+            // a last-wins scan of the boolean spellings.
+            Err(_) => tokens.iter().fold(false, |cur, a| match a.as_str() {
+                "--announce_rc" | "--announce_rc=true" | "--announce_rc=yes"
+                | "--announce_rc=1" => true,
+                "--noannounce_rc"
+                | "--announce_rc=false"
+                | "--announce_rc=no"
+                | "--announce_rc=0" => false,
+                _ => cur,
+            }),
         }
     };
     let is_emacs = std::env::var("EMACS").ok().as_deref() == Some("t")
