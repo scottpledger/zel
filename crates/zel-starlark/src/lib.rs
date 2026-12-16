@@ -4536,7 +4536,7 @@ impl EvalContext {
                             return self.eval_json_builtin(bf.as_str(), pos_args, kw_args, loc);
                         }
                         "proto.encode_text" => {
-                            let arg = proto_encode_text_arg(&pos_args, &kw_args, loc)?;
+                            let arg = proto_encode_text_arg(pos_args, kw_args, loc)?;
                             return Ok(Value::String(proto_encode_text(&arg)?));
                         }
                         _ => {}
