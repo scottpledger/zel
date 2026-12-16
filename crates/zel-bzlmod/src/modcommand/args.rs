@@ -429,11 +429,6 @@ fn parse_repo_relative_label(label: &str) -> Result<String, String> {
         Some((p, n)) => (p, n.to_string()),
         None => (rest, rest.rsplit('/').next().unwrap_or("").to_string()),
     };
-    // Normalize a trailing `/.` of the implicit target's package like the label parser.
-    let (pkg, name) = match (pkg.strip_suffix("/."), rest.contains(':')) {
-        (Some(p), false) => (p, p.rsplit('/').next().unwrap_or("").to_string()),
-        _ => (pkg, name),
-    };
     if let Err(e) = zel_cmdline::validator::validate_package_name(pkg) {
         return Err(format!(
             "invalid label '{label}': invalid package name '{pkg}': {e}"
@@ -444,6 +439,8 @@ fn parse_repo_relative_label(label: &str) -> Result<String, String> {
             "invalid label '{label}': invalid target name '{name}': {e}"
         ));
     }
+    // Like the label parser, strip a trailing `/.` from the (validated) target.
+    let name = name.strip_suffix("/.").unwrap_or(&name);
     Ok(format!("//{pkg}:{name}"))
 }
 
