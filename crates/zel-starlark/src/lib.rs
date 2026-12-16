@@ -5400,6 +5400,41 @@ fn construct_native_provider(
             }
             Ok(out)
         }
+        "FeatureFlagInfo" => {
+            if !eval_pos.is_empty() {
+                return Err(StarlarkError(
+                    "FeatureFlagInfo() accepts no positional arguments".to_string(),
+                ));
+            }
+            for k in eval_kw.keys() {
+                if k != "value" && k != "error" && k != "valid_values" {
+                    return Err(StarlarkError(format!(
+                        "FeatureFlagInfo() got unexpected keyword argument '{k}'"
+                    )));
+                }
+            }
+            match eval_kw.get("value") {
+                None => {
+                    return Err(StarlarkError(
+                        "FeatureFlagInfo() missing 1 required named argument: value".to_string(),
+                    ))
+                }
+                Some(Value::String(_)) => {}
+                Some(v) => return Err(StarlarkError(format!(
+                    "FeatureFlagInfo() got value of type '{}' for parameter 'value', want 'string'",
+                    v.type_name()
+                ))),
+            }
+            if let Some(e) = eval_kw.get("error") {
+                if !matches!(e, Value::String(_) | Value::None) {
+                    return Err(StarlarkError(format!(
+                        "FeatureFlagInfo() got value of type '{}' for parameter 'error', want 'string'",
+                        e.type_name()
+                    )));
+                }
+            }
+            Ok(eval_kw)
+        }
         "ExecutionInfo" => {
             if eval_pos.len() > 2 {
                 return Err(StarlarkError(format!(
