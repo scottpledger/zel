@@ -554,7 +554,18 @@ pub fn darwin_sandbox_supported() -> bool {
 /// `WindowsSandboxedSpawnRunner.isSupported`: only on Windows, and only when `binary` (the
 /// `--experimental_windows_sandbox_path` value) names an existing file.
 pub fn windows_sandbox_supported(binary: &Path) -> bool {
-    cfg!(windows) && binary.is_file()
+    if !cfg!(windows) || !binary.is_file() {
+        return false;
+    }
+    // A corrupt or incompatible helper must not be selected: it has to answer `-h` with exit 0.
+    std::process::Command::new(binary)
+        .arg("-h")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|st| st.success())
+        .unwrap_or(false)
 }
 
 /// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):
