@@ -45,6 +45,111 @@ pub struct RepoContentsCache {
     path: PathBuf,
 }
 
+/// RAII advisory lock on `<repo_contents_cache>/gc_lock`. Cache users hold it shared while they read
+/// or write entries; GC holds it exclusively (Bazel's `LocalRepoContentsCache` lock protocol).
+struct GcLock {
+    _file: fs::File,
+}
+
+impl GcLock {
+    fn acquire(dir: &Path, exclusive: bool, blocking: bool) -> io::Result<Option<GcLock>> {
+        fs::create_dir_all(dir)?;
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(dir.join(LOCK_PATH))?;
+        if sys_lock(&file, exclusive, blocking)? {
+            Ok(Some(GcLock { _file: file }))
+        } else {
+            Ok(None)
+        }
+    }
+}
+
+// The OS lock is released when the file handle is closed on drop.
+
+#[cfg(unix)]
+fn sys_lock(file: &fs::File, exclusive: bool, blocking: bool) -> io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    let mut op = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    if !blocking {
+        op |= libc::LOCK_NB;
+    }
+    loop {
+        // SAFETY: the descriptor is valid for the lifetime of `file`.
+        if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        match err.kind() {
+            io::ErrorKind::Interrupted => continue,
+            io::ErrorKind::WouldBlock => return Ok(false),
+            _ => return Err(err),
+        }
+    }
+}
+
+#[cfg(windows)]
+fn sys_lock(file: &fs::File, exclusive: bool, blocking: bool) -> io::Result<bool> {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_low: u32,
+            n_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    let mut flags = 0u32;
+    if !blocking {
+        flags |= 1; // LOCKFILE_FAIL_IMMEDIATELY
+    }
+    if exclusive {
+        flags |= 2; // LOCKFILE_EXCLUSIVE_LOCK
+    }
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 0,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    // SAFETY: the handle is valid for the lifetime of `file`; `ov` outlives the call.
+    let ok = unsafe { LockFileEx(file.as_raw_handle(), flags, 0, 1, 0, &mut ov) };
+    if ok != 0 {
+        Ok(true)
+    } else {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(33) {
+            Ok(false)
+        } else {
+            Err(err)
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn sys_lock(_file: &fs::File, _exclusive: bool, _blocking: bool) -> io::Result<bool> {
+    Ok(true)
+}
+
 impl RepoContentsCache {
     pub fn new(path: &Path) -> Self {
         Self {
@@ -64,6 +169,12 @@ impl RepoContentsCache {
 
     /// Returns candidate repos for the given predeclared input hash, sorted by descending mtime.
     pub fn get_candidate_repos(&self, predeclared_input_hash: &str) -> Vec<CandidateRepo> {
+        // Reads never create the cache directory (an absent cache has nothing to race with GC).
+        let _lock = if self.path.is_dir() {
+            GcLock::acquire(&self.path, false, true).ok().flatten()
+        } else {
+            None
+        };
         let entry_dir = self.path.join(predeclared_input_hash);
         let entries = match fs::read_dir(&entry_dir) {
             Ok(e) => e,
@@ -100,6 +211,7 @@ impl RepoContentsCache {
         fetched_marker_file: &Path,
         predeclared_input_hash: &str,
     ) -> io::Result<CandidateRepo> {
+        let _lock = GcLock::acquire(&self.path, false, true)?;
         let entry_dir = self.path.join(predeclared_input_hash);
         fs::create_dir_all(&entry_dir)?;
 
@@ -157,6 +269,10 @@ impl RepoContentsCache {
         if !self.path.exists() {
             return Ok(());
         }
+        // Exclude concurrent cache users; if another process is using or collecting the cache, skip.
+        let Some(_lock) = GcLock::acquire(&self.path, true, false)? else {
+            return Ok(());
+        };
         let cutoff = if max_age.is_zero() {
             None
         } else {
@@ -304,6 +420,30 @@ mod filetime {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gc_skips_while_cache_user_holds_shared_lock() {
+        let root = std::env::temp_dir().join(format!("zel-rcc-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let bucket = root.join("k");
+        let dir = bucket.join("aaaa0001");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(bucket.join("aaaa0001.recorded_inputs"), "x").unwrap();
+        let cache = RepoContentsCache::new(&root);
+
+        let held = GcLock::acquire(&root, false, true).unwrap().unwrap();
+        // Zero max_age keeps everything except duplicates; use a tiny age to force expiry.
+        std::thread::sleep(Duration::from_millis(20));
+        cache.run_gc(Duration::from_millis(1)).unwrap();
+        assert!(
+            dir.exists(),
+            "GC must not evict while a user holds the lock"
+        );
+        drop(held);
+        cache.run_gc(Duration::from_millis(1)).unwrap();
+        assert!(!dir.exists(), "GC runs once the lock is released");
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn gc_retains_newest_duplicate_and_expired_entry_does_not_evict_live() {
