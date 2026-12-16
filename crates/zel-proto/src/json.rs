@@ -388,14 +388,27 @@ pub fn parse(s: &[u8]) -> Result<Json, String> {
 
 /// Parses adjacent JSON documents, as emitted by Bazel's execution logger.
 pub fn parse_stream(s: &[u8]) -> Result<Vec<Json>, String> {
-    let mut p = P { b: s, i: 0 };
     let mut values = Vec::new();
+    parse_each(s, |value| {
+        values.push(value);
+        Ok(())
+    })?;
+    Ok(values)
+}
+
+/// Like [`parse_stream`], but hands each document to `emit` as soon as it is parsed
+/// so callers need not retain them all.
+pub fn parse_each(
+    s: &[u8],
+    mut emit: impl FnMut(Json) -> Result<(), String>,
+) -> Result<(), String> {
+    let mut p = P { b: s, i: 0 };
     p.ws();
     while p.i < s.len() {
-        values.push(p.value()?);
+        emit(p.value()?)?;
         p.ws();
     }
-    Ok(values)
+    Ok(())
 }
 
 #[cfg(test)]

@@ -7,11 +7,23 @@ use crate::schema::FieldType;
 use std::collections::HashSet;
 
 pub(crate) fn read(data: &[u8]) -> Result<Vec<Msg>, String> {
+    let mut records = Vec::new();
+    read_each(data, &mut |record| {
+        records.push(record);
+        Ok(())
+    })?;
+    Ok(records)
+}
+
+/// Parses and converts one document at a time, never holding the whole log's trees.
+pub(crate) fn read_each(
+    data: &[u8],
+    emit: &mut dyn FnMut(Msg) -> Result<(), String>,
+) -> Result<(), String> {
     std::str::from_utf8(data).map_err(|e| format!("invalid JSON UTF-8: {e}"))?;
-    json::parse_stream(data)?
-        .iter()
-        .map(|value| message("tools.protos.SpawnExec", value))
-        .collect()
+    json::parse_each(data, |value| {
+        emit(message("tools.protos.SpawnExec", &value)?)
+    })
 }
 
 fn fraction(value: &str) -> Result<(i64, i64), String> {

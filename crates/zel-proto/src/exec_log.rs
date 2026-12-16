@@ -18,7 +18,8 @@ pub fn read_compact<R: Read>(input: &mut R) -> Result<Vec<Msg>, String> {
 }
 
 /// Streams records to `emit` without retaining the whole log (binary and compact
-/// logs are decoded incrementally; JSON logs are parsed, then handed over one by one).
+/// logs are decoded incrementally; JSON logs are parsed and converted one document at
+/// a time, with only the raw input bytes held).
 pub fn read_each<R: Read>(
     format: &str,
     input: &mut R,
@@ -36,10 +37,9 @@ pub fn read_each<R: Read>(
         }
         "compact" => crate::exec_log_compact::read_each(input, emit),
         "json" => {
-            for record in read_json(input)? {
-                emit(record)?;
-            }
-            Ok(())
+            let mut data = Vec::new();
+            input.read_to_end(&mut data).map_err(|e| e.to_string())?;
+            crate::exec_log_json::read_each(&data, emit)
         }
         _ => Err(format!("unknown execution log format: {format}")),
     }
