@@ -2269,3 +2269,23 @@ fn show_repo_proto_schema_label_list_dict_with_empty_lists() {
     assert!(json.contains("LABEL_LIST_DICT"), "{json}");
     assert!(!json.contains("STRING_LIST_DICT"), "{json}");
 }
+
+#[test]
+fn show_repo_proto_schema_coerces_integer_booleans() {
+    use super::RepoRuleAttr;
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new("@@//:r.bzl", "r", vec![("flag".into(), AttrVal::Int(1))]),
+    };
+    let schema = vec![RepoRuleAttr {
+        name: "flag".into(),
+        kind: "bool".into(),
+        default: None,
+    }];
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext", &|_| {
+        Some(schema.clone())
+    });
+    assert!(json.contains("BOOLEAN"), "{json}");
+    assert!(!json.contains("INTEGER"), "{json}");
+}

@@ -1011,20 +1011,90 @@ impl Rt {
         let repo = repo.trim_start_matches('@').to_string();
         let key = format!("@@{repo}//{pkg}:{name}");
         let c = self.eval_bzl_fresh(&key, &repo, &pkg, &name)?;
-        match c.globals.get(&spec.rule_name) {
-            Some(Value::Host(k, id)) if k == "repository_rule" => Ok(self
+        let def = match c.globals.get(&spec.rule_name) {
+            Some(Value::Host(k, id)) if k == "repository_rule" => self
                 .state
                 .lock()
                 .unwrap()
                 .rule_defs
                 .get(id.parse::<usize>().unwrap_or(usize::MAX))
-                .map(|d| d.attrs.clone())
-                .unwrap_or_default()),
-            _ => Err(format!(
+                .cloned(),
+            _ => None,
+        }
+        .ok_or_else(|| {
+            format!(
                 "'{}' is not a repository rule exported by {key}",
                 spec.rule_name
-            )),
+            )
+        })?;
+        // Label-typed defaults are relative to the defining `.bzl`'s repository and package.
+        let resolve = |s: &str| -> Result<AttrVal, String> {
+            let rel;
+            let s = if !s.starts_with('@') && !s.starts_with('/') && !s.starts_with(':') {
+                rel = format!(":{s}");
+                rel.as_str()
+            } else {
+                s
+            };
+            let (r, p, n) = self.resolve_label(s, &repo, &pkg)?;
+            Ok(AttrVal::Label(format!("@@{r}//{p}:{n}")))
+        };
+        let resolve_default = |kind: &str, v: &AttrVal| -> Result<AttrVal, String> {
+            let one = |x: &AttrVal| match x.as_str() {
+                Some(s) => resolve(s),
+                None => Ok(x.clone()),
+            };
+            Ok(match (kind, v) {
+                ("label", v) => one(v)?,
+                ("label_list", AttrVal::List(l)) => {
+                    AttrVal::List(l.iter().map(one).collect::<Result<_, _>>()?)
+                }
+                ("string_keyed_label_dict", AttrVal::Dict(d)) => AttrVal::Dict(
+                    d.iter()
+                        .map(|(k, v)| Ok((k.clone(), one(v)?)))
+                        .collect::<Result<_, String>>()?,
+                ),
+                ("label_keyed_string_dict", AttrVal::Dict(d) | AttrVal::LabelDict(d)) => {
+                    AttrVal::LabelDict(
+                        d.iter()
+                            .map(|(k, v)| {
+                                let k = match resolve(k)? {
+                                    AttrVal::Label(l) => l,
+                                    _ => k.clone(),
+                                };
+                                Ok((k, v.clone()))
+                            })
+                            .collect::<Result<_, String>>()?,
+                    )
+                }
+                ("label_list_dict", AttrVal::Dict(d)) => AttrVal::Dict(
+                    d.iter()
+                        .map(|(k, v)| {
+                            let v = match v {
+                                AttrVal::List(l) => {
+                                    AttrVal::List(l.iter().map(one).collect::<Result<_, _>>()?)
+                                }
+                                o => o.clone(),
+                            };
+                            Ok((k.clone(), v))
+                        })
+                        .collect::<Result<_, String>>()?,
+                ),
+                _ => v.clone(),
+            })
+        };
+        let mut out = Vec::with_capacity(def.attrs.len());
+        for (n, mut a) in def.attrs {
+            // `repository_rule` appends a synthetic `repo_mapping` unless the user declared one.
+            if n == "repo_mapping" && !def.user_has_repo_mapping {
+                continue;
+            }
+            if let Some(d) = &a.default {
+                a.default = Some(resolve_default(&a.kind, d)?);
+            }
+            out.push((n, a));
         }
+        Ok(out)
     }
 
     #[allow(clippy::type_complexity)]
@@ -3007,7 +3077,7 @@ mod tests {
         write(
             &e.ws,
             "defs.bzl",
-            "def _impl(ctx):\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl, attrs = {'deps': attr.label_list(), 'note': attr.string(default = 'd')})\n",
+            "def _impl(ctx):\n    ctx.file('BUILD.bazel', '')\nr = repository_rule(implementation = _impl, attrs = {'deps': attr.label_list(), 'tool': attr.label(default = ':t'), 'note': attr.string(default = 'd')})\n",
         );
         let spec = e.rt.repo_spec_for("+r+p").unwrap().unwrap();
         let attrs = e.rt.repo_rule_attrs(&spec).unwrap();
@@ -3017,6 +3087,12 @@ mod tests {
             .collect();
         assert!(kinds.contains(&("deps", "label_list")), "{kinds:?}");
         assert!(kinds.contains(&("note", "string")), "{kinds:?}");
+        assert!(
+            !kinds.iter().any(|(n, _)| *n == "repo_mapping"),
+            "{kinds:?}"
+        );
+        let tool = attrs.iter().find(|(n, _)| n == "tool").unwrap();
+        assert_eq!(tool.1.default, Some(AttrVal::Label("@@//:t".into())));
     }
 
     #[test]

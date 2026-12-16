@@ -262,6 +262,8 @@ fn coerce_for_kind(kind: &str, v: &AttrVal) -> AttrVal {
         other => other.clone(),
     };
     match (kind, v) {
+        // `attr.bool` accepts the integers 0 and 1.
+        ("bool", AttrVal::Int(i)) if *i == 0 || *i == 1 => AttrVal::Bool(*i == 1),
         ("label", v) => label(v),
         ("label_list", AttrVal::List(l)) => AttrVal::List(l.iter().map(label).collect()),
         ("label_list_dict", AttrVal::Dict(d)) => AttrVal::Dict(
