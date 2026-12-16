@@ -2421,12 +2421,8 @@ impl Rt {
         };
         let l = self.lock.lock().unwrap();
         let res = &self.resolution;
-        let live: std::collections::HashSet<String> = res
-            .extension_ids()
-            .iter()
-            .filter(|i| !i.is_innate())
-            .map(extension_key)
-            .collect();
+        let live: std::collections::HashSet<String> =
+            res.extension_ids().iter().map(extension_key).collect();
         let mut ws = Lockfile::default();
         let mut hid = Lockfile::default();
         // BazelLockFileModule drops `file:` registry hashes (commit 9d961b96f5).
