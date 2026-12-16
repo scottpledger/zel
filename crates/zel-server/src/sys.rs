@@ -1189,6 +1189,7 @@ fn windows_process_resident_bytes(pid: u32) -> Option<u64> {
 
 #[cfg(windows)]
 fn windows_network_bytes() -> Option<(u64, u64)> {
+    static TOTALS: std::sync::Mutex<Option<IfTotals>> = std::sync::Mutex::new(None);
     let mut size = 0u32;
     // The first call reports the required size (ERROR_INSUFFICIENT_BUFFER).
     unsafe { win::GetIfTable(std::ptr::null_mut(), &mut size, 0) };
@@ -1199,36 +1200,62 @@ fn windows_network_bytes() -> Option<(u64, u64)> {
     if unsafe { win::GetIfTable(buf.as_mut_ptr(), &mut size, 0) } != 0 {
         return None;
     }
-    parse_if_table(&buf)
+    let rows = parse_if_table(&buf)?;
+    let mut guard = TOTALS.lock().ok()?;
+    Some(guard.get_or_insert_with(IfTotals::default).add(&rows))
 }
 
-/// Sums in/out octets over the rows of a `MIB_IFTABLE`, skipping software loopback interfaces.
-/// Row layout (`MIB_IFROW`, 860 bytes): type at 516, `dwInOctets` at 552, `dwOutOctets` at 576.
-/// The counters are 32-bit and wrap, so consumers treat a decrease as no traffic.
+/// Per-interface 64-bit running totals built from wrapping 32-bit `MIB_IFROW` octet counters.
 #[cfg_attr(not(any(windows, test)), allow(dead_code))]
-fn parse_if_table(buf: &[u8]) -> Option<(u64, u64)> {
+#[derive(Default)]
+struct IfTotals {
+    last: std::collections::HashMap<u32, (u32, u32)>,
+    rx: u64,
+    tx: u64,
+}
+
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+impl IfTotals {
+    /// Adds the wrap-aware delta of every interface since the previous call and returns the
+    /// cumulative `(rx, tx)`. A newly seen interface contributes only from its next sample on.
+    fn add(&mut self, rows: &[(u32, u32, u32)]) -> (u64, u64) {
+        for &(index, rx, tx) in rows {
+            if let Some((last_rx, last_tx)) = self.last.insert(index, (rx, tx)) {
+                self.rx += rx.wrapping_sub(last_rx) as u64;
+                self.tx += tx.wrapping_sub(last_tx) as u64;
+            }
+        }
+        (self.rx, self.tx)
+    }
+}
+
+/// Parses a `MIB_IFTABLE` into `(interface index, in octets, out octets)` rows, skipping
+/// software loopback interfaces. Row layout (`MIB_IFROW`, 860 bytes): index at 512, type at
+/// 516, `dwInOctets` at 552, `dwOutOctets` at 576. The counters are 32-bit and wrap.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn parse_if_table(buf: &[u8]) -> Option<Vec<(u32, u32, u32)>> {
     const ROW: usize = 860;
     const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
     let u32_at = |off: usize| -> Option<u32> {
         Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
     };
     let count = u32_at(0)? as usize;
-    let (mut rx, mut tx, mut found) = (0u64, 0u64, false);
+    let mut rows = Vec::new();
     for i in 0..count {
         let base = 4 + i * ROW;
-        let (Some(kind), Some(rx_row), Some(tx_row)) =
-            (u32_at(base + 516), u32_at(base + 552), u32_at(base + 576))
-        else {
+        let (Some(index), Some(kind), Some(rx), Some(tx)) = (
+            u32_at(base + 512),
+            u32_at(base + 516),
+            u32_at(base + 552),
+            u32_at(base + 576),
+        ) else {
             break;
         };
-        if kind == IF_TYPE_SOFTWARE_LOOPBACK {
-            continue;
+        if kind != IF_TYPE_SOFTWARE_LOOPBACK {
+            rows.push((index, rx, tx));
         }
-        rx += rx_row as u64;
-        tx += tx_row as u64;
-        found = true;
     }
-    found.then_some((rx, tx))
+    (!rows.is_empty()).then_some(rows)
 }
 
 /// Parses `ps -o rss=` output (kibibytes) into bytes.
@@ -1422,13 +1449,22 @@ mod proc_parser_tests {
             .enumerate()
         {
             let base = 4 + i * 860;
+            buf[base + 512..base + 516].copy_from_slice(&(i as u32 + 1).to_le_bytes());
             buf[base + 516..base + 520].copy_from_slice(&kind.to_le_bytes());
             buf[base + 552..base + 556].copy_from_slice(&rx.to_le_bytes());
             buf[base + 576..base + 580].copy_from_slice(&tx.to_le_bytes());
         }
-        assert_eq!(parse_if_table(&buf), Some((105, 207)));
+        assert_eq!(parse_if_table(&buf), Some(vec![(2, 100, 200), (3, 5, 7)]));
         assert_eq!(parse_if_table(&buf[..4 + 100]), None);
         assert_eq!(parse_if_table(&[]), None);
+    }
+
+    #[test]
+    fn if_totals_handle_32_bit_wrap_per_interface() {
+        let mut t = IfTotals::default();
+        assert_eq!(t.add(&[(1, u32::MAX - 9, 0), (2, 50, 50)]), (0, 0));
+        // Interface 1 wraps past 2^32 while interface 2 advances normally.
+        assert_eq!(t.add(&[(1, 10, 5), (2, 60, 70)]), (20 + 10, 5 + 20));
     }
 
     #[test]
