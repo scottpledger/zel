@@ -194,6 +194,66 @@ conflict(name = "healthy", path = "healthy.txt")
 }
 
 #[test]
+fn dump_upload_manifest_only_emits_sorted_candidates_without_executing_actions() {
+    let w = make_ws("remote-analysis-manifest");
+    w.write(
+        "BUILD",
+        r#"
+genrule(name = "z_target", outs = ["z.out"], cmd = "touch $@")
+genrule(name = "a_target", srcs = ["input.txt"], outs = ["a.out"], cmd = "cat $(location input.txt) > $@")
+"#,
+    );
+    w.write("input.txt", "manifest input\n");
+
+    let res = w.run(&[
+        "build",
+        "--experimental_remote_analysis_cache_mode=dump_upload_manifest_only",
+        "//:z_target",
+        "//:a_target",
+    ]);
+
+    assert_eq!(res.code, 0, "{}", res.err);
+    let lines: Vec<_> = res.out.lines().collect();
+    let mut sorted = lines.clone();
+    sorted.sort_unstable();
+    assert_eq!(lines, sorted);
+    assert!(res.out.contains("FRONTIER_CANDIDATE: //:a_target\n"));
+    assert!(res.out.contains("FRONTIER_CANDIDATE: //:z_target\n"));
+    assert!(res.out.contains("FRONTIER_CANDIDATE: //:input.txt\n"));
+    assert!(!res.out.contains("ACTIVE:"));
+    assert!(!w.ws.join("bazel-bin/a.out").exists());
+    assert!(!w.ws.join("bazel-bin/z.out").exists());
+}
+
+#[test]
+fn dump_upload_manifest_separates_active_directory_targets() {
+    let w = make_ws("remote-analysis-manifest-active");
+    w.write(
+        "BUILD",
+        "genrule(name = \"outer\", outs = [\"outer.out\"], cmd = \"touch $@\")\n",
+    );
+    w.write(
+        "foo/BUILD",
+        "genrule(name = \"inner\", outs = [\"inner.out\"], cmd = \"touch $@\")\n",
+    );
+
+    let res = w.run(&[
+        "build",
+        "--experimental_active_directories=foo",
+        "--experimental_remote_analysis_cache_mode=dump_upload_manifest_only",
+        "//:outer",
+        "//foo:inner",
+    ]);
+
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.out.contains("FRONTIER_CANDIDATE: //:outer\n"));
+    assert!(res.out.contains("ACTIVE: //foo:inner\n"));
+    assert!(!res.out.contains("FRONTIER_CANDIDATE: //foo:inner\n"));
+    assert!(!w.ws.join("bazel-bin/outer.out").exists());
+    assert!(!w.ws.join("bazel-bin/foo/inner.out").exists());
+}
+
+#[test]
 fn issue84_found_count_excludes_roots_that_failed_analysis() {
     let w = make_ws("analysis-failure-count");
     w.write(

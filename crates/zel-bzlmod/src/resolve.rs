@@ -746,7 +746,11 @@ fn eval_root(
 ) -> Result<(InterimModule, Vec<(String, ModuleOverride)>, Vec<PathBuf>), String> {
     let path = root_module_file(&opts.workspace_root);
     let mut paths = vec![path.clone()];
-    let content = read_file(&path).unwrap_or_default();
+    let content = match std::fs::read_to_string(&path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(format!("error reading file '{}': {e}", path.display())),
+    };
     let ws = opts.workspace_root.clone();
     let included: Arc<std::sync::Mutex<Vec<PathBuf>>> = Arc::new(std::sync::Mutex::new(vec![]));
     let inc2 = included.clone();
@@ -2210,6 +2214,26 @@ impl Resolution {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_root_module_file_is_an_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("zel-root-mod-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("MODULE.bazel");
+        std::fs::write(&f, "module(name='x')").unwrap();
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let readable = std::fs::read_to_string(&f).is_ok(); // running as root
+        if !readable {
+            let opts = ResolveOptions::new(dir.clone());
+            let r = eval_root(&opts, &mut vec![]);
+            assert!(r.is_err(), "expected error for unreadable MODULE.bazel");
+        }
+        std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
     use crate::registry::testutil::*;
 
     fn reg(name: &str) -> (PathBuf, String) {

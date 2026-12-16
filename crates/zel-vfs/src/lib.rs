@@ -3413,3 +3413,41 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 }
+
+impl zel_util::serialization::Encode for PathFragment {
+    fn encode(
+        &self,
+        w: &mut zel_util::serialization::Writer,
+    ) -> zel_util::serialization::Result<()> {
+        w.write_str(self.path_string());
+        Ok(())
+    }
+}
+
+impl zel_util::serialization::Decode for PathFragment {
+    fn decode(
+        r: &mut zel_util::serialization::Reader<'_>,
+    ) -> zel_util::serialization::Result<Self> {
+        Ok(PathFragment::create(&r.read_string()?))
+    }
+}
+
+#[cfg(test)]
+mod serialization_tests {
+    use super::PathFragment;
+    use zel_util::serialization::{Decode, Encode, Reader, Writer};
+
+    #[test]
+    fn path_fragment_roundtrips() {
+        for raw in ["", "a/b/c.txt", "/abs/path", "../up/x", "a//b/./c"] {
+            let original = PathFragment::create(raw);
+            let mut w = Writer::new();
+            original.encode(&mut w).unwrap();
+            let bytes = w.into_bytes();
+            assert_eq!(
+                PathFragment::decode(&mut Reader::new(&bytes)).unwrap(),
+                original
+            );
+        }
+    }
+}
