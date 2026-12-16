@@ -229,7 +229,17 @@ pub fn serialize_repo_definition_as_proto(
                                 attr_pb.set_msg(field, entry);
                             }
                         } else {
-                            let (ty, msg, field) = if label_keyed {
+                            let label_valued = !label_keyed
+                                && !d.is_empty()
+                                && d.iter()
+                                    .all(|(_, dv)| matches!(dv, crate::model::AttrVal::Label(_)));
+                            let (ty, msg, field) = if label_valued {
+                                (
+                                    "LABEL_DICT_UNARY",
+                                    "blaze_query.LabelDictUnaryEntry",
+                                    "label_dict_unary_value",
+                                )
+                            } else if label_keyed {
                                 (
                                     "LABEL_KEYED_STRING_DICT",
                                     "blaze_query.LabelKeyedStringDictEntry",

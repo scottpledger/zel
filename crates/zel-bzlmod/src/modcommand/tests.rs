@@ -2175,3 +2175,21 @@ fn show_repo_proto_label_list_dict_uses_label_discriminator() {
         "{json}"
     );
 }
+
+#[test]
+fn show_repo_proto_label_valued_dict_keeps_label_type() {
+    let def = super::RepoDefinition::Found {
+        name: "r+".into(),
+        original_name: None,
+        spec: RepoSpec::new(
+            "@@//:r.bzl",
+            "r",
+            vec![(
+                "d".into(),
+                AttrVal::Dict(vec![("k".into(), AttrVal::Label("@@//a:b".into()))]),
+            )],
+        ),
+    };
+    let json = super::repo::print_streamed_jsonproto(&[("@r", &def)], "/tmp/ext");
+    assert!(json.contains("LABEL_DICT_UNARY"), "{json}");
+}
