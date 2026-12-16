@@ -97,7 +97,9 @@ fn dispatch(
         ));
     }
     if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
-        return Ok(Value::Bool(true));
+        return Ok(Value::Bool(
+            st.cfg.bool_option("incompatible_enable_proto_toolchain_resolution", true),
+        ));
     }
     if name == "proto_common_do_not_use.external_proto_infos" {
         return Ok(Value::Tuple(zel_packages::provider::external_proto_infos()));
@@ -698,6 +700,9 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
         }
         "action" => {
             let a = action_of(recv).ok_or_else(|| StarlarkError("invalid Action".into()))?;
+            if attr == "execution_info" && !st.cfg.bool_option("experimental_google_legacy_api", false) {
+                return err("'Action.execution_info' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_google_legacy_api");
+            }
             action_attr(&a, attr)
         }
         "expanded_directory" => {

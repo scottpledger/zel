@@ -202,6 +202,8 @@ impl Value {
                 "args" => "Args",
                 "actions" => "actions",
                 "ctx" => "ctx",
+                "FeatureConfiguration" | "feature_configuration" => "FeatureConfiguration",
+                "cc_toolchain_variables" => "CcToolchainVariables",
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
                 "pending_download" => "PendingDownload",
