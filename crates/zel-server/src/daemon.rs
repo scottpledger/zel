@@ -749,16 +749,14 @@ fn spawn_pid_file_watcher(d: &Arc<Daemon>, pid_file: zel_vfs::PathFragment, done
                 if done.load(Ordering::SeqCst) {
                     return;
                 }
-                let shutting_down = d.shutdown.load(Ordering::SeqCst)
-                    || d.rt.shutdown_requested.load(Ordering::SeqCst)
-                    || d.rt.expunge_requested.load(Ordering::SeqCst);
+                let shutting_down = |d: &Daemon| {
+                    d.shutdown.load(Ordering::SeqCst)
+                        || d.rt.shutdown_requested.load(Ordering::SeqCst)
+                        || d.rt.expunge_requested.load(Ordering::SeqCst)
+                };
                 // The shutdown flags are re-read after the pid read: an async expunge sets them
                 // before it moves the output base (and the pid file) away.
-                if !pid_file_matches(&d, &pid_file)
-                    && !(shutting_down
-                        || d.shutdown.load(Ordering::SeqCst)
-                        || d.rt.shutdown_requested.load(Ordering::SeqCst)
-                        || d.rt.expunge_requested.load(Ordering::SeqCst))
+                if !pid_file_matches(&d, &pid_file) && !shutting_down(&d)
                 {
                     eprintln!(
                         "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
