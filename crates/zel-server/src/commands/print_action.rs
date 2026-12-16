@@ -89,6 +89,12 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build failed when printing actions");
             return ExitCode::BUILD_FAILURE;
         }
+        if analysis.dump_frontier_manifest_only {
+            for line in &analysis.frontier_manifest {
+                writeln_bytes(stdout, line);
+            }
+            return ExitCode::SUCCESS;
+        }
 
         let mut is_genrule = false;
         for ct in &analysis.configured {

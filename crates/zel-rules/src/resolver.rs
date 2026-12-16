@@ -299,6 +299,39 @@ impl AnalysisConfig {
         }
     }
 
+    /// Deterministic digest of the analysis-affecting settings compared by
+    /// [`matches_for_reuse`](Self::matches_for_reuse); two configs with equal digests analyze
+    /// identically. Part of the remote analysis cache's version fingerprint.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let Self {
+            registered_toolchains,
+            extra_execution_platforms,
+            toolchain_patterns,
+            extra_toolchain_pattern_count,
+            execution_platform_patterns,
+            platform_mapping,
+            expander: _,
+            allow_unresolved_symlinks,
+            no_compact_repo_mapping,
+            check_visibility,
+            host_platform,
+            platforms_repo,
+            shell_executable,
+            sibling_repository_layout,
+            workspace_name,
+            expansion_cache: _,
+            lazy_macro_expansion_packages,
+        } = self;
+        let text = format!(
+            "{registered_toolchains:?}|{extra_execution_platforms:?}|{toolchain_patterns:?}|\
+             {extra_toolchain_pattern_count}|{execution_platform_patterns:?}|{platform_mapping:?}|\
+             {allow_unresolved_symlinks}|{no_compact_repo_mapping}|{check_visibility}|\
+             {host_platform:?}|{platforms_repo}|{shell_executable:?}|{sibling_repository_layout}|\
+             {workspace_name}|{lazy_macro_expansion_packages:?}"
+        );
+        zel_util::sha256::digest(text.as_bytes())
+    }
+
     /// Whether another command's `AnalysisConfig` has identical analysis-affecting settings,
     /// allowing an existing `TargetResolver` (and its toolchain/platform expansion caches) to be
     /// reused across commands when no inputs changed.
@@ -373,7 +406,14 @@ impl AnalysisConfig {
     }
 }
 
+mod analysis_cache;
+pub use analysis_cache::{
+    AnalysisCache, AnalysisKey, AnalysisNode, AnalysisNodeExport, RestoredAnalysis,
+};
+
 pub struct TargetResolver {
+    /// Remote analysis cache consulted before a node is analyzed (see [`AnalysisCache`]).
+    analysis_cache: Mutex<Option<Arc<dyn AnalysisCache>>>,
     loader: Arc<PackageLoader>,
     pub config: AnalysisConfig,
     packages: Mutex<HashMap<PackageIdentifier, Arc<Package>>>,
@@ -420,25 +460,48 @@ pub struct TargetResolver {
     me: Weak<TargetResolver>,
 }
 
+/// What a file read while scoping configuration (`PROJECT.scl`, `BUILD` probes, observed
+/// `.bzl` files) looked like, following symlinks.
 #[derive(Clone, PartialEq, Eq)]
-enum ProjectInput {
+pub enum ProjectInput {
     Missing,
     File(Vec<u8>),
     Other,
 }
 
+impl ProjectInput {
+    /// Observes `path` exactly as project scoping does.
+    pub fn read(
+        fs: &dyn zel_vfs::FileSystem,
+        path: &zel_vfs::PathFragment,
+    ) -> Result<Self, String> {
+        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
+            None => Ok(Self::Missing),
+            Some(status) if status.is_file => fs
+                .read_file(path)
+                .map(Self::File)
+                .map_err(|e| e.to_string()),
+            Some(_) => Ok(Self::Other),
+        }
+    }
+
+    /// Stable digest of the observation, for dependency validation.
+    pub fn fingerprint(&self) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        match self {
+            Self::Missing => bytes.push(0),
+            Self::File(content) => {
+                bytes.push(1);
+                bytes.extend_from_slice(content);
+            }
+            Self::Other => bytes.push(2),
+        }
+        zel_util::sha256::digest(&bytes).to_vec()
+    }
+}
+
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    // Baselines affect downstream PROJECT scope resets but not Bazel's option checksum.
-    (
-        label.canonical_form(),
-        format!(
-            "{}#{}{}#{:?}",
-            cfg.mnemonic(),
-            cfg.checksum(),
-            cfg.semantics_cache_key(),
-            cfg.flag_transition_baseline
-        ),
-    )
+    zel_analysis::serialization::analysis_node_key(label, cfg)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
@@ -683,6 +746,7 @@ impl TargetResolver {
             }));
         }
         Arc::new_cyclic(|me| Self {
+            analysis_cache: Mutex::new(None),
             loader,
             config,
             packages: Mutex::new(HashMap::new()),
@@ -848,15 +912,7 @@ impl TargetResolver {
     }
 
     fn project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
-        let fs = &self.loader.config().lookup.fs;
-        match fs.stat_if_found(path, true).map_err(|e| e.to_string())? {
-            None => Ok(ProjectInput::Missing),
-            Some(status) if status.is_file => fs
-                .read_file(path)
-                .map(ProjectInput::File)
-                .map_err(|e| e.to_string()),
-            Some(_) => Ok(ProjectInput::Other),
-        }
+        ProjectInput::read(self.loader.config().lookup.fs.as_ref(), path)
     }
 
     fn record_project_input(&self, path: &zel_vfs::PathFragment) -> Result<ProjectInput, String> {
@@ -866,6 +922,19 @@ impl TargetResolver {
             .unwrap()
             .insert(path.clone(), input.clone());
         Ok(input)
+    }
+
+    /// What was read while scoping configuration, as observed during analysis.
+    pub fn project_input_states(&self) -> Vec<(zel_vfs::PathFragment, ProjectInput)> {
+        let mut states: Vec<_> = self
+            .project_inputs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(path, input)| (path.clone(), input.clone()))
+            .collect();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        states
     }
 
     pub fn project_inputs_changed(&self) -> Result<bool, String> {
@@ -1328,6 +1397,9 @@ impl TargetResolver {
         }
         if let Some(c) = self.cache.lock().unwrap().get(&k) {
             return Ok(c.clone());
+        }
+        if let Some(restored) = self.try_restore(&k) {
+            return Ok(restored);
         }
         {
             let mut st = self.stack.lock().unwrap();
@@ -2468,7 +2540,27 @@ impl DepResolver for TargetResolver {
         // Do not go through `transitive_packages(label, cfg)` itself: the target is mid-analysis,
         // so its own entry in `pkg_sets` must not be cached from a partial edge list. Its direct
         // dependencies are fully analysed.
-        let mut deps = self.direct_deps(label, cfg);
+        // While `label` is being analyzed, its direct dependencies are recorded under its lookup
+        // key at the top of the analysis stack. Incoming rule-level transitions change the
+        // configuration after that key was recorded, so `cfg` may not match it; an entry under
+        // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
+        let top = self.stack.lock().unwrap().last().cloned();
+        let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
+        // Only a transitioned configuration (differing from the one the stack entry was pushed
+        // with) needs the stack lookup; otherwise `cfg` is the recorded key.
+        let transitioned = top_cfg
+            .as_ref()
+            .is_some_and(|c| key(label, c) != key(label, cfg));
+        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
+            Some(top) => self
+                .edges
+                .lock()
+                .unwrap()
+                .get(&top)
+                .cloned()
+                .unwrap_or_default(),
+            None => self.direct_deps(label, cfg),
+        };
         deps.retain(|(l, _)| !self.is_platform_like(l, 0));
         for (l, c) in deps {
             for m in self.transitive_packages(&l, &c).to_vec() {

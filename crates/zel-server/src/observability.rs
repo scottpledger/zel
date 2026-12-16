@@ -2094,6 +2094,40 @@ impl BuildObserver {
             m.set_msg("dynamic_execution_metrics", dm);
         }
 
+        // RemoteAnalysisCacheStatistics: present only when the command used the analysis cache.
+        if let Some(c) = crate::remote_analysis_cache::take_statistics() {
+            let mut ra = Msg::new("build_event_stream.BuildMetrics.RemoteAnalysisCacheStatistics");
+            let i = |v: u64| v.min(i64::MAX as u64) as i64;
+            ra.set_int("cache_hits", i(c.hits));
+            ra.set_int("cache_misses", i(c.misses));
+            ra.set_int(
+                "value_store_value_bytes_received",
+                i(c.store.value_bytes_received),
+            );
+            ra.set_int("value_store_value_bytes_sent", i(c.store.value_bytes_sent));
+            ra.set_int("value_store_key_bytes_sent", i(c.store.key_bytes_sent));
+            ra.set_int("value_store_write_ops", i(c.store.entries_written));
+            ra.set_int("value_store_read_ops_successful", i(c.store.entries_found));
+            ra.set_int(
+                "value_store_read_ops_not_found",
+                i(c.store.entries_not_found),
+            );
+            ra.set_int("value_store_read_batches", i(c.store.get_batches));
+            ra.set_int("value_store_write_batches", i(c.store.set_batches));
+            // The analysis cache service is the same store here, so these mirror its counters.
+            ra.set_int(
+                "analysis_cache_bytes_received",
+                i(c.store.value_bytes_received),
+            );
+            ra.set_int("analysis_cache_key_bytes_sent", i(c.store.key_bytes_sent));
+            ra.set_int(
+                "analysis_cache_ops",
+                i(c.store.entries_found + c.store.entries_not_found),
+            );
+            ra.set_int("analysis_cache_batches", i(c.store.get_batches));
+            m.set_msg("remote_analysis_cache_statistics", ra);
+        }
+
         // MemoryMetrics
         let mut mem = Msg::new("build_event_stream.BuildMetrics.MemoryMetrics");
         if self.memory_profile {
