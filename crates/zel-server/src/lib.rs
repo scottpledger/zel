@@ -5860,8 +5860,6 @@ mod tests {
         let ur = PathFragment::create("/tmp/ur");
         fs.create_directory_and_parents(&ws).unwrap();
         fs.create_directory_and_parents(&ob).unwrap();
-        fs.create_directory_and_parents(&PathFragment::create("/tmp/ob"))
-            .unwrap();
 
         fs.write_file(
             &ws.get_relative_str("MODULE.bazel"),
@@ -6189,13 +6187,14 @@ genrule(
         assert!(aq_out.contains("ActionKey:"));
 
         // build with --build_event_json_file and --profile
+        let ob = rt.dirs.output_base.path_string().to_string();
         let build_req = RunRequest {
             cookie: "req".to_string(),
             arg: vec![
                 b"build".to_vec(),
                 b"--nobuild".to_vec(),
-                b"--build_event_json_file=/tmp/ob/bep.json".to_vec(),
-                b"--profile=/tmp/ob/profile.json".to_vec(),
+                format!("--build_event_json_file={ob}/bep.json").into_bytes(),
+                format!("--profile={ob}/profile.json").into_bytes(),
                 b"//src:zel".to_vec(),
             ],
             client_description: "test".to_string(),
@@ -6208,8 +6207,8 @@ genrule(
             b1_err.contains("Build completed successfully, 0 total actions"),
             "{b1_err}"
         );
-        assert!(fs.exists(&PathFragment::create("/tmp/ob/bep.json"), true));
-        assert!(fs.exists(&PathFragment::create("/tmp/ob/profile.json"), true));
+        assert!(fs.exists(&PathFragment::create(&format!("{ob}/bep.json")), true));
+        assert!(fs.exists(&PathFragment::create(&format!("{ob}/profile.json")), true));
 
         // Second build should be a 100% action cache hit (0 executed)
         let b2 = rt.dispatch_command(&build_req, "resp");
