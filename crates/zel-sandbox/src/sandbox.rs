@@ -2161,9 +2161,12 @@ impl SandboxRunner {
                 #[cfg(windows)]
                 {
                     let target = Path::new(symlink_dest.path_string());
-                    // A relative link target is relative to the directory containing the link.
+                    // Resolve against the link's location in the real exec root: the sandbox tree is
+                    // populated incrementally and may be nested differently.
                     let resolved = if target.is_relative() {
-                        dest.parent()
+                        self.exec_root
+                            .join(fragment.path_string())
+                            .parent()
                             .map(|p| p.join(target))
                             .unwrap_or_else(|| target.to_path_buf())
                     } else {
