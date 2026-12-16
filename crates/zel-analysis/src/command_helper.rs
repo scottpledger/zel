@@ -4,11 +4,7 @@
 use std::collections::BTreeMap;
 
 /// `CommandHelper.maxCommandLength`: commands longer than this are spilled into a script file
-/// (64,000 characters, or 8,000 on Windows).
-pub fn max_command_length() -> usize {
-    max_command_length_for_os(std::env::consts::OS)
-}
-
+/// (64,000 characters, or 8,000 on Windows). Selected by the *execution* OS.
 pub fn max_command_length_for_os(os: &str) -> usize {
     if os.eq_ignore_ascii_case("windows") {
         8_000
@@ -17,9 +13,15 @@ pub fn max_command_length_for_os(os: &str) -> usize {
     }
 }
 
-/// Whether `command` has to be written to a script instead of being passed to `-c`.
-pub fn needs_script(command: &str) -> bool {
-    command.chars().count() > max_command_length()
+/// Whether `command` has to be written to a script instead of being passed to `-c`, for an action
+/// executing on a Windows (`exec_is_windows`) or non-Windows execution platform.
+pub fn needs_script(command: &str, exec_is_windows: bool) -> bool {
+    let max = if exec_is_windows {
+        max_command_length_for_os("windows")
+    } else {
+        max_command_length_for_os("linux")
+    };
+    command.chars().count() > max
 }
 
 /// `CommandHelper` shell selection: `requires-darwin` forces `/bin/bash` (the command runs on a
@@ -61,6 +63,9 @@ mod tests {
     fn limits() {
         assert_eq!(max_command_length_for_os("linux"), 64_000);
         assert_eq!(max_command_length_for_os("windows"), 8_000);
+        let cmd = "x".repeat(9_000);
+        assert!(needs_script(&cmd, true));
+        assert!(!needs_script(&cmd, false));
     }
 
     #[test]

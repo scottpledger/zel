@@ -708,7 +708,7 @@ fn ctx_method(
                 Some(v) => str_dict(v, "execution_requirements")?.into_iter().collect(),
             };
             let shell_exe = crate::command_helper::resolve_shell(st.cfg.option_str("shell_executable").as_deref(), &exec_req);
-            let argv = if crate::command_helper::needs_script(&cmd) {
+            let argv = if crate::command_helper::needs_script(&cmd, exec_os_for_ctx(st) == "WINDOWS") {
                 let script = spill_command_script(st, &shell_exe, &cmd)?;
                 let path = script.exec_path.path_string().to_string();
                 inputs.push(script);
@@ -1688,7 +1688,7 @@ fn run_action(
         // spilled into a script.
         let shell_exe = crate::command_helper::resolve_shell(st.cfg.option_str("shell_executable").as_deref(), &exec_req);
         spawn_exec = shell_exe.clone();
-        let head = if crate::command_helper::needs_script(&command) {
+        let head = if crate::command_helper::needs_script(&command, exec_os_for_ctx(st) == "WINDOWS") {
             let script = spill_command_script(st, &shell_exe, &command)?;
             let path = script.exec_path.path_string().to_string();
             inputs.push(script);

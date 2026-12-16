@@ -1494,7 +1494,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             );
             let command = format!("source {}; {expanded_cmd}", setup_art.exec_path);
             // `CommandHelper`: 64,000 characters (8,000 on Windows) before spilling to a script.
-            if zel_analysis::command_helper::needs_script(&command) {
+            if zel_analysis::command_helper::needs_script(&command, exec_is_windows) {
                 let script = make_script_artifact(
                     "sh",
                     format!("#!{shell}\n{command}\n"),
