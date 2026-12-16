@@ -173,8 +173,13 @@ jobs:
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               & $zel --output_base=$ob --install_base=$install clean --expunge --async
               if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-              for ($n = 0; $n -lt 60 -and (Test-Path (Join-Path $ob "execroot")); $n++) { Start-Sleep -Seconds 1 }
-              if (Test-Path (Join-Path $ob "execroot")) { throw "Async clean left execroot behind" }
+              # The output base is renamed to a sibling `<name>_tmp_*`; the detached helper then
+              # deletes it once the server has exited.
+              $obParent = Split-Path $ob -Parent
+              $obLeaf = Split-Path $ob -Leaf
+              if (Test-Path $ob) { throw "Async clean did not move the output base" }
+              for ($n = 0; $n -lt 90 -and (Get-ChildItem -Path $obParent -Filter "$($obLeaf)_tmp_*" -ErrorAction SilentlyContinue); $n++) { Start-Sleep -Seconds 1 }
+              if (Get-ChildItem -Path $obParent -Filter "$($obLeaf)_tmp_*" -ErrorAction SilentlyContinue) { throw "Detached async clean left the temporary output base behind" }
             } finally {
               & $zel --output_base=$ob --install_base=$install shutdown
               Pop-Location
