@@ -153,6 +153,11 @@ struct Inner {
     evict_on_read: Vec<String>,
     /// Blobs reported present by the next FindMissingBlobs but dropped right afterwards.
     forget_after_find_missing: Vec<String>,
+    /// Uncommitted ByteStream upload bytes by resource name (for `QueryWriteStatus`).
+    partial_writes: HashMap<String, Vec<u8>>,
+    /// The next Write commits only this many bytes, then fails with UNAVAILABLE.
+    fail_next_write_after: Option<usize>,
+    query_write_status_unimplemented: bool,
 }
 
 struct Shared {
@@ -220,6 +225,20 @@ impl FakeReapiServer {
     }
 
     /// Makes the next call whose method path contains `method_substr` fail with `status`.
+    /// The next ByteStream.Write keeps its first `bytes` bytes as a partial upload and fails.
+    pub fn fail_next_write_after(&self, bytes: usize) {
+        self.sh.inner.lock().unwrap().fail_next_write_after = Some(bytes);
+    }
+
+    /// Makes `QueryWriteStatus` answer `UNIMPLEMENTED`.
+    pub fn disable_query_write_status(&self) {
+        self.sh
+            .inner
+            .lock()
+            .unwrap()
+            .query_write_status_unimplemented = true;
+    }
+
     pub fn inject_fault(&self, method_substr: &str, status: GrpcStatus) {
         self.sh
             .inner
@@ -814,6 +833,21 @@ impl FakeReapiServer {
                 }
                 return Ok(out);
             }
+            Some("QueryWriteStatus") => {
+                let r = QueryWriteStatusRequest::decode(first).map_err(bad)?;
+                let g = self.sh.inner.lock().unwrap();
+                if g.query_write_status_unimplemented {
+                    return Err(GrpcStatus::new(12, "QueryWriteStatus unimplemented"));
+                }
+                return match g.partial_writes.get(&r.resource_name) {
+                    Some(p) => Ok(vec![QueryWriteStatusResponse {
+                        committed_size: p.len() as i64,
+                        complete: false,
+                    }
+                    .encode_to_vec()]),
+                    None => Err(GrpcStatus::new(5, "unknown write")),
+                };
+            }
             Some("Write") => {
                 let mut data = Vec::new();
                 let mut resource = String::new();
@@ -823,6 +857,11 @@ impl FakeReapiServer {
                     let w = WriteRequest::decode(m).map_err(bad)?;
                     if resource.is_empty() {
                         resource = w.resource_name.clone();
+                        let g = self.sh.inner.lock().unwrap();
+                        if let Some(p) = g.partial_writes.get(&resource) {
+                            data = p.clone();
+                            expected_off = p.len() as i64;
+                        }
                     }
                     if w.write_offset != expected_off {
                         return Err(GrpcStatus::new(3, "unexpected write offset"));
@@ -830,6 +869,16 @@ impl FakeReapiServer {
                     expected_off += w.data.len() as i64;
                     data.extend(w.data);
                     finished = w.finish_write;
+                }
+                {
+                    let mut g = self.sh.inner.lock().unwrap();
+                    if let Some(n) = g.fail_next_write_after.take() {
+                        let keep = n.min(data.len());
+                        g.partial_writes
+                            .insert(resource.clone(), data[..keep].to_vec());
+                        return Err(GrpcStatus::new(14, "injected mid-stream failure"));
+                    }
+                    g.partial_writes.remove(&resource);
                 }
                 let (_inst, hash, size, compressed) = parse_blob_resource(&resource, true)?;
                 if !finished {
