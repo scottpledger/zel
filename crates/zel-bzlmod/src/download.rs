@@ -1018,6 +1018,20 @@ fn open_for_mtime(path: &Path) -> std::io::Result<fs::File> {
     fs::File::open(path)
 }
 
+/// Whether `path` has other hard links (it may then share its inode with a cache entry).
+fn is_shared_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).is_ok_and(|m| m.nlink() > 1)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        false
+    }
+}
+
 /// Replaces `out` with a hardlink to `src` (`DownloadCache.get` with
 /// `--experimental_repository_cache_hardlinks`); `false` means the caller must copy instead.
 fn hardlink_output(src: &Path, out: &Path) -> bool {
@@ -1283,7 +1297,7 @@ impl Downloader {
         if let Some(c) = &checksum {
             if let Ok(existing) = fs::read(&req.output) {
                 if c.matches(&existing) {
-                    if req.executable && self.cache_hardlinks {
+                    if req.executable && is_shared_file(&req.output) {
                         // The output may be a hardlink of the cache entry; chmod must not touch it.
                         self.write_output(&req.output, &existing, true)?;
                     } else {
@@ -1721,7 +1735,7 @@ impl Downloader {
         url: &Url,
         headers: &[(String, String)],
         attempt: u32,
-        verified_later: bool,
+        checksum: Option<&Checksum>,
         mut err: FetchError,
     ) -> Result<SingleHopResponse, FetchError> {
         let Some(partial) = err.partial.take() else {
@@ -1739,7 +1753,10 @@ impl Downloader {
         let accepts_ranges = header(&resp_headers, "accept-ranges")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
         let etag = header(&resp_headers, "etag").filter(|v| !v.starts_with("W/"));
-        if code != 200 || body.is_empty() || !accepts_ranges || (etag.is_none() && !verified_later)
+        if code != 200
+            || body.is_empty()
+            || !accepts_ranges
+            || (etag.is_none() && checksum.is_none())
         {
             return Err(err);
         }
@@ -1763,7 +1780,7 @@ impl Downloader {
         };
         let mut finished_cleanly = false;
         let mut last_err = err;
-        let budget = self.retries.saturating_sub(attempt);
+        let budget = (self.retries + 1).saturating_sub(attempt);
         for resume_attempt in 0..budget {
             if total.is_some_and(|n| body.len() as u64 >= n) {
                 break;
@@ -1790,9 +1807,11 @@ impl Downloader {
                         // A complete continuation covers exactly its advertised span, and its
                         // total must agree with what is already known.
                         let consistent = start == body.len()
-                            && end + 1 == start + r.body.len()
+                            && end
+                                .checked_add(1)
+                                .is_some_and(|e| start.checked_add(r.body.len()) == Some(e))
                             && tot.is_none_or(|t| {
-                                total.is_none_or(|k| k == t) && t as usize == end + 1
+                                total.is_none_or(|k| k == t) && t >= (end as u64).saturating_add(1)
                             });
                         if !consistent {
                             return Err(fe("Inconsistent Content-Range in resumed response", true));
@@ -1851,6 +1870,11 @@ impl Downloader {
             }
             return Err(fe(last_err.msg, true));
         }
+        // Without a validator the pieces may come from different entity versions: let the
+        // checksum decide, and retry the whole download if it disagrees.
+        if etag.is_none() && checksum.is_some_and(|c| !c.matches(&body)) {
+            return Err(fe("Resumed download failed checksum verification", true));
+        }
         Ok(SingleHopResponse {
             code,
             reason,
@@ -1884,7 +1908,10 @@ impl Downloader {
                         &url,
                         &headers,
                         attempt,
-                        !req.sha256.is_empty() || !req.integrity.is_empty(),
+                        request_checksum(&req.sha256, &req.integrity)
+                            .ok()
+                            .flatten()
+                            .as_ref(),
                         e,
                     )?,
                 },
@@ -3356,6 +3383,33 @@ mod tests {
             d.join("out"),
         ));
         assert!(r.is_ok(), "{r:?}");
+        assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn http_resume_continues_after_short_complete_range() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-short");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(3, move |_, _| {
+            match n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) {
+                0 => b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"v\"\r\n\r\nab"
+                    .to_vec(),
+                1 => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-3/6\r\nContent-Length: 2\r\n\r\ncd"
+                    .to_vec(),
+                _ => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/6\r\nContent-Length: 2\r\n\r\nef"
+                    .to_vec(),
+            }
+        });
+        let mut dl = quick();
+        dl.retries = 3;
+        dl.download(&req(
+            vec![format!("http://127.0.0.1:{port}/f")],
+            d.join("out"),
+        ))
+        .unwrap();
         assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
     }
 

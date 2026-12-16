@@ -880,6 +880,8 @@ pub fn serve_grpc(
         if let Some((cancel, _)) = &repo_cache_gc {
             if !no_running_cmd || d.active_connections.load(Ordering::SeqCst) > 0 {
                 cancel.store(true, Ordering::SeqCst);
+                // A cancelled pass did not finish: let the next idle period run it again.
+                repo_cache_gc_done_epoch = None;
             }
         }
         if d.cfg.idle_server_tasks

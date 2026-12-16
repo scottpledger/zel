@@ -348,7 +348,8 @@ impl RepoContentsCache {
             };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if !ft.is_dir() || ft.is_symlink() || name == TRASH_PATH || name == LOCK_PATH {
+            if !ft.is_dir() || ft.is_symlink() || name.starts_with(TRASH_PATH) || name == LOCK_PATH
+            {
                 continue;
             }
 
@@ -401,8 +402,13 @@ impl RepoContentsCache {
 
         // Everything evictable has been renamed into the trash; release the lock before the
         // (slow) recursive delete so cache users are not blocked behind it.
+        // The trash is swapped for a fresh one under the lock, so a later pass never touches the
+        // directory being deleted here.
+        let doomed = self.path.join(format!("{TRASH_PATH}-{}", generate_uuid()));
+        let swapped = fs::rename(&trash_dir, &doomed).is_ok();
+        let _ = fs::create_dir_all(&trash_dir);
         drop(lock);
-        let _ = remove_dir_all(&trash_dir);
+        let _ = remove_dir_all(if swapped { &doomed } else { &trash_dir });
         let _ = fs::create_dir_all(&trash_dir);
         Ok(())
     }
