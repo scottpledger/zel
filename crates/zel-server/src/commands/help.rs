@@ -501,9 +501,39 @@ pub fn command_all_options(command: &str) -> Vec<&'static OptionDefinition> {
     v
 }
 
+static EXPERIMENTAL_PREVENT_SLEEP_OPTION: OptionDefinition = OptionDefinition::new(
+    "experimental_prevent_sleep",
+    None,
+    OptionType::Boolean,
+    Some("false"),
+    false,
+    None,
+    &[],
+    None,
+    None,
+    "host",
+    Cat::BuildTimeOptimization,
+    &[OptionEffectTag::HostMachineResourceOptimizations],
+    &[OptionMetadataTag::Experimental],
+    "Prevents the host from sleeping while the command is running (macOS only).",
+    "SleepPrevention",
+    Some("a boolean"),
+    &["build", "test", "run"],
+    Some("Boolean"),
+    &[],
+    true,
+    "",
+    "com.google.devtools.build.lib.runtime.SleepPrevention",
+);
+
 /// The documented options of a command (what `help <command>` / `OptionsParser.describeOptions` describe).
 pub fn command_options(command: &str) -> Vec<&'static OptionDefinition> {
-    command_all_options(command)
+    let mut options = command_all_options(command);
+    if matches!(command, "build" | "test" | "run") {
+        options.push(&EXPERIMENTAL_PREVENT_SLEEP_OPTION);
+        options.sort_by(|a, b| a.name.cmp(b.name));
+    }
+    options
         .into_iter()
         .filter(|d| d.documentation_category != Cat::Undocumented)
         .collect()
@@ -657,6 +687,168 @@ fn completion_variables() -> String {
         out.push_str("\"\n");
     }
     out
+}
+
+fn fish_completion() -> String {
+    let mut out = String::new();
+    let commands = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let startup_defs: Vec<&OptionDefinition> = ALL_STARTUP_OPTIONS
+        .iter()
+        .filter(|d| !d.is_internal())
+        .collect();
+    out.push_str(
+        "function __zel_complete_targets\n    command $argv[1] query --output=label //... 2>/dev/null\nend\n",
+    );
+    for executable in ["zel", "bazel"] {
+        out.push_str(&format!(
+            "complete -c {executable} -n '__fish_use_subcommand' -a '{commands}'\n"
+        ));
+        fish_completion_options(&mut out, executable, "__fish_use_subcommand", &startup_defs);
+        for command in COMMANDS {
+            fish_completion_options(
+                &mut out,
+                executable,
+                &format!("__fish_seen_subcommand_from {}", command.name),
+                &command_options(command.name),
+            );
+        }
+        out.push_str(&format!(
+            "complete -c {executable} -n '__fish_seen_subcommand_from build test run query cquery aquery' -a '(__zel_complete_targets {executable})'\n"
+        ));
+    }
+    out
+}
+
+fn fish_completion_options(
+    out: &mut String,
+    executable: &str,
+    condition: &str,
+    defs: &[&OptionDefinition],
+) {
+    for line in completion_options(defs).lines() {
+        let line = line.strip_prefix("--").expect("completion option");
+        let (name, value) = match line.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (line, None),
+        };
+        out.push_str(&format!(
+            "complete -c {executable} -n '{condition}' -l {name}"
+        ));
+        if let Some(value) = value {
+            out.push_str(" -r");
+            if let Some(values) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
+                out.push_str(&format!(" -a '{}'", values.replace(',', " ")));
+            } else if value == "label" {
+                out.push_str(&format!(" -a '(__zel_complete_targets {executable})'"));
+            }
+        }
+        out.push('\n');
+    }
+}
+
+fn zsh_completion() -> String {
+    let mut out = String::from(
+        "#compdef zel bazel\n\n_zel_complete_targets() {\n  local executable=\"$words[1]\"\n  compadd -- ${(f)\"$($executable query --output=label //... 2>/dev/null)\"}\n}\n\n_zel_complete() {\n  local command=\"$words[2]\"\n  local -a options\n",
+    );
+    let startup_defs: Vec<&OptionDefinition> = ALL_STARTUP_OPTIONS
+        .iter()
+        .filter(|d| !d.is_internal())
+        .collect();
+    for line in zsh_completion_options(&startup_defs) {
+        out.push_str(&format!("  options+=({})\n", shell_single_quote(&line)));
+    }
+    out.push_str("  case \"$command\" in\n");
+    for command in COMMANDS {
+        let defs = command_options(command.name);
+        out.push_str(&format!("    {})\n", command.name));
+        for line in zsh_completion_options(&defs) {
+            out.push_str(&format!("      options+=({})\n", shell_single_quote(&line)));
+        }
+        if matches!(
+            command.name,
+            "build" | "test" | "run" | "query" | "cquery" | "aquery"
+        ) {
+            out.push_str(
+                "      _arguments -s $options '*:target:_zel_complete_targets'\n      return\n      ;;\n",
+            );
+        } else {
+            out.push_str("      _arguments -s $options\n      return\n      ;;\n");
+        }
+    }
+    out.push_str("    *)\n      _arguments -s $options '1:command:(");
+    let commands = COMMANDS
+        .iter()
+        .map(|c| c.name)
+        .collect::<Vec<_>>()
+        .join(" ");
+    out.push_str(&commands);
+    out.push_str(")'\n      return\n      ;;\n  esac\n}\n\ncompdef _zel_complete zel bazel\n");
+    out
+}
+
+fn zsh_completion_options(defs: &[&OptionDefinition]) -> Vec<String> {
+    let mut sorted: Vec<&OptionDefinition> = defs
+        .iter()
+        .copied()
+        .filter(|d| d.documentation_category != Cat::Undocumented)
+        .collect();
+    sorted.sort_by(|a, b| a.name.cmp(b.name));
+    let mut out = Vec::new();
+    for def in sorted {
+        let name = def.name;
+        match &def.option_type {
+            OptionType::Boolean => {
+                out.push(format!("--{name}[--{name}]"));
+                out.push(format!("--no{name}[--no{name}]"));
+            }
+            OptionType::TriState => {
+                out.push(format!("--{name}=[--{name}]:value:(auto yes no)"));
+                out.push(format!("--no{name}[--no{name}]"));
+            }
+            OptionType::Void => out.push(format!("--{name}[--{name}]")),
+            OptionType::Enum(spec) => out.push(format!(
+                "--{name}=[--{name}]:value:({})",
+                spec.values.join(" ")
+            )),
+            _ if !def.enum_values.is_empty() => out.push(format!(
+                "--{name}=[--{name}]:value:({})",
+                def.enum_values.join(" ")
+            )),
+            OptionType::Label => {
+                out.push(format!("--{name}=-[--{name}]:target:_zel_complete_targets"))
+            }
+            OptionType::Custom(converter)
+                if matches!(
+                    *converter,
+                    "LabelConverter"
+                        | "EmptyToNullLabelConverter"
+                        | "LibcTopLabelConverter"
+                        | "HostPlatformConverter"
+                ) =>
+            {
+                out.push(format!("--{name}=-[--{name}]:target:_zel_complete_targets"))
+            }
+            OptionType::Custom(converter)
+                if converter.contains("PathFragment")
+                    || matches!(
+                        *converter,
+                        "DiskCacheConverter" | "ExecutionLogFileConverter"
+                    ) =>
+            {
+                out.push(format!("--{name}=-[--{name}]:path:_files"))
+            }
+            _ => out.push(format!("--{name}=-[--{name}]:value:")),
+        }
+    }
+    out
+}
+
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
 }
 
 // ------------------------------------------------------------------- flags-as-proto / html
@@ -1124,11 +1316,13 @@ impl BlazeRuntime {
                         include_str!("../../resources/help/bazel-complete-template.bash"),
                     );
                 }
+                Some("fish") => put(stdout, &fish_completion()),
+                Some("zsh") => put(stdout, &zsh_completion()),
                 None => put(stdout, &completion_variables()),
                 Some(other) => {
                     writeln_bytes(
                         stderr,
-                        &format!("ERROR: The completion command only supports 'bash' as an argument, got '{other}'"),
+                        &format!("ERROR: The completion command only supports 'bash', 'fish', or 'zsh' as an argument, got '{other}'"),
                     );
                     return ExitCode::COMMAND_LINE_ERROR;
                 }
@@ -1192,6 +1386,43 @@ impl BlazeRuntime {
 mod tests {
     use super::*;
     use zel_proto::dynamic::Msg;
+
+    #[test]
+    fn fish_completion_covers_commands_and_scoped_flags() {
+        let script = fish_completion();
+        for executable in ["zel", "bazel"] {
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_use_subcommand' -a '"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build' -l keep_going\n"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build' -l nokeep_going\n"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_use_subcommand' -l output_base -r\n"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build test run query cquery aquery' -a '(__zel_complete_targets {executable})'"
+            )));
+            assert!(script.contains(&format!(
+                "complete -c {executable} -n '__fish_seen_subcommand_from build' -l experimental_prevent_sleep"
+            )));
+        }
+        assert!(script.contains("command $argv[1] query --output=label //..."));
+    }
+
+    #[test]
+    fn zsh_completion_covers_commands_flags_and_targets() {
+        let script = zsh_completion();
+        assert!(script.starts_with("#compdef zel bazel"));
+        assert!(script.contains("    build)\n"));
+        assert!(script.contains("options+=('--keep_going[--keep_going]')"));
+        assert!(script.contains("_arguments -s $options '*:target:_zel_complete_targets'"));
+        assert!(script.contains("query --output=label //..."));
+        assert!(script.contains("compdef _zel_complete zel bazel"));
+    }
 
     fn b64_decode(s: &str) -> Vec<u8> {
         let mut out = Vec::new();

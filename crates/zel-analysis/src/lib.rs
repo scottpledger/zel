@@ -674,6 +674,25 @@ impl BuildConfigurationKey {
         )
     }
 
+    /// `BuildConfigurationValue.getPlatformName` (BEP / proto `platform_name`): the CPU, or with
+    /// `--incompatible_bep_cpu_from_platform` the platform's short name (honoring
+    /// `--experimental_override_platform_cpu_name`).
+    pub fn platform_name(&self) -> String {
+        let from_platform = self
+            .option_str("incompatible_bep_cpu_from_platform")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "true" | "yes" | "1"));
+        if from_platform && !self.core_only {
+            if let Some(p) = self.platforms.first() {
+                let label = Label::parse_canonical(p).ok();
+                if let Some(o) = label.and_then(|l| self.platform_cpu_name_override(&l)) {
+                    return o;
+                }
+                return p.rsplit([':', '/']).next().unwrap_or(p).to_string();
+            }
+        }
+        self.cpu.clone()
+    }
+
     /// `BuildConfigurationValue.getMnemonic()` without the `ST-<hash>` suffix: what `config`
     /// lists (`<cpu>-<compilation_mode>[-exec|-<platform_suffix>]`).
     pub fn base_mnemonic(&self) -> String {
@@ -2716,6 +2735,17 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn platform_name_follows_bep_cpu_from_platform() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        assert_eq!(cfg.platform_name(), "k8");
+        cfg.platforms = vec!["//plat:linux_arm".to_string()];
+        assert_eq!(cfg.platform_name(), "k8");
+        cfg.options
+            .insert("incompatible_bep_cpu_from_platform".into(), "true".into());
+        assert_eq!(cfg.platform_name(), "linux_arm");
+    }
+
     #[test]
     fn artifact_exec_path_accessors() {
         use super::*;

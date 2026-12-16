@@ -54,6 +54,42 @@ fn canonical_cwd() -> String {
 }
 
 fn main() {
+    #[cfg(windows)]
+    {
+        use zel_client::daemon_client::run_async_expunge_leftover;
+        use zel_server::commands::clean::run_async_deletion;
+        let mut args = std::env::args_os().skip(1);
+        let flag = args.next();
+        let rest: Vec<_> = args.collect();
+        let fail = |what: &str, e: std::io::Error| -> ! {
+            eprintln!("ERROR: failed to delete {what}: {e}");
+            std::process::exit(36);
+        };
+        match (flag.as_deref().and_then(|f| f.to_str()), rest.as_slice()) {
+            (Some("--internal_async_clean"), [target]) => {
+                if let Err(e) = run_async_deletion(Path::new(target)) {
+                    fail(&Path::new(target).display().to_string(), e);
+                }
+                return;
+            }
+            (Some("--internal_async_expunge_leftover"), [target, pid, token]) => {
+                let pid = pid.to_str().and_then(|p| p.parse::<i32>().ok());
+                let (Some(pid), Some(token)) = (pid, token.to_str()) else {
+                    eprintln!("ERROR: --internal_async_expunge_leftover: bad arguments");
+                    std::process::exit(2);
+                };
+                if let Err(e) = run_async_expunge_leftover(Path::new(target), pid, token) {
+                    fail(&Path::new(target).display().to_string(), e);
+                }
+                return;
+            }
+            (Some("--internal_async_clean" | "--internal_async_expunge_leftover"), _) => {
+                eprintln!("ERROR: wrong number of arguments for internal helper");
+                std::process::exit(2);
+            }
+            _ => {}
+        }
+    }
     maybe_dispatch_embedded_tool();
     if let Ok(exe) = std::env::current_exe() {
         zel_sandbox::sandbox::register_self_dispatch_exe(exe);

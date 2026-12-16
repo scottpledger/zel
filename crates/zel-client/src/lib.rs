@@ -495,6 +495,16 @@ pub fn normalize_client_env_key(key: &str) -> String {
     key.to_string()
 }
 
+/// Whether an environment variable name can be forwarded as `--client_env=NAME=VALUE`.
+///
+/// `cmd.exe` keeps hidden per-drive working-directory entries such as `=C:` and `=ExitCode` in the
+/// process environment. Their names start with `=`, so `--client_env==C:=C:\\dir` cannot be
+/// parsed as `name=value` and the server rejects the whole command line. They are not meaningful
+/// to actions, so they are dropped (as are empty names).
+pub fn is_forwardable_env_name(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('=')
+}
+
 /// Returns the client's processed environment (`OptionProcessor::GetProcessedEnv`).
 pub fn processed_client_env() -> Vec<(String, String)> {
     let mut env: Vec<(String, String)> = Vec::new();
@@ -502,6 +512,9 @@ pub fn processed_client_env() -> Vec<(String, String)> {
         let (Ok(ks), Ok(vs)) = (k.into_string(), v.into_string()) else {
             continue;
         };
+        if !is_forwardable_env_name(&ks) {
+            continue;
+        }
         let norm_k = normalize_client_env_key(&ks);
         env.push((norm_k, vs));
     }
@@ -1470,6 +1483,15 @@ pub fn spawn_detached_daemon(
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn hidden_cmd_exe_env_names_are_not_forwarded() {
+        assert!(!is_forwardable_env_name("=C:"));
+        assert!(!is_forwardable_env_name("=ExitCode"));
+        assert!(!is_forwardable_env_name(""));
+        assert!(is_forwardable_env_name("PATH"));
+        assert!(is_forwardable_env_name("ProgramFiles(x86)"));
+    }
 
     #[test]
     fn test_end_to_end_cli_commands() {

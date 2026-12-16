@@ -1497,7 +1497,10 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     .unwrap_or_else(|| "/bin/bash".to_string())
             };
             let command = format!("source {}; {expanded_cmd}", setup_art.exec_path);
-            if command.len() > 65536 {
+            // Windows rejects command lines over 32767 characters (os error 206), so spill long
+            // commands into a script there; Bazel uses 16000 on Windows and 64000 elsewhere.
+            let max_inline = if cfg!(windows) { 16000 } else { 65536 };
+            if command.len() > max_inline {
                 let script = make_script_artifact(
                     "sh",
                     format!("#!{shell}\n{command}\n"),

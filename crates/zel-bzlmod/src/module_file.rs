@@ -13,6 +13,8 @@ pub struct ModuleFileOptions {
     pub ignore_dev_deps: bool,
     /// `--experimental_isolated_extension_usages`.
     pub isolated_extension_usages: bool,
+    /// `--experimental_single_package_toolchain_binding`.
+    pub single_package_toolchain_binding: bool,
     pub registry_url: Option<String>,
     /// Display name for the file in error locations.
     pub file_name: String,
@@ -46,6 +48,7 @@ struct State {
     opts_key: ModuleKey,
     ignore_dev_deps: bool,
     isolated_extension_usages: bool,
+    single_package_toolchain_binding: bool,
     module_called: bool,
     had_non_module_call: bool,
     name: String,
@@ -406,6 +409,7 @@ pub fn eval_module_file(src: &str, opts: ModuleFileOptions) -> Result<EvalResult
         opts_key: opts.key.clone(),
         ignore_dev_deps: opts.ignore_dev_deps,
         isolated_extension_usages: opts.isolated_extension_usages,
+        single_package_toolchain_binding: opts.single_package_toolchain_binding,
         module_called: false,
         had_non_module_call: false,
         name: String::new(),
@@ -430,7 +434,7 @@ pub fn eval_module_file(src: &str, opts: ModuleFileOptions) -> Result<EvalResult
         include_reader: opts.include_reader.clone(),
         proxy_refs: vec![],
     }));
-    run_file(&st, src, &opts.file_name, opts.registry_url.is_none())?;
+    run_file(&st, src, &opts.file_name, opts.registry_url.is_none(), true)?;
 
     let mut s = st.lock().unwrap();
     // buildModule
@@ -573,12 +577,135 @@ pub fn eval_module_file(src: &str, opts: ModuleFileOptions) -> Result<EvalResult
     })
 }
 
+/// Validates the label of an `include()` and reads the file through the include reader.
+fn check_and_read_include(s: &State, label: &str, sloc: &str) -> Result<String, StarlarkError> {
+    let Some(reader) = s.include_reader.clone() else {
+        return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: trying to call `include()` from a non-root module")));
+    };
+    if !label.starts_with("//") {
+        return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: include() must be called with repo-relative labels (starting with double slashes)")));
+    }
+    let stripped = label.strip_prefix("//").unwrap();
+    let (_pkg, target) = match stripped.split_once(':') {
+        Some((p, t)) => (p, t),
+        None => stripped.rsplit_once('/').unwrap_or(("", stripped)),
+    };
+    let basename = target.rsplit('/').next().unwrap_or(target);
+    if !basename.ends_with(".MODULE.bazel") {
+        return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the file to be included must have a name ending in '.MODULE.bazel'")));
+    }
+    if basename.starts_with('.') {
+        return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the name of the file to be included must not start with '.'")));
+    }
+    reader(label).map_err(|e| {
+        if let Some(pkg_err) = e.strip_prefix("\u{1}PKG:") {
+            return StarlarkError(format!(
+                "unable to load package for '{label}' included at {sloc}: {pkg_err}"
+            ));
+        }
+        StarlarkError(format!("error reading '{label}' included at {sloc}: {e}"))
+    })
+}
+
+/// The `dev_dependency` literal of a statically valid `include()` call, if `stmt` is one.
+fn static_include(stmt: &zel_starlark::syntax::ast::Stmt) -> Option<(String, bool, String)> {
+    use zel_starlark::syntax::ast::{Expr, Stmt};
+    let Stmt::Expr(Expr::Call {
+        callee,
+        pos_args,
+        kw_args,
+        var_args: None,
+        kw_var_args: None,
+        location,
+    }) = stmt
+    else {
+        return None;
+    };
+    if !matches!(&**callee, Expr::Ident(n, _) if n == "include") || pos_args.len() != 1 {
+        return None;
+    }
+    let Expr::Literal(Value::String(label)) = &pos_args[0] else {
+        return None;
+    };
+    let dev = match kw_args.as_slice() {
+        [] => false,
+        [(k, Expr::Ident(v, _))] if k == "dev_dependency" && (v == "True" || v == "False") => {
+            v == "True"
+        }
+        _ => return None,
+    };
+    Some((
+        label.clone(),
+        dev,
+        include_stmt_loc(&format!(
+            "{}:{}:{}",
+            location.file, location.line, location.column
+        )),
+    ))
+}
+
+/// `CompiledModuleFile`: before a module file runs, its top-level `include()`s that are not
+/// ignored (dev dependencies of a module whose dev dependencies are ignored) are located
+/// statically, read, and compiled in turn, so that a bad label, an unreadable file or an
+/// include cycle is reported before any statement of the including file is evaluated.
+fn precompile_includes(
+    st: &Arc<Mutex<State>>,
+    src: &str,
+    file_name: &str,
+    stack: &mut Vec<String>,
+) -> Result<(), String> {
+    use zel_starlark::syntax::ast::{AssignTarget, Stmt};
+    let mut lexer = zel_starlark::syntax::lexer::Lexer::new(file_name, src);
+    let Ok(tokens) = lexer.lex_all() else {
+        return Ok(()); // The evaluation reports lexer errors.
+    };
+    let Ok(stmts) = zel_starlark::syntax::parser::Parser::new(tokens).parse_module() else {
+        return Ok(()); // The evaluation reports parser errors.
+    };
+    for stmt in &stmts {
+        if let Stmt::Assign {
+            target: AssignTarget::Ident(n),
+            ..
+        } = stmt
+        {
+            if n == "include" {
+                break;
+            }
+        }
+        let Some((label, dev, sloc)) = static_include(stmt) else {
+            continue;
+        };
+        let ignore_dev = st.lock().unwrap().ignore_dev_deps;
+        if dev && ignore_dev {
+            continue;
+        }
+        if stack.contains(&label) {
+            continue; // The evaluation reports the cycle with its full chain.
+        }
+        let content = {
+            let state = st.lock().unwrap();
+            check_and_read_include(&state, &label, &sloc)
+        }
+        .map_err(|e| format!("ERROR: {}", e.0))?;
+        let rel = label.trim_start_matches("//").replacen(':', "/", 1);
+        stack.push(label);
+        let result = precompile_includes(st, &content, rel.trim_start_matches('/'), stack);
+        stack.pop();
+        result?;
+    }
+    Ok(())
+}
+
 fn run_file(
     st: &Arc<Mutex<State>>,
     src: &str,
     file_name: &str,
     show_source: bool,
+    precompile: bool,
 ) -> Result<(), String> {
+    if precompile {
+        precompile_includes(st, src, file_name, &mut Vec::new())?;
+    }
     // Bazel only shows source lines for module files it can read from disk (not registry files).
     if show_source {
         zel_starlark::register_source(file_name, src);
@@ -1275,10 +1402,8 @@ fn dispatch_inner(
                     return tb_err(&loc, fname, format!("invalid version argument '{c}': valid argument must 1) start with (<,<=,>,>=,-); 2) contain a version number in form of X.X.X where X is a number"));
                 }
             }
-            if !version.is_empty() {
-                s.version = Version::parse(&version)
-                    .map_err(|_| tb(&loc, fname, "Invalid version in module()"))?;
-            }
+            s.version = Version::parse(&version)
+                .map_err(|_| tb(&loc, fname, "Invalid version in module()"))?;
             s.name = mname;
             s.compatibility_level = compat_level;
             s.repo_name = Some(rn);
@@ -1316,13 +1441,6 @@ fn dispatch_inner(
             if let Some(ref r) = repo_name {
                 add_repo_name_usage(&mut s, r, "by a bazel_dep", &loc)
                     .map_err(|e| tb(&loc, fname, e.0))?;
-            }
-            if dname == s.name {
-                return tb_err(
-                    &loc,
-                    fname,
-                    format!("module '{dname}' cannot depend on itself"),
-                );
             }
             if !(s.ignore_dev_deps && dev) {
                 match &repo_name {
@@ -1373,6 +1491,15 @@ fn dispatch_inner(
                     return tb_err(&loc, fname, format!(
                         "Expected absolute target patterns (must begin with '//' or '@') for '{name}' argument, but got '{i}' as an argument"
                     ));
+                }
+            }
+            if name == "register_toolchains" && s.single_package_toolchain_binding {
+                for label in &labels {
+                    if label.contains("...") {
+                        return tb_err(&loc, fname, format!(
+                            "invalid target pattern \"{label}\": register_toolchain target patterns may only refer to targets within a single package"
+                        ));
+                    }
                 }
             }
             if name == "register_toolchains" {
@@ -1583,23 +1710,7 @@ fn dispatch_inner(
                 return Ok(Value::None);
             }
             let sloc = include_stmt_loc(&loc);
-            let Some(reader) = s.include_reader.clone() else {
-                return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: trying to call `include()` from a non-root module")));
-            };
-            if !label.starts_with("//") {
-                return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: include() must be called with repo-relative labels (starting with double slashes)")));
-            }
-            let stripped = label.strip_prefix("//").unwrap();
-            let (_pkg, target) = match stripped.split_once(':') {
-                Some((p, t)) => (p, t),
-                None => stripped.rsplit_once('/').unwrap_or(("", stripped)),
-            };
-            if !target.ends_with(".MODULE.bazel") {
-                return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the file to be included must have a name ending in '.MODULE.bazel'")));
-            }
-            if target.starts_with('.') {
-                return Err(StarlarkError(format!("bad include label '{label}' at {sloc}: the name of the file to be included must not start with '.'")));
-            }
+            let content = check_and_read_include(&s, &label, &sloc)?;
             if s.include_stack.contains(&label) {
                 let i = s.include_stack.iter().position(|x| *x == label).unwrap();
                 let mut chain: Vec<String> = s.include_stack[i..].to_vec();
@@ -1610,19 +1721,6 @@ fn dispatch_inner(
                     format!("include() cycle detected: {}", chain.join(" -> ")),
                 );
             }
-            let content = match reader(&label) {
-                Ok(c) => c,
-                Err(e) => {
-                    if let Some(pkg_err) = e.strip_prefix("\u{1}PKG:") {
-                        return Err(StarlarkError(format!(
-                            "unable to load package for '{label}' included at {sloc}: {pkg_err}"
-                        )));
-                    }
-                    return Err(StarlarkError(format!(
-                        "error reading '{label}' included at {sloc}: {e}"
-                    )));
-                }
-            };
             s.include_stack.push(label.clone());
             let rel_path = {
                 let rel = label.trim_start_matches("//").replacen(':', "/", 1);
@@ -1634,7 +1732,7 @@ fn dispatch_inner(
             };
             let prev = std::mem::replace(&mut s.current_file, inc_path.clone());
             drop(s);
-            let r = run_file(st, &content, &inc_path, true);
+            let r = run_file(st, &content, &inc_path, true, false);
             let mut s = st.lock().unwrap();
             s.current_file = prev;
             s.include_stack.pop();
@@ -1971,6 +2069,9 @@ fn add_override(
     module_name: String,
     o: ModuleOverride,
 ) -> Result<Value, StarlarkError> {
+    if !s.opts_key.is_root() {
+        return Ok(Value::None);
+    }
     if s.overrides.iter().any(|(n, _)| *n == module_name) {
         return err(format!("multiple overrides for dep {module_name} found"));
     }
@@ -2065,6 +2166,7 @@ mod tests {
             },
             ignore_dev_deps: !root,
             isolated_extension_usages: true,
+            single_package_toolchain_binding: false,
             registry_url: None,
             file_name: "MODULE.bazel".into(),
             include_reader: None,
@@ -2133,6 +2235,128 @@ local_path_override(module_name = "devonly", path = "../x")
         assert!(e.contains("The repo name 'y' cannot be defined"), "{e}");
         let e = eval_module_file("bazel_dep(name='Bad')", opts(true)).unwrap_err();
         assert!(e.contains("invalid module name 'Bad'"), "{e}");
+    }
+
+    #[test]
+    fn module_version_self_dep_and_ignored_overrides() {
+        for directive in ["module(name='foo')", "module(name='foo', version='')"] {
+            let result = eval_module_file(directive, opts(false)).unwrap();
+            assert!(result.module.version.is_empty());
+        }
+        let result = eval_module_file(
+            "module(name='foo')\nbazel_dep(name='foo', version='1', repo_name='other')",
+            opts(true),
+        )
+        .unwrap();
+        assert_eq!(result.module.deps[0].0, "other");
+        let result = eval_module_file(
+            "module(name='foo')\nlocal_path_override(module_name='x', path='a')\nlocal_path_override(module_name='x', path='b')",
+            opts(false),
+        )
+        .unwrap();
+        assert!(result.overrides.is_empty());
+    }
+
+    #[test]
+    fn overrides_depend_on_root_not_ignore_dev_deps() {
+        let single = "module(name='foo')\nlocal_path_override(module_name='x', path='a')";
+        let duplicate = format!("{single}\nlocal_path_override(module_name='x', path='b')");
+
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        assert_eq!(eval_module_file(single, root).unwrap().overrides.len(), 1);
+        let mut root = opts(true);
+        root.ignore_dev_deps = true;
+        let error = eval_module_file(&duplicate, root).unwrap_err();
+        assert!(error.contains("multiple overrides for dep x"), "{error}");
+
+        let mut non_root = opts(false);
+        non_root.ignore_dev_deps = false;
+        assert!(eval_module_file(&duplicate, non_root)
+            .unwrap()
+            .overrides
+            .is_empty());
+    }
+
+    #[test]
+    fn include_rejects_hidden_basename() {
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|_| Ok(String::new())));
+        let error = eval_module_file("include('//:dir/.hidden.MODULE.bazel')", o).unwrap_err();
+        assert!(error.contains("must not start with '.'"), "{error}");
+
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|_| Ok(String::new())));
+        eval_module_file("include('//:.dir/valid.MODULE.bazel')", o).unwrap();
+    }
+
+    #[test]
+    fn include_is_precompiled_before_evaluation() {
+        // The root file fails at its first statement, but the missing include is reported first.
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|l| Err(format!("{l} is missing"))));
+        let error =
+            eval_module_file("module(name = 1)\ninclude('//:gone.MODULE.bazel')", o).unwrap_err();
+        assert!(
+            error.contains("error reading '//:gone.MODULE.bazel'"),
+            "{error}"
+        );
+        assert!(!error.contains("parameter 'name'"), "{error}");
+
+        // Includes reached only through ignored dev dependencies are never read.
+        let mut o = opts(true);
+        o.ignore_dev_deps = true;
+        o.include_reader = Some(Arc::new(|l| Err(format!("{l} must not be read"))));
+        eval_module_file(
+            "module(name = 'r')\ninclude('//:dev.MODULE.bazel', dev_dependency = True)",
+            o,
+        )
+        .unwrap();
+
+        // Nested includes are compiled recursively.
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|l| {
+            if l == "//:a.MODULE.bazel" {
+                Ok("include('//:b.MODULE.bazel')".into())
+            } else {
+                Err("b is missing".into())
+            }
+        }));
+        let error =
+            eval_module_file("module(name = 1)\ninclude('//:a.MODULE.bazel')", o).unwrap_err();
+        assert!(
+            error.contains("error reading '//:b.MODULE.bazel'"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn include_accepts_folded_literal_concatenation() {
+        let mut o = opts(true);
+        o.include_reader = Some(Arc::new(|l| {
+            assert_eq!(l, "//:a.MODULE.bazel");
+            Ok("bazel_dep(name='inc', version='1')".into())
+        }));
+        let r = eval_module_file("module(name='r')\ninclude('//:a' + '.MODULE.bazel')", o).unwrap();
+        assert_eq!(r.module.deps[0].0, "inc");
+    }
+
+    #[test]
+    fn single_package_toolchain_binding_rejects_wildcards() {
+        let src =
+            "module(name='r')\nregister_toolchains('//tc:all')\nregister_toolchains('//tc/...')";
+        eval_module_file(src, opts(true)).unwrap();
+        let mut o = opts(true);
+        o.single_package_toolchain_binding = true;
+        let error = eval_module_file(src, o).unwrap_err();
+        assert!(error.contains("invalid target pattern \"//tc/...\": register_toolchain target patterns may only refer to targets within a single package"), "{error}");
+        let mut o = opts(true);
+        o.single_package_toolchain_binding = true;
+        eval_module_file(
+            "module(name='r')\nregister_toolchains('//tc:all', '@x//:t')",
+            o,
+        )
+        .unwrap();
     }
 
     #[test]
