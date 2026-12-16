@@ -687,11 +687,15 @@ pub(crate) fn resolve_toolchains_lazy(
         ));
     }
 
-    // Validate CLI `--extra_toolchains` and main-repository `register_toolchains` patterns
-    // upfront so malformed registrations fail immediately regardless of match order.
+    // `RegisteredToolchainsFunction`: once any toolchain type is requested, every registered
+    // toolchain pattern (`--extra_toolchains`, the main module's and every dependency's
+    // `register_toolchains`) is expanded and its packages are loaded, whether or not the requested
+    // types are provided by an earlier pattern. A pattern that cannot be loaded (for example a
+    // dependency registering `@go_toolchains//:all` whose BUILD file fails) therefore fails
+    // resolution for every target that needs a toolchain, as in Bazel. Expansions are memoized.
     let has_exclusions = acfg.toolchain_patterns.iter().any(|p| p.starts_with('-'));
-    for (idx, pat) in acfg.toolchain_patterns.iter().enumerate() {
-        if !pat.starts_with('-') && acfg.is_eager_toolchain_pattern(idx, pat) {
+    for pat in acfg.toolchain_patterns.iter() {
+        if !pat.starts_with('-') {
             acfg.expand_toolchain_pattern(pat)?;
         }
     }
