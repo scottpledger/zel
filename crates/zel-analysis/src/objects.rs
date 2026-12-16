@@ -24,6 +24,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use zel_cmdline::Label;
 use zel_starlark::{StructValue, Value};
 
+mod codec;
+pub use codec::register_host_codec;
+
 #[derive(Clone)]
 pub(crate) enum TemplateDictEntry {
     Literal(String, String),
@@ -63,6 +66,7 @@ fn table() -> &'static Mutex<Table> {
     static T: OnceLock<Mutex<Table>> = OnceLock::new();
     T.get_or_init(|| {
         let _ = zel_starlark::HOST_REPR.set(host_repr);
+        register_host_codec();
         Mutex::new(Table::default())
     })
 }
@@ -76,6 +80,9 @@ fn format_file_repr(a: &Artifact) -> String {
 }
 
 fn host_repr(kind: &str, id: &str) -> Option<String> {
+    if kind == "toolchains" {
+        return Some(format!("<toolchain_context.resolved_labels: {id}>"));
+    }
     let idx: usize = id.parse().ok()?;
     let t = table().lock().unwrap();
     if kind == "expanded_directory" {

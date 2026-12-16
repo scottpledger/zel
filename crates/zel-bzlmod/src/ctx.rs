@@ -57,6 +57,8 @@ pub struct PendingDownload {
     pub extract_opts: Option<ExtractOptions>,
     pub deferred: Option<String>,
     pub canonical: String,
+    pub urls: Vec<String>,
+    pub report_cache_hit: bool,
 }
 
 fn register_pending_download(rt: &Arc<Rt>, pd: PendingDownload) -> usize {
@@ -148,10 +150,13 @@ fn finish_download(
             return err(e);
         }
     };
-    if res.from_cache {
-        let url = res.url.clone();
-        let hit_url = if url.is_empty() { String::new() } else { url };
-        CTX_CACHE_HITS.with(|h| h.borrow_mut().push((res.sha256.clone(), hit_url)));
+    if res.from_cache && pd.report_cache_hit {
+        let hit_url = if res.url.is_empty() {
+            pd.urls.first().cloned().unwrap_or_default()
+        } else {
+            res.url.clone()
+        };
+        record_cache_hit(res.sha256.clone(), hit_url);
     }
     if let Some(m) = pd.deferred {
         return err(m);
@@ -182,6 +187,15 @@ thread_local! {
     /// Repository-cache hits of downloads done by repository rules of the repo currently being fetched
     /// (`CacheHitReportingModule`): `(hash, url)`.
     pub(crate) static CTX_CACHE_HITS: std::cell::RefCell<Vec<(String, String)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn record_cache_hit(hash: String, url: String) {
+    CTX_CACHE_HITS.with(|hits| {
+        let mut hits = hits.borrow_mut();
+        if !hits.iter().any(|hit| hit.0 == hash && hit.1 == url) {
+            hits.push((hash, url));
+        }
+    });
 }
 
 /// Frames an archive extraction failure the way Bazel's `DecompressorValue` reports it.
@@ -1204,7 +1218,15 @@ pub fn normalize(p: &Path) -> PathBuf {
     for c in p.components() {
         match c {
             Component::ParentDir => {
-                out.pop();
+                // Only a normal component can be cancelled; a leading `..` on a relative path is
+                // kept, and `..` at a root stays at the root (`StarlarkPath`/`PathFragment`).
+                match out.components().next_back() {
+                    Some(Component::Normal(_)) => {
+                        out.pop();
+                    }
+                    Some(Component::RootDir | Component::Prefix(_)) => {}
+                    _ => out.push(".."),
+                }
             }
             Component::CurDir => {}
             o => out.push(o.as_os_str()),
@@ -1903,7 +1925,7 @@ fn dispatch_object_inner(
                     errno_text(&e)
                 ))
             })?;
-            Ok(str_value(latin1_bytes_to_string(&b)))
+            Ok(str_value(decode_file_bytes(&b)))
         }
         "file" => {
             let v = kwr.get("path").unwrap();
@@ -1911,7 +1933,7 @@ fn dispatch_object_inner(
             data.check_writable(&p)?;
             let content = str_arg(args, kwr, 1, "content", "")?;
             let exec = bool_arg(args, kwr, 2, "executable", true);
-            write_file(&p, content.as_bytes(), exec)?;
+            write_file(&p, &encode_file_string(&content), exec)?;
             Ok(Value::None)
         }
         "template" => {
@@ -1940,7 +1962,8 @@ fn dispatch_object_inner(
                 ))
             })?;
             for (k, val) in subs {
-                content = replace_bytes(&content, k.as_bytes(), val.as_bytes());
+                content =
+                    replace_bytes(&content, &encode_file_string(&k), &encode_file_string(&val));
             }
             let exec = bool_arg(args, kwr, 3, "executable", true);
             write_file(&p, &content, exec)?;
@@ -2134,6 +2157,8 @@ fn dispatch_object_inner(
                 _ => 600,
             };
             validate_process_args(&argv, timeout)?;
+            let timeout =
+                crate::rt::scale_timeout_seconds(timeout, rt.opts.experimental_scale_timeouts);
             let envm = arg(args, kwr, 2, "environment");
             let quiet = bool_arg(args, kwr, 3, "quiet", true);
             let wd = match arg(args, kwr, 4, "working_directory") {
@@ -2309,6 +2334,8 @@ fn dispatch_object_inner(
                 extract_opts,
                 deferred,
                 canonical: data.canonical.clone(),
+                urls: urls.clone(),
+                report_cache_hit: data.kind == CtxKind::Repository,
             };
             if !block {
                 let (tx, rx) = std::sync::mpsc::channel();
@@ -2754,13 +2781,46 @@ fn errno_text(e: &std::io::Error) -> String {
     }
 }
 
-/// Decodes raw file bytes as Bazel does (ISO-8859-1 chars holding the raw bytes), then re-exposes the
-/// original bytes as the string's UTF-8 content when they are valid UTF-8.
-fn latin1_bytes_to_string(b: &[u8]) -> String {
-    match std::str::from_utf8(b) {
-        Ok(s) => s.to_string(),
-        Err(_) => b.iter().map(|&c| c as char).collect(),
+/// Start of the private-use block that carries bytes which are not valid UTF-8.
+const RAW_BYTE_BASE: u32 = 0xF700;
+
+/// Decodes file bytes for `rctx.read()`. Valid UTF-8 passes through; every byte that is not part of a
+/// valid sequence becomes `U+F700 + byte` so that [`encode_file_string`] restores the exact bytes
+/// (Bazel keeps raw bytes as ISO-8859-1 chars, which Rust strings cannot round-trip next to Unicode).
+fn decode_file_bytes(mut b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len());
+    loop {
+        match std::str::from_utf8(b) {
+            Ok(s) => {
+                out.push_str(s);
+                return out;
+            }
+            Err(e) => {
+                let (good, rest) = b.split_at(e.valid_up_to());
+                out.push_str(std::str::from_utf8(good).unwrap());
+                let bad = e.error_len().unwrap_or(rest.len());
+                for &c in &rest[..bad] {
+                    out.push(char::from_u32(RAW_BYTE_BASE + c as u32).unwrap());
+                }
+                b = &rest[bad..];
+            }
+        }
     }
+}
+
+/// Inverse of [`decode_file_bytes`] for `rctx.file()` / `rctx.template()`.
+fn encode_file_string(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 4];
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if (RAW_BYTE_BASE + 0x80..=RAW_BYTE_BASE + 0xFF).contains(&cp) {
+            out.push((cp - RAW_BYTE_BASE) as u8);
+        } else {
+            out.extend_from_slice(ch.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 fn is_path_entry_absolute(d: &str, is_windows: bool) -> bool {
@@ -3319,6 +3379,7 @@ impl Rt {
         let mut d = Downloader::new();
         d.distdirs = self.opts.distdirs.clone();
         d.disable_download = self.opts.disable_download;
+        d.timeout = crate::rt::scale_timeout(d.timeout, self.opts.experimental_scale_timeouts);
         if let Some(c) = &self.opts.repository_cache {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }
@@ -3345,6 +3406,32 @@ impl Rt {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_keeps_leading_parent_dirs() {
+        assert_eq!(normalize(Path::new("../foo")), PathBuf::from("../foo"));
+        assert_eq!(
+            normalize(Path::new("../../a/./b")),
+            PathBuf::from("../../a/b")
+        );
+        assert_eq!(normalize(Path::new("a/../../b")), PathBuf::from("../b"));
+        assert_eq!(normalize(Path::new("a/b/../c")), PathBuf::from("a/c"));
+        assert_eq!(normalize(Path::new("/../x")), PathBuf::from("/x"));
+    }
+
+    #[test]
+    fn file_bytes_round_trip_through_string() {
+        let all: Vec<u8> = (0..=255u8).collect();
+        for bytes in [
+            all.clone(),
+            b"caf\xc3\xa9 ok".to_vec(),
+            b"\xff\xfe\xc3".to_vec(),
+            b"a\xe2\x82".to_vec(),
+        ] {
+            assert_eq!(encode_file_string(&decode_file_bytes(&bytes)), bytes);
+        }
+        assert_eq!(decode_file_bytes("é".as_bytes()), "é");
+    }
 
     fn test_context(dir: PathBuf) -> CtxData {
         CtxData {
@@ -3496,6 +3583,8 @@ mod tests {
                     extract_opts: None,
                     deferred: None,
                     canonical: "test+".into(),
+                    urls: vec![],
+                    report_cache_hit: false,
                 },
             );
         }
@@ -3571,6 +3660,22 @@ mod tests {
             .unwrap_err();
             assert!(err.0.contains("object is not callable"), "{}", err.0);
         }
+    }
+
+    #[test]
+    fn cache_hit_reports_are_deduplicated_by_hash_and_url() {
+        CTX_CACHE_HITS.with(|hits| hits.borrow_mut().clear());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/a".into());
+        record_cache_hit("abc".into(), "https://example.test/b".into());
+        let hits = CTX_CACHE_HITS.with(|hits| hits.borrow().clone());
+        assert_eq!(
+            hits,
+            vec![
+                ("abc".into(), "https://example.test/a".into()),
+                ("abc".into(), "https://example.test/b".into())
+            ]
+        );
     }
 
     #[test]

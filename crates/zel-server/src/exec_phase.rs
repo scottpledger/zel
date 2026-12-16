@@ -13,7 +13,7 @@ use zel_exec::runfiles_tree::{build_runfiles_tree, RunfilesTreeOptions};
 use zel_exec::strategy::{SpawnStrategyRegistry, StrategyAvailability, StrategyOptions};
 use zel_exec::test_runner::{
     default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
-    read_cache_status, run_test, TestResult, TestSpec, TestStatus,
+    read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
     execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
@@ -93,10 +93,10 @@ pub(crate) struct ExecConfig {
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
-struct ParsedSource<'a> {
-    parsed: &'a ParsedCommandOptions,
+pub(crate) struct ParsedSource<'a> {
+    pub(crate) parsed: &'a ParsedCommandOptions,
     /// The server's `--digest_function` (a startup option) as seen by the remote client.
-    digest_function: Option<String>,
+    pub(crate) digest_function: Option<String>,
 }
 
 impl OptionSource for ParsedSource<'_> {
@@ -182,6 +182,18 @@ pub(crate) fn exec_config(parsed: &ParsedCommandOptions) -> Result<ExecConfig, S
         parsed,
         digest_function: uses_remote.then(|| server_digest_function().name().replace('-', "")),
     })?;
+    if let Some(mode) = opt_last(parsed, "experimental_remote_analysis_cache_mode") {
+        let mode_known = matches!(
+            mode.to_ascii_lowercase().as_str(),
+            "off" | "dump_upload_manifest_only" | "upload" | "download"
+        );
+        if !mode_known {
+            return Err(format!(
+                "--experimental_remote_analysis_cache_mode={mode} is not a valid mode; expected \
+                 one of off, dump_upload_manifest_only, upload, download"
+            ));
+        }
+    }
 
     let mut av = StrategyAvailability::detect();
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
@@ -2623,6 +2635,15 @@ pub(crate) fn run_tests(
             runs_per_test,
             flaky_attempts,
             runs_per_test_detects_flakes: opt_bool(parsed, "runs_per_test_detects_flakes", false),
+            cancel_concurrent_tests: match opt_last(parsed, "experimental_cancel_concurrent_tests")
+                .as_deref()
+                .map(str::to_ascii_lowercase)
+                .as_deref()
+            {
+                Some("on_failed") => CancelConcurrentTests::OnFailed,
+                Some("on_passed") => CancelConcurrentTests::OnPassed,
+                _ => CancelConcurrentTests::Never,
+            },
             run_under: opt_last(parsed, "run_under").map(|ru| resolve_run_under(&ru, input)),
             args,
             env,
@@ -2657,6 +2678,9 @@ pub(crate) fn run_tests(
                 spec.timeout_secs,
                 spec.shard_count,
                 spec.runs_per_test,
+                spec.flaky_attempts,
+                spec.runs_per_test_detects_flakes,
+                spec.cancel_concurrent_tests,
                 &spec.test_filter,
                 spec.test_runner_fail_fast,
                 spec.coverage,
@@ -4296,6 +4320,7 @@ mod tests {
             runs_per_test: 2,
             flaky_attempts: 1,
             runs_per_test_detects_flakes: true,
+            cancel_concurrent_tests: CancelConcurrentTests::Never,
             run_under: None,
             args: vec![],
             env: BTreeMap::new(),
@@ -5235,5 +5260,36 @@ mod remote_setup_error_tests {
 
         clear_disk_cache_gc_config(&ob_str);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod remote_analysis_cache_mode_tests {
+    use super::exec_config;
+    use zel_options::ParsedCommandOptions;
+
+    #[test]
+    fn remote_analysis_cache_modes_are_accepted() {
+        for mode in ["upload", "download", "off"] {
+            let parsed = ParsedCommandOptions::parse_for_command(
+                "build",
+                &[format!("--experimental_remote_analysis_cache_mode={mode}")],
+            )
+            .unwrap();
+            assert!(exec_config(&parsed).is_ok(), "{mode}");
+        }
+        // The option parser rejects modes outside Bazel's `FrontierSerializationMode`.
+        assert!(ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=sideways".to_string()],
+        )
+        .is_err());
+
+        let dump = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_remote_analysis_cache_mode=dump_upload_manifest_only".into()],
+        )
+        .unwrap();
+        assert!(exec_config(&dump).is_ok());
     }
 }

@@ -399,7 +399,13 @@ fn convert_test_resources(input: &str) -> Result<OptionValue, OptionsParsingErro
     let host = HostResources::detect_cached;
     let mut values = Vec::new();
     for s in value.split(',') {
-        values.push(DoubleSpec::ASSIGNMENT.convert(s, &host).map_err(err)?);
+        let value = DoubleSpec::ASSIGNMENT.convert(s, &host).map_err(err)?;
+        if value == 0.0 && value.is_sign_negative() {
+            return Err(err(format!(
+                "Value '({value:.6})' must be at least 0.000000."
+            )));
+        }
+        values.push(value);
     }
     if values.len() != 1 && values.len() != 4 {
         return Err(err(format!(
@@ -1141,6 +1147,9 @@ mod tests {
             msg(convert_test_resources("memory=1,2")),
             "Invalid number of comma-separated entries in memory=1,2"
         );
+        assert!(convert_test_resources("memory=-0.0").is_err());
+        assert!(convert_test_resources("memory=1,2,-0.0,4").is_err());
+        assert!(convert_test_resources("memory=0.0").is_ok());
     }
 
     #[test]

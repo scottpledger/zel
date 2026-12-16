@@ -1253,7 +1253,18 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             st.outputs_struct.clone()
         }
         "actions" => Value::Host("actions".into(), "0".into()),
-        "toolchains" => Value::Host("toolchains".into(), "0".into()),
+        "toolchains" => {
+            let labels: BTreeSet<String> = st
+                .inputs
+                .toolchain_targets
+                .values()
+                .map(|target| target.label.canonical_form())
+                .collect();
+            Value::Host(
+                "toolchains".into(),
+                format!("[{}]", labels.into_iter().collect::<Vec<_>>().join(", ")),
+            )
+        }
         "exec_groups" => Value::Host("exec_groups".into(), "0".into()),
         "configuration" => Value::Host("configuration".into(), "0".into()),
         "workspace_name" => {

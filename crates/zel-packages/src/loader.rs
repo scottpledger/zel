@@ -43,6 +43,8 @@ pub struct LoaderConfig {
     /// Optional memoizing front for [`PackageLoader::load_package`] (Skyframe-backed in the
     /// server): consulted instead of loading from disk on every call.
     pub package_cache: Option<Arc<dyn PackageCache>>,
+    /// Package paths selected by `--experimental_lazy_macro_expansion_packages`.
+    pub lazy_macro_expansion_packages: Vec<String>,
     /// Default of `glob(allow_empty = ...)` (`!--incompatible_disallow_empty_glob`).
     pub allow_empty_glob: bool,
     /// Whether `--incompatible_use_cc_configure_from_rules_cc` is enabled.
@@ -124,6 +126,7 @@ impl LoaderConfig {
             package_cache: None,
             semantics,
             default_visibility: None,
+            lazy_macro_expansion_packages: Vec::new(),
             allow_empty_glob: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             experimental_dormant_deps: false,
@@ -155,6 +158,15 @@ pub trait PackageCache: Send + Sync {
         loader: &Arc<PackageLoader>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError>;
+
+    fn load_piece(
+        &self,
+        loader: &Arc<PackageLoader>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
+        loader.load_package_piece_uncached(id, target_name)
+    }
 }
 
 /// A package that could not be loaded at all (as opposed to one containing errors).
@@ -344,6 +356,7 @@ struct PackageState {
     environment_groups: BTreeMap<String, (Vec<Label>, Vec<Label>)>,
     events: Vec<PackageEvent>,
     contains_errors: bool,
+    lazy_target: Option<String>,
     glob_io_error: Option<String>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
@@ -728,6 +741,46 @@ impl PackageLoader {
         self: &Arc<Self>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError> {
+        self.load_package_uncached_for_target(id, None)
+    }
+
+    /// Loads the requested target and only the symbolic-macro pieces needed by its local
+    /// dependency closure when its package is selected for lazy macro expansion.
+    pub fn load_package_for_target(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
+        if !self.lazy_macro_expansion_enabled(id) {
+            return self.load_package(id);
+        }
+        if let Some(cache) = &self.cfg.package_cache {
+            return cache.load_piece(self, id, target_name);
+        }
+        self.load_package_piece_uncached(id, target_name)
+    }
+
+    pub fn load_package_piece_uncached(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: &str,
+    ) -> Result<Package, PackageLoadError> {
+        self.load_package_uncached_for_target(id, Some(target_name))
+    }
+
+    pub fn lazy_macro_expansion_enabled(&self, id: &PackageIdentifier) -> bool {
+        let package_path = id.package_fragment().path_string();
+        self.cfg
+            .lazy_macro_expansion_packages
+            .iter()
+            .any(|package| package == "*" || package == package_path)
+    }
+
+    fn load_package_uncached_for_target(
+        self: &Arc<Self>,
+        id: &PackageIdentifier,
+        target_name: Option<&str>,
+    ) -> Result<Package, PackageLoadError> {
         let lookup = self.cfg.lookup.lookup(id);
         match lookup {
             PackageLookup::Found { build_file } => {
@@ -755,7 +808,7 @@ impl PackageLoader {
                 };
                 let source = zel_starlark::source_from_bytes(&bytes);
                 let (pkg, fatal) =
-                    self.evaluate_source_impl(id, &build_file, &source, Some(&bytes));
+                    self.evaluate_source_impl(id, &build_file, &source, Some(&bytes), target_name);
                 match fatal {
                     None => Ok(pkg),
                     Some(msg) => Err(PackageLoadError {
@@ -822,7 +875,7 @@ impl PackageLoader {
         build_file: &PathFragment,
         source: &str,
     ) -> Package {
-        let (mut pkg, fatal) = self.evaluate_source_impl(id, build_file, source, None);
+        let (mut pkg, fatal) = self.evaluate_source_impl(id, build_file, source, None, None);
         if let Some(msg) = fatal {
             pkg.contains_errors = true;
             pkg.events.push(PackageEvent::error(
@@ -842,6 +895,7 @@ impl PackageLoader {
         build_file: &PathFragment,
         source: &str,
         raw_bytes: Option<&[u8]>,
+        lazy_target: Option<&str>,
     ) -> (Package, Option<String>) {
         let repo_root = self
             .cfg
@@ -872,6 +926,7 @@ impl PackageLoader {
             environment_groups: BTreeMap::new(),
             events: Vec::new(),
             contains_errors: false,
+            lazy_target: lazy_target.map(str::to_string),
             glob_io_error: None,
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
@@ -1116,7 +1171,19 @@ impl PackageLoader {
         let run_finalizers = run_macros && !state.lock().unwrap().contains_errors;
         let macro_ok = if run_finalizers {
             ctx.captured_prints = Some(Vec::new());
-            let mut ok = self.run_macro_queue(&mut ctx, &state);
+            let lazy_target = lazy_target.filter(|_| {
+                let state = state.lock().unwrap();
+                state.finalizer_queue.is_empty()
+                    && state.environment_groups.is_empty()
+                    && !state.targets.values().any(
+                        |target| matches!(target, Target::Rule(rule) if rule.rule_class == "test_suite"),
+                    )
+            });
+            let mut ok = if let Some(target_name) = lazy_target {
+                self.run_macro_queue_for_target(&mut ctx, &state, target_name)
+            } else {
+                self.run_macro_queue(&mut ctx, &state)
+            };
             if ok {
                 let has_finalizers = !state.lock().unwrap().finalizer_queue.is_empty();
                 if has_finalizers {
@@ -2645,6 +2712,11 @@ impl PackageLoader {
                 if let Some(r) = reg.rules.get_mut(idx) {
                     if r.name.is_none() {
                         let eff_name = r.explicit_name.clone().unwrap_or_else(|| k.to_string());
+                        if eff_name.encode_utf16().count() > 128 {
+                            return Err(format!(
+                                "Invalid rule class name '{eff_name}': names may not exceed 128 UTF-16 code units"
+                            ));
+                        }
                         if !crate::rule_class::is_valid_rule_class_name(&eff_name)
                             || (!r.test && eff_name.ends_with("_test"))
                             || (r.test && !eff_name.ends_with("_test"))
