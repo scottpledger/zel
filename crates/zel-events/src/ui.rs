@@ -132,6 +132,9 @@ pub struct UiOptions {
     pub show_timestamps: bool,
     pub progress_in_terminal_title: bool,
     pub attempt_to_print_relative_paths: bool,
+    /// Directories (workspace, `--package_path` roots) that `attempt_to_print_relative_paths`
+    /// relativizes diagnostic locations against (`LocationPrinter`).
+    pub relative_path_roots: Vec<String>,
     pub debug_all_events: bool,
     pub filtered_event_kinds: HashSet<EventKind>,
     pub ui_actions_shown: usize,
@@ -153,6 +156,7 @@ impl Default for UiOptions {
             show_timestamps: false,
             progress_in_terminal_title: false,
             attempt_to_print_relative_paths: false,
+            relative_path_roots: Vec::new(),
             debug_all_events: false,
             filtered_event_kinds: HashSet::new(),
             ui_actions_shown: 8,
@@ -257,6 +261,46 @@ impl UiOptions {
 // ---------------------------------------------------------------------------------------------
 // Output
 // ---------------------------------------------------------------------------------------------
+
+/// Removes ANSI CSI/OSC escape sequences from text. Returns `None` for binary data (invalid
+/// UTF-8 or embedded NULs), which must pass through untouched.
+pub fn strip_ansi_text(bytes: &[u8]) -> Option<Vec<u8>> {
+    if bytes.contains(&0) || std::str::from_utf8(bytes).is_err() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && i + 1 < bytes.len() {
+            match bytes[i + 1] {
+                b'[' => {
+                    i += 2;
+                    while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                b']' => {
+                    i += 2;
+                    while i < bytes.len() && bytes[i] != 0x07 {
+                        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'\\') {
+                            i += 1;
+                            break;
+                        }
+                        i += 1;
+                    }
+                    i += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    Some(out)
+}
 
 /// Destination for UI output (`OutErr`).
 pub trait OutErr: Send + Sync {
@@ -1855,6 +1899,26 @@ impl UiEventHandler {
         })))
     }
 
+    /// `LocationPrinter`: `file[:line[:column]]`, zero line/column omitted, the file relative to
+    /// the workspace / package path roots under `--attempt_to_print_relative_paths`.
+    fn format_location(&self, loc: &crate::Location) -> String {
+        let mut shown = loc.clone();
+        if self.s.opts.attempt_to_print_relative_paths {
+            for root in &self.s.opts.relative_path_roots {
+                let root = root.trim_end_matches('/');
+                if let Some(rest) = loc.file.strip_prefix(root) {
+                    if let Some(rest) = rest.strip_prefix('/') {
+                        if !rest.is_empty() {
+                            shown.file = rest.to_string();
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        shown.to_string()
+    }
+
     fn handle_locked(&self, st: &mut HandlerState, event: &Event) {
         if let Some(d) = self.maybe_add_date(st) {
             self.handle_locked(st, &d);
@@ -1862,7 +1926,15 @@ impl UiEventHandler {
         let mut t = self.term();
         match event.kind {
             EventKind::Stdout | EventKind::Stderr => {
-                let bytes = event.raw_bytes();
+                let stripped;
+                let mut bytes = event.raw_bytes();
+                // `--color=no`: text streams must not carry ANSI escapes (binary data is left alone).
+                if self.s.opts.color == TriState::No && bytes.contains(&0x1b) {
+                    if let Some(clean) = strip_ansi_text(bytes) {
+                        stripped = clean;
+                        bytes = &stripped;
+                    }
+                }
                 if !st.build_running {
                     if event.kind == EventKind::Stdout {
                         self.s.out.out(bytes);
@@ -1901,7 +1973,7 @@ impl UiEventHandler {
                 t.raw(&format!("{}: ", event.kind.name()));
                 t.reset();
                 if let Some(loc) = &event.location {
-                    t.raw(&format!("{loc}: "));
+                    t.raw(&format!("{}: ", self.format_location(loc)));
                 }
                 let raw = event.raw_bytes();
                 let mut incomplete = true;
@@ -2386,6 +2458,50 @@ mod tests {
             terminal_columns: 80,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn location_printer_omits_zero_and_honors_relative_paths() {
+        let opts = UiOptions {
+            attempt_to_print_relative_paths: true,
+            relative_path_roots: vec!["/ws".into()],
+            color: TriState::No,
+            ..Default::default()
+        };
+        let (h, out, _) = handler(opts);
+        for (file, line, col) in [
+            ("/ws/pkg/BUILD", 3, 0),
+            ("/other/x", 0, 0),
+            ("/ws/a.bzl", 4, 5),
+        ] {
+            h.handle(&Event::error(
+                Some(crate::Location {
+                    file: file.into(),
+                    line,
+                    column: col,
+                }),
+                "boom",
+            ));
+        }
+        let e = out.err_string();
+        assert!(e.contains("ERROR: pkg/BUILD:3: boom"), "{e}");
+        assert!(e.contains("ERROR: /other/x: boom"), "{e}");
+        assert!(e.contains("ERROR: a.bzl:4:5: boom"), "{e}");
+    }
+
+    #[test]
+    fn color_no_strips_ansi_from_text_streams_only() {
+        assert_eq!(
+            strip_ansi_text(b"\x1b[31mred\x1b[0m \x1b]0;t\x07ok").unwrap(),
+            b"red ok"
+        );
+        assert!(strip_ansi_text(b"\x1b[31m\xff").is_none());
+        let (h, out, _) = handler(UiOptions {
+            color: TriState::No,
+            ..Default::default()
+        });
+        h.handle(&Event::stdout("\x1b[1mbold\x1b[0m\n"));
+        assert_eq!(out.out_string(), "bold\n");
     }
 
     #[test]

@@ -283,6 +283,18 @@ pub struct BlazeRuntime {
     pub(crate) eval_memo: Mutex<(String, std::collections::HashSet<String>, bool)>,
 }
 
+/// `clean` does not write a command log (otherwise it could not delete the output base), and
+/// `--nowrite_command_log` disables it.
+fn command_log_enabled(startup: &[String], command: &str) -> bool {
+    !startup.iter().any(|o| {
+        o == "--nowrite_command_log"
+            || matches!(
+                o.strip_prefix("--write_command_log="),
+                Some("false" | "0" | "no" | "f" | "n")
+            )
+    }) && command != "clean"
+}
+
 impl BlazeRuntime {
     fn command_uses_external_repos(&self, command: &str, args: &[String]) -> bool {
         matches!(
@@ -640,6 +652,15 @@ impl BlazeRuntime {
             .iter()
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
+        // `CommandLogModule`: tee the command's output into `command.log` while it runs.
+        if command_log_enabled(&startup, command) {
+            let ob = std::path::Path::new(self.dirs.output_base.path_string());
+            let _ = zel_exec::layout::ensure_output_base_layout(
+                ob,
+                Some(std::path::Path::new(self.dirs.install_base.path_string())),
+            );
+            live::start_command_log(&ob.join("command.log"));
+        }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => zel_exec::digest::set_server_digest_function(f),
             Err(e) => {
@@ -1038,23 +1059,21 @@ impl BlazeRuntime {
         // analog of `java.log`.
         // `clean` does not write a command log (otherwise it could not delete the output base),
         // and `--nowrite_command_log` disables it.
-        let write_command_log = !startup.iter().any(|o| {
-            o == "--nowrite_command_log"
-                || matches!(
-                    o.strip_prefix("--write_command_log="),
-                    Some("false" | "0" | "no" | "f" | "n")
-                )
-        }) && command != "clean";
+        let write_command_log = command_log_enabled(&startup, command);
         if write_command_log {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             let _ = zel_exec::layout::ensure_output_base_layout(
                 ob,
                 Some(std::path::Path::new(self.dirs.install_base.path_string())),
             );
-            let (mut log_out, mut log_err) = crate::live::take_history();
-            log_out.extend_from_slice(&stdout);
-            log_err.extend_from_slice(&stderr);
-            let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
+            // Output already streamed was teed live; only the remainder is appended. Without a
+            // live sink (direct dispatch) the whole log is written at once.
+            if !crate::live::finish_command_log(&stderr, &stdout) {
+                let (mut log_out, mut log_err) = crate::live::take_history();
+                log_out.extend_from_slice(&stdout);
+                log_err.extend_from_slice(&stderr);
+                let _ = zel_exec::layout::write_command_log(ob, &log_out, &log_err);
+            }
             let _ = zel_exec::layout::append_server_log(
                 ob,
                 self.server_pid,

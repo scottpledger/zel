@@ -27,6 +27,8 @@ pub struct LiveSink {
     uis: Mutex<Vec<Arc<UiEventHandler>>>,
     terminal_size: Mutex<Option<(usize, usize)>>,
     history: Mutex<(Vec<u8>, Vec<u8>)>,
+    /// `<output_base>/command.log` while the command runs (`CommandLogModule` live tee).
+    command_log: Mutex<Option<std::fs::File>>,
 }
 
 impl LiveSink {
@@ -43,6 +45,16 @@ impl LiveSink {
             err.extend(b.take_err());
         }
         if !out.is_empty() || !err.is_empty() {
+            if let Some(f) = self
+                .command_log
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_mut()
+            {
+                use std::io::Write;
+                let _ = f.write_all(&err);
+                let _ = f.write_all(&out);
+            }
             let mut h = self.history.lock().unwrap_or_else(|e| e.into_inner());
             h.0.extend_from_slice(&out);
             h.1.extend_from_slice(&err);
@@ -99,6 +111,35 @@ thread_local! {
 /// Installs (or clears) the sink for the calling thread.
 pub fn set_current(sink: Option<Arc<LiveSink>>) {
     CURRENT.with(|c| *c.borrow_mut() = sink);
+}
+
+/// Truncates `path` and tees everything the current command streams into it from now on.
+pub fn start_command_log(path: &std::path::Path) {
+    CURRENT.with(|c| {
+        if let Some(s) = c.borrow().as_ref() {
+            if let Ok(f) = std::fs::File::create(path) {
+                *s.command_log.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+            }
+        }
+    });
+}
+
+/// Flushes what the UI buffers still hold plus the final response output into the live
+/// `command.log` and closes it. Returns `false` when no live log was open.
+pub fn finish_command_log(stderr: &[u8], stdout: &[u8]) -> bool {
+    CURRENT.with(|c| {
+        let Some(s) = c.borrow().as_ref().cloned() else {
+            return false;
+        };
+        let mut guard = s.command_log.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(mut f) = guard.take() else {
+            return false;
+        };
+        use std::io::Write;
+        let _ = f.write_all(stderr);
+        let _ = f.write_all(stdout);
+        true
+    })
 }
 
 /// Takes any output already drained for live streaming on the current command thread.

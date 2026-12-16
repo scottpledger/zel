@@ -854,3 +854,30 @@ fn sigwinch_forwards_terminal_size_to_running_daemon_command() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pid_file_watcher_exits_37_without_touching_status_files() {
+    let e = Env::new("pidwatch");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let pid = e.pid().unwrap();
+    // Another server "took over" the output base: the pid file now names somebody else.
+    fs::write(e.ob.join("server/server.pid.txt"), b"1").unwrap();
+    assert!(
+        wait_dead(pid, 15),
+        "server must exit when the pid file mismatches"
+    );
+    assert!(
+        e.ob.join("server/request_cookie").exists(),
+        "PidFileWatcher must not delete the status files"
+    );
+}
+
+#[test]
+fn command_log_is_written_by_the_server_command() {
+    let e = Env::new("cmdlog");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = fs::read_to_string(e.ob.join("command.log")).unwrap();
+    assert!(log.contains("Build label:"), "{log}");
+}

@@ -504,20 +504,41 @@ impl BlazeRuntime {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
             // Delete the subdirectories first, keeping server directory intact until daemon shutdown
+            zel_exec::clear_computed_digests();
             make_writable_tree(&output_base);
-            if let Ok(rd) = std::fs::read_dir(&output_base) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.file_name().map(|n| n == "server").unwrap_or(false) {
-                        continue;
-                    }
-                    make_writable_tree(&p);
-                    if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&p);
+            let mut failures: Vec<String> = Vec::new();
+            match std::fs::read_dir(&output_base) {
+                Ok(rd) => {
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.file_name().map(|n| n == "server").unwrap_or(false) {
+                            continue;
+                        }
+                        make_writable_tree(&p);
+                        let is_dir = std::fs::symlink_metadata(&p)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false);
+                        let res = if is_dir {
+                            std::fs::remove_dir_all(&p)
+                        } else {
+                            std::fs::remove_file(&p)
+                        };
+                        if let Err(e) = res {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                failures.push(format!("{}: {e}", p.display()));
+                            }
+                        }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failures.push(format!("{}: {e}", output_base.display())),
+            }
+            if !failures.is_empty() {
+                // `CleanCommand`: OUTPUT_BASE_DELETE failure; the server keeps running.
+                return fail(
+                    stderr,
+                    format!("Cannot delete output base: {}", failures.join("; ")),
+                );
             }
         } else if expunge {
             self.skyframe.evaluator.clear();
