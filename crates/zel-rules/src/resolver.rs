@@ -2473,7 +2473,13 @@ impl DepResolver for TargetResolver {
         // configuration after that key was recorded, so `cfg` may not match it; an entry under
         // `cfg` could then belong to another (possibly unfinished) analysis of the same label.
         let top = self.stack.lock().unwrap().last().cloned();
-        let mut deps = match top.filter(|(l, _)| *l == label.canonical_form()) {
+        let top_cfg = self.stack_cfg.lock().unwrap().last().cloned();
+        // Only a transitioned configuration (differing from the one the stack entry was pushed
+        // with) needs the stack lookup; otherwise `cfg` is the recorded key.
+        let transitioned = top_cfg
+            .as_ref()
+            .is_some_and(|c| key(label, c) != key(label, cfg));
+        let mut deps = match top.filter(|(l, _)| transitioned && *l == label.canonical_form()) {
             Some(top) => self
                 .edges
                 .lock()
