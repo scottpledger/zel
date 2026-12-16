@@ -149,7 +149,8 @@ fn parse_include_directives_with(
             let rest_trimmed = rest.trim_start();
             if let Some(rest) = rest_trimmed.strip_prefix('(') {
                 let operand = rest.trim_start();
-                if let Some(include) = literal(operand, false)? {
+                // Probe operands are always parsed strictly: hints never cover them.
+                if let Some(include) = parse_literal_include(operand, false)? {
                     includes.push(include);
                 }
             } else {
@@ -706,8 +707,9 @@ impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
             } else {
                 Vec::new()
             };
+            let mut seen: HashSet<IncludeDirective> = directives.iter().cloned().collect();
             for directive in self.remote.extract(fs, execroot, path)? {
-                if !directives.contains(&directive) {
+                if seen.insert(directive.clone()) {
                     directives.push(directive);
                 }
             }
@@ -821,7 +823,7 @@ struct HintRule {
 pub struct IncludeHints {
     rules: Vec<HintRule>,
     /// Recursive listings by hint root, valid for one scan (hints are built per action).
-    listings: Mutex<HashMap<PathFragment, Vec<PathFragment>>>,
+    listings: Mutex<HashMap<(PathFragment, PathFragment), Vec<PathFragment>>>,
 }
 
 impl IncludeHints {
@@ -1013,12 +1015,12 @@ impl IncludeHints {
                 let filter = rule.find_filter.as_deref().unwrap_or("");
                 let files = {
                     let mut cache = self.listings.lock().unwrap();
-                    match cache.get(&root) {
+                    match cache.get(&(execroot.clone(), root.clone())) {
                         Some(files) => files.clone(),
                         None => {
                             let mut files = Vec::new();
                             list_files(fs, execroot, &root, &PathFragment::empty(), &mut files)?;
-                            cache.insert(root.clone(), files.clone());
+                            cache.insert((execroot.clone(), root.clone()), files.clone());
                             files
                         }
                     }
@@ -1111,7 +1113,12 @@ fn list_files(
     let dir = execroot.get_relative(&root.get_relative(relative));
     let entries = match fs.readdir(&dir) {
         Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        // A missing hint root (e.g. a typo) must not count as an empty listing.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && !relative.path_string().is_empty() =>
+        {
+            return Ok(())
+        }
         Err(error) => return Err(IncludeScanError(format!("cannot list {dir}: {error}"))),
     };
     for entry in entries {
