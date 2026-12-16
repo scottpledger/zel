@@ -47076,8 +47076,8 @@ Reviews are appended below in queue order. Each section is one Bazel file, writt
 - Zel counterpart: `/workspace/zel-cursor/crates/zel-server/src/commands/clean.rs`
 - Verdict: partial
 - Differences:
-  - [P2] Bazel `canUseAsync` treats `OS.UNKNOWN` like `OS.WINDOWS` (`asyncSupportMissing`): with `expunge=false`, `--async` is forced off and the only banner is `"Starting clean."`. If `--async` was set it first reports `"INFO: --async cannot be used on non-Linux platforms, falling back to synchronous clean"`. The substring `"Use --async"` is absent, and the returned async flag is false. Zel gates this only with `cfg!(windows)` and never consults `Os::Unknown`, so a non-Windows host that `Os::current()` classifies as unknown still honors `--async` and, when it is unset, prints `"INFO: Starting clean (this may take a while). Use --async if the clean takes more than several minutes."`
-  - [P3] On `LINUX`, `DARWIN`, `FREEBSD`, and `OPENBSD` the matrix matches: `--async` yields `"Starting clean."` and no suggestion; without it the long banner containing `"Use --async"` is emitted. On a Windows-targeted build the same fallback string and short banner match, with no `"Use --async"` suggestion.
+  - [P2] Bazel disables async clean on Windows. Zel supports it there using a detached cleanup process, so it prints the async banner and does not fall back to synchronous cleaning.
+  - [P3] On `LINUX`, `DARWIN`, `FREEBSD`, and `OPENBSD` the matrix matches: `--async` yields `"Starting clean."` and no suggestion; without it the long banner containing `"Use --async"` is emitted.
 
 ### `src/test/java/com/google/devtools/build/lib/runtime/commands/ConfigCommandTest.java`
 - Bazel lines: 501

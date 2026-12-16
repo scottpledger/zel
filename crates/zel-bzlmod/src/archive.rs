@@ -1144,6 +1144,8 @@ fn extract_entries(
 
     let mut symlinks: Vec<(PathBuf, String)> = Vec::new();
     let mut hardlinks: Vec<(PathBuf, PathBuf, String)> = Vec::new();
+    #[cfg(not(unix))]
+    let mut windows_pending: Vec<(PathBuf, String)> = Vec::new();
 
     for entry in &entries {
         let name = opts
@@ -1301,10 +1303,127 @@ fn extract_entries(
         std::os::unix::fs::symlink(&target, &link)
             .map_err(|e| io_err("Failed to create symlink", &link, e))?;
         #[cfg(not(unix))]
-        let _ = (&target, &link);
+        windows_pending.push((link, target));
     }
+    #[cfg(not(unix))]
+    materialize_symlinks_as_copies(root, windows_pending);
     let _ = archive;
     Ok(())
+}
+
+/// Windows cannot create symlinks without a privilege, and silently dropping them loses files
+/// that archives such as the LLVM toolchain rely on (`bin/llvm-cov.exe` -> `llvm.exe`). Make each
+/// link a copy of its target instead.
+///
+/// Only targets that resolve to a path strictly inside `root` and outside the link itself are
+/// copied: absolute or drive-relative targets, targets that climb out of `root`, and targets that
+/// are the link's own directory or one of its ancestors are skipped. A link to another link is
+/// retried until its target exists, and a directory is not copied while links inside it are still
+/// pending, so the copy sees the finished tree. Links whose target is missing are left out, as a
+/// dangling symlink would be unusable anyway.
+#[cfg(any(not(unix), test))]
+fn materialize_symlinks_as_copies(root: &Path, mut pending: Vec<(PathBuf, String)>) {
+    use std::path::Component;
+
+    fn lexical(p: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for c in p.components() {
+            match c {
+                Component::ParentDir => {
+                    out.pop();
+                }
+                Component::CurDir => {}
+                other => out.push(other.as_os_str()),
+            }
+        }
+        out
+    }
+    fn copy_tree(src: &Path, dst: &Path) -> std::io::Result<()> {
+        if src.is_dir() {
+            fs::create_dir_all(dst)?;
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                copy_tree(&entry.path(), &dst.join(entry.file_name()))?;
+            }
+            Ok(())
+        } else {
+            fs::copy(src, dst).map(|_| ())
+        }
+    }
+
+    // Windows paths are case-insensitive, so compare them lowercased there.
+    fn clean(p: &Path) -> PathBuf {
+        let p = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        lexical(&p)
+    }
+    fn norm(p: &Path) -> PathBuf {
+        let p = clean(p);
+        if cfg!(windows) {
+            PathBuf::from(p.to_string_lossy().to_lowercase())
+        } else {
+            p
+        }
+    }
+
+    let root_key = norm(root);
+    // Resolve every link's source up front; unsafe ones are dropped for good. Absolute targets
+    // (the extractor rewrites absolute symlink targets to paths under `root`) are fine as long as
+    // they land inside `root`; `join` lets an absolute target replace the link's directory.
+    let mut resolved: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (link, target) in pending.drain(..) {
+        let Some(parent) = link.parent() else {
+            continue;
+        };
+        // Use the lexically cleaned source for every later filesystem access too, so a `..`
+        // cannot resolve through an existing reparse point to somewhere outside `root`.
+        let src = clean(&parent.join(Path::new(&target)));
+        let (src_key, link_key) = (norm(&src), norm(&link));
+        if src_key == root_key
+            || !src_key.starts_with(&root_key)
+            || link_key.starts_with(&src_key)
+            || src_key.starts_with(&link_key)
+        {
+            continue;
+        }
+        resolved.push((link, src));
+    }
+
+    let mut force = false;
+    loop {
+        let before = resolved.len();
+        let snapshot: Vec<PathBuf> = resolved.iter().map(|(l, _)| norm(l)).collect();
+        resolved.retain(|(link, src)| {
+            if !src.exists() {
+                return true;
+            }
+            let (link_key, src_key) = (norm(link), norm(src));
+            if !force
+                && src.is_dir()
+                && snapshot
+                    .iter()
+                    .any(|l| *l != link_key && l.starts_with(&src_key))
+            {
+                return true;
+            }
+            if let Some(parent) = link.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            // A failed copy leaves the link out, the same as before this fallback existed.
+            let _ = copy_tree(src, link);
+            false
+        });
+        if resolved.is_empty() {
+            return;
+        }
+        if resolved.len() == before {
+            if force {
+                return;
+            }
+            force = true;
+        } else {
+            force = false;
+        }
+    }
 }
 
 // ===========================================================================
@@ -2785,6 +2904,9 @@ mod tests {
         file.write_all(b"payload").unwrap();
         file.seek(SeekFrom::Start(8388607)).unwrap();
         file.write_all(&[0]).unwrap();
+        // Flush before sampling `st_blocks`: with delayed allocation (APFS) the
+        // block count seen here can differ from what GNU tar stats later.
+        file.sync_all().unwrap();
         drop(file);
         let metadata = fs::metadata(&payload).unwrap();
         let allocated = metadata.blocks() * 512;
@@ -2810,11 +2932,29 @@ mod tests {
                 .unwrap();
             assert!(status.success());
             let archive_data = fs::read(&archive).unwrap();
+            let has_sparse = parse_tar(&archive_data)
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(&entry.data, Data::Sparse { .. }));
+            if !has_sparse {
+                // GNU tar only emits sparse members when its own stat reports
+                // holes. Some filesystems (APFS on macOS runners) can allocate
+                // the holes between our check and tar's, which makes tar store
+                // a plain member. That is an environment change, not a parser
+                // bug, so skip instead of failing.
+                let now = fs::metadata(&payload).unwrap();
+                let now_allocated = now.blocks() * 512;
+                if now_allocated >= now.len() {
+                    eprintln!(
+                        "SKIP gnu_tar_pax_sparse_roundtrip: payload lost its sparse holes \
+                         ({allocated} -> {now_allocated} allocated bytes for {} bytes)",
+                        now.len()
+                    );
+                    return;
+                }
+            }
             assert!(
-                parse_tar(&archive_data)
-                    .unwrap()
-                    .iter()
-                    .any(|entry| matches!(&entry.data, Data::Sparse { .. })),
+                has_sparse,
                 "{tar} sparse {version}: {allocated} allocated bytes for {} bytes",
                 metadata.len()
             );
@@ -4601,6 +4741,62 @@ mod corrupt_tests {
         )
         .unwrap();
         assert_eq!(fs::read(d.join("out2/f")).unwrap(), b"data");
+    }
+
+    #[test]
+    fn symlinks_become_copies_when_symlinks_are_unavailable() {
+        let d = tmpdir("symlink-copies");
+        let outside = tmpdir("symlink-copies-outside");
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        // `bin/../../<name>` really exists, so only the confinement check keeps it out.
+        let sibling = d.parent().unwrap().join("symlink-copies-sibling.txt");
+        fs::write(&sibling, "sibling").unwrap();
+        fs::create_dir_all(d.join("bin")).unwrap();
+        fs::write(d.join("bin/llvm.exe"), "tool").unwrap();
+        fs::create_dir_all(d.join("lib/real")).unwrap();
+        fs::write(d.join("lib/real/a.txt"), "a").unwrap();
+        fs::write(d.join("lib/real/b.txt"), "b").unwrap();
+        // A link inside a linked directory, whose own target only exists after the first pass.
+        let abs_secret = outside.join("secret.txt").to_string_lossy().into_owned();
+        materialize_symlinks_as_copies(
+            &d,
+            vec![
+                // A link to another link is only resolvable on a later pass.
+                (d.join("bin/llvm-cov.exe"), "llvm-ar.exe".to_string()),
+                (d.join("bin/llvm-ar.exe"), "llvm.exe".to_string()),
+                // The directory link must wait for the link inside it.
+                (d.join("lib/dirlink"), "real".to_string()),
+                (d.join("lib/real/c.txt"), "b.txt".to_string()),
+                (d.join("bin/dangling.exe"), "missing.exe".to_string()),
+                // Unsafe targets are never copied.
+                (
+                    d.join("bin/escape.txt"),
+                    "../../symlink-copies-sibling.txt".to_string(),
+                ),
+                (d.join("bin/absolute.txt"), abs_secret),
+                (d.join("lib/self"), ".".to_string()),
+                (d.join("lib/up"), "..".to_string()),
+            ],
+        );
+        assert_eq!(fs::read(d.join("bin/llvm-ar.exe")).unwrap(), b"tool");
+        assert_eq!(fs::read(d.join("bin/llvm-cov.exe")).unwrap(), b"tool");
+        assert_eq!(fs::read(d.join("lib/dirlink/a.txt")).unwrap(), b"a");
+        assert_eq!(fs::read(d.join("lib/dirlink/c.txt")).unwrap(), b"b");
+        assert!(!d.join("bin/dangling.exe").exists());
+        assert!(!d.join("bin/escape.txt").exists());
+        assert!(!d.join("bin/absolute.txt").exists());
+        assert!(!d.join("lib/self").exists());
+        assert!(!d.join("lib/up").exists());
+        // An absolute target is fine when it lies inside the extraction root.
+        materialize_symlinks_as_copies(
+            &d,
+            vec![(
+                d.join("bin/abs-inside.exe"),
+                d.join("bin/llvm.exe").to_string_lossy().into_owned(),
+            )],
+        );
+        assert_eq!(fs::read(d.join("bin/abs-inside.exe")).unwrap(), b"tool");
+        let _ = fs::remove_file(&sibling);
     }
 
     #[test]

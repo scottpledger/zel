@@ -160,6 +160,7 @@ pub struct Event {
     pub message: String,
     pub message_bytes: Option<Vec<u8>>,
     pub tag: Option<String>,
+    pub detailed_exit_code: Option<zel_util::DetailedExitCode>,
 }
 
 impl fmt::Display for Event {
@@ -177,6 +178,7 @@ impl Event {
             message: message.into(),
             message_bytes: None,
             tag: None,
+            detailed_exit_code: None,
         }
     }
 
@@ -193,11 +195,17 @@ impl Event {
             message,
             message_bytes: Some(raw),
             tag: None,
+            detailed_exit_code: None,
         }
     }
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = Some(tag.into());
+        self
+    }
+
+    pub fn with_detailed_exit_code(mut self, code: zel_util::DetailedExitCode) -> Self {
+        self.detailed_exit_code = Some(code);
         self
     }
 
@@ -322,12 +330,14 @@ struct BepState {
     history: Arc<MemoryTransport>,
     transports: Vec<Arc<dyn BuildEventTransport>>,
     publish_all_actions: bool,
+    outerr_chunk_size: usize,
 }
 
 /// Collects events, dispatches them to handlers while the build progresses, and owns the
 /// Build Event Protocol stream.
 pub struct Reporter {
     events: Mutex<Vec<Event>>,
+    error_sensing: Mutex<(bool, Option<zel_util::DetailedExitCode>)>,
     handlers: Mutex<Vec<Arc<dyn EventHandler>>>,
     output_filter: Mutex<OutputFilter>,
     bep: Mutex<BepState>,
@@ -343,6 +353,7 @@ impl Default for Reporter {
     fn default() -> Self {
         Self {
             events: Mutex::new(Vec::new()),
+            error_sensing: Mutex::new((false, None)),
             handlers: Mutex::new(Vec::new()),
             output_filter: Mutex::new(OutputFilter::OutputEverything),
             bep: Mutex::new(BepState {
@@ -350,6 +361,7 @@ impl Default for Reporter {
                 history: Arc::new(MemoryTransport::default()),
                 transports: Vec::new(),
                 publish_all_actions: false,
+                outerr_chunk_size: 0,
             }),
             invocation_id: Mutex::new("cmd-0".to_string()),
             build_request_id: Mutex::new(None),
@@ -458,6 +470,16 @@ impl Reporter {
 
     /// Reports an event: records it and streams it to all handlers right away.
     pub fn handle(&self, event: Event) {
+        if matches!(
+            event.kind,
+            EventKind::Error | EventKind::Fatal | EventKind::Fail | EventKind::Timeout
+        ) {
+            let mut sensed = self.error_sensing.lock().unwrap();
+            sensed.0 = true;
+            if sensed.1.is_none() {
+                sensed.1 = event.detailed_exit_code.clone();
+            }
+        }
         if event.kind != EventKind::Error && event.kind != EventKind::Debug {
             if let Some(tag) = &event.tag {
                 if !self.show_output(tag) {
@@ -512,11 +534,11 @@ impl Reporter {
     }
 
     pub fn has_errors(&self) -> bool {
-        self.events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| e.kind == EventKind::Error)
+        self.error_sensing.lock().unwrap().0
+    }
+
+    pub fn first_detailed_exit_code(&self) -> Option<zel_util::DetailedExitCode> {
+        self.error_sensing.lock().unwrap().1.clone()
     }
 
     // ------------------------------------------------------------------ BEP
@@ -532,6 +554,7 @@ impl Reporter {
         let mut errors = Vec::new();
         let mut st = self.bep.lock().unwrap();
         st.publish_all_actions = opts.publish_all_actions;
+        st.outerr_chunk_size = opts.bes_outerr_chunk_size;
         for r in opts.open_file_transports() {
             match r {
                 Ok(t) => st.transports.push(t),
@@ -551,6 +574,7 @@ impl Reporter {
         let mut ts: Vec<Arc<dyn BuildEventTransport>> = vec![st.history.clone()];
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
+        s.set_outerr_chunk_size(st.outerr_chunk_size);
         st.streamer = Some(s.clone());
         s
     }
@@ -699,12 +723,11 @@ impl Reporter {
             return Ok(());
         }
         self.finish_bep();
-        let mut out = String::new();
+        let mut out = Vec::new();
         for ev in self.bep_history() {
-            out.push_str(&ev.to_json());
-            out.push('\n');
+            out.extend(bep::serialize_event(bep::BepFormat::Json, &ev));
         }
-        fs.write_file(path, out.as_bytes())
+        fs.write_file(path, &out)
     }
 
     /// Writes BEP lines regardless of deferral (after the stream has been finalized).
@@ -870,6 +893,26 @@ mod tests {
     use zel_vfs::InMemoryFileSystem;
 
     #[test]
+    fn reporter_json_file_uses_unresolvable_any_fallback() {
+        let reporter = Reporter::new();
+        let mut any = Msg::new("google.protobuf.Any");
+        any.set_str("type_url", "type.googleapis.com/unknown.Message");
+        let mut action = Msg::new("build_event_stream.ActionExecuted");
+        action.set_msg("strategy_details", any);
+        let mut event = Msg::new("build_event_stream.BuildEvent");
+        event.set_msg("action", action);
+        reporter.bep.lock().unwrap().history.send(&event);
+
+        let fs = InMemoryFileSystem::default();
+        let path = PathFragment::create("/bep.json");
+        reporter.write_bep_json_file(&fs, &path).unwrap();
+        assert_eq!(
+            fs.read_file(&path).unwrap(),
+            b"{\"id\":\"unknown\",\"exception\":\"InvalidProtocolBufferException\"}\n"
+        );
+    }
+
+    #[test]
     fn test_reporter_and_bep_json() {
         let reporter = Reporter::new();
         reporter.handle(Event::info("Loading package //src"));
@@ -931,6 +974,56 @@ mod tests {
         assert_eq!(out.err_string(), "INFO: first\nERROR: second\n");
         assert_eq!(r.events().len(), 2);
         assert!(r.has_errors());
+    }
+
+    #[test]
+    fn reporter_recognizes_all_error_kinds() {
+        for kind in [
+            EventKind::Error,
+            EventKind::Fatal,
+            EventKind::Fail,
+            EventKind::Timeout,
+        ] {
+            let reporter = Reporter::new();
+            reporter.handle(Event::of(kind, None, "failure"));
+            assert!(reporter.has_errors(), "{kind:?}");
+        }
+        let reporter = Reporter::new();
+        reporter.handle(Event::warning(None, "warning"));
+        assert!(!reporter.has_errors());
+    }
+
+    #[test]
+    fn reporter_retains_first_error_detailed_exit_code() {
+        use zel_util::{DetailedExitCode, ExitCode};
+        let reporter = Reporter::new();
+        let first = DetailedExitCode::from_exit_code(ExitCode::BUILD_FAILURE);
+        let second = DetailedExitCode::from_exit_code(ExitCode::TESTS_FAILED);
+        reporter.handle(Event::info("ignored").with_detailed_exit_code(second.clone()));
+        reporter.handle(Event::error(None, "without detail"));
+        reporter.handle(
+            Event::of(EventKind::Fatal, None, "first").with_detailed_exit_code(first.clone()),
+        );
+        reporter.handle(Event::error(None, "second").with_detailed_exit_code(second));
+        assert_eq!(reporter.first_detailed_exit_code(), Some(first));
+    }
+
+    #[test]
+    fn reporter_senses_filtered_error_events() {
+        use zel_util::{DetailedExitCode, ExitCode};
+        for kind in [EventKind::Fatal, EventKind::Fail, EventKind::Timeout] {
+            let reporter = Reporter::new();
+            reporter.set_output_filter(OutputFilter::OutputNothing);
+            let code = DetailedExitCode::from_exit_code(ExitCode::BUILD_FAILURE);
+            reporter.handle(
+                Event::of(kind, None, "filtered")
+                    .with_tag("//filtered")
+                    .with_detailed_exit_code(code.clone()),
+            );
+            assert!(reporter.events().is_empty(), "{kind:?}");
+            assert!(reporter.has_errors(), "{kind:?}");
+            assert_eq!(reporter.first_detailed_exit_code(), Some(code));
+        }
     }
 
     #[test]
