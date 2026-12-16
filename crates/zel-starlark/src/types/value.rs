@@ -240,7 +240,14 @@ impl Value {
             Self::Set(s) => s.lock().unwrap().is_frozen(),
             Self::Tuple(items) => items.iter().all(|x| x.is_immutable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_immutable()),
-            Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_immutable()),
+            // Unexported (anonymous) provider instances stay mutable/unhashable (StarlarkInfo).
+            Self::ProviderInstance {
+                provider_name,
+                fields,
+            } => {
+                !provider_name.starts_with("%anonymous#")
+                    && fields.values().all(|x| x.is_immutable())
+            }
             Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
         }
     }
@@ -259,7 +266,13 @@ impl Value {
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
-            Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_hashable()),
+            Self::ProviderInstance {
+                provider_name,
+                fields,
+            } => {
+                !provider_name.starts_with("%anonymous#")
+                    && fields.values().all(|x| x.is_hashable())
+            }
             Self::Host(k, id) => {
                 k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
             }

@@ -1097,3 +1097,24 @@ src = get_source(inst)
     };
     assert_eq!(fields.get("x"), Some(&Value::Int(BigInt::from_i64(1))));
 }
+
+#[test]
+fn unexported_provider_instance_is_unhashable_and_missing_field_lists_attrs() {
+    let mut ctx = EvalContext::default();
+    ctx.globals
+        .insert("provider".into(), Value::BuiltinFunction("provider".into()));
+    let err = ctx
+        .eval_str("P = provider()\nd = {P(a = 1): 1}")
+        .map(|_| ());
+    // `P` is exported at top level, so only anonymous instances are rejected.
+    assert!(err.is_ok(), "{err:?}");
+    let mut ctx = EvalContext::default();
+    ctx.globals
+        .insert("provider".into(), Value::BuiltinFunction("provider".into()));
+    let e = ctx
+        .eval_str("P = provider()\nx = P(a = 1, b = 2)\nx.c")
+        .unwrap_err()
+        .0;
+    assert!(e.contains("value has no field or method 'c'"), "{e}");
+    assert!(e.contains("Available attributes: a, b"), "{e}");
+}

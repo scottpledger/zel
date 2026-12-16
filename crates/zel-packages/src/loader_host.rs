@@ -116,6 +116,16 @@ fn to_macro_value(v: &AttrValue) -> Value {
                 .map(|(k, v)| (Value::String(k.clone()), Value::Label(v.clone())))
                 .collect(),
         ),
+        AttrValue::LabelListDict(d) => mk_dict(
+            d.iter()
+                .map(|(k, v)| {
+                    (
+                        Value::String(k.clone()),
+                        mk_list(v.iter().map(|x| Value::Label(x.clone())).collect()),
+                    )
+                })
+                .collect(),
+        ),
         other => other.to_value(),
     }
 }
@@ -2500,6 +2510,13 @@ impl PackageLoader {
                             _ => None,
                         }).unwrap_or_default()
                     ),
+                ));
+            }
+            // An earlier output of this rule lives under this one (`outs = ["d/x", "d"]`).
+            if let Some((_, longer)) = new_prefixes.iter().find(|(p, _)| p == &on) {
+                return Err(herr(
+                    ctx,
+                    format!("rule '{name}' has conflicting output files '{longer}' and '{on}'"),
                 ));
             }
             let out_frag = PathFragment::create(&on);

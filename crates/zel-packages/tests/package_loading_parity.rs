@@ -1810,3 +1810,33 @@ fn concurrent_autoload_resolution_waits_for_populated_values() {
     assert!(p1.targets.contains_key("lib1"));
     assert!(p2.targets.contains_key("lib2"));
 }
+
+#[test]
+fn same_rule_output_prefix_conflict_is_order_independent() {
+    for outs in ["['d', 'd/x']", "['d/x', 'd']"] {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        let root = PathFragment::create("/ws");
+        fs.create_directory_and_parents(&root).unwrap();
+        write(
+            &fs,
+            &root,
+            "pkg/BUILD",
+            &format!("genrule(name = 'g', outs = {outs}, cmd = 'touch $@')\n"),
+        );
+        let loader = PackageLoader::new(LoaderConfig::new(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            Arc::new(SimpleRepoResolver::new(root.clone())),
+        ));
+        let pkg = loader
+            .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+            .unwrap();
+        assert!(pkg.contains_errors, "outs = {outs} must conflict");
+        assert!(
+            pkg.events
+                .iter()
+                .any(|e| e.message.contains("conflicting output files 'd/x' and 'd'")),
+            "{outs}: {:?}",
+            pkg.events
+        );
+    }
+}
