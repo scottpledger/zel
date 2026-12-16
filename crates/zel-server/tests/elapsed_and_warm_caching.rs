@@ -1851,3 +1851,72 @@ fn fetch_with_nofetch_or_empty_pattern_file_keeps_classic_behavior() {
         "an empty pattern file must not take the target-fetch path: {err} (code {code})"
     );
 }
+
+#[test]
+fn fetch_target_patterns_fetch_aspect_only_repositories() {
+    let w = Ws::new("fetch-aspect-repo");
+    let fetch_log = w.root.join("aspect_fetch.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "asp_repo")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    rctx.file("BUILD.bazel", "")
+    rctx.file("lib.bzl", "def helper():\n    return 1\n")
+
+_asp_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _asp_repo(name = "asp_repo")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "asp_repo"),
+        ),
+    );
+    w.write(
+        "asp.bzl",
+        r#"
+load("@asp_repo//:lib.bzl", "helper")
+
+def _asp_impl(target, ctx):
+    _ = helper()
+    return []
+
+asp = aspect(implementation = _asp_impl)
+"#,
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _lib_impl(ctx):
+    return []
+lib = rule(implementation = _lib_impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "lib")
+exports_files(["asp.bzl"])
+lib(name = "app")
+"#,
+    );
+    // `@asp_repo` is only reachable through the aspect's `load()`; nothing in the target
+    // patterns or the target graph names it.
+    let (code, _, err) = w.run(&["fetch", "--aspects=//:asp.bzl%asp", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    let n = std::fs::read_to_string(&fetch_log)
+        .map(|s| s.lines().count())
+        .unwrap_or(0);
+    assert_eq!(n, 1, "aspect-only repository must be fetched: {err}");
+}
