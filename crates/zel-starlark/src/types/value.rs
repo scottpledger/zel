@@ -33,6 +33,21 @@ pub static HOST_REPR: std::sync::OnceLock<fn(&str, &str) -> Option<String>> =
 
 /// Embedder hook checking whether a `Host(kind, id)` value is immutable (and therefore hashable).
 /// Used for unexported Starlark `provider()` symbols, which are not hashable until exported.
+/// Host object kinds that are mutable identity objects in Bazel (so unhashable), independent of
+/// whether the embedder installed [`HOST_IS_IMMUTABLE`].
+pub fn host_kind_is_mutable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "args"
+            | "repository_ctx"
+            | "module_ctx"
+            | "module_extension"
+            | "tag_class"
+            | "feature_configuration"
+            | "FeatureConfiguration"
+    )
+}
+
 pub static HOST_IS_IMMUTABLE: std::sync::OnceLock<fn(&str, &str) -> bool> =
     std::sync::OnceLock::new();
 
@@ -241,7 +256,10 @@ impl Value {
             Self::Tuple(items) => items.iter().all(|x| x.is_immutable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_immutable()),
             Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_immutable()),
-            Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
+            Self::Host(k, id) => {
+                !host_kind_is_mutable(k)
+                    && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+            }
         }
     }
 
@@ -261,7 +279,9 @@ impl Value {
             Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
             Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_hashable()),
             Self::Host(k, id) => {
-                k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+                k != "repo_metadata"
+                    && !host_kind_is_mutable(k)
+                    && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
             }
             Self::List(_)
             | Self::Dict(_)

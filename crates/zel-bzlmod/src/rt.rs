@@ -1083,6 +1083,13 @@ impl Rt {
             "native".into(),
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
+        for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
+            ctx.globals
+                .entry(n.to_string())
+                .or_insert_with(|| Value::Provider {
+                    name: n.to_string(),
+                });
+        }
         let rt2 = self.clone();
         let (cr, cp) = (ctx_repo.to_string(), ctx_pkg.to_string());
         ctx.load_hook = Some(Arc::new(move |label: &str| rt2.load_bzl(label, &cr, &cp)));

@@ -1078,7 +1078,7 @@ fn host_index(
                 return err(format!(
                     "In rule '{}', unrecognized exec group '{name}'. Available exec groups: [{}]",
                     _st.label.canonical_form(),
-                    _st.exec_groups.iter().cloned().collect::<Vec<_>>().join(", ")
+                    _st.exec_groups.iter().filter(|g| *g != "default").cloned().collect::<Vec<_>>().join(", ")
                 ));
             }
             Ok(mk_struct(vec![
@@ -1208,7 +1208,9 @@ fn host_contains(
             };
             Ok(Value::Bool(st.inputs.toolchains.contains_key(&k)))
         }
-        "exec_groups" => Ok(Value::Bool(matches!(key, Value::String(n) if st.exec_groups.contains(n)))),
+        "exec_groups" => Ok(Value::Bool(
+            matches!(key, Value::String(n) if n != "default" && st.exec_groups.contains(n)),
+        )),
         "exec_group_toolchains" => {
             let Value::Host(_, group) = recv else { return Ok(Value::Bool(false)) };
             let k = transform_toolchain_key(st, ctx, key)?;
