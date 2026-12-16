@@ -353,7 +353,7 @@ fn local_test_jobs_above_jobs_warns() {
     let err = s(&o.stderr);
     assert!(
         err.contains(
-            "WARNING: High value for --local_test_jobs: 4. This exceeds the value for --jobs: 1."
+            "WARNING: High value for --local_test_jobs: 4. This exceeds the value for --jobs: 1. Only up to 1 local tests will run concurrently."
         ),
         "{err}"
     );

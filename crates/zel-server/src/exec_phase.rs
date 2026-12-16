@@ -831,7 +831,6 @@ pub(crate) fn run_build_actions(
     let invocation_id = reporter.invocation_id();
     let build_request_id = reporter.build_request_id();
     let mut fatal: Option<i32> = None;
-    let mut local_test_jobs_warning: Option<String> = None;
     let (jobs, runtime, quit_workers) = match exec_config(parsed)
         .map_err(RuntimeError::Config)
         .and_then(|mut cfg| {
@@ -851,19 +850,18 @@ pub(crate) fn run_build_actions(
             let jobs = cfg.jobs;
             // `BuildRequestOptions`: tests cannot run more concurrently than actions in total.
             if cfg.local_test_jobs > jobs {
-                local_test_jobs_warning = Some(format!(
-                    "High value for --local_test_jobs: {}. This exceeds the value for --jobs: {}. Only {} tests will run concurrently.",
-                    cfg.local_test_jobs, jobs, jobs
-                ));
+                // Reported during option validation, even if runtime setup fails afterwards.
+                writeln(
+                    stderr,
+                    &format!(
+                        "WARNING: High value for --local_test_jobs: {}. This exceeds the value for --jobs: {}. Only up to {} local tests will run concurrently.",
+                        cfg.local_test_jobs, jobs, jobs
+                    ),
+                );
             }
             build_runtime(cfg, execroot, client_env, &invocation_id).map(|rt| (jobs, rt, quit))
         }) {
-        Ok((j, rt, q)) => {
-            if let Some(w) = local_test_jobs_warning.take() {
-                writeln(stderr, &format!("WARNING: {w}"));
-            }
-            (j, Some(rt), q)
-        }
+        Ok((j, rt, q)) => (j, Some(rt), q),
         Err(e) => {
             writeln(stderr, &format!("ERROR: {}", e.message()));
             fatal = Some(match e {
@@ -889,14 +887,15 @@ pub(crate) fn run_build_actions(
     // `--explain=<path>`: `~/` is expanded and relative paths resolve against the execroot like
     // other path options; a path that cannot be written is an error, not silently ignored.
     let explain_path = opt_last(parsed, "explain").map(|p| {
-        let expanded = match p.strip_prefix("~/") {
-            Some(rest) => {
-                match std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
-                    Some(h) => PathBuf::from(h).join(rest),
-                    None => PathBuf::from(&p),
-                }
-            }
-            None => PathBuf::from(&p),
+        // `~` / `~/...` expand against the invoking client's home, not the daemon's.
+        let home = client_env
+            .get("HOME")
+            .or_else(|| client_env.get("USERPROFILE"))
+            .filter(|h| !h.is_empty());
+        let expanded = match (home, p.as_str()) {
+            (Some(h), "~") => PathBuf::from(h),
+            (Some(h), _) if p.starts_with("~/") => PathBuf::from(h).join(&p[2..]),
+            _ => PathBuf::from(&p),
         };
         if expanded.is_absolute() {
             expanded
@@ -910,8 +909,15 @@ pub(crate) fn run_build_actions(
             if let Some(parent) = p.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            if !p.exists() {
-                std::fs::write(p, "Build options: \n")?;
+            // Must be a writable regular file: open it for appending (creating it if needed).
+            let existed = p.exists();
+            let mut f = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)?;
+            if !existed {
+                use std::io::Write;
+                f.write_all(b"Build options: \n")?;
             }
             Ok(())
         })();

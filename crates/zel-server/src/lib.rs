@@ -2980,20 +2980,16 @@ impl BlazeRuntime {
                 writeln_bytes(stderr, "INFO: 0 processes.");
                 writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             }
+            let fatal_exit = match code {
+                34 => ExitCode::REMOTE_ERROR,
+                36 => ExitCode::LOCAL_ENVIRONMENTAL_ERROR,
+                _ => ExitCode::COMMAND_LINE_ERROR,
+            };
             reporter.post_bep(BepEvent::Finished {
-                exit_code_name: if code == 34 {
-                    ExitCode::REMOTE_ERROR.name
-                } else {
-                    ExitCode::COMMAND_LINE_ERROR.name
-                }
-                .to_string(),
+                exit_code_name: fatal_exit.name.to_string(),
                 exit_code: code,
             });
-            return if code == 34 {
-                ExitCode::REMOTE_ERROR
-            } else {
-                ExitCode::COMMAND_LINE_ERROR
-            };
+            return fatal_exit;
         }
         let build_failed = !build_out.success || analysis_failed;
         if parsed.keep_going && !build_out.failed_targets.is_empty() {
