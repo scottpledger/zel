@@ -1371,7 +1371,7 @@ fn run_background_daemon(args: &[String]) -> i32 {
     let mut cfg = zel_server::daemon::DaemonConfig {
         request_cookie: "cookie-req".to_string(),
         response_cookie: "cookie-resp".to_string(),
-        max_idle_secs: 3 * 3600,
+        max_idle_secs: zel_options::startup::default_max_idle_secs(),
         shutdown_on_low_sys_mem: false,
         idle_server_tasks: true,
     };
@@ -1417,7 +1417,10 @@ fn run_background_daemon(args: &[String]) -> i32 {
         }
     }
 
-    let Ok(listener) = TcpListener::bind(("127.0.0.1", command_port)) else {
+    // Prefer the IPv6 loopback (`[::1]`) and fall back to IPv4 when it is unavailable.
+    let Ok(listener) = TcpListener::bind(("::1", command_port))
+        .or_else(|_| TcpListener::bind(("127.0.0.1", command_port)))
+    else {
         return ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code();
     };
     let ib_path = std::path::Path::new(install_base.path_string());

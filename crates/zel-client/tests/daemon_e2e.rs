@@ -854,3 +854,32 @@ fn sigwinch_forwards_terminal_size_to_running_daemon_command() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn default_jvm_out_is_truncated_on_server_restart() {
+    let e = Env::new("jvmout");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let jvm_out = e.ob.join("server/jvm.out");
+    fs::write(&jvm_out, b"stale output from a previous server\n").unwrap();
+    let pid = e.pid().unwrap();
+    let o = e.run(&[], &["shutdown"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(wait_dead(pid, 10));
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let text = fs::read_to_string(&jvm_out).unwrap_or_default();
+    assert!(!text.contains("stale output"), "jvm.out not truncated: {text}");
+}
+
+#[test]
+fn server_listens_on_loopback() {
+    let e = Env::new("loopback");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let port = fs::read_to_string(e.ob.join("server/command_port")).unwrap();
+    assert!(
+        port.starts_with("127.0.0.1:") || port.starts_with("[::1]:"),
+        "{port}"
+    );
+}
