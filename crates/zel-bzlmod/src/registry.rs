@@ -143,6 +143,8 @@ struct RegistryAuthCtx {
     client_env: std::collections::BTreeMap<String, String>,
     // Reuse trust roots only within one resolution so later commands reload system trust.
     tls_config: Option<std::sync::Arc<std::sync::OnceLock<ureq::tls::TlsConfig>>>,
+    /// `--http_timeout_scaling` / `--http_connector_retry_max_timeout`.
+    tuning: crate::download::DownloadTuning,
 }
 
 thread_local! {
@@ -160,6 +162,7 @@ impl Drop for RegistryAuthGuard {
 pub(crate) fn push_auth_context(
     helpers: Vec<(String, std::path::PathBuf)>,
     client_env: std::collections::BTreeMap<String, String>,
+    tuning: crate::download::DownloadTuning,
 ) -> RegistryAuthGuard {
     let prev = REGISTRY_AUTH.with(|c| {
         let mut r = c.borrow_mut();
@@ -168,6 +171,7 @@ pub(crate) fn push_auth_context(
             helpers,
             client_env,
             tls_config: Some(std::sync::Arc::new(std::sync::OnceLock::new())),
+            tuning,
         };
         prev
     });
@@ -285,8 +289,20 @@ fn native_http_get_once(
     let mut current = crate::download::Url::parse(start_url).map_err(|e| (false, e))?;
     let mut current_url_str = start_url.to_string();
     let mut visited = vec![current.to_url_string()];
-    let connect_timeout = std::time::Duration::from_millis(connect_timeout_ms);
-    let io_timeout = std::time::Duration::from_secs(max_time);
+    let scale = ctx.tuning.timeout_scaling();
+    let scaled = |d: std::time::Duration| {
+        if scale == 1.0 {
+            d
+        } else {
+            std::time::Duration::try_from_secs_f64(d.as_secs_f64() * scale).unwrap_or(d)
+        }
+    };
+    let cap = ctx.tuning.http_connector_retry_max_timeout;
+    let mut connect_timeout = scaled(std::time::Duration::from_millis(connect_timeout_ms));
+    if !cap.is_zero() {
+        connect_timeout = connect_timeout.min(cap);
+    }
+    let io_timeout = scaled(std::time::Duration::from_secs(max_time));
     for _ in 0..=REGISTRY_MAX_REDIRECTS {
         let helper_hdrs = crate::netrc::resolve_credential_helper_headers(
             &current_url_str,
@@ -391,7 +407,12 @@ fn fetch_http_with_retries(
                         .map(|d| d.subsec_nanos())
                         .unwrap_or(0);
                     let jitter = 0.75 + (nanos % 1000) as f64 / 2000.0;
-                    std::thread::sleep(std::time::Duration::from_millis((jitter * raw) as u64));
+                    let mut wait = std::time::Duration::from_millis((jitter * raw) as u64);
+                    let cap = ctx.tuning.http_connector_retry_max_timeout;
+                    if !cap.is_zero() {
+                        wait = wait.min(cap);
+                    }
+                    std::thread::sleep(wait);
                 }
             }
         }
@@ -1172,19 +1193,19 @@ mod tests {
 
     #[test]
     fn registry_tls_cache_is_scoped_to_resolution() {
-        let outer = push_auth_context(Vec::new(), BTreeMap::new());
+        let outer = push_auth_context(Vec::new(), BTreeMap::new(), Default::default());
         let first = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
         let same = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
         assert!(std::sync::Arc::ptr_eq(&first, &same));
         {
-            let _nested = push_auth_context(Vec::new(), BTreeMap::new());
+            let _nested = push_auth_context(Vec::new(), BTreeMap::new(), Default::default());
             let nested = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
             assert!(!std::sync::Arc::ptr_eq(&first, &nested));
         }
         let restored = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
         assert!(std::sync::Arc::ptr_eq(&first, &restored));
         drop(outer);
-        let next = push_auth_context(Vec::new(), BTreeMap::new());
+        let next = push_auth_context(Vec::new(), BTreeMap::new(), Default::default());
         let fresh = REGISTRY_AUTH.with(|ctx| ctx.borrow().tls_config.clone().unwrap());
         assert!(!std::sync::Arc::ptr_eq(&first, &fresh));
         drop(next);

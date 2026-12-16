@@ -1060,6 +1060,7 @@ impl Session {
         ro.vendor_dir = cfg.vendor_dir.clone();
         ro.downloader_rewriter = cfg.downloader_rewriter.clone();
         ro.credential_helpers = cfg.credential_helpers.clone();
+        ro.download_tuning = cfg.download_tuning.clone();
         ro.client_env = cfg.client_env.clone();
         match mode {
             LockfileMode::Off => {}

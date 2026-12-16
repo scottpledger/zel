@@ -1493,11 +1493,12 @@ impl Downloader {
 
     fn connect_timeout_for(&self, attempt: u32) -> Duration {
         let secs = (1u64 << attempt.min(4)).min(10);
-        let mut t = Duration::from_secs(secs).min(self.timeout);
+        // Scale first so the retry cap stays a hard upper bound.
+        let mut t = self.scaled(Duration::from_secs(secs).min(self.timeout));
         if !self.retry_max_timeout.is_zero() {
             t = t.min(self.retry_max_timeout);
         }
-        self.scaled(t)
+        t
     }
 
     /// Applies `--http_timeout_scaling` (non-positive or non-finite factors count as 1.0).
@@ -1735,10 +1736,13 @@ impl Downloader {
             partial.headers.clone(),
         );
         let mut last_err = err;
-        let mut done = false;
+        let mut finished_cleanly = false;
+        let complete = |body: &[u8], clean: bool| match expected_len {
+            Some(n) => body.len() as u64 >= n,
+            None => clean,
+        };
         for resume_attempt in 0..self.retries {
-            if expected_len.is_some_and(|n| body.len() as u64 >= n) {
-                done = true;
+            if complete(&body, finished_cleanly) {
                 break;
             }
             std::thread::sleep(self.retry_wait);
@@ -1753,7 +1757,7 @@ impl Downloader {
             if let Some(e) = &etag {
                 h.push(("If-Range".to_string(), e.clone()));
             }
-            let continuation = |r: &SingleHopResponse| -> bool {
+            let continuation = |r: &SingleHopResponse, len: usize| -> bool {
                 r.code == 206
                     && header(&r.headers, "content-range")
                         .and_then(|v| {
@@ -1762,20 +1766,28 @@ impl Downloader {
                                 .and_then(|r| r.split(['-', '/']).next().map(str::to_string))
                         })
                         .and_then(|start| start.trim().parse::<usize>().ok())
-                        == Some(body.len())
+                        == Some(len)
             };
             match self.single_hop(url, &h, attempt.saturating_add(resume_attempt + 1)) {
-                Ok(r) if continuation(&r) => {
+                Ok(r) if continuation(&r, body.len()) => {
                     body.extend_from_slice(&r.body);
-                    done = true;
-                    break;
+                    finished_cleanly = true;
                 }
                 // The server ignored the range (or the entity changed): take the fresh full body.
                 Ok(r) if r.code == 200 => return Ok(r),
+                // Retryable statuses are retried like transport failures (`HttpConnector`).
+                Ok(r)
+                    if r.code == 403
+                        || r.code == 408
+                        || r.code == 429
+                        || ((500..600).contains(&r.code) && r.code != 501 && r.code != 505) =>
+                {
+                    last_err = fe(format!("GET returned {}", r.code), true);
+                }
                 Ok(_) => return Err(last_err),
                 Err(e) => {
                     if let Some(p) = e.partial.as_deref() {
-                        if continuation(p) {
+                        if continuation(p, body.len()) {
                             body.extend_from_slice(&p.body);
                         }
                     }
@@ -1793,7 +1805,7 @@ impl Downloader {
                 true,
             ));
         }
-        if !done {
+        if !complete(&body, finished_cleanly) {
             return Err(fe(last_err.msg, true));
         }
         Ok(SingleHopResponse {
@@ -3243,6 +3255,43 @@ mod tests {
     }
 
     #[test]
+    fn http_resume_continues_across_partial_ranges_and_retryable_status() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-multi");
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(4, move |_, request| {
+            let i = n.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let range = request
+                .lines()
+                .find_map(|l| l.strip_prefix("Range: bytes="));
+            match (i, range) {
+                (0, None) => b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\n\r\nab"
+                    .to_vec(),
+                // A retryable status must not abort recovery.
+                (1, Some("2-")) => {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n".to_vec()
+                }
+                // Breaks off again after two of its four bytes.
+                (2, Some("2-")) => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 2-5/6\r\nContent-Length: 4\r\n\r\ncd"
+                    .to_vec(),
+                (3, Some("4-")) => b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 4-5/6\r\nContent-Length: 2\r\n\r\nef"
+                    .to_vec(),
+                _ => b"HTTP/1.1 500 Unexpected\r\nContent-Length: 0\r\n\r\n".to_vec(),
+            }
+        });
+        let mut dl = quick();
+        dl.retries = 5;
+        let r = dl.download(&req(
+            vec![format!("http://127.0.0.1:{port}/f")],
+            d.join("out"),
+        ));
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
+    }
+
+    #[test]
     fn http_does_not_resume_without_accept_ranges() {
         if !net_ok() {
             return;
@@ -3274,6 +3323,8 @@ mod tests {
         assert_eq!(dl.scaled(Duration::from_secs(4)), Duration::from_secs(4));
         dl.timeout_scaling = 1.0;
         dl.retry_max_timeout = Duration::from_secs(3);
+        assert_eq!(dl.connect_timeout_for(3), Duration::from_secs(3));
+        dl.timeout_scaling = 2.0;
         assert_eq!(dl.connect_timeout_for(3), Duration::from_secs(3));
         assert_eq!(
             dl.next_retry_wait(Duration::from_secs(2)),
