@@ -304,22 +304,25 @@ fn native_http_get_once(
     }
     let io_timeout = scaled(std::time::Duration::from_secs(max_time));
     for _ in 0..=REGISTRY_MAX_REDIRECTS {
-        let helper_hdrs = crate::netrc::resolve_credential_helper_headers(
-            &current_url_str,
-            &ctx.helpers,
-            &ctx.client_env,
-        )
-        .map_err(|e| (false, e))?;
-        let auth_hdrs = if let Some(hdrs) = helper_hdrs {
-            hdrs
-        } else if let Some(ui_hdr) = current.basic_auth_header_for_userinfo() {
-            vec![ui_hdr]
-        } else {
-            crate::netrc::resolve_netrc_headers(&current_url_str, &ctx.client_env)
-        };
-        let hop = |hdrs: &[(String, String)]| {
+        let auth_for =
+            |u: &crate::download::Url, u_str: &str| -> Result<Vec<(String, String)>, String> {
+                let helper_hdrs = crate::netrc::resolve_credential_helper_headers(
+                    u_str,
+                    &ctx.helpers,
+                    &ctx.client_env,
+                )?;
+                Ok(if let Some(hdrs) = helper_hdrs {
+                    hdrs
+                } else if let Some(ui_hdr) = u.basic_auth_header_for_userinfo() {
+                    vec![ui_hdr]
+                } else {
+                    crate::netrc::resolve_netrc_headers(u_str, &ctx.client_env)
+                })
+            };
+        let auth_hdrs = auth_for(&current, &current_url_str).map_err(|e| (false, e))?;
+        let hop_to = |u: &crate::download::Url, hdrs: &[(String, String)]| {
             crate::download::native_http_get_single_hop(
-                &current,
+                u,
                 hdrs,
                 &ctx.client_env,
                 connect_timeout,
@@ -328,6 +331,7 @@ fn native_http_get_once(
                 ctx.tls_config.as_deref(),
             )
         };
+        let hop = |hdrs: &[(String, String)]| hop_to(&current, hdrs);
         let resp = match hop(&auth_hdrs) {
             Ok(r) => r,
             // A body that broke off mid-transfer is continued with a `Range` request when the
@@ -340,9 +344,42 @@ fn native_http_get_once(
                 };
                 crate::download::reset_resume_failures();
                 crate::download::resume_partial(&cfg, 0, None, e, &mut |extra, _| {
-                    let mut hdrs = auth_hdrs.clone();
-                    hdrs.extend(extra.iter().cloned());
-                    hop(&hdrs)
+                    // Continuations follow redirects too, re-resolving credentials per hop and
+                    // keeping the Range/If-Range headers.
+                    let mut u = current.clone();
+                    let mut u_str = current_url_str.clone();
+                    let mut seen = vec![u.to_url_string()];
+                    for _ in 0..=REGISTRY_MAX_REDIRECTS {
+                        let mut hdrs =
+                            auth_for(&u, &u_str).map_err(|m| crate::download::fe(m, false))?;
+                        hdrs.extend(extra.iter().cloned());
+                        let r = hop_to(&u, &hdrs)?;
+                        if !matches!(r.code, 301 | 302 | 303 | 307) {
+                            return Ok(r);
+                        }
+                        let loc = r
+                            .headers
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == "location")
+                            .map(|(_, v)| v.clone())
+                            .filter(|v| !v.is_empty())
+                            .ok_or_else(|| {
+                                crate::download::fe("Redirect without Location header", false)
+                            })?;
+                        let next = u.join(&loc).map_err(|m| crate::download::fe(m, false))?;
+                        if !matches!(next.scheme.as_str(), "http" | "https") {
+                            return Err(crate::download::fe(format!("Bad Location: {loc}"), false));
+                        }
+                        let next_str = next.to_url_string();
+                        if seen.contains(&next_str) {
+                            return Err(crate::download::fe("Redirect loop detected", false));
+                        }
+                        seen.push(next_str.clone());
+                        u_str = next_str;
+                        u = next;
+                    }
+                    Err(crate::download::fe("Redirect loop detected", false))
                 })
                 .map_err(|e| (e.retryable, e.msg))?
             }

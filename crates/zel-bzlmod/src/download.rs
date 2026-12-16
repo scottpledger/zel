@@ -1217,6 +1217,14 @@ pub(crate) fn reset_resume_failures() {
     RESUME_FAILURES.with(|c| c.set(0));
 }
 
+fn resume_failures() -> u32 {
+    RESUME_FAILURES.with(|c| c.get())
+}
+
+fn set_resume_failures(n: u32) {
+    RESUME_FAILURES.with(|c| c.set(n));
+}
+
 thread_local! {
     /// Failed `Range` continuations of the URL currently being fetched.
     static RESUME_FAILURES: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
@@ -1441,7 +1449,7 @@ pub(crate) struct FetchError {
     pub(crate) partial: Option<Box<SingleHopResponse>>,
 }
 
-fn fe(msg: impl Into<String>, retryable: bool) -> FetchError {
+pub(crate) fn fe(msg: impl Into<String>, retryable: bool) -> FetchError {
     FetchError {
         msg: msg.into(),
         retryable,
@@ -1617,13 +1625,17 @@ impl Downloader {
         } else {
             self.retry_wait.min(self.retry_max_timeout)
         };
+        let mut url_resume_failures: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
         loop {
             let mut last_err = String::new();
             let mut any_retryable = false;
             for url in &urls {
-                // Each URL gets its own resume budget.
-                reset_resume_failures();
-                match self.fetch_one(url, req, attempt) {
+                // Each URL has its own resume budget, which outer retries keep drawing down.
+                set_resume_failures(url_resume_failures.get(url).copied().unwrap_or(0));
+                let fetched = self.fetch_one(url, req, attempt);
+                url_resume_failures.insert(url.clone(), resume_failures());
+                match fetched {
                     Ok(data) => {
                         if let Some(c) = &checksum {
                             if let Err(e) = c.verify(&data) {

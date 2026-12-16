@@ -349,6 +349,17 @@ pub(crate) fn format_option_path_fragment(p: &Path, windows_mode: bool) -> Strin
 }
 
 impl BzlmodConfig {
+    /// Idle repo contents cache GC settings of this configuration (`None`: no shared cache).
+    pub fn idle_gc_config(&self) -> Option<crate::repo_contents_cache::IdleGcConfig> {
+        self.repo_contents_cache.clone().map(|cache_path| {
+            crate::repo_contents_cache::IdleGcConfig {
+                cache_path,
+                max_age: self.download_tuning.repo_contents_cache_gc_max_age,
+                idle_delay: self.download_tuning.repo_contents_cache_gc_idle_delay,
+            }
+        })
+    }
+
     pub fn from_parsed(
         parsed: &ParsedCommandOptions,
         workspace: &Path,

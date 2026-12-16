@@ -57,8 +57,34 @@ fn idle_gc_registry() -> &'static IdleGcRegistry {
     R.get_or_init(Default::default)
 }
 
-/// Records (or, with `None`, clears) the idle GC settings of `output_base`.
+/// Shared `gc_lock` leases held by the running command of each output base. While a command
+/// runs, its `external/*` repositories stay symlinked into the shared cache, so no other
+/// daemon's idle GC may evict them (their exclusive, non-blocking lock attempt then skips).
+fn gc_leases() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, GcLock>> {
+    static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, GcLock>>> =
+        std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+/// Releases the cache lease of `output_base` (end of its command).
+pub fn release_gc_lease(output_base: &Path) {
+    if let Ok(mut m) = gc_leases().lock() {
+        m.remove(output_base);
+    }
+}
+
+/// Records (or, with `None`, clears) the idle GC settings of `output_base`. Recording also takes
+/// a shared lease on the cache until [`release_gc_lease`] (or the next call) so concurrent idle
+/// GCs of other output bases cannot evict repositories this command is using.
 pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
+    release_gc_lease(output_base);
+    if let Some(c) = &cfg {
+        if let Ok(Some(lease)) = GcLock::acquire(&c.cache_path, false, true) {
+            if let Ok(mut m) = gc_leases().lock() {
+                m.insert(output_base.to_path_buf(), lease);
+            }
+        }
+    }
     if let Ok(mut map) = idle_gc_registry().lock() {
         match cfg {
             Some(c) => {
@@ -616,6 +642,49 @@ mod tests {
         assert_eq!(idle_gc_config(&ob), Some(cfg));
         register_idle_gc(&ob, None);
         assert_eq!(idle_gc_config(&ob), None);
+    }
+
+    #[test]
+    fn command_lease_blocks_other_output_bases_gc_until_released() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-lease-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(100_000))
+            .unwrap();
+        let ob = PathBuf::from("/tmp/zel-lease-test-ob");
+        register_idle_gc(
+            &ob,
+            Some(IdleGcConfig {
+                cache_path: base.clone(),
+                max_age: Duration::from_secs(1),
+                idle_delay: Duration::from_secs(1),
+            }),
+        );
+        let cache = RepoContentsCache::new(&base);
+        assert_eq!(
+            cache
+                .run_gc_cancellable(Duration::from_secs(1), None)
+                .unwrap(),
+            GcOutcome::Skipped
+        );
+        assert!(entry.join("repo").exists());
+        release_gc_lease(&ob);
+        assert_eq!(
+            cache
+                .run_gc_cancellable(Duration::from_secs(1), None)
+                .unwrap(),
+            GcOutcome::Completed
+        );
+        assert!(!entry.join("repo").exists());
+        register_idle_gc(&ob, None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

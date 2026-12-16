@@ -584,6 +584,16 @@ impl BlazeRuntime {
             std::path::Path::new(self.dirs.output_base.path_string()),
             None,
         );
+        // The shared cache lease taken by this command's registration ends with the command.
+        struct GcLeaseGuard(std::path::PathBuf);
+        impl Drop for GcLeaseGuard {
+            fn drop(&mut self) {
+                zel_bzlmod::repo_contents_cache::release_gc_lease(&self.0);
+            }
+        }
+        let _gc_lease_guard = GcLeaseGuard(std::path::PathBuf::from(
+            self.dirs.output_base.path_string(),
+        ));
         let args: Vec<String> = req
             .arg
             .iter()
