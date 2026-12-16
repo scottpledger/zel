@@ -4286,3 +4286,5 @@ Still broken / suspicious after Phase 1:
 - **[DIFFERENT]** `zel build //:nonexistent` still prints "Build completed successfully" and exits 0 (loading phase not yet fixed).
 - **[DIFFERENT]** Unknown-flag error lacks the "did you mean" suggestion that the agent claimed.
 - Agent reports overstated: Starlark claimed 26 tests (actual 19); lib.rs shrank rather than grew.
+
+- Profiler resource estimation (`--experimental_collect_resource_estimation`) reports what `ResourceManager` has reserved, which in Zel includes spawns later dispatched to remote execution or served from a cache; Bazel only reserves for local runners.

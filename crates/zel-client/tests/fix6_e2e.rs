@@ -326,3 +326,54 @@ fn generated_license_matches_merge_licenses_recipe() {
         .unwrap();
     assert!(o.status.success(), "{}{}", s(&o.stdout), s(&o.stderr));
 }
+
+#[cfg(unix)]
+#[test]
+fn noannounce_rc_after_announce_rc_wins() {
+    let w = Ws::new("noann", "rc_announce");
+    let o = w.run(
+        &[],
+        &["build", "--announce_rc", "--noannounce_rc", "//:g"],
+        &[],
+    );
+    let err = s(&o.stderr);
+    assert!(!err.contains("Reading 'startup' options"), "{err}");
+    assert!(!err.contains("Options provided by the client"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn local_test_jobs_above_jobs_warns() {
+    let w = Ws::new("ltj", "rc_announce");
+    let o = w.run(
+        &[],
+        &["build", "--jobs=1", "--local_test_jobs=4", "//:g"],
+        &[],
+    );
+    let err = s(&o.stderr);
+    assert!(
+        err.contains(
+            "WARNING: High value for --local_test_jobs: 4. This exceeds the value for --jobs: 1. Only up to 1 local tests will run concurrently."
+        ),
+        "{err}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unwritable_explain_path_is_an_error() {
+    let w = Ws::new("expl", "rc_announce");
+    // A path below a regular file can never be created.
+    let bad = w.ws.join(".bazelrc").join("explain.log");
+    let o = w.run(
+        &[],
+        &["build", &format!("--explain={}", bad.display()), "//:g"],
+        &[],
+    );
+    let err = s(&o.stderr);
+    assert!(
+        err.contains("ERROR: Cannot write explanation file"),
+        "{err}"
+    );
+    assert_ne!(o.status.code(), Some(0), "{err}");
+}

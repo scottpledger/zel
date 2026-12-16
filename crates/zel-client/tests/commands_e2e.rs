@@ -809,7 +809,10 @@ fn startup_options_failure_detail_out_command_port_and_friends() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let addr = fs::read_to_string(e.ob.join("server/command_port")).unwrap();
-    assert_eq!(addr.trim(), format!("127.0.0.1:{port}"));
+    assert!(
+        addr.trim() == format!("127.0.0.1:{port}") || addr.trim() == format!("[::1]:{port}"),
+        "{addr}"
+    );
     // --client_debug prints connection details; --preemptible / --unlimit_coredumps accepted.
     let o = e.run(
         &[

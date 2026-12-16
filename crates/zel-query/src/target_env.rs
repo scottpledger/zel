@@ -1317,9 +1317,15 @@ pub fn is_test_suite(rule: &RuleInstance) -> bool {
 
 /// `TargetUtils.isExecutableNonTestRule`.
 pub fn is_executable_non_test(rule: &RuleInstance) -> bool {
-    let exec = match &rule.extra.rule_class {
-        Some(rc) => rc.is_executable,
-        None => rule.executable,
+    // Native `genrule(executable = True)` is executable only with exactly one output
+    // (`GenRuleBase`); the class itself is not marked executable.
+    let exec = if rule.rule_class == "genrule" {
+        rule.executable && rule.outs.len() == 1
+    } else {
+        match &rule.extra.rule_class {
+            Some(rc) => rc.is_executable,
+            None => rule.executable,
+        }
     };
     exec && !is_test_rule(rule)
 }
@@ -2681,6 +2687,47 @@ impl QueryEnv for TargetEnv<'_> {
         }
     }
 
+    fn same_pkg_direct_deps(&mut self, n: &Node) -> Option<Vec<Node>> {
+        let info = self.info_of(n)?;
+        let mut out = Vec::new();
+        let mut push = |l: Label| {
+            if l.package_identifier() == n.label.package_identifier() {
+                out.push(node(&l));
+            }
+        };
+        match &info.target {
+            Target::Rule(r) => {
+                for (l, _) in rule_deps_ext(
+                    r,
+                    self.opts.implicit_deps,
+                    self.opts.tool_deps,
+                    self.opts.nodep_deps,
+                ) {
+                    push(l);
+                }
+            }
+            Target::OutputFile {
+                generating_rule, ..
+            } => push(generating_rule.clone()),
+            Target::InputFile { .. } => {
+                if self.opts.nodep_deps {
+                    for l in visibility_group_labels(&self.visibility_labels(&info)) {
+                        push(l);
+                    }
+                }
+            }
+            Target::PackageGroup { label, .. } => {
+                if let Some(incl) = info.pkg.group_includes.get(label.name()) {
+                    for l in incl {
+                        push(l.clone());
+                    }
+                }
+            }
+            Target::EnvironmentGroup { .. } => {}
+        }
+        Some(out)
+    }
+
     fn package_name(&mut self, n: &Node) -> String {
         n.label.package_name().to_string()
     }
@@ -3005,8 +3052,16 @@ impl QueryEnv for TargetEnv<'_> {
     ) -> Result<Vec<Node>, QueryError> {
         // Resolve each word to a file path / label by walking ancestor packages for path inputs.
         let mut files: Vec<Label> = Vec::new();
+        // `WORKSPACE`/`WORKSPACE.bazel` seed the main repository mapping, which every
+        // main-repo package depends on.
+        let mut workspace_seed = false;
         for raw_w in words {
-            let norm = raw_w.replace('\\', "/");
+            // Backslash is a path separator only on Windows.
+            let norm = if cfg!(windows) {
+                raw_w.replace('\\', "/")
+            } else {
+                raw_w.clone()
+            };
             if norm.starts_with("//") || norm.starts_with('@') || norm.contains(':') {
                 if let Ok(zel_cmdline::TargetPattern::SingleTarget(l)) =
                     zel_cmdline::TargetPattern::parse(&norm, &PathFragment::empty())
@@ -3015,9 +3070,13 @@ impl QueryEnv for TargetEnv<'_> {
                     continue;
                 }
             }
-            let frag = PathFragment::create(&norm);
+            let frag = PathFragment::create_for_os(&norm, zel_vfs::OsPathPolicy::host());
             let full_str = frag.path_string();
             if full_str.is_empty() {
+                continue;
+            }
+            if full_str == "WORKSPACE" || full_str == "WORKSPACE.bazel" {
+                workspace_seed = true;
                 continue;
             }
             let mut candidate_pkg = frag.parent_directory();
@@ -3051,7 +3110,7 @@ impl QueryEnv for TargetEnv<'_> {
                 }
             }
         }
-        if files.is_empty() {
+        if files.is_empty() && !workspace_seed {
             return Ok(Vec::new());
         }
         // Universe: every package below the universe patterns (including packages with zero targets).
@@ -3080,10 +3139,19 @@ impl QueryEnv for TargetEnv<'_> {
         } else {
             let pats = self.universe_patterns(&["//...".to_string()]);
             let roots = self.universe_roots(expr, &pats, diag)?;
-            for r in &roots {
-                if let Some(i) = self.info_of(r) {
+            // The universe is the transitive closure of its roots.
+            let mut visited: HashSet<Node> = roots.iter().cloned().collect();
+            let mut queue: Vec<Node> = roots;
+            while let Some(r) = queue.pop() {
+                if let Some(i) = self.info_of(&r) {
                     if seen.insert(i.pkg.id.clone()) {
                         pkgs.push(i.pkg.clone());
+                    }
+                }
+                // SkyQuery's universe is the unfiltered closure.
+                for d in self.unfiltered_direct_deps(&r).unwrap_or_default() {
+                    if visited.insert(d.clone()) {
+                        queue.push(d);
                     }
                 }
             }
@@ -3092,7 +3160,10 @@ impl QueryEnv for TargetEnv<'_> {
         for p in pkgs {
             let bf = Self::build_file_label(&p);
             let loads = self.transitive_bzl_loads(&p);
-            if files.contains(&bf) || files.iter().any(|f| loads.contains(f)) {
+            if (workspace_seed && p.id.repository().is_main())
+                || files.contains(&bf)
+                || files.iter().any(|f| loads.contains(f))
+            {
                 self.buildfiles_targets.borrow_mut().insert(bf.clone());
                 out.push(node(&bf));
             }

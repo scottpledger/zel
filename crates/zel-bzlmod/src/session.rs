@@ -418,7 +418,23 @@ impl BzlmodConfig {
         let strict_repo_env = parsed
             .get_bool("experimental_strict_repo_env")
             .unwrap_or(false);
-        let repo_env_vars = zel_util::action_env::parse_env_vars(raw(parsed, "repo_env"));
+        // `--noincompatible_repo_env_ignores_action_env`: `--action_env` entries are applied first and
+        // `--repo_env` on top of them.
+        let ignores_action_env = parsed
+            .get_bool("incompatible_repo_env_ignores_action_env")
+            .unwrap_or(true);
+        let mut repo_env_raw: Vec<String> = Vec::new();
+        if !ignores_action_env {
+            // Only `NAME=VALUE` pairs are copied; the inherit (`NAME`) and unset (`=NAME`) forms
+            // of `--action_env` do not affect the repository environment.
+            repo_env_raw.extend(
+                raw(parsed, "action_env")
+                    .into_iter()
+                    .filter(|e| e.split_once('=').is_some_and(|(k, _)| !k.is_empty())),
+            );
+        }
+        repo_env_raw.extend(raw(parsed, "repo_env"));
+        let repo_env_vars = zel_util::action_env::parse_env_vars(repo_env_raw);
         let (env, _nonstrict) = zel_util::action_env::repository_environments(
             &client_env,
             &repo_env_vars,
@@ -2117,6 +2133,25 @@ mod repo_env_tests {
         );
         let keys: Vec<&str> = e.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["PATH", "SECRET", "X"]);
+    }
+
+    #[test]
+    fn noincompatible_repo_env_ignores_action_env_feeds_action_env_into_repo_env() {
+        let e = env_of(
+            &[("HOME", "/h"), ("PATH", "/p"), ("INHERITED", "i")],
+            &[
+                "--noincompatible_repo_env_ignores_action_env",
+                "--action_env=FROM_ACTION=1",
+                "--action_env=OVERRIDDEN=a",
+                "--action_env=INHERITED",
+                "--action_env==HOME",
+                "--repo_env=OVERRIDDEN=b",
+            ],
+        );
+        // `=NAME` (unset) in `--action_env` is not copied into the repo env.
+        assert_eq!(e.get("HOME").map(String::as_str), Some("/h"));
+        assert_eq!(e.get("FROM_ACTION").map(String::as_str), Some("1"));
+        assert_eq!(e.get("OVERRIDDEN").map(String::as_str), Some("b"));
     }
 
     #[test]

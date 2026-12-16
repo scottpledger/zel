@@ -55,6 +55,15 @@ pub struct StartupOptions {
     pub deferred_error: Option<OptionsParsingError>,
 }
 
+/// `StartupOptions::StartupOptions`: tests (`TEST_TMPDIR` set) default to a 15 second idle timeout.
+pub fn default_max_idle_secs() -> u64 {
+    if std::env::var_os("TEST_TMPDIR").is_some_and(|v| !v.is_empty()) {
+        15
+    } else {
+        3 * 3600
+    }
+}
+
 impl Default for StartupOptions {
     fn default() -> Self {
         Self {
@@ -67,7 +76,7 @@ impl Default for StartupOptions {
             batch: false,
             block_for_lock: true,
             quiet: false,
-            max_idle_secs: 3 * 3600,
+            max_idle_secs: default_max_idle_secs(),
             bazelrc_files: Vec::new(),
             ignore_all_rc_files: false,
             system_rc: true,
