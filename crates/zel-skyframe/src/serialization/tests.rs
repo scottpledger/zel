@@ -375,3 +375,16 @@ fn content_dependencies_follow_symlinks() {
     std::fs::write(dir.join("real.scl"), "two").unwrap();
     assert_ne!(before, provider.current_fingerprint(&dep).unwrap());
 }
+
+#[test]
+fn external_root_wins_when_output_base_is_inside_the_workspace() {
+    let relocator = PathRelocator {
+        workspace_root: PathFragment::create("/home/a/ws"),
+        external_root: Some(PathFragment::create("/home/a/ws/out/external")),
+    };
+    let (root, relative) = relocator.relocate(&PathFragment::create("/home/a/ws/out/external/r/x"));
+    assert_eq!(root, DependencyRoot::External);
+    assert_eq!(relative, "r/x");
+    let (root, _) = relocator.relocate(&PathFragment::create("/home/a/ws/pkg/BUILD"));
+    assert_eq!(root, DependencyRoot::Workspace);
+}

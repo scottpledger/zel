@@ -353,7 +353,7 @@ impl crate::BlazeRuntime {
             "experimental_analysis_cache_server_checksum_override",
         )
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| format!("zel-{}", env!("CARGO_PKG_VERSION")));
+        .unwrap_or_else(binary_identity);
         let version = FrontierNodeVersion::new(
             top_level.checksum(),
             zel_util::sha256::digest(install_md5.as_bytes()).to_vec(),
@@ -379,3 +379,18 @@ impl crate::BlazeRuntime {
 
 #[allow(dead_code)]
 fn _assert_path_fragment_is_used(_: PathFragment) {}
+
+/// Checksum of the running binary, the analogue of Bazel's install-base md5: entries written by
+/// one build of zel are never served to a different build, whose analysis code may differ.
+/// Falls back to the crate version when the executable cannot be read.
+fn binary_identity() -> String {
+    static IDENTITY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    IDENTITY
+        .get_or_init(|| {
+            std::env::current_exe()
+                .and_then(std::fs::read)
+                .map(|bytes| zel_skyframe::serialization::Fingerprint::of(&bytes).to_hex())
+                .unwrap_or_else(|_| format!("zel-{}", env!("CARGO_PKG_VERSION")))
+        })
+        .clone()
+}

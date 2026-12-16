@@ -47,6 +47,10 @@ pub struct AnalysisNodeExport {
     /// Packages whose contents the node's analysis depends on (transitive dependency packages and
     /// the toolchain/platform resolution environment).
     pub packages: Vec<PackageIdentifier>,
+    /// The subset of `packages` the analysis necessarily loaded: the node's own package and its
+    /// transitive dependency packages. Upload refuses a node when one has no recorded load (for
+    /// example because its dependencies were restored from the cache in this process).
+    pub required_packages: Vec<PackageIdentifier>,
     /// Files (present or absent) read while scoping configuration, e.g. `PROJECT.scl` lookups.
     /// Recorded per resolver, so every node conservatively depends on all of them.
     pub project_inputs: Vec<(zel_vfs::PathFragment, super::ProjectInput)>,
@@ -105,6 +109,7 @@ impl TargetResolver {
                 .map(|dep| (dep.clone(), deps.get(dep).cloned().unwrap_or_default()))
                 .collect::<Vec<_>>()
         };
+        let required_packages = self.required_packages(&target);
         let mut packages = self.dependency_packages(&target);
         for (dep, _) in &link_deps {
             if let Ok(label) = Label::parse_canonical(&dep.0) {
@@ -123,8 +128,29 @@ impl TargetResolver {
             },
             link_deps,
             packages,
+            required_packages,
             project_inputs: self.project_input_states(),
         })
+    }
+
+    /// The node's own package and its transitive dependency packages.
+    pub fn required_packages(&self, ct: &ConfiguredTarget) -> Vec<PackageIdentifier> {
+        let mut packages = std::collections::BTreeSet::new();
+        for meta in self
+            .transitive_packages(&ct.label, &ct.configuration)
+            .to_vec()
+        {
+            if let Some((repo, pkg)) = meta.package.split_once("//") {
+                if let Ok(id) = PackageIdentifier::create(
+                    zel_cmdline::RepositoryName::create_unvalidated(repo),
+                    zel_vfs::PathFragment::create(pkg),
+                ) {
+                    packages.insert(id);
+                }
+            }
+        }
+        packages.insert(ct.label.package_identifier().clone());
+        packages.into_iter().collect()
     }
 
     /// Packages whose files the node's analysis consulted: its transitive dependency packages

@@ -37,13 +37,14 @@ pub struct PathRelocator {
 
 impl PathRelocator {
     pub fn relocate(&self, absolute: &PathFragment) -> (DependencyRoot, String) {
-        if let Ok(rel) = absolute.relative_to(&self.workspace_root) {
-            return (DependencyRoot::Workspace, rel.path_string().to_string());
-        }
+        // The external root is the more specific one when the output base lives in the workspace.
         if let Some(external) = &self.external_root {
             if let Ok(rel) = absolute.relative_to(external) {
                 return (DependencyRoot::External, rel.path_string().to_string());
             }
+        }
+        if let Ok(rel) = absolute.relative_to(&self.workspace_root) {
+            return (DependencyRoot::Workspace, rel.path_string().to_string());
         }
         (DependencyRoot::Absolute, absolute.path_string().to_string())
     }
@@ -211,16 +212,28 @@ pub fn collect_package_dependencies(
     packages: &[PackageIdentifier],
     relocator: &PathRelocator,
 ) -> Option<Vec<FileDependency>> {
-    collect_package_dependencies_diagnosed(graph, packages, relocator).ok()
+    collect_package_dependencies_diagnosed(graph, packages, packages, relocator).ok()
 }
 
 /// Like [`collect_package_dependencies`], naming what is missing from `graph` on failure.
+///
+/// `required` packages must have a load node (they are what the analysis read); other `packages`
+/// are the resolution environment and are validated only when they were actually loaded.
 pub fn collect_package_dependencies_diagnosed(
     graph: &HashMap<SkyKey, GraphSnapshotEntry>,
     packages: &[PackageIdentifier],
+    required: &[PackageIdentifier],
     relocator: &PathRelocator,
 ) -> std::result::Result<Vec<FileDependency>, String> {
     let mut pending: Vec<SkyKey> = Vec::new();
+    for package in required {
+        if !graph.contains_key(&SkyKey::PackageLoad(package.clone())) {
+            return Err(format!(
+                "package {} has no clean PackageLoad node (restored from the cache or failed)",
+                package.package_fragment()
+            ));
+        }
+    }
     for package in packages {
         let key = SkyKey::PackageLoad(package.clone());
         // A registered toolchain or platform package that was never loaded did not take part in

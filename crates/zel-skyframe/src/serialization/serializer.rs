@@ -96,6 +96,7 @@ impl FrontierSerializer {
             let mut file_deps = match collect_package_dependencies_diagnosed(
                 graph,
                 &export.packages,
+                &export.required_packages,
                 &self.relocator,
             ) {
                 Ok(deps) => deps,
