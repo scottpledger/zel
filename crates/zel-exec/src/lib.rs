@@ -2049,12 +2049,17 @@ fn scan_compile_inputs(
     // the toolchain's `grep-includes` (`zel-grep-includes`) instead of the in-process parser.
     let run_tool = |command: &[String]| -> std::io::Result<()> {
         // Resolve the tool against the exec root (not the server's directory) and run it with a
-        // cleared environment.
+        // minimal environment.
         let tool = execroot.get_relative_str(&command[0]);
         let status = std::process::Command::new(tool.path_string())
             .args(&command[1..])
             .current_dir(execroot.path_string())
             .env_clear()
+            .envs(
+                ["PATH", "SystemRoot", "PATHEXT", "TMPDIR", "TEMP", "TMP"]
+                    .into_iter()
+                    .filter_map(|name| std::env::var(name).ok().map(|value| (name, value))),
+            )
             .status()?;
         if status.success() {
             Ok(())
@@ -2076,6 +2081,7 @@ fn scan_compile_inputs(
     // The extraction tool must be a declared tool of the action.
     let grep_declared = tools
         .iter()
+        .chain(inputs.iter())
         .any(|tool| tool.exec_path.path_string() == grep.grep_includes);
     let threshold_extractor = include_scanning::ThresholdIncludeExtractor {
         threshold: threshold.unwrap_or(0),
