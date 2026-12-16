@@ -47,7 +47,17 @@ fn host_is_immutable(kind: &str, id: &str) -> bool {
         }
         return false;
     }
-    true
+    // Bazel's Args, repository_ctx, module_ctx, ModuleExtension, TagClass and
+    // FeatureConfiguration are mutable/identity objects: not hashable.
+    !matches!(
+        kind,
+        "args"
+            | "repository_ctx"
+            | "module_ctx"
+            | "module_extension"
+            | "tag_class"
+            | "feature_configuration"
+    )
 }
 
 fn err(ctx: &EvalContext, m: impl AsRef<str>) -> StarlarkError {
