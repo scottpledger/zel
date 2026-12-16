@@ -972,11 +972,7 @@ pub(crate) fn run_build_actions(
         output_filter,
         compiled_output_filter,
         bust_action_caches: opt_last(parsed, "bust_action_caches"),
-        include_extraction_threshold: opt_last(
-            parsed,
-            "experimental_remote_include_extraction_size_threshold",
-        )
-        .and_then(|value| value.parse().ok()),
+        include_extraction_threshold: Some(include_extraction_threshold(parsed)),
         materialize_param_files: opt_bool(parsed, "materialize_param_files", false),
         expand_param_files: opt_bool(parsed, "expand_param_files", false),
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
@@ -5356,4 +5352,21 @@ mod remote_analysis_cache_mode_tests {
         .unwrap();
         assert!(exec_config(&dump).is_ok());
     }
+}
+
+/// `--experimental_remote_include_extraction_size_threshold` (default 1,000,000; negative values
+/// mean 0, i.e. extract every file with `grep-includes`).
+fn include_extraction_threshold(parsed: &ParsedCommandOptions) -> u64 {
+    let Some(raw) = opt_last(
+        parsed,
+        "experimental_remote_include_extraction_size_threshold",
+    ) else {
+        return 1_000_000;
+    };
+    let raw = raw.trim();
+    let value = match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
+        Some(hex) => i64::from_str_radix(hex, 16).ok(),
+        None => raw.parse::<i64>().ok(),
+    };
+    value.map_or(1_000_000, |value| value.max(0) as u64)
 }

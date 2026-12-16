@@ -755,8 +755,10 @@ impl IncludeExtractor for GrepIncludesExtractor<'_> {
         });
         let _ = fs.delete(&output_abs);
         let bytes = bytes?;
-        // grep-includes output is Latin-1.
-        let text: String = bytes.iter().map(|&b| b as char).collect();
+        // Paths are UTF-8 throughout Zel; reject output that is not, so extraction falls back.
+        let text = String::from_utf8(bytes).map_err(|_| {
+            IncludeScanError(format!("grep-includes output for {path} is not UTF-8"))
+        })?;
         parse_grep_includes_output(&text)
     }
 }
@@ -857,13 +859,17 @@ impl IncludeHints {
                     )));
                 }
             }
+            let find_root = tokens[2].replace('\\', "$");
+            validate_group_references(tokens[1], &find_root).map_err(|error| {
+                IncludeScanError(format!("Invalid hint replacement on: {line}\n  {error}"))
+            })?;
             let pattern = Regex::new(&format!("^(?:{})$", tokens[1])).map_err(|error| {
                 IncludeScanError(format!("Malformed hint regex on: {line}\n  {error:?}"))
             })?;
             rules.push(HintRule {
                 kind,
                 pattern,
-                find_root: tokens[2].replace('\\', "$"),
+                find_root,
                 find_filter: tokens.get(3).map(|filter| filter.to_string()),
             });
         }
@@ -884,10 +890,7 @@ impl IncludeHints {
             HintKind::File => {
                 path.starts_with(HINTS_ALLOWED_PREFIX)
                     && rule.pattern.full_match(path)
-                    && rule
-                        .pattern
-                        .replace_all(path, &rule.find_root)
-                        .starts_with(HINTS_ALLOWED_PREFIX)
+                    && is_under_third_party(&rule.pattern.replace_all(path, &rule.find_root))
             }
         })
     }
@@ -971,7 +974,7 @@ impl IncludeHints {
             {
                 let root =
                     PathFragment::create(&rule.pattern.replace_all(candidate, &rule.find_root));
-                if !root.path_string().starts_with(HINTS_ALLOWED_PREFIX) {
+                if !is_under_third_party(root.path_string()) {
                     continue;
                 }
                 let filter = rule.find_filter.as_deref().unwrap_or("");
@@ -999,6 +1002,56 @@ impl IncludeHints {
             .map(|path| PathFragment::create(path))
             .collect())
     }
+}
+
+/// Component-aware check that `path` is `third_party` or lies beneath it.
+fn is_under_third_party(path: &str) -> bool {
+    path == HINTS_ALLOWED_PREFIX.trim_end_matches('/') || path.starts_with(HINTS_ALLOWED_PREFIX)
+}
+
+/// Number of capturing groups in a Java regex (unescaped `(` outside classes that is not a
+/// non-capturing/lookaround group; named groups count).
+fn capture_group_count(pattern: &str) -> usize {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (mut count, mut in_class, mut i) = (0, false, 0);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                if chars.get(i + 1) != Some(&'?') {
+                    count += 1;
+                } else if chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=') | Some('!'))
+                {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Rejects `$N` references to groups the pattern does not define.
+fn validate_group_references(pattern: &str, replacement: &str) -> Result<(), String> {
+    let groups = capture_group_count(pattern);
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            match chars.peek() {
+                Some(d) if d.is_ascii_digit() => {
+                    if (d.to_digit(10).unwrap() as usize) > groups {
+                        return Err(format!("No group {d}"));
+                    }
+                }
+                _ => return Err("Illegal group reference".to_string()),
+            }
+        }
+    }
+    Ok(())
 }
 
 fn list_files(
@@ -1635,5 +1688,16 @@ mod tests {
         let hints = IncludeHints::parse("file third_party/lib/.* third_party/dir *.h\n").unwrap();
         assert!(hints.covers(&PathFragment::create("third_party/lib/a.h")));
         assert!(!hints.covers(&PathFragment::create("other/a.h")));
+    }
+
+    #[test]
+    fn hint_group_references_and_roots_are_validated() {
+        assert!(IncludeHints::parse("path (third_party/lib) third_party/\\2/impl *.h\n").is_err());
+        assert!(IncludeHints::parse("path (third_party/lib) \\1/impl *.h\n").is_ok());
+        assert!(IncludeHints::parse("path third_party/(?:a|b) third_party *.h\n").is_ok());
+        assert_eq!(capture_group_count("(a)(?:b)(?<n>c)[(]\\(x"), 2);
+        assert!(is_under_third_party("third_party"));
+        assert!(is_under_third_party("third_party/x"));
+        assert!(!is_under_third_party("third_partyx"));
     }
 }
