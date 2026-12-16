@@ -111,11 +111,11 @@ impl AugmentedModule {
 
 /// Compares labels of the form `@@repo//pkg:name` like Java's `Label.compareTo`.
 fn cmp_label(a: &str, b: &str) -> Ordering {
-    fn split(s: &str) -> (&str, Vec<&str>, &str) {
+    fn split(s: &str) -> (&str, &str, &str) {
         let s = s.trim_start_matches('@');
         let (repo, rest) = s.split_once("//").unwrap_or((s, ""));
         let (pkg, name) = rest.split_once(':').unwrap_or((rest, ""));
-        (repo, pkg.split('/').collect(), name)
+        (repo, pkg, name)
     }
     let (ra, pa, na) = split(a);
     let (rb, pb, nb) = split(b);

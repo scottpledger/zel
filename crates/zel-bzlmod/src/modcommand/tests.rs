@@ -2132,3 +2132,21 @@ fn show_repo_proto_serializes_i32_ints_and_int_lists_without_truncating_bigint()
     assert!(!json.contains("\"too_wide_i64\""), "{json}");
     assert!(!json.contains("\"too_wide_big\""), "{json}");
 }
+
+#[test]
+fn ascii_encode_replaces_non_ascii_per_code_point() {
+    assert_eq!(super::ascii_encode("a\u{e4}\u{1f331}b"), "a??b");
+}
+
+#[test]
+fn extension_ids_sort_by_whole_package_string() {
+    use crate::resolve::ExtensionId;
+    let id = |p: &str| ExtensionId {
+        bzl_file: format!("@@m+//{p}:e.bzl"),
+        name: "x".into(),
+        isolation_key: None,
+    };
+    let sorted = super::inspector::sorted_unique_ext_ids(vec![id("foo/bar"), id("foo-bar")]);
+    // '-' (0x2d) sorts before '/' (0x2f) as a whole string.
+    assert_eq!(sorted, vec![id("foo-bar"), id("foo/bar")]);
+}

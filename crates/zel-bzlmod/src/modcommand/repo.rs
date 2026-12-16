@@ -107,8 +107,12 @@ pub fn serialize_repo_definition_as_proto(
                         attr_pb.set_enum("type", "DOUBLE");
                         attr_pb.set_double("double_value", *f);
                     }
-                    crate::model::AttrVal::Str(s) | crate::model::AttrVal::Label(s) => {
+                    crate::model::AttrVal::Str(s) => {
                         attr_pb.set_enum("type", "STRING");
+                        attr_pb.set_str("string_value", s);
+                    }
+                    crate::model::AttrVal::Label(s) => {
+                        attr_pb.set_enum("type", "LABEL");
                         attr_pb.set_str("string_value", s);
                     }
                     crate::model::AttrVal::Int(i) => {
@@ -126,7 +130,10 @@ pub fn serialize_repo_definition_as_proto(
                         attr_pb.set_int("int_value", i64::from(v32));
                     }
                     crate::model::AttrVal::Bool(b) => {
+                        // Bazel encodes booleans as int, string and boolean values.
                         attr_pb.set_enum("type", "BOOLEAN");
+                        attr_pb.set_int("int_value", i64::from(*b));
+                        attr_pb.set_str("string_value", if *b { "true" } else { "false" });
                         attr_pb.set_bool("boolean_value", *b);
                     }
                     crate::model::AttrVal::List(l) => {
@@ -165,20 +172,62 @@ pub fn serialize_repo_definition_as_proto(
                                 attr_pb.set_int("int_list_value", n);
                             }
                         } else {
-                            attr_pb.set_enum("type", "STRING_LIST");
+                            let is_label_list = !l.is_empty()
+                                && l.iter()
+                                    .all(|i| matches!(i, crate::model::AttrVal::Label(_)));
+                            attr_pb.set_enum(
+                                "type",
+                                if is_label_list {
+                                    "LABEL_LIST"
+                                } else {
+                                    "STRING_LIST"
+                                },
+                            );
                             for item in l {
                                 attr_pb.set_str("string_list_value", item.as_str().unwrap_or(""));
                             }
                         }
                     }
                     crate::model::AttrVal::Dict(d) | crate::model::AttrVal::LabelDict(d) => {
-                        attr_pb.set_enum("type", "STRING_DICT");
-                        for (dk, dv) in d {
-                            let mut entry =
-                                zel_proto::dynamic::Msg::new("blaze_query.StringDictEntry");
-                            entry.set_str("key", dk);
-                            entry.set_str("value", dv.as_str().unwrap_or(""));
-                            attr_pb.set_msg("string_dict_value", entry);
+                        let label_keyed = matches!(v, crate::model::AttrVal::LabelDict(_));
+                        let list_valued = !label_keyed
+                            && !d.is_empty()
+                            && d.iter()
+                                .all(|(_, dv)| matches!(dv, crate::model::AttrVal::List(_)));
+                        if list_valued {
+                            attr_pb.set_enum("type", "STRING_LIST_DICT");
+                            for (dk, dv) in d {
+                                let mut entry =
+                                    zel_proto::dynamic::Msg::new("blaze_query.StringListDictEntry");
+                                entry.set_str("key", dk);
+                                if let crate::model::AttrVal::List(items) = dv {
+                                    for item in items {
+                                        entry.set_str("value", item.as_str().unwrap_or(""));
+                                    }
+                                }
+                                attr_pb.set_msg("string_list_dict_value", entry);
+                            }
+                        } else {
+                            let (ty, msg, field) = if label_keyed {
+                                (
+                                    "LABEL_KEYED_STRING_DICT",
+                                    "blaze_query.LabelKeyedStringDictEntry",
+                                    "label_keyed_string_dict_value",
+                                )
+                            } else {
+                                (
+                                    "STRING_DICT",
+                                    "blaze_query.StringDictEntry",
+                                    "string_dict_value",
+                                )
+                            };
+                            attr_pb.set_enum("type", ty);
+                            for (dk, dv) in d {
+                                let mut entry = zel_proto::dynamic::Msg::new(msg);
+                                entry.set_str("key", dk);
+                                entry.set_str("value", dv.as_str().unwrap_or(""));
+                                attr_pb.set_msg(field, entry);
+                            }
                         }
                     }
                 }

@@ -397,13 +397,19 @@ impl ExtensionArg {
             )));
         }
         let key = &ref_modules[0];
-        let repo = insp.canonical_name(key).unwrap_or("");
         let label = parse_repo_relative_label(&self.repo_relative_bzl_label).map_err(|e| {
             invalid(format!(
                 "bad label format in {}: {e}",
                 self.repo_relative_bzl_label
             ))
         })?;
+        // `//conditions` and `//visibility` always belong to the main repo.
+        let pkg = label[2..].split_once(':').map_or("", |(p, _)| p);
+        let repo = if pkg == "conditions" || pkg == "visibility" {
+            ""
+        } else {
+            insp.canonical_name(key).unwrap_or("")
+        };
         Ok(ExtensionId {
             bzl_file: format!("@@{repo}{label}"),
             name: self.extension_name.clone(),
@@ -425,6 +431,30 @@ fn parse_repo_relative_label(label: &str) -> Result<String, String> {
     };
     if name.is_empty() {
         return Err(format!("invalid label '{label}': empty target name"));
+    }
+    if name.contains(':') {
+        return Err(format!(
+            "invalid label '{label}': target names may not contain ':'"
+        ));
+    }
+    if pkg.ends_with("/...") || pkg == "..." {
+        return Err(format!(
+            "invalid label '{label}': package names may not end with '/...'"
+        ));
+    }
+    if !pkg.is_empty() {
+        for seg in pkg.split('/') {
+            if seg.is_empty() {
+                return Err(format!(
+                    "invalid label '{label}': package names may not contain '//' path separators or end with '/'"
+                ));
+            }
+            if seg == "." || seg == ".." {
+                return Err(format!(
+                    "invalid label '{label}': package names may not contain '.' or '..' segments"
+                ));
+            }
+        }
     }
     Ok(format!("//{pkg}:{name}"))
 }
@@ -531,5 +561,14 @@ mod tests {
         );
         assert_eq!(parse_repo_relative_label("//a/b").unwrap(), "//a/b:b");
         assert!(parse_repo_relative_label("/a").is_err());
+        for bad in [
+            "//foo/...",
+            "//foo//bar",
+            "//pkg:a:b",
+            "//foo/",
+            "//a/../b:c",
+        ] {
+            assert!(parse_repo_relative_label(bad).is_err(), "{bad}");
+        }
     }
 }
