@@ -1,0 +1,124 @@
+//! Serializes and uploads the analysis frontier (`FrontierSerializer`).
+
+use super::node::{encode_entry, NodeHeader, StoredNode};
+use super::retriever::node_fingerprint;
+use super::state::{collect_package_dependencies, PathRelocator};
+use super::store::{FingerprintValueStore, StoreStats};
+use crate::engine::GraphSnapshotEntry;
+use crate::frontier::FrontierNodeVersion;
+use crate::SkyKey;
+use std::collections::HashMap;
+use std::sync::Arc;
+use zel_rules::resolver::{AnalysisKey, TargetResolver};
+use zel_util::serialization::SerializationError;
+
+/// Outcome of an upload pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UploadSummary {
+    pub uploaded: u64,
+    /// Nodes whose values contain process-local data (closures, host handles).
+    pub skipped_no_codec: u64,
+    /// Nodes whose file dependencies the graph could not vouch for.
+    pub skipped_no_dependency_data: u64,
+    /// Nodes not selected for upload (active set).
+    pub skipped_active: u64,
+    /// Nodes already present with identical content.
+    pub skipped_already_stored: u64,
+    pub failed: u64,
+    /// Human-readable reasons, for `--serialized_frontier_profile`-style diagnostics.
+    pub notes: Vec<String>,
+}
+
+pub struct FrontierSerializer {
+    store: Arc<dyn FingerprintValueStore>,
+    version: FrontierNodeVersion,
+    relocator: PathRelocator,
+}
+
+impl FrontierSerializer {
+    pub fn new(
+        store: Arc<dyn FingerprintValueStore>,
+        version: FrontierNodeVersion,
+        relocator: PathRelocator,
+    ) -> Self {
+        Self {
+            store,
+            version,
+            relocator,
+        }
+    }
+
+    pub fn store_stats(&self) -> StoreStats {
+        self.store.stats()
+    }
+
+    /// Uploads every analyzed node for which `is_active` is false.
+    ///
+    /// `graph` must be a snapshot taken after analysis so the packages' `PACKAGE_LOAD` nodes carry
+    /// the file dependencies recorded while loading.
+    pub fn serialize_and_upload(
+        &self,
+        resolver: &TargetResolver,
+        graph: &HashMap<SkyKey, GraphSnapshotEntry>,
+        is_active: &dyn Fn(&AnalysisKey) -> bool,
+    ) -> UploadSummary {
+        let mut summary = UploadSummary::default();
+        if resolver.has_aspect_state() {
+            summary
+                .notes
+                .push("aspects are applied: skipping upload of aspect-decorated graph".into());
+            return summary;
+        }
+        for key in resolver.analysis_keys() {
+            if is_active(&key) {
+                summary.skipped_active += 1;
+                continue;
+            }
+            let Some(export) = resolver.export_analysis_node(&key) else {
+                continue;
+            };
+            let Some(file_deps) =
+                collect_package_dependencies(graph, &export.packages, &self.relocator)
+            else {
+                summary.skipped_no_dependency_data += 1;
+                summary.notes.push(format!(
+                    "{}: no recorded package load for its dependency packages",
+                    key.0
+                ));
+                continue;
+            };
+            let stored = StoredNode {
+                header: NodeHeader {
+                    key: key.clone(),
+                    all_deps: export.node.all_deps,
+                    edges: export.node.edges,
+                    link_deps: export.link_deps,
+                    file_deps,
+                },
+                target: export.node.target,
+            };
+            let bytes = match encode_entry(&stored) {
+                Ok(bytes) => bytes,
+                Err(SerializationError::NoCodec(what)) => {
+                    summary.skipped_no_codec += 1;
+                    summary.notes.push(format!("{}: no codec for {what}", key.0));
+                    continue;
+                }
+                Err(e) => {
+                    summary.failed += 1;
+                    summary.notes.push(format!("{}: {e}", key.0));
+                    continue;
+                }
+            };
+            let fingerprint = node_fingerprint(&self.version, &key);
+            match self.store.put(&fingerprint, &bytes) {
+                Ok(()) => summary.uploaded += 1,
+                Err(e) => {
+                    summary.failed += 1;
+                    summary.notes.push(format!("{}: upload failed: {e}", key.0));
+                }
+            }
+        }
+        summary
+    }
+}

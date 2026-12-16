@@ -6,6 +6,7 @@
 //! values that cannot leave the producing process.
 
 use crate::build_options::ConfigValue;
+use zel_cmdline::Label;
 use crate::{
     Artifact, ArtifactRoot, BuildConfigurationKey, BuildInfoTranslator, ConfiguredTarget,
     DefaultInfo, ExtraActionArtifactsProvider, ExtraActionSpec, IncompatiblePlatform,
@@ -14,6 +15,64 @@ use crate::{
 };
 use crate::{ActionAnalysisMetadata, Runfiles, RunfilesSupport};
 use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError, Writer};
+
+/// Identity of a configured-target node in a resolver's cache: the canonical label and the
+/// configuration's cache key (mnemonic, checksum, semantics and transition baselines). Baselines
+/// affect downstream PROJECT scope resets but not Bazel's option checksum.
+pub fn analysis_node_key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
+    (
+        label.canonical_form(),
+        format!(
+            "{}#{}{}#{:?}",
+            cfg.mnemonic(),
+            cfg.checksum(),
+            cfg.semantics_cache_key(),
+            cfg.flag_transition_baseline
+        ),
+    )
+}
+
+/// Makes sure the host-object codec is installed before values that may contain host handles
+/// are serialized or restored.
+pub fn register_host_codec_for_serialization() {
+    crate::objects::register_host_codec();
+}
+
+/// Resolves references to other configured targets while deserializing.
+///
+/// Targets nested inside a node (aliases' `actual`, resolved toolchains, `Target` handles in
+/// providers) are *shared with the nodes of those targets*, so they are written as references and
+/// resolved against the already restored dependency nodes (Bazel resolves them through Skyframe
+/// dependency lookups during deserialization).
+pub trait TargetLookup: Send + Sync {
+    fn lookup(&self, label: &str, configuration: &str) -> Option<std::sync::Arc<ConfiguredTarget>>;
+}
+
+/// [`Reader`] dependency carrying the active [`TargetLookup`].
+pub struct TargetLookupHandle(pub std::sync::Arc<dyn TargetLookup>);
+
+pub(crate) fn encode_target_ref(
+    target: &ConfiguredTarget,
+    w: &mut Writer,
+) -> Result<()> {
+    let (label, configuration) = analysis_node_key(&target.label, &target.configuration);
+    w.write_str(&label);
+    w.write_str(&configuration);
+    Ok(())
+}
+
+pub(crate) fn decode_target_ref(r: &mut Reader<'_>) -> Result<std::sync::Arc<ConfiguredTarget>> {
+    let label = r.read_string()?;
+    let configuration = r.read_string()?;
+    let lookup = r.dependency::<TargetLookupHandle>().ok_or_else(|| {
+        SerializationError::malformed("no target lookup available for target reference")
+    })?;
+    lookup.0.lookup(&label, &configuration).ok_or_else(|| {
+        SerializationError::malformed(format!(
+            "reference to target {label} that was not restored"
+        ))
+    })
+}
 
 fn bad_tag<T>(what: &str, tag: u8) -> Result<T> {
     Err(SerializationError::malformed(format!("{what} tag {tag}")))
@@ -398,7 +457,7 @@ fn encode_shared(target: Option<&SharedTarget>, w: &mut Writer) -> Result<()> {
         None => w.write_u8(0),
         Some(target) => {
             w.write_u8(1);
-            w.write_arc(target, |t, w| t.encode(w))?;
+            encode_target_ref(target, w)?;
         }
     }
     Ok(())
@@ -407,7 +466,7 @@ fn encode_shared(target: Option<&SharedTarget>, w: &mut Writer) -> Result<()> {
 fn decode_shared(r: &mut Reader<'_>) -> Result<Option<SharedTarget>> {
     match r.read_u8()? {
         0 => Ok(None),
-        1 => Ok(Some(r.read_arc(ConfiguredTarget::decode)?)),
+        1 => Ok(Some(decode_target_ref(r)?)),
         other => bad_tag("shared configured target", other),
     }
 }
@@ -503,11 +562,33 @@ mod tests {
         Label::parse_canonical(s).unwrap()
     }
 
+    struct MapLookup(std::collections::HashMap<(String, String), Arc<ConfiguredTarget>>);
+
+    impl TargetLookup for MapLookup {
+        fn lookup(&self, label: &str, configuration: &str) -> Option<Arc<ConfiguredTarget>> {
+            self.0.get(&(label.to_string(), configuration.to_string())).cloned()
+        }
+    }
+
+    fn lookup_for(ct: &ConfiguredTarget) -> Arc<TargetLookupHandle> {
+        let mut map = std::collections::HashMap::new();
+        let mut add = |t: &Arc<ConfiguredTarget>| {
+            map.insert(analysis_node_key(&t.label, &t.configuration), t.clone());
+        };
+        ct.actual.iter().for_each(&mut add);
+        ct.toolchain_targets.values().for_each(&mut add);
+        ct.exec_group_toolchain_targets
+            .values()
+            .flat_map(|m| m.values())
+            .for_each(&mut add);
+        Arc::new(TargetLookupHandle(Arc::new(MapLookup(map))))
+    }
+
     fn roundtrip(ct: &ConfiguredTarget) -> ConfiguredTarget {
         let mut w = Writer::new();
         ct.encode(&mut w).unwrap();
         let bytes = w.into_bytes();
-        let mut r = Reader::new(&bytes);
+        let mut r = Reader::new(&bytes).with_dependency(lookup_for(ct));
         let out = ConfiguredTarget::decode(&mut r).unwrap();
         r.finish().unwrap();
         out
@@ -661,7 +742,7 @@ mod tests {
         assert_eq!(flatten(&back), flatten(&ct));
         back.providers = ct.providers.clone();
         assert_eq!(back, ct);
-        // Shared dependency allocations stay shared after restore.
+        // Nested targets are references resolved to the restored dependency nodes themselves.
         let a = back.actual.as_ref().unwrap();
         assert!(Arc::ptr_eq(a, &back.toolchain_targets["//t:type"]));
         assert!(Arc::ptr_eq(

@@ -69,6 +69,9 @@ pub struct Writer {
     /// Keeps memoized allocations alive so their addresses cannot be reused mid-serialization.
     keep_alive: Vec<Arc<dyn Any + Send + Sync>>,
     depth: usize,
+    /// Values memoized by an explicit name rather than allocation identity (e.g. process-local
+    /// handles, which are identified by `(kind, id)`).
+    named: HashMap<String, u64>,
 }
 
 impl Writer {
@@ -127,6 +130,18 @@ impl Writer {
         self.write_bytes(v.as_bytes());
     }
 
+    /// Index previously assigned to `name` by [`define_named`](Self::define_named).
+    pub fn lookup_named(&self, name: &str) -> Option<u64> {
+        self.named.get(name).copied()
+    }
+
+    /// Assigns the next named-memo index to `name`. Call it after the value's payload has been
+    /// written so nested definitions get lower indices, mirroring [`Reader::define_named`].
+    pub fn define_named(&mut self, name: String) {
+        let index = self.named.len() as u64;
+        self.named.insert(name, index);
+    }
+
     /// Writes an `Arc` through the memo table: the first occurrence is written inline, later
     /// occurrences of the same allocation become back-references.
     pub fn write_arc<T>(
@@ -166,6 +181,8 @@ pub struct Reader<'a> {
     pos: usize,
     memo: Vec<Arc<dyn Any + Send + Sync>>,
     depth: usize,
+    named: Vec<Arc<dyn Any + Send + Sync>>,
+    dependencies: HashMap<std::any::TypeId, Arc<dyn Any + Send + Sync>>,
 }
 
 impl<'a> Reader<'a> {
@@ -175,7 +192,35 @@ impl<'a> Reader<'a> {
             pos: 0,
             memo: Vec::new(),
             depth: 0,
+            named: Vec::new(),
+            dependencies: HashMap::new(),
         }
+    }
+
+    /// Makes `dependency` available to codecs (`DeserializationContext.getDependency`), e.g. the
+    /// lookup used to resolve references to other restored nodes.
+    pub fn with_dependency<T: Any + Send + Sync>(mut self, dependency: Arc<T>) -> Self {
+        self.dependencies
+            .insert(std::any::TypeId::of::<T>(), dependency);
+        self
+    }
+
+    pub fn dependency<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        self.dependencies
+            .get(&std::any::TypeId::of::<T>())
+            .and_then(|d| d.clone().downcast::<T>().ok())
+    }
+
+    /// Registers the next named-memo value (see [`Writer::define_named`]).
+    pub fn define_named(&mut self, value: Arc<dyn Any + Send + Sync>) {
+        self.named.push(value);
+    }
+
+    pub fn named(&self, index: usize) -> Result<Arc<dyn Any + Send + Sync>> {
+        self.named
+            .get(index)
+            .cloned()
+            .ok_or_else(|| SerializationError::malformed("dangling named reference"))
     }
 
     pub fn remaining(&self) -> usize {

@@ -204,7 +204,6 @@ mod tests {
     }
 }
 
-use zel_util::serialization::{Decode as _, Encode as _};
 
 impl<E> zel_util::serialization::Encode for NNode<E>
 where

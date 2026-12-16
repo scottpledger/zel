@@ -67,6 +67,8 @@ impl FrontierNodeVersion {
         bytes.extend_from_slice(&evaluating_version.to_be_bytes());
         bytes.extend_from_slice(distinguisher.as_bytes());
         bytes.push(u8::from(use_fake_stamp_data));
+        // Entries written by a different wire layout are unreachable rather than misread.
+        bytes.extend_from_slice(&zel_util::serialization::FORMAT_VERSION.to_be_bytes());
         zel_util::sha256::digest(&bytes)
     }
 

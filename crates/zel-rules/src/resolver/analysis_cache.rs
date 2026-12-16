@@ -90,13 +90,23 @@ impl TargetResolver {
         let link_deps = {
             let cache = self.cache.lock().unwrap();
             let deps = self.all_deps.lock().unwrap();
+            // Dependencies without a node of their own (platforms, toolchain types and rule-level
+            // transition links) are carried as plain edges.
             all_deps
                 .iter()
                 .filter(|dep| !cache.contains_key(*dep))
-                .filter_map(|dep| deps.get(dep).map(|d| (dep.clone(), d.clone())))
-                .collect()
+                .map(|dep| (dep.clone(), deps.get(dep).cloned().unwrap_or_default()))
+                .collect::<Vec<_>>()
         };
-        let packages = self.dependency_packages(&target);
+        let mut packages = self.dependency_packages(&target);
+        for (dep, _) in &link_deps {
+            if let Ok(label) = Label::parse_canonical(&dep.0) {
+                let package = label.package_identifier().clone();
+                if !packages.contains(&package) {
+                    packages.push(package);
+                }
+            }
+        }
         Some(AnalysisNodeExport {
             node: AnalysisNode {
                 key: key.clone(),

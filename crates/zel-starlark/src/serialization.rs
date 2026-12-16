@@ -39,6 +39,25 @@ mod tag {
     pub const PROVIDER_INSTANCE: u8 = 15;
     pub const RULE_CALLABLE: u8 = 16;
     pub const BUILTIN_FUNCTION: u8 = 17;
+    pub const HOST: u8 = 18;
+    pub const HOST_REF: u8 = 19;
+}
+
+/// Codec for host-provided objects (`Value::Host(kind, id)`), registered by the embedder that
+/// owns the object table (`zel-analysis`). Host handles are process-local, so the embedder
+/// serializes the *objects* behind them and re-interns them on restore.
+pub struct HostCodec {
+    /// Writes the object behind `(kind, id)`; `NoCodec` for kinds that cannot leave the process.
+    pub encode: fn(kind: &str, id: &str, w: &mut Writer) -> Result<()>,
+    /// Re-creates the object for `kind` and returns the new handle value.
+    pub decode: fn(kind: &str, r: &mut Reader<'_>) -> Result<Value>,
+}
+
+static HOST_CODEC: std::sync::OnceLock<HostCodec> = std::sync::OnceLock::new();
+
+/// Installs the host object codec (first registration wins).
+pub fn set_host_codec(codec: HostCodec) {
+    let _ = HOST_CODEC.set(codec);
 }
 
 /// Bit set on depset ids derived from content, keeping them disjoint from the process-local
@@ -228,10 +247,20 @@ impl Encode for Value {
                     f.name
                 )))
             }
-            Value::Host(kind, _) => {
-                return Err(SerializationError::no_codec(format!(
-                    "host object of kind '{kind}' (host handles are process-local)"
-                )))
+            Value::Host(kind, id) => {
+                let name = format!("{kind}\u{0}{id}");
+                if let Some(index) = w.lookup_named(&name) {
+                    w.write_u8(tag::HOST_REF);
+                    w.write_u64(index);
+                    return Ok(());
+                }
+                let codec = HOST_CODEC.get().ok_or_else(|| {
+                    SerializationError::no_codec(format!("host object of kind '{kind}'"))
+                })?;
+                w.write_u8(tag::HOST);
+                w.write_str(kind);
+                (codec.encode)(kind, id, w)?;
+                w.define_named(name);
             }
         }
         Ok(())
@@ -385,6 +414,22 @@ impl Decode for Value {
                 test: r.read_bool()?,
             },
             tag::BUILTIN_FUNCTION => Value::BuiltinFunction(r.read_string()?),
+            tag::HOST => {
+                let kind = r.read_string()?;
+                let codec = HOST_CODEC.get().ok_or_else(|| {
+                    SerializationError::malformed("no host codec registered".to_string())
+                })?;
+                let value = (codec.decode)(&kind, r)?;
+                r.define_named(Arc::new(value.clone()));
+                value
+            }
+            tag::HOST_REF => {
+                let index = r.read_usize()?;
+                r.named(index)?
+                    .downcast_ref::<Value>()
+                    .cloned()
+                    .ok_or_else(|| SerializationError::malformed("host reference type"))?
+            }
             other => {
                 return Err(SerializationError::malformed(format!(
                     "unknown Starlark value tag {other}"
@@ -520,6 +565,7 @@ mod tests {
     fn process_local_values_have_no_codec() {
         let mut w = Writer::new();
         let err = Value::Host("ctx".into(), "7".into()).encode(&mut w).unwrap_err();
+        // Without an embedder-registered codec every host object is process-local.
         assert!(matches!(err, SerializationError::NoCodec(_)), "{err}");
     }
 

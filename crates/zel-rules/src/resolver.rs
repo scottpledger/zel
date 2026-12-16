@@ -297,6 +297,38 @@ impl AnalysisConfig {
         }
     }
 
+    /// Deterministic digest of the analysis-affecting settings compared by
+    /// [`matches_for_reuse`](Self::matches_for_reuse); two configs with equal digests analyze
+    /// identically. Part of the remote analysis cache's version fingerprint.
+    pub fn fingerprint(&self) -> [u8; 32] {
+        let Self {
+            registered_toolchains,
+            extra_execution_platforms,
+            toolchain_patterns,
+            extra_toolchain_pattern_count,
+            execution_platform_patterns,
+            platform_mapping,
+            expander: _,
+            allow_unresolved_symlinks,
+            no_compact_repo_mapping,
+            check_visibility,
+            host_platform,
+            platforms_repo,
+            shell_executable,
+            sibling_repository_layout,
+            workspace_name,
+            expansion_cache: _,
+        } = self;
+        let text = format!(
+            "{registered_toolchains:?}|{extra_execution_platforms:?}|{toolchain_patterns:?}|\
+             {extra_toolchain_pattern_count}|{execution_platform_patterns:?}|{platform_mapping:?}|\
+             {allow_unresolved_symlinks}|{no_compact_repo_mapping}|{check_visibility}|\
+             {host_platform:?}|{platforms_repo}|{shell_executable:?}|{sibling_repository_layout}|\
+             {workspace_name}"
+        );
+        zel_util::sha256::digest(text.as_bytes())
+    }
+
     /// Whether another command's `AnalysisConfig` has identical analysis-affecting settings,
     /// allowing an existing `TargetResolver` (and its toolchain/platform expansion caches) to be
     /// reused across commands when no inputs changed.
@@ -426,17 +458,7 @@ enum ProjectInput {
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    // Baselines affect downstream PROJECT scope resets but not Bazel's option checksum.
-    (
-        label.canonical_form(),
-        format!(
-            "{}#{}{}#{:?}",
-            cfg.mnemonic(),
-            cfg.checksum(),
-            cfg.semantics_cache_key(),
-            cfg.flag_transition_baseline
-        ),
-    )
+    zel_analysis::serialization::analysis_node_key(label, cfg)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
