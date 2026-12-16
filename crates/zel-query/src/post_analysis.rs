@@ -1378,6 +1378,9 @@ impl QueryEnv for PostEnv<'_> {
         self.tenv
             .is_executable_non_test_rule(&Node::new(n.label.clone()))
     }
+    fn same_pkg_direct_deps(&mut self, n: &Node) -> Option<Vec<Node>> {
+        self.tenv.same_pkg_direct_deps(&Node::new(n.label.clone()))
+    }
     fn package_name(&mut self, n: &Node) -> String {
         n.label.package_name().to_string()
     }
