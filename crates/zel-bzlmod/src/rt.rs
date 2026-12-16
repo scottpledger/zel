@@ -1392,6 +1392,15 @@ impl Rt {
             {
                 continue;
             }
+            // Provider names bound by `new_context` are predeclared, not exports, unless rebound.
+            if matches!(k.as_str(), "AnalysisFailureInfo" | "AnalysisTestResultInfo")
+                && matches!(v, Value::Provider { .. })
+                && pristine
+                    .get(&k)
+                    .is_some_and(|p| format!("{p:?}") == format!("{v:?}"))
+            {
+                continue;
+            }
             exports.insert(k, v);
         }
         Ok(exports)
