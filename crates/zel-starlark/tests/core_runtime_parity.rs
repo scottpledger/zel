@@ -1,3 +1,5 @@
+#![allow(clippy::field_reassign_with_default)]
+
 //! Core runtime parity with Bazel: float/int overflow, json.decode, str.format,
 //! recursion detection, fail()/print()/set flags, ASCII string rules, parser edges.
 
