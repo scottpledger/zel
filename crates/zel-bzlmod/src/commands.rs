@@ -198,11 +198,7 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
                     .then(|| name.clone())
             });
             let Some(canonical) = canonical else {
-                let count = session
-                    .resolution
-                    .extension_ids()
-                    .len()
-                    .saturating_sub(1);
+                let count = session.resolution.extension_ids().len().saturating_sub(1);
                 invisible_override = Some((name.clone(), count));
                 break;
             };
