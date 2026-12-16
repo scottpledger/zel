@@ -1478,3 +1478,81 @@ consumer(name = "app")
     ]);
     assert_eq!(code3, 0, "direct root build failed:\n{err3}");
 }
+
+#[test]
+fn fetch_target_patterns_fetch_toolchain_only_repositories() {
+    let w = Ws::new("fetch-toolchain-repo");
+    let fetch_log = w.root.join("tc_fetch.log");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "tc_repo")
+register_toolchains("@tc_repo//:tc")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    rctx.file("BUILD.bazel", """
+toolchain(
+    name = "tc",
+    toolchain_type = "@@//:tt",
+    toolchain = "@@//:impl",
+)
+""")
+
+_tc_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _tc_repo(name = "tc_repo")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "tc_repo"),
+        ),
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl_impl(ctx):
+    return [platform_common.ToolchainInfo()]
+tc_impl = rule(implementation = _impl_impl)
+
+def _use_impl(ctx):
+    _ = ctx.toolchains["//:tt"]
+    return []
+use_tc = rule(implementation = _use_impl, toolchains = ["//:tt"])
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "tc_impl", "use_tc")
+toolchain_type(name = "tt")
+tc_impl(name = "impl")
+use_tc(name = "app")
+"#,
+    );
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    // `//:app` does not mention `@tc_repo` anywhere; only toolchain resolution reaches it.
+    let (code, _, err) = w.run(&["fetch", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "fetch //:app must fetch the repository that only provides the resolved toolchain: {err}"
+    );
+    assert!(
+        err.contains("All external dependencies for the requested targets fetched successfully."),
+        "{err}"
+    );
+}
