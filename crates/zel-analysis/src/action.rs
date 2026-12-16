@@ -25,6 +25,8 @@ use zel_cmdline::Label;
 use zel_util::Fingerprint;
 use zel_vfs::PathFragment;
 
+mod codec;
+
 /// Resource request of a spawn (`resource_set` callback result, `ResourceSet.java`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResourceSet {

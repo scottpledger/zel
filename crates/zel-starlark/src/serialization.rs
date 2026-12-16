@@ -81,6 +81,19 @@ impl Decode for DepsetOrder {
     }
 }
 
+impl Encode for BigInt {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_str(&self.to_str_radix(10));
+        Ok(())
+    }
+}
+
+impl Decode for BigInt {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        BigInt::from_str_radix(&r.read_string()?, 10).map_err(SerializationError::malformed)
+    }
+}
+
 impl Encode for Value {
     fn encode(&self, w: &mut Writer) -> Result<()> {
         match self {
@@ -91,7 +104,7 @@ impl Encode for Value {
             }
             Value::Int(i) => {
                 w.write_u8(tag::INT);
-                w.write_str(&i.to_str_radix(10));
+                i.encode(w)?;
             }
             Value::Float(f) => {
                 w.write_u8(tag::FLOAT);
@@ -296,10 +309,7 @@ impl Decode for Value {
         Ok(match r.read_u8()? {
             tag::NONE => Value::None,
             tag::BOOL => Value::Bool(r.read_bool()?),
-            tag::INT => Value::Int(
-                BigInt::from_str_radix(&r.read_string()?, 10)
-                    .map_err(SerializationError::malformed)?,
-            ),
+            tag::INT => Value::Int(BigInt::decode(r)?),
             tag::FLOAT => Value::Float(r.read_f64()?),
             tag::STRING => Value::String(r.read_string()?),
             tag::LIST => Value::List(r.read_arc(|r| {

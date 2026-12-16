@@ -948,3 +948,66 @@ impl crate::serialization::Decode for ActionEnvironment {
         })
     }
 }
+
+impl crate::serialization::Encode for EnvVar {
+    fn encode(&self, w: &mut crate::serialization::Writer) -> crate::serialization::Result<()> {
+        let (tag, parts): (u8, &[&String]) = match self {
+            EnvVar::Set(k, v) => (0, &[k, v]),
+            EnvVar::Inherit(k) => (1, &[k]),
+            EnvVar::Unset(k) => (2, &[k]),
+        };
+        w.write_u8(tag);
+        parts.iter().for_each(|p| w.write_str(p));
+        Ok(())
+    }
+}
+
+impl crate::serialization::Decode for EnvVar {
+    fn decode(r: &mut crate::serialization::Reader<'_>) -> crate::serialization::Result<Self> {
+        Ok(match r.read_u8()? {
+            0 => EnvVar::Set(r.read_string()?, r.read_string()?),
+            1 => EnvVar::Inherit(r.read_string()?),
+            2 => EnvVar::Unset(r.read_string()?),
+            other => {
+                return Err(crate::serialization::SerializationError::malformed(format!(
+                    "EnvVar tag {other}"
+                )))
+            }
+        })
+    }
+}
+
+crate::auto_codec!(EnvConfig {
+    strict_action_env,
+    action_env,
+    host_action_env,
+    test_env,
+    runfiles_enabled
+});
+
+#[cfg(test)]
+mod serialization_tests {
+    use super::*;
+    use crate::serialization::{Decode, Encode, Reader, Writer};
+
+    #[test]
+    fn env_types_roundtrip() {
+        let config = EnvConfig {
+            strict_action_env: false,
+            action_env: vec![EnvVar::Set("A".into(), "1".into()), EnvVar::Inherit("B".into())],
+            host_action_env: vec![EnvVar::Unset("C".into())],
+            test_env: Vec::new(),
+            runfiles_enabled: true,
+        };
+        let mut w = Writer::new();
+        config.encode(&mut w).unwrap();
+        let bytes = w.into_bytes();
+        assert_eq!(EnvConfig::decode(&mut Reader::new(&bytes)).unwrap(), config);
+
+        let env = ActionEnvironment::EMPTY.clone();
+        let mut w = Writer::new();
+        env.encode(&mut w).unwrap();
+        let bytes = w.into_bytes();
+        assert_eq!(ActionEnvironment::decode(&mut Reader::new(&bytes)).unwrap(), env);
+    }
+}

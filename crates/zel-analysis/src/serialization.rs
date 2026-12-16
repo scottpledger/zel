@@ -1,0 +1,723 @@
+//! Serialization codecs for analysis results (`ConfiguredTarget` and everything it owns).
+//!
+//! This is the Rust counterpart of Bazel's `@AutoCodec`/handwritten codecs for
+//! `RuleConfiguredTarget`, `ActionAnalysisMetadata` and friends (`lib/skyframe/serialization`):
+//! field-order layouts, memoization of shared `Arc` graphs, and explicit `NoCodec` failures for
+//! values that cannot leave the producing process.
+
+use crate::build_options::ConfigValue;
+use crate::{
+    Artifact, ArtifactRoot, BuildConfigurationKey, BuildInfoTranslator, ConfiguredTarget,
+    DefaultInfo, ExtraActionArtifactsProvider, ExtraActionSpec, IncompatiblePlatform,
+    InstrumentedFiles, JavaCompileSpec, NativeSetting, OutputGroupInfo, ParamFileWriteSpec,
+    RunEnvironment, SourceSymlinkManifestSpec,
+};
+use crate::{ActionAnalysisMetadata, Runfiles, RunfilesSupport};
+use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError, Writer};
+
+fn bad_tag<T>(what: &str, tag: u8) -> Result<T> {
+    Err(SerializationError::malformed(format!("{what} tag {tag}")))
+}
+
+impl Encode for ArtifactRoot {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        w.write_u8(match self {
+            ArtifactRoot::Source => 0,
+            ArtifactRoot::Bin => 1,
+            ArtifactRoot::Genfiles => 2,
+            ArtifactRoot::SeparateGenfiles => 3,
+        });
+        Ok(())
+    }
+}
+
+impl Decode for ArtifactRoot {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match r.read_u8()? {
+            0 => ArtifactRoot::Source,
+            1 => ArtifactRoot::Bin,
+            2 => ArtifactRoot::Genfiles,
+            3 => ArtifactRoot::SeparateGenfiles,
+            other => return bad_tag("ArtifactRoot", other),
+        })
+    }
+}
+
+zel_util::auto_codec!(Artifact {
+    is_source,
+    is_tree_artifact,
+    root,
+    is_unresolved_symlink,
+    is_constant_metadata,
+    exec_path,
+    root_relative_path,
+    owner_label
+});
+
+impl Encode for ConfigValue {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            ConfigValue::Null => w.write_u8(0),
+            ConfigValue::List(v) => {
+                w.write_u8(1);
+                v.encode(w)?;
+            }
+            ConfigValue::Scalar(v) => {
+                w.write_u8(2);
+                v.encode(w)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Decode for ConfigValue {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match r.read_u8()? {
+            0 => ConfigValue::Null,
+            1 => ConfigValue::List(Decode::decode(r)?),
+            2 => ConfigValue::Scalar(Decode::decode(r)?),
+            other => return bad_tag("ConfigValue", other),
+        })
+    }
+}
+
+zel_util::auto_codec!(NativeSetting { raw, value });
+
+zel_util::auto_codec!(BuildConfigurationKey {
+    cpu,
+    compilation_mode,
+    is_exec,
+    core_only,
+    platform_mapping_applied,
+    keep_test,
+    test_options_trimmed,
+    keep_test_exec,
+    post_exec,
+    user_defines,
+    flag_values,
+    flag_list_values,
+    flag_types,
+    flag_scopes,
+    flag_transition_baseline,
+    options,
+    platforms,
+    transition_changes,
+    transition_baseline,
+    env,
+    native
+});
+
+zel_util::auto_codec!(DefaultInfo {
+    files,
+    data_runfiles,
+    default_runfiles,
+    executable
+});
+zel_util::auto_codec!(OutputGroupInfo { groups });
+zel_util::auto_codec!(ExtraActionSpec {
+    label,
+    command,
+    output_templates,
+    inputs,
+    requires_action_output,
+    execution_requirements
+});
+zel_util::auto_codec!(ExtraActionArtifactsProvider { direct, transitive });
+zel_util::auto_codec!(IncompatiblePlatform {
+    target_platform,
+    constraints,
+    dependency_chain
+});
+zel_util::auto_codec!(RunEnvironment {
+    environment,
+    inherited_environment
+});
+zel_util::auto_codec!(InstrumentedFiles {
+    instrumented_files,
+    metadata_files,
+    environment,
+    support_files
+});
+zel_util::auto_codec!(JavaCompileSpec {
+    classpath_mode,
+    classpath_arg_index,
+    classpath_params_path,
+    transitive_inputs,
+    direct_jars,
+    dependency_artifacts,
+    mandatory_inputs,
+    deps_proto
+});
+zel_util::auto_codec!(SourceSymlinkManifestSpec {
+    entries,
+    workspace_name,
+    legacy_external_runfiles
+});
+zel_util::auto_codec!(ParamFileWriteSpec {
+    args,
+    format,
+    flag_groups,
+    flags_only,
+    deferred
+});
+zel_util::auto_codec!(Runfiles {
+    artifacts,
+    symlinks,
+    root_symlinks,
+    symlink_entries,
+    root_symlink_entries,
+    empty_filenames,
+    generate_init_py_files,
+    suppress_init,
+    conflict_policy_error,
+    nested
+});
+zel_util::auto_codec!(RunfilesSupport {
+    runfiles,
+    executable,
+    runfiles_dir,
+    manifest,
+    workspace_name,
+    repo_mapping,
+    repo_mapping_manifest
+});
+
+impl Encode for ActionAnalysisMetadata {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        match self {
+            ActionAnalysisMetadata::SpawnAction {
+                owner,
+                mnemonic,
+                progress_message,
+                argv,
+                env,
+                inherited_env,
+                unset_env,
+                inputs,
+                outputs,
+                execution_info,
+                tools,
+                unused_inputs_list,
+                java_compile,
+                deferred_command_line,
+            } => {
+                w.write_u8(0);
+                owner.encode(w)?;
+                mnemonic.encode(w)?;
+                progress_message.encode(w)?;
+                argv.encode(w)?;
+                env.encode(w)?;
+                inherited_env.encode(w)?;
+                unset_env.encode(w)?;
+                inputs.encode(w)?;
+                outputs.encode(w)?;
+                execution_info.encode(w)?;
+                tools.encode(w)?;
+                unused_inputs_list.encode(w)?;
+                java_compile.encode(w)?;
+                deferred_command_line.encode(w)
+            }
+            ActionAnalysisMetadata::FileWriteAction {
+                owner,
+                output,
+                content,
+                is_executable,
+                inputs,
+                param_file_spec,
+            } => {
+                w.write_u8(1);
+                owner.encode(w)?;
+                output.encode(w)?;
+                w.write_bytes(content);
+                is_executable.encode(w)?;
+                inputs.encode(w)?;
+                param_file_spec.encode(w)
+            }
+            ActionAnalysisMetadata::SourceSymlinkManifestAction {
+                owner,
+                output,
+                spec,
+                inputs,
+            } => {
+                w.write_u8(2);
+                owner.encode(w)?;
+                output.encode(w)?;
+                spec.encode(w)?;
+                inputs.encode(w)
+            }
+            ActionAnalysisMetadata::SymlinkAction {
+                owner,
+                input_path,
+                output,
+                is_executable,
+            } => {
+                w.write_u8(3);
+                owner.encode(w)?;
+                input_path.encode(w)?;
+                output.encode(w)?;
+                is_executable.encode(w)
+            }
+            ActionAnalysisMetadata::TemplateExpansionAction {
+                owner,
+                template,
+                output,
+                substitutions,
+                is_executable,
+            } => {
+                w.write_u8(4);
+                owner.encode(w)?;
+                template.encode(w)?;
+                output.encode(w)?;
+                substitutions.encode(w)?;
+                is_executable.encode(w)
+            }
+            ActionAnalysisMetadata::BuildInfoTranslateAction { translator, .. } => {
+                Err(no_codec_translator(translator))
+            }
+            ActionAnalysisMetadata::MapDirectoryAction(spec) => {
+                Err(SerializationError::no_codec(format!(
+                    "map_directory action '{}' (Starlark expander closure)",
+                    spec.expanded_mnemonic
+                )))
+            }
+        }
+    }
+}
+
+fn no_codec_translator(translator: &BuildInfoTranslator) -> SerializationError {
+    SerializationError::no_codec(format!(
+        "BuildInfoTranslate action '{}' (Starlark translator closure)",
+        translator.key
+    ))
+}
+
+impl Decode for ActionAnalysisMetadata {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(match r.read_u8()? {
+            0 => ActionAnalysisMetadata::SpawnAction {
+                owner: Decode::decode(r)?,
+                mnemonic: Decode::decode(r)?,
+                progress_message: Decode::decode(r)?,
+                argv: Decode::decode(r)?,
+                env: Decode::decode(r)?,
+                inherited_env: Decode::decode(r)?,
+                unset_env: Decode::decode(r)?,
+                inputs: Decode::decode(r)?,
+                outputs: Decode::decode(r)?,
+                execution_info: Decode::decode(r)?,
+                tools: Decode::decode(r)?,
+                unused_inputs_list: Decode::decode(r)?,
+                java_compile: Decode::decode(r)?,
+                deferred_command_line: Decode::decode(r)?,
+            },
+            1 => ActionAnalysisMetadata::FileWriteAction {
+                owner: Decode::decode(r)?,
+                output: Decode::decode(r)?,
+                content: r.read_bytes()?,
+                is_executable: Decode::decode(r)?,
+                inputs: Decode::decode(r)?,
+                param_file_spec: Decode::decode(r)?,
+            },
+            2 => ActionAnalysisMetadata::SourceSymlinkManifestAction {
+                owner: Decode::decode(r)?,
+                output: Decode::decode(r)?,
+                spec: Decode::decode(r)?,
+                inputs: Decode::decode(r)?,
+            },
+            3 => ActionAnalysisMetadata::SymlinkAction {
+                owner: Decode::decode(r)?,
+                input_path: Decode::decode(r)?,
+                output: Decode::decode(r)?,
+                is_executable: Decode::decode(r)?,
+            },
+            4 => ActionAnalysisMetadata::TemplateExpansionAction {
+                owner: Decode::decode(r)?,
+                template: Decode::decode(r)?,
+                output: Decode::decode(r)?,
+                substitutions: Decode::decode(r)?,
+                is_executable: Decode::decode(r)?,
+            },
+            other => return bad_tag("ActionAnalysisMetadata", other),
+        })
+    }
+}
+
+impl Encode for ConfiguredTarget {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        self.label.encode(w)?;
+        self.configuration.encode(w)?;
+        self.rule_class.encode(w)?;
+        self.default_info.encode(w)?;
+        self.output_groups.encode(w)?;
+        self.extra_action_spec.encode(w)?;
+        self.extra_action_map.encode(w)?;
+        self.extra_action_artifacts.encode(w)?;
+        self.actions.encode(w)?;
+        self.is_test.encode(w)?;
+        self.typed_actions.encode(w)?;
+        self.providers.encode(w)?;
+        self.runfiles_support.encode(w)?;
+        self.collect_cc_coverage.encode(w)?;
+        self.testonly.encode(w)?;
+        self.visibility.encode(w)?;
+        self.run_environment.encode(w)?;
+        self.instrumented_files.encode(w)?;
+        self.aspect_name.encode(w)?;
+        self.aspect_path.encode(w)?;
+        self.alias_chain.encode(w)?;
+        self.actual_label.encode(w)?;
+        self.actual_rule_class.encode(w)?;
+        self.actual_testonly.encode(w)?;
+        self.is_late_bound_alias.encode(w)?;
+        self.created_in_symbolic_macro.encode(w)?;
+        self.warnings.encode(w)?;
+        self.alias_targets.encode(w)?;
+        encode_shared(self.actual.as_ref(), w)?;
+        self.incompatible.encode(w)?;
+        self.test_exec_group.encode(w)?;
+        self.test_execution_platform.encode(w)?;
+        self.exec_platform.encode(w)?;
+        self.exec_group_platforms.encode(w)?;
+        self.toolchains.encode(w)?;
+        encode_shared_map(&self.toolchain_targets, w)?;
+        self.exec_group_toolchains.encode(w)?;
+        w.write_usize(self.exec_group_toolchain_targets.len());
+        for (group, targets) in &self.exec_group_toolchain_targets {
+            group.encode(w)?;
+            encode_shared_map(targets, w)?;
+        }
+        self.extra_make_variables.encode(w)
+    }
+}
+
+type SharedTarget = std::sync::Arc<ConfiguredTarget>;
+
+fn encode_shared(target: Option<&SharedTarget>, w: &mut Writer) -> Result<()> {
+    match target {
+        None => w.write_u8(0),
+        Some(target) => {
+            w.write_u8(1);
+            w.write_arc(target, |t, w| t.encode(w))?;
+        }
+    }
+    Ok(())
+}
+
+fn decode_shared(r: &mut Reader<'_>) -> Result<Option<SharedTarget>> {
+    match r.read_u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(r.read_arc(ConfiguredTarget::decode)?)),
+        other => bad_tag("shared configured target", other),
+    }
+}
+
+fn encode_shared_map(
+    map: &std::collections::BTreeMap<String, SharedTarget>,
+    w: &mut Writer,
+) -> Result<()> {
+    w.write_usize(map.len());
+    for (key, target) in map {
+        key.encode(w)?;
+        encode_shared(Some(target), w)?;
+    }
+    Ok(())
+}
+
+fn decode_shared_map(r: &mut Reader<'_>) -> Result<std::collections::BTreeMap<String, SharedTarget>> {
+    let len = r.read_len()?;
+    let mut map = std::collections::BTreeMap::new();
+    for _ in 0..len {
+        let key = String::decode(r)?;
+        let target = decode_shared(r)?
+            .ok_or_else(|| SerializationError::malformed("null shared configured target"))?;
+        map.insert(key, target);
+    }
+    Ok(map)
+}
+
+impl Decode for ConfiguredTarget {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(ConfiguredTarget {
+            label: Decode::decode(r)?,
+            configuration: Decode::decode(r)?,
+            rule_class: Decode::decode(r)?,
+            default_info: Decode::decode(r)?,
+            output_groups: Decode::decode(r)?,
+            extra_action_spec: Decode::decode(r)?,
+            extra_action_map: Decode::decode(r)?,
+            extra_action_artifacts: Decode::decode(r)?,
+            actions: Decode::decode(r)?,
+            is_test: Decode::decode(r)?,
+            typed_actions: Decode::decode(r)?,
+            providers: Decode::decode(r)?,
+            runfiles_support: Decode::decode(r)?,
+            collect_cc_coverage: Decode::decode(r)?,
+            testonly: Decode::decode(r)?,
+            visibility: Decode::decode(r)?,
+            run_environment: Decode::decode(r)?,
+            instrumented_files: Decode::decode(r)?,
+            aspect_name: Decode::decode(r)?,
+            aspect_path: Decode::decode(r)?,
+            alias_chain: Decode::decode(r)?,
+            actual_label: Decode::decode(r)?,
+            actual_rule_class: Decode::decode(r)?,
+            actual_testonly: Decode::decode(r)?,
+            is_late_bound_alias: Decode::decode(r)?,
+            created_in_symbolic_macro: Decode::decode(r)?,
+            warnings: Decode::decode(r)?,
+            alias_targets: Decode::decode(r)?,
+            actual: decode_shared(r)?,
+            incompatible: Decode::decode(r)?,
+            test_exec_group: Decode::decode(r)?,
+            test_execution_platform: Decode::decode(r)?,
+            exec_platform: Decode::decode(r)?,
+            exec_group_platforms: Decode::decode(r)?,
+            toolchains: Decode::decode(r)?,
+            toolchain_targets: decode_shared_map(r)?,
+            exec_group_toolchains: Decode::decode(r)?,
+            exec_group_toolchain_targets: {
+                let len = r.read_len()?;
+                let mut map = std::collections::BTreeMap::new();
+                for _ in 0..len {
+                    let group = String::decode(r)?;
+                    map.insert(group, decode_shared_map(r)?);
+                }
+                map
+            },
+            extra_make_variables: Decode::decode(r)?,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::{Action, ActionKind, CommandLineArgs, FileContent};
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use zel_cmdline::Label;
+    use zel_starlark::{Depset, DepsetOrder, Value};
+
+    fn label(s: &str) -> Label {
+        Label::parse_canonical(s).unwrap()
+    }
+
+    fn roundtrip(ct: &ConfiguredTarget) -> ConfiguredTarget {
+        let mut w = Writer::new();
+        ct.encode(&mut w).unwrap();
+        let bytes = w.into_bytes();
+        let mut r = Reader::new(&bytes);
+        let out = ConfiguredTarget::decode(&mut r).unwrap();
+        r.finish().unwrap();
+        out
+    }
+
+    fn artifact(owner: &Label, name: &str) -> Artifact {
+        Artifact::source(zel_vfs::PathFragment::create(name), owner.clone())
+    }
+
+    fn populated() -> ConfiguredTarget {
+        let l = label("//pkg:lib");
+        let mut config = BuildConfigurationKey::target("k8", "opt");
+        config.user_defines.insert("a".into(), "b".into());
+        config.flag_list_values.insert("//f:flag".into(), vec!["x".into()]);
+        config.platforms = vec!["//p:linux".into()];
+        let mut ct = ConfiguredTarget::new(l.clone(), config, "cc_library".into());
+        let src = artifact(&l, "pkg/a.cc");
+        ct.default_info = DefaultInfo {
+            files: vec![src.clone()],
+            data_runfiles: vec![src.clone()],
+            default_runfiles: vec![],
+            executable: Some(src.clone()),
+        };
+        ct.output_groups = OutputGroupInfo {
+            groups: BTreeMap::from([("g".to_string(), vec![src.clone()])]),
+        };
+        ct.extra_action_spec = Some(Box::new(ExtraActionSpec {
+            label: l.clone(),
+            command: "cmd".into(),
+            output_templates: vec!["t".into()],
+            inputs: vec![src.clone()],
+            requires_action_output: true,
+            execution_requirements: BTreeMap::new(),
+        }));
+        ct.extra_action_artifacts = Some(Box::new(ExtraActionArtifactsProvider {
+            direct: vec![src.clone()],
+            transitive: vec![],
+        }));
+        ct.actions = vec![
+            ActionAnalysisMetadata::FileWriteAction {
+                owner: l.clone(),
+                output: src.clone(),
+                content: b"hello".to_vec(),
+                is_executable: true,
+                inputs: vec![],
+                param_file_spec: None,
+            },
+            ActionAnalysisMetadata::SymlinkAction {
+                owner: l.clone(),
+                input_path: zel_vfs::PathFragment::create("a/b"),
+                output: src.clone(),
+                is_executable: false,
+            },
+        ];
+        let mut action = Action::new(
+            l.clone(),
+            "CppCompile",
+            ActionKind::Spawn {
+                executable: "gcc".into(),
+                arguments: vec![CommandLineArgs {
+                    args: vec!["-c".into()],
+                    param_file: None,
+                    deferred: None,
+                }],
+                shell_command: None,
+            },
+        );
+        action.inputs = vec![src.clone()];
+        action.env.insert("K".into(), "V".into());
+        ct.typed_actions = vec![
+            action,
+            Action::new(
+                l.clone(),
+                "FileWrite",
+                ActionKind::FileWrite {
+                    content: FileContent::Literal("x".into()),
+                    is_executable: false,
+                },
+            ),
+        ];
+        let transitive = Arc::new(Depset::new(DepsetOrder::Default, vec![Value::String("t".into())], vec![]).unwrap());
+        ct.providers.insert(
+            "CcInfo".into(),
+            Value::ProviderInstance {
+                provider_name: "CcInfo".into(),
+                fields: BTreeMap::from([(
+                    "libs".to_string(),
+                    Value::Depset(Arc::new(
+                        Depset::new(DepsetOrder::Default, vec![Value::String("d".into())], vec![transitive]).unwrap(),
+                    )),
+                )]),
+            },
+        );
+        ct.is_test = true;
+        ct.testonly = true;
+        ct.visibility = vec![label("//visibility:public")];
+        ct.run_environment = Some(RunEnvironment {
+            environment: BTreeMap::from([("E".to_string(), "1".to_string())]),
+            inherited_environment: vec!["HOME".into()],
+        });
+        ct.instrumented_files = Some(InstrumentedFiles::default());
+        ct.aspect_name = Some("//a:b.bzl%asp".into());
+        ct.alias_chain = vec![label("//pkg:alias")];
+        ct.actual_label = Some(label("//pkg:real"));
+        ct.actual_rule_class = Some("cc_library".into());
+        ct.actual_testonly = Some(false);
+        ct.is_late_bound_alias = true;
+        ct.created_in_symbolic_macro = true;
+        ct.warnings = vec!["warn".into()];
+        ct.alias_targets = vec![label("//pkg:real")];
+        ct.incompatible = Some(IncompatiblePlatform {
+            target_platform: label("//p:linux"),
+            constraints: vec![label("//c:x")],
+            dependency_chain: vec![],
+        });
+        ct.test_exec_group = Some("test".into());
+        ct.test_execution_platform = Some("//p:exec".into());
+        ct.exec_platform = Some("//p:exec".into());
+        ct.exec_group_platforms.insert("g".into(), "//p:exec".into());
+        ct.extra_make_variables.insert("CC".into(), "gcc".into());
+        ct.toolchains.insert("//t:type".into(), Value::String("tc".into()));
+        ct.exec_group_toolchains.insert(
+            "g".into(),
+            BTreeMap::from([("//t:type".to_string(), Value::None)]),
+        );
+        let dep = Arc::new(ConfiguredTarget::new(
+            label("//dep:t"),
+            BuildConfigurationKey::default(),
+            "toolchain".into(),
+        ));
+        ct.actual = Some(dep.clone());
+        ct.toolchain_targets.insert("//t:type".into(), dep.clone());
+        ct.exec_group_toolchain_targets
+            .insert("g".into(), BTreeMap::from([("//t:type".to_string(), dep)]));
+        ct
+    }
+
+    #[test]
+    fn populated_configured_target_roundtrips_every_field() {
+        let ct = populated();
+        let mut back = roundtrip(&ct);
+        // Depset equality is by node id, and restored nodes get content-derived ids by design:
+        // compare the provider structurally, then the rest of the target for exact equality.
+        let flatten = |ct: &ConfiguredTarget| match &ct.providers["CcInfo"] {
+            Value::ProviderInstance { fields, .. } => match &fields["libs"] {
+                Value::Depset(d) => d.to_list(),
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(flatten(&back), flatten(&ct));
+        back.providers = ct.providers.clone();
+        assert_eq!(back, ct);
+        // Shared dependency allocations stay shared after restore.
+        let a = back.actual.as_ref().unwrap();
+        assert!(Arc::ptr_eq(a, &back.toolchain_targets["//t:type"]));
+        assert!(Arc::ptr_eq(
+            a,
+            &back.exec_group_toolchain_targets["g"]["//t:type"]
+        ));
+    }
+
+    #[test]
+    fn serialization_is_deterministic_and_idempotent() {
+        let ct = populated();
+        let encode = |ct: &ConfiguredTarget| {
+            let mut w = Writer::new();
+            ct.encode(&mut w).unwrap();
+            w.into_bytes()
+        };
+        assert_eq!(encode(&ct), encode(&ct));
+        assert_eq!(encode(&roundtrip(&ct)), encode(&ct));
+    }
+
+    #[test]
+    fn targets_with_process_local_closures_have_no_codec() {
+        let mut ct = populated();
+        let mut action = Action::new(
+            label("//pkg:lib"),
+            "Translate",
+            ActionKind::FileWrite {
+                content: FileContent::Args {
+                    args: vec![],
+                    format: crate::action::ParamFileFormat::Shell,
+                    flag_groups: vec![],
+                    deferred: None,
+                },
+                is_executable: false,
+            },
+        );
+        // Plain param-file content is restorable; a deferred Starlark evaluation is not.
+        let mut w = Writer::new();
+        action.encode(&mut w).unwrap();
+        action.kind = ActionKind::BuildInfoTranslate {
+            template: artifact(&label("//pkg:lib"), "t"),
+            status_file: artifact(&label("//pkg:lib"), "s"),
+            is_volatile: false,
+            translator: BuildInfoTranslator::new("k", Arc::new(|_| Ok(vec![]))),
+        };
+        ct.typed_actions.push(action);
+        let mut w = Writer::new();
+        let err = ct.encode(&mut w).unwrap_err();
+        assert!(matches!(err, SerializationError::NoCodec(_)), "{err}");
+
+        let mut ct = populated();
+        ct.providers
+            .insert("Host".into(), Value::Host("ctx".into(), "1".into()));
+        assert!(matches!(
+            ct.encode(&mut Writer::new()),
+            Err(SerializationError::NoCodec(_))
+        ));
+    }
+}

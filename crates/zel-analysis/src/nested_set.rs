@@ -203,3 +203,61 @@ mod tests {
         assert_eq!(pre_top.to_vec(), vec!["a", "b", "c"]);
     }
 }
+
+use zel_util::serialization::{Decode as _, Encode as _};
+
+impl<E> zel_util::serialization::Encode for NNode<E>
+where
+    E: zel_util::serialization::Encode + Send + Sync + 'static,
+{
+    fn encode(&self, w: &mut zel_util::serialization::Writer) -> zel_util::serialization::Result<()> {
+        match self {
+            NNode::Leaf(e) => {
+                w.write_u8(0);
+                e.encode(w)
+            }
+            NNode::Arr(children) => {
+                w.write_u8(1);
+                // Shared sub-arrays are the point of a nested set: memoize by allocation.
+                w.write_arc(children, |children, w| children.encode(w))
+            }
+        }
+    }
+}
+
+impl<E> zel_util::serialization::Decode for NNode<E>
+where
+    E: zel_util::serialization::Decode + Send + Sync + 'static,
+{
+    fn decode(r: &mut zel_util::serialization::Reader<'_>) -> zel_util::serialization::Result<Self> {
+        match r.read_u8()? {
+            0 => Ok(NNode::Leaf(E::decode(r)?)),
+            1 => Ok(NNode::Arr(r.read_arc(|r| Vec::<NNode<E>>::decode(r))?)),
+            other => Err(zel_util::serialization::SerializationError::malformed(format!(
+                "NNode tag {other}"
+            ))),
+        }
+    }
+}
+
+impl<E> zel_util::serialization::Encode for NSet<E>
+where
+    E: zel_util::serialization::Encode + Send + Sync + 'static,
+{
+    fn encode(&self, w: &mut zel_util::serialization::Writer) -> zel_util::serialization::Result<()> {
+        self.order.encode(w)?;
+        self.children.encode(w)
+    }
+}
+
+impl<E> zel_util::serialization::Decode for NSet<E>
+where
+    E: zel_util::serialization::Decode + Send + Sync + 'static,
+{
+    fn decode(r: &mut zel_util::serialization::Reader<'_>) -> zel_util::serialization::Result<Self> {
+        Ok(NSet {
+            order: zel_util::serialization::Decode::decode(r)?,
+            children: zel_util::serialization::Decode::decode(r)?,
+        })
+    }
+}
