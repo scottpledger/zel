@@ -983,7 +983,7 @@ impl UiStateTracker {
             if a.phase < ActionPhase::Uploading {
                 a.phase = ActionPhase::Uploading;
             }
-            if !a.strategies.iter().any(|s| s == strategy) {
+            if !strategy.is_empty() && !a.strategies.iter().any(|s| s == strategy) {
                 a.strategies.push(strategy.to_string());
             }
         }
@@ -993,7 +993,7 @@ impl UiStateTracker {
             if a.phase < ActionPhase::Scheduling {
                 a.phase = ActionPhase::Scheduling;
             }
-            if !a.strategies.iter().any(|s| s == strategy) {
+            if !strategy.is_empty() && !a.strategies.iter().any(|s| s == strategy) {
                 a.strategies.push(strategy.to_string());
             }
         }
@@ -1003,7 +1003,7 @@ impl UiStateTracker {
             if a.phase < ActionPhase::Running {
                 a.phase = ActionPhase::Running;
             }
-            if !a.strategies.iter().any(|s| s == strategy) {
+            if !strategy.is_empty() && !a.strategies.iter().any(|s| s == strategy) {
                 a.strategies.push(strategy.to_string());
             }
         }

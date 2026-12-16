@@ -759,6 +759,60 @@ mod tests {
         )
     }
 
+    #[derive(Default)]
+    struct PhaseRecorder(std::sync::Mutex<Vec<String>>);
+
+    impl zel_events::ActionListener for PhaseRecorder {
+        fn action_started(&self, a: &zel_events::ActionInfo) {
+            self.0.lock().unwrap().push(format!("started {}", a.id));
+        }
+        fn action_phase(&self, id: &str, phase: zel_events::SpawnPhase, strategy: &str) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("{phase:?} {id} [{strategy}]"));
+        }
+        fn action_finished(&self, a: &zel_events::ActionInfo, _: &zel_events::ActionResultInfo) {
+            self.0.lock().unwrap().push(format!("finished {}", a.id));
+        }
+    }
+
+    #[test]
+    fn spawns_report_scheduling_then_running_between_start_and_finish() {
+        let r = root("phases");
+        let a = sh(
+            "echo hi > $1",
+            vec![],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/phase.txt")],
+        );
+        let reporter = Reporter::new();
+        let rec = std::sync::Arc::new(PhaseRecorder::default());
+        reporter.add_action_listener(rec.clone());
+        let refs = vec![&a];
+        let res = execute_actions(
+            &refs,
+            1,
+            false,
+            &r,
+            &LocalFileSystem::default(),
+            &CompactPersistentActionCache::new(),
+            &reporter,
+            &ExecOptions::default(),
+        );
+        assert!(res.actions[0].outcome.is_some());
+        let events = rec.0.lock().unwrap().clone();
+        let id = "bazel-out/k8-fastbuild/bin/pkg/phase.txt";
+        assert_eq!(
+            events,
+            vec![
+                format!("started {id}"),
+                format!("Scheduling {id} []"),
+                format!("Running {id} [local]"),
+                format!("finished {id}"),
+            ]
+        );
+    }
+
     #[test]
     fn failure_message_and_missing_outputs() {
         let r = root("fail");

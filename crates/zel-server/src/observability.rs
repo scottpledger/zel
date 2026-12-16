@@ -363,11 +363,21 @@ impl ActionListener for ActionObserver {
     fn action_started(&self, a: &ActionInfo) {
         self.ui
             .action_started(&a.id, &a.progress_message, Some(&a.owner), &a.mnemonic);
-        self.ui.action_phase(
-            &a.id,
-            zel_events::ui::ActionPhase::Running,
-            if a.is_spawn { "local" } else { "internal" },
-        );
+        // Spawns report their own phases (`action_phase`); other actions run immediately.
+        if !a.is_spawn {
+            self.ui
+                .action_phase(&a.id, zel_events::ui::ActionPhase::Running, "internal");
+        }
+    }
+
+    fn action_phase(&self, id: &str, phase: zel_events::SpawnPhase, strategy: &str) {
+        use zel_events::ui::ActionPhase;
+        let phase = match phase {
+            zel_events::SpawnPhase::CheckingCache => ActionPhase::Caching,
+            zel_events::SpawnPhase::Scheduling => ActionPhase::Scheduling,
+            zel_events::SpawnPhase::Running => ActionPhase::Running,
+        };
+        self.ui.action_phase(id, phase, strategy);
     }
 
     fn action_finished(&self, a: &ActionInfo, r: &ActionResultInfo) {

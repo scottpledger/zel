@@ -734,6 +734,13 @@ impl ExecRuntime {
             reporter.handle(Event::progress(p));
         }
         let chosen = strategies.remove(0);
+        if let Some(id) = spawn.outputs.first() {
+            reporter.action_phase(
+                id.path_string(),
+                zel_events::SpawnPhase::Running,
+                chosen.name(),
+            );
+        }
         if chosen == strategy::StrategyKind::Dynamic {
             return self.exec_dynamic_with_hooks(spawn, execroot, fs, hooks);
         }
@@ -3591,11 +3598,32 @@ fn execute_action_with_rewind(
                         }
                     )));
                 }
+                // Live phases (`SpawnCheckingCacheEvent`, `SpawnSchedulingEvent`): the action id is
+                // its primary output.
+                let phase_id = spawn_outputs
+                    .first()
+                    .map(|o| o.exec_path.path_string().to_string());
+                let announce = |phase: zel_events::SpawnPhase, strategy: &str| {
+                    if let Some(id) = &phase_id {
+                        reporter.action_phase(id, phase, strategy);
+                    }
+                };
+                if opts
+                    .runtime
+                    .as_ref()
+                    .is_some_and(|r| r.remote.as_ref().is_some_and(|x| x.has_cache()))
+                {
+                    announce(zel_events::SpawnPhase::CheckingCache, "");
+                }
+                announce(zel_events::SpawnPhase::Scheduling, "");
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
                 let _held = opts.runtime.as_ref().map(|r| {
                     r.resources
                         .acquire(&resources::ResourceSet::default_action())
                 });
+                if builtin_ijar || opts.runtime.is_none() {
+                    announce(zel_events::SpawnPhase::Running, "local");
+                }
                 let run = if builtin_ijar {
                     if let Some(rr) = remote_runner {
                         let need_paths: Vec<String> = spawn
