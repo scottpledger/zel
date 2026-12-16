@@ -73,3 +73,49 @@ fn usage_errors_exit_1_with_usage_text() {
     let o = pw().output().unwrap();
     assert!(String::from_utf8_lossy(&o.stderr).starts_with("No command specified."));
 }
+
+#[test]
+fn non_utf8_argument_does_not_panic() {
+    use std::os::unix::ffi::OsStringExt;
+    let output = pw()
+        .args(["--", "/bin/echo"])
+        .arg(std::ffi::OsString::from_vec(vec![0xff]))
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+}
+
+#[test]
+fn non_finite_timeouts_do_not_panic() {
+    for arg in [
+        "--timeout=inf",
+        "--timeout=nan",
+        "--kill_delay=inf",
+        "--kill_delay=nan",
+    ] {
+        let output = pw()
+            .args([arg, "--", "/bin/sh", "-c", "exit 0"])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{arg}: {:?}", output.status);
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn fast_exits_and_orphaned_process_groups_are_reaped() {
+    for _ in 0..50 {
+        assert!(pw()
+            .args(["--", "/bin/sh", "-c", "exit 0"])
+            .status()
+            .unwrap()
+            .success());
+    }
+    let started = std::time::Instant::now();
+    let output = pw()
+        .args(["--", "/bin/sh", "-c", "sleep 30 & exit 7"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert!(started.elapsed().as_secs() < 5);
+}

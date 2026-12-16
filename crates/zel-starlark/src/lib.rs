@@ -21,6 +21,7 @@ pub mod eval;
 pub mod profiler;
 pub mod semantics;
 pub mod syntax;
+pub mod typecheck;
 pub mod types;
 
 pub use bigint::BigInt;
@@ -58,13 +59,25 @@ pub use types::range::RangeList;
 pub use types::select::{SelectorElement, SelectorList};
 pub use types::set::StarlarkSet;
 pub use types::struct_value::StructValue;
-pub use types::value::{format_float, int_equals_float, Value, HOST_IS_IMMUTABLE, HOST_REPR};
+pub use types::value::{
+    format_float, int_equals_float, set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE,
+    HOST_REPR,
+};
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::{Arc, Mutex};
 use zel_cmdline::Label;
 use zel_vfs::{evaluate_glob, FileSystem, PathFragment};
+
+/// Whether `--experimental_starlark_type_checking` is on (the flag is a string internally:
+/// anything other than `off`/`false`/`0`/empty enables the static checker).
+pub fn type_checking_enabled(semantics: &StarlarkSemantics) -> bool {
+    !matches!(
+        semantics.experimental_starlark_type_checking.as_str(),
+        "" | "off" | "false" | "0"
+    )
+}
 
 /// Recorded rule call during `BUILD` file evaluation (e.g. `cc_binary(name = "foo", ...)`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,7 +325,7 @@ impl EvalContext {
         let tokens = lex.lex_all().map_err(|e| StarlarkError(e.to_string()))?;
         let comments = std::mem::take(&mut lex.comments);
         let standalone_lines = std::mem::take(&mut lex.standalone_comment_lines);
-        let mut parser = Parser::new(tokens);
+        let mut parser = Parser::new(tokens).with_type_syntax(self.allow_type_syntax);
         let stmts = parser.parse_module()?;
         let (doc_map, unused_docs) = extract_doc_comments(&stmts, &comments, &standalone_lines);
         *self.module_env.doc_comments.lock().unwrap() = doc_map;
@@ -504,7 +517,7 @@ impl EvalContext {
                 }
             }
         }
-        let mut parser = Parser::new(tokens);
+        let mut parser = Parser::new(tokens).with_type_syntax(self.allow_type_syntax);
         let stmts = match parser.parse_module() {
             Ok(s) => s,
             Err(e) => {
@@ -517,6 +530,15 @@ impl EvalContext {
         let (doc_map, unused_docs) = extract_doc_comments(&stmts, &comments, &standalone_lines);
         *self.module_env.doc_comments.lock().unwrap() = doc_map;
         *self.module_env.unused_doc_comments.lock().unwrap() = unused_docs;
+        if type_checking_enabled(&self.semantics) {
+            let errors: Vec<String> = typecheck::check_module(&stmts)
+                .iter()
+                .map(|e| e.to_string())
+                .collect();
+            if !errors.is_empty() {
+                return Err(errors);
+            }
+        }
         if let (Some((where_, can_load)), true) = (dot_bazel, module_file) {
             let errors: Vec<String> = check_dot_bazel_file_syntax(&stmts, where_, can_load, true)
                 .iter()
@@ -688,7 +710,7 @@ impl EvalContext {
             .check_step(self.semantics.max_computation_steps)?;
         crate::profiler::record_sample(&self.thread);
         match stmt {
-            Stmt::Pass(_) => Ok(ControlFlow::None),
+            Stmt::Pass(_) | Stmt::Var { .. } | Stmt::TypeAlias { .. } => Ok(ControlFlow::None),
             Stmt::Break(_) => Ok(ControlFlow::Break),
             Stmt::Continue(_) => Ok(ControlFlow::Continue),
             Stmt::Return(opt_expr, _) => {
@@ -786,6 +808,7 @@ impl EvalContext {
                 value,
                 location,
                 op_location,
+                ..
             } => {
                 let is_top_level_stmt = self.thread.frames.is_empty() && self.stmt_block_depth == 0;
                 match target {
@@ -891,6 +914,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -901,6 +925,7 @@ impl EvalContext {
                 let new_def = Arc::new(UserFunctionDef {
                     name: func.name.clone(),
                     params: evaluated_params,
+                    return_type: func.return_type.clone(),
                     body: func.body.clone(),
                     location: func.location.clone(),
                     module: Some(self.current_module_env()),
@@ -1916,6 +1941,15 @@ impl EvalContext {
                     ))),
                 }
             }
+            Expr::Cast { value, .. } => self.eval_expr(value),
+            Expr::IsInstance {
+                value, type_expr, ..
+            } => {
+                let v = self.eval_expr(value)?;
+                let ty = typecheck::resolve_type(type_expr, &Default::default())
+                    .map_err(|e| StarlarkError(e.to_string()))?;
+                Ok(Value::Bool(ty.matches(&v)))
+            }
             Expr::Lambda {
                 params,
                 body,
@@ -1931,6 +1965,7 @@ impl EvalContext {
                     };
                     evaluated_params.push(ParamDef {
                         name: p.name.clone(),
+                        type_annotation: p.type_annotation.clone(),
                         default: default_val,
                         is_args: p.is_args,
                         is_kwargs: p.is_kwargs,
@@ -1940,6 +1975,7 @@ impl EvalContext {
                 let user_def = Arc::new(UserFunctionDef {
                     name: "lambda".to_string(),
                     params: evaluated_params,
+                    return_type: None,
                     body: vec![Stmt::Return(Some((**body).clone()), loc.clone())],
                     location: loc.clone(),
                     module: Some(self.current_module_env()),
@@ -1981,6 +2017,7 @@ impl EvalContext {
         };
         let param = |name: &str, is_args: bool, is_kwargs: bool| ParamDef {
             name: name.to_string(),
+            type_annotation: None,
             default: None,
             is_args,
             is_kwargs,
@@ -1989,6 +2026,7 @@ impl EvalContext {
         Value::UserFunction(Arc::new(UserFunctionDef {
             name: attr.to_string(),
             params: vec![param("$args", true, false), param("$kwargs", false, true)],
+            return_type: None,
             body: vec![Stmt::Return(Some(call), loc.clone())],
             location: loc.clone(),
             module: Some(self.current_module_env()),

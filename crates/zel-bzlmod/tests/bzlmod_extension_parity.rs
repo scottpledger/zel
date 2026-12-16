@@ -23,6 +23,7 @@ fn single_version_override_patches_registry_module_and_invalidates_warm_resoluti
             ),
             ignore_dev_deps: true,
             isolated_extension_usages: false,
+            single_package_toolchain_binding: false,
             registry_url: None,
             file_name: "<bazel_tools>/MODULE.bazel".into(),
             include_reader: None,
