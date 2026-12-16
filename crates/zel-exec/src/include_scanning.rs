@@ -1020,11 +1020,11 @@ fn capture_group_count(pattern: &str) -> usize {
             '[' => in_class = true,
             ']' => in_class = false,
             '(' if !in_class => {
-                if chars.get(i + 1) != Some(&'?') {
-                    count += 1;
-                } else if chars.get(i + 2) == Some(&'<')
-                    && !matches!(chars.get(i + 3), Some('=') | Some('!'))
-                {
+                let plain = chars.get(i + 1) != Some(&'?');
+                let named = chars.get(i + 1) == Some(&'?')
+                    && chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=') | Some('!'));
+                if plain || named {
                     count += 1;
                 }
             }
