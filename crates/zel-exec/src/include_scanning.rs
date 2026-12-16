@@ -888,12 +888,16 @@ impl IncludeHints {
             }
             if let Some(filter) = tokens.get(3) {
                 // A recursive wildcard must occupy a whole path segment (`**/x`, not `**.h`).
-                if filter
-                    .split('/')
-                    .any(|segment| segment.contains("**") && segment != "**")
+                if filter.starts_with('/')
+                    || filter.split('/').any(|segment| {
+                        segment.is_empty()
+                            || segment == "."
+                            || segment == ".."
+                            || (segment.contains("**") && segment != "**")
+                    })
                 {
                     return Err(IncludeScanError(format!(
-                        "Invalid hint glob on: {line}\n  recursive wildcard must be its own segment"
+                        "Invalid hint glob on: {line}\n  segments must be non-empty, not `.`/`..`, and `**` must be its own segment"
                     )));
                 }
             }
