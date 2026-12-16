@@ -489,9 +489,6 @@ fn run_locked(
             if cancel.load(Ordering::SeqCst) {
                 return Ok((interrupted(d), false));
             }
-            if req.block_for_lock {
-                d.preempt_eligible_commands();
-            }
             // The client may give up while it waits for the lock.
             match st.recv(Some(Instant::now())) {
                 Ok(Event::Reset(_)) => {
@@ -504,6 +501,10 @@ fn run_locked(
                     return Ok((interrupted(d), false));
                 }
                 _ => {}
+            }
+            // Only a waiter whose client is still connected may preempt the running command.
+            if req.block_for_lock {
+                d.preempt_eligible_commands();
             }
             if timeout == Some(Duration::ZERO) {
                 let msg = format!("Another command ({other}) is running. Exiting immediately.");
