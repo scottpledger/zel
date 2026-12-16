@@ -6179,6 +6179,77 @@ probe = rule(implementation = _impl, fragments = ["java"])
 }
 
 #[test]
+fn ctx_features_stay_mutable_and_run_shell_accepts_sequences_when_not_incompatible() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _mutate_impl(ctx):
+    # rules_cc `cc_binary` appends to `ctx.features`; Bazel returns a thread-owned mutable copy.
+    ctx.features.append("x")
+    ctx.disabled_features.append("y")
+    return []
+
+mutate = rule(implementation = _mutate_impl)
+
+def _shell_impl(ctx):
+    out = ctx.actions.declare_file("o.txt")
+    ctx.actions.run_shell(outputs = [out], command = ["/bin/echo", "hi"])
+    return [DefaultInfo(files = depset([out]))]
+
+shell = rule(implementation = _shell_impl)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'mutate', 'shell')\nmutate(name = 'm')\nshell(name = 's')\n",
+        ),
+    ]);
+    let resolver = || {
+        TargetResolver::new(
+            PackageLoader::new(LoaderConfig::new(
+                ws.fs.clone(),
+                Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+            )),
+            AnalysisConfig::new(),
+        )
+    };
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver()
+        .analyze(&Label::parse_canonical("//:m").unwrap(), &cfg)
+        .unwrap();
+
+    // Default: sequences are rejected.
+    let err = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("--incompatible_run_shell_command_string=false"),
+        "{err}"
+    );
+
+    // `--noincompatible_run_shell_command_string`: the sequence is the whole command line.
+    let mut cfg = cfg.clone();
+    cfg.options.insert(
+        "incompatible_run_shell_command_string".into(),
+        "false".into(),
+    );
+    let ct = resolver()
+        .analyze(&Label::parse_canonical("//:s").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::Spawn {
+        executable,
+        arguments,
+        ..
+    } = &ct.typed_actions[0].kind
+    else {
+        panic!("expected Spawn");
+    };
+    assert_eq!(executable, "/bin/echo");
+    assert_eq!(arguments[0].args, vec!["hi".to_string()]);
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (

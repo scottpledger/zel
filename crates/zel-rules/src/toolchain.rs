@@ -61,6 +61,7 @@ pub fn host_platform(platforms_repo: &str) -> Arc<ConfiguredTarget> {
         vec![
             ("label", Value::Label(lab(&format!("@{r}//os:os")))),
             ("default_constraint_value", Value::None),
+            ("has_default_constraint_value", Value::Bool(false)),
             (
                 "refines_constraint_values",
                 zel_analysis::starlark_rule::mk_list(vec![]),
@@ -83,6 +84,7 @@ pub fn host_platform(platforms_repo: &str) -> Arc<ConfiguredTarget> {
         vec![
             ("label", Value::Label(lab(&format!("@{r}//cpu:cpu")))),
             ("default_constraint_value", Value::None),
+            ("has_default_constraint_value", Value::Bool(false)),
             (
                 "refines_constraint_values",
                 zel_analysis::starlark_rule::mk_list(vec![]),
