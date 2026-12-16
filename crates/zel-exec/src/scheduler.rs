@@ -505,7 +505,18 @@ fn execute_actions_once(
                         let cat = o.failure.as_ref().is_some_and(|f| f.catastrophic);
                         (o.succeeded(), cat, Some(o), None)
                     }
-                    Err(e) => (false, true, None, Some(e.to_string())),
+                    Err(e) => {
+                        // An unadorned OS error ("No such file or directory (os error 2)") gives
+                        // no hint which action or path failed; say which.
+                        let target = uniq[idx]
+                            .outputs()
+                            .first()
+                            .map(|o| o.exec_path.path_string().to_string())
+                            .unwrap_or_default();
+                        let msg =
+                            format!("{} action '{}' failed: {e}", uniq[idx].mnemonic(), target);
+                        (false, true, None, Some(msg))
+                    }
                 };
                 st.results[idx] = outcome;
                 st.io_errors[idx] = err;
