@@ -179,6 +179,19 @@ impl Ws {
         }
     }
 
+    /// Simulates a daemon restart: a fresh runtime over the same workspace and output base.
+    fn restart(&mut self) {
+        let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
+        let p = |s: &str| PathFragment::create(self.root.join(s).to_str().unwrap());
+        let dirs = BlazeDirectories {
+            workspace_dir: PathFragment::create(self.ws.to_str().unwrap()),
+            output_base: p("ob"),
+            install_base: p("ib"),
+            output_user_root: p("ur"),
+        };
+        self.rt = BlazeRuntime::new(dirs, fs, 1);
+    }
+
     fn write(&self, rel: &str, content: &str) {
         let p = self.ws.join(rel);
         if let Some(parent) = p.parent() {
@@ -640,6 +653,118 @@ use_repo(ext, "local_data")
         line_count(&fetch_log),
         5,
         "build after clean must re-fetch local = True repo"
+    );
+}
+
+#[test]
+fn first_warm_build_after_lockfile_writing_cold_build_reuses_cached_extensions() {
+    let w = Ws::new("warm-after-lockfile-write");
+    let fetch_log = w.root.join("fetch_count.log");
+    let ext_log = w.root.join("ext_count.log");
+
+    w.write("watched.txt", "v1");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "local_data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    val = rctx.read(Label("//:watched.txt")).strip()
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", "PREFIX:" + val + "\n")
+
+_local_repo = repository_rule(
+    implementation = _repo_impl,
+    local = True,
+)
+
+def _ext_impl(mctx):
+    {append_ext}
+    _local_repo(name = "local_data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "fetch"),
+            append_ext = starlark_append_line_exec("mctx", &ext_log, "ext"),
+        ),
+    );
+    w.write(
+        "defs.bzl",
+        r#"
+def _emit_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    inp = ctx.file.src
+    ctx.actions.expand_template(
+        template = inp,
+        output = out,
+        substitutions = {"PREFIX:": ctx.attr.tag + ":"},
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+emit = rule(
+    implementation = _emit_impl,
+    attrs = {
+        "src": attr.label(allow_single_file = True),
+        "tag": attr.string(),
+    },
+)
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load("//:defs.bzl", "emit")
+exports_files(["watched.txt"])
+emit(name = "app", src = "@local_data//:val.txt", tag = "t1")
+"#,
+    );
+
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // 1. Cold build under the default `--lockfile_mode=update` writes MODULE.bazel.lock.
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        w.ws.join("MODULE.bazel.lock").exists(),
+        "cold build must write MODULE.bazel.lock: {err}"
+    );
+    assert_eq!(line_count(&ext_log), 1, "extension should run once cold");
+    let r1 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+
+    // 2. The first warm build must not re-evaluate the extension or drop the analysis cache
+    //    because of the lockfile the previous command wrote itself.
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        !w.rt.repo_resolver.was_invalidated_this_command(),
+        "first warm build must reuse the cached Bzlmod session"
+    );
+    assert_eq!(
+        line_count(&ext_log),
+        1,
+        "first warm build must not re-evaluate module extensions"
+    );
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "no re-fetch on the first warm build"
+    );
+    let r2 = w.rt.last_resolver.lock().unwrap().clone().unwrap();
+    assert!(
+        Arc::ptr_eq(&r1, &r2),
+        "first warm build must reuse the TargetResolver analysis cache"
     );
 }
 
@@ -1477,4 +1602,57 @@ consumer(name = "app")
         "//:process_wrapper_like",
     ]);
     assert_eq!(code3, 0, "direct root build failed:\n{err3}");
+}
+
+#[test]
+fn first_build_after_daemon_restart_reuses_extension_results_from_lockfile() {
+    let mut w = Ws::new("restart-after-lockfile-write");
+    let ext_log = w.root.join("ext_count.log");
+    w.write("watched.txt", "v1");
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "local_data")
+"#,
+    );
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    val = rctx.read(Label("//:watched.txt")).strip()
+    rctx.file("BUILD.bazel", 'exports_files(["val.txt"])\n')
+    rctx.file("val.txt", "PREFIX:" + val + "\n")
+
+_local_repo = repository_rule(implementation = _repo_impl, local = True)
+
+def _ext_impl(mctx):
+    {append_ext}
+    _local_repo(name = "local_data")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_ext = starlark_append_line_exec("mctx", &ext_log, "ext"),
+        ),
+    );
+    w.write("BUILD", "exports_files([\"x\"])\n");
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+    let (code, _, err) = w.run(&["build", "@local_data//:val.txt"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(w.ws.join("MODULE.bazel.lock").exists());
+    assert_eq!(line_count(&ext_log), 1);
+    w.restart();
+    let (code, _, err) = w.run(&["build", "@local_data//:val.txt"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&ext_log),
+        1,
+        "a restarted daemon must take the extension result from MODULE.bazel.lock"
+    );
 }
