@@ -303,11 +303,22 @@ impl RepoContentsCache {
 
     /// Garbage collection: deletes entries older than `max_age` as well as identical duplicate entries.
     pub fn run_gc(&self, max_age: Duration) -> io::Result<()> {
+        self.run_gc_cancellable(max_age, None)
+    }
+
+    /// Like [`run_gc`](Self::run_gc), but stops early (keeping everything not yet visited) once
+    /// `cancel` is set, so an idle-time pass never holds the exclusive lock against new work.
+    pub fn run_gc_cancellable(
+        &self,
+        max_age: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<()> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
         if !self.path.exists() {
             return Ok(());
         }
         // Exclude concurrent cache users; if another process is using or collecting the cache, skip.
-        let Some(_lock) = GcLock::acquire(&self.path, true, false)? else {
+        let Some(lock) = GcLock::acquire(&self.path, true, false)? else {
             return Ok(());
         };
         let cutoff = if max_age.is_zero() {
@@ -329,6 +340,9 @@ impl RepoContentsCache {
         };
 
         for entry in entries.flatten() {
+            if cancelled() {
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
@@ -363,6 +377,9 @@ impl RepoContentsCache {
             candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
             for (mtime, cand) in candidates {
+                if cancelled() {
+                    break;
+                }
                 let is_expired = cutoff.is_some_and(|c| mtime < c);
                 let is_duplicate = if is_expired {
                     false
@@ -382,7 +399,9 @@ impl RepoContentsCache {
             }
         }
 
-        // Clean up trash directory
+        // Everything evictable has been renamed into the trash; release the lock before the
+        // (slow) recursive delete so cache users are not blocked behind it.
+        drop(lock);
         let _ = remove_dir_all(&trash_dir);
         let _ = fs::create_dir_all(&trash_dir);
         Ok(())
@@ -566,5 +585,21 @@ mod tests {
         assert_eq!(idle_gc_config(&ob), Some(cfg));
         register_idle_gc(&ob, None);
         assert_eq!(idle_gc_config(&ob), None);
+    }
+
+    #[test]
+    fn cancelled_gc_keeps_entries() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        fs::write(entry.join("repo.recorded_inputs"), "x").unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cache = RepoContentsCache::new(&base);
+        cache
+            .run_gc_cancellable(Duration::from_secs(1), Some(&cancel))
+            .unwrap();
+        assert!(entry.join("repo").exists());
+        let _ = fs::remove_dir_all(&base);
     }
 }

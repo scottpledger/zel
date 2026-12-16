@@ -117,12 +117,13 @@ struct ActiveDiskCacheGc {
 
 fn run_repo_contents_cache_gc_task(
     cfg: &zel_bzlmod::repo_contents_cache::IdleGcConfig,
+    cancel: &AtomicBool,
     output_base: &std::path::Path,
     server_pid: u32,
 ) {
     let started = Instant::now();
     let cache = zel_bzlmod::repo_contents_cache::RepoContentsCache::new(&cfg.cache_path);
-    let msg = match cache.run_gc(cfg.max_age) {
+    let msg = match cache.run_gc_cancellable(cfg.max_age, Some(cancel)) {
         Ok(()) => format!(
             "I Repo contents cache GC of {} finished in {:.3}s.",
             cfg.cache_path.display(),
@@ -707,7 +708,7 @@ pub fn serve_grpc(
     let mut idle_tasks_done = false;
     let mut active_disk_cache_gc: Option<ActiveDiskCacheGc> = None;
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
-    let mut repo_cache_gc: Option<std::thread::JoinHandle<()>> = None;
+    let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<()>)> = None;
     let mut repo_cache_gc_done_epoch: Option<u64> = None;
     let mut pid_file_lost = false;
     loop {
@@ -870,9 +871,15 @@ pub fn serve_grpc(
         }
         // `--idle_server_tasks` + `--repo_contents_cache_gc_*`: collect the repo contents cache once
         // per idle period after `repo_contents_cache_gc_idle_delay`.
-        if repo_cache_gc.as_ref().is_some_and(|h| h.is_finished()) {
-            if let Some(h) = repo_cache_gc.take() {
+        if repo_cache_gc.as_ref().is_some_and(|(_, h)| h.is_finished()) {
+            if let Some((_, h)) = repo_cache_gc.take() {
                 let _ = h.join();
+            }
+        }
+        // Renewed activity cancels a running pass so it never holds the cache lock against it.
+        if let Some((cancel, _)) = &repo_cache_gc {
+            if !no_running_cmd || d.active_connections.load(Ordering::SeqCst) > 0 {
+                cancel.store(true, Ordering::SeqCst);
             }
         }
         if d.cfg.idle_server_tasks
@@ -889,14 +896,21 @@ pub fn serve_grpc(
                         && *d.running.lock().unwrap() == 0
                     {
                         let server_pid = d.rt.server_pid;
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let cancel_bg = Arc::clone(&cancel);
                         match std::thread::Builder::new()
                             .name("zel-repo-contents-cache-gc".into())
                             .spawn(move || {
-                                run_repo_contents_cache_gc_task(&gc_cfg, &output_base, server_pid)
+                                run_repo_contents_cache_gc_task(
+                                    &gc_cfg,
+                                    &cancel_bg,
+                                    &output_base,
+                                    server_pid,
+                                )
                             }) {
                             Ok(handle) => {
                                 repo_cache_gc_done_epoch = Some(epoch);
-                                repo_cache_gc = Some(handle);
+                                repo_cache_gc = Some((cancel, handle));
                             }
                             Err(err) => {
                                 let _ = zel_exec::layout::append_server_log(
@@ -919,7 +933,8 @@ pub fn serve_grpc(
             break;
         }
     }
-    if let Some(h) = repo_cache_gc.take() {
+    if let Some((cancel, h)) = repo_cache_gc.take() {
+        cancel.store(true, Ordering::SeqCst);
         let _ = h.join();
     }
     zel_bzlmod::repo_contents_cache::register_idle_gc(

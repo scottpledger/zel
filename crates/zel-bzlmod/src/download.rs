@@ -1283,7 +1283,12 @@ impl Downloader {
         if let Some(c) = &checksum {
             if let Ok(existing) = fs::read(&req.output) {
                 if c.matches(&existing) {
-                    self.set_mode(&req.output, req.executable)?;
+                    if req.executable && self.cache_hardlinks {
+                        // The output may be a hardlink of the cache entry; chmod must not touch it.
+                        self.write_output(&req.output, &existing, true)?;
+                    } else {
+                        self.set_mode(&req.output, req.executable)?;
+                    }
                     return finish(&existing, String::new(), true);
                 }
             }
@@ -1706,46 +1711,68 @@ impl Downloader {
     }
 
     /// Mid-body resume (`RetryingInputStream`): when a transfer broke off after some bytes and the
-    /// server advertised `Accept-Ranges: bytes`, re-request `Range: bytes=<offset>-` (up to
-    /// `retries` times) and append the `206` continuation. Any other outcome is the original error.
+    /// server advertised `Accept-Ranges: bytes`, re-request `Range: bytes=<offset>-` and append the
+    /// `206` continuation. Resuming needs a way to know the entity did not change: a strong `ETag`
+    /// (sent as `If-Range`) or a checksum (`verified_later`) that the assembled body is checked
+    /// against. Any other outcome is the original error. The attempts come out of the same budget
+    /// as the outer retry loop (`self.retries - attempt`).
     fn resume_partial(
         &self,
         url: &Url,
         headers: &[(String, String)],
         attempt: u32,
-        err: FetchError,
+        verified_later: bool,
+        mut err: FetchError,
     ) -> Result<SingleHopResponse, FetchError> {
-        let Some(partial) = err.partial.as_deref() else {
+        let Some(partial) = err.partial.take() else {
             return Err(err);
         };
+        let SingleHopResponse {
+            code,
+            reason,
+            headers: resp_headers,
+            mut body,
+        } = *partial;
         let header = |h: &[(String, String)], k: &str| {
             h.iter().rev().find(|(n, _)| n == k).map(|(_, v)| v.clone())
         };
-        let accepts_ranges = header(&partial.headers, "accept-ranges")
+        let accepts_ranges = header(&resp_headers, "accept-ranges")
             .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
-        if partial.code != 200 || partial.body.is_empty() || !accepts_ranges {
+        let etag = header(&resp_headers, "etag").filter(|v| !v.starts_with("W/"));
+        if code != 200 || body.is_empty() || !accepts_ranges || (etag.is_none() && !verified_later)
+        {
             return Err(err);
         }
-        let expected_len =
-            header(&partial.headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
-        let etag = header(&partial.headers, "etag").filter(|v| !v.starts_with("W/"));
-        let mut body = partial.body.clone();
-        let (code, reason, resp_headers) = (
-            partial.code,
-            partial.reason.clone(),
-            partial.headers.clone(),
-        );
-        let mut last_err = err;
-        let mut finished_cleanly = false;
-        let complete = |body: &[u8], clean: bool| match expected_len {
-            Some(n) => body.len() as u64 >= n,
-            None => clean,
+        // The total entity size, from `Content-Length` and later `Content-Range` totals.
+        let mut total =
+            header(&resp_headers, "content-length").and_then(|v| v.trim().parse::<u64>().ok());
+        // `bytes <start>-<end>/<total>` -> (start, end, total)
+        let parse_range = |r: &SingleHopResponse| -> Option<(usize, usize, Option<u64>)> {
+            if r.code != 206 {
+                return None;
+            }
+            let v = header(&r.headers, "content-range")?;
+            let v = v.trim().strip_prefix("bytes ")?;
+            let (span, tot) = v.split_once('/')?;
+            let (start, end) = span.split_once('-')?;
+            Some((
+                start.trim().parse().ok()?,
+                end.trim().parse().ok()?,
+                tot.trim().parse().ok(),
+            ))
         };
-        for resume_attempt in 0..self.retries {
-            if complete(&body, finished_cleanly) {
+        let mut finished_cleanly = false;
+        let mut last_err = err;
+        let budget = self.retries.saturating_sub(attempt);
+        for resume_attempt in 0..budget {
+            if total.is_some_and(|n| body.len() as u64 >= n) {
                 break;
             }
-            std::thread::sleep(self.retry_wait);
+            let mut wait = self.retry_wait;
+            if !self.retry_max_timeout.is_zero() {
+                wait = wait.min(self.retry_max_timeout);
+            }
+            std::thread::sleep(wait);
             let mut h: Vec<(String, String)> = headers
                 .iter()
                 .filter(|(k, _)| {
@@ -1757,55 +1784,71 @@ impl Downloader {
             if let Some(e) = &etag {
                 h.push(("If-Range".to_string(), e.clone()));
             }
-            let continuation = |r: &SingleHopResponse, len: usize| -> bool {
-                r.code == 206
-                    && header(&r.headers, "content-range")
-                        .and_then(|v| {
-                            v.trim()
-                                .strip_prefix("bytes ")
-                                .and_then(|r| r.split(['-', '/']).next().map(str::to_string))
-                        })
-                        .and_then(|start| start.trim().parse::<usize>().ok())
-                        == Some(len)
-            };
             match self.single_hop(url, &h, attempt.saturating_add(resume_attempt + 1)) {
-                Ok(r) if continuation(&r, body.len()) => {
-                    body.extend_from_slice(&r.body);
-                    finished_cleanly = true;
-                }
-                // The server ignored the range (or the entity changed): take the fresh full body.
-                Ok(r) if r.code == 200 => return Ok(r),
-                // Retryable statuses are retried like transport failures (`HttpConnector`).
-                Ok(r)
-                    if r.code == 403
+                Ok(r) => {
+                    if let Some((start, end, tot)) = parse_range(&r) {
+                        // A complete continuation covers exactly its advertised span, and its
+                        // total must agree with what is already known.
+                        let consistent = start == body.len()
+                            && end + 1 == start + r.body.len()
+                            && tot.is_none_or(|t| {
+                                total.is_none_or(|k| k == t) && t as usize == end + 1
+                            });
+                        if !consistent {
+                            return Err(fe("Inconsistent Content-Range in resumed response", true));
+                        }
+                        total = total.or(tot);
+                        body.extend_from_slice(&r.body);
+                        finished_cleanly = true;
+                    } else if r.code == 200 {
+                        // The server ignored the range (or the entity changed): take the fresh body.
+                        return Ok(r);
+                    } else if r.code == 403
                         || r.code == 408
                         || r.code == 429
-                        || ((500..600).contains(&r.code) && r.code != 501 && r.code != 505) =>
-                {
-                    last_err = fe(format!("GET returned {}", r.code), true);
+                        || ((500..600).contains(&r.code) && r.code != 501 && r.code != 505)
+                    {
+                        // Retryable statuses are retried like transport failures.
+                        last_err = fe(format!("GET returned {}", r.code), true);
+                    } else {
+                        return Err(last_err);
+                    }
                 }
-                Ok(_) => return Err(last_err),
-                Err(e) => {
-                    if let Some(p) = e.partial.as_deref() {
-                        if continuation(p, body.len()) {
+                Err(mut e) => {
+                    if let Some(p) = e.partial.take() {
+                        // Only the start can be checked for a truncated continuation.
+                        if parse_range(&p).is_some_and(|(start, _, tot)| {
+                            start == body.len() && tot.is_none_or(|t| total.is_none_or(|k| k == t))
+                        }) {
+                            if total.is_none() {
+                                total = parse_range(&p).and_then(|(_, _, t)| t);
+                            }
                             body.extend_from_slice(&p.body);
                         }
                     }
                     last_err = e;
                 }
             }
+            if finished_cleanly && total.is_none_or(|n| body.len() as u64 >= n) {
+                break;
+            }
+            finished_cleanly = false;
         }
-        if expected_len.is_some_and(|n| body.len() as u64 != n) {
-            return Err(fe(
-                format!(
-                    "Download size mismatch: Content-Length was {} but got {} bytes",
-                    expected_len.unwrap_or_default(),
-                    body.len()
-                ),
-                true,
-            ));
-        }
-        if !complete(&body, finished_cleanly) {
+        let complete = match total {
+            Some(n) => body.len() as u64 == n,
+            None => finished_cleanly,
+        };
+        if !complete {
+            if let Some(n) = total {
+                return Err(fe(
+                    format!(
+                        "Download size mismatch: Content-Length was {} but got {} bytes",
+                        n,
+                        body.len()
+                    ),
+                    true,
+                ));
+            }
             return Err(fe(last_err.msg, true));
         }
         Ok(SingleHopResponse {
@@ -1837,7 +1880,13 @@ impl Downloader {
             let resp = match url.scheme.as_str() {
                 "http" | "https" => match self.single_hop(&url, &headers, attempt) {
                     Ok(r) => r,
-                    Err(e) => self.resume_partial(&url, &headers, attempt, e)?,
+                    Err(e) => self.resume_partial(
+                        &url,
+                        &headers,
+                        attempt,
+                        !req.sha256.is_empty() || !req.integrity.is_empty(),
+                        e,
+                    )?,
                 },
                 other => {
                     return Err(fe(
@@ -2261,11 +2310,20 @@ fn http_single_hop_direct_or_http_proxy(
     if chunked {
         loop {
             line.clear();
-            if let Err(e) = r.read_line(&mut line) {
-                return Err(fe_partial(
-                    format!("Error reading chunk: {}", e),
-                    partial(&reason, &hdrs, body),
-                ));
+            match r.read_line(&mut line) {
+                Ok(0) => {
+                    return Err(fe_partial(
+                        "Premature end of chunked body".to_string(),
+                        partial(&reason, &hdrs, body),
+                    ))
+                }
+                Err(e) => {
+                    return Err(fe_partial(
+                        format!("Error reading chunk: {}", e),
+                        partial(&reason, &hdrs, body),
+                    ))
+                }
+                Ok(_) => {}
             }
             let size_s = line.trim().split(';').next().unwrap_or("").to_string();
             let size = usize::from_str_radix(&size_s, 16)
@@ -2273,14 +2331,24 @@ fn http_single_hop_direct_or_http_proxy(
             if size == 0 {
                 break;
             }
+            // Bytes of an unfinished chunk are real entity bytes and are kept for resumption.
             let start_idx = body.len();
-            body.resize(start_idx + size, 0);
+            let read = r.by_ref().take(size as u64).read_to_end(&mut body);
+            let got = body.len() - start_idx;
+            if let Err(e) = read {
+                return Err(fe_partial(
+                    format!("Premature end of chunked body: {}", e),
+                    partial(&reason, &hdrs, body),
+                ));
+            }
+            if got < size {
+                return Err(fe_partial(
+                    "Premature end of chunked body".to_string(),
+                    partial(&reason, &hdrs, body),
+                ));
+            }
             let mut crlf = [0u8; 2];
-            if let Err(e) = r
-                .read_exact(&mut body[start_idx..])
-                .and_then(|_| r.read_exact(&mut crlf))
-            {
-                body.truncate(start_idx);
+            if let Err(e) = r.read_exact(&mut crlf) {
                 return Err(fe_partial(
                     format!("Premature end of chunked body: {}", e),
                     partial(&reason, &hdrs, body),
@@ -3267,7 +3335,7 @@ mod tests {
                 .lines()
                 .find_map(|l| l.strip_prefix("Range: bytes="));
             match (i, range) {
-                (0, None) => b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\n\r\nab"
+                (0, None) => b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\nETag: \"v1\"\r\n\r\nab"
                     .to_vec(),
                 // A retryable status must not abort recovery.
                 (1, Some("2-")) => {
@@ -3289,6 +3357,46 @@ mod tests {
         ));
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(fs::read(d.join("out")).unwrap(), b"abcdef");
+    }
+
+    #[test]
+    fn http_resume_requires_validator_and_consistent_content_range() {
+        if !net_ok() {
+            return;
+        }
+        let d = tmpdir("http-range-validate");
+        // No ETag and no checksum: a resume could splice two entity versions, so it is refused.
+        let (port, seen) = serve(4, |_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nAccept-Ranges: bytes\r\n\r\nabc".to_vec()
+        });
+        let mut dl = quick();
+        dl.retries = 3;
+        let e = dl
+            .download(&req(
+                vec![format!("http://127.0.0.1:{port}/f")],
+                d.join("a"),
+            ))
+            .unwrap_err();
+        assert!(e.contains("Download size mismatch"), "{e}");
+        assert!(seen.lock().unwrap().iter().all(|r| !r.contains("Range:")));
+        // A continuation whose span ends before the advertised total is rejected.
+        let n = std::sync::atomic::AtomicUsize::new(0);
+        let (port, _) = serve(2, move |_, _| {
+            if n.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                b"HTTP/1.1 200 OK\r\nAccept-Ranges: bytes\r\nETag: \"v\"\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n"
+                    .to_vec()
+            } else {
+                b"HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 3-4/6\r\nContent-Length: 2\r\n\r\nde"
+                    .to_vec()
+            }
+        });
+        let e = dl
+            .download(&req(
+                vec![format!("http://127.0.0.1:{port}/f")],
+                d.join("b"),
+            ))
+            .unwrap_err();
+        assert!(!d.join("b").exists(), "{e}");
     }
 
     #[test]
