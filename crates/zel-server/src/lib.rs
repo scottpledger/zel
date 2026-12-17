@@ -2909,7 +2909,8 @@ impl BlazeRuntime {
         let use_action_cache = exec_phase::opt_bool(&parsed, "use_action_cache", true);
         let mut build_out = {
             let cache_guard = self.action_cache.lock().unwrap();
-            let dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
+            let dummy_cache =
+                zel_exec::action_cache::CompactPersistentActionCache::new().without_statistics();
             let action_cache = if use_action_cache {
                 &*cache_guard
             } else {
