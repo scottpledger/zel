@@ -1707,6 +1707,17 @@ impl ConfiguredTargetFunction {
     }
 }
 
+/// An analysis failure is persistent (cached) unless the command was cancelled while it ran: a
+/// "command interrupted" error from a cancelled or preempted command must not be reused by the
+/// next build, so it is transient.
+pub fn analysis_error(message: String) -> SkyFunctionError {
+    if zel_util::cancel::global_cancel_requested() {
+        SkyFunctionError::transient(message)
+    } else {
+        SkyFunctionError::persistent(message)
+    }
+}
+
 impl SkyFunction for ConfiguredTargetFunction {
     fn compute(
         &self,
@@ -1725,9 +1736,7 @@ impl SkyFunction for ConfiguredTargetFunction {
         if let Some(setup) = &self.analysis {
             let (loader, acfg, cfg) = setup();
             let resolver = zel_rules::TargetResolver::new(loader, acfg);
-            let ct = resolver
-                .analyze(label, &cfg)
-                .map_err(SkyFunctionError::persistent)?;
+            let ct = resolver.analyze(label, &cfg).map_err(analysis_error)?;
             return Ok(Some(Arc::new(ConfiguredTargetValue {
                 configured_target: (*ct).clone(),
             })));
@@ -1767,8 +1776,7 @@ impl SkyFunction for ConfiguredTargetFunction {
             }
         };
 
-        let ct =
-            analyze_target(&target, &self.default_config).map_err(SkyFunctionError::persistent)?;
+        let ct = analyze_target(&target, &self.default_config).map_err(analysis_error)?;
         Ok(Some(Arc::new(ConfiguredTargetValue {
             configured_target: ct,
         })))
