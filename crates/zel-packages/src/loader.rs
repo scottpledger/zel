@@ -364,6 +364,8 @@ struct PackageState {
     events: Vec<PackageEvent>,
     contains_errors: bool,
     lazy_target: Option<String>,
+    /// Set when a target-scoped load dropped macro calls it did not need (a partial package).
+    lazy_skipped_macros: bool,
     glob_io_error: Option<String>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
@@ -979,6 +981,7 @@ impl PackageLoader {
             events: Vec::new(),
             contains_errors: false,
             lazy_target: lazy_target.map(str::to_string),
+            lazy_skipped_macros: false,
             glob_io_error: None,
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
@@ -1301,7 +1304,8 @@ impl PackageLoader {
             contains_errors: s.contains_errors,
         };
         // A target-scoped load that left macro calls unexpanded is only part of the package.
-        let partial_piece = lazy_target.is_some() && !s.macro_queue.is_empty();
+        let partial_piece =
+            lazy_target.is_some() && (s.lazy_skipped_macros || !s.macro_queue.is_empty());
         if fatal.is_none() && !partial_piece && crate::metrics::has_listener() {
             crate::metrics::notify(&crate::metrics::PackageLoadMetrics {
                 name: if id.repository().is_main() {
