@@ -3036,7 +3036,13 @@ pub(crate) fn run_tests(
             )
             .unwrap_or_default()
         };
-        let resources =
+        let resources = if using_local_test_jobs {
+            // `LOCAL_TEST_JOBS_BASED_RESOURCES`: a slot, no CPU or memory.
+            resources::ResourceSet {
+                local_test_count: 1,
+                ..Default::default()
+            }
+        } else {
             resources::ResourceSet::try_for_test_with(&attrs.size, &attrs.tags, &default_overrides)
                 .unwrap_or_else(|e| {
                     // Invalid `cpu:` / `resources:` tags are ignored (size defaults apply) with a
@@ -3044,7 +3050,8 @@ pub(crate) fn run_tests(
                     reporter.handle(zel_events::Event::warning(None, format!("{label}: {e}")));
                     resources::ResourceSet::try_for_test_with(&attrs.size, &[], &default_overrides)
                         .expect("size defaults are valid")
-                });
+                })
+        };
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
             inputs,
