@@ -73,7 +73,8 @@ struct TargetIdentity {
     label: String,
     configuration: crate::BuildConfigurationKey,
     aspect_name: Option<String>,
-    aspect_path: Vec<usize>,
+    /// Aspect ids with their parameters (parameterized applications are distinct targets).
+    aspect_path: Vec<(usize, String)>,
     rule_class: String,
 }
 
@@ -83,7 +84,11 @@ impl TargetIdentity {
             label: ct.label.canonical_form(),
             configuration: ct.configuration.clone(),
             aspect_name: ct.aspect_name.clone(),
-            aspect_path: ct.aspect_path.iter().map(|(i, _)| *i).collect(),
+            aspect_path: ct
+                .aspect_path
+                .iter()
+                .map(|(i, params)| (*i, format!("{params:?}")))
+                .collect(),
             rule_class: ct.rule_class.clone(),
         }
     }
