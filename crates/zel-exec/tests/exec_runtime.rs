@@ -375,10 +375,10 @@ fn discovered_inputs_from_depfile_invalidate_the_action() {
 #[test]
 fn depfile_parser() {
     assert_eq!(
-        parse_depfile("out.o: a.c \\\n  b.h c\\ d.h\nother.o: x.h\n"),
+        parse_depfile("out.o: a.c \\\n  b.h c\\ d.h\nother.o: x.h\n").unwrap(),
         vec!["a.c", "b.h", "c d.h", "x.h"]
     );
-    assert!(parse_depfile("").is_empty());
+    assert!(parse_depfile("").unwrap().is_empty());
 }
 
 #[test]

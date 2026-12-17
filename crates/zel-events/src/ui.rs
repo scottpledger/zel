@@ -708,6 +708,10 @@ struct ActionState {
     strategies: Vec<String>,
     progress: Option<(String, String)>,
     seq: u64,
+    /// `ActionExecutionStatusReporter` status ("Preparing", "Scanning", "Scheduling",
+    /// "Running (strategy)") and when the action entered it.
+    status: String,
+    status_nanos: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -985,6 +989,8 @@ impl UiStateTracker {
                 strategies: Vec::new(),
                 progress: None,
                 seq,
+                status: "Preparing".to_string(),
+                status_nanos: nanos,
             },
         );
     }
@@ -996,13 +1002,74 @@ impl UiStateTracker {
     pub fn set_now(&mut self, nanos: u64) {
         self.hint_nanos = nanos;
     }
+
+    /// Number of actions that were enqueued, completed and are currently in flight
+    /// (`ExecutionProgressReceiver.createInactivityMonitor`).
+    pub fn execution_counts(&self) -> (u64, u64, usize) {
+        (
+            self.enqueued_actions,
+            self.actions_completed,
+            self.active.len(),
+        )
+    }
+
+    /// `ActionExecutionStatusReporter.getExecutionStatusMessage` prefixed with the progress
+    /// string; `None` when no action is in flight.
+    pub fn still_waiting_message(&self, now: u64) -> Option<String> {
+        const MAX_LINES: usize = 10;
+        if self.active.is_empty() {
+            return None;
+        }
+        let count = self.active.len();
+        let mut s = format!(
+            "[{} / {}] ",
+            group(self.actions_completed),
+            group(self.exclusive_tests + self.enqueued_actions.max(self.actions_completed))
+        );
+        if count != 1 {
+            s.push_str(&format!("Still waiting for {count} jobs to complete:"));
+        } else {
+            s.push_str("Still waiting for 1 job to complete:");
+        }
+        let statuses: std::collections::BTreeSet<&str> =
+            self.active.values().map(|a| a.status.as_str()).collect();
+        for status in statuses {
+            let mut actions: Vec<&ActionState> = self
+                .active
+                .values()
+                .filter(|a| a.status == status)
+                .collect();
+            actions.sort_by_key(|a| a.status_nanos);
+            s.push_str(&format!("\n      {status}:"));
+            let truncate = actions.len() > MAX_LINES;
+            let shown = if truncate {
+                MAX_LINES - 1
+            } else {
+                actions.len()
+            };
+            for a in &actions[..shown] {
+                let run_secs = now.saturating_sub(a.status_nanos) / 1_000_000_000;
+                s.push_str(&format!("\n        {}, {run_secs} s", a.message));
+            }
+            if truncate {
+                s.push_str(&format!(
+                    "\n        ... {} more jobs",
+                    actions.len() - MAX_LINES + 1
+                ));
+            }
+        }
+        Some(s)
+    }
 }
 
 // The tracker needs the current time to stamp action starts; kept as a plain field to avoid a
 // clock dependency in the pure state machine.
 impl UiStateTracker {
     pub fn scanning_action(&mut self, id: &str) {
+        let now = self.now_hint();
         if let Some(a) = self.action_mut(id) {
+            a.status = "Scanning".to_string();
+            a.status_nanos = now;
             if a.phase < ActionPhase::Scanning {
                 a.phase = ActionPhase::Scanning;
             }
@@ -1033,7 +1100,10 @@ impl UiStateTracker {
         }
     }
     pub fn scheduling_action(&mut self, id: &str, strategy: &str) {
+        let now = self.now_hint();
         if let Some(a) = self.action_mut(id) {
+            a.status = "Scheduling".to_string();
+            a.status_nanos = now;
             if a.phase < ActionPhase::Scheduling {
                 a.phase = ActionPhase::Scheduling;
             }
@@ -1043,7 +1113,10 @@ impl UiStateTracker {
         }
     }
     pub fn running_action(&mut self, id: &str, strategy: &str) {
+        let now = self.now_hint();
         if let Some(a) = self.action_mut(id) {
+            a.status = format!("Running ({strategy})");
+            a.status_nanos = now;
             if a.phase < ActionPhase::Running {
                 a.phase = ActionPhase::Running;
             }
@@ -2203,7 +2276,25 @@ impl UiEventHandler {
         self.refresh_soon();
     }
 
+    /// Counts for the inactivity watchdog: (enqueued, completed, in flight).
+    pub fn execution_counts(&self) -> (u64, u64, usize) {
+        self.s.state.lock().unwrap().tracker.execution_counts()
+    }
+
+    /// The "Still waiting for N jobs to complete:" notice, if any action is in flight.
+    pub fn still_waiting_message(&self) -> Option<String> {
+        let now = self.s.clock.nanos();
+        self.s
+            .state
+            .lock()
+            .unwrap()
+            .tracker
+            .still_waiting_message(now)
+    }
+
     pub fn action_phase(&self, id: &str, phase: ActionPhase, strategy: &str) {
+        let now = self.s.clock.nanos();
+        self.with_state(|st| st.tracker.set_now(now));
         self.with_state(|st| match phase {
             ActionPhase::Scanning => st.tracker.scanning_action(id),
             ActionPhase::Caching => st.tracker.checking_action_cache(id),
@@ -2446,6 +2537,24 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn still_waiting_message_groups_actions_by_status() {
+        let mut t = UiStateTracker::new(80);
+        assert_eq!(t.still_waiting_message(0), None);
+        t.set_now(1_000_000_000);
+        t.action_started("a", "Compiling a.cc", None, "CppCompile");
+        t.action_started("b", "Compiling b.cc", None, "CppCompile");
+        t.running_action("b", "local");
+        let m = t.still_waiting_message(13_000_000_000).unwrap();
+        assert_eq!(
+            m,
+            "[0 / 2] Still waiting for 2 jobs to complete:\n      Preparing:\n        Compiling a.cc, 12 s\n      Running (local):\n        Compiling b.cc, 12 s"
+        );
+        t.action_completed("a");
+        let m = t.still_waiting_message(13_000_000_000).unwrap();
+        assert!(m.contains("Still waiting for 1 job to complete:"), "{m}");
+    }
 
     fn handler(opts: UiOptions) -> (UiEventHandler, Arc<BufferOutErr>, Arc<ManualClock>) {
         let out = Arc::new(BufferOutErr::default());

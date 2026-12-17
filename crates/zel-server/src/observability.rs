@@ -46,6 +46,88 @@ struct ActionSpan {
     outputs: Vec<String>,
 }
 
+/// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
+/// action completed for `--progress_report_interval` seconds (10, 30, then 60 by default).
+struct InactivityWatchdog {
+    stop: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+/// `ActionExecutionStatusReporter.getWaitTime`.
+fn watchdog_wait_time(user_interval: i32, previous: i32) -> i32 {
+    if user_interval > 0 {
+        user_interval
+    } else if previous == 0 {
+        10
+    } else if previous == 10 {
+        30
+    } else {
+        60
+    }
+}
+
+impl InactivityWatchdog {
+    fn start(ui: Arc<UiEventHandler>, reporter: Arc<Reporter>, interval: i32) -> Self {
+        let stop = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let flag = Arc::clone(&stop);
+        // Returns true once the watchdog was stopped.
+        let sleep_or_stop = move |d: std::time::Duration| -> bool {
+            let (lock, cv) = &*flag;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cv
+                .wait_timeout_while(guard, d, |stopped| !*stopped)
+                .unwrap();
+            *guard
+        };
+        let thread = std::thread::Builder::new()
+            .name("action-execution-watchdog".into())
+            .spawn(move || {
+                let second = std::time::Duration::from_secs(1);
+                let mut prev = 0;
+                loop {
+                    prev = watchdog_wait_time(interval, prev);
+                    let before = ui.execution_counts().1;
+                    let mut completed = 0;
+                    for _ in 0..prev {
+                        if sleep_or_stop(second) {
+                            return;
+                        }
+                        completed = ui.execution_counts().1.saturating_sub(before);
+                        if completed > 0 {
+                            break;
+                        }
+                    }
+                    let (enqueued, _, pending) = ui.execution_counts();
+                    if enqueued == 0 || completed > 0 || pending == 0 {
+                        // Visible progress (or nothing to wait for): start over with a short wait.
+                        prev = 0;
+                        if sleep_or_stop(second) {
+                            return;
+                        }
+                    } else if let Some(m) = ui.still_waiting_message() {
+                        // The UI handler only refreshes its bar on progress events, so the
+                        // notice itself goes out as a stderr event (locked, bar cleared and redrawn).
+                        reporter.handle(Event::stderr(format!("{m}\n")));
+                        reporter.handle(Event::progress(m));
+                    }
+                }
+            })
+            .ok();
+        Self { stop, thread }
+    }
+
+    fn stop(mut self) {
+        {
+            let (lock, cv) = &*self.stop;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 struct SamplerShared {
     stop: std::sync::Mutex<bool>,
     cv: std::sync::Condvar,
@@ -269,7 +351,14 @@ struct AnalysisStats {
     packages_loaded: i64,
     targets_configured: i64,
     actions_created: i64,
+    /// `*_not_including_aspects` counterparts: configured targets only.
+    targets_configured_no_aspects: i64,
+    actions_created_no_aspects: i64,
     source_artifacts: usize,
+    source_paths: Vec<String>,
+    top_level_paths: Vec<String>,
+    /// Aspect name -> (aspect values, actions).
+    aspects: std::collections::BTreeMap<String, (u64, u64)>,
     output_artifacts: usize,
     top_level_artifacts: usize,
     analysis_done_ns: i64,
@@ -301,7 +390,20 @@ pub(crate) struct BuildObserver {
     cpu_at_start: f64,
     command: String,
     perform_build: bool,
+    /// `--embed_label`: `BUILD_EMBED_LABEL` of the `WorkspaceStatus` event.
+    embed_label: String,
+    /// `--tool_tag` reported by `OptionsParsed`.
+    tool_tag: String,
+    /// `SOURCE_DATE_EPOCH` of the client environment (seconds), if a valid integer.
+    source_date_epoch: Option<i64>,
     record_all_mnemonics: bool,
+    /// `--experimental_record_skyframe_metrics`.
+    record_skyframe_metrics: bool,
+    /// `--progress_report_interval` (seconds, 0 = default back-off).
+    progress_report_interval: i32,
+    watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
+    /// `--experimental_enable_critical_path_profiling` (default true).
+    critical_path_profiling: bool,
     memory_profile: bool,
     namer: std::sync::Mutex<bep::ArtifactGroupNamer>,
     workspace_dir: std::sync::Mutex<String>,
@@ -309,6 +411,8 @@ pub(crate) struct BuildObserver {
     /// Events announced by `BuildStarted` that Bazel posts later (canonical command line, workspace
     /// status): released in order by `analysis_done`, or by `finish` if analysis never completed.
     late_nodes: std::sync::Mutex<std::collections::VecDeque<zel_events::bep::BuildEventNode>>,
+    /// Extra `BuildToolLogs` entries (name, path), e.g. the combined coverage reports.
+    tool_logs: std::sync::Mutex<Vec<(String, String)>>,
     patterns: std::sync::Mutex<Vec<String>>,
     working_dir: std::sync::Mutex<Option<String>>,
     build_started: std::sync::atomic::AtomicBool,
@@ -810,7 +914,16 @@ impl BuildObserver {
         let perform_build = parse_bool("build", true);
         let record_all_mnemonics =
             parse_bool("experimental_record_metrics_for_all_mnemonics", false);
+        let critical_path_profiling =
+            parse_bool("experimental_enable_critical_path_profiling", true);
+        let progress_report_interval = get("progress_report_interval")
+            .and_then(|v| v.trim().parse::<i32>().ok())
+            .unwrap_or(0)
+            .clamp(0, 3600);
+        let record_skyframe_metrics = parse_bool("experimental_record_skyframe_metrics", false);
         let memory_profile = get("memory_profile").is_some_and(|s| !s.is_empty());
+        // `ActionCache.resetStatistics`: counters only describe this command.
+        zel_exec::action_cache::reset_statistics();
 
         Self {
             reporter,
@@ -836,12 +949,24 @@ impl BuildObserver {
             cpu_at_start,
             command: command.to_string(),
             perform_build,
+            embed_label: get("embed_label").unwrap_or_default(),
+            tool_tag: get("tool_tag").unwrap_or_default(),
+            // `BazelWorkspaceStatusModule.getCurrentTimeMillis`: an unparsable value falls back to
+            // the current time.
+            source_date_epoch: client_env
+                .get("SOURCE_DATE_EPOCH")
+                .and_then(|v| v.trim().parse::<i64>().ok()),
             record_all_mnemonics,
+            record_skyframe_metrics,
+            progress_report_interval,
+            watchdog: std::sync::Mutex::new(None),
+            critical_path_profiling,
             memory_profile,
             namer: std::sync::Mutex::new(bep::ArtifactGroupNamer::new()),
             workspace_dir: std::sync::Mutex::new(workspace_dir.to_string()),
             stats: Default::default(),
             late_nodes: Default::default(),
+            tool_logs: Default::default(),
             patterns: Default::default(),
             working_dir: Default::default(),
             build_started: Default::default(),
@@ -866,8 +991,18 @@ impl BuildObserver {
             if let Some(sampler) = &self.sampler {
                 sampler.set_skyframe_executor(executor.clone());
             }
+        }
+        if self.profile_path.is_some() || self.record_skyframe_metrics {
             *self.skyframe_executor.lock().unwrap() = Some(executor);
         }
+    }
+
+    /// Registers a file to be published in the `BuildToolLogs` event.
+    pub(crate) fn add_tool_log(&self, name: &str, path: &str) {
+        self.tool_logs
+            .lock()
+            .unwrap()
+            .push((name.to_string(), path.to_string()));
     }
 
     pub(crate) fn invocation_id(&self) -> &str {
@@ -1036,7 +1171,7 @@ impl BuildObserver {
             &[],
             exp_before_dash,
             exp_before_dash,
-            "",
+            &self.tool_tag,
         ));
         let structured = |label: &str| {
             BepBuilder::structured_command_line(
@@ -1054,14 +1189,19 @@ impl BuildObserver {
         let mut late = self.late_nodes.lock().unwrap();
         late.clear();
         late.push_back(structured("canonical"));
+        // `BazelWorkspaceStatusAction`: the sorted union of the stable and volatile maps.
+        let stamp_secs = self
+            .source_date_epoch
+            .unwrap_or_else(|| zel_events::now_millis() / 1000);
         late.push_back(BepBuilder::workspace_status(&[
-            ("BUILD_EMBED_LABEL".to_string(), String::new()),
+            ("BUILD_EMBED_LABEL".to_string(), self.embed_label.clone()),
             ("BUILD_HOST".to_string(), host),
-            (
-                "BUILD_TIMESTAMP".to_string(),
-                (zel_events::now_millis() / 1000).to_string(),
-            ),
+            ("BUILD_TIMESTAMP".to_string(), stamp_secs.to_string()),
             ("BUILD_USER".to_string(), user),
+            (
+                "FORMATTED_DATE".to_string(),
+                zel_analysis::format_utc_build_date(stamp_secs),
+            ),
         ]));
     }
 
@@ -1073,6 +1213,7 @@ impl BuildObserver {
     }
 
     /// Posts the pattern expansion, configuration and `TargetConfigured` events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analysis_done(
         &self,
         patterns: &[String],
@@ -1081,6 +1222,7 @@ impl BuildObserver {
         cpu: &str,
         mode: &str,
         execroot: &str,
+        targets: &[zel_packages::Target],
     ) {
         // The progress bar is only drawn while `UiEventHandler::build_started` is in effect, which
         // needs a live output sink; command output is still buffered by the daemon, so only the
@@ -1092,7 +1234,24 @@ impl BuildObserver {
             CUMULATIVE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.ui.analysis_complete_silent();
+        if self.bep_enabled && !self.perform_build {
+            // `BuildEventStreamer.noExecution(NoExecutionEvent)`.
+            self.reporter
+                .bep_streamer()
+                .add_abort_reason("NO_BUILD", "");
+        }
         self.ui.execution_phase_started();
+        if self.perform_build {
+            // `SkyframeBuilder`: the watchdog lives for the duration of the execution phase.
+            let mut w = self.watchdog.lock().unwrap();
+            if w.is_none() {
+                *w = Some(InactivityWatchdog::start(
+                    self.ui.clone(),
+                    self.reporter.clone(),
+                    self.progress_report_interval,
+                ));
+            }
+        }
         let total_actions: u64 = configured.iter().map(|c| c.actions.len() as u64).sum();
         self.ui.set_total_actions(total_actions);
         {
@@ -1101,14 +1260,25 @@ impl BuildObserver {
             let mut srcs = HashSet::new();
             let mut outs = HashSet::new();
             let mut top_arts = 0usize;
+            let mut top_paths = Vec::new();
+            let mut no_aspect_targets = 0i64;
+            let mut no_aspect_actions = 0i64;
             for ct in configured {
                 pkgs.insert(ct.label.package_identifier().clone());
-                let entry = st
-                    .rule_classes
-                    .entry(ct.rule_class.clone())
-                    .or_insert((0, 0));
-                entry.0 += 1;
-                entry.1 += ct.actions.len() as u64;
+                if let Some(aspect) = &ct.aspect_name {
+                    let entry = st.aspects.entry(aspect.clone()).or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += ct.actions.len() as u64;
+                } else {
+                    no_aspect_targets += 1;
+                    no_aspect_actions += ct.actions.len() as i64;
+                    let entry = st
+                        .rule_classes
+                        .entry(ct.rule_class.clone())
+                        .or_insert((0, 0));
+                    entry.0 += 1;
+                    entry.1 += ct.actions.len() as u64;
+                }
                 for act in &ct.actions {
                     *st.created_by_mnemonic
                         .entry(act.mnemonic().to_string())
@@ -1123,19 +1293,26 @@ impl BuildObserver {
                     }
                 }
                 if roots.contains(&ct.label.canonical_form()) {
-                    top_arts += ct
+                    for a in ct
                         .default_info
                         .files
                         .iter()
                         .chain(ct.default_info.executable.iter())
                         .filter(|a| !a.is_source)
-                        .count();
+                    {
+                        top_arts += 1;
+                        top_paths.push(a.exec_path.path_string().to_string());
+                    }
                 }
             }
             st.packages_loaded = pkgs.len() as i64;
             st.targets_configured = configured.len() as i64;
+            st.targets_configured_no_aspects = no_aspect_targets;
             st.actions_created = total_actions as i64;
+            st.actions_created_no_aspects = no_aspect_actions;
             st.source_artifacts = srcs.len();
+            st.source_paths = srcs.into_iter().collect();
+            st.top_level_paths = top_paths;
             st.output_artifacts = outs.len();
             st.top_level_artifacts = top_arts;
             st.analysis_done_ns = self.profiler.now_ns();
@@ -1192,12 +1369,40 @@ impl BuildObserver {
             if !roots.contains(&l) {
                 continue;
             }
+            // `TargetConfiguredEvent.asStreamProto`: the target kind, the raw `tags` attribute and,
+            // for test rules, the declared size.
+            let target = targets.iter().find(|t| t.label() == &ct.label);
+            let kind = target
+                .map(|t| t.target_kind())
+                .unwrap_or_else(|| format!("{} rule", ct.rule_class));
+            let mut tags: Vec<String> = Vec::new();
+            let mut test_size: Option<&'static str> = None;
+            if let Some(zel_packages::Target::Rule(r)) = target {
+                if let Some(zel_packages::attr::AttrValue::StrList(l)) = r.attr_or_default("tags") {
+                    tags = l;
+                }
+                // `TargetUtils.isTestRule`; analysis clears `is_test` on roots excluded by filters.
+                if ct.is_test || r.rule_class.ends_with("_test") {
+                    // `TestSize.getTestSize`: an unset (empty) or unknown size is `UNKNOWN`.
+                    let size = match r.attr_or_default("size") {
+                        Some(zel_packages::attr::AttrValue::Str(s)) => s,
+                        _ => String::new(),
+                    };
+                    test_size = Some(match size.as_str() {
+                        "small" => "SMALL",
+                        "medium" => "MEDIUM",
+                        "large" => "LARGE",
+                        "enormous" => "ENORMOUS",
+                        _ => "UNKNOWN",
+                    });
+                }
+            }
             let n = BepBuilder::target_configured(
                 &l,
                 &cfg_id,
-                &format!("{} rule", ct.rule_class),
-                &[],
-                None,
+                &kind,
+                &tags,
+                test_size,
                 self.perform_build,
             );
             self.reporter.post_bep_node(n);
@@ -1463,6 +1668,9 @@ impl BuildObserver {
                 self.reporter.handle(e);
             }
         }
+        if let Some(w) = self.watchdog.lock().unwrap().take() {
+            w.stop();
+        }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
         {
@@ -1499,49 +1707,56 @@ impl BuildObserver {
                         );
                     }
                 }
-                let mut producer: std::collections::HashMap<&str, usize> =
-                    std::collections::HashMap::new();
-                for (i, s) in spans.iter().enumerate() {
-                    for out in &s.outputs {
-                        producer.entry(out.as_str()).or_insert(i);
+                // `--noexperimental_enable_critical_path_profiling`: no `CriticalPathComputer`.
+                if self.critical_path_profiling {
+                    let mut producer: std::collections::HashMap<&str, usize> =
+                        std::collections::HashMap::new();
+                    for (i, s) in spans.iter().enumerate() {
+                        for out in &s.outputs {
+                            producer.entry(out.as_str()).or_insert(i);
+                        }
                     }
-                }
-                let mut cum_ns = vec![0i64; spans.len()];
-                let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
-                for (i, s) in spans.iter().enumerate() {
-                    let mut seen_p = HashSet::new();
-                    let mut best_p: Option<(usize, i64)> = None;
-                    for inp in &s.inputs {
-                        if let Some(&p) = producer.get(inp.as_str()) {
-                            if p < i && seen_p.insert(p) {
-                                let pf = cum_ns[p];
-                                if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
-                                    best_p = Some((p, pf));
+                    let mut cum_ns = vec![0i64; spans.len()];
+                    let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
+                    for (i, s) in spans.iter().enumerate() {
+                        let mut seen_p = HashSet::new();
+                        let dur = (s.end_ns - s.start_ns).max(0);
+                        // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
+                        // action started, the overlapping run time is counted only once.
+                        let mut best_p: Option<(usize, i64)> = None;
+                        for inp in &s.inputs {
+                            if let Some(&p) = producer.get(inp.as_str()) {
+                                if p < i && seen_p.insert(p) {
+                                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
+                                    let pf = cum_ns[p] + dur - overlap;
+                                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
+                                        best_p = Some((p, pf));
+                                    }
                                 }
                             }
                         }
+                        pred[i] = best_p.map(|(p, _)| p);
+                        // A component never aggregates less than its own run time.
+                        cum_ns[i] = best_p.map(|(_, b)| b.max(dur)).unwrap_or(dur);
                     }
-                    pred[i] = best_p.map(|(p, _)| p);
-                    let dur = (s.end_ns - s.start_ns).max(0);
-                    cum_ns[i] = best_p.map(|(_, b)| b).unwrap_or(0) + dur;
-                }
-                let mut best_root: Option<(usize, i64)> = None;
-                for (i, &c) in cum_ns.iter().enumerate() {
-                    if best_root.map(|(_, b)| c > b).unwrap_or(true) {
-                        best_root = Some((i, c));
+                    let mut best_root: Option<(usize, i64)> = None;
+                    for (i, &c) in cum_ns.iter().enumerate() {
+                        if best_root.map(|(_, b)| c > b).unwrap_or(true) {
+                            best_root = Some((i, c));
+                        }
                     }
-                }
-                if let Some((root_idx, total_ns)) = best_root {
-                    critical_path_ns = total_ns;
-                    let mut cur = Some(root_idx);
-                    while let Some(ci) = cur {
-                        let s = &spans[ci];
-                        self.profiler.log_critical_path_component(
-                            s.start_ns,
-                            (s.end_ns - s.start_ns).max(0),
-                            &format!("action '{}'", s.description),
-                        );
-                        cur = pred[ci];
+                    if let Some((root_idx, total_ns)) = best_root {
+                        critical_path_ns = total_ns;
+                        let mut cur = Some(root_idx);
+                        while let Some(ci) = cur {
+                            let s = &spans[ci];
+                            self.profiler.log_critical_path_component(
+                                s.start_ns,
+                                (s.end_ns - s.start_ns).max(0),
+                                &format!("action '{}'", s.description),
+                            );
+                            cur = pred[ci];
+                        }
                     }
                 }
             }
@@ -1806,14 +2021,12 @@ impl BuildObserver {
         if self.bep_enabled {
             let r = &self.reporter;
             let s = r.bep_streamer();
-            s.add_abort_reason(
-                if code == ExitCode::INTERRUPTED {
-                    "USER_INTERRUPTED"
-                } else {
-                    "INCOMPLETE"
-                },
-                "",
-            );
+            if code == ExitCode::INTERRUPTED {
+                s.add_abort_reason("USER_INTERRUPTED", "");
+            } else if self.perform_build || code != ExitCode::SUCCESS {
+                // `--nobuild` already reported NO_BUILD and succeeds, so it is not INCOMPLETE.
+                s.add_abort_reason("INCOMPLETE", "");
+            }
             for (url, ok) in zel_bzlmod::registry::take_recorded_fetches() {
                 r.post_bep_node(BepBuilder::fetch(&url, ok));
             }
@@ -1845,7 +2058,8 @@ impl BuildObserver {
                     failure,
                 ));
             }
-            r.post_bep_node(BepBuilder::build_tool_logs(&[]));
+            let tool_logs = self.tool_logs.lock().unwrap().clone();
+            r.post_bep_node(BepBuilder::build_tool_logs(&tool_logs));
             r.post_bep_node(BepBuilder::build_metrics(
                 self.build_metrics_msg(critical_path_ns),
             ));
@@ -2048,7 +2262,10 @@ impl BuildObserver {
         // ActionSummary
         let mut action_summary = Msg::new("build_event_stream.BuildMetrics.ActionSummary");
         action_summary.set_int("actions_created", st.actions_created);
-        action_summary.set_int("actions_created_not_including_aspects", st.actions_created);
+        action_summary.set_int(
+            "actions_created_not_including_aspects",
+            st.actions_created_no_aspects,
+        );
         let executed_count = spans.iter().filter(|s| !s.cache_hit).count() as i64;
         action_summary.set_int("actions_executed", executed_count);
 
@@ -2125,6 +2342,23 @@ impl BuildObserver {
             rc.set_str("exec_kind", exec_kind);
             action_summary.set_msg("runner_count", rc);
         }
+        // ActionCacheStatistics (`PostableActionCacheStats`).
+        {
+            let acs = zel_exec::action_cache::take_statistics();
+            let mut ac = Msg::new("blaze.ActionCacheStatistics");
+            ac.set_uint("size_in_bytes", acs.size_in_bytes);
+            ac.set_uint("save_time_in_ms", acs.save_time_in_ms);
+            ac.set_uint("load_time_in_ms", acs.load_time_in_ms);
+            ac.set_int("hits", acs.hits as i64);
+            ac.set_int("misses", acs.misses.iter().map(|c| *c as i64).sum());
+            for reason in zel_exec::action_cache::MissReason::ALL {
+                let mut md = Msg::new("blaze.ActionCacheStatistics.MissDetail");
+                md.set_enum("reason", reason.proto_name());
+                md.set_int("count", acs.misses[reason as usize] as i64);
+                ac.set_msg("miss_details", md);
+            }
+            action_summary.set_msg("action_cache_statistics", ac);
+        }
         m.set_msg("action_summary", action_summary);
 
         // DynamicExecutionMetrics (`DynamicExecutionFinishedEvent`)
@@ -2194,7 +2428,7 @@ impl BuildObserver {
         tm.set_int("targets_configured", st.targets_configured);
         tm.set_int(
             "targets_configured_not_including_aspects",
-            st.targets_configured,
+            st.targets_configured_no_aspects,
         );
         m.set_msg("target_metrics", tm);
 
@@ -2245,22 +2479,61 @@ impl BuildObserver {
         m.set_msg("cumulative_metrics", cum);
 
         // ArtifactMetrics
-        let files_metric = |count: usize| {
+        let execroot = self.actions.execroot.lock().unwrap().clone();
+        let size_of = |paths: &mut dyn Iterator<Item = &str>| -> i64 {
+            paths
+                .map(|p| {
+                    std::fs::metadata(std::path::Path::new(&execroot).join(p))
+                        .map(|md| if md.is_file() { md.len() as i64 } else { 0 })
+                        .unwrap_or(0)
+                })
+                .sum()
+        };
+        let files_metric = |count: usize, size: i64| {
             let mut fm = Msg::new("build_event_stream.BuildMetrics.ArtifactMetrics.FilesMetric");
+            fm.set_int("size_in_bytes", size);
             fm.set_int("count", count as i64);
             fm
         };
         let mut am = Msg::new("build_event_stream.BuildMetrics.ArtifactMetrics");
-        am.set_msg("source_artifacts_read", files_metric(st.source_artifacts));
+        am.set_msg(
+            "source_artifacts_read",
+            files_metric(
+                st.source_artifacts,
+                size_of(&mut st.source_paths.iter().map(String::as_str)),
+            ),
+        );
+        let all_outputs = || {
+            spans
+                .iter()
+                .flat_map(|s| s.outputs.iter().map(String::as_str))
+        };
         am.set_msg(
             "output_artifacts_seen",
-            files_metric(exec_outputs + cache_hit_outputs),
+            files_metric(
+                exec_outputs + cache_hit_outputs,
+                size_of(&mut all_outputs()),
+            ),
         );
         am.set_msg(
             "output_artifacts_from_action_cache",
-            files_metric(cache_hit_outputs),
+            files_metric(
+                cache_hit_outputs,
+                size_of(
+                    &mut spans
+                        .iter()
+                        .filter(|s| s.cache_hit)
+                        .flat_map(|s| s.outputs.iter().map(String::as_str)),
+                ),
+            ),
         );
-        am.set_msg("top_level_artifacts", files_metric(st.top_level_artifacts));
+        am.set_msg(
+            "top_level_artifacts",
+            files_metric(
+                st.top_level_artifacts,
+                size_of(&mut st.top_level_paths.iter().map(String::as_str)),
+            ),
+        );
         m.set_msg("artifact_metrics", am);
 
         // BuildGraphMetrics
@@ -2268,19 +2541,50 @@ impl BuildObserver {
         bgm.set_int("action_lookup_value_count", st.targets_configured);
         bgm.set_int(
             "action_lookup_value_count_not_including_aspects",
-            st.targets_configured,
+            st.targets_configured_no_aspects,
         );
         bgm.set_int("action_count", st.actions_created);
-        bgm.set_int("action_count_not_including_aspects", st.actions_created);
+        bgm.set_int(
+            "action_count_not_including_aspects",
+            st.actions_created_no_aspects,
+        );
         bgm.set_int("output_artifact_count", st.output_artifacts as i64);
-        for (rc_name, &(cnt, act_cnt)) in &st.rule_classes {
-            let mut rcc =
-                Msg::new("build_event_stream.BuildMetrics.BuildGraphMetrics.RuleClassCount");
-            rcc.set_str("key", rc_name.clone());
-            rcc.set_str("rule_class", rc_name.clone());
-            rcc.set_uint("count", cnt);
-            rcc.set_uint("action_count", act_cnt);
-            bgm.set_msg("rule_class", rcc);
+        // `MetricsCollector.addSkyframeStats`: rule class / aspect rows and the evaluation stats
+        // are only recorded with `--experimental_record_skyframe_metrics`.
+        if self.record_skyframe_metrics {
+            for (rc_name, &(cnt, act_cnt)) in &st.rule_classes {
+                let mut rcc =
+                    Msg::new("build_event_stream.BuildMetrics.BuildGraphMetrics.RuleClassCount");
+                rcc.set_str("key", rc_name.clone());
+                rcc.set_str("rule_class", rc_name.clone());
+                rcc.set_uint("count", cnt);
+                rcc.set_uint("action_count", act_cnt);
+                bgm.set_msg("rule_class", rcc);
+            }
+            for (name, &(cnt, act_cnt)) in &st.aspects {
+                let mut ac =
+                    Msg::new("build_event_stream.BuildMetrics.BuildGraphMetrics.AspectCount");
+                ac.set_str("key", name.clone());
+                ac.set_str("aspect_name", name.clone());
+                ac.set_uint("count", cnt);
+                ac.set_uint("action_count", act_cnt);
+                bgm.set_msg("aspect", ac);
+            }
+            if let Some(executor) = self.skyframe_executor.lock().unwrap().as_ref() {
+                let gs = executor.evaluator.graph_stats();
+                bgm.set_int("post_invocation_skyframe_node_count", gs.node_count as i64);
+                for (field, map) in [
+                    ("changed_values", &gs.changed),
+                    ("evaluated_values", &gs.evaluated),
+                ] {
+                    for (name, count) in map {
+                        let mut es = Msg::new("build_event_stream.BuildMetrics.EvaluationStat");
+                        es.set_str("skyfunction_name", name.to_string());
+                        es.set_int("count", *count);
+                        bgm.set_msg(field, es);
+                    }
+                }
+            }
         }
         m.set_msg("build_graph_metrics", bgm);
 
@@ -2372,6 +2676,16 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn watchdog_wait_times_back_off_unless_interval_is_set() {
+        assert_eq!(watchdog_wait_time(0, 0), 10);
+        assert_eq!(watchdog_wait_time(0, 10), 30);
+        assert_eq!(watchdog_wait_time(0, 30), 60);
+        assert_eq!(watchdog_wait_time(0, 60), 60);
+        assert_eq!(watchdog_wait_time(7, 0), 7);
+        assert_eq!(watchdog_wait_time(7, 7), 7);
+    }
 
     #[test]
     fn exec_path_splitting() {
@@ -2486,7 +2800,7 @@ mod tests {
         std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
         std::fs::write(
             ws.join("p/BUILD"),
-            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\ngenrule(name='bad', outs=['bad.txt'], cmd='exit 3')\n",
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@', tags=['mytag'])\ngenrule(name='bad', outs=['bad.txt'], cmd='exit 3')\n",
         )
         .unwrap();
         let rt = runtime(&root, &ws);
@@ -2529,7 +2843,7 @@ mod tests {
             "\"namedSet\":{\"id\":\"0\"}",
             "\"name\":\"p/ok.txt\"",
             "\"pathPrefix\":[\"bazel-out\"",
-            "\"configured\":{\"targetKind\":\"genrule rule\"}",
+            "\"configured\":{\"targetKind\":\"genrule rule\",\"tag\":[\"mytag\"]}",
             "\"exitCode\":{\"name\":\"SUCCESS\"}",
             "\"expanded\":{}",
             "\"configuration\":{\"mnemonic\":\"",

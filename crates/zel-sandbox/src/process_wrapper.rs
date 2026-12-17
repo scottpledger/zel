@@ -663,7 +663,6 @@ pub fn signal_process_group(pgid: u32, sig: i32) {
     let _ = (pgid, sig);
 }
 
-static GLOBAL_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static WRAPPER_SIGNAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
 
 /// Records an incoming `SIGINT` / `SIGTERM` received by the standalone `process-wrapper` binary.
@@ -680,18 +679,14 @@ pub fn take_wrapper_signal() -> i32 {
     WRAPPER_SIGNAL.swap(0, std::sync::atomic::Ordering::SeqCst)
 }
 
-/// Server-wide cancellation (`Cancel` RPC / client SIGINT): every spawn that is running gets its process
-/// group killed and no new one starts until [`clear_global_cancel`] (at the start of the next command).
-pub fn request_global_cancel() {
-    GLOBAL_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst);
-}
+pub use zel_util::cancel::{clear_global_cancel, global_cancel_requested, request_global_cancel};
 
-pub fn clear_global_cancel() {
-    GLOBAL_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
-}
-
-pub fn global_cancel_requested() -> bool {
-    GLOBAL_CANCEL.load(std::sync::atomic::Ordering::SeqCst)
+/// True when `cancel` is set or the server-wide cancel ([`request_global_cancel`]) is in effect.
+/// Every cancellation poll in the exec stack goes through this so that a `Cancel` RPC or a
+/// preempted command reaches persistent workers and sandbox preparation even when the spawn has
+/// no per-spawn [`CancelFlag`].
+pub fn is_cancelled(cancel: Option<&CancelFlag>) -> bool {
+    global_cancel_requested() || cancel.is_some_and(|c| c.is_cancelled())
 }
 
 /// Shared cancellation flag (compared by identity so options stay `PartialEq`).

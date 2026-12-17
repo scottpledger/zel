@@ -832,6 +832,9 @@ pub fn map_for_runfiles(
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
+    /// Label of the execution platform (`Spawn.getExecutionPlatformLabel`); `None` is the host
+    /// platform, the only one actions run on here.
+    pub execution_platform: Option<String>,
     pub mnemonic: String,
     pub owner_label: String,
     pub argv: Vec<String>,
@@ -1177,7 +1180,7 @@ impl ExecHooks {
         self.lock_outputs.as_ref().is_none_or(|f| f(exit_code))
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        process_wrapper::is_cancelled(self.cancel.as_ref())
     }
 }
 

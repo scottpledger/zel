@@ -221,8 +221,13 @@ fn cc_native(
     }
     let n = name.strip_prefix("cc_internal.")?;
     Some(match n {
-        // The wrapped factory only changes how link outputs are rooted; the plain factory serves.
-        "wrap_link_actions" => Ok(pos.first().cloned().unwrap_or(Value::Host("actions".into(), "0".into()))),
+        // `WrappedStarlarkActionFactory`: with `sharable_artifacts=False` (the default), shareable
+        // artifacts are declared like ordinary outputs and must sit under the package directory.
+        // `build_configuration` is not modelled (zel analyses a rule under one configuration).
+        "wrap_link_actions" => {
+            let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(|v| v.is_truthy());
+            Ok(Value::Host("actions".into(), if shareable { "0" } else { "link:0" }.into()))
+        }
         "actions2ctx_cheat" => Ok(Value::Host("ctx".into(), st.ctx_id.clone())),
         "rule_class" => Ok(Value::String(st.rule.rule_class.clone())),
         "aspect_class" => {
@@ -363,10 +368,16 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         Some(Value::String(s)) => s.clone(),
         _ => return err("declare_compile_output_file: output_name must be a string"),
     };
-    // `CppHelper.getCompileOutputArtifact`: <package>/_objs/<target name>/<output_name>.
+    // `CppHelper.getCompileOutputArtifact`: `<package path>/_objs/<target name>/<output_name>` where the
+    // package path (`external/<repo>/<pkg>` for external repositories outside the sibling layout) and
+    // the bin root come from the *label's* repository, not the declaring rule's.
     let pkg = label.package_identifier().package_fragment().path_string().to_string();
     let rel = if pkg.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg}/_objs/{}/{output_name}", label.name()) };
-    Ok(file_value(&st.derived(PathFragment::create(&rel))))
+    let mut artifact = Artifact::derived_in_root_with_layout(
+        &st.cfg.mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+    );
+    artifact.owner_label = st.label.clone();
+    Ok(file_value(&artifact))
 }
 
 fn cc_declare_other_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
@@ -1321,6 +1332,41 @@ mod cc_native_tests {
     use crate::ArtifactRoot;
     use zel_builtins::cc_features::ToolchainFeatures;
     use zel_starlark::StructValue;
+
+    #[test]
+    fn compile_output_uses_label_repository_prefix_once() {
+        let rule = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&rule);
+        let out = |label: &str| {
+            let kw = BTreeMap::from([
+                ("label".to_string(), Value::Label(Label::parse_canonical(label).unwrap())),
+                ("output_name".to_string(), Value::String("x.o".into())),
+            ]);
+            let v = cc_declare_compile_output(&st, &[], &kw).unwrap();
+            artifact_of(&v).unwrap().exec_path.path_string().to_string()
+        };
+        assert!(out("@@ext//lib:foo").ends_with("/bin/external/ext/lib/_objs/foo/x.o"), "{}", out("@@ext//lib:foo"));
+        assert!(out("//lib:foo").ends_with("/bin/lib/_objs/foo/x.o"), "{}", out("//lib:foo"));
+    }
+
+    #[test]
+    fn wrap_link_actions_checks_package_prefix_unless_shareable() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&label);
+        let wrap = |shareable: bool| {
+            let kw = BTreeMap::from([("sharable_artifacts".to_string(), Value::Bool(shareable))]);
+            cc_native(&st, &mut EvalContext::default(), "cc_internal.wrap_link_actions", &[Value::Host("actions".into(), "0".into())], &kw).unwrap().unwrap()
+        };
+        let declare = |recv: &Value, path: &str| {
+            actions_method(&st, &mut EvalContext::default(), "declare_shareable_artifact", recv, &[Value::String(path.into())], &BTreeMap::new())
+        };
+        let strict = wrap(false);
+        assert!(declare(&strict, "pkg/lib.so").is_ok());
+        let e = declare(&strict, "elsewhere/lib.so").unwrap_err();
+        assert!(e.0.contains("not under package directory"), "{}", e.0);
+        assert!(declare(&wrap(true), "elsewhere/lib.so").is_ok());
+        assert!(declare(&Value::Host("actions".into(), "0".into()), "elsewhere/lib.so").is_ok());
+    }
 
     #[test]
     fn is_tree_artifact_matches_bazel_positional_only_signature() {

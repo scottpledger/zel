@@ -1880,8 +1880,8 @@ pub fn read_workspace_status_file(
     parse_workspace_status_file(&bytes, out)
 }
 
-/// Formats a UTC Unix epoch timestamp in Bazel's `FORMATTED_DATE` layout (`yyyy MMM d HH mm ss EEE`,
-/// e.g. `1970 Jan 1 00 00 00 Thu`).
+/// Formats a UTC Unix epoch timestamp in Bazel's `FORMATTED_DATE` layout (`yyyy MMM dd HH mm ss EEE`,
+/// e.g. `1970 Jan 01 00 00 00 Thu`).
 pub fn format_utc_build_date(epoch_secs: i64) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -1907,7 +1907,7 @@ pub fn format_utc_build_date(epoch_secs: i64) -> String {
         y += 1;
     }
     format!(
-        "{y:04} {} {d} {hour:02} {minute:02} {second:02} {}",
+        "{y:04} {} {d:02} {hour:02} {minute:02} {second:02} {}",
         MONTHS[(m - 1) as usize],
         WEEKDAYS[wday],
     )
@@ -3315,7 +3315,7 @@ mod tests {
 
     #[test]
     fn workspace_status_parser_and_utc_date_formatting_match_bazel() {
-        assert_eq!(format_utc_build_date(0), "1970 Jan 1 00 00 00 Thu");
+        assert_eq!(format_utc_build_date(0), "1970 Jan 01 00 00 00 Thu");
         assert_eq!(
             format_utc_build_date(1_700_000_000),
             "2023 Nov 14 22 13 20 Tue"

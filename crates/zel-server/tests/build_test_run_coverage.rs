@@ -3110,3 +3110,101 @@ use_r(name = "innate_bad_ret", target = "@bad_r2//:f")
     assert_eq!(r.code, 1, "expected exit 1:\n{}", r.err);
     assert!(r.err.contains("boom from nested repo rule"), "{}", r.err);
 }
+
+fn coverage_generator_ws(name: &str, gen_body: &str) -> Ws {
+    let w = make_ws(name);
+    w.write("pkg/BUILD", "sh_test(name = 't', srcs = ['t.sh'])\n");
+    w.write("pkg/t.sh", "#!/bin/sh\nexit 0\n");
+    w.write(
+        "tools/BUILD",
+        "sh_binary(name = 'gen', srcs = ['gen.sh'], visibility = ['//visibility:public'])\n",
+    );
+    w.write("tools/gen.sh", gen_body);
+    w
+}
+
+#[test]
+fn test_collect_code_coverage_uses_custom_report_generator() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let w = coverage_generator_ws(
+                "cov-custom-gen-test",
+                "#!/bin/sh\necho CUSTOM_GEN_RAN\nfor a in \"$@\"; do case \"$a\" in --output_file=*) : > \"${a#--output_file=}\";; esac; done\nexit 0\n",
+            );
+            let res = w.run(&[
+                "test",
+                "--collect_code_coverage",
+                "--coverage_report_generator=//tools:gen",
+                "//pkg:t",
+            ]);
+            assert_eq!(res.code, 0, "{}", res.err);
+            assert!(res.out.contains("CUSTOM_GEN_RAN"), "{}\n{}", res.out, res.err);
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn test_coverage_report_generator_failure_fails_build() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let w = coverage_generator_ws(
+                "cov-failing-gen",
+                "#!/bin/sh\necho 'generator boom' >&2\nexit 3\n",
+            );
+            let res = w.run(&[
+                "coverage",
+                "--coverage_report_generator=//tools:gen",
+                "//pkg:t",
+            ]);
+            assert_ne!(res.code, 0, "{}", res.err);
+            assert!(
+                res.err.contains("Coverage report generation failed"),
+                "{}",
+                res.err
+            );
+            assert!(res.err.contains("generator boom"), "{}", res.err);
+            assert!(
+                !res.err.contains("INFO: LCOV coverage report is located at"),
+                "{}",
+                res.err
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn test_coverage_report_generator_is_action_cached() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let w = coverage_generator_ws(
+                "cov-gen-cached",
+                "#!/bin/sh\necho CUSTOM_GEN_RAN\nfor a in \"$@\"; do case \"$a\" in --output_file=*) : > \"${a#--output_file=}\";; esac; done\nexit 0\n",
+            );
+            let args = [
+                "test",
+                "--collect_code_coverage",
+                "--coverage_report_generator=//tools:gen",
+                "//pkg:t",
+            ];
+            let first = w.run(&args);
+            assert_eq!(first.code, 0, "{}", first.err);
+            assert!(first.out.contains("CUSTOM_GEN_RAN"), "{}", first.out);
+            let second = w.run(&args);
+            assert_eq!(second.code, 0, "{}", second.err);
+            assert!(
+                !second.out.contains("CUSTOM_GEN_RAN"),
+                "report generator re-ran despite unchanged inputs: {}",
+                second.out
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}

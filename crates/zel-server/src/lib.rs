@@ -28,6 +28,7 @@ mod observability;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod skymeld;
 pub mod sys;
 pub mod system_monitors;
 
@@ -2058,6 +2059,21 @@ impl BlazeRuntime {
                 );
             }
         }
+        // `OutputFilteringModule.targetParsingComplete`: without `--output_filter`, derive the
+        // reporter's filter from `--auto_output_filter` and the requested targets, before analysis.
+        if exec_phase::opt_last(&parsed, "output_filter").is_none() {
+            let labels: Vec<String> = resolved_targets
+                .iter()
+                .map(|t| t.label().canonical_form())
+                .collect();
+            if let Some(pat) =
+                exec_phase::auto_output_filter_pattern(&parsed, labels.iter().map(String::as_str))
+            {
+                if let Ok(f) = zel_events::OutputFilter::from_regex(&pat) {
+                    reporter.set_output_filter(f);
+                }
+            }
+        }
         let mut implicit_labels: std::collections::HashSet<String> = Default::default();
         // `--run_under=//label args`: the label is an implicit exec dependency of the tests.
         if command == "test" || command == "coverage" {
@@ -2111,7 +2127,9 @@ impl BlazeRuntime {
                 }
             }
         }
-        if command == "coverage" {
+        if command == "coverage"
+            || (command == "test" && exec_phase::opt_bool(&parsed, "collect_code_coverage", false))
+        {
             for flag in ["coverage_support", "coverage_report_generator"] {
                 if let Some(lbl) = exec_phase::opt_last(&parsed, flag) {
                     if lbl.starts_with("//") || lbl.starts_with('@') {
@@ -2269,16 +2287,24 @@ impl BlazeRuntime {
             return ExitCode::BUILD_FAILURE;
         }
         let topo_targets = order;
-        // Skymeld (the default): analysis and execution are one interleaved phase.
-        obs.mark_phase(
-            if exec_phase::opt_bool(&parsed, "build", true)
-                && matches!(command, "build" | "test" | "run" | "coverage")
-            {
-                zel_events::profiler::ProfilePhase::ANALYZE_AND_EXECUTE
-            } else {
-                zel_events::profiler::ProfilePhase::ANALYZE
-            },
-        );
+        // Skymeld (the default): analysis and execution are one interleaved phase, unless the
+        // flag is off or an incompatible option (`--nobuild`, `--explain`, ...) turns it off.
+        let skymeld = skymeld::SkymeldInputs::from_parsed(&parsed, command).decide();
+        for note in &skymeld.notes {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(self.dirs.output_base.path_string()),
+                self.server_pid,
+                zel_exec::layout::server_start_secs(),
+                &format!("INFO: {note}"),
+            );
+        }
+        let skymeld_phase =
+            skymeld.enabled && matches!(command, "build" | "test" | "run" | "coverage");
+        obs.mark_phase(if skymeld_phase {
+            zel_events::profiler::ProfilePhase::ANALYZE_AND_EXECUTE
+        } else {
+            zel_events::profiler::ProfilePhase::ANALYZE
+        });
 
         // Analysis: dependency-aware configured-target analysis of the requested targets.
         let build_loader = Arc::clone(resolver.loader());
@@ -2657,6 +2683,23 @@ impl BlazeRuntime {
                 &format!("WARNING: {loc}{l} is a source file, nothing will be built for it. If you want to build a target that consumes this file, try --compile_one_dependency"),
             );
         }
+        // Roots rewritten by test-suite expansion or `--compile_one_dependency` are not in
+        // `resolved_targets`; load them so `TargetConfigured` can report their attributes.
+        let mut bep_targets = resolved_targets.clone();
+        for ct in &analysis.configured {
+            if root_labels.contains(&ct.label.canonical_form())
+                && !bep_targets.iter().any(|t| t.label() == &ct.label)
+            {
+                if let Some(t) = resolver
+                    .resolve_patterns(&[ct.label.canonical_form()])
+                    .targets
+                    .into_iter()
+                    .next()
+                {
+                    bep_targets.push(t);
+                }
+            }
+        }
         obs.analysis_done(
             &patterns,
             &analysis.configured,
@@ -2664,6 +2707,7 @@ impl BlazeRuntime {
             config.cpu.as_str(),
             &parsed.compilation_mode,
             self.dirs.execroot().path_string(),
+            &bep_targets,
         );
 
         let explain_present = parsed.get_str("explain").is_some();
@@ -2874,7 +2918,8 @@ impl BlazeRuntime {
             .map(|root| DiskCacheClient::new(root.clone()));
 
         // Under Skymeld the interleaved phase marked above already covers execution.
-        if !matches!(command, "build" | "test" | "run" | "coverage") {
+        // `--nobuild` runs no execution phase at all.
+        if !skymeld_phase && exec_phase::opt_bool(&parsed, "build", true) {
             obs.mark_phase(zel_events::profiler::ProfilePhase::EXECUTE);
         }
         let workspace_name_owned = self.dirs.execroot_workspace_name();
@@ -2882,7 +2927,8 @@ impl BlazeRuntime {
         let use_action_cache = exec_phase::opt_bool(&parsed, "use_action_cache", true);
         let mut build_out = {
             let cache_guard = self.action_cache.lock().unwrap();
-            let dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
+            let dummy_cache =
+                zel_exec::action_cache::CompactPersistentActionCache::new().without_statistics();
             let action_cache = if use_action_cache {
                 &*cache_guard
             } else {
@@ -3075,6 +3121,19 @@ impl BlazeRuntime {
                 .unwrap_or(Some(5000)),
             &test_units,
         );
+        // `ExecutionTool.createConvenienceSymlinks`: with several distinct configurations among
+        // the requested top-level targets, only a match for the top-level configuration keeps
+        // the configuration-specific links.
+        let ambiguous_config = {
+            let top_cfg = config.mnemonic();
+            let mut cfgs: Vec<String> = valid_roots
+                .iter()
+                .map(|c| c.configuration.mnemonic())
+                .collect();
+            cfgs.sort();
+            cfgs.dedup();
+            cfgs.len() > 1 && !cfgs.iter().any(|m| *m == top_cfg)
+        };
         {
             let genfiles = execroot.get_relative_str(&format!(
                 "bazel-out/{}/{}",
@@ -3102,6 +3161,7 @@ impl BlazeRuntime {
                 mode,
                 product_name: prod,
                 skip_genfiles,
+                ambiguous_config,
             };
             obs.set_convenience_symlinks(zel_exec::symlinks::bep_convenience_symlinks(&sym_req));
             let msgs = zel_exec::symlinks::create_convenience_symlinks(&sym_req);
@@ -3352,35 +3412,51 @@ impl BlazeRuntime {
                     }
                 }
             }
-            let out = exec_phase::run_tests(
-                &exec_phase::TestPhaseInput {
-                    configured: &test_configured,
-                    pkg_targets: &pkg_map,
-                    failed_targets: &build_out.failed_targets,
-                    implicit_labels: &implicit_labels,
-                    skipped_tests: &skipped_tests,
-                    parsed: &parsed,
-                    execroot: &execroot,
-                    testlogs_dir: &testlogs_dir,
-                    output_base: &self.dirs.output_base,
-                    workspace_dir: &self.dirs.workspace_dir,
-                    workspace_name,
-                    coverage: command == "coverage"
-                        || (command == "test"
-                            && exec_phase::opt_bool(&parsed, "collect_code_coverage", false)),
-                    runtime: build_out.runtime.as_ref(),
-                    client_env: &self.client_env(),
-                    skipped_incompatible: &analysis.skipped_incompatible,
-                    main_mapping: &build_loader
-                        .config()
-                        .lookup
-                        .resolver
-                        .mapping(&zel_cmdline::RepositoryName::main()),
-                },
-                reporter,
-                stderr,
-                &mut test_summary_buf,
-            );
+            let out = {
+                let test_cache_guard = self.action_cache.lock().unwrap();
+                let test_dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
+                let test_action_cache = if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
+                    &*test_cache_guard
+                } else {
+                    &test_dummy_cache
+                };
+                let tests_out = exec_phase::run_tests(
+                    &exec_phase::TestPhaseInput {
+                        configured: &test_configured,
+                        pkg_targets: &pkg_map,
+                        failed_targets: &build_out.failed_targets,
+                        implicit_labels: &implicit_labels,
+                        skipped_tests: &skipped_tests,
+                        parsed: &parsed,
+                        execroot: &execroot,
+                        testlogs_dir: &testlogs_dir,
+                        output_base: &self.dirs.output_base,
+                        workspace_dir: &self.dirs.workspace_dir,
+                        workspace_name,
+                        coverage: command == "coverage"
+                            || (command == "test"
+                                && exec_phase::opt_bool(&parsed, "collect_code_coverage", false)),
+                        runtime: build_out.runtime.as_ref(),
+                        client_env: &self.client_env(),
+                        skipped_incompatible: &analysis.skipped_incompatible,
+                        main_mapping: &build_loader
+                            .config()
+                            .lookup
+                            .resolver
+                            .mapping(&zel_cmdline::RepositoryName::main()),
+                        action_cache: test_action_cache,
+                        fs: &self.fs,
+                    },
+                    reporter,
+                    stderr,
+                    &mut test_summary_buf,
+                );
+                if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
+                    let _ = test_action_cache
+                        .save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
+                }
+                tests_out
+            };
             let skipped_set: std::collections::HashSet<&str> =
                 skipped_tests.iter().map(String::as_str).collect();
             any_test_failed = out.results.iter().any(|(l, s)| {
@@ -3408,6 +3484,9 @@ impl BlazeRuntime {
                 && skipped_tests.is_empty()
                 && analysis.skipped_incompatible.is_empty();
             exec_phase::add_test_proc(&mut build_out.proc, &out.proc);
+            for (name, path) in &out.coverage_logs {
+                obs.add_tool_log(name, path);
+            }
             test_stats = Some(out);
         } else if (command == "test" || command == "coverage") && !perform_execution {
             let test_count = configured_targets.iter().filter(|ct| ct.is_test).count();
@@ -3495,7 +3574,6 @@ impl BlazeRuntime {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
         if perform_execution && (valid_roots.len() as i64) <= show_result {
-            let bin_prefix = format!("bazel-out/{cpu}-{}/bin/", parsed.compilation_mode);
             let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
                 .unwrap_or_else(|| "bazel-".to_string());
             let conv_symlinks = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks");
@@ -3505,6 +3583,36 @@ impl BlazeRuntime {
                 || conv_symlinks.as_deref() == Some("clean")
                 || symlink_prefix == "/";
 
+            // `PathPrettyPrinter`: convenience links in precedence order, relative to the client's
+            // working directory (`../` per segment of `--client_cwd` below the workspace root).
+            let up = "../".repeat(self.command_relative_dir(&parsed).segment_count());
+            let out_dir = execroot.get_relative_str("bazel-out");
+            // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
+            let config_links: Vec<(&str, String)> = if ambiguous_config {
+                Vec::new()
+            } else {
+                vec![
+                    ("bin", bin_dir.path_string().to_string()),
+                    ("testlogs", testlogs_dir.path_string().to_string()),
+                ]
+            };
+            let pretty_links: Vec<(String, String)> = config_links
+                .into_iter()
+                .chain(std::iter::once(("out", out_dir.path_string().to_string())))
+                .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
+                .chain(std::iter::once((
+                    format!(
+                        "{up}{symlink_prefix}{}",
+                        self.dirs
+                            .workspace_dir
+                            .path_string()
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("workspace")
+                    ),
+                    execroot.path_string().to_string(),
+                )))
+                .collect();
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
                 if build_out.failed_targets.contains(&l) {
@@ -3535,20 +3643,11 @@ impl BlazeRuntime {
                     .iter()
                     .filter(|a| !a.is_source)
                     .map(|a| {
+                        let full = execroot.get_relative(&a.exec_path);
                         if ignore_symlinks {
-                            return execroot
-                                .get_relative(&a.exec_path)
-                                .path_string()
-                                .to_string();
+                            return full.path_string().to_string();
                         }
-                        let p = a.exec_path.path_string();
-                        match p.strip_prefix(&bin_prefix) {
-                            Some(rest) => format!("{symlink_prefix}bin/{rest}"),
-                            None => execroot
-                                .get_relative(&a.exec_path)
-                                .path_string()
-                                .to_string(),
-                        }
+                        exec_phase::pretty_path(full.path_string(), &pretty_links)
                     })
                     .collect();
                 if ct.rule_class == "source file" {

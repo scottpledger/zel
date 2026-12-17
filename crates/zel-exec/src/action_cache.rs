@@ -39,6 +39,97 @@ use zel_vfs::{FileSystem, PathFragment};
 
 const MAGIC: &[u8; 8] = b"ZELACv1\0";
 
+/// `ActionCacheStatistics.MissReason` in proto enum order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissReason {
+    DifferentActionKey = 0,
+    DifferentDeps = 1,
+    DifferentEnvironment = 2,
+    DifferentFiles = 3,
+    CorruptedCacheEntry = 4,
+    NotCached = 5,
+    UnconditionalExecution = 6,
+    DigestMismatch = 7,
+}
+
+impl MissReason {
+    pub const ALL: [MissReason; 8] = [
+        MissReason::DifferentActionKey,
+        MissReason::DifferentDeps,
+        MissReason::DifferentEnvironment,
+        MissReason::DifferentFiles,
+        MissReason::CorruptedCacheEntry,
+        MissReason::NotCached,
+        MissReason::UnconditionalExecution,
+        MissReason::DigestMismatch,
+    ];
+
+    pub fn proto_name(self) -> &'static str {
+        match self {
+            MissReason::DifferentActionKey => "DIFFERENT_ACTION_KEY",
+            MissReason::DifferentDeps => "DIFFERENT_DEPS",
+            MissReason::DifferentEnvironment => "DIFFERENT_ENVIRONMENT",
+            MissReason::DifferentFiles => "DIFFERENT_FILES",
+            MissReason::CorruptedCacheEntry => "CORRUPTED_CACHE_ENTRY",
+            MissReason::NotCached => "NOT_CACHED",
+            MissReason::UnconditionalExecution => "UNCONDITIONAL_EXECUTION",
+            MissReason::DigestMismatch => "DIGEST_MISMATCH",
+        }
+    }
+}
+
+/// `ActionCacheStatistics` collected for the current build (`PostableActionCacheStats`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionCacheStats {
+    pub size_in_bytes: u64,
+    pub save_time_in_ms: u64,
+    /// Reported only for the invocation that loaded the cache (`getLoadTime` resets it).
+    pub load_time_in_ms: u64,
+    pub hits: i32,
+    pub misses: [i32; 8],
+}
+
+static PENDING_STATS: Mutex<ActionCacheStats> = Mutex::new(ActionCacheStats {
+    size_in_bytes: 0,
+    save_time_in_ms: 0,
+    load_time_in_ms: 0,
+    hits: 0,
+    misses: [0; 8],
+});
+
+fn pending() -> std::sync::MutexGuard<'static, ActionCacheStats> {
+    PENDING_STATS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `ActionCache.accountHit`.
+pub fn account_hit() {
+    pending().hits += 1;
+}
+
+/// `ActionCache.accountMiss`.
+pub fn account_miss(reason: MissReason) {
+    pending().misses[reason as usize] += 1;
+}
+
+/// `ActionCache.resetStatistics`: clears the hit/miss counters at the start of a command.
+pub fn reset_statistics() {
+    // The load time stays: it is reported once, by the invocation after the load.
+    let mut p = pending();
+    p.hits = 0;
+    p.misses = [0; 8];
+    p.size_in_bytes = 0;
+    p.save_time_in_ms = 0;
+}
+
+/// Takes the statistics gathered since the last call (hit/miss counters, size and save time of
+/// the last save, and the load time if the cache was loaded by this invocation).
+pub fn take_statistics() -> ActionCacheStats {
+    let mut p = pending();
+    let out = p.clone();
+    *p = ActionCacheStats::default();
+    out
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionCacheEntry {
     pub action_key: String,
@@ -82,6 +173,9 @@ pub struct CompactPersistentActionCache {
     digest: DigestFunction,
     /// Set when `load_from_disk` discarded an unusable cache file.
     pub load_warning: Mutex<Option<String>>,
+    /// Whether hits/misses against this cache feed `ActionCacheStatistics`; false for the
+    /// throwaway cache used with `--nouse_action_cache`.
+    track_statistics: bool,
 }
 
 impl Default for CompactPersistentActionCache {
@@ -147,6 +241,27 @@ impl CompactPersistentActionCache {
             entries: Mutex::new(BTreeMap::new()),
             digest,
             load_warning: Mutex::new(None),
+            track_statistics: true,
+        }
+    }
+
+    /// A cache whose lookups are not accounted in `ActionCacheStatistics`.
+    pub fn without_statistics(mut self) -> Self {
+        self.track_statistics = false;
+        self
+    }
+
+    /// `ActionCache.accountHit`.
+    pub fn account_hit(&self) {
+        if self.track_statistics {
+            account_hit();
+        }
+    }
+
+    /// `ActionCache.accountMiss`.
+    pub fn account_miss(&self, reason: MissReason) {
+        if self.track_statistics {
+            account_miss(reason);
         }
     }
 
@@ -165,10 +280,13 @@ impl CompactPersistentActionCache {
         digest: DigestFunction,
     ) -> Self {
         let cache = Self::with_digest(digest);
+        let started = std::time::Instant::now();
         let Ok(bytes) = fs.read_file(cache_file) else {
             return cache;
         };
-        match Self::decode(&bytes, digest) {
+        let decoded = Self::decode(&bytes, digest);
+        pending().load_time_in_ms = started.elapsed().as_millis() as u64;
+        match decoded {
             Ok(map) => *cache.entries.lock().unwrap() = map,
             Err(e) => {
                 *cache.load_warning.lock().unwrap() = Some(format!(
@@ -288,9 +406,20 @@ impl CompactPersistentActionCache {
         if let Some(parent) = cache_file.parent_directory() {
             fs.create_directory_and_parents(&parent)?;
         }
+        let started = std::time::Instant::now();
         let tmp = PathFragment::create(&format!("{}.tmp", cache_file.path_string()));
-        fs.write_file(&tmp, &self.encode())?;
-        fs.rename(&tmp, cache_file)
+        let bytes = self.encode();
+        let result = fs
+            .write_file(&tmp, &bytes)
+            .and_then(|_| fs.rename(&tmp, cache_file));
+        let mut p = pending();
+        p.size_in_bytes = if result.is_ok() {
+            bytes.len() as u64
+        } else {
+            0
+        };
+        p.save_time_in_ms = started.elapsed().as_millis() as u64;
+        result
     }
 
     /// `bazel dump --action_cache` (`CompactPersistentActionCache.dump`): the record count and
@@ -349,6 +478,15 @@ impl CompactPersistentActionCache {
 
     pub fn remove(&self, output_exec_path: &str) {
         self.entries.lock().unwrap().remove(output_exec_path);
+    }
+
+    /// Removes the entries keyed by each of `output_exec_paths` (`ActionCacheChecker` eviction
+    /// across every output key of an action, not only the primary one).
+    pub fn remove_all<'a>(&self, output_exec_paths: impl IntoIterator<Item = &'a str>) {
+        let mut entries = self.entries.lock().unwrap();
+        for p in output_exec_paths {
+            entries.remove(p);
+        }
     }
 
     pub fn clear(&self) {
@@ -523,6 +661,22 @@ pub struct ActionKeyParts {
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn statistics_count_hits_and_misses_per_reason() {
+        reset_statistics();
+        let _ = take_statistics();
+        account_hit();
+        account_hit();
+        account_miss(MissReason::NotCached);
+        account_miss(MissReason::DigestMismatch);
+        account_miss(MissReason::DigestMismatch);
+        let s = take_statistics();
+        // The counters are process-wide, so concurrently running tests may add to them.
+        assert!(s.hits >= 2);
+        assert!(s.misses[MissReason::NotCached as usize] >= 1);
+        assert!(s.misses[MissReason::DigestMismatch as usize] >= 2);
+    }
 
     fn parts() -> ActionKeyParts {
         ActionKeyParts {

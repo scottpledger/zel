@@ -201,9 +201,66 @@ impl ResourceSet {
         Ok(rs)
     }
 
+    /// `--default_test_resources=<name>=<v>[,<v>,<v>,<v>]` overrides for `size`
+    /// (`TestResourcesConverter` / `TestConfiguration.getTestResources`): one value applies to
+    /// every size, four apply to small/medium/large/enormous. Returns `(name, amount)` pairs.
+    pub fn default_test_resource_overrides(
+        flags: &[String],
+        size: &str,
+        host: &HostResources,
+    ) -> Result<Vec<(String, f64)>, String> {
+        let idx = match size {
+            "small" => 0,
+            "medium" => 1,
+            "large" => 2,
+            _ => 3,
+        };
+        let mut out = Vec::new();
+        for f in flags {
+            let (name, vals) = f.split_once('=').ok_or_else(|| {
+                format!("Invalid value for --default_test_resources: '{f}': Variable definition must be in the form of a 'name=value' assignment")
+            })?;
+            let parts: Vec<&str> = vals.split(',').collect();
+            let mut amounts = Vec::new();
+            for p in &parts {
+                let (_, v) = convert_assignment(&format!("{name}={p}"), host)?;
+                amounts.push(v);
+            }
+            if amounts.len() != 1 && amounts.len() != 4 {
+                return Err(format!(
+                    "Invalid value for --default_test_resources: 'Invalid number of comma-separated entries in {f}'"
+                ));
+            }
+            out.push((name.to_string(), amounts[idx.min(amounts.len() - 1)]));
+        }
+        Ok(out)
+    }
+
+    /// Applies [`Self::default_test_resource_overrides`] results (later flags win).
+    pub fn apply_overrides(&mut self, overrides: &[(String, f64)]) {
+        for (name, v) in overrides {
+            match name.as_str() {
+                "cpu" => self.cpu = *v,
+                "memory" => self.memory_mb = *v,
+                other => {
+                    self.extra.insert(other.to_string(), *v);
+                }
+            }
+        }
+    }
+
     /// `TestTargetProperties`: resources by test size, adjusted by `cpu:N` and
     /// `resources:<name>:<amount>` tags. Invalid tags are rejected.
     pub fn try_for_test(size: &str, tags: &[String]) -> Result<Self, String> {
+        Self::try_for_test_with(size, tags, &[])
+    }
+
+    /// [`Self::try_for_test`] with `--default_test_resources` overrides applied before tags.
+    pub fn try_for_test_with(
+        size: &str,
+        tags: &[String],
+        overrides: &[(String, f64)],
+    ) -> Result<Self, String> {
         let (ram, cpu) = match size {
             "small" => (20.0, 1.0),
             "medium" => (100.0, 1.0),
@@ -217,6 +274,7 @@ impl ResourceSet {
             local_test_count: 1,
             extra: BTreeMap::new(),
         };
+        rs.apply_overrides(overrides);
         for t in tags {
             rs.apply_requirement(t)?;
         }
@@ -499,6 +557,25 @@ impl ResourceManager {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn default_test_resources_override_size_defaults_but_not_tags() {
+        let h = HostResources::detect();
+        let ov = ResourceSet::default_test_resource_overrides(
+            &["memory=10,30,60,100".into(), "cpu=2".into()],
+            "large",
+            &h,
+        )
+        .unwrap();
+        let rs = ResourceSet::try_for_test_with("large", &[], &ov).unwrap();
+        assert_eq!((rs.memory_mb, rs.cpu), (60.0, 2.0));
+        let rs = ResourceSet::try_for_test_with("large", &["cpu:4".into()], &ov).unwrap();
+        assert_eq!(rs.cpu, 4.0);
+        assert!(
+            ResourceSet::default_test_resource_overrides(&["memory=1,2".into()], "small", &h)
+                .is_err()
+        );
+    }
+
     #[test]
     fn estimated_usage_tracks_live_handles() {
         let m = ResourceManager::new(8.0, 4096.0, BTreeMap::new(), 0);

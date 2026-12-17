@@ -1111,6 +1111,8 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
 
     /// Entry point.
     pub fn eval(&mut self, expr: &Expr) -> Result<NodeSet, QueryError> {
+        // A cancelled (e.g. preempted) command must not keep evaluating sub-expressions.
+        zel_util::cancel::check_interrupted().map_err(QueryError::new)?;
         match expr {
             Expr::Target(word) => self.eval_target_literal(expr, word),
             Expr::Set(words) => {

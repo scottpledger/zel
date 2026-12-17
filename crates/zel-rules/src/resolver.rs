@@ -1344,7 +1344,7 @@ impl TargetResolver {
                                 || matches!(r.rule_class.as_str(), "alias" | "label_flag" | "label_setting")
                                 || (r.rule_class == "config_setting"
                                     && matches!(r.attr_or_default("values"), Some(AttrValue::StrDict(ref values))
-                                        if values.keys().any(|name| {
+                                        if values.iter().map(|(name, _)| name).any(|name| {
                                             zel_analysis::build_options::find_option(name.trim_start_matches("--"))
                                                 .is_some_and(|(fragment, _)| fragment == zel_analysis::build_options::TEST_OPTIONS)
                                         })))

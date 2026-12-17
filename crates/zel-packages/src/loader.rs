@@ -746,6 +746,14 @@ impl PackageLoader {
         self: &Arc<Self>,
         id: &PackageIdentifier,
     ) -> Result<Package, PackageLoadError> {
+        // Checked outside the cache so an interruption is never cached as the package's result.
+        if zel_util::cancel::global_cancel_requested() {
+            return Err(PackageLoadError {
+                message: zel_util::cancel::INTERRUPTED_MESSAGE.to_string(),
+                events: Vec::new(),
+                repo_fetch_error: None,
+            });
+        }
         if let Some(cache) = &self.cfg.package_cache {
             return cache.load(self, id);
         }
@@ -767,6 +775,13 @@ impl PackageLoader {
         id: &PackageIdentifier,
         target_name: &str,
     ) -> Result<Package, PackageLoadError> {
+        if zel_util::cancel::global_cancel_requested() {
+            return Err(PackageLoadError {
+                message: zel_util::cancel::INTERRUPTED_MESSAGE.to_string(),
+                events: Vec::new(),
+                repo_fetch_error: None,
+            });
+        }
         if !self.lazy_macro_expansion_enabled(id) {
             return self.load_package(id);
         }

@@ -783,6 +783,8 @@ struct State {
     final_events_to_come: Option<HashSet<Vec<u8>>>,
     closed: bool,
     abort_reason: Option<(String, String)>,
+    /// Every distinct abort reason in the order reported (`BuildEventStreamer.abortReasons`).
+    abort_reasons: Vec<String>,
     configurations_posted: HashSet<String>,
 }
 
@@ -1293,9 +1295,23 @@ impl BuildEventStreamer {
     }
 
     /// Sets the reason used for `aborted` events generated at close.
+    /// `BuildEventStreamer.addAbortReason`: the most recent reason is reported, and when several
+    /// distinct reasons were seen the description lists them all.
     pub fn add_abort_reason(&self, reason: &str, description: &str) {
-        self.state.lock().unwrap().abort_reason =
-            Some((reason.to_string(), description.to_string()));
+        let mut st = self.state.lock().unwrap();
+        if !st.abort_reasons.iter().any(|r| r == reason) {
+            st.abort_reasons.push(reason.to_string());
+        }
+        let last = st.abort_reasons.last().cloned().unwrap_or_default();
+        let description = if description.is_empty() && st.abort_reasons.len() > 1 {
+            format!(
+                "Multiple abort reasons reported: [{}]",
+                st.abort_reasons.join(", ")
+            )
+        } else {
+            description.to_string()
+        };
+        st.abort_reason = Some((last, description));
     }
 
     /// Whether a configuration event was already posted for `id` (dedup helper).
@@ -1390,6 +1406,7 @@ impl BepBuilder {
         ts.set_int("nanos", start_time_millis.rem_euclid(1000) * 1_000_000);
         b.set_msg("start_time", ts);
         b.set_str("build_tool_version", build_tool_version);
+        b.set_int("start_time_millis", start_time_millis);
         b.set_str("options_description", options_description);
         b.set_str("command", command);
         b.set_str("working_directory", working_directory);
@@ -1434,6 +1451,7 @@ impl BepBuilder {
             "unstructured_command_line",
             b,
         )
+        .after(ids::started())
     }
 
     /// `label`: "original", "canonical" or "tool"; `sections` are `(label, kind, values)` where
@@ -1504,7 +1522,7 @@ impl BepBuilder {
                 p.set_msg("structured_command_line", cl);
                 p
             },
-            posted_after: vec![],
+            posted_after: vec![ids::started()],
             completes_build: false,
             replaceable: false,
         }
@@ -1529,7 +1547,10 @@ impl BepBuilder {
             }
         }
         b.set_str("tool_tag", tool_tag);
+        // `GotOptionsEvent.postedAfter`: the build start and the unstructured command line.
         BuildEventNode::new(ids::options_parsed(), vec![], "options_parsed", b)
+            .after(ids::started())
+            .after(ids::unstructured_command_line())
     }
 
     pub fn workspace_status(items: &[(String, String)]) -> BuildEventNode {
@@ -1540,7 +1561,9 @@ impl BepBuilder {
             i.set_str("value", v.clone());
             b.set_msg("item", i);
         }
+        // `BuildInfoEvent.postedAfter`.
         BuildEventNode::new(ids::workspace_status(), vec![], "workspace_status", b)
+            .after(ids::started())
     }
 
     pub fn build_metadata(md: &[(String, String)]) -> BuildEventNode {
@@ -2110,6 +2133,7 @@ impl BepBuilder {
         config_id: &str,
         overall: &str,
         total_run_count: i32,
+        run_count: i32,
         shard_count: i32,
         attempt_count: i32,
         passed: &[(String, String)],
@@ -2123,23 +2147,22 @@ impl BepBuilder {
         let mut s = Msg::new("build_event_stream.TestSummary");
         s.set_enum("overall_status", overall);
         s.set_int("total_run_count", total_run_count as i64);
-        // `runCount` counts runs (`--runs_per_test`), not run×shard units; shards are reported
-        // separately, so a sharded single run has run_count 1.
-        s.set_int(
-            "run_count",
-            if shard_count > 1 {
-                (total_run_count / shard_count).max(1) as i64
-            } else {
-                total_run_count as i64
-            },
-        );
+        // `TestSummary.asStreamProto`: `runCount` is the configured `--runs_per_test` of the
+        // target, `totalRunCount` the number of run x shard results.
+        s.set_int("run_count", run_count as i64);
         s.set_int("attempt_count", attempt_count as i64);
         s.set_int("shard_count", shard_count as i64);
-        for (n, p) in passed {
-            s.set_msg("passed", BepBuilder::file(n, p, &[], None, None));
+        // Bazel reports only the `uri` of the passed/failed logs, not a `name`.
+        let log_file = |p: &str| {
+            let mut f = Msg::new("build_event_stream.File");
+            f.set_str("uri", file_uri(p));
+            f
+        };
+        for (_, p) in passed {
+            s.set_msg("passed", log_file(p));
         }
-        for (n, p) in failed {
-            s.set_msg("failed", BepBuilder::file(n, p, &[], None, None));
+        for (_, p) in failed {
+            s.set_msg("failed", log_file(p));
         }
         s.set_int("total_num_cached", total_cached as i64);
         let ts = |f: &str, ms: i64| {
@@ -2153,6 +2176,9 @@ impl BepBuilder {
         let mut c = s.new_child("total_run_duration");
         c.set_int("seconds", total_run_millis.div_euclid(1000));
         c.set_int("nanos", total_run_millis.rem_euclid(1000) * 1_000_000);
+        s.set_int("first_start_time_millis", first_start_millis);
+        s.set_int("last_stop_time_millis", last_stop_millis);
+        s.set_int("total_run_duration_millis", total_run_millis);
         s.set_msg("first_start_time", a);
         s.set_msg("last_stop_time", b);
         s.set_msg("total_run_duration", c);
@@ -2959,6 +2985,30 @@ mod tests {
     }
 
     #[test]
+    fn multiple_abort_reasons_report_the_last_and_list_all() {
+        let (s, _mem) = streamer();
+        s.add_abort_reason("NO_BUILD", "");
+        s.add_abort_reason("INCOMPLETE", "");
+        s.add_abort_reason("NO_BUILD", "");
+        let st = s.state.lock().unwrap();
+        assert_eq!(
+            st.abort_reason,
+            Some((
+                "INCOMPLETE".to_string(),
+                "Multiple abort reasons reported: [NO_BUILD, INCOMPLETE]".to_string()
+            ))
+        );
+    }
+
+    #[test]
+    fn build_started_sets_deprecated_start_time_millis() {
+        let n =
+            BepBuilder::build_started("u", 1234, "v", "", "build", "/w", "/w", 1, "h", "u", vec![]);
+        let started = n.payload.get_msg("started").expect("started payload");
+        assert_eq!(started.get_i64("start_time_millis"), 1234);
+    }
+
+    #[test]
     fn unposted_announced_events_are_aborted() {
         let (s, mem) = streamer();
         s.add_abort_reason("USER_INTERRUPTED", "interrupted");
@@ -3548,6 +3598,7 @@ mod tests {
             "//pkg:t",
             "cfg",
             "FLAKY",
+            1,
             1,
             0,
             2,

@@ -218,6 +218,14 @@ impl Node {
     }
 }
 
+/// Result of `InMemoryMemoizingEvaluator::graph_stats`.
+#[derive(Debug, Default, Clone)]
+pub struct GraphStats {
+    pub node_count: usize,
+    pub evaluated: std::collections::BTreeMap<&'static str, i64>,
+    pub changed: std::collections::BTreeMap<&'static str, i64>,
+}
+
 #[derive(Default)]
 struct Graph {
     nodes: HashMap<SkyKey, Node>,
@@ -617,6 +625,27 @@ impl InMemoryMemoizingEvaluator {
             .filter(|k| k.function_name() == name)
             .cloned()
             .collect()
+    }
+
+    /// Per-function counts of the nodes (re)evaluated and changed by the last completed
+    /// evaluation (`EvaluationStats.evaluated()` / `changed()`), plus the graph size.
+    pub fn graph_stats(&self) -> GraphStats {
+        let version = self.version();
+        let core = self.core.lock().unwrap();
+        let mut stats = GraphStats {
+            node_count: core.graph.nodes.len(),
+            ..Default::default()
+        };
+        for (key, node) in &core.graph.nodes {
+            let name = key.function_name().0;
+            if node.last_evaluated == version {
+                *stats.evaluated.entry(name).or_insert(0) += 1;
+            }
+            if node.last_changed == version {
+                *stats.changed.entry(name).or_insert(0) += 1;
+            }
+        }
+        stats
     }
 
     /// Returns total and completed node counts by SkyFunction in one graph traversal.
