@@ -113,9 +113,12 @@ pub fn account_miss(reason: MissReason) {
 
 /// `ActionCache.resetStatistics`: clears the hit/miss counters at the start of a command.
 pub fn reset_statistics() {
+    // The load time stays: it is reported once, by the invocation after the load.
     let mut p = pending();
     p.hits = 0;
     p.misses = [0; 8];
+    p.size_in_bytes = 0;
+    p.save_time_in_ms = 0;
 }
 
 /// Takes the statistics gathered since the last call (hit/miss counters, size and save time of
@@ -170,6 +173,9 @@ pub struct CompactPersistentActionCache {
     digest: DigestFunction,
     /// Set when `load_from_disk` discarded an unusable cache file.
     pub load_warning: Mutex<Option<String>>,
+    /// Whether hits/misses against this cache feed `ActionCacheStatistics`; false for the
+    /// throwaway cache used with `--nouse_action_cache`.
+    track_statistics: bool,
 }
 
 impl Default for CompactPersistentActionCache {
@@ -235,6 +241,27 @@ impl CompactPersistentActionCache {
             entries: Mutex::new(BTreeMap::new()),
             digest,
             load_warning: Mutex::new(None),
+            track_statistics: true,
+        }
+    }
+
+    /// A cache whose lookups are not accounted in `ActionCacheStatistics`.
+    pub fn without_statistics(mut self) -> Self {
+        self.track_statistics = false;
+        self
+    }
+
+    /// `ActionCache.accountHit`.
+    pub fn account_hit(&self) {
+        if self.track_statistics {
+            account_hit();
+        }
+    }
+
+    /// `ActionCache.accountMiss`.
+    pub fn account_miss(&self, reason: MissReason) {
+        if self.track_statistics {
+            account_miss(reason);
         }
     }
 
