@@ -396,6 +396,7 @@ rust_library(
         ":zel_bzlmod",
         ":zel_cmdline",
         ":zel_events",
+        ":zel_packages",
         ":zel_proto",
         ":zel_remote",
         ":zel_sandbox",
