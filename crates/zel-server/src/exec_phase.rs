@@ -1104,6 +1104,7 @@ pub(crate) fn run_build_actions(
         output_filter,
         compiled_output_filter,
         bust_action_caches: opt_last(parsed, "bust_action_caches"),
+        include_extraction_threshold: Some(include_extraction_threshold(parsed)),
         materialize_param_files: opt_bool(parsed, "materialize_param_files", false),
         expand_param_files: opt_bool(parsed, "expand_param_files", false),
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
@@ -5521,4 +5522,37 @@ mod remote_analysis_cache_mode_tests {
         .unwrap();
         assert!(exec_config(&dump).is_ok());
     }
+}
+
+/// `--experimental_remote_include_extraction_size_threshold` (default 1,000,000; negative values
+/// mean 0, i.e. extract every file with `grep-includes`).
+fn include_extraction_threshold(parsed: &ParsedCommandOptions) -> u64 {
+    let Some(raw) = opt_last(
+        parsed,
+        "experimental_remote_include_extraction_size_threshold",
+    ) else {
+        return 1_000_000;
+    };
+    let value = java_integer_decode(raw.trim());
+    value.map_or(1_000_000, |value| value.max(0) as u64)
+}
+
+/// `Integer.decode`: optional sign, then `0x`/`0X`/`#` hex, leading-`0` octal, or decimal.
+fn java_integer_decode(raw: &str) -> Option<i64> {
+    let (negative, rest) = match raw.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, raw.strip_prefix('+').unwrap_or(raw)),
+    };
+    let magnitude = if let Some(hex) = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .or_else(|| rest.strip_prefix('#'))
+    {
+        i64::from_str_radix(hex, 16).ok()?
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        i64::from_str_radix(&rest[1..], 8).ok()?
+    } else {
+        rest.parse::<i64>().ok()?
+    };
+    Some(if negative { -magnitude } else { magnitude })
 }
