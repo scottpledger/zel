@@ -1068,7 +1068,10 @@ impl BuildOptions {
             Some("FULL_HASH") => {
                 // `result.hashCode()` of the options with `platform_suffix = ""`.
                 o.set("platform_suffix", ConfigValue::Scalar(String::new()));
-                format!("exec-{:X}", options_hash_code(&o) as u32)
+                // Hash the normalized options (`BuildOptions.Builder.build` normalizes them).
+                let mut hashed = o.clone();
+                hashed.normalize();
+                format!("exec-{:X}", options_hash_code(&hashed) as u32)
             }
             _ => "exec".to_string(),
         };

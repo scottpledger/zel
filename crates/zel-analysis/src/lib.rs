@@ -83,6 +83,9 @@ pub struct BuildConfigurationKey {
     pub options: BTreeMap<String, String>,
     /// `--platforms` (target platform labels).
     pub platforms: Vec<String>,
+    /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
+    /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
+    pub exec_platform_suffix: Option<String>,
     /// Options whose value differs from the baseline (top-level) configuration, as rendered by
     /// Java's `toString` (`[a, b]` for lists). Drives the `ST-<hash>` suffix of the output
     /// directory name; `cpu`, `compilation_mode` and `platform_suffix` never appear here (they
@@ -314,6 +317,7 @@ impl BuildConfigurationKey {
             flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
+            exec_platform_suffix: None,
             transition_changes: BTreeMap::new(),
             transition_baseline: BTreeMap::new(),
             env: zel_util::action_env::EnvConfig::default(),
@@ -850,6 +854,16 @@ impl BuildConfigurationKey {
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
         }
+        out.exec_platform_suffix = None;
+        if out
+            .option_str("experimental_exec_configuration_distinguisher")
+            .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
+        {
+            out.exec_platform_suffix = out
+                .untrimmed_build_options()
+                .get("platform_suffix")
+                .map(|v| v.display());
+        }
         out
     }
 
@@ -989,9 +1003,8 @@ impl BuildConfigurationKey {
         if self.is_exec {
             base.push_str("-exec");
             let distinguisher = self
-                .native
-                .get("experimental_exec_configuration_distinguisher")
-                .map(|n| n.value.display().to_ascii_uppercase());
+                .option_str("experimental_exec_configuration_distinguisher")
+                .map(|d| d.to_ascii_uppercase());
             if distinguisher.as_deref() == Some("LEGACY") {
                 let plat = self
                     .platforms
@@ -1006,9 +1019,13 @@ impl BuildConfigurationKey {
                 // `ExecutionTransitionFactory`: `platform_suffix = exec-<hash of the whole
                 // configuration>`; the suffix is already `exec-...` so drop the `-exec` pushed above.
                 let suffix = self
-                    .untrimmed_build_options()
-                    .get("platform_suffix")
-                    .map(|v| v.display())
+                    .exec_platform_suffix
+                    .clone()
+                    .or_else(|| {
+                        self.untrimmed_build_options()
+                            .get("platform_suffix")
+                            .map(|v| v.display())
+                    })
                     .unwrap_or_default();
                 if let Some(hash) = suffix.strip_prefix("exec-") {
                     base.push('-');
@@ -1279,6 +1296,9 @@ impl BuildConfigurationKey {
                 } else {
                     e.set(name, ConfigValue::Scalar(raw.clone()));
                 }
+            }
+            if let Some(sfx) = &self.exec_platform_suffix {
+                e.set("platform_suffix", ConfigValue::Scalar(sfx.clone()));
             }
             e.normalize();
             return e;
@@ -3313,6 +3333,13 @@ mod tests {
             format!("{:X}", build_options::options_hash_code(&hashed) as u32)
         );
         assert_eq!(exec.base_mnemonic(), format!("{host_cpu}-opt-exec-{hash}"));
+        // A later transition does not re-hash the exec directory.
+        let mut later = exec.clone();
+        later
+            .transition_changes
+            .insert("//command_line_option:host_copt".into(), "[-DLATER]".into());
+        later.options.insert("host_copt".into(), "-DLATER".into());
+        assert_eq!(later.base_mnemonic(), exec.base_mnemonic());
         // A different option yields a different exec directory.
         let mut other = cfg.clone();
         other.native.insert(
