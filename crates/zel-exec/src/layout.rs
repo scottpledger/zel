@@ -70,7 +70,11 @@ pub fn has_ignored_below(ignored: &IgnoredSubdirectories, rel: &PathFragment) ->
         // The pattern could match something below `rel` if its leading segments match `rel`.
         let n = segs.len().min(psegs.len());
         let lead = &psegs[..n];
-        lead.contains(&"**") || zel_packages::glob::path_matches(lead, &segs[..n])
+        match lead.iter().position(|p| *p == "**") {
+            // Literal segments before the first `**` must still match `rel`.
+            Some(k) => zel_packages::glob::path_matches(&lead[..k], &segs[..k]),
+            None => zel_packages::glob::path_matches(lead, &segs[..n]),
+        }
     })
 }
 
@@ -184,7 +188,8 @@ fn plant_filtered(
         for e in std::fs::read_dir(src)? {
             let e = e?;
             let name = e.file_name();
-            let child_rel = rel.get_relative_str(&name.to_string_lossy());
+            let child_rel =
+                rel.get_relative_for_os(&name.to_string_lossy(), zel_vfs::OsPathPolicy::host());
             if ignored.is_ignored(&child_rel) {
                 continue;
             }
@@ -254,7 +259,10 @@ fn plant_merged_directory(
     for (i, dir) in candidates {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            let entry_rel = rel.get_relative_str(&entry.file_name().to_string_lossy());
+            let entry_rel = rel.get_relative_for_os(
+                &entry.file_name().to_string_lossy(),
+                zel_vfs::OsPathPolicy::host(),
+            );
             if !symlink_should_be_planted(filter.0, filter.1, &entry_rel) {
                 continue;
             }
@@ -265,7 +273,8 @@ fn plant_merged_directory(
         }
     }
     for (name, paths) in entries {
-        let child_rel = rel.get_relative_str(&name.to_string_lossy());
+        let child_rel =
+            rel.get_relative_for_os(&name.to_string_lossy(), zel_vfs::OsPathPolicy::host());
         let mut directories = Vec::new();
         for (i, path) in &paths {
             if source_is_directory(path)? {
@@ -699,6 +708,14 @@ mod tests {
         assert!(!er.join("gen/out").exists());
         assert!(er.join("gen2/out").exists());
         assert!(er.join("b").exists());
+        assert!(!has_ignored_below(
+            &ign(&[], &["other/**/drop"]),
+            &PathFragment::create("a")
+        ));
+        assert!(has_ignored_below(
+            &ign(&[], &["a/**/drop"]),
+            &PathFragment::create("a")
+        ));
         // `.` ignores everything.
         plant_symlink_forest(&er, &ws, "bazel-", &ign(&["."], &[])).unwrap();
         assert!(!er.join("b").exists());
