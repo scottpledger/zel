@@ -172,6 +172,36 @@ impl BuildConfigurationKey {
             .unwrap_or(true)
     }
 
+    /// The platform part of the output directory name (`OutputPathMnemonicComputer`): a
+    /// `multi-platform-<hash>` name unless `--platforms` has exactly one value, then the
+    /// `--experimental_override_platform_cpu_name` name, then (with
+    /// `--experimental_use_platforms_in_output_dir_legacy_heuristic`, the default) the platform
+    /// label's short name, and otherwise a hash of the platform label.
+    fn platform_output_dir_segment(&self, override_name: Option<String>) -> String {
+        let hash = |items: &[&str]| {
+            transition_directory_name_fragment(items.iter().copied())
+                .trim_start_matches("ST-")
+                .to_string()
+        };
+        if self.platforms.len() != 1 {
+            let all: Vec<&str> = self.platforms.iter().map(String::as_str).collect();
+            return format!("multi-platform-{}", hash(&all));
+        }
+        if let Some(o) = override_name {
+            return o;
+        }
+        let p = self.platforms[0].as_str();
+        let legacy = self
+            .option_str("experimental_use_platforms_in_output_dir_legacy_heuristic")
+            .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "0"))
+            .unwrap_or(true);
+        if legacy {
+            p.rsplit([':', '/']).next().unwrap_or(p).to_string()
+        } else {
+            hash(&[p])
+        }
+    }
+
     pub fn target(cpu: impl Into<String>, compilation_mode: impl Into<String>) -> Self {
         Self {
             cpu: cpu.into(),
@@ -724,21 +754,14 @@ impl BuildConfigurationKey {
                         "@@platforms//host:host" | "@platforms//host:host"
                     )
                 })
-                .map(|p| {
-                    override_name
-                        .clone()
-                        .unwrap_or_else(|| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
-                })
+                .map(|_| self.platform_output_dir_segment(override_name.clone()))
                 .unwrap_or_else(|| self.cpu.clone())
         } else if !self.is_exec && matches!(mode_setting.as_str(), "YES" | "TRUE" | "1") {
-            self.platforms
-                .first()
-                .map(|p| {
-                    override_name
-                        .clone()
-                        .unwrap_or_else(|| p.rsplit([':', '/']).next().unwrap_or(p).to_string())
-                })
-                .unwrap_or_else(|| override_name.clone().unwrap_or_else(|| self.cpu.clone()))
+            if self.platforms.is_empty() {
+                override_name.clone().unwrap_or_else(|| self.cpu.clone())
+            } else {
+                self.platform_output_dir_segment(override_name.clone())
+            }
         } else {
             self.cpu.clone()
         };
@@ -2867,6 +2890,28 @@ mod tests {
         );
     }
     use super::*;
+
+    #[test]
+    fn platform_output_dir_segment_naming() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.native.insert(
+            "experimental_platform_in_output_dir".into(),
+            NativeSetting {
+                raw: "yes".into(),
+                value: build_options::ConfigValue::Scalar("YES".into()),
+            },
+        );
+        cfg.platforms = vec!["//p:linux_x86".into()];
+        assert_eq!(cfg.base_mnemonic(), "linux_x86-fastbuild");
+        cfg.options.insert(
+            "experimental_use_platforms_in_output_dir_legacy_heuristic".into(),
+            "false".into(),
+        );
+        let hashed = cfg.base_mnemonic();
+        assert!(hashed.ends_with("-fastbuild") && !hashed.starts_with("linux_x86"));
+        cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
+        assert!(cfg.base_mnemonic().starts_with("multi-platform-"));
+    }
 
     #[test]
     fn test_config_and_action_key_stability() {
