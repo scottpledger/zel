@@ -1851,19 +1851,23 @@ fn flattened(ty: AttrType, values: Vec<AttrValue>) -> Option<AttrValue> {
                 .collect(),
         )),
         AttrType::StringDict => {
-            let mut m = BTreeMap::new();
+            let mut m = Vec::new();
             for v in values {
                 if let AttrValue::StrDict(d) = v {
-                    m.extend(d);
+                    for (k, val) in d {
+                        zel_packages::attr::dict_insert(&mut m, k, val);
+                    }
                 }
             }
             Some(AttrValue::StrDict(m))
         }
         AttrType::StringListDict => {
-            let mut m = BTreeMap::new();
+            let mut m = Vec::new();
             for v in values {
                 if let AttrValue::StrListDict(d) = v {
-                    m.extend(d);
+                    for (k, val) in d {
+                        zel_packages::attr::dict_insert(&mut m, k, val);
+                    }
                 }
             }
             Some(AttrValue::StrListDict(m))

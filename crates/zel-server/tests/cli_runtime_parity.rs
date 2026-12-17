@@ -792,6 +792,26 @@ fn post_analysis_query_command_edges() {
     assert_eq!(r.code, 36, "{}", r.err);
 }
 
+#[cfg(unix)]
+#[test]
+fn query_keeps_dict_attribute_insertion_order() {
+    let w = make_ws("dict-order");
+    w.write(
+        "p/defs.bzl",
+        "def _impl(ctx):\n    return []\nr = rule(implementation = _impl, attrs = {\"d\": attr.string_dict(), \"l\": attr.string_list_dict()})\n",
+    );
+    w.write(
+        "p/BUILD",
+        "load(\":defs.bzl\", \"r\")\nr(name = \"t\", d = {\"z\": \"1\", \"a\": \"2\"}, l = {\"y\": [\"1\"], \"b\": [\"2\"]})\n",
+    );
+    let r = w.run(&["query", "--output=build", "//p:t"]);
+    assert_eq!(r.code, 0, "{}", r.err);
+    let d = r.out.find("\"z\"").expect(&r.out);
+    assert!(d < r.out.find("\"a\"").expect(&r.out), "{}", r.out);
+    let l = r.out.find("\"y\"").expect(&r.out);
+    assert!(l < r.out.find("\"b\"").expect(&r.out), "{}", r.out);
+}
+
 #[test]
 fn canonicalize_flags_for_command_aliases_and_policy_bool() {
     let w = make_ws("canon-flags");

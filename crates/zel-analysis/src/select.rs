@@ -111,11 +111,15 @@ fn concat(a: AttrValue, b: AttrValue, attr: &str) -> Result<AttrValue, String> {
         }
         (Str(x), Str(y)) => Str(x + &y),
         (StrDict(mut x), StrDict(y)) => {
-            x.extend(y);
+            for (k, val) in y {
+                zel_packages::attr::dict_insert(&mut x, k, val);
+            }
             StrDict(x)
         }
         (StrListDict(mut x), StrListDict(y)) => {
-            x.extend(y);
+            for (k, val) in y {
+                zel_packages::attr::dict_insert(&mut x, k, val);
+            }
             StrListDict(x)
         }
         (LabelKeyedStrDict(mut x), LabelKeyedStrDict(y)) => {
@@ -498,12 +502,12 @@ mod tests {
         );
         assert_eq!(
             concat(
-                StrDict(BTreeMap::from([("a".into(), "1".into())])),
-                StrDict(BTreeMap::from([("a".into(), "2".into())])),
+                StrDict(vec![("a".into(), "1".into())]),
+                StrDict(vec![("a".into(), "2".into())]),
                 "x"
             )
             .unwrap(),
-            StrDict(BTreeMap::from([("a".into(), "2".into())]))
+            StrDict(vec![("a".into(), "2".into())])
         );
         let a = zel_cmdline::Label::parse_canonical("//:a").unwrap();
         let b = zel_cmdline::Label::parse_canonical("//:b").unwrap();

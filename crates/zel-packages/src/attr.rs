@@ -14,7 +14,6 @@
 
 //! Typed rule attributes: `Type`/`BuildType`/`Attribute` of `lib/packages`.
 
-use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use zel_cmdline::{Label, PackageIdentifier, RepositoryMapping};
 use zel_starlark::{SelectorElement, StarlarkDict, StarlarkList, Value};
@@ -62,6 +61,16 @@ impl AttrType {
     }
 }
 
+/// Inserts `(k, v)` into an insertion-ordered dict: an existing key keeps its position and gets the
+/// new value (Starlark dict semantics), a new key is appended.
+pub fn dict_insert<V>(d: &mut Vec<(String, V)>, k: String, v: V) {
+    if let Some(e) = d.iter_mut().find(|(x, _)| *x == k) {
+        e.1 = v;
+    } else {
+        d.push((k, v));
+    }
+}
+
 /// A converted attribute value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttrValue {
@@ -74,8 +83,8 @@ pub enum AttrValue {
     Tristate(i32),
     StrList(Vec<String>),
     IntList(Vec<i64>),
-    StrDict(BTreeMap<String, String>),
-    StrListDict(BTreeMap<String, Vec<String>>),
+    StrDict(Vec<(String, String)>),
+    StrListDict(Vec<(String, Vec<String>)>),
     LabelListDict(Vec<(String, Vec<Label>)>),
     Label(Option<Label>),
     LabelList(Vec<Label>),
@@ -246,8 +255,8 @@ impl Attribute {
             AttrType::Tristate => AttrValue::Tristate(-1),
             AttrType::StringList => AttrValue::StrList(Vec::new()),
             AttrType::IntList => AttrValue::IntList(Vec::new()),
-            AttrType::StringDict => AttrValue::StrDict(BTreeMap::new()),
-            AttrType::StringListDict => AttrValue::StrListDict(BTreeMap::new()),
+            AttrType::StringDict => AttrValue::StrDict(Vec::new()),
+            AttrType::StringListDict => AttrValue::StrListDict(Vec::new()),
             AttrType::LabelListDict => AttrValue::LabelListDict(Vec::new()),
             AttrType::Label => AttrValue::Label(None),
             AttrType::LabelList => AttrValue::LabelList(Vec::new()),
@@ -446,11 +455,11 @@ pub fn convert_plain(
         }
         AttrType::StringDict => {
             let items = dict_items(v).ok_or_else(err)?;
-            let mut out = BTreeMap::new();
+            let mut out = Vec::new();
             for (k, val) in items {
                 match (&k, &val) {
                     (Value::String(k), Value::String(val)) => {
-                        out.insert(k.clone(), val.clone());
+                        dict_insert(&mut out, k.clone(), val.clone());
                     }
                     _ => return Err(err()),
                 }
@@ -459,7 +468,7 @@ pub fn convert_plain(
         }
         AttrType::StringListDict => {
             let items = dict_items(v).ok_or_else(err)?;
-            let mut out = BTreeMap::new();
+            let mut out = Vec::new();
             for (k, val) in items {
                 let Value::String(k) = k else { return Err(err()) };
                 let list = seq(&val).ok_or_else(err)?;
@@ -470,7 +479,7 @@ pub fn convert_plain(
                         _ => return Err(err()),
                     }
                 }
-                out.insert(k, strs);
+                dict_insert(&mut out, k, strs);
             }
             Ok(AttrValue::StrListDict(out))
         }
@@ -635,19 +644,23 @@ fn concat_attr_values(ty: AttrType, vals: Vec<AttrValue>) -> Result<AttrValue, S
             Ok(AttrValue::OutputList(out))
         }
         AttrType::StringDict => {
-            let mut out = BTreeMap::new();
+            let mut out = Vec::new();
             for v in vals {
                 if let AttrValue::StrDict(d) = v {
-                    out.extend(d);
+                    for (k, val) in d {
+                        dict_insert(&mut out, k, val);
+                    }
                 }
             }
             Ok(AttrValue::StrDict(out))
         }
         AttrType::StringListDict => {
-            let mut out = BTreeMap::new();
+            let mut out = Vec::new();
             for v in vals {
                 if let AttrValue::StrListDict(d) = v {
-                    out.extend(d);
+                    for (k, val) in d {
+                        dict_insert(&mut out, k, val);
+                    }
                 }
             }
             Ok(AttrValue::StrListDict(out))
