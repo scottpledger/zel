@@ -130,21 +130,62 @@ impl ResourceSet {
         Ok(())
     }
 
-    /// Applies the resource overrides of an action's execution info: `exec_properties` whose name is
-    /// a `cpu:<n>` / `resources:<name>:<amount>` tag first, then the same keys of
-    /// `execution_requirements`, which win.
-    pub fn apply_execution_info(&mut self, info: &BTreeMap<String, String>) -> Result<(), String> {
-        for k in info.keys() {
-            let Some(prop) = k.strip_prefix("exec-property:") else {
-                continue;
+    /// `ExecutionRequirements.parseResources`: the `cpu:<n>` / `resources:<name>:<amount>` entries
+    /// of a map. An entry with a value is normalized to tag form (`resources:cpu` = `4` is
+    /// `resources:cpu:4`; `cpu` = `4` is `cpu:4`). Invalid values and duplicate resources are errors.
+    pub fn parse_resources(
+        map: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, f64>, String> {
+        let mut out: BTreeMap<String, f64> = BTreeMap::new();
+        for (k, v) in map {
+            let tag = if v.is_empty() {
+                k.clone()
+            } else {
+                format!("{k}:{v}")
             };
-            // Only the unambiguous tag forms (`cpu:<n>`, `resources:<name>:<amount>`) count:
-            // plain properties such as `cpu` are remote-platform properties, not local resources.
-            self.apply_requirement(prop)?;
+            if !(tag.starts_with("cpu:") || tag.starts_with("resources:")) {
+                continue;
+            }
+            ResourceSet::default().apply_requirement(&tag)?; // validates the entry
+            let (name, amount) = if let Some(n) = tag.strip_prefix("cpu:") {
+                ("cpu".to_string(), n.parse::<f64>().unwrap_or(0.0))
+            } else {
+                let r = tag.strip_prefix("resources:").unwrap_or_default();
+                let (n, a) = r.split_once(':').unwrap_or((r, "0"));
+                (n.to_string(), a.parse::<f64>().unwrap_or(0.0))
+            };
+            if out.insert(name.clone(), amount).is_some() {
+                return Err(format!(
+                    "'{tag}' has more than one entry for resource '{name}', but duplicates aren't allowed"
+                ));
+            }
         }
-        for k in info.keys() {
-            if !k.starts_with("exec-property:") {
-                self.apply_requirement(k)?;
+        Ok(out)
+    }
+
+    /// `ResourceSet.withResourceOverrides(parseResources(executionInfo), parseResources(execProperties))`:
+    /// execution requirements first, then `exec_properties` (the later one wins).
+    pub fn apply_execution_info(&mut self, info: &BTreeMap<String, String>) -> Result<(), String> {
+        let mut requirements = BTreeMap::new();
+        let mut properties = BTreeMap::new();
+        for (k, v) in info {
+            match k.strip_prefix("exec-property:") {
+                Some(prop) => properties.insert(prop.to_string(), v.clone()),
+                None => requirements.insert(k.clone(), v.clone()),
+            };
+        }
+        for overrides in [
+            Self::parse_resources(&requirements)?,
+            Self::parse_resources(&properties)?,
+        ] {
+            for (name, amount) in overrides {
+                match name.as_str() {
+                    "cpu" => self.cpu = amount,
+                    "memory" => self.memory_mb = amount,
+                    _ => {
+                        self.extra.insert(name, amount);
+                    }
+                }
             }
         }
         Ok(())
@@ -299,7 +340,8 @@ impl ResourceManager {
         }
         let allow_one = self.allow_one_when_unavailable;
         let ok = |requested: f64, used: f64, available: f64| {
-            requested == 0.0 || (allow_one && used == 0.0) || used + requested <= available
+            // Usage is a running float sum: treat rounding residue as idle.
+            requested == 0.0 || (allow_one && used.abs() < 1e-9) || used + requested <= available
         };
         let test_ok = rs.local_test_count == 0
             || self.local_test_jobs == 0
@@ -437,6 +479,13 @@ impl ResourceManager {
             }
         }
         u.active -= 1;
+        if u.active == 0 {
+            // No live handles: drop accumulated floating-point residue.
+            u.cpu = 0.0;
+            u.mem = 0.0;
+            u.tests = 0;
+            u.extra.clear();
+        }
         GLOBAL_CPU_MILLI.fetch_sub((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_sub((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
         self.cv.notify_all();
@@ -654,18 +703,29 @@ mod tests {
         let none = ResourceSet::for_spawn(&base, &BTreeMap::new()).unwrap();
         assert_eq!((none.cpu, none.memory_mb), (2.0, 500.0));
         let mut info = BTreeMap::new();
-        info.insert("exec-property:cpu:3".to_string(), String::new());
-        info.insert("exec-property:resources:gpu:1".to_string(), String::new());
-        // Plain remote-platform properties are not local resource requests.
-        info.insert("exec-property:cpu".to_string(), "n1-standard".to_string());
+        // exec_properties: key is the resource prefix, value the amount.
+        info.insert("exec-property:resources:cpu".to_string(), "3".to_string());
+        info.insert("exec-property:resources:gpu".to_string(), "1".to_string());
         info.insert("resources:memory:900".to_string(), String::new());
+        info.insert("no-sandbox".to_string(), String::new());
+        info.insert("exec-property:OSFamily".to_string(), "linux".to_string());
         let rs = ResourceSet::for_spawn(&base, &info).unwrap();
         assert_eq!((rs.cpu, rs.memory_mb, rs.extra["gpu"]), (3.0, 900.0, 1.0));
-        // Execution requirements win over exec_properties.
+        // exec_properties win over execution requirements (applied last).
         info.insert("cpu:6".to_string(), String::new());
+        assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 3.0);
+        info.remove("exec-property:resources:cpu");
         assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 6.0);
-        info.insert("cpu:-1".to_string(), String::new());
-        assert!(ResourceSet::for_spawn(&base, &info).is_err());
+        info.insert("exec-property:cpu".to_string(), "4".to_string());
+        assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 4.0);
+        // Invalid values and duplicates are rejected.
+        let mut bad = BTreeMap::new();
+        bad.insert("cpu:-1".to_string(), String::new());
+        assert!(ResourceSet::for_spawn(&base, &bad).is_err());
+        let mut dup = BTreeMap::new();
+        dup.insert("cpu:2".to_string(), String::new());
+        dup.insert("resources:cpu:3".to_string(), String::new());
+        assert!(ResourceSet::for_spawn(&base, &dup).is_err());
     }
 
     #[test]
