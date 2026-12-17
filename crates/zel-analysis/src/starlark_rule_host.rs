@@ -593,7 +593,7 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
         Some(o) => {
             return err(format!(
                 "for parameter 'reported_to_actual_sources' expected depset, got {}",
-                type_name(&o)
+                type_name(o)
             ))
         }
     };
