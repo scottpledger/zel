@@ -41,6 +41,7 @@ pub struct BzlmodConfig {
     pub main_mapping_errors: bool,
     pub download_retries: u32,
     pub experimental_scale_timeouts: String,
+    pub download_tuning: crate::download::DownloadTuning,
     pub force: bool,
     /// `--nofetch` (`--fetch=false`).
     pub nofetch: bool,
@@ -348,6 +349,17 @@ pub(crate) fn format_option_path_fragment(p: &Path, windows_mode: bool) -> Strin
 }
 
 impl BzlmodConfig {
+    /// Idle repo contents cache GC settings of this configuration (`None`: no shared cache).
+    pub fn idle_gc_config(&self) -> Option<crate::repo_contents_cache::IdleGcConfig> {
+        self.repo_contents_cache.clone().map(|cache_path| {
+            crate::repo_contents_cache::IdleGcConfig {
+                cache_path,
+                max_age: self.download_tuning.repo_contents_cache_gc_max_age,
+                idle_delay: self.download_tuning.repo_contents_cache_gc_idle_delay,
+            }
+        })
+    }
+
     pub fn from_parsed(
         parsed: &ParsedCommandOptions,
         workspace: &Path,
@@ -418,7 +430,23 @@ impl BzlmodConfig {
         let strict_repo_env = parsed
             .get_bool("experimental_strict_repo_env")
             .unwrap_or(false);
-        let repo_env_vars = zel_util::action_env::parse_env_vars(raw(parsed, "repo_env"));
+        // `--noincompatible_repo_env_ignores_action_env`: `--action_env` entries are applied first and
+        // `--repo_env` on top of them.
+        let ignores_action_env = parsed
+            .get_bool("incompatible_repo_env_ignores_action_env")
+            .unwrap_or(true);
+        let mut repo_env_raw: Vec<String> = Vec::new();
+        if !ignores_action_env {
+            // Only `NAME=VALUE` pairs are copied; the inherit (`NAME`) and unset (`=NAME`) forms
+            // of `--action_env` do not affect the repository environment.
+            repo_env_raw.extend(
+                raw(parsed, "action_env")
+                    .into_iter()
+                    .filter(|e| e.split_once('=').is_some_and(|(k, _)| !k.is_empty())),
+            );
+        }
+        repo_env_raw.extend(raw(parsed, "repo_env"));
+        let repo_env_vars = zel_util::action_env::parse_env_vars(repo_env_raw);
         let (env, _nonstrict) = zel_util::action_env::repository_environments(
             &client_env,
             &repo_env_vars,
@@ -579,6 +607,34 @@ impl BzlmodConfig {
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "1.0".to_string()),
+            download_tuning: {
+                let mut t = crate::download::DownloadTuning::default();
+                if let Some(v) = raw(parsed, "http_timeout_scaling").last() {
+                    t.http_timeout_scaling = v.clone();
+                }
+                let dur = |name: &str, default: std::time::Duration| {
+                    raw(parsed, name)
+                        .last()
+                        .and_then(|v| zel_options::converters::convert_duration(v).ok())
+                        .unwrap_or(default)
+                };
+                t.http_connector_retry_max_timeout = dur(
+                    "http_connector_retry_max_timeout",
+                    t.http_connector_retry_max_timeout,
+                );
+                t.repo_contents_cache_gc_max_age = dur(
+                    "repo_contents_cache_gc_max_age",
+                    t.repo_contents_cache_gc_max_age,
+                );
+                t.repo_contents_cache_gc_idle_delay = dur(
+                    "repo_contents_cache_gc_idle_delay",
+                    t.repo_contents_cache_gc_idle_delay,
+                );
+                t.repository_cache_hardlinks = parsed
+                    .get_bool("experimental_repository_cache_hardlinks")
+                    .unwrap_or(false);
+                t
+            },
             force: parsed.get_bool("force").unwrap_or(false),
             nofetch: parsed.get_bool("fetch") == Some(false),
             bazel_version: crate::resolve::default_bazel_version(),
@@ -640,6 +696,7 @@ impl BzlmodConfig {
             main_mapping_errors,
             download_retries,
             experimental_scale_timeouts,
+            download_tuning,
             force,
             nofetch,
             bazel_version,
@@ -678,6 +735,7 @@ impl BzlmodConfig {
             main_mapping_errors: o_main_mapping_errors,
             download_retries: o_download_retries,
             experimental_scale_timeouts: o_experimental_scale_timeouts,
+            download_tuning: o_download_tuning,
             force: o_force,
             nofetch: o_nofetch,
             bazel_version: o_bazel_version,
@@ -717,6 +775,7 @@ impl BzlmodConfig {
             && main_mapping_errors == o_main_mapping_errors
             && download_retries == o_download_retries
             && experimental_scale_timeouts == o_experimental_scale_timeouts
+            && download_tuning == o_download_tuning
             && force == o_force
             && nofetch == o_nofetch
             && bazel_version == o_bazel_version
@@ -750,6 +809,7 @@ impl BzlmodConfig {
                 .parse::<f64>()
                 .ok()
                 .unwrap_or(f64::NAN),
+            download_tuning: self.download_tuning.clone(),
             client_env: self.client_env.clone(),
             vendor_dir: self.vendor_dir.clone(),
             force: self.force,
@@ -1027,6 +1087,7 @@ impl Session {
         ro.vendor_dir = cfg.vendor_dir.clone();
         ro.downloader_rewriter = cfg.downloader_rewriter.clone();
         ro.credential_helpers = cfg.credential_helpers.clone();
+        ro.download_tuning = cfg.download_tuning.clone();
         ro.client_env = cfg.client_env.clone();
         match mode {
             LockfileMode::Off => {}
@@ -2117,6 +2178,25 @@ mod repo_env_tests {
         );
         let keys: Vec<&str> = e.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["PATH", "SECRET", "X"]);
+    }
+
+    #[test]
+    fn noincompatible_repo_env_ignores_action_env_feeds_action_env_into_repo_env() {
+        let e = env_of(
+            &[("HOME", "/h"), ("PATH", "/p"), ("INHERITED", "i")],
+            &[
+                "--noincompatible_repo_env_ignores_action_env",
+                "--action_env=FROM_ACTION=1",
+                "--action_env=OVERRIDDEN=a",
+                "--action_env=INHERITED",
+                "--action_env==HOME",
+                "--repo_env=OVERRIDDEN=b",
+            ],
+        );
+        // `=NAME` (unset) in `--action_env` is not copied into the repo env.
+        assert_eq!(e.get("HOME").map(String::as_str), Some("/h"));
+        assert_eq!(e.get("FROM_ACTION").map(String::as_str), Some("1"));
+        assert_eq!(e.get("OVERRIDDEN").map(String::as_str), Some("b"));
     }
 
     #[test]

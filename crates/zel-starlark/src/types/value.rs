@@ -36,6 +36,19 @@ pub static HOST_REPR: std::sync::OnceLock<fn(&str, &str) -> Option<String>> =
 pub static HOST_IS_IMMUTABLE: std::sync::OnceLock<fn(&str, &str) -> bool> =
     std::sync::OnceLock::new();
 
+/// Embedder hook mapping the placeholder key of a `ProviderInstance` created before its provider
+/// was exported (`%anonymous#<idx>%...`) to the provider's key once exported.
+pub static PROVIDER_KEY_RESOLVER: std::sync::OnceLock<fn(&str) -> String> =
+    std::sync::OnceLock::new();
+
+/// The current provider key of an instance, resolving a placeholder if its provider was exported.
+pub fn resolve_provider_instance_key(name: &str) -> String {
+    match PROVIDER_KEY_RESOLVER.get() {
+        Some(f) if name.starts_with("%anonymous#") => f(name),
+        _ => name.to_string(),
+    }
+}
+
 /// Java class name Bazel prints for repository-rule context objects without a `repr` override
 /// (`<unknown object com.google...>`).
 fn unknown_object_class(kind: &str) -> Option<&'static str> {
@@ -187,6 +200,7 @@ impl Value {
                 "args" => "Args",
                 "actions" => "actions",
                 "ctx" => "ctx",
+                "subrule_ctx" => "subrule_ctx",
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
                 "pending_download" => "PendingDownload",
@@ -240,7 +254,14 @@ impl Value {
             Self::Set(s) => s.lock().unwrap().is_frozen(),
             Self::Tuple(items) => items.iter().all(|x| x.is_immutable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_immutable()),
-            Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_immutable()),
+            // Unexported (anonymous) provider instances stay mutable/unhashable (StarlarkInfo).
+            Self::ProviderInstance {
+                provider_name,
+                fields,
+            } => {
+                !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
+                    && fields.values().all(|x| x.is_immutable())
+            }
             Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
         }
     }
@@ -259,7 +280,13 @@ impl Value {
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
-            Self::ProviderInstance { fields, .. } => fields.values().all(|x| x.is_hashable()),
+            Self::ProviderInstance {
+                provider_name,
+                fields,
+            } => {
+                !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
+                    && fields.values().all(|x| x.is_hashable())
+            }
             Self::Host(k, id) => {
                 k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
             }

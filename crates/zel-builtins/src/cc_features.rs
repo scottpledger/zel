@@ -202,7 +202,13 @@ pub fn parse_chunks(s: &str) -> Res<Vec<Chunk>> {
                     if !lit.is_empty() {
                         out.push(Chunk::Literal(std::mem::take(&mut lit)));
                     }
-                    out.push(Chunk::Var(b[i + 2..i + 2 + end].iter().collect()));
+                    let name: String = b[i + 2..i + 2 + end].iter().collect();
+                    if name.is_empty() {
+                        return err(format!(
+                            "Invalid toolchain configuration: empty variable name in '{s}'"
+                        ));
+                    }
+                    out.push(Chunk::Var(name));
                     i += 2 + end + 1;
                 }
                 _ => {
@@ -255,6 +261,11 @@ fn parse_flag_group(v: &Value) -> Res<FlagGroup> {
             .and_then(|e| Some((opt_str(field(&e, "name"))?, opt_str(field(&e, "value"))?))),
         ordered: vec![],
     };
+    if !str_list(field(v, "flags")).is_empty()
+        && !items(&field(v, "flag_groups").unwrap_or(Value::None)).is_empty()
+    {
+        return err("Invalid toolchain configuration: flag_group must contain either 'flags' or 'flag_groups', not both");
+    }
     for f in str_list(field(v, "flags")) {
         g.ordered.push(Expandable::Flag(g.flags.len()));
         g.flags.push(parse_chunks(&f)?);
@@ -264,6 +275,20 @@ fn parse_flag_group(v: &Value) -> Res<FlagGroup> {
         g.nested.push(parse_flag_group(&n)?);
     }
     Ok(g)
+}
+
+/// Feature and action_config names must match `^[_a-z0-9+\-.]*$` (`CcToolchainFeatures`).
+fn validate_config_name(kind: &str, name: &str) -> Res<()> {
+    if name
+        .chars()
+        .all(|c| matches!(c, '_' | 'a'..='z' | '0'..='9' | '+' | '-' | '.'))
+    {
+        Ok(())
+    } else {
+        err(format!(
+            "Invalid toolchain configuration: {kind} name '{name}' must match ^[_a-z0-9+\\-.]*$"
+        ))
+    }
 }
 
 fn parse_flag_set(v: &Value) -> Res<FlagSet> {
@@ -419,10 +444,18 @@ impl ToolchainFeatures {
                     f.type_name()
                 ));
             }
+            validate_config_name("feature", &opt_str(field(f, "name")).unwrap_or_default())?;
             let mut flag_sets = vec![];
             for s in items(&field(f, "flag_sets").unwrap_or(Value::None)) {
                 check_type(&s, "flag_set")?;
-                flag_sets.push(parse_flag_set(&s)?);
+                let fs = parse_flag_set(&s)?;
+                if fs.actions.is_empty() {
+                    return err(format!(
+                        "Invalid toolchain configuration: flag_set in feature '{}' must specify at least one action",
+                        opt_str(field(f, "name")).unwrap_or_default()
+                    ));
+                }
+                flag_sets.push(fs);
             }
             let mut env_sets = vec![];
             for s in items(&field(f, "env_sets").unwrap_or(Value::None)) {
@@ -511,6 +544,7 @@ impl ToolchainFeatures {
             } else {
                 opt_str(field(a, "config_name")).unwrap_or_default()
             };
+            validate_config_name("action_config", &config_name)?;
             acs.push(ActionConfig {
                 config_name,
                 action_name,
@@ -1382,6 +1416,57 @@ mod tests {
 
     fn mk_list(items: Vec<Value>) -> Value {
         Value::List(Arc::new(Mutex::new(StarlarkList::new(items))))
+    }
+
+    #[test]
+    fn rejects_empty_vars_bad_names_empty_actions_and_mixed_flag_groups() {
+        assert!(parse_chunks("a%{}b")
+            .unwrap_err()
+            .0
+            .contains("empty variable name"));
+        let fg = mk_struct(vec![("flags", mk_list(vec![Value::String("-O2".into())]))]);
+        let mixed = mk_struct(vec![
+            ("flags", mk_list(vec![Value::String("-a".into())])),
+            ("flag_groups", mk_list(vec![fg.clone()])),
+        ]);
+        assert!(parse_flag_group(&mixed).unwrap_err().0.contains("not both"));
+        let feature = |name: &str, actions: Vec<Value>| {
+            mk_struct(vec![
+                ("name", Value::String(name.into())),
+                (
+                    "flag_sets",
+                    mk_list(vec![mk_struct(vec![
+                        ("actions", mk_list(actions)),
+                        ("flag_groups", mk_list(vec![fg.clone()])),
+                    ])]),
+                ),
+            ])
+        };
+        let e = ToolchainFeatures::new(
+            &[feature("Bad Name", vec![Value::String("c-compile".into())])],
+            &[],
+            &[],
+            "",
+            &|_| None,
+        )
+        .err()
+        .unwrap();
+        assert!(e.0.contains("must match"), "{}", e.0);
+        let e = ToolchainFeatures::new(&[feature("ok-name_1.x+", vec![])], &[], &[], "", &|_| None)
+            .err()
+            .unwrap();
+        assert!(e.0.contains("at least one action"), "{}", e.0);
+        ToolchainFeatures::new(
+            &[feature(
+                "ok-name_1.x+",
+                vec![Value::String("c-compile".into())],
+            )],
+            &[],
+            &[],
+            "",
+            &|_| None,
+        )
+        .unwrap();
     }
 
     #[test]

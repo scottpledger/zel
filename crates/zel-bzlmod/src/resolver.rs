@@ -461,6 +461,14 @@ impl CommandResolver {
             Some(cfg)
         })();
         self.invalidated_this_command.store(false, Ordering::SeqCst);
+        // Idle repo contents cache GC follows the options of the latest command, whether or not
+        // it opens a module session.
+        crate::repo_contents_cache::register_idle_gc(
+            output_base,
+            parsed_cfg
+                .as_ref()
+                .and_then(crate::session::BzlmodConfig::idle_gc_config),
+        );
         let installed = parsed_cfg.map(|cfg| {
             let has_module_file = cfg.workspace.join("MODULE.bazel").exists();
             let cacheable = !cfg.force && cfg.lockfile_mode != LockfileMode::Refresh;

@@ -189,6 +189,7 @@ toolchain(
         semantics_fingerprint: vec![],
         download_retries: 0,
         experimental_scale_timeouts: "1.0".into(),
+        download_tuning: Default::default(),
         force: false,
         bazel_version: "9.3.2".into(),
         repo_contents_cache: None,

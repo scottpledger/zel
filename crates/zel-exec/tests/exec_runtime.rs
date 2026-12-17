@@ -600,6 +600,8 @@ fn symlink_action_links_to_absolute_execroot_path() {
         input_path: PathFragment::create("pkg/run.sh"),
         output: out("bazel-out/k8-fastbuild/bin/pkg/sb"),
         is_executable: false,
+        progress_message: None,
+        target_type: zel_analysis::SymlinkTargetType::Unspecified,
     };
     let r = run(
         &a,

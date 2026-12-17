@@ -41,6 +41,141 @@ impl CandidateRepo {
     }
 }
 
+/// Idle garbage-collection settings for one output base (`--repo_contents_cache_gc_max_age` and
+/// `--repo_contents_cache_gc_idle_delay`), scheduled by the server once it has been idle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IdleGcConfig {
+    pub cache_path: PathBuf,
+    pub max_age: Duration,
+    pub idle_delay: Duration,
+}
+
+type IdleGcRegistry = std::sync::Mutex<std::collections::HashMap<PathBuf, IdleGcConfig>>;
+
+fn idle_gc_registry() -> &'static IdleGcRegistry {
+    static R: std::sync::OnceLock<IdleGcRegistry> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Shared `gc_lock` leases held by the running command of each output base, with the cache path
+/// they cover. While a command runs, its `external/*` repositories stay symlinked into the shared
+/// cache, so no other daemon's idle GC may evict them (their exclusive, non-blocking lock attempt
+/// then skips).
+type LeaseMap = std::collections::HashMap<PathBuf, Vec<(PathBuf, GcLock)>>;
+
+fn gc_leases() -> &'static std::sync::Mutex<LeaseMap> {
+    static L: std::sync::OnceLock<std::sync::Mutex<LeaseMap>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+
+fn managed_scopes() -> &'static std::sync::Mutex<std::collections::HashSet<PathBuf>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<PathBuf>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(Default::default)
+}
+
+/// Marks whether an outer scope (the server's command dispatch) owns the lease lifetime of
+/// `output_base`; inner entry points then leave releasing to it.
+pub fn set_lease_managed(output_base: &Path, managed: bool) {
+    if let Ok(mut m) = managed_scopes().lock() {
+        if managed {
+            m.insert(output_base.to_path_buf());
+        } else {
+            m.remove(output_base);
+        }
+    }
+}
+
+/// Whether an outer scope owns the lease lifetime of `output_base`.
+pub fn lease_managed(output_base: &Path) -> bool {
+    managed_scopes()
+        .lock()
+        .is_ok_and(|m| m.contains(output_base))
+}
+
+/// Leases every repo contents cache that `external_dir`'s repository symlinks still point into
+/// (a cache switched away from by `--repo_contents_cache` keeps backing reused repositories).
+pub fn acquire_leases_for_linked_caches(output_base: &Path, external_dir: &Path) {
+    let Ok(rd) = fs::read_dir(external_dir) else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    for e in rd.flatten() {
+        let Ok(target) = fs::read_link(e.path()) else {
+            continue;
+        };
+        // `<cache>/<predeclared hash>/<repo dir>`
+        let Some(cache) = target.parent().and_then(Path::parent) else {
+            continue;
+        };
+        if cache.join(LOCK_PATH).is_file() && seen.insert(cache.to_path_buf()) {
+            let _ = acquire_gc_lease(output_base, cache);
+        }
+    }
+}
+
+/// Releases every cache lease of `output_base` (end of its command).
+pub fn release_gc_lease(output_base: &Path) {
+    if let Ok(mut m) = gc_leases().lock() {
+        m.remove(output_base);
+    }
+}
+
+/// Adds a shared lease on `cache_path` to the running command of `output_base`. Leases on the
+/// caches of earlier commands stay: reused `external/*` repositories may still link into them.
+/// Returns `false` when the cache cannot be leased (the caller may then not rely on it).
+pub fn acquire_gc_lease(output_base: &Path, cache_path: &Path) -> bool {
+    if gc_leases().lock().is_ok_and(|m| {
+        m.get(output_base)
+            .is_some_and(|v| v.iter().any(|(p, _)| p == cache_path))
+    }) {
+        return true;
+    }
+    match GcLock::acquire(cache_path, false, true) {
+        Ok(Some(lease)) => {
+            if let Ok(mut m) = gc_leases().lock() {
+                m.entry(output_base.to_path_buf())
+                    .or_default()
+                    .push((cache_path.to_path_buf(), lease));
+            }
+            true
+        }
+        _ => {
+            eprintln!(
+                "WARNING: could not take a lease on repository contents cache {}; background cleanup by other servers may evict repositories in use",
+                cache_path.display()
+            );
+            false
+        }
+    }
+}
+
+/// Records (or, with `None`, clears) the idle GC settings of `output_base`. Recording also takes
+/// a shared lease on the cache until [`release_gc_lease`] so concurrent idle GCs of other output
+/// bases cannot evict repositories this command is using. Clearing leaves a held lease alone.
+pub fn register_idle_gc(output_base: &Path, cfg: Option<IdleGcConfig>) {
+    if let Some(c) = &cfg {
+        let _ = acquire_gc_lease(output_base, &c.cache_path);
+    }
+    if let Ok(mut map) = idle_gc_registry().lock() {
+        match cfg {
+            Some(c) => {
+                map.insert(output_base.to_path_buf(), c);
+            }
+            None => {
+                map.remove(output_base);
+            }
+        }
+    }
+}
+
+pub fn idle_gc_config(output_base: &Path) -> Option<IdleGcConfig> {
+    idle_gc_registry()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(output_base).cloned())
+}
+
 pub struct RepoContentsCache {
     path: PathBuf,
 }
@@ -54,12 +189,20 @@ struct GcLock {
 impl GcLock {
     fn acquire(dir: &Path, exclusive: bool, blocking: bool) -> io::Result<Option<GcLock>> {
         fs::create_dir_all(dir)?;
-        let file = fs::OpenOptions::new()
+        let lock_path = dir.join(LOCK_PATH);
+        let file = match fs::OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(false)
-            .open(dir.join(LOCK_PATH))?;
+            .open(&lock_path)
+        {
+            Ok(f) => f,
+            // A cache this user can read but not write (e.g. owned by another user) can still be
+            // leased: advisory shared locks only need a readable file.
+            Err(_) if !exclusive => fs::File::open(&lock_path)?,
+            Err(e) => return Err(e),
+        };
         if sys_lock(&file, exclusive, blocking)? {
             Ok(Some(GcLock { _file: file }))
         } else {
@@ -148,6 +291,16 @@ fn sys_lock(file: &fs::File, exclusive: bool, blocking: bool) -> io::Result<bool
 #[cfg(not(any(unix, windows)))]
 fn sys_lock(_file: &fs::File, _exclusive: bool, _blocking: bool) -> io::Result<bool> {
     Ok(true)
+}
+
+/// How a garbage-collection pass ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcOutcome {
+    Completed,
+    /// Stopped early because cancellation was requested.
+    Cancelled,
+    /// Another process holds the cache lock, or there is no cache yet.
+    Skipped,
 }
 
 impl RepoContentsCache {
@@ -266,12 +419,23 @@ impl RepoContentsCache {
 
     /// Garbage collection: deletes entries older than `max_age` as well as identical duplicate entries.
     pub fn run_gc(&self, max_age: Duration) -> io::Result<()> {
+        self.run_gc_cancellable(max_age, None).map(|_| ())
+    }
+
+    /// Like [`run_gc`](Self::run_gc), but stops early (keeping everything not yet visited) once
+    /// `cancel` is set, so an idle-time pass never holds the exclusive lock against new work.
+    pub fn run_gc_cancellable(
+        &self,
+        max_age: Duration,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> io::Result<GcOutcome> {
+        let cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
         if !self.path.exists() {
-            return Ok(());
+            return Ok(GcOutcome::Skipped);
         }
         // Exclude concurrent cache users; if another process is using or collecting the cache, skip.
-        let Some(_lock) = GcLock::acquire(&self.path, true, false)? else {
-            return Ok(());
+        let Some(lock) = GcLock::acquire(&self.path, true, false)? else {
+            return Ok(GcOutcome::Skipped);
         };
         let cutoff = if max_age.is_zero() {
             None
@@ -283,21 +447,40 @@ impl RepoContentsCache {
             )
         };
 
-        let trash_dir = self.ensure_trash_dir()?;
+        // A private per-pass trash: only this directory is deleted after the lock is released.
+        let trash_dir = self.path.join(format!("{TRASH_PATH}-{}", generate_uuid()));
+        fs::create_dir_all(&trash_dir)?;
+        // Leftovers of an interrupted pass are moved (a cheap rename) into this pass's trash, so
+        // their slow deletion also happens after the lock is released.
+        if let Ok(rd) = fs::read_dir(&self.path) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p != trash_dir && e.file_name().to_string_lossy().starts_with(TRASH_PATH) {
+                    let target = trash_dir.join(generate_uuid());
+                    if fs::rename(&p, &target).is_err() {
+                        // Another pass may be deleting it right now; leave it to them.
+                    }
+                }
+            }
+        }
         let mut seen_hashes = std::collections::HashSet::new();
 
         let entries = match fs::read_dir(&self.path) {
             Ok(e) => e,
-            Err(_) => return Ok(()),
+            Err(_) => return Ok(GcOutcome::Skipped),
         };
 
         for entry in entries.flatten() {
+            if cancelled() {
+                break;
+            }
             let Ok(ft) = entry.file_type() else {
                 continue;
             };
             let path = entry.path();
             let name = entry.file_name().to_string_lossy().to_string();
-            if !ft.is_dir() || ft.is_symlink() || name == TRASH_PATH || name == LOCK_PATH {
+            if !ft.is_dir() || ft.is_symlink() || name.starts_with(TRASH_PATH) || name == LOCK_PATH
+            {
                 continue;
             }
 
@@ -326,6 +509,9 @@ impl RepoContentsCache {
             candidates.sort_by(|a, b| b.0.cmp(&a.0));
 
             for (mtime, cand) in candidates {
+                if cancelled() {
+                    break;
+                }
                 let is_expired = cutoff.is_some_and(|c| mtime < c);
                 let is_duplicate = if is_expired {
                     false
@@ -345,10 +531,17 @@ impl RepoContentsCache {
             }
         }
 
-        // Clean up trash directory
+        // Everything evictable has been renamed into the trash; release the lock before the
+        // (slow) recursive delete so cache users are not blocked behind it.
+        // Sampled before the slow delete: a later cancel request does not make this pass partial.
+        let was_cancelled = cancelled();
+        drop(lock);
         let _ = remove_dir_all(&trash_dir);
-        let _ = fs::create_dir_all(&trash_dir);
-        Ok(())
+        Ok(if was_cancelled {
+            GcOutcome::Cancelled
+        } else {
+            GcOutcome::Completed
+        })
     }
 }
 
@@ -401,19 +594,19 @@ mod filetime {
     use std::path::Path;
     use std::time::SystemTime;
 
-    pub struct FileTime(#[allow(dead_code)] pub SystemTime);
+    pub struct FileTime(pub SystemTime);
     impl FileTime {
         pub fn now() -> Self {
             Self(SystemTime::now())
         }
     }
 
-    pub fn set_file_mtime(path: &Path, _mtime: FileTime) -> io::Result<()> {
-        // Touch by re-writing or opening in write mode without truncating
-        if let Ok(f) = File::options().write(true).open(path) {
-            drop(f);
-        }
-        Ok(())
+    pub fn set_file_mtime(path: &Path, mtime: FileTime) -> io::Result<()> {
+        // Opening in write mode (without truncating) is enough to set the modification time.
+        File::options()
+            .write(true)
+            .open(path)?
+            .set_modified(mtime.0)
     }
 }
 
@@ -513,6 +706,120 @@ mod tests {
             "# platforms\n"
         );
 
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn idle_gc_config_registry_round_trips() {
+        let ob = PathBuf::from("/tmp/zel-idle-gc-registry-test");
+        assert_eq!(idle_gc_config(&ob), None);
+        let cfg = IdleGcConfig {
+            cache_path: PathBuf::from("/tmp/cache"),
+            max_age: Duration::from_secs(60),
+            idle_delay: Duration::from_secs(5),
+        };
+        register_idle_gc(&ob, Some(cfg.clone()));
+        assert_eq!(idle_gc_config(&ob), Some(cfg));
+        register_idle_gc(&ob, None);
+        assert_eq!(idle_gc_config(&ob), None);
+    }
+
+    #[test]
+    fn command_lease_blocks_other_output_bases_gc_until_released() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-lease-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(100_000))
+            .unwrap();
+        let ob = PathBuf::from("/tmp/zel-lease-test-ob");
+        register_idle_gc(
+            &ob,
+            Some(IdleGcConfig {
+                cache_path: base.clone(),
+                max_age: Duration::from_secs(1),
+                idle_delay: Duration::from_secs(1),
+            }),
+        );
+        let cache = RepoContentsCache::new(&base);
+        assert_eq!(
+            cache
+                .run_gc_cancellable(Duration::from_secs(1), None)
+                .unwrap(),
+            GcOutcome::Skipped
+        );
+        assert!(entry.join("repo").exists());
+        release_gc_lease(&ob);
+        assert_eq!(
+            cache
+                .run_gc_cancellable(Duration::from_secs(1), None)
+                .unwrap(),
+            GcOutcome::Completed
+        );
+        assert!(!entry.join("repo").exists());
+        register_idle_gc(&ob, None);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancelled_gc_keeps_entries() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-cancel-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        // Expired, so only the cancellation keeps it.
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(SystemTime::now() - Duration::from_secs(100_000))
+            .unwrap();
+        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cache = RepoContentsCache::new(&base);
+        cache
+            .run_gc_cancellable(Duration::from_secs(1), Some(&cancel))
+            .unwrap();
+        assert!(entry.join("repo").exists());
+        cache
+            .run_gc_cancellable(Duration::from_secs(1), None)
+            .unwrap();
+        assert!(!entry.join("repo").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn touch_updates_marker_mtime_and_protects_from_gc() {
+        let base = std::env::temp_dir().join(format!("zel-rcc-touch-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let entry = base.join("hash1");
+        fs::create_dir_all(entry.join("repo")).unwrap();
+        let marker = entry.join("repo.recorded_inputs");
+        fs::write(&marker, "x").unwrap();
+        let old = SystemTime::now() - Duration::from_secs(100_000);
+        fs::File::options()
+            .write(true)
+            .open(&marker)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let cand = CandidateRepo::from_recorded_inputs_file(&marker).unwrap();
+        cand.touch();
+        let age = SystemTime::now()
+            .duration_since(fs::metadata(&marker).unwrap().modified().unwrap())
+            .unwrap();
+        assert!(age < Duration::from_secs(60), "{age:?}");
+        RepoContentsCache::new(&base)
+            .run_gc(Duration::from_secs(3600))
+            .unwrap();
+        assert!(entry.join("repo").exists());
         let _ = fs::remove_dir_all(&base);
     }
 }

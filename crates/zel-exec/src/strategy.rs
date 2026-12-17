@@ -103,8 +103,8 @@ impl WindowsSandboxMode {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
-            "no" | "false" | "0" => Ok(Self::No),
-            "yes" | "true" | "1" => Ok(Self::Yes),
+            "no" | "false" | "0" | "n" | "f" => Ok(Self::No),
+            "yes" | "true" | "1" | "y" | "t" => Ok(Self::Yes),
             other => Err(format!(
                 "Invalid --experimental_use_windows_sandbox value: '{other}'"
             )),
@@ -139,7 +139,11 @@ pub fn should_use_windows_sandbox(
     mode: WindowsSandboxMode,
     binary: &std::path::Path,
 ) -> Result<bool, String> {
-    let valid = cfg!(windows) && binary.is_file();
+    // Never execute the helper when the sandbox is disabled.
+    if mode == WindowsSandboxMode::No {
+        return Ok(false);
+    }
+    let valid = sandbox::windows_sandbox_supported(binary);
     match mode {
         WindowsSandboxMode::No => Ok(false),
         WindowsSandboxMode::Auto => Ok(valid),

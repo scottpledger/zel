@@ -1332,6 +1332,8 @@ mod tests {
             input_path: intermediate.exec_path.clone(),
             output: link.clone(),
             is_executable: false,
+            progress_message: None,
+            target_type: zel_analysis::SymlinkTargetType::Unspecified,
         };
         let reporter = Reporter::new();
         reporter.add_action_listener(std::sync::Arc::new(DeleteOnce(

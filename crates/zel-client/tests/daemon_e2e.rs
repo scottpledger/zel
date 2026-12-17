@@ -854,3 +854,63 @@ fn sigwinch_forwards_terminal_size_to_running_daemon_command() {
     }
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn pid_file_watcher_exits_37_without_touching_status_files() {
+    let e = Env::new("pidwatch");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let pid = e.pid().unwrap();
+    // Another server "took over" the output base: the pid file now names somebody else.
+    // `0` is never signalled by the cleanup paths (unlike a real pid such as 1).
+    fs::write(e.ob.join("server/server.pid.txt"), b"0").unwrap();
+    assert!(
+        wait_dead(pid, 15),
+        "server must exit when the pid file mismatches"
+    );
+    assert!(
+        e.ob.join("server/request_cookie").exists(),
+        "PidFileWatcher must not delete the status files"
+    );
+}
+
+#[test]
+fn default_jvm_out_is_truncated_on_server_restart() {
+    let e = Env::new("jvmout");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let jvm_out = e.ob.join("server/jvm.out");
+    fs::write(&jvm_out, b"stale output from a previous server\n").unwrap();
+    let pid = e.pid().unwrap();
+    let o = e.run(&[], &["shutdown"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    assert!(wait_dead(pid, 10));
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let text = fs::read_to_string(&jvm_out).unwrap_or_default();
+    assert!(
+        !text.contains("stale output"),
+        "jvm.out not truncated: {text}"
+    );
+}
+
+#[test]
+fn command_log_is_written_by_the_server_command() {
+    let e = Env::new("cmdlog");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let log = fs::read_to_string(e.ob.join("command.log")).unwrap();
+    assert!(log.contains("Build label:"), "{log}");
+}
+
+#[test]
+fn server_listens_on_loopback() {
+    let e = Env::new("loopback");
+    let o = e.run(&[], &["version"]);
+    assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
+    let port = fs::read_to_string(e.ob.join("server/command_port")).unwrap();
+    // Prefer IPv6 loopback when the host has it, otherwise IPv4.
+    let ipv6 = std::net::TcpListener::bind("[::1]:0").is_ok();
+    let want = if ipv6 { "[::1]:" } else { "127.0.0.1:" };
+    assert!(port.starts_with(want), "{port} (expected prefix {want})");
+}

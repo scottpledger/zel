@@ -432,6 +432,11 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// Active `subrule_ctx` scopes (innermost last): `(ctx id, subrule definition)`. A
+    /// `subrule_ctx` is locked (inaccessible) once its subrule returns and is popped.
+    subrule_scopes: Mutex<Vec<(u64, Arc<zel_packages::aspect::SubruleDef>)>>,
+    /// Subrules declared by the running aspect (`aspect(subrules = [...])`); empty for rules.
+    aspect_subrules: Vec<Value>,
     /// `ctx.super()` bookkeeping (`StarlarkRuleContext.ruleClassUnderEvaluation` / `superCalled`).
     super_state: Mutex<SuperState>,
 }

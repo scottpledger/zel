@@ -1488,19 +1488,13 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             }
         }
         _ => {
-            let shell = if exec_info.contains_key("requires-darwin") {
-                "/bin/bash".to_string()
-            } else {
-                n.acfg
-                    .shell_executable
-                    .clone()
-                    .unwrap_or_else(|| "/bin/bash".to_string())
-            };
+            let shell = zel_analysis::command_helper::resolve_shell(
+                n.acfg.shell_executable.as_deref(),
+                &exec_info,
+            );
             let command = format!("source {}; {expanded_cmd}", setup_art.exec_path);
-            // Windows rejects command lines over 32767 characters (os error 206), so spill long
-            // commands into a script there; Bazel uses 16000 on Windows and 64000 elsewhere.
-            let max_inline = if cfg!(windows) { 16000 } else { 65536 };
-            if command.len() > max_inline {
+            // `CommandHelper`: 64,000 characters (8,000 on Windows) before spilling to a script.
+            if zel_analysis::command_helper::needs_script(&command, exec_is_windows) {
                 let script = make_script_artifact(
                     "sh",
                     format!("#!{shell}\n{command}\n"),
