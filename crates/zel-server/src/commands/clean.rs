@@ -300,13 +300,9 @@ fn server_dir_entry_outlives_command(name: &std::ffi::OsStr) -> bool {
 /// returns one message per entry that could not be deleted.
 fn delete_server_dir_contents(server_dir: &Path) -> Vec<String> {
     let mut failures = Vec::new();
-    // A symlink / junction is removed, never traversed (its target is not ours to delete).
+    // A symlink / junction is never traversed (its target is not ours to delete). It is left in
+    // place like the pid file below it, and removed (as a link) when the daemon exits.
     if zel_vfs::is_junction_or_symlink(server_dir) {
-        if let Err(e) =
-            std::fs::remove_file(server_dir).or_else(|_| std::fs::remove_dir(server_dir))
-        {
-            failures.push(format!("{}: {e}", server_dir.display()));
-        }
         return failures;
     }
     let rd = match std::fs::read_dir(server_dir) {
@@ -743,7 +739,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn server_dir_symlink_is_removed_without_touching_its_target() {
+    fn server_dir_symlink_is_left_alone_and_its_target_untouched() {
         let base = std::env::temp_dir().join(format!("zel-clean-link-{}", std::process::id()));
         let target = base.join("target");
         std::fs::create_dir_all(&target).unwrap();
@@ -751,7 +747,7 @@ mod tests {
         let server = base.join("server");
         std::os::unix::fs::symlink(&target, &server).unwrap();
         assert!(delete_server_dir_contents(&server).is_empty());
-        assert!(std::fs::symlink_metadata(&server).is_err());
+        assert!(std::fs::symlink_metadata(&server).is_ok());
         assert!(target.join("keep").exists());
         std::fs::remove_dir_all(base).unwrap();
     }
