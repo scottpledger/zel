@@ -289,6 +289,57 @@ fn delete_trees_below(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Entries of `<output_base>/server` that stay until the daemon exits: the pid file (the client
+/// uses it to recognise the server while it waits for it to exit) and, on Windows, `jvm.out`
+/// (held open by the daemon's own stdio and not deletable while it runs).
+fn server_dir_entry_outlives_command(name: &std::ffi::OsStr) -> bool {
+    name == "server.pid.txt" || (cfg!(windows) && name == "jvm.out")
+}
+
+/// Deletes everything below the server directory that does not need to outlive the command and
+/// returns one message per entry that could not be deleted.
+fn delete_server_dir_contents(server_dir: &Path) -> Vec<String> {
+    let mut failures = Vec::new();
+    let rd = match std::fs::read_dir(server_dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failures,
+        Err(e) => {
+            failures.push(format!("{}: {e}", server_dir.display()));
+            return failures;
+        }
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(e) => {
+                failures.push(format!("{}: {e}", server_dir.display()));
+                continue;
+            }
+        };
+        if server_dir_entry_outlives_command(&entry.file_name()) {
+            continue;
+        }
+        let p = entry.path();
+        make_writable_tree(&p);
+        let is_dir = std::fs::symlink_metadata(&p)
+            .map(|m| m.is_dir())
+            .unwrap_or(false);
+        let res = if zel_vfs::is_junction_or_symlink(&p) {
+            std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p))
+        } else if is_dir {
+            std::fs::remove_dir_all(&p)
+        } else {
+            std::fs::remove_file(&p)
+        };
+        if let Err(e) = res {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                failures.push(format!("{}: {e}", p.display()));
+            }
+        }
+    }
+    failures
+}
+
 /// Output trees may be read-only (`chmod -w` on artifacts); make directories writable first.
 fn make_writable_tree(p: &Path) {
     if let Ok(md) = std::fs::symlink_metadata(p) {
@@ -547,6 +598,10 @@ impl BlazeRuntime {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => failures.push(format!("{}: {e}", output_base.display())),
             }
+            // The `server` directory is deleted too, except what must outlive the command (see
+            // `delete_server_dir_contents`), so an undeletable entry is reported by this command
+            // instead of being silently ignored when the daemon exits.
+            failures.extend(delete_server_dir_contents(&output_base.join("server")));
             if !failures.is_empty() {
                 // `CleanCommand`: OUTPUT_BASE_DELETE failure; the server keeps running.
                 return fail(
@@ -647,5 +702,29 @@ impl BlazeRuntime {
             *termination_expected = true;
         }
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_dir_cleanup_keeps_only_pid_file_and_reports_failures() {
+        let base = std::env::temp_dir().join(format!("zel-clean-server-{}", std::process::id()));
+        let server = base.join("server");
+        std::fs::create_dir_all(server.join("sub")).unwrap();
+        std::fs::write(server.join("sub/f"), "x").unwrap();
+        std::fs::write(server.join("server.pid.txt"), "1").unwrap();
+        std::fs::write(server.join("command_port"), "2").unwrap();
+        assert!(delete_server_dir_contents(&server).is_empty());
+        assert!(server.join("server.pid.txt").exists());
+        assert!(!server.join("sub").exists());
+        assert!(!server.join("command_port").exists());
+        // A missing server dir is fine; an unreadable one (a file) is reported.
+        assert!(delete_server_dir_contents(&base.join("none")).is_empty());
+        std::fs::write(base.join("file"), "x").unwrap();
+        assert_eq!(delete_server_dir_contents(&base.join("file")).len(), 1);
+        std::fs::remove_dir_all(base).unwrap();
     }
 }

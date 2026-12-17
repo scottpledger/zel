@@ -1161,7 +1161,14 @@ pub fn serve_grpc(
         crate::cleanup_server_status_files(d.rt.fs.as_ref(), &server_dir);
     }
     if d.rt.expunge_requested.load(Ordering::SeqCst) {
-        let _ = std::fs::remove_dir_all(d.rt.dirs.output_base.path_string());
+        // `clean --expunge` already deleted everything but the pid file; report (the client has
+        // long since received the response) what still cannot be removed.
+        let ob = d.rt.dirs.output_base.path_string();
+        if let Err(e) = std::fs::remove_dir_all(ob) {
+            if e.kind() != io::ErrorKind::NotFound {
+                eprintln!("E Cannot delete output base {ob}: {e}");
+            }
+        }
     }
     Ok(())
 }
