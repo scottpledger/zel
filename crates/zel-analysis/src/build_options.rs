@@ -1101,6 +1101,31 @@ impl BuildOptions {
         })
     }
 
+    /// `OptionsDiff.diff(self, baseline)`: the native options (of fragments present in both) whose
+    /// value differs, and the Starlark options that changed, were added or were removed.
+    pub fn diff_against(&self, baseline: &BuildOptions) -> (Vec<String>, Vec<String>) {
+        let mut native = Vec::new();
+        for (cls, opts) in &self.fragments {
+            let Some(base) = baseline.fragments.get(cls) else {
+                continue;
+            };
+            for (name, v) in opts {
+                if base.get(name) != Some(v) {
+                    native.push((*name).to_string());
+                }
+            }
+        }
+        let mut starlark: Vec<String> = Vec::new();
+        for label in self.starlark.keys().chain(baseline.starlark.keys()) {
+            let same = self.starlark.get(label) == baseline.starlark.get(label)
+                && self.starlark_lists.get(label) == baseline.starlark_lists.get(label);
+            if !same && !starlark.contains(label) {
+                starlark.push(label.clone());
+            }
+        }
+        (native, starlark)
+    }
+
     /// `FragmentOptions.cacheKey()` of one class.
     pub fn cache_key_of(cls: &str, opts: &BTreeMap<&'static str, ConfigValue>) -> String {
         let mut s = format!("{cls}{{");
