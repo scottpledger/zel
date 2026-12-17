@@ -4215,16 +4215,30 @@ pub(crate) fn run_tests(
             let mut seen = HashSet::new();
             results.iter().any(|(l, _, _)| !seen.insert(l.as_str()))
         };
-        let mnemonic_of = |label: &str| -> String {
+        // The n-th result of a repeated label belongs to the n-th configured target of that label.
+        let mut seen_counts: HashMap<&str, usize> = HashMap::new();
+        let mnemonic_of = |label: &str, nth: usize| -> String {
             input
                 .configured
                 .iter()
-                .find(|c| c.label.canonical_form() == label)
+                .filter(|c| c.label.canonical_form() == label)
+                .nth(nth)
+                .or_else(|| {
+                    input
+                        .configured
+                        .iter()
+                        .find(|c| c.label.canonical_form() == label)
+                })
                 .map(|c| c.configuration.mnemonic())
                 .unwrap_or_default()
         };
         let mut num_failed_to_build_reported = 0usize;
         for (canonical_label, status, r) in &results {
+            let nth = {
+                let c = seen_counts.entry(canonical_label.as_str()).or_insert(0);
+                *c += 1;
+                *c - 1
+            };
             // `printSummary`: the terse format hides passed tests and tests without status.
             if is_terse
                 && (*status == TestStatus::Passed
@@ -4258,7 +4272,7 @@ pub(crate) fn run_tests(
             }
             let mut shown_label = display_label(canonical_label, input.main_mapping);
             if with_config {
-                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label)));
+                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
             }
             let label: &String = canonical_label;
             match r {

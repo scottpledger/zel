@@ -1584,7 +1584,12 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 overall = TestStatus::NoStatus;
             } else if !unit_status.is_passed() {
                 // `TestResultAggregator.aggregateStatus`: the most severe status wins.
-                let next = overall.aggregate(unit_status);
+                let next = if overall == TestStatus::NoStatus {
+                    // Unsupported sharding stays reported as such.
+                    overall
+                } else {
+                    overall.aggregate(unit_status)
+                };
                 if next != overall {
                     overall = next;
                     overall_exit = Some(unit_exit);
@@ -1669,7 +1674,11 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
-        exit_code: overall_exit.unwrap_or(last_exit),
+        exit_code: if overall.is_passed() {
+            last_exit
+        } else {
+            overall_exit.unwrap_or(last_exit)
+        },
         start_time_ms: start_ms,
         has_coverage: spec.coverage,
         test_case: parse_xml_file(&xml_path),
