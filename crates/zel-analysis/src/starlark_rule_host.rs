@@ -97,9 +97,7 @@ fn dispatch(
         ));
     }
     if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
-        return Ok(Value::Bool(
-            st.cfg.bool_option("incompatible_enable_proto_toolchain_resolution", true),
-        ));
+        return Ok(Value::Bool(true));
     }
     if name == "proto_common_do_not_use.external_proto_infos" {
         return Ok(Value::Tuple(zel_packages::provider::external_proto_infos()));
