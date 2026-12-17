@@ -563,7 +563,7 @@ impl BuildConfigurationKey {
     /// top-level configuration.
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
         self.try_to_exec_for(exec_platform)
-            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform))
+            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).freeze_exec_suffix())
     }
 
     /// Like [`to_exec_for`](Self::to_exec_for) but reports a custom
@@ -580,6 +580,23 @@ impl BuildConfigurationKey {
         }
         let exec = self.to_exec_for_builtin(exec_platform);
         self.apply_custom_exec_config(exec)
+            .map(Self::freeze_exec_suffix)
+    }
+
+    /// Fixes `platform_suffix` for `--experimental_exec_configuration_distinguisher=full_hash`
+    /// once the whole exec transition (built-in rewrite plus any custom transition) has run.
+    fn freeze_exec_suffix(mut self) -> Self {
+        self.exec_platform_suffix = None;
+        if self
+            .option_str("experimental_exec_configuration_distinguisher")
+            .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
+        {
+            self.exec_platform_suffix = self
+                .untrimmed_build_options()
+                .get("platform_suffix")
+                .map(|v| v.display());
+        }
+        self
     }
 
     fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
@@ -853,16 +870,6 @@ impl BuildConfigurationKey {
             out.transition_changes.remove(KEY);
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
-        }
-        out.exec_platform_suffix = None;
-        if out
-            .option_str("experimental_exec_configuration_distinguisher")
-            .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
-        {
-            out.exec_platform_suffix = out
-                .untrimmed_build_options()
-                .get("platform_suffix")
-                .map(|v| v.display());
         }
         out
     }
