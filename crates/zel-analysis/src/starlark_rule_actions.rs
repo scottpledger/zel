@@ -297,7 +297,8 @@ fn collect_attr_runfiles(st: &Arc<CtxState>, data: bool) -> Runfiles {
                 out = out.merge(&target_runfiles_with(
                     t,
                     is_data_attr || data,
-                    always_files_in_data,
+                    // The flag governs the `data` attribute only.
+                    !is_data_attr || always_files_in_data,
                 ));
             }
         }
@@ -483,7 +484,11 @@ fn ctx_method(
                                         ..Default::default()
                                     });
                                 }
-                                collected.push(target_runfiles(t, is_data_attr || data));
+                                collected.push(target_runfiles_with(
+                                    t,
+                                    is_data_attr || data,
+                                    !is_data_attr || always_files_in_data,
+                                ));
                             }
                         }
                     }
