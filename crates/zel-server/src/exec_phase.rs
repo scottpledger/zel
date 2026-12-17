@@ -19,8 +19,8 @@ use zel_exec::test_runner::{
     read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
-    execute_actions, execute_actions_with_materialization, CompactPersistentActionCache,
-    DynamicOptions, ExecOptions, ExecRuntime, ScheduleResult,
+    execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
+    ExecOptions, ExecRuntime, ScheduleResult,
 };
 use zel_options::ParsedCommandOptions;
 use zel_packages::{AttrValue, Target};
@@ -2440,7 +2440,14 @@ fn run_coverage_actions(
         )),
         ..Default::default()
     };
-    execute_actions(
+    // Reports produced remotely are read locally by the test phase: materialize them.
+    let report_outputs: Vec<String> = actions
+        .iter()
+        .flat_map(|a| a.outputs())
+        .map(|o| o.exec_path.path_string().to_string())
+        .filter(|p| p.ends_with("_report.dat"))
+        .collect();
+    execute_actions_with_materialization(
         &refs,
         2,
         true,
@@ -2449,6 +2456,7 @@ fn run_coverage_actions(
         input.action_cache,
         reporter,
         &opts,
+        &report_outputs,
     )
 }
 
@@ -4041,7 +4049,16 @@ pub(crate) fn run_tests(
                             unset_env: Default::default(),
                             inputs,
                             outputs: vec![out_art],
-                            execution_info: BTreeMap::new(),
+                            // The installed default merger is a client-local script that cannot be staged
+                            // remotely.
+                            execution_info: if gen_ct.is_some() {
+                                BTreeMap::new()
+                            } else {
+                                BTreeMap::from([
+                                    ("local".to_string(), String::new()),
+                                    ("no-remote".to_string(), String::new()),
+                                ])
+                            },
                             tools,
                             unused_inputs_list: None,
                             java_compile: None,
