@@ -15,7 +15,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  # Unrelated label events get a unique group so they never cancel real CI runs.
+  group: ${{ github.workflow }}-${{ (github.event.action == 'labeled' && github.event.label.name != 'macos-compat' && github.run_id) || github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -24,6 +25,7 @@ env:
 jobs:
   lint:
     name: Format & Clippy
+    if: github.event.action != 'labeled' || github.event.label.name == 'macos-compat'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -51,6 +53,7 @@ jobs:
 
   test:
     name: Test & Self-Host (${{ matrix.os }})
+    if: github.event.action != 'labeled' || github.event.label.name == 'macos-compat'
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.os != 'ubuntu-latest' && 90 || 45 }}
     strategy:
@@ -218,9 +221,10 @@ jobs:
   test-macos:
     name: Test & Self-Host (macos-latest)
     if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.draft == false ||
-      contains(github.event.pull_request.labels.*.name, 'macos-compat')
+      (github.event.action != 'labeled' || github.event.label.name == 'macos-compat') &&
+      (github.event_name != 'pull_request' ||
+       github.event.pull_request.draft == false ||
+       contains(github.event.pull_request.labels.*.name, 'macos-compat'))
     runs-on: macos-latest
     timeout-minutes: 90
     steps:
@@ -259,6 +263,7 @@ jobs:
 
   bazel-rules-rs:
     name: Build & Test via Bazel (@rules_rs)
+    if: github.event.action != 'labeled' || github.event.label.name == 'macos-compat'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
