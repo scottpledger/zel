@@ -6649,6 +6649,65 @@ probe = rule(implementation = _impl)
 }
 
 #[test]
+fn instrumented_files_info_propagates_baseline_coverage_files_and_validates_reported_sources() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    f = ctx.actions.declare_file("base.dat")
+    ctx.actions.write(f, "x")
+    info = coverage_common.instrumented_files_info(
+        ctx,
+        baseline_coverage_files = [f],
+        reported_to_actual_sources = depset([("a", "b")]),
+    )
+    if info.baseline_coverage_files.to_list() != [f]:
+        fail("baseline_coverage_files not propagated: %r" % info.baseline_coverage_files.to_list())
+    if info.reported_to_actual_sources.to_list() != [("a", "b")]:
+        fail("reported_to_actual_sources not propagated")
+    return [info]
+
+def _bad(ctx):
+    return [coverage_common.instrumented_files_info(ctx, reported_to_actual_sources = "nope")]
+
+probe = rule(implementation = _impl)
+bad = rule(implementation = _bad)
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'probe', 'bad')\nprobe(name = 'p')\nbad(name = 'q')\n",
+        ),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let r = TargetResolver::new(
+        PackageLoader::new(LoaderConfig::new(
+            ws.fs.clone(),
+            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        )),
+        AnalysisConfig::new(),
+    );
+    let ct = r
+        .analyze(&Label::parse_canonical("//:p").unwrap(), &cfg)
+        .unwrap();
+    assert_eq!(
+        ct.instrumented_files
+            .as_ref()
+            .unwrap()
+            .baseline_coverage_files
+            .len(),
+        1
+    );
+    let err = r
+        .analyze(&Label::parse_canonical("//:q").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(err.contains("reported_to_actual_sources"), "{err}");
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (

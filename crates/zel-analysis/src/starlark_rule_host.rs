@@ -18,12 +18,25 @@ fn dispatch(
         )));
     }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
-        let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", true);
+        let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
         return if enabled {
             Ok(Value::None)
         } else {
             err("Target/Rule requires --experimental_cc_shared_library to be enabled")
         };
+    }
+    // `_builtins.internal.*` semantic-flag natives read the active configuration (Bazel 9 defaults).
+    if let Some((key, default)) = match name {
+        "builtins.cc_common.add_go_exec_groups_to_binary_rules" => {
+            Some(("add_go_exec_groups_to_binary_rules", false))
+        }
+        "builtins.java_common_internal_do_not_use.incompatible_disable_non_executable_java_binary" => {
+            Some(("incompatible_disable_non_executable_java_binary", false))
+        }
+        "builtins.py_builtins.is_bzlmod_enabled" => Some(("enable_bzlmod", true)),
+        _ => None,
+    } {
+        return Ok(Value::Bool(crate::fragments::Opts::new(&st.cfg).b(key, default)));
     }
     if name == "builtins.cc_common.incompatible_disable_objc_library_transition" {
         return Ok(Value::Bool(
@@ -570,6 +583,33 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
     }
     let instrumented = dedup(instrumented);
     let metadata = dedup(metadata);
+    // `baseline_coverage_files`: the rule's own plus those of its dependencies (collected only
+    // when coverage is enabled, as for the other coverage outputs).
+    let mut baseline: Vec<Artifact> = Vec::new();
+    // `reported_to_actual_sources`: a depset of (reported, actual) path pairs, passed through.
+    let reported_to_actual = match none_or(arg(pos, kw, 8, "reported_to_actual_sources")) {
+        None => None,
+        Some(v @ Value::Depset(_)) => Some(v.clone()),
+        Some(o) => {
+            return err(format!(
+                "for parameter 'reported_to_actual_sources' expected depset, got {}",
+                type_name(o)
+            ))
+        }
+    };
+    if coverage_enabled(&st.cfg) {
+        for a in &deps {
+            for d in st.deps.get(a).into_iter().flatten() {
+                if let Some(i) = &d.instrumented_files {
+                    baseline.extend(i.baseline_coverage_files.iter().cloned());
+                }
+            }
+        }
+        if let Some(v) = none_or(arg(pos, kw, 5, "baseline_coverage_files")) {
+            baseline.extend(files_in(v, "baseline_coverage_files")?);
+        }
+    }
+    let baseline = dedup(baseline);
     // `InstrumentedFilesInfoBuilder`: coverage environment and support files of the dependencies,
     // then the rule's own (which win on conflicting keys).
     let mut cov_env: BTreeMap<String, String> = BTreeMap::new();
@@ -602,6 +642,11 @@ fn instrumented_files_info(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Stri
             ("metadata_files", files_depset(&metadata)),
             ("coverage_environment", Value::Dict(Arc::new(Mutex::new(env_dict)))),
             ("coverage_support_files", files_depset(&support)),
+            ("baseline_coverage_files", files_depset(&baseline)),
+            (
+                "reported_to_actual_sources",
+                reported_to_actual.unwrap_or_else(|| files_depset(&[])),
+            ),
         ],
     ))
 }

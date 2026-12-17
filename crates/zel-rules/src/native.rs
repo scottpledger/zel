@@ -362,6 +362,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
         metadata_files: meta_files,
         environment: cov_env,
         support_files: sup_files,
+        ..Default::default()
     });
     Ok(ct)
 }

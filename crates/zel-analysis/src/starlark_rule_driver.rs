@@ -1257,6 +1257,7 @@ fn finish_target(
                     _ => BTreeMap::new(),
                 },
                 support_files: files("coverage_support_files")?,
+                baseline_coverage_files: files("baseline_coverage_files")?,
             })
         }
         _ => None,
