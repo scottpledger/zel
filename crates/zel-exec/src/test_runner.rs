@@ -2239,7 +2239,7 @@ mod tests {
         assert!(log.contains("shard 2 of 3"));
         assert!(sp
             .test_log_dir
-            .join("run_2_of_2/shard_3_of_3/test.log")
+            .join("shard_3_of_3_run_2_of_2/test.log")
             .exists());
         assert!(format_summary_line("//pkg:t", &r).contains("Stats over 6 runs"));
 
