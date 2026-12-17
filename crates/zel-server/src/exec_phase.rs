@@ -3019,19 +3019,31 @@ pub(crate) fn run_tests(
             info.entry("no-sandbox".into())
                 .or_insert_with(|| "1".into());
         }
-        let default_overrides = resources::ResourceSet::default_test_resource_overrides(
-            &opt_all(parsed, "default_test_resources"),
-            &attrs.size,
-            &HostResources::detect(),
-        )
-        .unwrap_or_default();
+        // `TestTargetProperties.getLocalResourceUsage`: with a positive `--local_test_jobs` tests
+        // reserve slots only, so `--default_test_resources` applies just to unlimited jobs.
+        let host_res = HostResources::detect();
+        let using_local_test_jobs = opt_last(parsed, "local_test_jobs")
+            .map(|v| resources::convert_local_test_jobs(&v, &host_res).unwrap_or(0))
+            .unwrap_or(0)
+            > 0;
+        let default_overrides = if using_local_test_jobs {
+            Vec::new()
+        } else {
+            resources::ResourceSet::default_test_resource_overrides(
+                &opt_all(parsed, "default_test_resources"),
+                &attrs.size,
+                &host_res,
+            )
+            .unwrap_or_default()
+        };
         let resources =
             resources::ResourceSet::try_for_test_with(&attrs.size, &attrs.tags, &default_overrides)
                 .unwrap_or_else(|e| {
                     // Invalid `cpu:` / `resources:` tags are ignored (size defaults apply) with a
                     // warning instead of silently accepting bogus values.
                     reporter.handle(zel_events::Event::warning(None, format!("{label}: {e}")));
-                    resources::ResourceSet::for_test(&attrs.size, &[])
+                    resources::ResourceSet::try_for_test_with(&attrs.size, &[], &default_overrides)
+                        .expect("size defaults are valid")
                 });
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
