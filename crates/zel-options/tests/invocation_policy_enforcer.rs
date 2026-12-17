@@ -211,29 +211,7 @@ fn strategy_policy_is_retained() {
 #[test]
 fn binary_strategy_policy_roundtrip() {
     // InvocationPolicy { strategy_policy { mnemonic_policy { default_allowlist: "local" } } }
-    let mp = [0x0a, 0x05, b'l', b'o', b'c', b'a', b'l'];
-    let mut sp = vec![0x0a, mp.len() as u8];
-    sp.extend_from_slice(&mp);
-    let mut msg = vec![0x12, sp.len() as u8];
-    msg.extend_from_slice(&sp);
-    let b64 = {
-        const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-        let mut s = String::new();
-        for c in msg.chunks(3) {
-            let n = (c[0] as u32) << 16
-                | (*c.get(1).unwrap_or(&0) as u32) << 8
-                | *c.get(2).unwrap_or(&0) as u32;
-            for i in 0..4 {
-                if i <= c.len() {
-                    s.push(T[(n >> (18 - 6 * i) & 63) as usize] as char);
-                } else {
-                    s.push('=');
-                }
-            }
-        }
-        s
-    };
-    let p = InvocationPolicy::parse(&b64).unwrap();
+    let p = InvocationPolicy::parse("EgkKBwoFbG9jYWw=").unwrap();
     assert_eq!(
         p.strategy_policy.mnemonic_policy.default_allowlist,
         vec!["local"]
