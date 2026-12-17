@@ -54,8 +54,10 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
 pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> bool {
     match opt_last(p, name).as_deref() {
         None => default,
-        Some("0") | Some("false") | Some("no") => false,
-        Some(_) => true,
+        Some(v) => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "f" | "no" | "n"
+        ),
     }
 }
 
@@ -482,7 +484,7 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
                 .strip_prefix('-')
                 .or_else(|| token.strip_prefix('+'))
                 .unwrap_or(token);
-            if !allowed.contains(&bare) {
+            if !allowed.contains(&bare.to_ascii_lowercase().as_str()) {
                 return Err(format!("While parsing option --test_size_filters={v}: Invalid test size filter '{token}' in the input '{v}'"));
             }
         }
@@ -1939,6 +1941,8 @@ pub(crate) struct TestAttrs {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub tags: Vec<String>,
+    /// `Rule.getRuleTags()` (explicit plus implicit tags) matched by `--test_tag_filters`.
+    pub filter_tags: Vec<String>,
     /// Language prefix of the rule class (`sh` for `sh_test`) for `--test_lang_filters`.
     pub lang: String,
     /// `short`/`moderate`/`long`/`eternal` for `--test_timeout_filters`.
@@ -1954,11 +1958,13 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
         args: Vec::new(),
         env: BTreeMap::new(),
         tags: Vec::new(),
+        filter_tags: Vec::new(),
         lang: String::new(),
         timeout_kind: String::new(),
     };
     let mut timeout_attr: Option<String> = None;
     if let Some(Target::Rule(r)) = rule {
+        a.filter_tags = r.rule_tags();
         a.lang = r
             .rule_class
             .strip_suffix("_test")
@@ -2012,6 +2018,12 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
     // --test_timeout=[short,moderate,long,eternal] or a single number applies to all tests.
     if let Some(v) = opt_last(parsed, "test_timeout") {
         let parts: Vec<&str> = v.split(',').collect();
+        // Empty tokens (`30,`, `,30`, `1,,2,3,4`) are not valid values: ignore the flag.
+        let parts: Vec<&str> = if parts.iter().any(|s| s.trim().is_empty()) {
+            Vec::new()
+        } else {
+            parts
+        };
         let pick = |i: usize| {
             parts
                 .get(i)
@@ -2073,7 +2085,7 @@ fn parse_filter_list(spec: &str, norm: impl Fn(&str) -> String) -> (Vec<String>,
         if let Some(x) = f.strip_prefix('-') {
             exc.push(norm(x));
         } else {
-            inc.push(norm(f.trim_start_matches('+')));
+            inc.push(norm(f.strip_prefix('+').unwrap_or(f)));
         }
     }
     (inc, exc)
@@ -2092,7 +2104,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
             }
             inc.is_empty() || inc.iter().any(|t| values.iter().any(|v| v == t))
         };
-    let tags: Vec<&str> = attrs.tags.iter().map(|s| s.as_str()).collect();
+    let tags: Vec<&str> = attrs.filter_tags.iter().map(|s| s.as_str()).collect();
     // `TestTargetUtils.sortTagsBySense`: a bare `manual` is not a filter (it is a test_suite property).
     let tag_spec = opt_last(parsed, "test_tag_filters").map(|v| {
         v.split(',')
@@ -2108,7 +2120,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
         "m" => "medium".to_string(),
         "l" => "large".to_string(),
         "e" => "enormous".to_string(),
-        o => o.to_string(),
+        o => o.to_ascii_lowercase(),
     };
     if !matches_values(
         opt_last(parsed, "test_size_filters"),
@@ -2120,7 +2132,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
     if !matches_values(
         opt_last(parsed, "test_timeout_filters"),
         &[attrs.timeout_kind.as_str()],
-        &ident,
+        &|s: &str| s.to_ascii_lowercase(),
     ) {
         return false;
     }
