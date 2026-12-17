@@ -4,6 +4,7 @@
 use crate::{
     execute_action_with_rewind, ActionExecutionOutcome, CompactPersistentActionCache, ExecOptions,
 };
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Condvar, Mutex};
 use zel_analysis::ActionAnalysisMetadata;
@@ -80,7 +81,15 @@ impl ScheduleResult {
     }
 }
 
-struct State {
+struct State<A> {
+    /// Unique actions in submission order (deduplicated by first output).
+    actions: Vec<A>,
+    seen: HashSet<String>,
+    producer: HashMap<String, usize>,
+    tree_producers: Vec<(String, usize)>,
+    deps_ordered: Vec<Vec<usize>>,
+    deps: Vec<HashSet<usize>>,
+    dependents: Vec<Vec<usize>>,
     ready: VecDeque<usize>,
     pending_deps: Vec<usize>,
     states: Vec<ActionState>,
@@ -93,6 +102,217 @@ struct State {
     catastrophic_stop: bool,
     completion: Vec<usize>,
     done_or_dead: usize,
+    /// No more actions will be submitted.
+    closed: bool,
+}
+
+type Retained = HashMap<usize, (Option<ActionExecutionOutcome>, Option<String>)>;
+
+impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
+    fn new() -> Self {
+        State {
+            actions: Vec::new(),
+            seen: HashSet::new(),
+            producer: HashMap::new(),
+            tree_producers: Vec::new(),
+            deps_ordered: Vec::new(),
+            deps: Vec::new(),
+            dependents: Vec::new(),
+            ready: VecDeque::new(),
+            pending_deps: Vec::new(),
+            states: Vec::new(),
+            results: Vec::new(),
+            io_errors: Vec::new(),
+            finished_at: Vec::new(),
+            crit_pred: Vec::new(),
+            running: 0,
+            stop: false,
+            catastrophic_stop: false,
+            completion: Vec::new(),
+            done_or_dead: 0,
+            closed: false,
+        }
+    }
+
+    fn find_producer(&self, path: &str) -> Option<usize> {
+        self.producer.get(path).copied().or_else(|| {
+            self.tree_producers
+                .iter()
+                .filter(|(root, _)| path.starts_with(&format!("{root}/")))
+                .max_by_key(|(root, _)| root.len())
+                .map(|(_, index)| *index)
+        })
+    }
+
+    /// Adds `new` actions to the graph. An action whose producer already succeeded is ready
+    /// right away; one whose producer failed never runs. Producers of inputs must be submitted
+    /// no later than their consumers (a consumer submitted first would see its input as a
+    /// source file).
+    fn add_actions(&mut self, new: Vec<A>, retained: &Retained) {
+        let first = self.actions.len();
+        for a in new {
+            let key = {
+                let m: &ActionAnalysisMetadata = a.borrow();
+                m.outputs()
+                    .first()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .unwrap_or_else(|| m.action_key())
+            };
+            if !self.seen.insert(key) {
+                continue;
+            }
+            let i = self.actions.len();
+            for o in a.borrow().outputs() {
+                let path = o.exec_path.path_string().to_string();
+                if o.is_tree_artifact {
+                    self.tree_producers.push((path.clone(), i));
+                }
+                self.producer.insert(path, i);
+            }
+            self.actions.push(a);
+            self.deps_ordered.push(Vec::new());
+            self.deps.push(HashSet::new());
+            self.dependents.push(Vec::new());
+            self.pending_deps.push(0);
+            let is_retained = retained.contains_key(&i);
+            self.states.push(if is_retained {
+                ActionState::Failed
+            } else {
+                ActionState::NotRun
+            });
+            self.results
+                .push(retained.get(&i).and_then(|(outcome, _)| outcome.clone()));
+            self.io_errors
+                .push(retained.get(&i).and_then(|(_, error)| error.clone()));
+            self.finished_at.push(0);
+            self.crit_pred.push(None);
+            if is_retained {
+                self.completion.push(i);
+                self.done_or_dead += 1;
+            }
+        }
+        for i in first..self.actions.len() {
+            let a = self.actions[i].clone();
+            let m: &ActionAnalysisMetadata = a.borrow();
+            let mut producers: Vec<usize> = Vec::new();
+            for inp in m.inputs() {
+                if let Some(p) = self.find_producer(inp.exec_path.path_string()) {
+                    producers.push(p);
+                }
+            }
+            // Symlink actions implicitly depend on the producer of their target.
+            if let ActionAnalysisMetadata::SymlinkAction { input_path, .. } = m {
+                if let Some(p) = self.find_producer(input_path.path_string()) {
+                    producers.push(p);
+                }
+            }
+            for p in producers {
+                if self.deps[i].insert(p) {
+                    self.deps_ordered[i].push(p);
+                    self.dependents[p].push(i);
+                    if self.states[p] != ActionState::Succeeded {
+                        self.pending_deps[i] += 1;
+                    }
+                }
+            }
+            if self.pending_deps[i] == 0 && !retained.contains_key(&i) {
+                self.ready.push_back(i);
+            }
+        }
+    }
+}
+
+/// Handle given to the producer closure of [`execute_actions_streaming`]: actions submitted
+/// through it start executing while the closure is still running (Skymeld overlap).
+pub struct ActionSubmitter<'a, A> {
+    state: &'a Mutex<State<A>>,
+    cv: &'a Condvar,
+    /// `(released, queued)`. Held across the graph insertion so submissions are added in the
+    /// order they were made: a consumer can never overtake a still-queued producer.
+    gate: Mutex<(bool, Vec<A>)>,
+}
+
+impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
+    /// Submits actions. Until [`release`](Self::release) they are only queued, which models
+    /// `--experimental_skymeld_analysis_overlap_percentage` holding back execution tasks.
+    pub fn submit(&self, actions: Vec<A>) {
+        let mut gate = self.gate.lock().unwrap();
+        if gate.0 {
+            self.add(actions);
+        } else {
+            gate.1.extend(actions);
+        }
+    }
+
+    /// Lets queued and future submissions run.
+    pub fn release(&self) {
+        let mut gate = self.gate.lock().unwrap();
+        gate.0 = true;
+        let queued = std::mem::take(&mut gate.1);
+        if !queued.is_empty() {
+            self.add(queued);
+        }
+    }
+
+    /// True once the build stopped scheduling new actions (a failure without `--keep_going`).
+    pub fn stopped(&self) -> bool {
+        let st = self.state.lock().unwrap();
+        st.catastrophic_stop || st.stop
+    }
+
+    fn add(&self, actions: Vec<A>) {
+        let mut st = self.state.lock().unwrap();
+        st.add_actions(actions, &HashMap::new());
+        self.cv.notify_all();
+    }
+}
+
+/// Marks the graph closed when dropped, so workers drain and exit even if the producer panics
+/// (otherwise `thread::scope` would wait forever on idle workers and swallow the panic).
+struct CloseOnDrop<'a, A> {
+    state: &'a Mutex<State<A>>,
+    cv: &'a Condvar,
+}
+
+impl<A> Drop for CloseOnDrop<'_, A> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.cv.notify_all();
+    }
+}
+
+/// Runs `produce` on the calling thread while worker threads execute every action it submits
+/// as soon as the action's inputs are ready. Returns once `produce` returned and all submitted
+/// actions finished (or the build stopped). Lost-input rewinding is not done here: callers fall
+/// back to [`execute_actions_with_materialization`] over the full action list when the result
+/// reports lost inputs.
+#[allow(clippy::too_many_arguments)]
+pub fn execute_actions_streaming<A, R>(
+    jobs: usize,
+    keep_going: bool,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    produce: impl FnOnce(&ActionSubmitter<'_, A>) -> R,
+) -> (ScheduleResult, R)
+where
+    A: Borrow<ActionAnalysisMetadata> + Clone + Send + Sync,
+{
+    run_core(
+        jobs,
+        None,
+        keep_going,
+        execroot,
+        fs,
+        cache,
+        reporter,
+        opts,
+        &HashSet::new(),
+        &HashMap::new(),
+        produce,
+    )
 }
 
 /// Runs all `actions` with at most `jobs` concurrent workers. Actions are started only after all
@@ -330,6 +550,39 @@ fn execute_actions_once(
     forced: &HashSet<String>,
     retained_failures: &HashMap<usize, (Option<ActionExecutionOutcome>, Option<String>)>,
 ) -> ScheduleResult {
+    let (result, ()) = run_core(
+        jobs,
+        Some(actions.to_vec()),
+        keep_going,
+        execroot,
+        fs,
+        cache,
+        reporter,
+        opts,
+        forced,
+        retained_failures,
+        |_: &ActionSubmitter<'_, &ActionAnalysisMetadata>| (),
+    );
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_core<A, R>(
+    jobs: usize,
+    initial: Option<Vec<A>>,
+    keep_going: bool,
+    execroot: &PathFragment,
+    fs: &dyn FileSystem,
+    cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    opts: &ExecOptions,
+    forced: &HashSet<String>,
+    retained_failures: &Retained,
+    produce: impl FnOnce(&ActionSubmitter<'_, A>) -> R,
+) -> (ScheduleResult, R)
+where
+    A: Borrow<ActionAnalysisMetadata> + Clone + Send + Sync,
+{
     if let Some(ref p) = opts.explain {
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -344,109 +597,28 @@ fn execute_actions_once(
         } else {
             jobs
         };
-    // Deduplicate shared actions (same first output).
-    let mut seen = HashSet::new();
-    let mut uniq: Vec<&ActionAnalysisMetadata> = Vec::new();
-    for a in actions {
-        let key = a
-            .outputs()
-            .first()
-            .map(|o| o.exec_path.path_string().to_string())
-            .unwrap_or_else(|| a.action_key());
-        if seen.insert(key) {
-            uniq.push(a);
-        }
-    }
-    let n = uniq.len();
-    let mut producer: HashMap<String, usize> = HashMap::new();
-    let mut tree_producers = Vec::new();
-    for (i, a) in uniq.iter().enumerate() {
-        for o in a.outputs() {
-            let path = o.exec_path.path_string().to_string();
-            if o.is_tree_artifact {
-                tree_producers.push((path.clone(), i));
-            }
-            producer.insert(path, i);
-        }
-    }
-    let find_producer = |path: &str| {
-        producer.get(path).copied().or_else(|| {
-            tree_producers
-                .iter()
-                .filter(|(root, _)| path.starts_with(&format!("{root}/")))
-                .max_by_key(|(root, _)| root.len())
-                .map(|(_, index)| *index)
-        })
+    let mut initial_state = State::new();
+    // A fixed graph never needs more workers than actions.
+    let workers = match &initial {
+        Some(a) => jobs.max(1).min(a.len().max(1)),
+        None => jobs.max(1),
     };
-    let mut deps_ordered: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut deps: Vec<HashSet<usize>> = vec![HashSet::new(); n];
-    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (i, a) in uniq.iter().enumerate() {
-        for inp in a.inputs() {
-            if let Some(p) = find_producer(inp.exec_path.path_string()) {
-                if deps[i].insert(p) {
-                    deps_ordered[i].push(p);
-                    dependents[p].push(i);
-                }
-            }
-        }
-        // Symlink actions implicitly depend on the producer of their target.
-        if let ActionAnalysisMetadata::SymlinkAction { input_path, .. } = a {
-            if let Some(p) = find_producer(input_path.path_string()) {
-                if deps[i].insert(p) {
-                    deps_ordered[i].push(p);
-                    dependents[p].push(i);
-                }
-            }
-        }
+    if let Some(acts) = initial {
+        initial_state.add_actions(acts, retained_failures);
+        initial_state.closed = true;
     }
-    let pending: Vec<usize> = deps.iter().map(|d| d.len()).collect();
-    let ready: VecDeque<usize> = (0..n)
-        .filter(|&i| pending[i] == 0 && !retained_failures.contains_key(&i))
-        .collect();
-    let state = Mutex::new(State {
-        ready,
-        pending_deps: pending,
-        states: (0..n)
-            .map(|i| {
-                if retained_failures.contains_key(&i) {
-                    ActionState::Failed
-                } else {
-                    ActionState::NotRun
-                }
-            })
-            .collect(),
-        results: (0..n)
-            .map(|i| {
-                retained_failures
-                    .get(&i)
-                    .and_then(|(outcome, _)| outcome.clone())
-            })
-            .collect(),
-        io_errors: (0..n)
-            .map(|i| {
-                retained_failures
-                    .get(&i)
-                    .and_then(|(_, error)| error.clone())
-            })
-            .collect(),
-        finished_at: vec![0; n],
-        crit_pred: vec![None; n],
-        running: 0,
-        stop: false,
-        catastrophic_stop: false,
-        completion: (0..n)
-            .filter(|i| retained_failures.contains_key(i))
-            .collect(),
-        done_or_dead: retained_failures.len(),
-    });
+    let state = Mutex::new(initial_state);
     let cv = Condvar::new();
-    let workers = jobs.max(1).min(n.max(1));
+    let submitter = ActionSubmitter {
+        state: &state,
+        cv: &cv,
+        gate: Mutex::new((false, Vec::new())),
+    };
 
-    std::thread::scope(|scope| {
+    let produced = std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
-                let idx = {
+                let (idx, act, implicit_input) = {
                     let mut st = state.lock().unwrap();
                     loop {
                         if st.catastrophic_stop || (st.stop && !keep_going) {
@@ -456,44 +628,48 @@ fn execute_actions_once(
                         }
                         if let Some(i) = st.ready.pop_front() {
                             st.running += 1;
-                            break i;
+                            let act = st.actions[i].clone();
+                            let implicit_input = match act.borrow() {
+                                ActionAnalysisMetadata::SymlinkAction {
+                                    input_path,
+                                    output,
+                                    ..
+                                } if !output.is_unresolved_symlink
+                                    && st.find_producer(input_path.path_string()).is_some() =>
+                                {
+                                    Some(input_path.clone())
+                                }
+                                _ => None,
+                            };
+                            break (i, act, implicit_input);
                         }
-                        if st.running == 0 {
+                        if st.running == 0 && st.closed {
                             cv.notify_all();
                             return;
                         }
                         st = cv.wait(st).unwrap();
                     }
                 };
+                let action: &ActionAnalysisMetadata = act.borrow();
                 let listening = reporter.has_action_listeners();
-                let info = listening.then(|| action_info(uniq[idx]));
+                let info = listening.then(|| action_info(action));
                 let start_millis = zel_events::now_millis();
                 if let Some(i) = &info {
                     reporter.action_started(i);
                 }
-                let force = uniq[idx]
+                let force = action
                     .outputs()
                     .first()
                     .is_some_and(|o| forced.contains(o.exec_path.path_string()));
-                let implicit_input = match uniq[idx] {
-                    ActionAnalysisMetadata::SymlinkAction {
-                        input_path, output, ..
-                    } if !output.is_unresolved_symlink
-                        && find_producer(input_path.path_string()).is_some() =>
-                    {
-                        Some(input_path)
-                    }
-                    _ => None,
-                };
                 let res = execute_action_with_rewind(
-                    uniq[idx],
+                    action,
                     execroot,
                     fs,
                     cache,
                     reporter,
                     opts,
                     force,
-                    implicit_input,
+                    implicit_input.as_ref(),
                 );
                 if let Some(i) = &info {
                     reporter.action_finished(i, &action_result_info(&res, start_millis));
@@ -508,13 +684,12 @@ fn execute_actions_once(
                     Err(e) => {
                         // An unadorned OS error ("No such file or directory (os error 2)") gives
                         // no hint which action or path failed; say which.
-                        let target = uniq[idx]
+                        let target = action
                             .outputs()
                             .first()
                             .map(|o| o.exec_path.path_string().to_string())
                             .unwrap_or_default();
-                        let msg =
-                            format!("{} action '{}' failed: {e}", uniq[idx].mnemonic(), target);
+                        let msg = format!("{} action '{}' failed: {e}", action.mnemonic(), target);
                         (false, true, None, Some(msg))
                     }
                 };
@@ -523,7 +698,7 @@ fn execute_actions_once(
                 st.completion.push(idx);
                 st.done_or_dead += 1;
                 let mut best_dep: Option<(usize, u64)> = None;
-                for &d in &deps_ordered[idx] {
+                for &d in &st.deps_ordered[idx] {
                     let df = st.finished_at[d];
                     if best_dep.map(|(_, b)| df > b).unwrap_or(true) {
                         best_dep = Some((d, df));
@@ -538,7 +713,8 @@ fn execute_actions_once(
                 st.finished_at[idx] = dep_finish + dur;
                 if ok {
                     st.states[idx] = ActionState::Succeeded;
-                    for &d in &dependents[idx] {
+                    let dependents = st.dependents[idx].clone();
+                    for d in dependents {
                         st.pending_deps[d] -= 1;
                         if st.pending_deps[d] == 0 {
                             st.ready.push_back(d);
@@ -556,9 +732,20 @@ fn execute_actions_once(
                 cv.notify_all();
             });
         }
+        let _close = CloseOnDrop {
+            state: &state,
+            cv: &cv,
+        };
+        let produced = produce(&submitter);
+        // Whatever was held back for the overlap threshold runs now.
+        submitter.release();
+        produced
     });
 
     let st = state.into_inner().unwrap();
+    let n = st.actions.len();
+    let deps = &st.deps;
+    let dependents = &st.dependents;
     let cycle =
         if st.states.iter().all(|s| *s != ActionState::NotRun) || st.stop || st.catastrophic_stop {
             None
@@ -627,7 +814,8 @@ fn execute_actions_once(
                     stuck
                         .iter()
                         .map(|&i| {
-                            uniq[i]
+                            st.actions[i]
+                                .borrow()
                                 .outputs()
                                 .first()
                                 .map(|o| o.exec_path.path_string().to_string())
@@ -651,7 +839,8 @@ fn execute_actions_once(
     let mut cur = best_root.map(|(i, _)| i);
     while let Some(ci) = cur {
         let dur_ms = st.results[ci].as_ref().map(|o| o.wall_time_ms).unwrap_or(0);
-        let primary_output = uniq[ci]
+        let primary_output = st.actions[ci]
+            .borrow()
             .outputs()
             .first()
             .map(|o| o.exec_path.path_string().to_string())
@@ -660,7 +849,7 @@ fn execute_actions_once(
             .as_ref()
             .map(|o| o.progress.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| action_info(uniq[ci]).progress_message);
+            .unwrap_or_else(|| action_info(st.actions[ci].borrow()).progress_message);
         critical_path.push(CriticalPathEntry {
             action_index: ci,
             duration_ms: dur_ms,
@@ -673,14 +862,18 @@ fn execute_actions_once(
     let actions_out = (0..n)
         .map(|i| ActionResult {
             state: st.states[i],
-            outputs: uniq[i]
+            outputs: st.actions[i]
+                .borrow()
                 .outputs()
                 .iter()
                 .map(|o| o.exec_path.path_string().to_string())
                 .collect(),
             outcome: None,
             io_error: st.io_errors[i].clone(),
-            is_spawn: matches!(uniq[i], ActionAnalysisMetadata::SpawnAction { .. }),
+            is_spawn: matches!(
+                st.actions[i].borrow(),
+                ActionAnalysisMetadata::SpawnAction { .. }
+            ),
         })
         .collect::<Vec<_>>();
     let mut results = st.results;
@@ -688,14 +881,17 @@ fn execute_actions_once(
     for (i, a) in actions_out.iter_mut().enumerate() {
         a.outcome = results[i].take();
     }
-    ScheduleResult {
-        actions: actions_out,
-        completion_order: st.completion,
-        critical_path_ms: critical,
-        critical_path,
-        cycle,
-        materialization_error: None,
-    }
+    (
+        ScheduleResult {
+            actions: actions_out,
+            completion_order: st.completion,
+            critical_path_ms: critical,
+            critical_path,
+            cycle,
+            materialization_error: None,
+        },
+        produced,
+    )
 }
 
 #[cfg(all(test, unix))]
@@ -1465,6 +1661,161 @@ mod tests {
             !cycle.iter().any(|p| p.ends_with("pkg/z.out")),
             "downstream bystander Z should be peeled from cycle report: {cycle:?}"
         );
+    }
+
+    fn stream(
+        r: &PathFragment,
+        jobs: usize,
+        kg: bool,
+        produce: impl FnOnce(&ActionSubmitter<'_, std::sync::Arc<ActionAnalysisMetadata>>),
+    ) -> ScheduleResult {
+        execute_actions_streaming(
+            jobs,
+            kg,
+            r,
+            &LocalFileSystem::default(),
+            &CompactPersistentActionCache::new(),
+            &Reporter::new(),
+            &ExecOptions::default(),
+            produce,
+        )
+        .0
+    }
+
+    fn exists_within(path: &std::path::Path, secs: u64) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        while std::time::Instant::now() < deadline {
+            if path.exists() {
+                return true;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        path.exists()
+    }
+
+    #[test]
+    fn streaming_runs_actions_while_the_producer_is_still_running() {
+        let r = root("stream-overlap");
+        let a_out = out("bazel-out/k8-fastbuild/bin/pkg/a.out");
+        let b_out = out("bazel-out/k8-fastbuild/bin/pkg/b.out");
+        let a = sh(
+            "echo a > bazel-out/k8-fastbuild/bin/pkg/a.out",
+            vec![],
+            vec![a_out.clone()],
+        );
+        let b = sh(
+            "cat bazel-out/k8-fastbuild/bin/pkg/a.out > bazel-out/k8-fastbuild/bin/pkg/b.out",
+            vec![a_out],
+            vec![b_out],
+        );
+        let a_path =
+            std::path::Path::new(r.path_string()).join("bazel-out/k8-fastbuild/bin/pkg/a.out");
+        let res = stream(&r, 2, false, |sub| {
+            sub.release();
+            sub.submit(vec![std::sync::Arc::new(a)]);
+            // The producer is "still analyzing": `a` must already run.
+            assert!(
+                exists_within(&a_path, 20),
+                "a did not start during production"
+            );
+            // A consumer of an already-finished producer is ready immediately.
+            sub.submit(vec![std::sync::Arc::new(b)]);
+        });
+        assert_eq!(res.actions.len(), 2);
+        assert!(res
+            .actions
+            .iter()
+            .all(|a| a.state == ActionState::Succeeded));
+        assert!(res.cycle.is_none());
+    }
+
+    #[test]
+    fn streaming_holds_actions_until_released() {
+        let r = root("stream-hold");
+        let a = sh(
+            "echo a > bazel-out/k8-fastbuild/bin/pkg/h.out",
+            vec![],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/h.out")],
+        );
+        let path =
+            std::path::Path::new(r.path_string()).join("bazel-out/k8-fastbuild/bin/pkg/h.out");
+        let res = stream(&r, 2, false, |sub| {
+            sub.submit(vec![std::sync::Arc::new(a)]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            assert!(!path.exists(), "held action ran before release");
+            sub.release();
+            assert!(exists_within(&path, 20));
+        });
+        assert_eq!(res.actions[0].state, ActionState::Succeeded);
+    }
+
+    #[test]
+    fn streaming_producer_panic_does_not_deadlock_the_workers() {
+        let r = root("stream-panic");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream(&r, 2, false, |_sub| panic!("analysis blew up"))
+        }));
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn streaming_submissions_keep_their_order_across_release() {
+        let r = root("stream-order");
+        let a_out = out("bazel-out/k8-fastbuild/bin/pkg/o1.out");
+        let a = sh(
+            "sleep 0.2; echo a > bazel-out/k8-fastbuild/bin/pkg/o1.out",
+            vec![],
+            vec![a_out.clone()],
+        );
+        let b = sh(
+            "cat bazel-out/k8-fastbuild/bin/pkg/o1.out > bazel-out/k8-fastbuild/bin/pkg/o2.out",
+            vec![a_out],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/o2.out")],
+        );
+        let res = stream(&r, 2, false, |sub| {
+            sub.submit(vec![std::sync::Arc::new(a)]);
+            std::thread::scope(|s| {
+                s.spawn(|| sub.release());
+                s.spawn(|| sub.submit(vec![std::sync::Arc::new(b)]));
+            });
+        });
+        assert!(res
+            .actions
+            .iter()
+            .all(|a| a.state == ActionState::Succeeded));
+    }
+
+    #[test]
+    fn streaming_flushes_held_actions_when_the_producer_finishes() {
+        let r = root("stream-flush");
+        let a = sh(
+            "echo a > bazel-out/k8-fastbuild/bin/pkg/f.out",
+            vec![],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/f.out")],
+        );
+        let res = stream(&r, 1, false, |sub| sub.submit(vec![std::sync::Arc::new(a)]));
+        assert_eq!(res.actions[0].state, ActionState::Succeeded);
+    }
+
+    #[test]
+    fn streaming_consumer_of_a_failed_producer_never_runs() {
+        let r = root("stream-fail");
+        let a_out = out("bazel-out/k8-fastbuild/bin/pkg/bad.out");
+        let a = sh("exit 1", vec![], vec![a_out.clone()]);
+        let b = sh(
+            "echo b > bazel-out/k8-fastbuild/bin/pkg/dep.out",
+            vec![a_out],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/dep.out")],
+        );
+        let res = stream(&r, 2, true, |sub| {
+            sub.release();
+            sub.submit(vec![std::sync::Arc::new(a)]);
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            sub.submit(vec![std::sync::Arc::new(b)]);
+        });
+        assert_eq!(res.actions[0].state, ActionState::Failed);
+        assert_eq!(res.actions[1].state, ActionState::NotRun);
+        assert!(res.cycle.is_none(), "{:?}", res.cycle);
     }
 }
 

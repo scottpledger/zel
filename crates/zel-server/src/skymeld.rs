@@ -132,12 +132,64 @@ impl SkymeldInputs {
 
 /// `--experimental_skymeld_analysis_overlap_percentage`: the share of the analysis phase that may
 /// overlap with execution, `0..=100` (default 100).
-#[allow(dead_code)] // consumed by the analysis watcher in the follow-up PR
+#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
 pub(crate) fn overlap_percentage(parsed: &ParsedCommandOptions) -> u32 {
     opt_last(parsed, "experimental_skymeld_analysis_overlap_percentage")
         .and_then(|v| v.parse::<i64>().ok())
         .map(|v| v.clamp(0, 100) as u32)
         .unwrap_or(100)
+}
+
+/// What [`AnalysisOperationWatcher::concluded`] tells the caller to do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
+pub(crate) struct WatcherSignal {
+    /// Execution tasks queued so far may now launch (sent at most once).
+    pub go_ahead: bool,
+    /// Every expected top-level entity has been analyzed.
+    pub finished: bool,
+}
+
+/// `AnalysisOperationWatcher`: tracks the top-level keys still being analyzed and lets
+/// execution go ahead once no more than `keys * overlap_percentage / 100` of them are left.
+#[derive(Debug)]
+#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
+pub(crate) struct AnalysisOperationWatcher {
+    expected: std::collections::HashSet<String>,
+    lower_threshold: f64,
+    signalled_go_ahead: bool,
+}
+
+#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
+impl AnalysisOperationWatcher {
+    pub(crate) fn new(
+        expected_keys: impl IntoIterator<Item = String>,
+        overlap_percentage: u32,
+    ) -> Self {
+        let expected: std::collections::HashSet<String> = expected_keys.into_iter().collect();
+        let lower_threshold = expected.len() as f64 * f64::from(overlap_percentage) / 100.0;
+        Self {
+            expected,
+            lower_threshold,
+            signalled_go_ahead: false,
+        }
+    }
+
+    /// `handleTopLevelEntityAnalysisConcluded`. Repeated events for one key are not counted
+    /// twice, and nothing is signalled once all keys concluded.
+    pub(crate) fn concluded(&mut self, key: &str) -> WatcherSignal {
+        let mut signal = WatcherSignal::default();
+        if self.expected.is_empty() {
+            return signal;
+        }
+        self.expected.remove(key);
+        if !self.signalled_go_ahead && self.expected.len() as f64 <= self.lower_threshold {
+            self.signalled_go_ahead = true;
+            signal.go_ahead = true;
+        }
+        signal.finished = self.expected.is_empty();
+        signal
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +307,64 @@ mod tests {
         assert!(!d.enabled);
         assert_eq!(d.notes.len(), 1);
         assert!(d.notes[0].contains("--nobuild"));
+    }
+
+    fn keys(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("//p:t{i}")).collect()
+    }
+
+    #[test]
+    fn full_overlap_goes_ahead_on_the_first_conclusion() {
+        let mut w = AnalysisOperationWatcher::new(keys(4), 100);
+        assert_eq!(
+            w.concluded("//p:t0"),
+            WatcherSignal {
+                go_ahead: true,
+                finished: false
+            }
+        );
+        assert_eq!(w.concluded("//p:t1"), WatcherSignal::default());
+    }
+
+    #[test]
+    fn zero_overlap_waits_for_all_analysis() {
+        let mut w = AnalysisOperationWatcher::new(keys(3), 0);
+        assert_eq!(w.concluded("//p:t0"), WatcherSignal::default());
+        assert_eq!(w.concluded("//p:t1"), WatcherSignal::default());
+        assert_eq!(
+            w.concluded("//p:t2"),
+            WatcherSignal {
+                go_ahead: true,
+                finished: true
+            }
+        );
+        // Nothing more once everything concluded.
+        assert_eq!(w.concluded("//p:t2"), WatcherSignal::default());
+    }
+
+    #[test]
+    fn partial_overlap_uses_the_remaining_share() {
+        // 10 keys at 30%: go ahead once 3 or fewer remain.
+        let mut w = AnalysisOperationWatcher::new(keys(10), 30);
+        for i in 0..6 {
+            assert!(!w.concluded(&format!("//p:t{i}")).go_ahead, "{i}");
+        }
+        // The seventh conclusion leaves 3.
+        assert!(w.concluded("//p:t6").go_ahead);
+        assert!(!w.concluded("//p:t7").go_ahead);
+    }
+
+    #[test]
+    fn repeated_events_are_not_double_counted() {
+        let mut w = AnalysisOperationWatcher::new(keys(2), 0);
+        assert_eq!(w.concluded("//p:t0"), WatcherSignal::default());
+        assert_eq!(w.concluded("//p:t0"), WatcherSignal::default());
+        assert!(w.concluded("//p:t1").finished);
+    }
+
+    #[test]
+    fn no_keys_never_signals() {
+        let mut w = AnalysisOperationWatcher::new(Vec::new(), 100);
+        assert_eq!(w.concluded("//p:x"), WatcherSignal::default());
     }
 }
