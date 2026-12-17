@@ -2059,6 +2059,21 @@ impl BlazeRuntime {
                 );
             }
         }
+        // `OutputFilteringModule.targetParsingComplete`: without `--output_filter`, derive the
+        // reporter's filter from `--auto_output_filter` and the requested targets, before analysis.
+        if exec_phase::opt_last(&parsed, "output_filter").is_none() {
+            let labels: Vec<String> = resolved_targets
+                .iter()
+                .map(|t| t.label().canonical_form())
+                .collect();
+            if let Some(pat) =
+                exec_phase::auto_output_filter_pattern(&parsed, labels.iter().map(String::as_str))
+            {
+                if let Ok(f) = zel_events::OutputFilter::from_regex(&pat) {
+                    reporter.set_output_filter(f);
+                }
+            }
+        }
         let mut implicit_labels: std::collections::HashSet<String> = Default::default();
         // `--run_under=//label args`: the label is an implicit exec dependency of the tests.
         if command == "test" || command == "coverage" {
@@ -3087,6 +3102,19 @@ impl BlazeRuntime {
                 .unwrap_or(Some(5000)),
             &test_units,
         );
+        // `ExecutionTool.createConvenienceSymlinks`: with several distinct configurations among
+        // the requested top-level targets, only a match for the top-level configuration keeps
+        // the configuration-specific links.
+        let ambiguous_config = {
+            let top_cfg = config.mnemonic();
+            let mut cfgs: Vec<String> = valid_roots
+                .iter()
+                .map(|c| c.configuration.mnemonic())
+                .collect();
+            cfgs.sort();
+            cfgs.dedup();
+            cfgs.len() > 1 && !cfgs.iter().any(|m| *m == top_cfg)
+        };
         {
             let genfiles = execroot.get_relative_str(&format!(
                 "bazel-out/{}/{}",
@@ -3114,6 +3142,7 @@ impl BlazeRuntime {
                 mode,
                 product_name: prod,
                 skip_genfiles,
+                ambiguous_config,
             };
             obs.set_convenience_symlinks(zel_exec::symlinks::bep_convenience_symlinks(&sym_req));
             let msgs = zel_exec::symlinks::create_convenience_symlinks(&sym_req);
@@ -3505,7 +3534,6 @@ impl BlazeRuntime {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
         if perform_execution && (valid_roots.len() as i64) <= show_result {
-            let bin_prefix = format!("bazel-out/{cpu}-{}/bin/", parsed.compilation_mode);
             let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
                 .unwrap_or_else(|| "bazel-".to_string());
             let conv_symlinks = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks");
@@ -3515,6 +3543,36 @@ impl BlazeRuntime {
                 || conv_symlinks.as_deref() == Some("clean")
                 || symlink_prefix == "/";
 
+            // `PathPrettyPrinter`: convenience links in precedence order, relative to the client's
+            // working directory (`../` per segment of `--client_cwd` below the workspace root).
+            let up = "../".repeat(self.command_relative_dir(&parsed).segment_count());
+            let out_dir = execroot.get_relative_str("bazel-out");
+            // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
+            let config_links: Vec<(&str, String)> = if ambiguous_config {
+                Vec::new()
+            } else {
+                vec![
+                    ("bin", bin_dir.path_string().to_string()),
+                    ("testlogs", testlogs_dir.path_string().to_string()),
+                ]
+            };
+            let pretty_links: Vec<(String, String)> = config_links
+                .into_iter()
+                .chain(std::iter::once(("out", out_dir.path_string().to_string())))
+                .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
+                .chain(std::iter::once((
+                    format!(
+                        "{up}{symlink_prefix}{}",
+                        self.dirs
+                            .workspace_dir
+                            .path_string()
+                            .rsplit('/')
+                            .next()
+                            .unwrap_or("workspace")
+                    ),
+                    execroot.path_string().to_string(),
+                )))
+                .collect();
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
                 if build_out.failed_targets.contains(&l) {
@@ -3545,20 +3603,11 @@ impl BlazeRuntime {
                     .iter()
                     .filter(|a| !a.is_source)
                     .map(|a| {
+                        let full = execroot.get_relative(&a.exec_path);
                         if ignore_symlinks {
-                            return execroot
-                                .get_relative(&a.exec_path)
-                                .path_string()
-                                .to_string();
+                            return full.path_string().to_string();
                         }
-                        let p = a.exec_path.path_string();
-                        match p.strip_prefix(&bin_prefix) {
-                            Some(rest) => format!("{symlink_prefix}bin/{rest}"),
-                            None => execroot
-                                .get_relative(&a.exec_path)
-                                .path_string()
-                                .to_string(),
-                        }
+                        exec_phase::pretty_path(full.path_string(), &pretty_links)
                     })
                     .collect();
                 if ct.rule_class == "source file" {
