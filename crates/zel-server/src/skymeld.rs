@@ -6,6 +6,7 @@
 
 use crate::exec_phase::{opt_bool, opt_last};
 use zel_options::ParsedCommandOptions;
+use zel_util::resource_converter::{HostResources, IntegerSpec};
 
 /// The inputs of the Skymeld decision, separated from option parsing so the decision is easy to
 /// test.
@@ -38,21 +39,24 @@ pub(crate) struct SkymeldDecision {
 
 impl SkymeldInputs {
     pub(crate) fn from_parsed(parsed: &ParsedCommandOptions, command: &str) -> Self {
+        // `ColonSeparatedOptionListConverter`: always ':'-separated, empty elements kept
+        // (only an empty value is an empty list).
         let package_path = opt_last(parsed, "package_path")
             .filter(|s| !s.is_empty())
-            .map(|s| {
-                s.split(if cfg!(windows) { ';' } else { ':' })
-                    .filter(|e| !e.is_empty())
-                    .map(str::to_string)
-                    .collect()
-            })
+            .map(|s| s.split(':').map(str::to_string).collect())
             .unwrap_or_default();
+        // `CpuResourceConverter`: an integer or a `HOST_CPUS` expression (`HOST_CPUS*0`, ...).
         let cpu_heavy_pool_size = opt_last(
             parsed,
             "experimental_skyframe_cpu_heavy_skykeys_thread_pool_size",
         )
-        .and_then(|v| v.parse::<i64>().ok())
-        // The default ("HOST_CPUS") is always positive.
+        .and_then(|v| {
+            IntegerSpec::CPU
+                .convert_with_host(&v, &HostResources::detect_cached())
+                .ok()
+        })
+        .map(i64::from)
+        // The default (`HOST_CPUS`) is always positive.
         .unwrap_or(1);
         Self {
             command: command.to_string(),

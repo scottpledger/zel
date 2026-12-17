@@ -2883,7 +2883,8 @@ impl BlazeRuntime {
             .map(|root| DiskCacheClient::new(root.clone()));
 
         // Under Skymeld the interleaved phase marked above already covers execution.
-        if !skymeld_phase {
+        // `--nobuild` runs no execution phase at all.
+        if !skymeld_phase && exec_phase::opt_bool(&parsed, "build", true) {
             obs.mark_phase(zel_events::profiler::ProfilePhase::EXECUTE);
         }
         let workspace_name_owned = self.dirs.execroot_workspace_name();
