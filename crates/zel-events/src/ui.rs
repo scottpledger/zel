@@ -2435,18 +2435,71 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
                 .map(|rest| (*k, rest))
         });
         match hit {
-            Some((k, rest)) if line.ends_with('\n') => out.push(Event {
-                kind: k,
-                location: None,
-                message: rest.to_string(),
-                message_bytes: None,
-                tag: None,
-                detailed_exit_code: None,
-            }),
+            Some((k, rest)) if line.ends_with('\n') => {
+                let (location, message) = match k {
+                    EventKind::Error | EventKind::Warning | EventKind::Info | EventKind::Debug => {
+                        split_console_location(rest)
+                    }
+                    _ => (None, rest),
+                };
+                out.push(Event {
+                    kind: k,
+                    location,
+                    message: message.to_string(),
+                    message_bytes: None,
+                    tag: None,
+                    detailed_exit_code: None,
+                })
+            }
             _ => out.push(Event::stderr(line)),
         }
     }
     out
+}
+
+/// Splits a leading `<absolute file>[:line[:column]]: ` off a console message so that the
+/// location is structured again (and `--attempt_to_print_relative_paths` applies to it). Only
+/// absolute paths with positive line/column numbers are recognised, so that re-printing the
+/// event reproduces the original text exactly.
+fn split_console_location(rest: &str) -> (Option<crate::Location>, &str) {
+    let Some((head, message)) = rest.split_once(": ") else {
+        return (None, rest);
+    };
+    let (mut file, mut nums) = (head, Vec::new());
+    while nums.len() < 2 {
+        match file.rsplit_once(':') {
+            Some((f, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
+                match n.parse::<usize>() {
+                    Ok(v) if v > 0 => {
+                        nums.push(v);
+                        file = f;
+                    }
+                    _ => break,
+                }
+            }
+            _ => break,
+        }
+    }
+    let b = file.as_bytes();
+    let absolute = file.starts_with('/')
+        || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'));
+    if !absolute {
+        return (None, rest);
+    }
+    let (line, column) = match nums.as_slice() {
+        [] => (0, 0),
+        [l] => (*l, 0),
+        [c, l] => (*l, *c),
+        _ => unreachable!(),
+    };
+    (
+        Some(crate::Location {
+            file: file.to_string(),
+            line,
+            column,
+        }),
+        message,
+    )
 }
 
 #[cfg(test)]
@@ -2467,6 +2520,46 @@ mod tests {
             terminal_columns: 80,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn console_text_locations_become_structured_and_round_trip() {
+        let evs = events_from_console_text(
+            "ERROR: /ws/pkg/BUILD:3:5: boom: x\nWARNING: /ws/a.bzl:7: w\nERROR: C:/ws/b:2: c\nERROR: no loc: x\nINFO: /usr/bin/foo: gone\nERROR: rel/x:1: y\nFAIL: /ws/z:1: f\n",
+        );
+        let locs: Vec<_> = evs
+            .iter()
+            .map(|e| e.location.as_ref().map(|l| (l.file.as_str(), l.line, l.column)))
+            .collect();
+        assert_eq!(
+            locs,
+            [
+                Some(("/ws/pkg/BUILD", 3, 5)),
+                Some(("/ws/a.bzl", 7, 0)),
+                Some(("C:/ws/b", 2, 0)),
+                None,
+                Some(("/usr/bin/foo", 0, 0)),
+                None,
+                None,
+            ]
+        );
+        assert_eq!(evs[0].message, "boom: x");
+        // Re-printing reproduces the original text.
+        assert_eq!(evs[0].format_console_line(), "ERROR: /ws/pkg/BUILD:3:5: boom: x");
+        assert_eq!(evs[4].format_console_line(), "INFO: /usr/bin/foo: gone");
+        let opts = UiOptions {
+            attempt_to_print_relative_paths: true,
+            relative_path_roots: vec!["/ws".into()],
+            color: TriState::No,
+            ..Default::default()
+        };
+        let (h, out, _) = handler(opts);
+        for e in &evs[..2] {
+            h.handle(e);
+        }
+        let e = out.err_string();
+        assert!(e.contains("ERROR: pkg/BUILD:3:5: boom: x"), "{e}");
+        assert!(e.contains("WARNING: a.bzl:7: w"), "{e}");
     }
 
     #[test]
