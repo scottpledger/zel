@@ -2130,10 +2130,30 @@ impl PackageLoader {
                 check_allowed_values(allowed, &conv, k).map_err(|e| herr(ctx, e))?;
             }
             if k == "shard_count" && rc.name.ends_with("_test") {
-                if let AttrValue::Int(n) = &conv {
-                    let msg = if *n < 0 {
+                fn shard_values<'a>(v: &'a AttrValue, out: &mut Vec<i64>) {
+                    match v {
+                        AttrValue::Int(n) => out.push(*n),
+                        AttrValue::Select(parts) => {
+                            for p in parts {
+                                match p {
+                                    crate::attr::SelectPart::Plain(v) => shard_values(v, out),
+                                    crate::attr::SelectPart::Select { entries, .. } => {
+                                        for (_, v) in entries {
+                                            shard_values(v, out);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let mut vals = Vec::new();
+                shard_values(&conv, &mut vals);
+                for n in vals {
+                    let msg = if n < 0 {
                         Some("Must not be negative.")
-                    } else if *n > 50 {
+                    } else if n > 50 {
                         Some("Having more than 50 shards is indicative of poor test organization. Please reduce the number of shards.")
                     } else {
                         None
