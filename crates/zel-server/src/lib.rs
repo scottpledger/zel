@@ -2666,6 +2666,7 @@ impl BlazeRuntime {
             config.cpu.as_str(),
             &parsed.compilation_mode,
             self.dirs.execroot().path_string(),
+            &resolved_targets,
         );
 
         let explain_present = parsed.get_str("explain").is_some();
