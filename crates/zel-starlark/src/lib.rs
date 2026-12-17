@@ -63,8 +63,9 @@ pub use types::select::{SelectorElement, SelectorList};
 pub use types::set::StarlarkSet;
 pub use types::struct_value::StructValue;
 pub use types::value::{
-    format_float, int_equals_float, set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE,
-    HOST_REPR,
+    format_float, int_equals_float, resolve_provider_instance_key,
+    set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE, HOST_REPR,
+    PROVIDER_KEY_RESOLVER,
 };
 
 use std::cmp::Ordering;
@@ -2080,10 +2081,22 @@ impl EvalContext {
                     _ => r,
                 })
             }
-            Value::ProviderInstance { fields, .. } => fields
-                .get(attr)
-                .cloned()
-                .ok_or_else(|| StarlarkError(format!("{loc}: field '{attr}' not found"))),
+            Value::ProviderInstance {
+                provider_name,
+                fields,
+            } => fields.get(attr).cloned().ok_or_else(|| {
+                let resolved = resolve_provider_instance_key(&provider_name);
+                let printable = if resolved.starts_with("%anonymous#") {
+                    "<no name>"
+                } else {
+                    resolved.rsplit('%').next().unwrap_or(&resolved)
+                };
+                let avail: Vec<&str> = fields.keys().map(|k| k.as_str()).collect();
+                StarlarkError(format!(
+                    "{loc}: '{printable}' value has no field or method '{attr}'\nAvailable attributes: {}",
+                    avail.join(", ")
+                ))
+            }),
             Value::Label(l) if eval::builtins::label_attr_enabled(attr, &self.semantics) => {
                 match attr {
                     "name" => Ok(Value::String(l.name().to_string())),
@@ -3746,21 +3759,8 @@ impl EvalContext {
                         self.eval_json_builtin(bf.as_str(), &eval_pos, &eval_kw, loc)
                     }
                     "proto.encode_text" => {
-                        if eval_pos.len() > 1 || !eval_kw.is_empty() {
-                            return Err(with_loc(
-                                StarlarkError(
-                                    "proto.encode_text() accepts exactly 1 positional argument"
-                                        .to_string(),
-                                ),
-                                loc,
-                            ));
-                        }
-                        let arg = eval_pos.first().ok_or_else(|| {
-                            StarlarkError(format!(
-                                "{loc}: proto.encode_text requires struct argument"
-                            ))
-                        })?;
-                        Ok(Value::String(proto_encode_text(arg)?))
+                        let arg = proto_encode_text_arg(&eval_pos, &eval_kw, loc)?;
+                        Ok(Value::String(proto_encode_text(&arg)?))
                     }
                     _ => match self.try_call_builtin(bf.as_str(), eval_pos, eval_kw, loc)? {
                         Ok(v) => Ok(v),
@@ -4538,21 +4538,8 @@ impl EvalContext {
                             return self.eval_json_builtin(bf.as_str(), pos_args, kw_args, loc);
                         }
                         "proto.encode_text" => {
-                            if pos_args.len() > 1 || !kw_args.is_empty() {
-                                return Err(with_loc(
-                                    StarlarkError(
-                                        "proto.encode_text() accepts exactly 1 positional argument"
-                                            .to_string(),
-                                    ),
-                                    loc,
-                                ));
-                            }
-                            let arg = pos_args.first().ok_or_else(|| {
-                                StarlarkError(format!(
-                                    "{loc}: proto.encode_text requires struct argument"
-                                ))
-                            })?;
-                            return Ok(Value::String(proto_encode_text(arg)?));
+                            let arg = proto_encode_text_arg(pos_args, kw_args, loc)?;
+                            return Ok(Value::String(proto_encode_text(&arg)?));
                         }
                         _ => {}
                     }
@@ -5800,5 +5787,32 @@ fn construct_native_provider(
         | "AnalysisFailureInfo"
         | "InstrumentedFilesInfo" => Err(StarlarkError(format!("'{name}' object is not callable"))),
         _ => Ok(eval_kw),
+    }
+}
+
+/// Resolves the single `x` argument of `proto.encode_text(x)` (positional or `x=` keyword).
+fn proto_encode_text_arg(
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+    loc: &impl std::fmt::Display,
+) -> Result<Value, StarlarkError> {
+    let err = |m: String| StarlarkError(format!("{loc}: {m}"));
+    if let Some(k) = kw.keys().find(|k| k.as_str() != "x") {
+        return Err(err(format!(
+            "proto.encode_text() got unexpected keyword argument '{k}'"
+        )));
+    }
+    match (pos, kw.get("x")) {
+        ([a], None) => Ok(a.clone()),
+        ([], Some(v)) => Ok(v.clone()),
+        ([_, ..], Some(_)) => Err(err(
+            "proto.encode_text() got multiple values for argument 'x'".to_string(),
+        )),
+        ([], None) => Err(err(
+            "proto.encode_text() missing 1 required positional argument: x".to_string(),
+        )),
+        _ => Err(err(
+            "proto.encode_text() accepts exactly 1 positional argument".to_string(),
+        )),
     }
 }

@@ -1844,7 +1844,7 @@ fn sky_rdeps_and_allrdeps_use_unfiltered_universe_and_bounded_seeds() {
     });
     assert_eq!(lines(&o), vec!["//pkg:tool", "//pkg:tool_src"]);
 
-    // Bounded rdeps in Sky mode emits out-of-universe seeds at depth 0, negative depth does not expand,
+    // Bounded rdeps in Sky mode emits out-of-universe seeds at depth 0, negative depth yields an empty result,
     // and i32::MAX does not wrap.
     let o = q(&ws, "rdeps(//pkg:gen, //pkg:outside, 1)", |o, _| {
         o.infer_universe_scope = true
@@ -1854,7 +1854,7 @@ fn sky_rdeps_and_allrdeps_use_unfiltered_universe_and_bounded_seeds() {
         o.infer_universe_scope = true
     });
     assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
-    assert_eq!(lines(&o), vec!["//pkg:tool_src"]);
+    assert!(lines(&o).is_empty(), "{:?}", o.stdout);
     let o = q(
         &ws,
         "rdeps(//pkg:gen, //pkg:tool_src, 2147483647)",
@@ -3393,4 +3393,75 @@ fn recursive_query_emits_bzl_compile_errors_and_keep_going_retains_healthy_targe
         "{:?}",
         o.stderr
     );
+}
+
+#[test]
+fn negative_depth_and_some_nonpositive() {
+    let ws = tree();
+    assert!(ql(&ws, "deps(//app:app, '-1')").is_empty());
+    assert!(ql(&ws, "rdeps(//app:all, //lib:l, '-1')").is_empty());
+    for e in ["some(//app:all, 0)", "some(//app:all, '-1')"] {
+        let o = q(&ws, e, |_, _| {});
+        assert_eq!(o.exit_code, 7, "{e}");
+        assert!(
+            o.stderr[0].contains("argument set is empty"),
+            "{:?}",
+            o.stderr
+        );
+    }
+}
+
+#[test]
+fn let_variable_names_are_validated() {
+    let ws = tree();
+    for e in [
+        "let 1x = //lib:l in //lib:l",
+        "let a-b = //lib:l in //lib:l",
+        "let é = //lib:l in //lib:l",
+    ] {
+        let o = q(&ws, e, |_, _| {});
+        assert_ne!(o.exit_code, 0, "{e}");
+        assert!(
+            o.stderr.iter().any(|l| l.contains("invalid variable name")),
+            "{e}: {:?}",
+            o.stderr
+        );
+    }
+    assert_eq!(ql(&ws, "let _a1 = //lib:l in $_a1"), vec!["//lib:l"]);
+}
+
+#[test]
+fn rbuildfiles_workspace_seed_covers_universe_closure() {
+    let ws = tree();
+    let o = q(&ws, "rbuildfiles(WORKSPACE)", |o, _| {
+        o.universe_scope = vec!["//app:app".into()];
+    });
+    let out = lines(&o);
+    assert!(
+        out.contains(&"//app:BUILD".to_string()),
+        "{out:?} {:?}",
+        o.stderr
+    );
+    assert!(
+        out.contains(&"//lib:BUILD".to_string()),
+        "{out:?} {:?}",
+        o.stderr
+    );
+}
+
+#[test]
+fn same_pkg_direct_rdeps_stays_package_local_and_genrule_executables() {
+    let ws = Ws::new(&[
+        (
+            "a/BUILD",
+            "filegroup(name='dep')\nfilegroup(name='user', srcs=[':dep', '//bad:x'])\n\
+             genrule(name='one', outs=['o.sh'], cmd='true', executable=True)\n\
+             genrule(name='two', outs=['p', 'q'], cmd='true', executable=True)",
+        ),
+        ("bad/BUILD", "this is not valid starlark ((("),
+    ]);
+    let o = q(&ws, "same_pkg_direct_rdeps(//a:dep)", |_, _| {});
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    assert_eq!(lines(&o), vec!["//a:user"]);
+    assert_eq!(ql(&ws, "executables(//a:all)"), vec!["//a:one"]);
 }

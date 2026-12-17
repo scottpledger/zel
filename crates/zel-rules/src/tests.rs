@@ -324,11 +324,17 @@ bin(name = "x", deps = [":a", ":b"])
     ]);
     let ct = ws.analyze("//:x").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
+    let default_shell = zel_analysis::command_helper::resolve_shell_with(
+        None,
+        &Default::default(),
+        std::env::var("BAZEL_SH").ok().as_deref(),
+        std::env::consts::OS,
+    );
     assert_eq!(mn, "MyGen");
     assert_eq!(
         argv,
         vec![
-            "/bin/bash",
+            default_shell.as_str(),
             "-c",
             "echo hi > $1",
             "",
@@ -349,6 +355,35 @@ bin(name = "x", deps = [":a", ":b"])
         Some("Generating x.out for //:x")
     );
     assert_eq!(a.env["A"], "b");
+}
+
+#[test]
+fn run_shell_spills_long_commands_and_honors_requires_darwin() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "echo " + "x" * 70000 + " > $1",
+        arguments = [out.path],
+        execution_requirements = {"requires-darwin": ""},
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+r = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"x\")\n"),
+    ]);
+    let ct = ws.analyze("//:x").unwrap();
+    let (_, argv, inputs, _) = spawn_of(&ct, 1);
+    assert_eq!(argv[0], "/bin/bash");
+    assert!(argv[1].ends_with(".run_shell_0.sh"), "{argv:?}");
+    assert_eq!(argv[2], "bazel-out/k8-fastbuild/bin/x.out");
+    assert!(inputs.contains(&argv[1]));
 }
 
 #[test]
@@ -603,7 +638,15 @@ genrule(
     let ct = ws.analyze("//p:g").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
     assert_eq!(mn, "Genrule");
-    assert_eq!(argv[0], "/bin/bash");
+    assert_eq!(
+        argv[0],
+        zel_analysis::command_helper::resolve_shell_with(
+            None,
+            &Default::default(),
+            std::env::var("BAZEL_SH").ok().as_deref(),
+            std::env::consts::OS,
+        )
+    );
     assert_eq!(argv[1], "-c");
     assert_eq!(
         argv[2],
@@ -2601,6 +2644,136 @@ undeclared = rule(implementation = _bad)
     );
     let e = ws.analyze("//:bad").unwrap_err();
     assert!(e.contains("does not declare it in 'subrules'"), "{e}");
+}
+
+#[test]
+fn subrule_ctx_is_isolated_and_locked() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _ok_impl(ctx, _tool = None):
+    out = ctx.actions.declare_file(ctx.label.name + ".ok")
+    ctx.actions.write(out, type(ctx) + ":" + _tool.executable.basename)
+    return out
+ok_sub = subrule(implementation = _ok_impl, attrs = {"_tool": attr.label(default = "//:tool.sh", executable = True, cfg = "exec", allow_single_file = True)})
+
+def _attr_impl(ctx):
+    return ctx.attr
+attr_sub = subrule(implementation = _attr_impl)
+
+def _frag_impl(ctx):
+    return ctx.fragments.cpp
+frag_sub = subrule(implementation = _frag_impl)
+
+def _eg_impl(ctx):
+    out = ctx.actions.declare_file("eg.out")
+    ctx.actions.run_shell(outputs = [out], command = "true", exec_group = "foo")
+    return out
+eg_sub = subrule(implementation = _eg_impl)
+
+def _leak_impl(ctx):
+    return ctx
+leak_sub = subrule(implementation = _leak_impl)
+
+def _inner_impl(ctx):
+    return None
+inner_sub = subrule(implementation = _inner_impl)
+def _outer_impl(ctx):
+    inner_sub()
+outer_sub = subrule(implementation = _outer_impl)
+
+def _mk(sub, uses = None):
+    def _impl(ctx):
+        r = sub()
+        if uses == "leak":
+            r.label
+        return [DefaultInfo(files = depset([r] if type(r) == "File" else []))]
+    return rule(implementation = _impl, subrules = [sub], exec_groups = {"foo": exec_group()})
+
+ok = _mk(ok_sub)
+bad_attr = _mk(attr_sub)
+bad_frag = _mk(frag_sub)
+bad_eg = _mk(eg_sub)
+leak = _mk(leak_sub, "leak")
+nested = _mk(outer_sub)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"ok\", \"bad_attr\", \"bad_frag\", \"bad_eg\", \"leak\", \"nested\")\nexports_files([\"tool.sh\"])\nok(name = \"ok\")\nbad_attr(name = \"bad_attr\")\nbad_frag(name = \"bad_frag\")\nbad_eg(name = \"bad_eg\")\nleak(name = \"leak\")\nnested(name = \"nested\")\n",
+        ),
+        ("tool.sh", ""),
+    ]);
+    let ct = ws.analyze("//:ok").unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"subrule_ctx:tool.sh");
+    let e = ws.analyze("//:bad_attr").unwrap_err();
+    assert!(
+        e.contains("'subrule_ctx' value has no field or method 'attr'"),
+        "{e}"
+    );
+    let e = ws.analyze("//:bad_frag").unwrap_err();
+    assert!(e.contains("has to declare 'cpp'"), "{e}");
+    let e = ws.analyze("//:bad_eg").unwrap_err();
+    assert!(e.contains("cannot be used inside a subrule"), "{e}");
+    let e = ws.analyze("//:leak").unwrap_err();
+    assert!(e.contains("locked"), "{e}");
+    let e = ws.analyze("//:nested").unwrap_err();
+    assert!(e.contains("must declare subrule in 'subrules'"), "{e}");
+}
+
+#[test]
+fn subrule_owned_toolchains_are_resolved_and_scoped() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo(name = "tc")]
+tc = rule(implementation = _tc)
+def _sub_impl(ctx):
+    out = ctx.actions.declare_file("sub.out")
+    ctx.actions.write(out, ctx.toolchains["//:tt"].name + ":" + str(len(ctx.toolchains.toolchain_types())))
+    return out
+sub = subrule(implementation = _sub_impl, toolchains = ["//:tt"])
+def _other_impl(ctx):
+    return ctx.toolchains["//:tt"]
+other = subrule(implementation = _other_impl)
+def _r(ctx):
+    return [DefaultInfo(files = depset([sub()]))]
+r = rule(implementation = _r, subrules = [sub])
+def _bad(ctx):
+    other()
+    return []
+bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
+"##,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r', 'bad', 'tc')\ntoolchain_type(name = 'tt')\ntc(name = 'impl')\ntoolchain(name = 'reg', toolchain_type = ':tt', toolchain = ':impl')\nr(name = 'r')\nbad(name = 'bad')\n",
+        ),
+    ]);
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:reg").unwrap()];
+    let (r, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        acfg.clone(),
+    );
+    let ct = r
+        .analyze(&Label::parse_canonical("//:r").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"tc:1");
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let e = r
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(e.to_string().contains("declared by the subrule"), "{e}");
 }
 
 #[test]

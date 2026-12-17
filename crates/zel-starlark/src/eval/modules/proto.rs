@@ -17,17 +17,17 @@ use crate::types::struct_value::StructValue;
 use crate::types::value::{format_float, Value};
 
 pub fn proto_encode_text(x: &Value) -> Result<String, StarlarkError> {
-    let struct_val = match x {
-        Value::Struct(s) => s.as_ref(),
+    let mut out = String::new();
+    match x {
+        Value::Struct(s) => encode_struct_message(s.as_ref(), &mut out, 0)?,
+        Value::ProviderInstance { fields, .. } => encode_fields(fields.iter(), &mut out, 0)?,
         other => {
             return Err(StarlarkError(format!(
                 "invalid message: got {}, want struct",
                 other.type_name()
             )))
         }
-    };
-    let mut out = String::new();
-    encode_struct_message(struct_val, &mut out, 0)?;
+    }
     Ok(out)
 }
 
@@ -36,7 +36,15 @@ fn encode_struct_message(
     out: &mut String,
     indent: usize,
 ) -> Result<(), StarlarkError> {
-    for (name, val) in &s.fields {
+    encode_fields(s.fields.iter(), out, indent)
+}
+
+fn encode_fields<'a>(
+    fields: impl Iterator<Item = (&'a String, &'a Value)>,
+    out: &mut String,
+    indent: usize,
+) -> Result<(), StarlarkError> {
+    for (name, val) in fields {
         encode_field(name, val, out, indent)?;
     }
     Ok(())
@@ -62,6 +70,13 @@ fn encode_field(
             for (i, elem) in items.iter().enumerate() {
                 encode_field_element(name, elem, out, indent)
                     .map_err(|e| StarlarkError(format!("at tuple index {i}: {}", e.0)))?;
+            }
+            Ok(())
+        }
+        Value::Range(r) => {
+            for (i, n) in r.to_vec().into_iter().enumerate() {
+                encode_field_element(name, &Value::Int(n.into()), out, indent)
+                    .map_err(|e| StarlarkError(format!("at list index {i}: {}", e.0)))?;
             }
             Ok(())
         }
@@ -102,6 +117,14 @@ fn encode_field_element(
             out.push_str(name);
             out.push_str(" {\n");
             encode_struct_message(sub_struct, out, indent + 1)?;
+            emit_indent(out, indent);
+            out.push_str("}\n");
+        }
+        Value::ProviderInstance { fields, .. } => {
+            emit_indent(out, indent);
+            out.push_str(name);
+            out.push_str(" {\n");
+            encode_fields(fields.iter(), out, indent + 1)?;
             emit_indent(out, indent);
             out.push_str("}\n");
         }

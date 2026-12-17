@@ -935,6 +935,11 @@ fn reader_loop(sh: Arc<Shared>, mut r: Box<dyn Read + Send>) {
         Err(e) => e.to_string(),
     };
     sh.fail(msg);
+    // The reader is gone, so no further streams can arrive. Drop the sender held in `Shared` (kept
+    // alive by `Conn` and every `Stream`); otherwise the server's accept loop never sees the
+    // receiver disconnect and its thread, `Conn` and buffers leak for every connection the daemon
+    // ever served.
+    sh.incoming.lock().unwrap().take();
 }
 
 fn handle_headers(
@@ -1001,6 +1006,15 @@ mod tests {
         let (sconn, rx) = Conn::server_from(s, server_settings).unwrap();
         let cconn = Conn::client_from(c, client_settings).unwrap();
         (cconn, sconn, rx)
+    }
+
+    #[test]
+    fn incoming_receiver_disconnects_when_peer_goes_away() {
+        let (cconn, _sconn, rx) = pair(LocalSettings::default(), LocalSettings::default());
+        cconn.close();
+        // `_sconn` is still alive, yet the accept loop must observe the closed connection.
+        let r = rx.recv_timeout(std::time::Duration::from_secs(5));
+        assert!(matches!(r, Err(mpsc::RecvTimeoutError::Disconnected)));
     }
 
     fn hdrs(v: &[(&str, &str)]) -> Vec<Header> {

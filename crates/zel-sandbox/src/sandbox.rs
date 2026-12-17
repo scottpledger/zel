@@ -54,6 +54,10 @@ pub struct SandboxOptions {
     pub process_wrapper_path: Option<String>,
     /// Optional path to `linux-sandbox` binary (`LinuxSandboxUtil.getLinuxSandbox`).
     pub linux_sandbox_path: Option<String>,
+    /// `--experimental_windows_sandbox_path`: the external `windows-sandbox` binary
+    /// (`WindowsSandboxUtil`). When unset, the Windows runner isolates through its sandbox
+    /// directory and the Job Object of the in-process wrapper only.
+    pub windows_sandbox_path: Option<String>,
 }
 
 impl Default for SandboxOptions {
@@ -74,6 +78,7 @@ impl Default for SandboxOptions {
             process_wrapper_graceful_sigterm: false,
             process_wrapper_path: None,
             linux_sandbox_path: None,
+            windows_sandbox_path: None,
         }
     }
 }
@@ -120,6 +125,8 @@ pub enum SandboxKind {
     ProcessWrapper,
     Darwin,
     Linux,
+    /// `WindowsSandboxedSpawnRunner` (`--experimental_use_windows_sandbox`).
+    Windows,
 }
 
 impl SandboxKind {
@@ -128,6 +135,7 @@ impl SandboxKind {
             SandboxKind::ProcessWrapper => "processwrapper-sandbox",
             SandboxKind::Darwin => "darwin-sandbox",
             SandboxKind::Linux => "linux-sandbox",
+            SandboxKind::Windows => "windows-sandbox",
         }
     }
 }
@@ -541,6 +549,91 @@ pub fn darwin_sandbox_supported() -> bool {
             .map(|s| s.success())
             .unwrap_or(false)
     })
+}
+
+/// `WindowsSandboxedSpawnRunner.isSupported`: only on Windows, and only when `binary` (the
+/// `--experimental_windows_sandbox_path` value) names an existing file.
+pub fn windows_sandbox_supported(binary: &Path) -> bool {
+    if !cfg!(windows) || !binary.is_file() {
+        return false;
+    }
+    // A corrupt or incompatible helper must not be selected: it has to answer `-h` with exit 0
+    // within a few seconds.
+    let Ok(mut child) = std::process::Command::new(binary)
+        .arg("-h")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+/// Command line for the external `windows-sandbox` binary (`WindowsSandboxUtil.commandLineBuilder`):
+/// `<binary> [-W cwd] [-T timeout] [-t kill_delay] [-w writable]... [-b blocked]... -- <argv>`.
+#[derive(Debug, Clone, Default)]
+pub struct WindowsSandboxCommandLineBuilder {
+    pub binary: String,
+    pub working_directory: Option<String>,
+    pub timeout: Option<Duration>,
+    pub kill_delay: Option<Duration>,
+    pub writable_paths: Vec<String>,
+    /// One `-r` per readable path (`WindowsSandboxUtil`).
+    pub readable_paths: Vec<String>,
+    pub blocked_paths: Vec<String>,
+    /// `-D` when `--sandbox_debug` is set.
+    pub debug: bool,
+}
+
+impl WindowsSandboxCommandLineBuilder {
+    pub fn build(&self, argv: &[String]) -> Vec<String> {
+        let mut out = vec![self.binary.clone()];
+        if let Some(w) = &self.working_directory {
+            out.push("-W".into());
+            out.push(w.clone());
+        }
+        if let Some(t) = self.timeout {
+            out.push("-T".into());
+            out.push(t.as_secs().to_string());
+        }
+        if let Some(k) = self.kill_delay {
+            out.push("-t".into());
+            out.push(k.as_secs().to_string());
+        }
+        for w in &self.writable_paths {
+            out.push("-w".into());
+            out.push(w.clone());
+        }
+        for r in &self.readable_paths {
+            out.push("-r".into());
+            out.push(r.clone());
+        }
+        for b in &self.blocked_paths {
+            out.push("-b".into());
+            out.push(b.clone());
+        }
+        if self.debug {
+            out.push("-D".into());
+        }
+        out.push("--".into());
+        out.extend(argv.iter().cloned());
+        out
+    }
 }
 
 /// `ProcessWrapperSandboxedSpawnRunner.isSupported`: any POSIX system with the wrapper.
@@ -1906,13 +1999,22 @@ impl SandboxRunner {
         if let Some(t) = env.get("TEST_TMPDIR") {
             add(&mut w, "TEST_TMPDIR", t)?;
         }
-        let Some(tmpdir) = env.get("TMPDIR") else {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "TMPDIR environment variable is not set",
-            ));
-        };
-        add(&mut w, "TMPDIR", tmpdir)?;
+        if self.kind == SandboxKind::Windows {
+            // Windows local env rewriting sets TEMP/TMP instead of TMPDIR.
+            for var in ["TMPDIR", "TEMP", "TMP"] {
+                if let Some(t) = env.get(var) {
+                    add(&mut w, var, t)?;
+                }
+            }
+        } else {
+            let Some(tmpdir) = env.get("TMPDIR") else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TMPDIR environment variable is not set",
+                ));
+            };
+            add(&mut w, "TMPDIR", tmpdir)?;
+        }
         for p in &self.options.writable_paths {
             let path = Path::new(p);
             if !path.is_absolute() {
@@ -1956,8 +2058,18 @@ impl SandboxRunner {
         if let Some(err) = &self.always_writable_error {
             return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
         }
+        // Held for the whole setup (input mapping reads and runfiles staging) so a concurrent
+        // tool runfiles rebuild cannot remove entries underneath it. Not re-entrant: do not
+        // take it again below.
+        let _rf_guard = crate::TOOL_RUNFILES_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
-        std::fs::create_dir_all(&sandbox_path)?;
+        io_context(
+            std::fs::create_dir_all(&sandbox_path),
+            "creating sandbox directory",
+            &sandbox_path,
+        )?;
         // The execroot of the sandboxed process must end with the workspace name.
         let ws_name = self
             .exec_root
@@ -1965,21 +2077,32 @@ impl SandboxRunner {
             .map(|s| s.to_os_string())
             .unwrap_or_else(|| "_main".into());
         let sandbox_exec_root = sandbox_path.join("execroot").join(ws_name);
-        std::fs::create_dir_all(&sandbox_exec_root)?;
-        let env =
-            rewrite_local_env_for_current_os(&spawn.env, &self.client_env, &spawn.execution_info)?;
+        io_context(
+            std::fs::create_dir_all(&sandbox_exec_root),
+            "creating sandbox exec root",
+            &sandbox_exec_root,
+        )?;
+        let env = io_context(
+            rewrite_local_env_for_current_os(&spawn.env, &self.client_env, &spawn.execution_info),
+            "rewriting local environment for sandbox",
+            &sandbox_path,
+        )?;
 
         let mut writable = self.always_writable.clone();
-        let extra = self.writable_dirs(&sandbox_exec_root, &env)?;
+        let extra = io_context(
+            self.writable_dirs(&sandbox_exec_root, &env),
+            "resolving writable sandbox directories",
+            &sandbox_exec_root,
+        )?;
         writable.extend(extra.iter().cloned());
 
         let input_map = spawn
             .build_input_mapping(&PathFragment::empty())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let (inputs, empty_dirs) = SandboxHelpers::process_input_files(
-            &input_map,
+        let (inputs, empty_dirs) = io_context(
+            SandboxHelpers::process_input_files(&input_map, &self.exec_root, hooks.cancel.as_ref()),
+            "processing sandbox inputs under",
             &self.exec_root,
-            hooks.cancel.as_ref(),
         )?;
         let outputs = SandboxHelpers::get_outputs(spawn);
 
@@ -2006,11 +2129,15 @@ impl SandboxRunner {
                 dirs_to_create.insert(d);
             }
         }
-        SandboxHelpers::create_directories(
-            &dirs_to_create,
+        io_context(
+            SandboxHelpers::create_directories(
+                &dirs_to_create,
+                &sandbox_exec_root,
+                true,
+                hooks.cancel.as_ref(),
+            ),
+            "creating sandbox input/output directories under",
             &sandbox_exec_root,
-            true,
-            hooks.cancel.as_ref(),
         )?;
         let use_hardlinks =
             self.kind == SandboxKind::Linux && self.options.use_hermetic_linux_sandbox;
@@ -2053,7 +2180,12 @@ impl SandboxRunner {
                                     std::os::windows::fs::symlink_file(src, &dest).is_ok()
                                 };
                                 if !linked {
-                                    std::fs::copy(src, &dest)?;
+                                    if src.is_dir() {
+                                        // `std::fs::copy` cannot copy directories; fall back to a junction.
+                                        zel_vfs::create_directory_junction_or_symlink(src, &dest)?;
+                                    } else {
+                                        std::fs::copy(src, &dest)?;
+                                    }
                                 }
                             }
                             #[cfg(not(any(unix, windows)))]
@@ -2061,25 +2193,52 @@ impl SandboxRunner {
                         }
                     }
                     None => {
-                        std::fs::write(&dest, b"")?;
+                        io_context(
+                            std::fs::write(&dest, b""),
+                            "writing empty sandbox input",
+                            &dest,
+                        )?;
                     }
                 }
             } else if let Some(symlink_dest) = inputs.symlinks.get(fragment) {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(symlink_dest.path_string(), &dest)?;
+                io_context(
+                    std::os::unix::fs::symlink(symlink_dest.path_string(), &dest),
+                    "linking sandbox symlink input",
+                    &dest,
+                )?;
                 #[cfg(windows)]
                 {
                     let target = Path::new(symlink_dest.path_string());
-                    let linked = if target.is_dir() {
+                    // Resolve against the link's location in the real exec root: the sandbox tree is
+                    // populated incrementally and may be nested differently.
+                    let resolved = if target.is_relative() {
+                        self.exec_root
+                            .join(fragment.path_string())
+                            .parent()
+                            .map(|p| p.join(target))
+                            .unwrap_or_else(|| target.to_path_buf())
+                    } else {
+                        target.to_path_buf()
+                    };
+                    let linked = if resolved.is_dir() {
                         std::os::windows::fs::symlink_dir(target, &dest).is_ok()
                     } else {
                         std::os::windows::fs::symlink_file(target, &dest).is_ok()
                     };
                     if !linked {
-                        if target.is_file() {
-                            std::fs::copy(target, &dest)?;
+                        if resolved.is_file() {
+                            std::fs::copy(&resolved, &dest)?;
                         } else {
-                            std::fs::write(&dest, b"")?;
+                            // Never silently replace an unresolved symlink input with an empty file.
+                            return Err(io::Error::new(
+                                io::ErrorKind::NotFound,
+                                format!(
+                                    "cannot stage symlink input {} -> {}: symlink creation failed and the target is not a file",
+                                    dest.display(),
+                                    target.display()
+                                ),
+                            ));
                         }
                     }
                 }
@@ -2094,7 +2253,11 @@ impl SandboxRunner {
             let rf_src = self.exec_root.join(&rf_rel);
             if rf_src.is_dir() {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
-                stage_runfiles_dir(&rf_src, &rf_dest)?;
+                io_context(
+                    stage_runfiles_dir(&rf_src, &rf_dest),
+                    "staging runfiles tree",
+                    &rf_dest,
+                )?;
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
             let mf_src = self.exec_root.join(&mf_rel);
@@ -2183,7 +2346,11 @@ impl SandboxRunner {
             }
         }
 
-        let (layout, env) = self.prepare_with_hooks(spawn, id, hooks)?;
+        let (layout, env) = io_context(
+            self.prepare_with_hooks(spawn, id, hooks),
+            "preparing sandbox",
+            &self.sandbox_base.join(self.name()).join(id.to_string()),
+        )?;
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
                 delete_tree(&layout.sandbox_path)?;
@@ -2201,6 +2368,7 @@ impl SandboxRunner {
         let mut argv = spawn.argv.clone();
         let mut debug_output: Option<String> = None;
         let mut linux_sandbox_used = false;
+        let mut windows_sandbox_used = false;
         let pw_bin = self
             .options
             .process_wrapper_path
@@ -2243,7 +2411,11 @@ impl SandboxRunner {
                 allow_net,
                 Some(&darwin_stats_path),
             );
-            std::fs::write(&config, text)?;
+            io_context(
+                std::fs::write(&config, text),
+                "writing darwin sandbox profile",
+                &config,
+            )?;
             if let Some(pw) = pw_bin.as_deref() {
                 let b = PwCommandLineBuilder {
                     wrapper: pw.to_string(),
@@ -2434,7 +2606,48 @@ impl SandboxRunner {
                 }
             }
         }
-        let use_external_timeout = linux_sandbox_used || external_pw_used;
+        if self.kind == SandboxKind::Windows {
+            // The helper has no network isolation option, so refuse to run a spawn that needs it
+            // instead of silently leaving the network enabled.
+            if !requires_network(spawn, self.options.default_allow_network) {
+                if !self.options.debug {
+                    let _ = delete_tree(&layout.sandbox_path);
+                }
+                let msg = "windows-sandbox cannot disable network access (block-network or --nosandbox_default_allow_network); use another strategy".to_string();
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    1,
+                    Vec::new(),
+                    format!("{msg}\n").into_bytes(),
+                );
+                r.failure_message = Some(msg);
+                return Ok(r);
+            }
+            if let Some(bin) = self.options.windows_sandbox_path.clone() {
+                let b = WindowsSandboxCommandLineBuilder {
+                    binary: bin,
+                    working_directory: Some(
+                        layout.sandbox_exec_root.to_string_lossy().into_owned(),
+                    ),
+                    timeout: timeout_dur,
+                    kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
+                    writable_paths: layout.writable_dirs.iter().cloned().collect(),
+                    // Sandbox inputs are links into the real exec root and output base.
+                    readable_paths: {
+                        let mut r = vec![self.exec_root.to_string_lossy().into_owned()];
+                        if let Some(ob) = self.exec_root.parent().and_then(|p| p.parent()) {
+                            r.push(ob.to_string_lossy().into_owned());
+                        }
+                        r
+                    },
+                    blocked_paths: self.inaccessible_paths().into_iter().collect(),
+                    debug: self.options.debug,
+                };
+                argv = b.build(&argv);
+                windows_sandbox_used = true;
+            }
+        }
+        let use_external_timeout = linux_sandbox_used || external_pw_used || windows_sandbox_used;
         let opt = ProcessWrapperOptions {
             graceful_sigterm: graceful,
             timeout_secs: if use_external_timeout {
@@ -2538,7 +2751,13 @@ impl SandboxRunner {
             if !self.options.debug {
                 let _ = delete_tree(&layout.sandbox_path);
             }
-            return Err(e);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "moving outputs out of sandbox {}: {e}",
+                    layout.sandbox_path.display()
+                ),
+            ));
         }
         if result.status == SpawnStatus::Success {
             let missing: Vec<String> = spawn
@@ -2588,7 +2807,11 @@ impl SandboxRunner {
             debug_output,
         });
         if !self.options.debug {
-            delete_tree(&layout.sandbox_path)?;
+            io_context(
+                delete_tree(&layout.sandbox_path),
+                "deleting sandbox directory",
+                &layout.sandbox_path,
+            )?;
         }
         Ok(result)
     }
@@ -2612,13 +2835,17 @@ impl SandboxRunner {
 }
 
 fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dest_dir)?;
-    for entry in std::fs::read_dir(src_dir)? {
-        let entry = entry?;
+    io_context(
+        std::fs::create_dir_all(dest_dir),
+        "stage: create_dir_all",
+        dest_dir,
+    )?;
+    for entry in io_context(std::fs::read_dir(src_dir), "stage: read_dir", src_dir)? {
+        let entry = io_context(entry, "stage: next entry of", src_dir)?;
         let name = entry.file_name();
         let src = entry.path();
         let dest = dest_dir.join(&name);
-        let md = std::fs::symlink_metadata(&src)?;
+        let md = io_context(std::fs::symlink_metadata(&src), "stage: stat", &src)?;
         if md.is_dir() {
             stage_runfiles_dir(&src, &dest)?;
         } else if std::fs::symlink_metadata(&dest).is_err() {
@@ -2629,7 +2856,11 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
                 } else {
                     src.clone()
                 };
-                std::os::unix::fs::symlink(&target, &dest)?;
+                io_context(
+                    std::os::unix::fs::symlink(&target, &dest),
+                    "stage: symlink",
+                    &dest,
+                )?;
             }
             #[cfg(windows)]
             {
@@ -3379,5 +3610,54 @@ mod tests {
         let r_custom = rewrite_windows_local_env(&custom, &client, "C:/Fallback");
         assert_eq!(r_custom["SYSTEMROOT"], r"D:\Win");
         assert!(!r_custom.contains_key("SystemRoot"));
+    }
+}
+
+#[cfg(test)]
+mod windows_sandbox_tests {
+    use super::*;
+
+    #[test]
+    fn windows_sandbox_command_line() {
+        let b = WindowsSandboxCommandLineBuilder {
+            binary: "ws.exe".into(),
+            working_directory: Some("sb/execroot".into()),
+            timeout: Some(Duration::from_secs(5)),
+            kill_delay: Some(Duration::from_secs(2)),
+            writable_paths: vec!["out".into()],
+            readable_paths: vec!["in".into()],
+            blocked_paths: vec!["secret".into()],
+            debug: true,
+        };
+        assert_eq!(
+            b.build(&["cmd".into(), "/c".into()]),
+            [
+                "ws.exe",
+                "-W",
+                "sb/execroot",
+                "-T",
+                "5",
+                "-t",
+                "2",
+                "-w",
+                "out",
+                "-r",
+                "in",
+                "-b",
+                "secret",
+                "-D",
+                "--",
+                "cmd",
+                "/c"
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_sandbox_unsupported_off_windows_or_missing_binary() {
+        assert!(!windows_sandbox_supported(Path::new(
+            "/definitely/missing/ws.exe"
+        )));
+        assert_eq!(SandboxKind::Windows.name(), "windows-sandbox");
     }
 }

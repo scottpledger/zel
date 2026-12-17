@@ -809,7 +809,10 @@ fn startup_options_failure_detail_out_command_port_and_friends() {
     );
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
     let addr = fs::read_to_string(e.ob.join("server/command_port")).unwrap();
-    assert_eq!(addr.trim(), format!("127.0.0.1:{port}"));
+    assert!(
+        addr.trim() == format!("127.0.0.1:{port}") || addr.trim() == format!("[::1]:{port}"),
+        "{addr}"
+    );
     // --client_debug prints connection details; --preemptible / --unlimit_coredumps accepted.
     let o = e.run(
         &[
@@ -966,6 +969,95 @@ fn live_output_streaming_and_sigint_cancel() {
         rest.contains("ERROR: build interrupted") || seen.contains("ERROR: build interrupted"),
         "{rest}"
     );
+}
+
+/// Starts `build //:slow` (optionally `--preemptible`) and waits until its analysis is done, i.e.
+/// the daemon holds the command lock while the 120s action runs.
+#[cfg(unix)]
+fn start_slow_build(e: &Env, startup: &[&str], extra: &[&str]) -> std::process::Child {
+    let registry_flag = format!("--registry=file://{}", local_registry().display());
+    let mut args = vec!["build", registry_flag.as_str()];
+    args.extend_from_slice(extra);
+    args.push("//:slow");
+    let mut child = e
+        .cmd(startup, &args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr = child.stderr.take().unwrap();
+    // Read on a helper thread so a stalled daemon cannot hang the test: bounded wait, then kill.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+            }
+        }
+    });
+    let start = Instant::now();
+    let mut seen = String::new();
+    while !seen.contains("Analyzed target //:slow") {
+        let left = Duration::from_secs(100).saturating_sub(start.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => seen.push_str(&chunk),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no analysis output (timed out or stream closed): {seen}");
+            }
+        }
+    }
+    child
+}
+
+#[cfg(unix)]
+#[test]
+fn blocking_command_preempts_a_preemptible_one() {
+    let e = Env::new("preempt");
+    slow_workspace(&e);
+    e.run(&[], &["version"]);
+    let mut first = start_slow_build(&e, &["--preemptible"], &[]);
+    // A second (default, blocking) command preempts the preemptible build and then runs.
+    let t = Instant::now();
+    let second = e.run(&[], &["info", "release"]);
+    assert_eq!(second.status.code(), Some(0), "{}", s(&second.stderr));
+    assert!(
+        t.elapsed() < Duration::from_secs(60),
+        "second command waited for the preemptible one"
+    );
+    assert_eq!(
+        first.wait().unwrap().code(),
+        Some(8),
+        "preempted build exits INTERRUPTED"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn abandoned_waiter_does_not_disturb_the_running_command() {
+    let e = Env::new("abandon");
+    slow_workspace(&e);
+    e.run(&[], &["version"]);
+    let mut first = start_slow_build(&e, &[], &[]);
+    // A waiter (non-preemptible holder) gives up: the holder must keep running.
+    let mut waiter = e.cmd(&[], &["info", "release"]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    waiter.kill().unwrap();
+    let _ = waiter.wait();
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(
+        first.try_wait().unwrap().is_none(),
+        "the running command was disturbed by an abandoned waiter"
+    );
+    Command::new("kill")
+        .args(["-INT", &first.id().to_string()])
+        .status()
+        .unwrap();
+    assert_eq!(first.wait().unwrap().code(), Some(8));
 }
 
 #[test]

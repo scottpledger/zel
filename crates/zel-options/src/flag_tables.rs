@@ -25979,7 +25979,7 @@ pub static ALL_STARTUP_OPTIONS: &[OptionDefinition] = &[
         "lock_install_base",
         None,
         OptionType::Boolean,
-        Some("false"),
+        Some("true"),
         false,
         None,
         &[],

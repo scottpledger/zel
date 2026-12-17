@@ -305,12 +305,16 @@ impl Encode for ActionAnalysisMetadata {
                 input_path,
                 output,
                 is_executable,
+                progress_message,
+                target_type,
             } => {
                 w.write_u8(3);
                 owner.encode(w)?;
                 input_path.encode(w)?;
                 output.encode(w)?;
-                is_executable.encode(w)
+                is_executable.encode(w)?;
+                progress_message.encode(w)?;
+                target_type.encode(w)
             }
             ActionAnalysisMetadata::TemplateExpansionAction {
                 owner,
@@ -384,6 +388,8 @@ impl Decode for ActionAnalysisMetadata {
                 input_path: Decode::decode(r)?,
                 output: Decode::decode(r)?,
                 is_executable: Decode::decode(r)?,
+                progress_message: Decode::decode(r)?,
+                target_type: Decode::decode(r)?,
             },
             4 => ActionAnalysisMetadata::TemplateExpansionAction {
                 owner: Decode::decode(r)?,
@@ -642,6 +648,8 @@ mod tests {
                 input_path: zel_vfs::PathFragment::create("a/b"),
                 output: src.clone(),
                 is_executable: false,
+                progress_message: None,
+                target_type: crate::SymlinkTargetType::Unspecified,
             },
         ];
         let mut action = Action::new(

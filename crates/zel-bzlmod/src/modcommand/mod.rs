@@ -314,8 +314,22 @@ impl ModOptions {
     }
 }
 
+/// One attribute declared by a repository rule (`attr.*` kind and default).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RepoRuleAttr {
+    pub name: String,
+    /// The `attr.<kind>` name, e.g. `string_list` or `label`.
+    pub kind: String,
+    pub default: Option<crate::model::AttrVal>,
+}
+
 /// Supplies repo definitions that are not part of the module graph.
 pub trait RepoSpecProvider {
+    /// The attributes declared by the repository rule `spec` instantiates, if it can be loaded.
+    fn repo_rule_attrs(&self, _spec: &RepoSpec) -> Option<Vec<RepoRuleAttr>> {
+        None
+    }
+
     /// The definition of the (extension-generated) repo with the given canonical name.
     fn repo_spec(&self, canonical_repo_name: &str) -> Option<RepoSpec>;
 
@@ -613,8 +627,20 @@ pub fn run_mod(
     repo_provider: &dyn RepoSpecProvider,
     ext_info: &dyn ExtensionInfoProvider,
 ) -> Result<String, ModError> {
-    run_mod_inner(resolution, subcommand, args, opts, repo_provider, ext_info)
-        .map_err(ModError::finalize)
+    let out = run_mod_inner(resolution, subcommand, args, opts, repo_provider, ext_info)
+        .map_err(ModError::finalize)?;
+    if opts.charset == Charset::Ascii && !out.starts_with(crate::session::RAW_BYTES_MARK) {
+        return Ok(ascii_encode(&out));
+    }
+    Ok(out)
+}
+
+/// Encodes `s` as US-ASCII like Java's `OutputStreamWriter`: every unmappable
+/// character (one per code point) becomes `?`.
+fn ascii_encode(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii() { c } else { '?' })
+        .collect()
 }
 
 /// The checks `ModCommand` does before it evaluates anything: option values, subcommand, `validateArgs`.
@@ -908,12 +934,16 @@ fn run_mod_inner(
                 OutputFormat::StreamedJsonProto => {
                     let def_refs: Vec<(&str, &repo::RepoDefinition)> =
                         definitions.iter().map(|(k, d)| (k.as_str(), d)).collect();
-                    return Ok(repo::print_streamed_jsonproto(&def_refs, &ext_dir));
+                    return Ok(repo::print_streamed_jsonproto(&def_refs, &ext_dir, &|s| {
+                        repo_provider.repo_rule_attrs(s)
+                    }));
                 }
                 OutputFormat::StreamedProto => {
                     let def_refs: Vec<(&str, &repo::RepoDefinition)> =
                         definitions.iter().map(|(k, d)| (k.as_str(), d)).collect();
-                    let bytes = repo::print_streamed_proto(&def_refs, &ext_dir);
+                    let bytes = repo::print_streamed_proto(&def_refs, &ext_dir, &|s| {
+                        repo_provider.repo_rule_attrs(s)
+                    });
                     let s: String = bytes.iter().map(|&b| b as char).collect();
                     return Ok(format!("{}{s}", crate::session::RAW_BYTES_MARK));
                 }

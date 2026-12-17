@@ -873,6 +873,8 @@ fn apply_aspect_path(
             base_exec_group_platforms: base_inputs.exec_group_platforms.clone(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            subrule_scopes: Default::default(),
+            aspect_subrules: def.subrules.clone(),
             super_state: Default::default(),
         });
 

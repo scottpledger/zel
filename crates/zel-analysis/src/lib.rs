@@ -26,6 +26,7 @@ pub mod action;
 pub mod args;
 pub mod build_options;
 mod build_options_table;
+pub mod command_helper;
 pub mod fragments;
 pub mod javac_options;
 pub mod location;
@@ -1815,6 +1816,10 @@ pub enum ActionAnalysisMetadata {
         input_path: PathFragment,
         output: Artifact,
         is_executable: bool,
+        /// Custom `progress_message` (`SymlinkAction`/`UnresolvedSymlinkAction`), if any.
+        progress_message: Option<String>,
+        /// `SymlinkAction.TargetType` / `UnresolvedSymlinkAction` target type.
+        target_type: SymlinkTargetType,
     },
     TemplateExpansionAction {
         owner: Label,
@@ -1982,11 +1987,13 @@ impl ActionAnalysisMetadata {
                 input_path,
                 output,
                 is_executable,
+                target_type,
                 ..
             } => {
                 fp.add_str(input_path.path_string())
                     .add_str(output.exec_path.path_string())
-                    .add_bool(*is_executable);
+                    .add_bool(*is_executable)
+                    .add_i32(*target_type as i32);
             }
             Self::TemplateExpansionAction {
                 template,
@@ -2096,6 +2103,10 @@ impl ActionAnalysisMetadata {
             Self::SourceSymlinkManifestAction { owner, .. } => {
                 format!("Creating source manifest for {}", owner.canonical_form())
             }
+            Self::SymlinkAction {
+                progress_message: Some(m),
+                ..
+            } => m.clone(),
             Self::SymlinkAction { output, .. } => {
                 format!("Symlinking {}", output.exec_path)
             }

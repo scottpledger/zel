@@ -1,6 +1,8 @@
 //! Entry points used by the server for `mod`, `fetch` and `vendor`.
 
-use crate::modcommand::{run_mod, ExtensionInfoProvider, ModOptions, RepoSpecProvider};
+use crate::modcommand::{
+    run_mod, ExtensionInfoProvider, ModOptions, RepoRuleAttr, RepoSpecProvider,
+};
 use crate::model::*;
 use crate::resolve::ExtensionId;
 use crate::rt::Rt;
@@ -27,6 +29,19 @@ impl RepoSpecProvider for RtProvider {
                 None
             }
         }
+    }
+    fn repo_rule_attrs(&self, spec: &RepoSpec) -> Option<Vec<RepoRuleAttr>> {
+        let attrs = self.rt.repo_rule_attrs(spec).ok()?;
+        Some(
+            attrs
+                .into_iter()
+                .map(|(name, d)| RepoRuleAttr {
+                    name,
+                    kind: d.kind,
+                    default: d.default,
+                })
+                .collect(),
+        )
     }
     fn external_directory(&self) -> String {
         self.rt.external_dir().display().to_string()
@@ -124,6 +139,23 @@ pub fn run_bzlmod_command_with_env(
             return err_out(code, &e);
         }
     };
+    // These commands populate the repo contents cache too: feed the idle GC like build commands.
+    crate::repo_contents_cache::acquire_leases_for_linked_caches(
+        output_base,
+        &output_base.join("external"),
+    );
+    crate::repo_contents_cache::register_idle_gc(output_base, cfg.idle_gc_config());
+    // The lease lasts as long as this command (also for direct, daemon-less callers).
+    struct LeaseGuard<'a>(&'a Path);
+    impl Drop for LeaseGuard<'_> {
+        fn drop(&mut self) {
+            // Under the server, the command dispatch owns the lease until the command ends.
+            if !crate::repo_contents_cache::lease_managed(self.0) {
+                crate::repo_contents_cache::release_gc_lease(self.0);
+            }
+        }
+    }
+    let _lease_guard = LeaseGuard(output_base);
     match command {
         "fetch" => run_fetch(cfg, &parsed),
         "vendor" => run_vendor(cfg, &parsed),

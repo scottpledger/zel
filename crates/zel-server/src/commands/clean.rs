@@ -456,7 +456,10 @@ impl BlazeRuntime {
         writeln_bytes(stderr, &format!("INFO: {banner}"));
 
         let output_base = PathBuf::from(self.dirs.output_base.path_string());
+        // Local deletion failures (`OUTPUT_BASE_DELETE_FAILURE`); remote output service errors
+        // are reported without this marker.
         let fail = |stderr: &mut Vec<u8>, msg: String| {
+            self.clean_delete_failed.store(true, Ordering::SeqCst);
             writeln_bytes(stderr, &format!("ERROR: {msg}"));
             ExitCode::LOCAL_ENVIRONMENTAL_ERROR
         };
@@ -491,7 +494,8 @@ impl BlazeRuntime {
         // `--experimental_remote_output_service`: the service owns the output tree, so it must be
         // told to drop it (`BazelOutputService.Clean`) before local state is removed.
         if let Err(msg) = self.clean_remote_output_service(&parsed, &output_base) {
-            return fail(stderr, msg);
+            writeln_bytes(stderr, &format!("ERROR: {msg}"));
+            return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
         }
 
         let symlink_prefix = match parsed.get_str("symlink_prefix") {
@@ -504,24 +508,60 @@ impl BlazeRuntime {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
             // Delete the subdirectories first, keeping server directory intact until daemon shutdown
+            zel_exec::clear_computed_digests();
             make_writable_tree(&output_base);
-            if let Ok(rd) = std::fs::read_dir(&output_base) {
-                for entry in rd.flatten() {
-                    let p = entry.path();
-                    if p.file_name().map(|n| n == "server").unwrap_or(false) {
-                        continue;
-                    }
-                    make_writable_tree(&p);
-                    if p.is_dir() {
-                        let _ = std::fs::remove_dir_all(&p);
-                    } else {
-                        let _ = std::fs::remove_file(&p);
+            let mut failures: Vec<String> = Vec::new();
+            match std::fs::read_dir(&output_base) {
+                Ok(rd) => {
+                    for entry in rd {
+                        let entry = match entry {
+                            Ok(e) => e,
+                            Err(e) => {
+                                failures.push(format!("{}: {e}", output_base.display()));
+                                continue;
+                            }
+                        };
+                        let p = entry.path();
+                        if p.file_name().map(|n| n == "server").unwrap_or(false) {
+                            continue;
+                        }
+                        make_writable_tree(&p);
+                        let is_dir = std::fs::symlink_metadata(&p)
+                            .map(|m| m.is_dir())
+                            .unwrap_or(false);
+                        // Symlinks / junctions (e.g. `install`) are removed, never traversed.
+                        let res = if zel_vfs::is_junction_or_symlink(&p) {
+                            std::fs::remove_file(&p).or_else(|_| std::fs::remove_dir(&p))
+                        } else if is_dir {
+                            std::fs::remove_dir_all(&p)
+                        } else {
+                            std::fs::remove_file(&p)
+                        };
+                        if let Err(e) = res {
+                            if e.kind() != std::io::ErrorKind::NotFound {
+                                failures.push(format!("{}: {e}", p.display()));
+                            }
+                        }
                     }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failures.push(format!("{}: {e}", output_base.display())),
+            }
+            if !failures.is_empty() {
+                // `CleanCommand`: OUTPUT_BASE_DELETE failure; the server keeps running.
+                return fail(
+                    stderr,
+                    format!("Cannot delete output base: {}", failures.join("; ")),
+                );
             }
         } else if expunge {
             self.skyframe.evaluator.clear();
             self.skyframe.reset_diff_awareness();
+            // The move takes `server/server.pid.txt` with it: tell the PidFileWatcher this is an
+            // intentional shutdown before it can notice the file is gone.
+            self.shutdown_requested.store(true, Ordering::SeqCst);
+            // The output base is going away: the daemon must not recreate it on shutdown.
+            self.skip_action_cache_save.store(true, Ordering::SeqCst);
             match move_output_base_to_temp(&output_base) {
                 Ok(tmp) => {
                     let real_tmp = std::fs::canonicalize(&tmp).unwrap_or_else(|_| tmp.clone());
@@ -532,6 +572,9 @@ impl BlazeRuntime {
                             real_tmp.display()
                         ),
                     );
+                    // The daemon exits now whether or not the deletion helper starts: clients must
+                    // wait for it so a following invocation never overlaps its cleanup.
+                    *termination_expected = true;
                     let name = tmp
                         .file_name()
                         .map(|s| s.to_string_lossy().into_owned())
@@ -540,7 +583,12 @@ impl BlazeRuntime {
                         return fail(stderr, format!("{}: {e}", real_tmp.display()));
                     }
                 }
-                Err(e) => return fail(stderr, format!("{}: {e}", output_base.display())),
+                Err(e) => {
+                    // Nothing moved: the server keeps running.
+                    self.shutdown_requested.store(false, Ordering::SeqCst);
+                    self.skip_action_cache_save.store(false, Ordering::SeqCst);
+                    return fail(stderr, format!("{}: {e}", output_base.display()));
+                }
             }
         } else {
             self.skyframe.evaluator.clear();

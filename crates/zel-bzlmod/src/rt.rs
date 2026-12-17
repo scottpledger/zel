@@ -27,6 +27,7 @@ pub struct ExternalOptions {
     pub semantics_fingerprint: Vec<u8>,
     pub download_retries: u32,
     pub experimental_scale_timeouts: f64,
+    pub download_tuning: crate::download::DownloadTuning,
     pub client_env: BTreeMap<String, String>,
     pub vendor_dir: Option<PathBuf>,
     pub force: bool,
@@ -58,6 +59,7 @@ impl Default for ExternalOptions {
             semantics_fingerprint: Vec::new(),
             download_retries: 5,
             experimental_scale_timeouts: 1.0,
+            download_tuning: crate::download::DownloadTuning::default(),
             client_env: BTreeMap::new(),
             vendor_dir: None,
             force: false,
@@ -697,15 +699,26 @@ impl Rt {
     /// repository (`None` if `canonical` no longer exists).
     pub fn try_repo_mapping_of(&self, canonical: &str) -> Option<BTreeMap<String, String>> {
         let res = &self.resolution;
-        if canonical.is_empty() || canonical == "bazel_tools" {
+        if canonical.is_empty() {
             return Some(
                 res.repo_mapping_ordered(&ModuleKey::root())
                     .into_iter()
                     .collect(),
             );
         }
+        // `bazel_tools` is a module of its own with its own mapping (`rules_cc`, `platforms`, ...);
+        // extension inputs recorded `REPO_MAPPING:bazel_tools,...` against that mapping, so the
+        // root module's mapping must not stand in for it (it made such extensions look stale on
+        // every command whenever the root module does not depend on the same repos).
         if let Some(k) = res.canonical_repo_names.get(&canonical.to_string()) {
             return Some(res.repo_mapping_ordered(k).into_iter().collect());
+        }
+        if canonical == "bazel_tools" {
+            return Some(
+                res.repo_mapping_ordered(&ModuleKey::root())
+                    .into_iter()
+                    .collect(),
+            );
         }
         let (id, exported) = self.owning_extension_for_canonical(canonical)?;
         let exists = {
