@@ -885,6 +885,7 @@ impl BlazeRuntime {
                                 {
                                     if let Some(zel_packages::Target::Rule(g)) =
                                         gp.targets.get(generating_rule.name())
+                                        .filter(|t| matches!(t, zel_packages::Target::Rule(g) if g.rule_class == "genrule"))
                                     {
                                         work.extend(src_keys(g));
                                     }
