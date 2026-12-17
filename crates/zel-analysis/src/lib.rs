@@ -2297,6 +2297,8 @@ pub struct InstrumentedFiles {
     pub environment: std::collections::BTreeMap<String, String>,
     /// `coverage_support_files` of the rule and its dependencies (extra test inputs).
     pub support_files: Vec<Artifact>,
+    /// `baseline_coverage_files` of the rule and its dependencies.
+    pub baseline_coverage_files: Vec<Artifact>,
 }
 
 impl ConfiguredTarget {

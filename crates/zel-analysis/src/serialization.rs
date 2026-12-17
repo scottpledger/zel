@@ -191,7 +191,8 @@ zel_util::auto_codec!(InstrumentedFiles {
     instrumented_files,
     metadata_files,
     environment,
-    support_files
+    support_files,
+    baseline_coverage_files
 });
 zel_util::auto_codec!(JavaCompileSpec {
     classpath_mode,
