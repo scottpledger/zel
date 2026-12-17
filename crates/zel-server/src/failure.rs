@@ -45,6 +45,59 @@ pub(crate) fn category_for_exit(preferred: &[&str], exit: i32) -> Option<Categor
         .or_else(|| all_categories().iter().find_map(|(_, n)| try_cat(n)))
 }
 
+thread_local! {
+    /// Failure detail a command handler attached for the command being dispatched on this thread
+    /// (for failures whose `FailureDetail` code cannot be recovered from stderr, e.g. because
+    /// Bazel does not report them).
+    static PENDING: std::cell::RefCell<Option<FailureDetail>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Records `category`/`code_name` (see [`Category::named`]) with `msg` as the failure detail of the
+/// command running on this thread.
+pub(crate) fn set_pending(category: &str, code_name: &str, msg: impl Into<String>) {
+    if let Some(cat) = Category::named(category, code_name) {
+        let fd = FailureDetail::new(msg.into(), cat);
+        PENDING.with(|p| *p.borrow_mut() = Some(fd));
+    }
+}
+
+/// Takes (and clears) the detail recorded by [`set_pending`].
+pub(crate) fn take_pending() -> Option<FailureDetail> {
+    PENDING.with(|p| p.borrow_mut().take())
+}
+
+/// `QueryOptionHelper.readQuery` failures, by message.
+pub(crate) fn set_read_query_failure(msg: &str) {
+    let code = if msg.starts_with("Command-line query and --query_file") {
+        "QUERY_FILE_WITH_COMMAND_LINE_EXPRESSION"
+    } else if msg.starts_with("I/O error reading from") {
+        "QUERY_FILE_READ_FAILURE"
+    } else {
+        "COMMAND_LINE_EXPRESSION_MISSING"
+    };
+    set_pending("query", code, msg);
+}
+
+/// Query-parse failure of `query` (`Query.SYNTAX_ERROR`), `cquery`
+/// (`ConfigurableQuery.EXPRESSION_PARSE_FAILURE`) or `aquery`
+/// (`ActionQuery.EXPRESSION_PARSE_FAILURE`). `full` is the reported
+/// `Error while parsing '<expr>': <detail>` line (without `ERROR: `); `query` carries only
+/// `<detail>`, which is found by stripping the exact prefix built from `expr`.
+pub(crate) fn set_query_parse_failure(cmd_kind: &str, expr: &str, full: &str) {
+    match cmd_kind {
+        "query" => {
+            let prefix = format!(
+                "Error while parsing '{}': ",
+                zel_query::parse::truncate(expr)
+            );
+            let inner = full.strip_prefix(&prefix).unwrap_or(full);
+            set_pending("query", "SYNTAX_ERROR", inner);
+        }
+        "cquery" => set_pending("configurable_query", "EXPRESSION_PARSE_FAILURE", full),
+        _ => set_pending("action_query", "EXPRESSION_PARSE_FAILURE", full),
+    }
+}
+
 fn first_error_line(stderr: &str) -> String {
     stderr
         .lines()

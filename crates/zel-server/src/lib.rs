@@ -585,6 +585,7 @@ impl BlazeRuntime {
             self.dirs.install_base.path_string(),
         )));
         self.command_seq.fetch_add(1, Ordering::SeqCst);
+        let _ = failure::take_pending();
         // Idle repo contents cache GC settings are (re)registered by commands that open a module
         // session; clearing them here keeps a stale cache path from outliving the command that
         // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).
@@ -1143,8 +1144,9 @@ impl BlazeRuntime {
         // shares the command-start tick (`TimestampGranularityMonitor.waitForTimestampGranularity`).
         self.skyframe.wait_for_timestamp_granularity(&mut stderr);
 
-        let failure_detail =
-            failure_detail.or_else(|| failure::default_for(exit_code, command, &stderr));
+        let failure_detail = failure_detail
+            .or(failure::take_pending())
+            .or_else(|| failure::default_for(exit_code, command, &stderr));
         RunResponse {
             cookie: response_cookie.to_string(),
             standard_output: stdout,
@@ -4635,7 +4637,7 @@ impl BlazeRuntime {
                         let abs = if p.is_absolute() {
                             p
                         } else {
-                            std::path::PathBuf::from(self.dirs.workspace_dir.path_string()).join(p)
+                            std::path::PathBuf::from(&client_cwd).join(p)
                         };
                         abs.join("_tmp")
                     }
@@ -4733,7 +4735,9 @@ impl BlazeRuntime {
                             run_base.insert(n, v.clone());
                         }
                     }
-                    _ => {}
+                    zel_util::action_env::EnvVar::Unset(n) => {
+                        run_base.remove(&n);
+                    }
                 }
             }
         }
@@ -6007,6 +6011,70 @@ genrule(
             String::from_utf8_lossy(&r.standard_output).into_owned(),
             String::from_utf8_lossy(&r.standard_error).into_owned(),
         )
+    }
+
+    #[test]
+    fn query_commands_attach_query_failure_details() {
+        let (_fs, rt) = test_runtime();
+        let detail = |args: &[&str]| {
+            let req = RunRequest {
+                cookie: "req".to_string(),
+                arg: args.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                client_description: "test".to_string(),
+                ..Default::default()
+            };
+            let r = rt.dispatch_command(&req, "resp");
+            (r.exit_code, r.failure_detail.and_then(|f| f.category))
+        };
+        for cmd in ["query", "cquery", "aquery"] {
+            let (code, cat) = detail(&[cmd]);
+            assert_eq!(code, 2, "{cmd}");
+            assert_eq!(
+                cat,
+                Category::named("query", "COMMAND_LINE_EXPRESSION_MISSING"),
+                "{cmd}"
+            );
+            let (_, cat) = detail(&[cmd, "--query_file=/nonexistent/q", "//a"]);
+            assert_eq!(
+                cat,
+                Category::named("query", "QUERY_FILE_WITH_COMMAND_LINE_EXPRESSION"),
+                "{cmd}"
+            );
+            let (_, cat) = detail(&[cmd, "--query_file=/nonexistent/q"]);
+            assert_eq!(
+                cat,
+                Category::named("query", "QUERY_FILE_READ_FAILURE"),
+                "{cmd}"
+            );
+        }
+        for (cmd, cat, code) in [
+            ("query", "query", "SYNTAX_ERROR"),
+            ("cquery", "configurable_query", "EXPRESSION_PARSE_FAILURE"),
+            ("aquery", "action_query", "EXPRESSION_PARSE_FAILURE"),
+        ] {
+            let (code_exit, c) = detail(&[cmd, "//a:g +"]);
+            assert_eq!(code_exit, 2, "{cmd}");
+            assert_eq!(c, Category::named(cat, code), "{cmd}");
+        }
+        // The detail message is the parser's, even if the expression contains `': `.
+        let req = RunRequest {
+            cookie: "req".to_string(),
+            arg: ["query", "'a': +"]
+                .iter()
+                .map(|a| a.as_bytes().to_vec())
+                .collect(),
+            client_description: "test".to_string(),
+            ..Default::default()
+        };
+        let msg = rt
+            .dispatch_command(&req, "resp")
+            .failure_detail
+            .unwrap()
+            .message;
+        assert!(msg.starts_with("unexpected token"), "{msg}");
+        // The detail of one command must not leak into the next.
+        let (_, cat) = detail(&["version"]);
+        assert_eq!(cat, None);
     }
 
     #[test]

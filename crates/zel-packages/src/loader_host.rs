@@ -2129,6 +2129,29 @@ impl PackageLoader {
             if let Some(allowed) = &attr.allowed_values {
                 check_allowed_values(allowed, &conv, k).map_err(|e| herr(ctx, e))?;
             }
+            if k == "shard_count" && rc.name.ends_with("_test") {
+                // Only a literal value is checked here; a `select()` is resolved per
+                // configuration, so its unselected branches must not fail loading.
+                if let AttrValue::Int(n) = &conv {
+                    let msg = if *n < 0 {
+                        Some("Must not be negative.")
+                    } else if *n > 50 {
+                        Some("Having more than 50 shards is indicative of poor test organization. Please reduce the number of shards.")
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = msg {
+                        return Err(herr(
+                            ctx,
+                            format!(
+                                "in shard_count attribute of {} rule {}: {msg}",
+                                rc.name,
+                                label.canonical_form()
+                            ),
+                        ));
+                    }
+                }
+            }
             if attr.non_empty && conv.is_empty() {
                 return Err(herr(
                     ctx,

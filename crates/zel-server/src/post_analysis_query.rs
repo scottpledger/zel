@@ -42,10 +42,9 @@ impl BlazeRuntime {
         // (`SkyframeExecutor.tracksStateForIncrementality`; `--batch --discard_analysis_cache`
         // also disables it implicitly, which is not modelled here.)
         if !crate::exec_phase::opt_bool(parsed, "track_incremental_state", true) {
-            writeln_bytes(
-                stderr,
-                "ERROR: Queries based on analysis results are not allowed if incrementality state is not being kept",
-            );
+            let msg = "Queries based on analysis results are not allowed if incrementality state is not being kept";
+            crate::failure::set_pending("query", "ANALYSIS_QUERY_PREREQ_UNMET", msg);
+            writeln_bytes(stderr, &format!("ERROR: {msg}"));
             return ExitCode::COMMAND_LINE_ERROR;
         }
         let resolver = self.pattern_resolver(parsed);
@@ -243,14 +242,13 @@ impl BlazeRuntime {
                 match zel_query::parse::parse(expr, &zel_query::parse::all_functions()) {
                     Ok(e) => e.collect_target_patterns(&mut pats),
                     Err(e) => {
-                        writeln_bytes(
-                            stderr,
-                            &format!(
-                                "ERROR: Error while parsing '{}': {}",
-                                zel_query::parse::truncate(expr),
-                                e.0
-                            ),
+                        let msg = format!(
+                            "Error while parsing '{}': {}",
+                            zel_query::parse::truncate(expr),
+                            e.0
                         );
+                        crate::failure::set_query_parse_failure(cmd_kind, expr, &msg);
+                        writeln_bytes(stderr, &format!("ERROR: {msg}"));
                         return ExitCode::COMMAND_LINE_ERROR;
                     }
                 }
@@ -265,14 +263,17 @@ impl BlazeRuntime {
                 qopts.universe_scope.clone()
             };
             if !top.is_empty() {
-                writeln_bytes(
-                    stderr,
-                    &format!(
-                        "ERROR: Error while parsing '{}': Specifying build target(s) [{}] with --skyframe_state is currently not supported.",
-                        zel_query::parse::truncate(expr),
-                        top.join(", ")
-                    ),
+                let msg = format!(
+                    "Error while parsing '{}': Specifying build target(s) [{}] with --skyframe_state is currently not supported.",
+                    zel_query::parse::truncate(expr),
+                    top.join(", ")
                 );
+                crate::failure::set_pending(
+                    "action_query",
+                    "SKYFRAME_STATE_WITH_COMMAND_LINE_EXPRESSION",
+                    msg.clone(),
+                );
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
                 return ExitCode::COMMAND_LINE_ERROR;
             }
             if !matches!(
@@ -330,6 +331,9 @@ impl BlazeRuntime {
             None => None,
         };
         let outcome = run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts);
+        if outcome.exit_code != 0 {
+            crate::query_cmd::classify_query_failure(cmd_kind, expr, &outcome.stderr);
+        }
         if let Some((file_path, f)) = opened_file.as_mut() {
             for l in &outcome.stderr {
                 writeln_bytes(stderr, l);
