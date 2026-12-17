@@ -173,6 +173,17 @@ fn match_starlark_flag_entry(
     let ct = n.resolver.configured_target(raw_label, n.cfg)?;
     n.resolver.check_dependency(n.rule, attr_name, &ct)?;
     let resolved_label = ct.actual_target_label().clone();
+    if matches!(
+        ct.actual_rule_class_name(),
+        "source file" | "generated file"
+    ) {
+        errors.push(format!(
+            "{} is not a build setting (source files cannot be used in {attr_name})",
+            raw_label.canonical_form()
+        ));
+        *matches = false;
+        return Ok(());
+    }
     if !seen_flags.insert(resolved_label.canonical_form()) {
         errors.push(format!(
             "flag_values cannot reference the same build setting '{}' more than once",
@@ -445,6 +456,16 @@ pub(crate) fn config_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 matches = false;
                 continue;
             }
+            if def.is_some_and(|d| {
+                d.metadata_tags
+                    .contains(&zel_options::OptionMetadataTag::NonConfigurable)
+            }) {
+                errors.push(format!(
+                    "{key} is a non-configurable option and cannot be used in config_setting values"
+                ));
+                matches = false;
+                continue;
+            }
             if let Some(d) = def {
                 let converted = match zel_options::converters::convert_option(&v, d) {
                     Ok(cv) => cv,
@@ -675,11 +696,67 @@ const KNOWN_OPTIONS: &[&str] = &[
 
 // ------------------------------------------------------------------------ platform rules
 
+/// The explicitly declared value label for `setting` in a constraint collection (own entries first,
+/// then the parent chain).
+fn explicit_constraint_value(
+    cc: &zel_analysis::ConstraintCollectionData,
+    setting: &str,
+) -> Option<Label> {
+    for (s_info, cv_info) in &cc.entries {
+        let (
+            Value::ProviderInstance { fields: sf, .. },
+            Value::ProviderInstance { fields: vf, .. },
+        ) = (s_info, cv_info)
+        else {
+            continue;
+        };
+        if let (Some(Value::Label(sl)), Some(Value::Label(vl))) = (sf.get("label"), vf.get("label"))
+        {
+            if sl.canonical_form() == setting {
+                return Some(vl.clone());
+            }
+        }
+    }
+    cc.parent
+        .as_ref()
+        .and_then(|p| explicit_constraint_value(p, setting))
+}
+
 pub(crate) fn constraint_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
-    let default = match n.value("default_constraint_value")? {
-        Some(AttrValue::Label(Some(l))) => lbl(&l),
-        _ => Value::None,
+    let default_label = match n.value("default_constraint_value")? {
+        Some(AttrValue::Label(Some(l))) => Some(l),
+        _ => None,
     };
+    if let Some(dl) = &default_label {
+        // `ConstraintSetting.java`: the default value must live in the same package as the
+        // setting and must exist there.
+        if dl.package_identifier() != n.rule.label.package_identifier() {
+            return Err(n.attr_err(
+                "default_constraint_value",
+                &format!(
+                    "'{}' must be in the same package as the constraint_setting '{}'",
+                    dl.canonical_form(),
+                    n.rule.label.canonical_form()
+                ),
+            ));
+        }
+        if let Some(loader) = n.resolver.package_loader() {
+            if let Ok(pkg) = loader.load_package(dl.package_identifier()) {
+                // Input-file targets are created for every label referenced by the package, so
+                // existence means a declared rule.
+                let is_rule = matches!(
+                    pkg.get_target(dl.name(), loader.config().lookup.fs.as_ref()),
+                    Ok(zel_packages::Target::Rule(_))
+                );
+                if !is_rule {
+                    return Err(n.attr_err(
+                        "default_constraint_value",
+                        &format!("no such target '{}'", dl.canonical_form()),
+                    ));
+                }
+            }
+        }
+    }
     let refines = match n.value("refines_constraint_value")? {
         Some(AttrValue::Label(Some(l))) => {
             let core_cfg =
@@ -689,23 +766,52 @@ pub(crate) fn constraint_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 .resolver
                 .check_dependency(n.rule, "refines_constraint_value", &cv_ct);
             let mut chain = Vec::new();
-            if let Some(Value::ProviderInstance { fields, .. }) =
+            let Some(Value::ProviderInstance { fields, .. }) =
                 cv_ct.providers.get("ConstraintValueInfo")
-            {
-                if let Some(Value::Label(rl)) = fields.get("label") {
-                    chain.push(lbl(rl));
-                } else {
-                    chain.push(lbl(&l));
-                }
-                if let Some(Value::List(r)) = fields.get("refines") {
-                    chain.extend(r.lock().unwrap().elements.iter().cloned());
-                }
+            else {
+                return Err(n.attr_err(
+                    "refines_constraint_value",
+                    &format!(
+                        "'{}' does not have mandatory providers: 'ConstraintValueInfo'",
+                        l.canonical_form()
+                    ),
+                ));
+            };
+            if let Some(Value::Label(rl)) = fields.get("label") {
+                chain.push(lbl(rl));
             } else {
                 chain.push(lbl(&l));
+            }
+            if let Some(Value::List(r)) = fields.get("refines") {
+                chain.extend(r.lock().unwrap().elements.iter().cloned());
             }
             mk_list(chain)
         }
         _ => mk_list(vec![]),
+    };
+    // The default is a `ConstraintValueInfo` whose `constraint` is this setting (without its default,
+    // which would be self-referential).
+    let default = match default_label {
+        Some(dl) => {
+            let stub = provider_instance(
+                "ConstraintSettingInfo",
+                vec![
+                    ("label", lbl(&n.rule.label)),
+                    ("default_constraint_value", Value::None),
+                    ("has_default_constraint_value", Value::Bool(false)),
+                    ("refines_constraint_values", refines.clone()),
+                ],
+            );
+            provider_instance(
+                "ConstraintValueInfo",
+                vec![
+                    ("constraint", stub),
+                    ("label", lbl(&dl)),
+                    ("refines", refines.clone()),
+                ],
+            )
+        }
+        None => Value::None,
     };
     let has_default = !matches!(default, Value::None);
     let mut ct = base(n);
@@ -851,6 +957,76 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
         }
         seen_settings.insert(setting.canonical_form(), cv);
         own_entries.push((setting_info.clone(), cv_info.clone()));
+    }
+    // `Platform.java`: a constraint value that refines others requires the platform (own values, or
+    // the parent's) to carry exactly the refined values.
+    for (_, cv_info) in &own_entries {
+        let Value::ProviderInstance { fields, .. } = cv_info else {
+            continue;
+        };
+        let Some(Value::Label(cv_label)) = fields.get("label") else {
+            continue;
+        };
+        let Some(Value::List(refs)) = fields.get("refines") else {
+            continue;
+        };
+        let refined: Vec<Label> = refs
+            .lock()
+            .unwrap()
+            .elements
+            .iter()
+            .filter_map(|v| match v {
+                Value::Label(l) => Some(l.clone()),
+                _ => None,
+            })
+            .collect();
+        for rl in refined {
+            let r_ct = n.resolver.configured_target(&rl, &core_cfg)?;
+            let Some(Value::ProviderInstance { fields: rf, .. }) =
+                r_ct.providers.get("ConstraintValueInfo")
+            else {
+                continue;
+            };
+            let real_rl = match rf.get("label") {
+                Some(Value::Label(l)) => l.clone(),
+                _ => rl.clone(),
+            };
+            let Some(Value::ProviderInstance { fields: rsf, .. }) = rf.get("constraint") else {
+                continue;
+            };
+            let Some(Value::Label(r_setting)) = rsf.get("label") else {
+                continue;
+            };
+            let key = r_setting.canonical_form();
+            let have = seen_settings.get(&key).cloned().or_else(|| {
+                parent_constraints_val
+                    .as_ref()
+                    .and_then(zel_analysis::constraint_collection_of)
+                    .and_then(|cc| explicit_constraint_value(&cc, &key))
+            });
+            match have {
+                Some(h) if h == real_rl => {}
+                Some(h) => {
+                    return Err(format!(
+                        "{}: Constraint value {} refines {}, but the platform has conflicting value {} for constraint_setting {}",
+                        n.rule.label,
+                        cv_label.canonical_form(),
+                        real_rl.canonical_form(),
+                        h.canonical_form(),
+                        key
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "{}: Constraint value {} refines {}, but the platform does not specify {}",
+                        n.rule.label,
+                        cv_label.canonical_form(),
+                        real_rl.canonical_form(),
+                        real_rl.canonical_form()
+                    ));
+                }
+            }
+        }
     }
     if let Some(AttrValue::StrList(own_flags)) = n.value("flags")? {
         flags.extend(own_flags);

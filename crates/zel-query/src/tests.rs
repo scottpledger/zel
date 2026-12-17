@@ -1669,6 +1669,30 @@ fn run_genquery_formats_expression_with_opts() {
 }
 
 #[test]
+fn genquery_option_and_pattern_parity() {
+    let ws = tree();
+    let loader = ws.resolver().loader().clone();
+    let scope = ["//lib:l".to_string()];
+    let ok = |expr: &str, opts: &[&str]| {
+        let opts: Vec<String> = opts.iter().map(|s| s.to_string()).collect();
+        crate::run_genquery(&loader, expr, &scope, true, &opts)
+    };
+    // `--nokeep_going` and an empty `--universe_scope=` are accepted; `--keep_going` is not.
+    assert!(ok("//lib:l", &["--nokeep_going"]).is_ok());
+    assert!(ok("//lib:l", &["--keep_going=false"]).is_ok());
+    assert!(ok("//lib:l", &["--universe_scope="]).is_ok());
+    assert!(ok("//lib:l", &["--keep_going=true"]).is_err());
+    assert!(ok("//lib:l", &["--universe_scope=//lib:l"]).is_err());
+    // Recursive and filename patterns are rejected.
+    let e = ok("//lib/...", &[]).unwrap_err();
+    assert!(e.contains("recursive target patterns"), "{e}");
+    let e = ok("lib/BUILD", &[]).unwrap_err();
+    assert!(e.contains("not allowed"), "{e}");
+    // An empty scope is a valid attribute value.
+    assert!(crate::run_genquery(&loader, "//lib:l", &[], false, &[]).is_ok());
+}
+
+#[test]
 fn genquery_validates_conditional_edges_limit() {
     let ws = tree();
     let loader = ws.resolver().loader().clone();

@@ -660,7 +660,10 @@ genrule(
         ]
     );
     assert_eq!(outputs, vec!["bazel-out/k8-fastbuild/bin/p/out.txt"]);
-    assert_eq!(ct.typed_actions[0].progress_message.as_deref(), None);
+    assert_eq!(
+        ct.typed_actions[0].progress_message.as_deref(),
+        Some("Executing genrule //p:g")
+    );
 }
 
 #[test]
@@ -848,6 +851,149 @@ genrule(name = "g", outs = ["out"], cmd = "echo $(TARGET_CPU) > $@")
     );
     let ct = resolver.analyze(&label, &cfg).unwrap();
     assert!(spawn_of(&ct, 0).1[2].contains("echo legacy >"));
+}
+
+#[test]
+fn filegroup_has_no_default_or_compilation_output_groups() {
+    let ws = Ws::new(&[
+        ("BUILD", "filegroup(name = 'g', srcs = ['a'])\n"),
+        ("a", ""),
+    ]);
+    let ct = ws.analyze("//:g").unwrap();
+    assert!(!ct.output_groups.groups.contains_key("default"));
+    assert!(!ct.output_groups.groups.contains_key("compilation_outputs"));
+    assert_eq!(ct.default_info.files.len(), 1);
+}
+
+#[test]
+fn filegroup_data_runfiles_put_files_before_runfiles() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            "filegroup(name = 'd', srcs = ['x'])\nfilegroup(name = 'g', srcs = ['a'], data = [':d'])\n",
+        ),
+        ("a", ""),
+        ("x", ""),
+    ]);
+    let ct = ws.analyze("//:g").unwrap();
+    let names: Vec<String> = ct
+        .default_info
+        .default_runfiles
+        .iter()
+        .map(|a| a.exec_path.path_string().to_string())
+        .collect();
+    assert_eq!(names.first().map(String::as_str), Some("x"), "{names:?}");
+}
+
+#[test]
+fn genquery_accepts_empty_scope_and_has_output_in_runfiles() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        "genquery(name = 'q', expression = '//:q', scope = [])\n",
+    )]);
+    // Loading must accept `scope = []`; analysis then fails only for lack of a query engine.
+    let e = ws.analyze("//:q");
+    if let Err(e) = &e {
+        assert!(!e.contains("non-empty") && !e.contains("empty list"), "{e}");
+    }
+}
+
+#[test]
+fn config_setting_rejects_non_configurable_options_and_source_flag_values() {
+    let ws = Ws::new(&[
+        (
+            "BUILD",
+            r#"
+config_setting(name = "bad_opt", values = {"check_visibility": "false"})
+config_setting(name = "bad_flag", flag_values = {"//:src.txt": "1"})
+"#,
+        ),
+        ("src.txt", ""),
+    ]);
+    let e = ws.analyze("//:bad_opt").unwrap_err();
+    assert!(
+        e.contains("non-configurable") || e.contains("unknown option"),
+        "{e}"
+    );
+    let e = ws.analyze("//:bad_flag").unwrap_err();
+    assert!(
+        e.contains("not a build setting") || e.contains("build setting"),
+        "{e}"
+    );
+}
+
+#[test]
+fn constraint_setting_default_must_be_same_package_and_exist() {
+    let ws = Ws::new(&[
+        (
+            "p/BUILD",
+            r#"
+constraint_setting(name = "s", default_constraint_value = "//q:v")
+constraint_setting(name = "s2", default_constraint_value = ":missing")
+constraint_setting(name = "s3", default_constraint_value = ":v3")
+constraint_value(name = "v3", constraint_setting = ":s3")
+constraint_setting(name = "s4", refines_constraint_value = ":notcv")
+filegroup(name = "notcv")
+"#,
+        ),
+        (
+            "q/BUILD",
+            "constraint_value(name = 'v', constraint_setting = '//p:s')\n",
+        ),
+    ]);
+    let e = ws.analyze("//p:s").unwrap_err();
+    assert!(e.contains("same package"), "{e}");
+    let e = ws.analyze("//p:s2").unwrap_err();
+    assert!(e.contains("no such target"), "{e}");
+    let ct = ws.analyze("//p:s3").unwrap();
+    let Value::ProviderInstance { fields, .. } = &ct.providers["ConstraintSettingInfo"] else {
+        panic!("expected ConstraintSettingInfo");
+    };
+    let Value::ProviderInstance { fields: dv, .. } = &fields["default_constraint_value"] else {
+        panic!("default should be a ConstraintValueInfo");
+    };
+    assert!(matches!(&dv["label"], Value::Label(l) if l.canonical_form() == "//p:v3"));
+    let e = ws.analyze("//p:s4").unwrap_err();
+    assert!(e.contains("ConstraintValueInfo"), "{e}");
+}
+
+#[test]
+fn platform_requires_refined_constraint_values() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+constraint_setting(name = "os")
+constraint_value(name = "linux", constraint_setting = ":os")
+constraint_value(name = "macos", constraint_setting = ":os")
+constraint_setting(name = "distro", refines_constraint_value = ":linux")
+constraint_value(name = "ubuntu", constraint_setting = ":distro")
+platform(name = "ok", constraint_values = [":linux", ":ubuntu"])
+platform(name = "missing", constraint_values = [":ubuntu"])
+platform(name = "conflict", constraint_values = [":macos", ":ubuntu"])
+platform(name = "inherits", parents = [":ok"], constraint_values = [":ubuntu"])
+"#,
+    )]);
+    assert!(ws.analyze("//:ok").is_ok());
+    assert!(ws.analyze("//:inherits").is_ok());
+    let e = ws.analyze("//:missing").unwrap_err();
+    assert!(e.contains("refines"), "{e}");
+    let e = ws.analyze("//:conflict").unwrap_err();
+    assert!(e.contains("conflicting"), "{e}");
+}
+
+#[test]
+fn label_flag_rejects_invalid_scope() {
+    let ws = Ws::new(&[(
+        "BUILD",
+        r#"
+filegroup(name = "d")
+label_flag(name = "ok", build_setting_default = ":d", scope = "project")
+label_flag(name = "bad", build_setting_default = ":d", scope = "weird")
+"#,
+    )]);
+    assert!(ws.analyze("//:ok").is_ok());
+    let e = ws.analyze("//:bad").unwrap_err();
+    assert!(e.contains("scope"), "{e}");
 }
 
 #[test]

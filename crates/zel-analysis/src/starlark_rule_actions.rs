@@ -318,7 +318,12 @@ fn collect_attr_runfiles(st: &Arc<CtxState>, data: bool) -> Runfiles {
                         ..Default::default()
                     });
                 }
-                out = out.merge(&target_runfiles(t, is_data_attr || data));
+                out = out.merge(&target_runfiles_with(
+                    t,
+                    is_data_attr || data,
+                    // The flag governs the `data` attribute only.
+                    !is_data_attr || always_files_in_data,
+                ));
             }
         }
     }
@@ -328,6 +333,13 @@ fn collect_attr_runfiles(st: &Arc<CtxState>, data: bool) -> Runfiles {
 /// Runfiles contributed by a dependency (`Runfiles.Builder.addTarget`): its `data_runfiles` /
 /// `default_runfiles`, or, for targets without runfiles (plain files), the files themselves.
 pub fn target_runfiles(t: &ConfiguredTarget, data: bool) -> Runfiles {
+    target_runfiles_with(t, data, true)
+}
+
+/// Like [`target_runfiles`], but `include_files` mirrors
+/// `--incompatible_always_include_files_in_data`: when false, a data dependency's own files are not
+/// added to the runfiles it contributes (file targets always contribute themselves).
+pub fn target_runfiles_with(t: &ConfiguredTarget, data: bool, include_files: bool) -> Runfiles {
     // `Runfiles.Builder.addTargetIncludingFileTargets`: file targets (source/generated files)
     // have no `RunfilesProvider` in Bazel and only contribute their `files` to *data* runfiles.
     if matches!(t.actual_rule_class_name(), "source file" | "generated file") {
@@ -347,7 +359,7 @@ pub fn target_runfiles(t: &ConfiguredTarget, data: bool) -> Runfiles {
     } else {
         Runfiles { artifacts: t.default_info.files.clone(), ..Default::default() }
     };
-    if data {
+    if data && include_files {
         // `--incompatible_always_include_files_in_data` (default true in Bazel 9):
         // targets in `data` also contribute their `DefaultInfo.files`.
         rf = rf.merge(&Runfiles { artifacts: t.default_info.files.clone(), ..Default::default() });
@@ -496,7 +508,11 @@ fn ctx_method(
                                         ..Default::default()
                                     });
                                 }
-                                collected.push(target_runfiles(t, is_data_attr || data));
+                                collected.push(target_runfiles_with(
+                                    t,
+                                    is_data_attr || data,
+                                    !is_data_attr || always_files_in_data,
+                                ));
                             }
                         }
                     }
