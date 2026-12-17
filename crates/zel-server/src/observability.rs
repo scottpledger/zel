@@ -1102,6 +1102,7 @@ impl BuildObserver {
     }
 
     /// Posts the pattern expansion, configuration and `TargetConfigured` events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analysis_done(
         &self,
         patterns: &[String],
