@@ -2071,9 +2071,10 @@ impl BuildObserver {
             // profile and execution log.
             let mut entries = self.build_tool_log_entries(
                 &text,
-                profile_file.as_deref(),
+                profile_file.as_ref(),
                 base_dir_for_logs.as_deref(),
                 critical_path_ns,
+                analysis_ran,
             );
             for (name, path) in self.tool_logs.lock().unwrap().iter() {
                 entries.push(bep::BepLogFile::LocalPath {
@@ -2238,9 +2239,10 @@ impl BuildObserver {
     fn build_tool_log_entries(
         &self,
         stderr_text: &str,
-        profile_file: Option<&str>,
+        profile_file: Option<&(String, String)>,
         working_dir: Option<&str>,
         critical_path_ns: i64,
+        analysis_ran: bool,
     ) -> Vec<bep::BepLogFile> {
         let mut logs = vec![bep::BepLogFile::Contents {
             name: "elapsed time".to_string(),
@@ -2268,26 +2270,34 @@ impl BuildObserver {
             name: "process stats".to_string(),
             contents: process_stats.as_bytes().to_vec(),
         });
-        if let Some(p) = profile_file {
+        if let Some((name, path)) = profile_file {
             logs.push(bep::BepLogFile::LocalPath {
-                name: "command.profile.gz".to_string(),
-                path: p.to_string(),
+                name: name.clone(),
+                path: path.clone(),
             });
         }
-        if let Some(raw) = &self.exec_log_compact_file {
-            logs.push(bep::BepLogFile::LocalPath {
-                name: "execution_log.binpb.zst".to_string(),
-                path: resolve_bep_file_path(raw, working_dir),
-            });
+        // Only a log that was opened, not discarded (analysis never completed) and exists on disk.
+        if let (Some(raw), true, true) = (
+            &self.exec_log_compact_file,
+            analysis_ran,
+            self.actions.exec_log.is_some(),
+        ) {
+            let path = resolve_bep_file_path(raw, working_dir);
+            if std::path::Path::new(&path).exists() {
+                logs.push(bep::BepLogFile::LocalPath {
+                    name: "execution_log.binpb.zst".to_string(),
+                    path,
+                });
+            }
         }
         logs
     }
 
     /// Stops the profiler and writes the profile (`BuildSummaryStatsModule.buildComplete` does this
     /// before the BEP is closed). Returns the local file that holds the profile, if any.
-    fn write_profile(&self, fs: &dyn FileSystem) -> Option<String> {
+    fn write_profile(&self, fs: &dyn FileSystem) -> Option<(String, String)> {
         let mut published = None;
-        if let Some((path, _)) = &self.profile_path {
+        if let Some((path, gz)) = &self.profile_path {
             if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
                 executor.set_profiler(None);
             }
@@ -2305,7 +2315,7 @@ impl BuildObserver {
                         format!("Error while writing profile file: {e}"),
                     ));
                 } else {
-                    published = Some(per_inv.clone());
+                    published = Some(("command.profile.gz".to_string(), per_inv.clone()));
                     let link_path = std::path::Path::new(&default_cmd_profile);
                     let _ = std::fs::remove_file(link_path);
                     #[cfg(unix)]
@@ -2320,14 +2330,23 @@ impl BuildObserver {
                     }
                 }
             } else {
-                let p = PathFragment::create(path);
+                // `Profiler` destinations are relative to the workspace (`WORKSPACE_OR_HOME`).
+                let ws = self.workspace_dir.lock().unwrap().clone();
+                let resolved = resolve_bep_file_path(path, Some(ws.as_str()));
+                let p = PathFragment::create(&resolved);
                 if let Err(e) = self.profiler.write_to(fs, &p) {
                     self.reporter.handle(Event::error(
                         None,
                         format!("Error while writing profile file: {e}"),
                     ));
                 } else {
-                    published = Some(path.clone());
+                    // `BlazeRuntime.initProfiler`: the name follows the compression.
+                    let name = if *gz {
+                        "command.profile.gz"
+                    } else {
+                        "command.profile.json"
+                    };
+                    published = Some((name.to_string(), resolved));
                 }
             }
         }
