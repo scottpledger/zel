@@ -351,6 +351,15 @@ impl CompactPersistentActionCache {
         self.entries.lock().unwrap().remove(output_exec_path);
     }
 
+    /// Removes the entries keyed by each of `output_exec_paths` (`ActionCacheChecker` eviction
+    /// across every output key of an action, not only the primary one).
+    pub fn remove_all<'a>(&self, output_exec_paths: impl IntoIterator<Item = &'a str>) {
+        let mut entries = self.entries.lock().unwrap();
+        for p in output_exec_paths {
+            entries.remove(p);
+        }
+    }
+
     pub fn clear(&self) {
         self.entries.lock().unwrap().clear();
     }

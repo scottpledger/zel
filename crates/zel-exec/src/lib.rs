@@ -1292,6 +1292,54 @@ pub(crate) fn cached_file_digest_bytes(
 }
 
 /// Recursively deletes a file, symlink, or directory tree via `FileSystem`.
+/// `ActionOutputDirectoryHelper.createOutputDirectories`: creates `dir` (below `execroot`) and
+/// its ancestors for an action output. Each existing ancestor that is not a directory (a regular
+/// file or symlink left from a previous build that is now an output parent) is removed and
+/// replaced, and pre-existing directories lacking owner `rwx` are chmodded to `| 0700`.
+fn create_output_directories(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    dir: &PathFragment,
+) -> io::Result<()> {
+    let mut chain: Vec<PathFragment> = Vec::new();
+    let mut cur = Some(dir.clone());
+    while let Some(p) = cur {
+        if p == *execroot || !p.starts_with(execroot) {
+            break;
+        }
+        cur = p.parent_directory();
+        chain.push(p);
+    }
+    chain.reverse();
+    for p in &chain {
+        match fs.stat(p, false) {
+            Ok(st) if st.is_directory => {
+                let mode = (st.permissions as u32) & 0o7777;
+                if mode & 0o700 != 0o700 {
+                    let _ = fs.chmod(p, mode | 0o700);
+                }
+            }
+            Ok(_) => {
+                fs.delete(p)?;
+                fs.create_directory(p)?;
+            }
+            Err(_) => {
+                fs.create_directory(p)?;
+            }
+        }
+    }
+    if chain.is_empty() {
+        fs.create_directory_and_parents(dir)?;
+    }
+    Ok(())
+}
+
+/// Deletes whatever occupies a non-spawn action's output (stale directory, read-only file or
+/// symlink) so that it can be rewritten (`ActionOutputDirectoryHelper` / `deleteOutputs`).
+fn clean_stale_output(fs: &dyn FileSystem, out_path: &PathFragment) {
+    delete_path_recursive(fs, out_path);
+}
+
 fn delete_path_recursive(fs: &dyn FileSystem, path: &PathFragment) {
     if let Ok(st) = fs.stat(path, false) {
         if st.is_directory {
@@ -1928,53 +1976,83 @@ fn hybrid_path_digest(
 }
 
 /// Parses a Makefile-style dependency file (`.d`, as written by `gcc -MD`) into the prerequisite
-/// paths (`CppCompileAction.discoverInputsFromDotdFiles`): the target before the first
-/// unescaped `:` is dropped, `\\`-newline continuations and `\\ ` escapes are handled.
-pub fn parse_depfile(text: &str) -> Vec<String> {
-    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+/// paths (`DepfileParser`): targets end at the first `:` followed by whitespace or end of input,
+/// a backslash-newline continuation is removed (joining the surrounding text), `\\ ` escapes a
+/// space, `$$` is `$`, and only spaces and newlines separate tokens (a tab is part of a token).
+/// Malformed input (no trailing newline, or a rule without a target separator) is rejected.
+pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
+    if !text.is_empty() && !text.ends_with('\n') {
+        return Err("depfile does not end with a newline".to_string());
+    }
+    let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
-    for rule in joined.lines() {
-        let rule = rule.trim();
-        if rule.is_empty() {
-            continue;
-        }
-        // Find the first ':' that is not part of a Windows drive letter.
-        let bytes = rule.as_bytes();
-        let mut colon = None;
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b':'
-                && !(i == 1
-                    && bytes[0].is_ascii_alphabetic()
-                    && bytes.get(2).is_some_and(|c| *c == b'/' || *c == b'\\'))
-            {
-                colon = Some(i);
-                break;
-            }
-        }
-        let Some(c) = colon else { continue };
-        let mut cur = String::new();
-        let mut chars = rule[c + 1..].chars().peekable();
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\\' if chars.peek() == Some(&' ') => {
-                    cur.push(' ');
-                    chars.next();
-                }
-                ' ' | '\t' => {
-                    if !cur.is_empty() {
-                        out.push(std::mem::take(&mut cur));
-                    }
-                }
-                c => cur.push(c),
-            }
-        }
+    let mut cur = String::new();
+    let mut in_deps = false;
+    let mut saw_rule_text = false;
+    let mut i = 0;
+    let flush = |cur: &mut String, in_deps: bool, out: &mut Vec<String>| {
         if !cur.is_empty() {
-            out.push(cur);
+            if in_deps {
+                out.push(std::mem::take(cur));
+            } else {
+                cur.clear();
+            }
         }
+    };
+    while i < chars.len() {
+        let ch = chars[i];
+        match ch {
+            '\\' => match chars.get(i + 1) {
+                Some('\n') => {
+                    i += 1;
+                }
+                Some('\r') if chars.get(i + 2) == Some(&'\n') => {
+                    i += 2;
+                }
+                Some(' ') => {
+                    cur.push(' ');
+                    saw_rule_text = true;
+                    i += 1;
+                }
+                _ => {
+                    cur.push('\\');
+                    saw_rule_text = true;
+                }
+            },
+            '$' if chars.get(i + 1) == Some(&'$') => {
+                cur.push('$');
+                saw_rule_text = true;
+                i += 1;
+            }
+            ':' if !in_deps
+                && chars
+                    .get(i + 1)
+                    .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) =>
+            {
+                cur.clear();
+                in_deps = true;
+            }
+            ' ' => flush(&mut cur, in_deps, &mut out),
+            '\n' | '\r' => {
+                flush(&mut cur, in_deps, &mut out);
+                if ch == '\n' || chars.get(i + 1) != Some(&'\n') {
+                    if saw_rule_text && !in_deps {
+                        return Err("depfile rule is missing a ':' separator".to_string());
+                    }
+                    in_deps = false;
+                    saw_rule_text = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                saw_rule_text = true;
+            }
+        }
+        i += 1;
     }
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
-    out
+    Ok(out)
 }
 
 fn cpp_compile_roots(spawn: &zel_sandbox::Spawn) -> Vec<PathFragment> {
@@ -2455,9 +2533,7 @@ fn execute_action_with_rewind(
             for output in &outputs {
                 delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
             }
-            if let Some(primary) = outputs.first() {
-                action_cache.remove(primary.exec_path.path_string());
-            }
+            action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
             let detail = if opts.rewind_lost_inputs {
                 "attempting action rewinding"
             } else {
@@ -2495,9 +2571,7 @@ fn execute_action_with_rewind(
                 for output in &outputs {
                     delete_path_recursive(fs, &execroot.get_relative(&output.exec_path));
                 }
-                if let Some(primary) = outputs.first() {
-                    action_cache.remove(primary.exec_path.path_string());
-                }
+                action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
                 return Ok(ActionExecutionOutcome {
                     cache_hit: false,
                     exit_code: 1,
@@ -2862,6 +2936,10 @@ fn execute_action_with_rewind(
         });
     }
 
+    // `ActionCacheChecker.getTokenIfNeedToExecute`: on a miss, evict the stale entry (under every
+    // output key) before execution starts, so an interrupted run cannot leave it behind.
+    action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
+
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
@@ -2876,9 +2954,7 @@ fn execute_action_with_rewind(
         for o in &outputs {
             delete_path_recursive(fs, &execroot.get_relative(&o.exec_path));
         }
-        if let Some(p) = outputs.first() {
-            action_cache.remove(p.exec_path.path_string());
-        }
+        action_cache.remove_all(outputs.iter().map(|o| o.exec_path.path_string()));
         ActionExecutionOutcome {
             cache_hit: false,
             exit_code: code,
@@ -3004,7 +3080,7 @@ fn execute_action_with_rewind(
         } => {
             let out_path = execroot.get_relative(&output.exec_path);
             if let Some(parent) = out_path.parent_directory() {
-                if let Err(e) = fs.create_directory_and_parents(&parent) {
+                if let Err(e) = create_output_directories(fs, execroot, &parent) {
                     return Ok(fail_ext(
                         vec![format!(
                             "ERROR: {loc}: Writing file {} failed: {e}",
@@ -3016,6 +3092,13 @@ fn execute_action_with_rewind(
                         None,
                         true,
                     ));
+                }
+            }
+            // A read-only regular file left from a previous build is replaced (symlinks are
+            // written through and a directory collision stays a catastrophic write failure).
+            if let Ok(st) = fs.stat(&out_path, false) {
+                if st.is_file && (st.permissions & 0o200) == 0 {
+                    clean_stale_output(fs, &out_path);
                 }
             }
             let final_bytes: Vec<u8> =
@@ -3118,7 +3201,7 @@ fn execute_action_with_rewind(
         } => {
             let out_path = execroot.get_relative(&output.exec_path);
             if let Some(parent) = out_path.parent_directory() {
-                fs.create_directory_and_parents(&parent)?;
+                create_output_directories(fs, execroot, &parent)?;
             }
             let unresolved: std::collections::BTreeSet<String> = inputs
                 .iter()
@@ -3184,9 +3267,9 @@ fn execute_action_with_rewind(
         } => {
             let out_path = execroot.get_relative(&output.exec_path);
             if let Some(parent) = out_path.parent_directory() {
-                fs.create_directory_and_parents(&parent)?;
+                create_output_directories(fs, execroot, &parent)?;
             }
-            let _ = fs.delete(&out_path);
+            clean_stale_output(fs, &out_path);
             let target = if output.is_unresolved_symlink || input_path.is_absolute() {
                 input_path.clone()
             } else {
@@ -3325,9 +3408,9 @@ fn execute_action_with_rewind(
             }
             let out_path = execroot.get_relative(&output.exec_path);
             if let Some(parent) = out_path.parent_directory() {
-                fs.create_directory_and_parents(&parent)?;
+                create_output_directories(fs, execroot, &parent)?;
             }
-            let _ = fs.delete(&out_path);
+            clean_stale_output(fs, &out_path);
             fs.write_file(&out_path, expanded.as_bytes())?;
             #[cfg(unix)]
             if *is_executable {
@@ -3427,9 +3510,9 @@ fn execute_action_with_rewind(
             }
             let out_path = execroot.get_relative(&output.exec_path);
             if let Some(parent) = out_path.parent_directory() {
-                fs.create_directory_and_parents(&parent)?;
+                create_output_directories(fs, execroot, &parent)?;
             }
-            let _ = fs.delete(&out_path);
+            clean_stale_output(fs, &out_path);
             fs.write_file(&out_path, expanded.as_bytes())?;
         }
         ActionAnalysisMetadata::SpawnAction {
@@ -3468,16 +3551,16 @@ fn execute_action_with_rewind(
             // output tree artifacts) exist before the action executes.
             for o in spawn_outputs {
                 let out_abs = execroot.get_relative(&o.exec_path);
-                let _ = fs.delete(&out_abs);
+                clean_stale_output(fs, &out_abs);
                 if o.is_tree_artifact {
-                    fs.create_directory_and_parents(&out_abs).map_err(|e| {
+                    create_output_directories(fs, execroot, &out_abs).map_err(|e| {
                         io::Error::new(
                             e.kind(),
                             format!("creating output directory {}: {e}", out_abs.path_string()),
                         )
                     })?;
                 } else if let Some(parent) = out_abs.parent_directory() {
-                    fs.create_directory_and_parents(&parent).map_err(|e| {
+                    create_output_directories(fs, execroot, &parent).map_err(|e| {
                         io::Error::new(
                             e.kind(),
                             format!("creating output directory {}: {e}", parent.path_string()),
@@ -4635,7 +4718,7 @@ fn execute_action_with_rewind(
             for o in &outputs {
                 if o.exec_path.path_string().ends_with(".d") {
                     if let Ok(b) = fs.read_file(&execroot.get_relative(&o.exec_path)) {
-                        for dep in parse_depfile(&decode_latin1(&b)) {
+                        for dep in parse_depfile(&decode_latin1(&b)).unwrap_or_default() {
                             if let Some(rel) =
                                 normalize_discovered_header(&dep, execroot.path_string())
                             {
@@ -4703,6 +4786,9 @@ fn execute_action_with_rewind(
             all.dedup();
             action_cache.compute_md_digest(&all)
         };
+        // Drop stale entries keyed by secondary outputs (e.g. left by a previous action shape
+        // that had a different primary output); the entry lives under the primary output only.
+        action_cache.remove_all(outputs.iter().skip(1).map(|o| o.exec_path.path_string()));
         action_cache.put_entry(
             primary.exec_path.path_string(),
             ActionCacheEntry {
@@ -5333,12 +5419,79 @@ mod tests {
         );
 
         let latin1_d = b"out.o: pkg/caf\xe9.h /usr/include/stdlib.h\n";
-        let parsed = parse_depfile(&decode_latin1(latin1_d));
+        let parsed = parse_depfile(&decode_latin1(latin1_d)).unwrap();
         assert_eq!(
             normalize_discovered_header(&parsed[0], "/execroot"),
             Some("pkg/caf\u{e9}.h".to_string())
         );
         assert_eq!(normalize_discovered_header(&parsed[1], "/execroot"), None);
+    }
+
+    #[test]
+    fn parse_depfile_matches_bazel_depfile_parser() {
+        assert_eq!(
+            parse_depfile("out.o: a.h b\\ c.h\n").unwrap(),
+            vec!["a.h", "b c.h"]
+        );
+        // Continuations join the surrounding text rather than splitting it.
+        assert_eq!(
+            parse_depfile("out.o: foo\\\nbar.h \\\n baz.h\n").unwrap(),
+            vec!["foobar.h", "baz.h"]
+        );
+        assert_eq!(
+            parse_depfile("out.o: foo\\\r\nbar.h\r\n").unwrap(),
+            vec!["foobar.h"]
+        );
+        // Only `:` followed by whitespace/EOL ends the target.
+        assert_eq!(
+            parse_depfile("C:\\out.o: C:\\inc\\a.h x:y.h\n").unwrap(),
+            vec!["C:\\inc\\a.h", "x:y.h"]
+        );
+        assert_eq!(parse_depfile("a:b.o: dep.h\n").unwrap(), vec!["dep.h"]);
+        assert_eq!(parse_depfile("out.o:\n").unwrap(), Vec::<String>::new());
+        // `$$` unescapes and tabs are not separators.
+        assert_eq!(
+            parse_depfile("out.o: a$$b.h c\td.h\n").unwrap(),
+            vec!["a$b.h", "c\td.h"]
+        );
+        // Malformed.
+        assert!(parse_depfile("out.o: a.h").is_err());
+        assert!(parse_depfile("no separator here\n").is_err());
+        assert_eq!(parse_depfile("").unwrap(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn create_output_directories_replaces_blockers_and_repairs_modes() {
+        let fs = InMemoryFileSystem::default();
+        let root = PathFragment::create("/root");
+        fs.create_directory_and_parents(&root).unwrap();
+        // A regular file where an output parent directory is now required.
+        fs.write_file(&root.get_relative_str("a"), b"x").unwrap();
+        let dir = root.get_relative_str("a/b/c");
+        create_output_directories(&fs, &root, &dir).unwrap();
+        assert!(fs.stat(&dir, false).unwrap().is_directory);
+        // A symlink blocker is replaced too.
+        fs.delete(&root.get_relative_str("a/b/c")).unwrap();
+        fs.delete(&root.get_relative_str("a/b")).unwrap();
+        fs.create_symbolic_link(
+            &root.get_relative_str("a/b"),
+            &PathFragment::create("/elsewhere"),
+        )
+        .unwrap();
+        create_output_directories(&fs, &root, &dir).unwrap();
+        assert!(fs.stat(&dir, false).unwrap().is_directory);
+    }
+
+    #[test]
+    fn action_cache_remove_all_evicts_every_output_key() {
+        let cache = CompactPersistentActionCache::new();
+        for k in ["o/a", "o/b", "o/c"] {
+            cache.put_entry(k, ActionCacheEntry::default());
+        }
+        cache.remove_all(["o/a", "o/b"]);
+        assert!(cache.get_entry("o/a").is_none());
+        assert!(cache.get_entry("o/b").is_none());
+        assert!(cache.get_entry("o/c").is_some());
     }
 
     #[test]
