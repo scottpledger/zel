@@ -1089,8 +1089,10 @@ fn run_attempt(
         // Through the strategy registry (remote / dynamic / sandboxed / local ...), holding the
         // test's resources for the duration of the spawn.
         Some(e) => match e.runtime.resources.acquire(&e.resources) {
-            Err(msg) => Err(std::io::Error::other(msg)),
-            Ok(_held) => {
+            // The test may run remotely, where local capacity is irrelevant.
+            Err(msg) if e.runtime.remote.is_none() => Err(std::io::Error::other(msg)),
+            held => {
+                let _held = held.ok();
                 let desc = format!("Testing {}", spec.label);
                 let exec_res = if hooks.stream_out.is_some() {
                     e.runtime

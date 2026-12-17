@@ -94,7 +94,7 @@ impl ResourceSet {
     }
 
     /// Applies one `cpu:<n>` / `resources:<name>:<amount>` execution requirement (a test tag, an
-    /// `execution_requirements` key or the equivalent `exec_properties` entry). Anything that does
+    /// `execution_requirements` key or an `exec_properties` key of the same form). Anything that does
     /// not start with one of the two prefixes is ignored; malformed or negative values are errors
     /// (`ExecutionRequirements.CPU` / `ExecutionRequirements.RESOURCES` parsing).
     pub fn apply_requirement(&mut self, tag: &str) -> Result<(), String> {
@@ -130,26 +130,17 @@ impl ResourceSet {
         Ok(())
     }
 
-    /// Applies the resource overrides of an action's execution info: `exec_properties` first
-    /// (`exec-property:cpu` / `exec-property:resources:<name>` with the amount as value, or the
-    /// tag form as the property name), then `cpu:<n>` / `resources:<name>:<amount>` keys, which win.
+    /// Applies the resource overrides of an action's execution info: `exec_properties` whose name is
+    /// a `cpu:<n>` / `resources:<name>:<amount>` tag first, then the same keys of
+    /// `execution_requirements`, which win.
     pub fn apply_execution_info(&mut self, info: &BTreeMap<String, String>) -> Result<(), String> {
         for (k, v) in info {
             let Some(prop) = k.strip_prefix("exec-property:") else {
                 continue;
             };
-            let tag = if prop == "cpu" || prop == "memory" {
-                format!("resources:{prop}:{v}")
-            } else if let Some(name) = prop.strip_prefix("resources:") {
-                if name.contains(':') {
-                    prop.to_string() // already `resources:<name>:<amount>`
-                } else {
-                    format!("resources:{name}:{v}")
-                }
-            } else {
-                prop.to_string() // `cpu:<n>` or an unrelated property (ignored)
-            };
-            self.apply_requirement(&tag)?;
+            // Only the unambiguous tag forms (`cpu:<n>`, `resources:<name>:<amount>`) count:
+            // plain properties such as `cpu` are remote-platform properties, not local resources.
+            self.apply_requirement(prop)?;
         }
         for k in info.keys() {
             if !k.starts_with("exec-property:") {
@@ -342,7 +333,16 @@ impl ResourceManager {
                     )
                 })
             };
-            if let Some(e) = over("cpu", rs.cpu, self.available_cpu)
+            let tests = (self.local_test_jobs != 0
+                && rs.local_test_count as i64 > self.local_test_jobs as i64)
+                .then(|| {
+                    format!(
+                        "NOT_ENOUGH_LOCAL_RESOURCE: requested {} local test slots but only {} are available",
+                        rs.local_test_count, self.local_test_jobs
+                    )
+                });
+            if let Some(e) = tests
+                .or_else(|| over("cpu", rs.cpu, self.available_cpu))
                 .or_else(|| over("memory", rs.memory_mb, self.available_mem_mb))
                 .or_else(|| {
                     rs.extra
@@ -644,8 +644,10 @@ mod tests {
         let none = ResourceSet::for_spawn(&base, &BTreeMap::new()).unwrap();
         assert_eq!((none.cpu, none.memory_mb), (2.0, 500.0));
         let mut info = BTreeMap::new();
-        info.insert("exec-property:cpu".to_string(), "3".to_string());
-        info.insert("exec-property:resources:gpu".to_string(), "1".to_string());
+        info.insert("exec-property:cpu:3".to_string(), String::new());
+        info.insert("exec-property:resources:gpu:1".to_string(), String::new());
+        // Plain remote-platform properties are not local resource requests.
+        info.insert("exec-property:cpu".to_string(), "n1-standard".to_string());
         info.insert("resources:memory:900".to_string(), String::new());
         let rs = ResourceSet::for_spawn(&base, &info).unwrap();
         assert_eq!((rs.cpu, rs.memory_mb, rs.extra["gpu"]), (3.0, 900.0, 1.0));
@@ -675,6 +677,14 @@ mod tests {
         let e = m.acquire(&big).err().unwrap();
         assert!(e.starts_with("NOT_ENOUGH_LOCAL_RESOURCE"), "{e}");
         assert!(m.acquire(&ResourceSet::default_action()).is_err()); // 250 MB > 100 MB
+
+        let mut m = ResourceManager::new(8.0, 1e6, BTreeMap::new(), 1);
+        m.allow_one_when_unavailable = false;
+        let two_slots = ResourceSet {
+            local_test_count: 2,
+            ..ResourceSet::default_action()
+        };
+        assert!(m.acquire(&two_slots).is_err(), "must not wait forever");
     }
 
     #[test]

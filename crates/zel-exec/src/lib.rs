@@ -3745,6 +3745,8 @@ fn execute_action_with_rewind(
                                 .and_then(|rs| r.resources.acquire(&rs));
                         match acquired {
                             Ok(h) => Some(h),
+                            // The spawn may run remotely, where local capacity is irrelevant.
+                            Err(_) if r.remote.is_some() => None,
                             Err(msg) => {
                                 return Ok(fail(
                                     vec![format!("ERROR: {loc}: {msg}")],
