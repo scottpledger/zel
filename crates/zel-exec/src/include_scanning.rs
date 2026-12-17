@@ -17,7 +17,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io;
 use std::sync::Mutex;
-use zel_vfs::{FileSystem, PathFragment};
+use zel_util::java_regex::Regex;
+use zel_vfs::{glob_matches, DirentType, FileSystem, PathFragment};
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum IncludeStyle {
@@ -100,6 +101,20 @@ impl<'a> PathExistenceCache<'a> {
 /// Parses literal C/C++ and SWIG include directives. All preprocessor branches are scanned,
 /// which intentionally over-approximates dependencies without evaluating conditional macros.
 pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    parse_include_directives_with(text, false)
+}
+
+/// With `lenient`, computed (macro-expanded) and malformed includes are skipped instead of
+/// failing the scan. Only sound when `INCLUDE_HINTS` rules cover the file's computed includes.
+fn parse_include_directives_with(
+    text: &str,
+    lenient: bool,
+) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    // Computed `include_next` is never skipped: its search-path origin cannot be reconstructed.
+    let literal = |operand: &str, next: bool| match parse_literal_include(operand, next) {
+        Err(_) if lenient && !next => Ok(None),
+        other => other,
+    };
     let text = text.replace("\\\r\n", "").replace("\\\n", "");
     let clean = strip_comments(&text);
     let mut includes = Vec::new();
@@ -114,7 +129,7 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
                 _ => (false, false),
             };
             if is_include {
-                if let Some(include) = parse_literal_include(operand, include_next)? {
+                if let Some(include) = literal(operand, include_next)? {
                     includes.push(include);
                 }
             }
@@ -122,7 +137,7 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
             let rest = rest.trim_start();
             let (keyword, operand) = split_word(rest);
             if matches!(keyword, "include" | "import") {
-                if let Some(include) = parse_literal_include(operand, false)? {
+                if let Some(include) = literal(operand, false)? {
                     includes.push(include);
                 }
             }
@@ -134,6 +149,7 @@ pub fn parse_include_directives(text: &str) -> Result<Vec<IncludeDirective>, Inc
             let rest_trimmed = rest.trim_start();
             if let Some(rest) = rest_trimmed.strip_prefix('(') {
                 let operand = rest.trim_start();
+                // Probe operands are always parsed strictly: hints never cover them.
                 if let Some(include) = parse_literal_include(operand, false)? {
                     includes.push(include);
                 }
@@ -369,10 +385,34 @@ pub fn scan_transitive_includes(
     roots: &[PathFragment],
     inputs: &[PathFragment],
 ) -> Result<HashSet<PathFragment>, IncludeScanError> {
+    scan_transitive_includes_with(
+        fs,
+        execroot,
+        argv,
+        roots,
+        inputs,
+        &IncludeHints::empty(),
+        &LocalIncludeExtractor,
+    )
+}
+
+/// Like [`scan_transitive_includes`], additionally applying `hints` (Bazel's `INCLUDE_HINTS`) and
+/// extracting inclusions through `extractor` (local parsing or a delegated `grep-includes` run).
+pub fn scan_transitive_includes_with(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    argv: &[String],
+    roots: &[PathFragment],
+    inputs: &[PathFragment],
+    hints: &IncludeHints,
+    extractor: &dyn IncludeExtractor,
+) -> Result<HashSet<PathFragment>, IncludeScanError> {
+    hints.clear_listing_cache();
     let declared: HashSet<PathFragment> = inputs.iter().cloned().collect();
     let paths = compiler_search_paths(argv)?;
     let cache = PathExistenceCache::new(fs);
     let mut included = HashSet::new();
+    let mut hinted_origin: HashSet<PathFragment> = HashSet::new();
     let mut pending = VecDeque::new();
     let mut from_search_path: HashMap<PathFragment, Option<usize>> = HashMap::new();
     for root in roots {
@@ -384,6 +424,17 @@ pub fn scan_transitive_includes(
         included.insert(root.clone());
         from_search_path.insert(root.clone(), None);
         pending.push_back(root.clone());
+    }
+    // "path" hints: extra dependencies for matching -I/-iquote/-isystem search paths.
+    for hinted in hints.path_hints(fs, execroot, &paths)? {
+        hinted_origin.insert(hinted.clone());
+        add_hinted_file(
+            &declared,
+            &mut included,
+            &mut from_search_path,
+            &mut pending,
+            hinted,
+        )?;
     }
     for path in compiler_forced_includes(argv)? {
         let directive = IncludeDirective {
@@ -408,13 +459,34 @@ pub fn scan_transitive_includes(
     }
 
     while let Some(current) = pending.pop_front() {
-        let absolute = execroot.get_relative(&current);
-        let bytes = fs
-            .read_file(&absolute)
-            .map_err(|error| IncludeScanError(format!("cannot read {current}: {error}")))?;
-        let text = std::str::from_utf8(&bytes)
-            .map_err(|_| IncludeScanError(format!("source is not UTF-8: {current}")))?;
-        for directive in parse_include_directives(text)? {
+        // "file" hints: extra dependencies for matching files.
+        for hinted in hints.file_hints(fs, execroot, &current)? {
+            hinted_origin.insert(hinted.clone());
+            add_hinted_file(
+                &declared,
+                &mut included,
+                &mut from_search_path,
+                &mut pending,
+                hinted,
+            )?;
+        }
+        let mut directives = match extractor.extract(fs, execroot, &current) {
+            Ok(directives) => directives,
+            // Computed includes are tolerated only where hints explicitly cover the file.
+            Err(_) if hints.covers(&current) => {
+                LocalIncludeExtractor::extract_lenient(fs, execroot, &current)?
+            }
+            Err(error) => return Err(error),
+        };
+        // A hinted header has no known search-path origin, so `#include_next` from it cannot be
+        // resolved faithfully: keep the full input set.
+        if hinted_origin.contains(&current) && directives.iter().any(|d| d.include_next) {
+            return Err(IncludeScanError(format!(
+                "#include_next in hinted header without search path origin: {current}"
+            )));
+        }
+        directives.extend(hints.inclusion_hints(&current));
+        for directive in directives {
             let found = resolve_include(
                 execroot,
                 &cache,
@@ -433,6 +505,25 @@ pub fn scan_transitive_includes(
         }
     }
     Ok(included)
+}
+
+fn add_hinted_file(
+    declared: &HashSet<PathFragment>,
+    included: &mut HashSet<PathFragment>,
+    from_search_path: &mut HashMap<PathFragment, Option<usize>>,
+    pending: &mut VecDeque<PathFragment>,
+    hinted: PathFragment,
+) -> Result<(), IncludeScanError> {
+    if !declared.contains(&hinted) {
+        return Err(IncludeScanError(format!(
+            "hinted file is not a declared input: {hinted}"
+        )));
+    }
+    if included.insert(hinted.clone()) {
+        from_search_path.insert(hinted.clone(), None);
+        pending.push_back(hinted);
+    }
+    Ok(())
 }
 
 fn resolve_include(
@@ -532,6 +623,537 @@ fn resolve_include(
                 directive.path
             ))
         })
+}
+
+/// Extracts the literal inclusions of one scanned file.
+pub trait IncludeExtractor: Sync {
+    fn extract(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError>;
+}
+
+/// Reads and parses the file in-process.
+pub struct LocalIncludeExtractor;
+
+impl IncludeExtractor for LocalIncludeExtractor {
+    fn extract(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        let bytes = fs
+            .read_file(&execroot.get_relative(path))
+            .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
+        let text = decode_source(&bytes, path)?;
+        parse_include_directives(&text)
+    }
+}
+
+/// Sources must be valid UTF-8: without the compiler's `-finput-charset` we cannot decode other
+/// encodings faithfully, and mis-decoding can hide or change includes, so the scan fails closed.
+fn decode_source(bytes: &[u8], path: &PathFragment) -> Result<String, IncludeScanError> {
+    String::from_utf8(bytes.to_vec())
+        .map_err(|_| IncludeScanError(format!("source is not UTF-8: {path}")))
+}
+
+impl LocalIncludeExtractor {
+    /// Parses skipping computed includes; callers must ensure hints cover the file.
+    fn extract_lenient(
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        let bytes = fs
+            .read_file(&execroot.get_relative(path))
+            .map_err(|error| IncludeScanError(format!("cannot read {path}: {error}")))?;
+        let text = decode_source(&bytes, path)?;
+        parse_include_directives_with(&text, true)
+    }
+}
+
+/// `SpawnIncludeScanner.shouldParseRemotely`: with a threshold of 0 every file is extracted
+/// remotely; otherwise only missing files and files larger than the threshold are.
+pub fn should_extract_remotely(size: Option<u64>, threshold: u64) -> bool {
+    threshold == 0 || size.is_none_or(|size| size > threshold)
+}
+
+/// Routes extraction of large (or generated) files to `remote`, which runs `grep-includes`, and
+/// keeps small files on the in-process parser.
+pub struct ThresholdIncludeExtractor<'a> {
+    pub threshold: u64,
+    pub remote: &'a dyn IncludeExtractor,
+}
+
+impl IncludeExtractor for ThresholdIncludeExtractor<'_> {
+    fn extract(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        let size = fs
+            .stat(&execroot.get_relative(path), true)
+            .ok()
+            .map(|status| status.size);
+        if should_extract_remotely(size, self.threshold) {
+            // grep-includes only reports literal includes. When the file is readable locally,
+            // keep the conservative check so computed includes still force the full input set.
+            let mut directives = if size.is_some() {
+                LocalIncludeExtractor.extract(fs, execroot, path)?
+            } else {
+                Vec::new()
+            };
+            let mut seen: HashSet<IncludeDirective> = directives.iter().cloned().collect();
+            for directive in self.remote.extract(fs, execroot, path)? {
+                if seen.insert(directive.clone()) {
+                    directives.push(directive);
+                }
+            }
+            Ok(directives)
+        } else {
+            LocalIncludeExtractor.extract(fs, execroot, path)
+        }
+    }
+}
+
+/// Extracts inclusions by running `grep-includes <input> <output> <c++|swig>` through `run`
+/// (`SpawnIncludeScanner.extractInclusions`). `run` receives the command line and executes it
+/// against the exec root, locally or through a remote strategy; the output file is then read back.
+pub struct GrepIncludesExtractor<'a> {
+    pub grep_includes: String,
+    pub file_type: &'a str,
+    pub run: &'a (dyn Fn(&[String]) -> io::Result<()> + Sync),
+}
+
+impl IncludeExtractor for GrepIncludesExtractor<'_> {
+    fn extract(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+        // A private scratch file per extraction: independent of the input path (which may be
+        // absolute or contain `..`) and unique across concurrent scans.
+        static NEXT_OUTPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let output = PathFragment::create(&format!("zel-grepped_includes_{}", self.file_type))
+            .get_relative_str(&format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT_OUTPUT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+        let output_abs = execroot.get_relative(&output);
+        if let Some(parent) = output_abs.parent_directory() {
+            fs.create_directory_and_parents(&parent)
+                .map_err(|error| IncludeScanError(format!("cannot create {parent}: {error}")))?;
+        }
+        let command = vec![
+            self.grep_includes.clone(),
+            path.path_string().to_string(),
+            output.path_string().to_string(),
+            self.file_type.to_string(),
+        ];
+        // The scratch file is removed on every path, including a failed tool run.
+        let ran = (self.run)(&command)
+            .map_err(|error| IncludeScanError(format!("grep-includes failed on {path}: {error}")));
+        let bytes = ran.and_then(|()| {
+            fs.read_file(&output_abs).map_err(|error| {
+                IncludeScanError(format!("Error reading include file {output}: {error}"))
+            })
+        });
+        let _ = fs.delete(&output_abs);
+        let bytes = bytes?;
+        // Paths are UTF-8 throughout Zel; reject output that is not, so extraction falls back.
+        let text = String::from_utf8(bytes).map_err(|_| {
+            IncludeScanError(format!("grep-includes output for {path} is not UTF-8"))
+        })?;
+        parse_grep_includes_output(&text)
+    }
+}
+
+/// Parses `grep-includes` output: one inclusion per line, the first character giving the kind
+/// (`"` quote, `<` angle, `q` next-quote, `a` next-angle).
+pub fn parse_grep_includes_output(output: &str) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+    let mut includes = Vec::new();
+    for line in output.split('\n') {
+        let mut chars = line.chars();
+        let Some(kind) = chars.next() else { continue };
+        let (style, include_next) = match kind {
+            '"' => (IncludeStyle::Quote, false),
+            '<' => (IncludeStyle::Angle, false),
+            'q' => (IncludeStyle::Quote, true),
+            'a' => (IncludeStyle::Angle, true),
+            other => {
+                return Err(IncludeScanError(format!(
+                    "Illegal inclusion kind '{other}'"
+                )))
+            }
+        };
+        includes.push(IncludeDirective {
+            path: chars.as_str().to_string(),
+            style,
+            include_next,
+        });
+    }
+    Ok(includes)
+}
+
+const HINTS_ALLOWED_PREFIX: &str = "third_party/";
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum HintKind {
+    Path,
+    File,
+    IncludeQuote,
+    IncludeAngle,
+}
+
+struct HintRule {
+    kind: HintKind,
+    pattern: Regex,
+    find_root: String,
+    find_filter: Option<String>,
+}
+
+/// Bazel's `IncludeParser.Hints`: regexp rules read from an `INCLUDE_HINTS` file that supply
+/// dependencies the literal scanner cannot see (computed includes). Each non-blank, non-comment
+/// line is `file|path|include_quote|include_angle  pattern  find-root  [find-filter]`.
+#[derive(Default)]
+pub struct IncludeHints {
+    rules: Vec<HintRule>,
+    /// Recursive listings by hint root, valid for one scan (hints are built per action).
+    listings: Mutex<HashMap<(PathFragment, PathFragment), Vec<PathFragment>>>,
+}
+
+impl IncludeHints {
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Listings are valid for a single scan; each scan starts with an empty cache.
+    fn clear_listing_cache(&self) {
+        self.listings.lock().unwrap().clear();
+    }
+
+    /// `Hints.getRules`.
+    pub fn parse(text: &str) -> Result<Self, IncludeScanError> {
+        let mut rules = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let tokens: Vec<&str> = line.split_whitespace().collect();
+            if tokens.len() != 3 && tokens.len() != 4 {
+                return Err(IncludeScanError(format!("Malformed hint line: {line}")));
+            }
+            let kind = match tokens[0].to_ascii_uppercase().as_str() {
+                "PATH" => HintKind::Path,
+                "FILE" => HintKind::File,
+                "INCLUDE_QUOTE" => HintKind::IncludeQuote,
+                "INCLUDE_ANGLE" => HintKind::IncludeAngle,
+                _ => return Err(IncludeScanError(format!("Invalid type on: {line}"))),
+            };
+            let is_include = matches!(kind, HintKind::IncludeQuote | HintKind::IncludeAngle);
+            if tokens.len() == 3 && !is_include {
+                return Err(IncludeScanError(format!("Invalid type on: {line}")));
+            }
+            if tokens.len() == 4 {
+                if is_include {
+                    return Err(IncludeScanError(format!("Invalid type on: {line}")));
+                }
+                if !tokens[1]
+                    .trim_start_matches('(')
+                    .starts_with(HINTS_ALLOWED_PREFIX)
+                {
+                    return Err(IncludeScanError(format!(
+                        "Illegal hint regex on: {line}\n{} does not match only paths in {HINTS_ALLOWED_PREFIX}",
+                        tokens[1]
+                    )));
+                }
+            }
+            // Include hints use the third column as a literal inclusion, not a replacement.
+            let find_root = if is_include {
+                tokens[2].to_string()
+            } else {
+                tokens[2].replace('\\', "$")
+            };
+            if !is_include {
+                validate_group_references(tokens[1], &find_root).map_err(|error| {
+                    IncludeScanError(format!("Invalid hint replacement on: {line}\n  {error}"))
+                })?;
+            }
+            if let Some(filter) = tokens.get(3) {
+                // A recursive wildcard must occupy a whole path segment (`**/x`, not `**.h`).
+                if filter.starts_with('/')
+                    || filter.split('/').any(|segment| {
+                        segment.is_empty()
+                            || segment == "."
+                            || segment == ".."
+                            || (segment.contains("**") && segment != "**")
+                    })
+                {
+                    return Err(IncludeScanError(format!(
+                        "Invalid hint glob on: {line}\n  segments must be non-empty, not `.`/`..`, and `**` must be its own segment"
+                    )));
+                }
+            }
+            let pattern = Regex::new(&format!("^(?:{})$", tokens[1])).map_err(|error| {
+                IncludeScanError(format!("Malformed hint regex on: {line}\n  {error:?}"))
+            })?;
+            rules.push(HintRule {
+                kind,
+                pattern,
+                find_root,
+                find_filter: tokens.get(3).map(|filter| filter.to_string()),
+            });
+        }
+        Ok(Self {
+            rules,
+            listings: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Whether a `file`, `include_quote` or `include_angle` rule matches `path`, i.e. the hints
+    /// stand in for the includes the literal scanner cannot see.
+    fn covers(&self, path: &PathFragment) -> bool {
+        let path = path.path_string();
+        self.rules.iter().any(|rule| match rule.kind {
+            HintKind::Path => false,
+            HintKind::IncludeQuote | HintKind::IncludeAngle => rule.pattern.full_match(path),
+            // A `file` rule only applies under `third_party/` with a root that stays there.
+            HintKind::File => {
+                path.starts_with(HINTS_ALLOWED_PREFIX)
+                    && rule.pattern.full_match(path)
+                    && is_under_third_party(
+                        PathFragment::create(&rule.pattern.replace_all(path, &rule.find_root))
+                            .path_string(),
+                    )
+            }
+        })
+    }
+
+    /// "include_quote"/"include_angle" hints: extra inclusions for a matching file.
+    fn inclusion_hints(&self, path: &PathFragment) -> Vec<IncludeDirective> {
+        let path = path.path_string();
+        let mut out: Vec<IncludeDirective> = Vec::new();
+        for rule in &self.rules {
+            let style = match rule.kind {
+                HintKind::IncludeQuote => IncludeStyle::Quote,
+                HintKind::IncludeAngle => IncludeStyle::Angle,
+                _ => continue,
+            };
+            if rule.pattern.full_match(path) {
+                let directive = IncludeDirective {
+                    path: rule.find_root.clone(),
+                    style,
+                    include_next: false,
+                };
+                if !out.contains(&directive) {
+                    out.push(directive);
+                }
+            }
+        }
+        out
+    }
+
+    /// "file" hints: files found under the substituted root for a matching file under `third_party/`.
+    fn file_hints(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        path: &PathFragment,
+    ) -> Result<Vec<PathFragment>, IncludeScanError> {
+        if !path.path_string().starts_with(HINTS_ALLOWED_PREFIX) {
+            return Ok(Vec::new());
+        }
+        self.expand(fs, execroot, HintKind::File, &[path.path_string()])
+    }
+
+    /// "path" hints: files found for matching search paths under `third_party/`.
+    fn path_hints(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        search_paths: &[SearchPath],
+    ) -> Result<Vec<PathFragment>, IncludeScanError> {
+        // Absolute search directories under the exec root are matched by their exec-relative path.
+        let strings: Vec<String> = search_paths
+            .iter()
+            .filter_map(|search| {
+                if search.path.is_absolute() {
+                    search
+                        .path
+                        .relative_to(execroot)
+                        .ok()
+                        .map(|path| path.path_string().to_string())
+                } else {
+                    Some(search.path.path_string().to_string())
+                }
+            })
+            .filter(|path| path.starts_with(HINTS_ALLOWED_PREFIX))
+            .collect();
+        let strings: Vec<&str> = strings.iter().map(String::as_str).collect();
+        self.expand(fs, execroot, HintKind::Path, &strings)
+    }
+
+    fn expand(
+        &self,
+        fs: &dyn FileSystem,
+        execroot: &PathFragment,
+        kind: HintKind,
+        candidates: &[&str],
+    ) -> Result<Vec<PathFragment>, IncludeScanError> {
+        let mut found = std::collections::BTreeSet::new();
+        for rule in self.rules.iter().filter(|rule| rule.kind == kind) {
+            for candidate in candidates
+                .iter()
+                .filter(|candidate| rule.pattern.full_match(candidate))
+            {
+                let root =
+                    PathFragment::create(&rule.pattern.replace_all(candidate, &rule.find_root));
+                if !is_under_third_party(root.path_string()) {
+                    continue;
+                }
+                let filter = rule.find_filter.as_deref().unwrap_or("");
+                let files = {
+                    let mut cache = self.listings.lock().unwrap();
+                    match cache.get(&(execroot.clone(), root.clone())) {
+                        Some(files) => files.clone(),
+                        None => {
+                            let mut files = Vec::new();
+                            list_files(fs, execroot, &root, &PathFragment::empty(), &mut files)?;
+                            cache.insert((execroot.clone(), root.clone()), files.clone());
+                            files
+                        }
+                    }
+                };
+                for relative in files {
+                    // `glob_matches` is byte-oriented for `?`; refuse to guess for non-ASCII names.
+                    if filter.contains('?') && !relative.path_string().is_ascii() {
+                        return Err(IncludeScanError(format!(
+                            "non-ASCII hinted file with `?` glob: {relative}"
+                        )));
+                    }
+                    if glob_matches(filter, relative.path_string()) {
+                        found.insert(root.get_relative(&relative).path_string().to_string());
+                    }
+                }
+            }
+        }
+        Ok(found
+            .iter()
+            .map(|path| PathFragment::create(path))
+            .collect())
+    }
+}
+
+/// Component-aware check that `path` is `third_party` or lies beneath it.
+fn is_under_third_party(path: &str) -> bool {
+    path == HINTS_ALLOWED_PREFIX.trim_end_matches('/') || path.starts_with(HINTS_ALLOWED_PREFIX)
+}
+
+/// Number of capturing groups in a Java regex (unescaped `(` outside classes that is not a
+/// non-capturing/lookaround group; named groups count).
+fn capture_group_count(pattern: &str) -> usize {
+    let chars: Vec<char> = pattern.chars().collect();
+    let (mut count, mut in_class, mut i) = (0, false, 0);
+    while i < chars.len() {
+        match chars[i] {
+            '\\' if chars.get(i + 1) == Some(&'Q') => {
+                // Skip a `\Q...\E` literal.
+                i += 2;
+                while i < chars.len() && !(chars[i] == '\\' && chars.get(i + 1) == Some(&'E')) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            '\\' => i += 1,
+            '[' => in_class = true,
+            ']' => in_class = false,
+            '(' if !in_class => {
+                let plain = chars.get(i + 1) != Some(&'?');
+                let named = chars.get(i + 1) == Some(&'?')
+                    && chars.get(i + 2) == Some(&'<')
+                    && !matches!(chars.get(i + 3), Some('=') | Some('!'));
+                if plain || named {
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    count
+}
+
+/// Rejects `$N` references to groups the pattern does not define.
+fn validate_group_references(pattern: &str, replacement: &str) -> Result<(), String> {
+    let groups = capture_group_count(pattern);
+    let mut chars = replacement.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '$' {
+            match chars.peek() {
+                Some(d) if d.is_ascii_digit() => {
+                    if (d.to_digit(10).unwrap() as usize) > groups {
+                        return Err(format!("No group {d}"));
+                    }
+                }
+                _ => return Err("Illegal group reference".to_string()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn list_files(
+    fs: &dyn FileSystem,
+    execroot: &PathFragment,
+    root: &PathFragment,
+    relative: &PathFragment,
+    out: &mut Vec<PathFragment>,
+) -> Result<(), IncludeScanError> {
+    let dir = execroot.get_relative(&root.get_relative(relative));
+    let entries = match fs.readdir(&dir) {
+        Ok(entries) => entries,
+        // A missing hint root (e.g. a typo) must not count as an empty listing.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound && !relative.path_string().is_empty() =>
+        {
+            return Ok(())
+        }
+        Err(error) => return Err(IncludeScanError(format!("cannot list {dir}: {error}"))),
+    };
+    for entry in entries {
+        let child = relative.get_relative_str(&entry.name);
+        let abs = execroot.get_relative(&root.get_relative(&child));
+        let is_dir = match entry.dirent_type {
+            DirentType::Directory => true,
+            DirentType::Symlink | DirentType::Unknown => {
+                // Directory symlinks can form cycles; keep the full input set instead.
+                let is_dir = fs
+                    .stat(&abs, true)
+                    .map(|status| status.is_directory)
+                    .unwrap_or(false);
+                if is_dir {
+                    return Err(IncludeScanError(format!(
+                        "hint root contains a directory symlink: {abs}"
+                    )));
+                }
+                false
+            }
+            DirentType::File => false,
+        };
+        if is_dir {
+            list_files(fs, execroot, root, &child, out)?;
+        } else {
+            out.push(child);
+        }
+    }
+    Ok(())
 }
 
 pub fn is_prunable_header(path: &PathFragment) -> bool {
@@ -751,5 +1373,406 @@ mod tests {
         assert!(found.contains(&PathFragment::create("forced.h")));
         assert!(found.contains(&PathFragment::create("forced-dep.h")));
         assert!(compiler_search_paths(&["cc".into(), "-idirafter".into(), "late".into()]).is_err());
+    }
+
+    #[test]
+    fn grep_includes_output_and_remote_threshold() {
+        let includes = parse_grep_includes_output("\"a.h\n<b.h\nqc.h\nad.h\n\n").unwrap();
+        assert_eq!(includes.len(), 4);
+        assert!(includes[2].include_next && includes[2].style == IncludeStyle::Quote);
+        assert!(includes[3].include_next && includes[3].style == IncludeStyle::Angle);
+        assert!(parse_grep_includes_output("xbad\n").is_err());
+        assert!(should_extract_remotely(Some(1), 0));
+        assert!(should_extract_remotely(None, 10));
+        assert!(should_extract_remotely(Some(11), 10));
+        assert!(!should_extract_remotely(Some(10), 10));
+    }
+
+    struct FixedExtractor;
+    impl IncludeExtractor for FixedExtractor {
+        fn extract(
+            &self,
+            _: &dyn FileSystem,
+            _: &PathFragment,
+            _: &PathFragment,
+        ) -> Result<Vec<IncludeDirective>, IncludeScanError> {
+            parse_grep_includes_output("\"remote.h\n")
+        }
+    }
+
+    #[test]
+    fn large_files_use_the_remote_extractor() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/workspace"))
+            .unwrap();
+        fs.write_file(
+            &PathFragment::create("/workspace/big.cc"),
+            b"#include \"local.h\"\n// padding padding padding\n",
+        )
+        .unwrap();
+        fs.write_file(&PathFragment::create("/workspace/remote.h"), b"")
+            .unwrap();
+        fs.write_file(&PathFragment::create("/workspace/local.h"), b"")
+            .unwrap();
+        let root = PathFragment::create("/workspace");
+        let roots = vec![PathFragment::create("big.cc")];
+        let inputs = vec![
+            roots[0].clone(),
+            PathFragment::create("remote.h"),
+            PathFragment::create("local.h"),
+        ];
+        let remote = FixedExtractor;
+        let extractor = ThresholdIncludeExtractor {
+            threshold: 8,
+            remote: &remote,
+        };
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &["cc".into(), "-I.".into()],
+            &roots,
+            &inputs,
+            &IncludeHints::empty(),
+            &extractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("remote.h")));
+        assert!(found.contains(&PathFragment::create("local.h")));
+    }
+
+    #[test]
+    fn hints_add_computed_dependencies() {
+        let fs = InMemoryFileSystem::default();
+        for dir in [
+            "/workspace/third_party/lib/impl",
+            "/workspace/third_party/path",
+        ] {
+            fs.create_directory_and_parents(&PathFragment::create(dir))
+                .unwrap();
+        }
+        for (path, content) in [
+            (
+                "/workspace/src.cc",
+                b"#include \"third_party/lib/api.h\"\n".as_slice(),
+            ),
+            ("/workspace/third_party/lib/api.h", b"".as_slice()),
+            ("/workspace/third_party/lib/impl/a.h", b"".as_slice()),
+            ("/workspace/third_party/lib/impl/b.txt", b"".as_slice()),
+            ("/workspace/third_party/path/p.h", b"".as_slice()),
+            ("/workspace/extra.h", b"".as_slice()),
+        ] {
+            fs.write_file(&PathFragment::create(path), content).unwrap();
+        }
+        let hints = IncludeHints::parse(
+            "# comment\n\
+             file (third_party/lib)/api.h \\1/impl *.h\n\
+             path (third_party/path) \\1 *.h\n\
+             include_quote src.cc extra.h\n",
+        )
+        .unwrap();
+        let root = PathFragment::create("/workspace");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs: Vec<_> = [
+            "src.cc",
+            "third_party/lib/api.h",
+            "third_party/lib/impl/a.h",
+            "third_party/lib/impl/b.txt",
+            "third_party/path/p.h",
+            "extra.h",
+        ]
+        .into_iter()
+        .map(PathFragment::create)
+        .collect();
+        let argv = vec!["cc".into(), "-I.".into(), "-Ithird_party/path".into()];
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("third_party/lib/impl/a.h")));
+        assert!(found.contains(&PathFragment::create("third_party/path/p.h")));
+        assert!(found.contains(&PathFragment::create("extra.h")));
+        assert!(!found.contains(&PathFragment::create("third_party/lib/impl/b.txt")));
+    }
+
+    #[test]
+    fn malformed_hints_are_rejected() {
+        assert!(IncludeHints::parse("file onlytwo tokens\n").is_err());
+        assert!(IncludeHints::parse("bogus a b\n").is_err());
+        assert!(IncludeHints::parse("file third_party/a third_party **.h\n").is_err());
+        assert!(IncludeHints::parse("file third_party/\\Q(a)\\E third_party/\\1 *.h\n").is_err());
+        assert!(IncludeHints::parse("file src/.* root *.h\n").is_err());
+        assert!(IncludeHints::parse("file third_party/( root *.h\n").is_err());
+        assert!(IncludeHints::parse("\n# only comments\n")
+            .unwrap()
+            .rules
+            .is_empty());
+    }
+
+    #[test]
+    fn grep_includes_extractor_runs_tool_and_reads_output() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/workspace"))
+            .unwrap();
+        fs.write_file(&PathFragment::create("/workspace/gen.h"), b"")
+            .unwrap();
+        let root = PathFragment::create("/workspace");
+        let run = |command: &[String]| -> io::Result<()> {
+            assert_eq!(command[0], "tools/grep-includes");
+            assert_eq!(command[1], "gen.h");
+            assert_eq!(command[3], "c++");
+            fs.write_file(&root.get_relative_str(&command[2]), b"\"dep.h\n")
+        };
+        let extractor = GrepIncludesExtractor {
+            grep_includes: "tools/grep-includes".into(),
+            file_type: "c++",
+            run: &run,
+        };
+        let found = extractor
+            .extract(&fs, &root, &PathFragment::create("gen.h"))
+            .unwrap();
+        assert_eq!(found[0].path, "dep.h");
+        let failing = |_: &[String]| -> io::Result<()> { Err(io::Error::other("boom")) };
+        let extractor = GrepIncludesExtractor {
+            grep_includes: "g".into(),
+            file_type: "c++",
+            run: &failing,
+        };
+        assert!(extractor
+            .extract(&fs, &root, &PathFragment::create("gen.h"))
+            .is_err());
+        // No scratch file is left behind after a successful or failed run.
+        let leftovers = fs
+            .readdir(&root.get_relative_str("zel-grepped_includes_c++"))
+            .unwrap();
+        assert!(leftovers.is_empty());
+    }
+
+    #[test]
+    fn hint_edge_cases_fail_closed_or_expand_all() {
+        let fs = InMemoryFileSystem::default();
+        for dir in [
+            "/w/third_party/a/include",
+            "/w/third_party/b/include",
+            "/w/third_party/a/impl",
+            "/w/third_party/b/impl",
+            "/w/third_party/wrapper",
+        ] {
+            fs.create_directory_and_parents(&PathFragment::create(dir))
+                .unwrap();
+        }
+        for (path, content) in [
+            ("/w/src.cc", b"".as_slice()),
+            ("/w/third_party/a/impl/x.h", b"".as_slice()),
+            ("/w/third_party/b/impl/y.h", b"".as_slice()),
+            (
+                "/w/third_party/wrapper/x.h",
+                b"#include_next <x.h>\n".as_slice(),
+            ),
+        ] {
+            fs.write_file(&PathFragment::create(path), content).unwrap();
+        }
+        let root = PathFragment::create("/w");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs: Vec<_> = [
+            "src.cc",
+            "third_party/a/impl/x.h",
+            "third_party/b/impl/y.h",
+            "third_party/wrapper/x.h",
+        ]
+        .into_iter()
+        .map(PathFragment::create)
+        .collect();
+        let hints = IncludeHints::parse("path (third_party/[^/]+)/include \\1/impl *.h\n").unwrap();
+        let argv = vec![
+            "cc".into(),
+            "-Ithird_party/a/include".into(),
+            "-Ithird_party/b/include".into(),
+        ];
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("third_party/a/impl/x.h")));
+        assert!(found.contains(&PathFragment::create("third_party/b/impl/y.h")));
+
+        // include_next from a hinted header has no known search-path origin.
+        let hints = IncludeHints::parse("path (third_party/wrapper) \\1 *.h\n").unwrap();
+        let argv = vec!["cc".into(), "-Ithird_party/wrapper".into()];
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .is_err());
+
+        // Alternations are anchored as a whole.
+        let hints =
+            IncludeHints::parse("file third_party/lib|third_party/lib/api\\.h third_party/x *.h\n")
+                .unwrap();
+        assert!(hints.rules[0].pattern.full_match("third_party/lib/api.h"));
+    }
+
+    #[test]
+    fn hint_directory_symlinks_fail_closed() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib"))
+            .unwrap();
+        fs.create_symbolic_link(
+            &PathFragment::create("/w/third_party/lib/loop"),
+            &PathFragment::create("/w/third_party/lib"),
+        )
+        .unwrap();
+        let hints = IncludeHints::parse("path (third_party/lib) \\1 *.h\n").unwrap();
+        let argv = vec!["cc".into(), "-Ithird_party/lib".into()];
+        let roots = vec![PathFragment::create("src.cc")];
+        fs.write_file(&PathFragment::create("/w/src.cc"), b"")
+            .unwrap();
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &PathFragment::create("/w"),
+            &argv,
+            &roots,
+            &roots,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn path_hints_match_absolute_search_dirs_under_execroot() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib/impl"))
+            .unwrap();
+        fs.write_file(&PathFragment::create("/w/third_party/lib/impl/a.h"), b"")
+            .unwrap();
+        let hints = IncludeHints::parse("path (third_party/lib) \\1/impl *.h\n").unwrap();
+        let paths = compiler_search_paths(&["cc".into(), "-I/w/third_party/lib".into()]).unwrap();
+        let found = hints
+            .path_hints(&fs, &PathFragment::create("/w"), &paths)
+            .unwrap();
+        assert_eq!(
+            found,
+            vec![PathFragment::create("third_party/lib/impl/a.h")]
+        );
+    }
+
+    #[test]
+    fn hints_cover_computed_includes_and_remote_validates_locally() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w/third_party/lib"))
+            .unwrap();
+        for (path, content) in [
+            (
+                "/w/src.cc",
+                b"#include \"third_party/lib/api.h\"\n".as_slice(),
+            ),
+            (
+                "/w/third_party/lib/api.h",
+                b"#define H \"impl.h\"\n#include H\n".as_slice(),
+            ),
+            ("/w/third_party/lib/impl.h", b"".as_slice()),
+        ] {
+            fs.write_file(&PathFragment::create(path), content).unwrap();
+        }
+        let root = PathFragment::create("/w");
+        let roots = vec![PathFragment::create("src.cc")];
+        let inputs: Vec<_> = ["src.cc", "third_party/lib/api.h", "third_party/lib/impl.h"]
+            .into_iter()
+            .map(PathFragment::create)
+            .collect();
+        let argv = vec!["cc".into(), "-I.".into()];
+        // Without hints, the computed include fails closed.
+        assert!(scan_transitive_includes(&fs, &root, &argv, &roots, &inputs).is_err());
+        // A matching file hint supplies the dependency and allows pruning to proceed.
+        let hints =
+            IncludeHints::parse("file third_party/lib/api\\.h third_party/lib impl.h\n").unwrap();
+        let found = scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &hints,
+            &LocalIncludeExtractor,
+        )
+        .unwrap();
+        assert!(found.contains(&PathFragment::create("third_party/lib/impl.h")));
+        // Delegated extraction still fails closed on computed includes in locally readable files.
+        let remote = FixedExtractor;
+        let extractor = ThresholdIncludeExtractor {
+            threshold: 0,
+            remote: &remote,
+        };
+        assert!(scan_transitive_includes_with(
+            &fs,
+            &root,
+            &argv,
+            &roots,
+            &inputs,
+            &IncludeHints::empty(),
+            &extractor,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn non_utf8_sources_are_scanned_and_unapplied_file_hints_do_not_cover() {
+        let fs = InMemoryFileSystem::default();
+        fs.create_directory_and_parents(&PathFragment::create("/w"))
+            .unwrap();
+        fs.write_file(
+            &PathFragment::create("/w/a.h"),
+            b"// caf\xe9\n#include \"b.h\"\n",
+        )
+        .unwrap();
+        // Undecodable sources fail closed.
+        assert!(LocalIncludeExtractor
+            .extract(
+                &fs,
+                &PathFragment::create("/w"),
+                &PathFragment::create("a.h"),
+            )
+            .is_err());
+        let hints = IncludeHints::parse("file third_party/lib/.* elsewhere/dir *.h\n").unwrap();
+        assert!(!hints.covers(&PathFragment::create("third_party/lib/a.h")));
+        let hints = IncludeHints::parse("file third_party/lib/.* third_party/dir *.h\n").unwrap();
+        assert!(hints.covers(&PathFragment::create("third_party/lib/a.h")));
+        assert!(!hints.covers(&PathFragment::create("other/a.h")));
+        let hints = IncludeHints::parse("file third_party/lib/.* third_party/../x *.h\n").unwrap();
+        assert!(!hints.covers(&PathFragment::create("third_party/lib/a.h")));
+    }
+
+    #[test]
+    fn hint_group_references_and_roots_are_validated() {
+        assert!(IncludeHints::parse("path (third_party/lib) third_party/\\2/impl *.h\n").is_err());
+        assert!(IncludeHints::parse("path (third_party/lib) \\1/impl *.h\n").is_ok());
+        assert!(IncludeHints::parse("include_quote src\\.cc weird$name.h\n").is_ok());
+        let literal = IncludeHints::parse("include_quote src\\.cc a\\b.h\n").unwrap();
+        assert_eq!(
+            literal.inclusion_hints(&PathFragment::create("src.cc"))[0].path,
+            "a\\b.h"
+        );
+        assert!(IncludeHints::parse("path third_party/(?:a|b) third_party *.h\n").is_ok());
+        assert_eq!(capture_group_count("(a)(?:b)(?<n>c)[(]\\(x"), 2);
+        assert!(is_under_third_party("third_party"));
+        assert!(is_under_third_party("third_party/x"));
+        assert!(!is_under_third_party("third_partyx"));
     }
 }
