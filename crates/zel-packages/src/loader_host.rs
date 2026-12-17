@@ -81,13 +81,19 @@ fn default_test_runner_exec_group() -> Value {
     tt_fields.insert("name".into(), Value::Label(lbl));
     tt_fields.insert("mandatory".into(), Value::Bool(false));
     tt_fields.insert("_toolchain_type".into(), Value::Bool(true));
-    let tt_val = Value::Struct(Arc::new(zel_starlark::StructValue::new(tt_fields)));
+    let tt_val = Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
+        tt_fields,
+        "toolchain_type",
+    )));
 
     let mut eg_fields: BTreeMap<String, Value> = BTreeMap::new();
     eg_fields.insert("_exec_group".into(), Value::Bool(true));
     eg_fields.insert("_default_test_exec_group".into(), Value::Bool(true));
     eg_fields.insert("toolchains".into(), mk_list(vec![tt_val]));
-    Value::Struct(Arc::new(zel_starlark::StructValue::new(eg_fields)))
+    Value::Struct(Arc::new(zel_starlark::StructValue::new_builtin(
+        eg_fields,
+        "exec_group",
+    )))
 }
 
 fn str_list_arg(v: &Value, what: &str) -> Result<Vec<String>, String> {
@@ -908,12 +914,15 @@ impl PackageLoader {
                     ));
                 }
                 f.insert("_configuration_field".into(), Value::Bool(true));
-                return Ok(Value::Struct(Arc::new(StructValue::new(f))));
+                return Ok(Value::Struct(Arc::new(StructValue::new_builtin(
+                    f,
+                    "configuration_field",
+                ))));
             }
             "exec_group" => {
                 let mut f = kw.clone();
                 f.insert("_exec_group".into(), Value::Bool(true));
-                return Ok(Value::Struct(Arc::new(StructValue::new(f))));
+                return Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "exec_group"))));
             }
             "apple_common.apple_toolchain" => {
                 return Ok(Value::Struct(Arc::new(StructValue::default())));
@@ -976,7 +985,10 @@ impl PackageLoader {
                 f.insert("name".into(), Value::Label(lbl));
                 f.insert("mandatory".into(), Value::Bool(mandatory));
                 f.insert("_toolchain_type".into(), Value::Bool(true));
-                return Ok(Value::Struct(Arc::new(StructValue::new(f))));
+                return Ok(Value::Struct(Arc::new(StructValue::new_builtin(
+                    f,
+                    "toolchain_type",
+                ))));
             }
             n if n.starts_with("config.") => {
                 return self.config_fn(ctx, &n[7..], pos, kw);

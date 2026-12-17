@@ -431,6 +431,16 @@ fn provider(name: &str) -> Value {
     }
 }
 
+fn mk_builtin(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
+    Value::Struct(Arc::new(StructValue::new_builtin(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        type_name,
+    )))
+}
+
 fn mk_struct(fields: Vec<(&str, Value)>) -> Value {
     Value::Struct(Arc::new(StructValue::new(
         fields
@@ -447,13 +457,16 @@ fn install_analysis_modules(ctx: &mut EvalContext) {
     let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
     ctx.globals.insert(
         "platform_common".into(),
-        mk_struct(vec![
-            ("ToolchainInfo", provider("ToolchainInfo")),
-            ("PlatformInfo", provider("PlatformInfo")),
-            ("ConstraintValueInfo", provider("ConstraintValueInfo")),
-            ("ConstraintSettingInfo", provider("ConstraintSettingInfo")),
-            ("TemplateVariableInfo", provider("TemplateVariableInfo")),
-        ]),
+        mk_builtin(
+            "platform_common",
+            vec![
+                ("ToolchainInfo", provider("ToolchainInfo")),
+                ("PlatformInfo", provider("PlatformInfo")),
+                ("ConstraintValueInfo", provider("ConstraintValueInfo")),
+                ("ConstraintSettingInfo", provider("ConstraintSettingInfo")),
+                ("TemplateVariableInfo", provider("TemplateVariableInfo")),
+            ],
+        ),
     );
     // `apple_common.apple_toolchain()` is called while loading rules_cc (`objc_common.bzl`).
     ctx.globals.entry("apple_common".into()).and_modify(|v| {

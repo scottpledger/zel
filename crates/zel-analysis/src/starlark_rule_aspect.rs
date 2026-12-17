@@ -796,7 +796,7 @@ fn apply_aspect_path(
             rule_make_vars.insert(k.clone(), v.clone());
         }
 
-        let rule_struct = mk_struct(vec![
+        let rule_struct = crate::starlark_rule::mk_builtin("rule_attributes", vec![
             ("kind", Value::String(rule.rule_class.clone())),
             ("attr", rule_bundle.attr_struct()),
             ("file", Value::Struct(Arc::new(StructValue::new(rule_bundle.file_fields.clone())))),
