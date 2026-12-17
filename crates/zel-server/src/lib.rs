@@ -2109,7 +2109,9 @@ impl BlazeRuntime {
                 }
             }
         }
-        if command == "coverage" {
+        if command == "coverage"
+            || (command == "test" && exec_phase::opt_bool(&parsed, "collect_code_coverage", false))
+        {
             for flag in ["coverage_support", "coverage_report_generator"] {
                 if let Some(lbl) = exec_phase::opt_last(&parsed, flag) {
                     if lbl.starts_with("//") || lbl.starts_with('@') {
@@ -3401,6 +3403,9 @@ impl BlazeRuntime {
                 && skipped_tests.is_empty()
                 && analysis.skipped_incompatible.is_empty();
             exec_phase::add_test_proc(&mut build_out.proc, &out.proc);
+            for (name, path) in &out.coverage_logs {
+                obs.add_tool_log(name, path);
+            }
             test_stats = Some(out);
         } else if (command == "test" || command == "coverage") && !perform_execution {
             let test_count = configured_targets.iter().filter(|ct| ct.is_test).count();

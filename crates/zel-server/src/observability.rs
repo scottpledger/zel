@@ -309,6 +309,8 @@ pub(crate) struct BuildObserver {
     /// Events announced by `BuildStarted` that Bazel posts later (canonical command line, workspace
     /// status): released in order by `analysis_done`, or by `finish` if analysis never completed.
     late_nodes: std::sync::Mutex<std::collections::VecDeque<zel_events::bep::BuildEventNode>>,
+    /// Extra `BuildToolLogs` entries (name, path), e.g. the combined coverage reports.
+    tool_logs: std::sync::Mutex<Vec<(String, String)>>,
     patterns: std::sync::Mutex<Vec<String>>,
     working_dir: std::sync::Mutex<Option<String>>,
     build_started: std::sync::atomic::AtomicBool,
@@ -842,6 +844,7 @@ impl BuildObserver {
             workspace_dir: std::sync::Mutex::new(workspace_dir.to_string()),
             stats: Default::default(),
             late_nodes: Default::default(),
+            tool_logs: Default::default(),
             patterns: Default::default(),
             working_dir: Default::default(),
             build_started: Default::default(),
@@ -868,6 +871,14 @@ impl BuildObserver {
             }
             *self.skyframe_executor.lock().unwrap() = Some(executor);
         }
+    }
+
+    /// Registers a file to be published in the `BuildToolLogs` event.
+    pub(crate) fn add_tool_log(&self, name: &str, path: &str) {
+        self.tool_logs
+            .lock()
+            .unwrap()
+            .push((name.to_string(), path.to_string()));
     }
 
     pub(crate) fn invocation_id(&self) -> &str {
@@ -1845,7 +1856,8 @@ impl BuildObserver {
                     failure,
                 ));
             }
-            r.post_bep_node(BepBuilder::build_tool_logs(&[]));
+            let tool_logs = self.tool_logs.lock().unwrap().clone();
+            r.post_bep_node(BepBuilder::build_tool_logs(&tool_logs));
             r.post_bep_node(BepBuilder::build_metrics(
                 self.build_metrics_msg(critical_path_ns),
             ));
