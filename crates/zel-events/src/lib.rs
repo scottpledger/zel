@@ -341,7 +341,7 @@ pub trait EventHandler: Send + Sync {
 }
 
 /// Identity of a transport (its allocation address), as Bazel matches closed transports.
-fn transport_id(t: &Arc<dyn BuildEventTransport>) -> usize {
+pub(crate) fn transport_id(t: &Arc<dyn BuildEventTransport>) -> usize {
     Arc::as_ptr(t) as *const () as usize
 }
 
@@ -573,6 +573,25 @@ impl Reporter {
     /// Adds a BEP transport (must be called before the first BEP event).
     pub fn add_bep_transport(&self, t: Arc<dyn BuildEventTransport>) {
         self.bep.lock().unwrap().transports.push(t);
+        self.announce_bep_transports();
+    }
+
+    /// `AnnounceBuildEventTransportsEvent`: tells the handlers which transports are open.
+    fn announce_bep_transports(&self) {
+        let announced: Vec<(usize, String)> = self
+            .bep
+            .lock()
+            .unwrap()
+            .transports
+            .iter()
+            .map(|t| (transport_id(t), t.name()))
+            .collect();
+        if announced.is_empty() {
+            return;
+        }
+        for h in self.handlers.lock().unwrap().clone() {
+            h.bep_transports_announced(&announced);
+        }
     }
 
     /// Opens `--build_event_{json,binary,text}_file` transports; returns error messages for the
@@ -588,17 +607,8 @@ impl Reporter {
                 Err(e) => errors.push(e),
             }
         }
-        let announced: Vec<(usize, String)> = st
-            .transports
-            .iter()
-            .map(|t| (transport_id(t), t.name()))
-            .collect();
         drop(st);
-        if !announced.is_empty() {
-            for h in self.handlers.lock().unwrap().clone() {
-                h.bep_transports_announced(&announced);
-            }
-        }
+        self.announce_bep_transports();
         errors
     }
 
@@ -737,16 +747,24 @@ impl Reporter {
 
     /// Closes the BEP stream (aborting unposted announced events) and its transports.
     pub fn finish_bep(&self) {
-        let (s, ids) = {
+        let (s, transports) = {
             let st = self.bep.lock().unwrap();
-            let ids: Vec<usize> = st.transports.iter().map(transport_id).collect();
-            (st.streamer.clone(), ids)
+            (st.streamer.clone(), st.transports.clone())
         };
-        if let Some(s) = s {
-            s.close();
-            for h in self.handlers.lock().unwrap().clone() {
-                for id in &ids {
-                    h.bep_transport_closed(*id);
+        let handlers = self.handlers.lock().unwrap().clone();
+        let on_closed = |id: usize| {
+            for h in &handlers {
+                h.bep_transport_closed(id);
+            }
+        };
+        match s {
+            // Each transport is reported closed as soon as it finishes closing.
+            Some(s) => s.close_notifying(&on_closed),
+            // No event ever created the streamer: close the transports directly.
+            None => {
+                for t in &transports {
+                    let _ = t.close();
+                    on_closed(transport_id(t));
                 }
             }
         }

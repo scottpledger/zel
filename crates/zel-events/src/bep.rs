@@ -1352,6 +1352,11 @@ impl BuildEventStreamer {
 
     /// Closes the stream, aborting anything still announced (`close`).
     pub fn close(&self) {
+        self.close_notifying(&|_| {});
+    }
+
+    /// [`Self::close`], calling `on_closed` with each transport's identity once it has closed.
+    pub fn close_notifying(&self, on_closed: &dyn Fn(usize)) {
         {
             let mut st = self.state.lock().unwrap();
             if st.closed {
@@ -1373,6 +1378,7 @@ impl BuildEventStreamer {
                     .unwrap()
                     .push(format!("{}: {e}", t.name()));
             }
+            on_closed(crate::transport_id(t));
         }
     }
 }
