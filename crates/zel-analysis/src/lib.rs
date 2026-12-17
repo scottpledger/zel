@@ -234,10 +234,11 @@ impl BuildConfigurationKey {
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "0"))
             .unwrap_or(true);
         if legacy {
-            let name = platform
-                .rsplit([':', '/'])
-                .next()
-                .unwrap_or(platform.as_str());
+            // `Label.getName()`: the target name after `:` (or the last path segment of `//a/b`).
+            let name = match platform.rsplit_once(':') {
+                Some((_, n)) => n,
+                None => platform.rsplit('/').next().unwrap_or(platform.as_str()),
+            };
             // `PlatformOptions.platformIsDefault`.
             if matches!(
                 name,
@@ -706,15 +707,22 @@ impl BuildConfigurationKey {
             // Defines dropped from the exec configuration must not keep influencing its
             // `ST-<hash>` through their recorded transition change.
             let key = "//command_line_option:define";
+            // The recorded value is Java list rendering (`[k=v, k2=v2]`).
             let filter = |v: &str| -> String {
-                v.split(',')
+                let inner = v.trim().trim_start_matches('[').trim_end_matches(']');
+                let kept: Vec<String> = inner
+                    .split(", ")
                     .filter(|e| {
-                        propagated_defines
-                            .iter()
-                            .any(|d| d == e.split('=').next().unwrap_or(e))
+                        let key = e.split('=').next().unwrap_or(e);
+                        propagated_defines.iter().any(|d| d == key)
                     })
-                    .collect::<Vec<_>>()
-                    .join(",")
+                    .map(str::to_string)
+                    .collect();
+                if kept.is_empty() {
+                    String::new()
+                } else {
+                    render_list(&kept)
+                }
             };
             if let Some(v) = out.transition_changes.get(key).cloned() {
                 let kept = filter(&v);
@@ -3151,6 +3159,41 @@ mod tests {
         set_exec_config_hook(None);
         assert_eq!(exec.compilation_mode, "//x:t.bzl%custom");
         assert!(exec.is_exec);
+    }
+
+    #[test]
+    fn exec_define_transition_change_is_filtered_from_java_list_rendering() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.transition_changes.insert(
+            "//command_line_option:define".into(),
+            "[keep=1, drop=2]".into(),
+        );
+        let set = |cfg: &mut BuildConfigurationKey, name: &str, v: build_options::ConfigValue| {
+            cfg.native.insert(
+                name.into(),
+                NativeSetting {
+                    raw: String::new(),
+                    value: v,
+                },
+            );
+        };
+        set(
+            &mut cfg,
+            "experimental_exclude_defines_from_exec_config",
+            build_options::ConfigValue::Scalar("true".into()),
+        );
+        set(
+            &mut cfg,
+            "experimental_propagate_custom_flag",
+            build_options::ConfigValue::List(vec!["keep".into()]),
+        );
+        let exec = cfg.to_exec();
+        assert_eq!(
+            exec.transition_changes
+                .get("//command_line_option:define")
+                .map(String::as_str),
+            Some("[keep=1]")
+        );
     }
 
     #[test]
