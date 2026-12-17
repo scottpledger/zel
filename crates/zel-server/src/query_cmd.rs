@@ -244,9 +244,10 @@ impl BlazeRuntime {
                     .any(|s| !s.trim().is_empty()));
         let expr_str = match read_query(&parsed, &cwd, cmd_kind, allow_empty) {
             Ok(q) => q,
-            Err(_) => {
+            Err(msg) => {
                 // `QueryEnvironmentBasedCommand` returns `BlazeCommandResult.failureDetail(..)`
                 // for `QueryException`s of `QueryOptionHelper.readQuery` without reporting them.
+                crate::failure::set_read_query_failure(&msg);
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
@@ -270,6 +271,9 @@ impl BlazeRuntime {
                     None
                 };
                 let outcome = zel_query::run_query(&resolver, &expr_str, &opts, &fmt);
+                if outcome.exit_code != 0 {
+                    classify_query_failure(cmd_kind, &expr_str, &outcome.stderr);
+                }
                 if let Some((file_path, mut f)) = opened_file.take() {
                     if let Err(code) =
                         finish_query_output_file(&file_path, &mut f, &outcome.stdout, stderr)
@@ -301,6 +305,38 @@ impl BlazeRuntime {
     }
 }
 
+/// Attaches the `Query`/`ConfigurableQuery`/`ActionQuery` failure detail Bazel reports for a
+/// command that failed with `lines` on stderr (parse failures, invalid output format, ...).
+pub(crate) fn classify_query_failure(cmd_kind: &str, expr: &str, lines: &[String]) {
+    for l in lines {
+        let Some(msg) = l.strip_prefix("ERROR: ") else {
+            continue;
+        };
+        if msg.starts_with("Error while parsing '") {
+            if cmd_kind == "aquery"
+                && msg.contains("with --skyframe_state is currently not supported")
+            {
+                crate::failure::set_pending(
+                    "action_query",
+                    "SKYFRAME_STATE_WITH_COMMAND_LINE_EXPRESSION",
+                    msg,
+                );
+            } else {
+                crate::failure::set_query_parse_failure(cmd_kind, expr, msg);
+            }
+            return;
+        }
+        if cmd_kind == "query" && msg.starts_with("Invalid output format '") {
+            crate::failure::set_pending("query", "OUTPUT_FORMAT_INVALID", msg);
+            return;
+        }
+        if cmd_kind == "query" && msg.starts_with("--experimental_graphless_query requires") {
+            crate::failure::set_pending("query", "GRAPHLESS_PREREQ_UNMET", msg);
+            return;
+        }
+    }
+}
+
 pub(crate) fn open_query_output_file(
     path: &std::path::Path,
     stderr: &mut Vec<u8>,
@@ -308,10 +344,9 @@ pub(crate) fn open_query_output_file(
     match std::fs::File::create(path) {
         Ok(f) => Ok(f),
         Err(_) => {
-            writeln_bytes(
-                stderr,
-                &format!("ERROR: Could not open query output file {}", path.display()),
-            );
+            let msg = format!("Could not open query output file {}", path.display());
+            crate::failure::set_pending("query", "QUERY_OUTPUT_WRITE_FAILURE", msg.clone());
+            writeln_bytes(stderr, &format!("ERROR: {msg}"));
             Err(ExitCode::LOCAL_ENVIRONMENTAL_ERROR)
         }
     }
@@ -325,13 +360,9 @@ pub(crate) fn finish_query_output_file(
 ) -> Result<(), ExitCode> {
     use std::io::Write;
     if f.write_all(data).is_err() || f.flush().is_err() {
-        writeln_bytes(
-            stderr,
-            &format!(
-                "ERROR: Could not close query output file {}",
-                path.display()
-            ),
-        );
+        let msg = format!("Could not close query output file {}", path.display());
+        crate::failure::set_pending("query", "QUERY_OUTPUT_WRITE_FAILURE", msg.clone());
+        writeln_bytes(stderr, &format!("ERROR: {msg}"));
         return Err(ExitCode::LOCAL_ENVIRONMENTAL_ERROR);
     }
     Ok(())
