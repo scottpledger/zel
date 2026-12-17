@@ -6708,6 +6708,59 @@ bad = rule(implementation = _bad)
 }
 
 #[test]
+fn filegroup_and_genrule_carry_baseline_coverage_fields() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    f = ctx.actions.declare_file("base.dat")
+    ctx.actions.write(f, "x")
+    return [coverage_common.instrumented_files_info(ctx, baseline_coverage_files = [f])]
+
+probe = rule(implementation = _impl)
+
+def _read(ctx):
+    for d in ctx.attr.deps:
+        info = d[InstrumentedFilesInfo]
+        info.baseline_coverage_files.to_list()
+        info.reported_to_actual_sources.to_list()
+    return []
+
+reader = rule(implementation = _read, attrs = {"deps": attr.label_list()})
+"#,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'probe', 'reader')\nprobe(name = 'p')\nfilegroup(name = 'fg', srcs = [':p'])\ngenrule(name = 'g', outs = ['o.txt'], cmd = 'touch $@')\nreader(name = 'r', deps = [':g'])\n",
+        ),
+    ]);
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("collect_code_coverage".into(), "true".into());
+    let r = TargetResolver::new(
+        PackageLoader::new(LoaderConfig::new(
+            ws.fs.clone(),
+            Arc::new(SimpleRepoResolver::new(ws.root.clone())),
+        )),
+        AnalysisConfig::new(),
+    );
+    let fg = r
+        .analyze(&Label::parse_canonical("//:fg").unwrap(), &cfg)
+        .unwrap();
+    assert_eq!(
+        fg.instrumented_files
+            .as_ref()
+            .unwrap()
+            .baseline_coverage_files
+            .len(),
+        1
+    );
+    r.analyze(&Label::parse_canonical("//:r").unwrap(), &cfg)
+        .unwrap();
+}
+
+#[test]
 fn cc_common_get_tool_for_action_errors_on_unconfigured_and_resolves_disabled_action_config() {
     let ws = Ws::new(&[
         (
