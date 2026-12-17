@@ -623,12 +623,15 @@ pub fn dirent_names(
     names
 }
 
+/// Resolves a repo name to its repo mapping.
+pub type RepoMappingLookup<'a> = &'a dyn Fn(&str) -> Option<BTreeMap<String, String>>;
+
 pub fn recorded_inputs_outdated_with_lookup(
     inputs: &[String],
     env: &BTreeMap<String, String>,
     workspace: &std::path::Path,
     external: &std::path::Path,
-    repo_mapping_lookup: Option<&dyn Fn(&str) -> Option<BTreeMap<String, String>>>,
+    repo_mapping_lookup: Option<RepoMappingLookup<'_>>,
 ) -> Option<String> {
     let resolve = |p: &str| -> Option<std::path::PathBuf> {
         if let Some(rest) = p.strip_prefix("@@").or_else(|| p.strip_prefix('@')) {
