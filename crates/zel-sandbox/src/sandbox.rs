@@ -2832,13 +2832,17 @@ impl SandboxRunner {
 }
 
 fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dest_dir)?;
-    for entry in std::fs::read_dir(src_dir)? {
-        let entry = entry?;
+    io_context(
+        std::fs::create_dir_all(dest_dir),
+        "stage: create_dir_all",
+        dest_dir,
+    )?;
+    for entry in io_context(std::fs::read_dir(src_dir), "stage: read_dir", src_dir)? {
+        let entry = io_context(entry, "stage: next entry of", src_dir)?;
         let name = entry.file_name();
         let src = entry.path();
         let dest = dest_dir.join(&name);
-        let md = std::fs::symlink_metadata(&src)?;
+        let md = io_context(std::fs::symlink_metadata(&src), "stage: stat", &src)?;
         if md.is_dir() {
             stage_runfiles_dir(&src, &dest)?;
         } else if std::fs::symlink_metadata(&dest).is_err() {
@@ -2849,7 +2853,11 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
                 } else {
                     src.clone()
                 };
-                std::os::unix::fs::symlink(&target, &dest)?;
+                io_context(
+                    std::os::unix::fs::symlink(&target, &dest),
+                    "stage: symlink",
+                    &dest,
+                )?;
             }
             #[cfg(windows)]
             {
