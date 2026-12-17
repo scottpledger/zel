@@ -83,6 +83,9 @@ pub struct BuildConfigurationKey {
     pub options: BTreeMap<String, String>,
     /// `--platforms` (target platform labels).
     pub platforms: Vec<String>,
+    /// The top-level configuration an exec configuration was derived from; the baseline of
+    /// `--experimental_output_directory_naming_scheme=diff_against_baseline` (`None` otherwise).
+    pub exec_baseline: Option<Box<BuildConfigurationKey>>,
     /// Options whose value differs from the baseline (top-level) configuration, as rendered by
     /// Java's `toString` (`[a, b]` for lists). Drives the `ST-<hash>` suffix of the output
     /// directory name; `cpu`, `compilation_mode` and `platform_suffix` never appear here (they
@@ -322,6 +325,7 @@ impl BuildConfigurationKey {
             flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
+            exec_baseline: None,
             transition_changes: BTreeMap::new(),
             transition_baseline: BTreeMap::new(),
             env: zel_util::action_env::EnvConfig::default(),
@@ -858,6 +862,15 @@ impl BuildConfigurationKey {
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
         }
+        out.exec_baseline =
+            if self.naming_scheme() == OutputDirectoryNamingScheme::DiffAgainstBaseline {
+                match &self.exec_baseline {
+                    Some(b) if self.is_exec => Some(b.clone()),
+                    _ => Some(Box::new(self.top_level_baseline())),
+                }
+            } else {
+                None
+            };
         out
     }
 
@@ -910,6 +923,7 @@ impl BuildConfigurationKey {
     fn top_level_baseline(&self) -> BuildConfigurationKey {
         let mut b = self.clone();
         b.is_exec = false;
+        b.exec_baseline = None;
         b.transition_changes.clear();
         b.transition_baseline.clear();
         b.post_exec.clear();
@@ -984,7 +998,11 @@ impl BuildConfigurationKey {
         } else {
             // `diff_against_baseline` in an exec configuration: diff against the top-level
             // configuration (a test-trimmed one when this configuration is trimmed).
-            let mut base = self.top_level_baseline().untrimmed_build_options();
+            let baseline_key = match &self.exec_baseline {
+                Some(b) => (**b).clone(),
+                None => self.top_level_baseline(),
+            };
+            let mut base = baseline_key.untrimmed_build_options();
             if !to.fragments.contains_key(build_options::TEST_OPTIONS) {
                 base = base.trim_test_configuration();
             }

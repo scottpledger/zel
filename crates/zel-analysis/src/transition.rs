@@ -352,6 +352,17 @@ pub fn set_setting(
         cfg.flag_values.insert(key.to_string(), s.clone());
     }
     if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
+        // The legacy naming scheme hashes `affected by Starlark transition`, which includes
+        // options explicit in the directory name; remember the touch.
+        if cfg
+            .option_str("experimental_output_directory_naming_scheme")
+            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+            && before_java.as_deref() != Some(new_java.as_str())
+        {
+            cfg.transition_baseline
+                .entry(key.to_string())
+                .or_insert(before_java);
+        }
         return Ok(());
     }
     let baseline = cfg
