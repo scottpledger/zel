@@ -542,7 +542,7 @@ pub(crate) fn test_suite(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     }
                 }
             }
-            if !dep_tags.is_empty() && !matches_suite_tags(&dep_tags) {
+            if !matches_suite_tags(&dep_tags) {
                 continue;
             }
             transitive_tests.push(Value::Label(actual.label.clone()));

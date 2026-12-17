@@ -802,38 +802,76 @@ impl BlazeRuntime {
                 })?;
                 let mut best_rule: Option<zel_packages::Target> = None;
                 let target_name = r.label().name();
-                for t in pkg.targets.values() {
-                    if let zel_packages::Target::Rule(rule) = t {
-                        let mut has_dep = false;
-                        match rule.attr_or_default("srcs") {
-                            Some(zel_packages::attr::AttrValue::StrList(srcs)) => {
-                                if srcs.iter().any(|s| {
-                                    s == target_name || s.ends_with(&format!(":{target_name}"))
-                                }) {
-                                    has_dep = true;
-                                }
+                // Candidates in BUILD declaration order (`target_locations` carry `file:line:col`).
+                let decl_pos = |name: &str| -> (usize, usize) {
+                    let mut it = pkg
+                        .target_locations
+                        .get(name)
+                        .map(|l| l.rsplitn(3, ':').collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter();
+                    let col = it.next().and_then(|c| c.parse().ok()).unwrap_or(usize::MAX);
+                    let line = it.next().and_then(|c| c.parse().ok()).unwrap_or(usize::MAX);
+                    (line, col)
+                };
+                let mut rules: Vec<&zel_packages::RuleInstance> = pkg
+                    .targets
+                    .values()
+                    .filter_map(|t| match t {
+                        zel_packages::Target::Rule(rule) => Some(rule),
+                        _ => None,
+                    })
+                    .collect();
+                rules.sort_by_key(|rule| decl_pos(rule.label.name()));
+                let names_file =
+                    |l: &str| l == target_name || l.ends_with(&format!(":{target_name}"));
+                let src_labels = |rule: &zel_packages::RuleInstance| -> Vec<String> {
+                    match rule.attr_or_default("srcs") {
+                        Some(zel_packages::attr::AttrValue::StrList(srcs)) => srcs,
+                        Some(v) => v
+                            .labels()
+                            .iter()
+                            .map(|l| l.canonical_form().to_string())
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                // Whether `rule`'s `srcs` reach the file, through `filegroup`/`genrule` outputs.
+                let reaches = |rule: &zel_packages::RuleInstance| -> bool {
+                    let srcs = src_labels(rule);
+                    if srcs.iter().any(|s| names_file(s)) {
+                        return true;
+                    }
+                    srcs.iter().any(|s| {
+                        let n = s.rsplit(':').next().unwrap_or(s).trim_start_matches(':');
+                        match pkg.targets.get(n) {
+                            Some(zel_packages::Target::Rule(dep))
+                                if dep.rule_class == "filegroup" =>
+                            {
+                                src_labels(dep).iter().any(|x| names_file(x))
                             }
-                            Some(v) => {
-                                if v.labels().iter().any(|l| l == r.label()) {
-                                    has_dep = true;
-                                }
-                            }
-                            None => {}
+                            Some(zel_packages::Target::OutputFile {
+                                generating_rule, ..
+                            }) => generating_rule.name() == target_name,
+                            _ => false,
                         }
-                        if has_dep {
-                            let rc = &rule.rule_class;
-                            let is_preferred = (target_name.ends_with(".c")
-                                || target_name.ends_with(".cc")
-                                || target_name.ends_with(".h"))
-                                && (rc == "cc_library" || rc == "cc_binary" || rc == "cc_test");
-                            if is_preferred {
-                                best_rule = Some(t.clone());
-                                break;
-                            }
-                            if best_rule.is_none() {
-                                best_rule = Some(t.clone());
-                            }
-                        }
+                    })
+                };
+                for rule in rules {
+                    if !reaches(rule) {
+                        continue;
+                    }
+                    let rc = rule.rule_class.as_str();
+                    let is_preferred = matches!(
+                        rc,
+                        "cc_library" | "cc_binary" | "cc_test" | "java_library" | "py_library"
+                    );
+                    if is_preferred {
+                        best_rule = Some(zel_packages::Target::Rule(rule.clone()));
+                        break;
+                    }
+                    if best_rule.is_none() {
+                        best_rule = Some(zel_packages::Target::Rule(rule.clone()));
                     }
                 }
                 if let Some(rule_target) = best_rule {
@@ -1132,18 +1170,7 @@ impl BlazeRuntime {
                     if test_cmd && rule.is_test_rule() {
                         // kept: a test to run
                     } else {
-                        let mut tags = Vec::new();
-                        if let Some(zel_packages::attr::AttrValue::StrList(ts)) =
-                            rule.attr_or_default("tags")
-                        {
-                            tags = ts;
-                        }
-                        if rule.attr_or_default("local")
-                            == Some(zel_packages::attr::AttrValue::Bool(true))
-                            && !tags.iter().any(|t| t == "local")
-                        {
-                            tags.push("local".to_string());
-                        }
+                        let tags = rule.rule_tags();
                         let mut pos_filters = Vec::new();
                         let mut excluded = false;
                         for raw in &build_tag_filters {
@@ -1154,7 +1181,7 @@ impl BlazeRuntime {
                                         break;
                                     }
                                 } else {
-                                    pos_filters.push(f.trim_start_matches('+'));
+                                    pos_filters.push(f.strip_prefix('+').unwrap_or(f));
                                 }
                             }
                             if excluded {
@@ -1177,6 +1204,15 @@ impl BlazeRuntime {
             // `--test_tag_filters` select the tests to run, not the targets to build.
             let _ = &tag_filters;
             if has_wildcard && r.target_kind() == "test_suite rule" {
+                continue;
+            }
+            let expand_suites = crate::exec_phase::opt_bool(parsed, "expand_test_suites", true);
+            let is_suite =
+                matches!(r, zel_packages::Target::Rule(rule) if rule.rule_class == "test_suite");
+            if is_suite && !expand_suites {
+                if !root_labels.contains(r.label()) {
+                    root_labels.push(r.label().clone());
+                }
                 continue;
             }
             match resolver.expand_test_suites(r.label(), &[]) {

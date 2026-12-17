@@ -1968,6 +1968,31 @@ impl BlazeRuntime {
         }
         let mut excluded_suite_tests: std::collections::HashSet<zel_cmdline::Label> =
             std::collections::HashSet::new();
+        // `--build_manual_tests`: `manual` tests picked up only by a wildcard are built, not run.
+        let mut manual_wildcard_tests: std::collections::HashSet<zel_cmdline::Label> =
+            std::collections::HashSet::new();
+        if (command == "test" || command == "coverage") && build_manual_tests {
+            let mut explicit: std::collections::HashSet<zel_cmdline::Label> =
+                std::collections::HashSet::new();
+            for p in &patterns {
+                let p = p.strip_prefix('-').unwrap_or(p);
+                if !(p.contains("...") || p.ends_with(":all") || p.ends_with(":*")) {
+                    for t in resolver.resolve_patterns(&[p.to_string()]).targets {
+                        explicit.insert(t.label().clone());
+                    }
+                }
+            }
+            for rt in &resolved_targets {
+                if let zel_packages::Target::Rule(rule) = rt {
+                    if rule.is_test_rule()
+                        && rt.has_tag("manual")
+                        && !explicit.contains(&rule.label)
+                    {
+                        manual_wildcard_tests.insert(rule.label.clone());
+                    }
+                }
+            }
+        }
         if command == "test" || command == "coverage" {
             let expand_suites = exec_phase::opt_bool(&parsed, "expand_test_suites", true);
             if expand_suites {
@@ -3317,9 +3342,11 @@ impl BlazeRuntime {
                 .map(|t| (t.label().canonical_form(), t.clone()))
                 .collect();
             let mut test_configured = configured_targets.clone();
-            if !excluded_suite_tests.is_empty() {
+            if !excluded_suite_tests.is_empty() || !manual_wildcard_tests.is_empty() {
                 for ct in &mut test_configured {
-                    if excluded_suite_tests.contains(&ct.label) {
+                    if excluded_suite_tests.contains(&ct.label)
+                        || manual_wildcard_tests.contains(&ct.label)
+                    {
                         ct.is_test = false;
                     }
                 }
