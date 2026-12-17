@@ -3446,6 +3446,7 @@ fn execute_action_with_rewind(
             tools,
             unused_inputs_list,
             java_compile,
+            resource_set,
             ..
         } => {
             for so in spawn_outputs {
@@ -3735,10 +3736,28 @@ fn execute_action_with_rewind(
                 }
                 announce(zel_events::SpawnPhase::Scheduling, "");
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
-                let _held = opts.runtime.as_ref().map(|r| {
-                    r.resources
-                        .acquire(&resources::ResourceSet::default_action())
-                });
+                // The action's `resource_set` with its `cpu:*` / `resources:*` execution
+                // requirements and `exec_properties` applied (invalid or untracked requests fail).
+                let _held = match opts.runtime.as_ref() {
+                    Some(r) => {
+                        let acquired =
+                            resources::ResourceSet::for_spawn(resource_set, execution_info)
+                                .and_then(|rs| r.resources.acquire(&rs));
+                        match acquired {
+                            Ok(h) => Some(h),
+                            Err(msg) => {
+                                return Ok(fail(
+                                    vec![format!("ERROR: {loc}: {msg}")],
+                                    1,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 if builtin_ijar || opts.runtime.is_none() {
                     announce(zel_events::SpawnPhase::Running, "local");
                 }
@@ -5202,6 +5221,7 @@ mod tests {
             unused_inputs_list: None,
             java_compile: None,
             deferred_command_line: None,
+            resource_set: Default::default(),
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -5559,6 +5579,7 @@ mod tests {
                         unused_inputs_list: None,
                         java_compile: None,
                         deferred_command_line: None,
+                        resource_set: Default::default(),
                     });
                 }
                 Ok(acts)

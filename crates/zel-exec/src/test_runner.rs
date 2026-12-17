@@ -1088,20 +1088,22 @@ fn run_attempt(
     let res = match exec {
         // Through the strategy registry (remote / dynamic / sandboxed / local ...), holding the
         // test's resources for the duration of the spawn.
-        Some(e) => {
-            let _held = e.runtime.resources.acquire(&e.resources);
-            let desc = format!("Testing {}", spec.label);
-            let exec_res = if hooks.stream_out.is_some() {
-                e.runtime
-                    .execute_with_hooks(&sp, &desc, &execroot, &fs, e.reporter, &hooks)
-            } else {
-                e.runtime.execute(&sp, &desc, &execroot, &fs, e.reporter)
-            };
-            match exec_res {
-                Ok(r) => r,
-                Err(msg) => Err(std::io::Error::other(format!("{} failed: {msg}", desc))),
+        Some(e) => match e.runtime.resources.acquire(&e.resources) {
+            Err(msg) => Err(std::io::Error::other(msg)),
+            Ok(_held) => {
+                let desc = format!("Testing {}", spec.label);
+                let exec_res = if hooks.stream_out.is_some() {
+                    e.runtime
+                        .execute_with_hooks(&sp, &desc, &execroot, &fs, e.reporter, &hooks)
+                } else {
+                    e.runtime.execute(&sp, &desc, &execroot, &fs, e.reporter)
+                };
+                match exec_res {
+                    Ok(r) => r,
+                    Err(msg) => Err(std::io::Error::other(format!("{} failed: {msg}", desc))),
+                }
             }
-        }
+        },
         None => zel_sandbox::execute_spawn_local_with(&sp, &execroot, &fs, &hooks),
     };
     hooks.stream_out = None;

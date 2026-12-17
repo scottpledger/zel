@@ -95,6 +95,8 @@ pub(crate) struct ExecConfig {
     pub digest: DigestFunction,
     pub experimental_cpu_load_scheduling: bool,
     pub experimental_memory_load_scheduling: bool,
+    /// `--allow_one_action_on_resource_unavailable`.
+    pub allow_one_action_on_resource_unavailable: bool,
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
@@ -457,6 +459,11 @@ pub(crate) fn exec_config_with_env(
             "experimental_memory_load_scheduling",
             false,
         ),
+        allow_one_action_on_resource_unavailable: opt_bool(
+            parsed,
+            "allow_one_action_on_resource_unavailable",
+            true,
+        ),
     })
 }
 
@@ -804,6 +811,7 @@ pub(crate) fn build_runtime(
     let mut resources = resources;
     resources.cpu_load_scheduling = cfg.experimental_cpu_load_scheduling;
     resources.memory_load_scheduling = cfg.experimental_memory_load_scheduling;
+    resources.allow_one_when_unavailable = cfg.allow_one_action_on_resource_unavailable;
     Ok(Arc::new(ExecRuntime {
         registry: cfg.registry,
         sandbox_runners: runners,
@@ -2968,7 +2976,13 @@ pub(crate) fn run_tests(
             info.entry("no-sandbox".into())
                 .or_insert_with(|| "1".into());
         }
-        let resources = resources::ResourceSet::for_test(&attrs.size, &attrs.tags);
+        let resources = resources::ResourceSet::try_for_test(&attrs.size, &attrs.tags)
+            .unwrap_or_else(|e| {
+                // Invalid `cpu:` / `resources:` tags are ignored (size defaults apply) with a
+                // warning instead of silently accepting bogus values.
+                reporter.handle(zel_events::Event::warning(None, format!("{label}: {e}")));
+                resources::ResourceSet::for_test(&attrs.size, &[])
+            });
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
             inputs,

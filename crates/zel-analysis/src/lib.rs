@@ -1955,6 +1955,8 @@ pub enum ActionAnalysisMetadata {
         java_compile: Option<Box<JavaCompileSpec>>,
         /// Original spawn when its command line must be evaluated after input discovery.
         deferred_command_line: Option<Box<Action>>,
+        /// Resources the spawn asks for (`Spawn.getLocalResources` / `ctx.actions.run(resource_set=)`).
+        resource_set: crate::action::ResourceSet,
     },
     FileWriteAction {
         owner: Label,
