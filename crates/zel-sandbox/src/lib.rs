@@ -408,6 +408,13 @@ impl ExpandedInput {
     }
 }
 
+/// Guards the shared `<tool>.runfiles` trees in the exec root. The executor re-syncs a tool's
+/// tree (deleting and re-creating symlinks) before every spawn that uses the tool, while other
+/// spawns copy that tree into their sandboxes; without this lock a sandbox setup can see a
+/// half-rewritten tree and fail with `No such file or directory`. Writers take it exclusively
+/// for the sync, sandbox staging takes it shared.
+pub static TOOL_RUNFILES_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 /// `RunfilesTreeUpdater`: per-updater permanent deduplication of runfiles tree updates.
 #[derive(Default)]
 pub struct RunfilesTreeUpdater {

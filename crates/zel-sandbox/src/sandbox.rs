@@ -2247,6 +2247,9 @@ impl SandboxRunner {
             let rf_src = self.exec_root.join(&rf_rel);
             if rf_src.is_dir() {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
+                let _rf_guard = crate::TOOL_RUNFILES_LOCK
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
                 io_context(
                     stage_runfiles_dir(&rf_src, &rf_dest),
                     "staging runfiles tree",
