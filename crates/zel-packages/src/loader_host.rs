@@ -3344,7 +3344,7 @@ impl PackageLoader {
         let toolchains: Vec<Value> = seq("toolchains")?
             .into_iter()
             .map(|v| match &v {
-                Value::String(s) if s.starts_with('@') || s.starts_with("//") || s.starts_with(':') => {
+                Value::String(s) => {
                     crate::attr::convert_label(s, &cctx).map(Value::Label).unwrap_or(v)
                 }
                 _ => v,
