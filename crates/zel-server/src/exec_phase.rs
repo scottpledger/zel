@@ -3847,7 +3847,10 @@ pub(crate) fn run_tests(
             // `coverage.dat` and no target has a baseline report) there is no report to build.
             let any_cov_artifact = jobs
                 .iter()
-                .any(|j| j.spec.test_log_dir.join("coverage.dat").exists());
+                .any(|j| j.spec.test_log_dir.join("coverage.dat").exists())
+                || results
+                    .iter()
+                    .any(|(_, _, r)| r.as_ref().is_some_and(|r| r.cached));
             if !any_cov_artifact && baselines.is_empty() {
                 live_out.extend_from_slice(
                     b"ERROR: Cannot generate coverage report - no coverage information was collected\n",
@@ -3949,7 +3952,7 @@ pub(crate) fn run_tests(
                             .output();
                         match res {
                             Ok(o) if o.status.success() => {
-                                gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
+                                // The merger's own "no coverage found" warning is reported below.
                                 if !out_file.exists() {
                                     let _ = std::fs::write(&out_file, b"");
                                 }
@@ -3976,14 +3979,16 @@ pub(crate) fn run_tests(
                         }
                     }
                 }
-                coverage_logs.push((
-                    if rep == "_baseline_report.dat" {
-                        "baseline_report.lcov".to_string()
-                    } else {
-                        "coverage_report.lcov".to_string()
-                    },
-                    out_file.to_string_lossy().into_owned(),
-                ));
+                if out_file.exists() {
+                    coverage_logs.push((
+                        if rep == "_baseline_report.dat" {
+                            "baseline_report.lcov".to_string()
+                        } else {
+                            "coverage_report.lcov".to_string()
+                        },
+                        out_file.to_string_lossy().into_owned(),
+                    ));
+                }
                 gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
                 if custom_gen.is_none()
                     && std::fs::metadata(&out_file)
