@@ -2129,6 +2129,20 @@ impl PackageLoader {
             if let Some(allowed) = &attr.allowed_values {
                 check_allowed_values(allowed, &conv, k).map_err(|e| herr(ctx, e))?;
             }
+            if k == "shard_count" && rc.name.ends_with("_test") {
+                if let AttrValue::Int(n) = &conv {
+                    if !(0..=50).contains(n) {
+                        return Err(herr(
+                            ctx,
+                            format!(
+                                "in shard_count attribute of {} rule {}: Invalid shard count {n}: must be between 0 and 50 inclusive",
+                                rc.name,
+                                label.canonical_form()
+                            ),
+                        ));
+                    }
+                }
+            }
             if attr.non_empty && conv.is_empty() {
                 return Err(herr(
                     ctx,

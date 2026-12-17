@@ -4625,7 +4625,7 @@ impl BlazeRuntime {
                         let abs = if p.is_absolute() {
                             p
                         } else {
-                            std::path::PathBuf::from(self.dirs.workspace_dir.path_string()).join(p)
+                            std::path::PathBuf::from(&client_cwd).join(p)
                         };
                         abs.join("_tmp")
                     }
@@ -4723,7 +4723,9 @@ impl BlazeRuntime {
                             run_base.insert(n, v.clone());
                         }
                     }
-                    _ => {}
+                    zel_util::action_env::EnvVar::Unset(n) => {
+                        run_base.remove(&n);
+                    }
                 }
             }
         }
