@@ -1061,10 +1061,20 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
     };
     let asp_support = files("coverage_support_files")?;
     let asp_baseline = files("baseline_coverage_files")?;
-    let asp_reported = match get_field(fields, "reported_to_actual_sources") {
-        Some(val @ Value::Depset(_)) => val.clone(),
-        _ => files_depset(&[]),
-    };
+    // `reported_to_actual_sources`: union of the target's existing mapping and the aspect's.
+    let mut reported_parts: Vec<Arc<zel_starlark::Depset>> = Vec::new();
+    if let Some(Value::ProviderInstance { fields: prev, .. }) = ct.providers.get("InstrumentedFilesInfo") {
+        if let Some(Value::Depset(d)) = get_field(prev, "reported_to_actual_sources") {
+            reported_parts.push(d.clone());
+        }
+    }
+    if let Some(Value::Depset(d)) = get_field(fields, "reported_to_actual_sources") {
+        reported_parts.push(d.clone());
+    }
+    let asp_reported = Value::Depset(Arc::new(
+        zel_starlark::Depset::new(zel_starlark::DepsetOrder::Default, vec![], reported_parts)
+            .map_err(|e| e.0)?,
+    ));
 
     let mut merged = ct.instrumented_files.clone().unwrap_or_default();
     merged.instrumented_files.extend(asp_inst);
