@@ -2659,6 +2659,23 @@ impl BlazeRuntime {
                 &format!("WARNING: {loc}{l} is a source file, nothing will be built for it. If you want to build a target that consumes this file, try --compile_one_dependency"),
             );
         }
+        // Roots rewritten by test-suite expansion or `--compile_one_dependency` are not in
+        // `resolved_targets`; load them so `TargetConfigured` can report their attributes.
+        let mut bep_targets = resolved_targets.clone();
+        for ct in &analysis.configured {
+            if root_labels.contains(&ct.label.canonical_form())
+                && !bep_targets.iter().any(|t| t.label() == &ct.label)
+            {
+                if let Some(t) = resolver
+                    .resolve_patterns(&[ct.label.canonical_form()])
+                    .targets
+                    .into_iter()
+                    .next()
+                {
+                    bep_targets.push(t);
+                }
+            }
+        }
         obs.analysis_done(
             &patterns,
             &analysis.configured,
@@ -2666,7 +2683,7 @@ impl BlazeRuntime {
             config.cpu.as_str(),
             &parsed.compilation_mode,
             self.dirs.execroot().path_string(),
-            &resolved_targets,
+            &bep_targets,
         );
 
         let explain_present = parsed.get_str("explain").is_some();

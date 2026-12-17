@@ -1241,10 +1241,12 @@ impl BuildObserver {
                 if let Some(zel_packages::attr::AttrValue::StrList(l)) = r.attr_or_default("tags") {
                     tags = l;
                 }
-                if ct.is_test {
+                // `TargetUtils.isTestRule`; analysis clears `is_test` on roots excluded by filters.
+                if ct.is_test || r.rule_class.ends_with("_test") {
+                    // `TestSize.getTestSize`: an unset (empty) or unknown size is `UNKNOWN`.
                     let size = match r.attr_or_default("size") {
-                        Some(zel_packages::attr::AttrValue::Str(s)) if !s.is_empty() => s,
-                        _ => "medium".to_string(),
+                        Some(zel_packages::attr::AttrValue::Str(s)) => s,
+                        _ => String::new(),
                     };
                     test_size = Some(match size.as_str() {
                         "small" => "SMALL",
