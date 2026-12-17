@@ -40,10 +40,23 @@ pub struct SymlinkRequest<'a> {
     pub mode: ConvenienceSymlinksMode,
     pub product_name: &'a str,
     pub skip_genfiles: bool,
+    /// Top-level targets self-transition to several distinct configurations and none of them is
+    /// the top-level one (`ExecutionTool.createConvenienceSymlinks`): the configuration-specific
+    /// links (`bin`, `testlogs`, `genfiles`) would be ambiguous, so they are deleted with a warning.
+    pub ambiguous_config: bool,
 }
 
 /// Returns the (link path, target) pairs for a request, honoring `--symlink_prefix`.
 pub fn convenience_links(req: &SymlinkRequest) -> Vec<(String, String)> {
+    links_with_kind(req)
+        .into_iter()
+        .map(|(l, t, _)| (l, t))
+        .collect()
+}
+
+/// Like [`convenience_links`], with a flag marking the links that depend on the configuration
+/// (`ConfigSymlink`: `bin`, `testlogs`, `genfiles`).
+fn links_with_kind(req: &SymlinkRequest) -> Vec<(String, String, bool)> {
     let prefix = req
         .symlink_prefix
         .map(|s| s.to_string())
@@ -64,13 +77,13 @@ pub fn convenience_links(req: &SymlinkRequest) -> Vec<(String, String)> {
         .to_string_lossy()
         .into_owned();
     let mut links = vec![
-        (base(&ws_name), req.execroot.to_string()),
-        (base("out"), out_dir),
-        (base("bin"), req.bin_dir.to_string()),
-        (base("testlogs"), req.testlogs_dir.to_string()),
+        (base(&ws_name), req.execroot.to_string(), false),
+        (base("out"), out_dir, false),
+        (base("bin"), req.bin_dir.to_string(), true),
+        (base("testlogs"), req.testlogs_dir.to_string(), true),
     ];
     if !req.skip_genfiles && !req.genfiles_dir.is_empty() {
-        links.push((base("genfiles"), req.genfiles_dir.to_string()));
+        links.push((base("genfiles"), req.genfiles_dir.to_string(), true));
     }
     links
 }
@@ -83,14 +96,18 @@ pub fn bep_convenience_symlinks(req: &SymlinkRequest) -> Vec<(String, String, bo
     }
     let create = req.mode != ConvenienceSymlinksMode::Clean;
     let ws_prefix = format!("{}/", req.workspace_dir.trim_end_matches('/'));
-    convenience_links(req)
+    links_with_kind(req)
         .into_iter()
-        .map(|(link, target)| {
+        .map(|(link, target, config_dependent)| {
             let rel = link
                 .strip_prefix(&ws_prefix)
                 .unwrap_or(link.as_str())
                 .to_string();
-            (rel, target, create)
+            (
+                rel,
+                target,
+                create && !(config_dependent && req.ambiguous_config),
+            )
         })
         .collect()
 }
@@ -99,7 +116,11 @@ pub fn bep_convenience_symlinks(req: &SymlinkRequest) -> Vec<(String, String, bo
 /// (`WARNING: ...` / `INFO: ...`) in Bazel's wording.
 pub fn create_convenience_symlinks(req: &SymlinkRequest) -> Vec<String> {
     let mut msgs = Vec::new();
-    let links = convenience_links(req);
+    let all_links = links_with_kind(req);
+    let links: Vec<(String, String)> = all_links
+        .iter()
+        .map(|(l, t, _)| (l.clone(), t.clone()))
+        .collect();
     match req.mode {
         ConvenienceSymlinksMode::Ignore => return msgs,
         ConvenienceSymlinksMode::LogOnly => {
@@ -112,8 +133,21 @@ pub fn create_convenience_symlinks(req: &SymlinkRequest) -> Vec<String> {
         }
         _ => {}
     }
-    for (link, target) in &links {
+    let mut cleared: Vec<String> = Vec::new();
+    for ((link, target), (_, _, config_dependent)) in links.iter().zip(&all_links) {
         let lp = Path::new(link);
+        if *config_dependent && req.ambiguous_config && req.mode != ConvenienceSymlinksMode::Clean {
+            // `removeLink` + the "cleared convenience symlink(s)" warning.
+            if zel_vfs::is_junction_or_symlink(lp) {
+                let _ = zel_vfs::remove_junction_or_symlink(lp);
+            }
+            cleared.push(
+                lp.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+            );
+            continue;
+        }
         if req.mode == ConvenienceSymlinksMode::Clean {
             if zel_vfs::is_junction_or_symlink(lp) {
                 let _ = zel_vfs::remove_junction_or_symlink(lp);
@@ -142,6 +176,13 @@ pub fn create_convenience_symlinks(req: &SymlinkRequest) -> Vec<String> {
                 "WARNING: Failed to create convenience symlink '{link}': {e}"
             ));
         }
+    }
+    if !cleared.is_empty() {
+        msgs.push(format!(
+            "WARNING: cleared convenience symlink(s) {} because they wouldn't contain requested \
+             targets' outputs. Those targets self-transition to multiple distinct configurations",
+            cleared.join(", ")
+        ));
     }
     msgs
 }
@@ -191,7 +232,40 @@ mod tests {
                 mode,
                 product_name: "bazel",
                 skip_genfiles: true,
+                ambiguous_config: false,
             }
+        }
+
+        // Ambiguous configurations: bin/testlogs links are deleted with a warning.
+        {
+            let amb = SymlinkRequest {
+                ambiguous_config: true,
+                ..make_req(
+                    &ws_s,
+                    &er_s,
+                    None,
+                    ConvenienceSymlinksMode::Normal,
+                    &bin_fb_s,
+                    &tl_fb_s,
+                )
+            };
+            let normal = make_req(
+                &ws_s,
+                &er_s,
+                None,
+                ConvenienceSymlinksMode::Normal,
+                &bin_fb_s,
+                &tl_fb_s,
+            );
+            create_convenience_symlinks(&normal);
+            assert!(ws.join("bazel-bin").exists());
+            let msgs = create_convenience_symlinks(&amb);
+            assert!(!ws.join("bazel-bin").exists());
+            assert!(ws.join("bazel-out").exists());
+            assert!(msgs.iter().any(|m| m.starts_with(
+                "WARNING: cleared convenience symlink(s) bazel-bin, bazel-testlogs because"
+            )));
+            create_convenience_symlinks(&normal);
         }
 
         let msgs = create_convenience_symlinks(&make_req(

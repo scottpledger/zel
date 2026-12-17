@@ -940,6 +940,79 @@ pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
     salt
 }
 
+/// `PathPrettyPrinter.getPrettyPath`: rewrites `file` through the first convenience link whose
+/// target contains it. `links` are `(link path as shown to the user, link target)` pairs in
+/// precedence order; paths outside every target are returned unchanged.
+pub(crate) fn pretty_path(file: &str, links: &[(String, String)]) -> String {
+    for (link, target) in links {
+        let target = target.trim_end_matches('/');
+        if file == target {
+            return link.clone();
+        }
+        if let Some(rest) = file.strip_prefix(target).and_then(|r| r.strip_prefix('/')) {
+            return format!("{link}/{rest}");
+        }
+    }
+    file.to_string()
+}
+
+/// A pattern that matches no tag, used for `--auto_output_filter=all` (`OutputFilter.OUTPUT_NOTHING`).
+const MATCH_NOTHING_PATTERN: &str = "[^\\s\\S]";
+
+/// `AutoOutputFilter.getFilter`: the output filter regex derived from `--auto_output_filter` when
+/// `--output_filter` is unset. `None` means "show everything" (`none`, or the option is absent).
+/// `labels` are the canonical forms of the requested top-level targets.
+pub(crate) fn auto_output_filter_pattern<'a>(
+    parsed: &ParsedCommandOptions,
+    labels: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    let mode = opt_last(parsed, "auto_output_filter")?;
+    auto_output_filter_for(&mode, labels)
+}
+
+pub(crate) fn auto_output_filter_for<'a>(
+    mode: &str,
+    labels: impl Iterator<Item = &'a str>,
+) -> Option<String> {
+    const SYSTEM_ACTION_REGEX: &str = "(unknown)|@@bazel_tools//tools:internal_platform";
+    let subpackages = match mode.to_ascii_lowercase().as_str() {
+        "all" => return Some(MATCH_NOTHING_PATTERN.to_string()),
+        "packages" => false,
+        "subpackages" => true,
+        _ => return None,
+    };
+    // `getPackages`: sorted, de-duplicated package names; `//java/foo` and `//javatests/foo` are one.
+    let packages: std::collections::BTreeSet<String> = labels
+        .map(|l| {
+            let without_repo = l.find("//").map_or(l, |i| &l[i + 2..]);
+            let pkg = without_repo.split(':').next().unwrap_or("");
+            if pkg.starts_with("java/") || pkg.starts_with("javatests/") {
+                format!("java(tests)?{}", &pkg[pkg.find('/').unwrap_or(0)..])
+            } else {
+                pkg.to_string()
+            }
+        })
+        .collect();
+    let mut kept: Vec<&str> = Vec::new();
+    if subpackages {
+        let mut previous: Option<&str> = None;
+        for pkg in &packages {
+            if previous.is_some_and(|p| pkg.starts_with(&format!("{p}/"))) {
+                continue;
+            }
+            kept.push(pkg);
+            previous = Some(pkg);
+        }
+    } else {
+        kept.extend(packages.iter().map(String::as_str));
+    }
+    let end = if subpackages { "[/:]" } else { ":" };
+    Some(format!(
+        "{SYSTEM_ACTION_REGEX}|^//({}){end}",
+        kept.join("|")
+    ))
+}
+
 /// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
 /// Bazel's format, and reports which targets failed to build.
 #[allow(clippy::too_many_arguments)]
@@ -1101,7 +1174,8 @@ pub(crate) fn run_build_actions(
             proc: ProcStats::default(),
         };
     }
-    let output_filter = opt_last(parsed, "output_filter");
+    let output_filter = opt_last(parsed, "output_filter")
+        .or_else(|| auto_output_filter_pattern(parsed, top_level.iter().map(String::as_str)));
     let compiled_output_filter = output_filter
         .as_deref()
         .map(zel_exec::CompiledOutputFilter::from_pattern)
@@ -4491,6 +4565,69 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn pretty_path_uses_links_and_parent_prefix() {
+        let links = vec![
+            (
+                "../bazel-bin".to_string(),
+                "/ob/execroot/_main/bazel-out/k8-fastbuild/bin".to_string(),
+            ),
+            (
+                "../bazel-out".to_string(),
+                "/ob/execroot/_main/bazel-out".to_string(),
+            ),
+            ("../bazel-ws".to_string(), "/ob/execroot/_main".to_string()),
+        ];
+        assert_eq!(
+            pretty_path("/ob/execroot/_main/bazel-out/k8-fastbuild/bin/p/a", &links),
+            "../bazel-bin/p/a"
+        );
+        assert_eq!(
+            pretty_path("/ob/execroot/_main/bazel-out/k8-opt/bin/p/a", &links),
+            "../bazel-out/k8-opt/bin/p/a"
+        );
+        assert_eq!(
+            pretty_path("/ob/execroot/_main/external/x", &links),
+            "../bazel-ws/external/x"
+        );
+        assert_eq!(pretty_path("/elsewhere/a", &links), "/elsewhere/a");
+        assert_eq!(
+            pretty_path("/ob/execroot/_mainx/a", &links),
+            "/ob/execroot/_mainx/a"
+        );
+    }
+
+    #[test]
+    fn auto_output_filter_patterns() {
+        use zel_events::OutputFilter;
+        let labels = [
+            "//foo/bar:a",
+            "//foo/bar:b",
+            "//foo/bar/baz:c",
+            "//java/x:d",
+            "@@r//q:e",
+        ];
+        assert_eq!(auto_output_filter_for("none", labels.into_iter()), None);
+        let all = auto_output_filter_for("all", labels.into_iter()).unwrap();
+        assert!(!OutputFilter::from_regex(&all)
+            .unwrap()
+            .show_output("//foo/bar:a"));
+        let pk = auto_output_filter_for("packages", labels.into_iter()).unwrap();
+        assert_eq!(
+            pk,
+            "(unknown)|@@bazel_tools//tools:internal_platform|^//(foo/bar|foo/bar/baz|java(tests)?/x|q):"
+        );
+        let f = OutputFilter::from_regex(&pk).unwrap();
+        assert!(f.show_output("//javatests/x:t") || f.show_output("//java/x:t"));
+        assert!(f.show_output("//foo/bar:z"));
+        assert!(!f.show_output("//foo/other:z"));
+        let sp = auto_output_filter_for("subpackages", labels.into_iter()).unwrap();
+        assert!(sp.ends_with("^//(foo/bar|java(tests)?/x|q)[/:]"));
+        assert!(OutputFilter::from_regex(&sp)
+            .unwrap()
+            .show_output("//foo/bar/deep:z"));
+    }
+
     use super::*;
     use zel_exec::test_runner::{AttemptResult, TestResult, TestSpec, TestStatus};
 
