@@ -3369,6 +3369,11 @@ impl BlazeRuntime {
                     runtime: build_out.runtime.as_ref(),
                     client_env: &self.client_env(),
                     skipped_incompatible: &analysis.skipped_incompatible,
+                    main_mapping: &build_loader
+                        .config()
+                        .lookup
+                        .resolver
+                        .mapping(&zel_cmdline::RepositoryName::main()),
                 },
                 reporter,
                 stderr,

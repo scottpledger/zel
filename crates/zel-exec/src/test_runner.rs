@@ -21,6 +21,7 @@ pub enum TestStatus {
     Timeout = 3,
     Failed = 4,
     Incomplete = 5,
+    RemoteFailure = 6,
     FailedToBuild = 7,
     BlazeHaltedBeforeTesting = 8,
 }
@@ -34,12 +35,23 @@ impl TestStatus {
             Self::Timeout => "TIMEOUT",
             Self::Failed => "FAILED",
             Self::Incomplete => "INCOMPLETE",
+            Self::RemoteFailure => "REMOTE FAILURE",
             Self::FailedToBuild => "FAILED TO BUILD",
             Self::BlazeHaltedBeforeTesting => "BLAZE HALTED BEFORE TESTING",
         }
     }
+    /// `TestResult.isBlazeTestStatusPassed`: `PASSED` or `FLAKY`.
     pub fn is_passed(self) -> bool {
         matches!(self, Self::Passed | Self::Flaky)
+    }
+    /// `TestResultAggregator.aggregateStatus`: the status with the larger `BlazeTestStatus`
+    /// number takes precedence.
+    pub fn aggregate(self, other: Self) -> Self {
+        if (self as i32) > (other as i32) {
+            self
+        } else {
+            other
+        }
     }
     fn from_i32(v: u64) -> Self {
         match v {
@@ -48,6 +60,7 @@ impl TestStatus {
             3 => Self::Timeout,
             4 => Self::Failed,
             5 => Self::Incomplete,
+            6 => Self::RemoteFailure,
             7 => Self::FailedToBuild,
             8 => Self::BlazeHaltedBeforeTesting,
             _ => Self::NoStatus,
@@ -1392,6 +1405,8 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
     let mut any_flaky = false;
     let mut xml_src: Option<PathBuf> = None;
     let mut last_exit = 0;
+    // Exit code of the unit that determined the aggregated (most severe) status.
+    let mut overall_exit: Option<i32> = None;
     let start_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1443,6 +1458,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
             let max_attempts = spec.flaky_attempts.max(1);
             let mut unit_status = TestStatus::Failed;
             let mut unit_failed = 0;
+            let mut unit_exit = 0;
             for attempt in 1..=max_attempts {
                 let adir = if max_attempts > 1 {
                     base.join(format!("test_attempts/attempt_{attempt}.tmp"))
@@ -1451,6 +1467,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 };
                 let r = run_attempt(spec, &adir, shard, run, attempt, exec)?;
                 last_exit = r.exit_code;
+                unit_exit = r.exit_code;
                 times.push(r.duration_ms);
                 let pass = r.exit_code == 0
                     && !r.timed_out
@@ -1576,9 +1593,11 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
             } else if unit_status == TestStatus::NoStatus {
                 overall = TestStatus::NoStatus;
             } else if !unit_status.is_passed() {
-                // First failing status wins; timeout stays timeout.
-                if overall == TestStatus::Passed || overall == TestStatus::Flaky {
-                    overall = unit_status;
+                // `TestResultAggregator.aggregateStatus`: the most severe status wins.
+                let next = overall.aggregate(unit_status);
+                if next != overall {
+                    overall = next;
+                    overall_exit = Some(unit_exit);
                 }
             }
             if spec.runs_per_test_detects_flakes {
@@ -1660,7 +1679,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
-        exit_code: last_exit,
+        exit_code: overall_exit.unwrap_or(last_exit),
         start_time_ms: start_ms,
         has_coverage: spec.coverage,
         test_case: parse_xml_file(&xml_path),
@@ -1842,6 +1861,12 @@ fn time_in_sec(ms: u64) -> String {
 
 /// Formats one summary line exactly like `TestSummaryPrinter.print` (verbose summary on).
 pub fn format_summary_line(label: &str, r: &TestResult) -> String {
+    strip_ansi_modes(&format_summary_line_marked(label, r, true))
+}
+
+/// [`format_summary_line`] with the printer's mode keywords around the status; `verbose` is
+/// `--verbose_test_summary` (attempt and time summaries).
+pub fn format_summary_line_marked(label: &str, r: &TestResult, verbose: bool) -> String {
     let cache_msg = if r.cached
         && !matches!(
             r.status,
@@ -1853,7 +1878,15 @@ pub fn format_summary_line(label: &str, r: &TestResult) -> String {
     };
     let message = format!("{}{}", cache_msg, r.status.name());
     let pad = 78usize.saturating_sub(message.len());
-    let mut line = format!("{label:<pad$} {message}");
+    let mode = match r.status {
+        TestStatus::Passed => MODE_INFO,
+        TestStatus::Flaky => MODE_WARNING,
+        _ => MODE_ERROR,
+    };
+    let mut line = format!("{label:<pad$} {mode}{message}{MODE_DEFAULT}");
+    if !verbose {
+        return line;
+    }
     let attempts = if r.attempts.is_empty() {
         r.total_attempts
     } else {
@@ -1900,56 +1933,136 @@ pub fn format_summary_line(label: &str, r: &TestResult) -> String {
 /// `StringUtil.joinEnglishList(items, "and")`.
 pub fn join_english_list(items: &[String]) -> String {
     match items.len() {
-        0 => String::new(),
+        0 => "nothing".to_string(),
         1 => items[0].clone(),
         2 => format!("{} and {}", items[0], items[1]),
         n => format!("{}, and {}", items[..n - 1].join(", "), items[n - 1]),
     }
 }
 
-/// The `Executed N out of M tests: ...` trailer (`TerminalTestResultNotifier.printStats`).
-pub fn format_stats(executed: usize, results: &[(String, TestStatus)]) -> String {
-    let pass = results.iter().filter(|(_, s)| s.is_passed()).count();
-    let nostatus = results
-        .iter()
-        .filter(|(_, s)| {
-            matches!(
-                s,
-                TestStatus::NoStatus | TestStatus::BlazeHaltedBeforeTesting
-            )
-        })
-        .count();
-    let f2b = results
-        .iter()
-        .filter(|(_, s)| *s == TestStatus::FailedToBuild)
-        .count();
-    let failed_local = results
-        .len()
-        .saturating_sub(pass)
-        .saturating_sub(nostatus)
-        .saturating_sub(f2b);
+/// `AnsiTerminalPrinter.Mode` keywords (`{#INFO#}`, `{#ERROR#}`, `{#WARNING#}`, `{#DEFAULT#}`), as
+/// embedded in the strings Bazel hands to its terminal printer.
+pub const MODE_INFO: &str = "{#INFO#}";
+pub const MODE_ERROR: &str = "{#ERROR#}";
+pub const MODE_WARNING: &str = "{#WARNING#}";
+pub const MODE_DEFAULT: &str = "{#DEFAULT#}";
+
+const MODES: [&str; 4] = [MODE_INFO, MODE_ERROR, MODE_WARNING, MODE_DEFAULT];
+
+/// Removes the `AnsiTerminalPrinter` mode keywords (what the printer does without color).
+pub fn strip_ansi_modes(s: &str) -> String {
+    let mut out = s.to_string();
+    for m in MODES {
+        out = out.replace(m, "");
+    }
+    out
+}
+
+/// `AnsiTerminalPrinter`: replaces mode keywords with ANSI sequences when `use_color` is set (and
+/// strips them otherwise). The terminal is reset and re-colored only when the mode changes.
+#[derive(Debug, Clone)]
+pub struct AnsiPrinter {
+    use_color: bool,
+    last_mode: &'static str,
+}
+
+impl AnsiPrinter {
+    pub fn new(use_color: bool) -> Self {
+        Self {
+            use_color,
+            last_mode: MODE_DEFAULT,
+        }
+    }
+
+    pub fn use_color(&self) -> bool {
+        self.use_color
+    }
+
+    pub fn render(&mut self, s: &str) -> String {
+        if !self.use_color {
+            return strip_ansi_modes(s);
+        }
+        let mut out = String::with_capacity(s.len());
+        let mut rest = s;
+        while let Some(i) = rest.find("{#") {
+            out.push_str(&rest[..i]);
+            let tail = &rest[i..];
+            match MODES.iter().find(|m| tail.starts_with(**m)) {
+                Some(mode) => {
+                    if self.last_mode != *mode {
+                        out.push_str("\x1b[0m");
+                        self.last_mode = mode;
+                        match *mode {
+                            MODE_INFO => out.push_str("\x1b[32m"),
+                            MODE_ERROR => out.push_str("\x1b[31m\x1b[1m"),
+                            MODE_WARNING => out.push_str("\x1b[35m"),
+                            _ => {}
+                        }
+                    }
+                    rest = &tail[mode.len()..];
+                }
+                None => {
+                    out.push_str("{#");
+                    rest = &tail[2..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// `TerminalTestResultNotifier.printStats` without `--check_tests_up_to_date`, with the printer's
+/// mode keywords embedded. `ran_remotely` tells whether a failing test ran through a remote
+/// strategy (`failed remotely` instead of `failed locally`).
+pub fn format_stats_marked(
+    executed: usize,
+    results: &[(String, TestStatus)],
+    ran_remotely: &dyn Fn(&str) -> bool,
+) -> String {
+    let mut pass = 0usize;
+    let mut nostatus = 0usize;
+    let mut f2b = 0usize;
+    let mut failed_remote = 0usize;
+    let mut failed_local = 0usize;
+    for (label, st) in results {
+        if st.is_passed() {
+            pass += 1;
+        } else if matches!(
+            st,
+            TestStatus::NoStatus | TestStatus::BlazeHaltedBeforeTesting
+        ) {
+            nostatus += 1;
+        } else if *st == TestStatus::FailedToBuild {
+            f2b += 1;
+        } else if ran_remotely(label) {
+            failed_remote += 1;
+        } else {
+            failed_local += 1;
+        }
+    }
     let mut parts: Vec<String> = Vec::new();
     if pass == 1 {
         parts.push("1 test passes".into());
     } else if pass > 0 {
         parts.push(format!("{pass} tests pass"));
     }
-    let mut add = |c: usize, sing: &str, plur: &str, msg: &str| {
+    let mut add = |mode: &str, c: usize, sing: &str, plur: &str, msg: &str| {
         if c > 0 {
             parts.push(format!(
-                "{} {} {}",
+                "{}{} {} {}{}",
+                mode,
                 c,
                 if c == 1 { sing } else { plur },
-                msg
+                msg,
+                MODE_DEFAULT
             ));
         }
     };
-    add(f2b, "fails", "fail", "to build");
-    add(failed_local, "fails", "fail", "locally");
-    add(nostatus, "was", "were", "skipped");
-    if results.is_empty() {
-        return String::new();
-    }
+    add(MODE_ERROR, f2b, "fails", "fail", "to build");
+    add(MODE_ERROR, failed_local, "fails", "fail", "locally");
+    add(MODE_ERROR, failed_remote, "fails", "fail", "remotely");
+    add(MODE_WARNING, nostatus, "was", "were", "skipped");
     format!(
         "\nExecuted {} out of {} {}: {}.\n",
         executed,
@@ -1959,9 +2072,15 @@ pub fn format_stats(executed: usize, results: &[(String, TestStatus)]) -> String
     )
 }
 
+/// The `Executed N out of M tests: ...` trailer (`TerminalTestResultNotifier.printStats`).
+pub fn format_stats(executed: usize, results: &[(String, TestStatus)]) -> String {
+    strip_ansi_modes(&format_stats_marked(executed, results, &|_| false))
+}
+
 /// The `Finished with N passing and M failing tests up to date, K out of date.` trailer
-/// (`TerminalTestResultNotifier.printStats` with `--check_tests_up_to_date`).
-pub fn format_check_up_to_date_stats(results: &[(String, TestStatus)]) -> String {
+/// (`TerminalTestResultNotifier.printStats` with `--check_tests_up_to_date`), with the printer's
+/// mode keywords embedded.
+pub fn format_check_up_to_date_stats_marked(results: &[(String, TestStatus)]) -> String {
     let pass = results.iter().filter(|(_, s)| s.is_passed()).count();
     let nostatus = results
         .iter()
@@ -1974,9 +2093,20 @@ pub fn format_check_up_to_date_stats(results: &[(String, TestStatus)]) -> String
         .count();
     let failed = results.len().saturating_sub(pass).saturating_sub(nostatus);
     format!(
-        "\nFinished with {} passing and {} failing tests up to date, {} out of date.\n",
-        pass, failed, nostatus
+        "\nFinished with {} passing and {}{} failing{} tests up to date, {}{} out of date.{}\n",
+        pass,
+        if failed > 0 { MODE_ERROR } else { "" },
+        failed,
+        MODE_DEFAULT,
+        if nostatus > 0 { MODE_ERROR } else { "" },
+        nostatus,
+        MODE_DEFAULT
     )
+}
+
+/// The `Finished with N passing and M failing tests up to date, K out of date.` trailer.
+pub fn format_check_up_to_date_stats(results: &[(String, TestStatus)]) -> String {
+    strip_ansi_modes(&format_check_up_to_date_stats_marked(results))
 }
 
 /// `ShellUtils.tokenize`: whitespace separated words with single/double quotes and backslash escapes.
@@ -2292,7 +2422,65 @@ mod tests {
             ),
             "\nExecuted 3 out of 3 tests: 3 tests pass.\n"
         );
-        assert_eq!(format_stats(0, &[]), "");
+        assert_eq!(
+            format_stats(0, &[]),
+            "\nExecuted 0 out of 0 tests: nothing.\n"
+        );
+    }
+
+    #[test]
+    fn remote_failure_status_and_severity_aggregation() {
+        assert_eq!(TestStatus::from_i32(6), TestStatus::RemoteFailure);
+        assert_eq!(TestStatus::RemoteFailure.name(), "REMOTE FAILURE");
+        assert!(!TestStatus::RemoteFailure.is_passed());
+        // Larger `BlazeTestStatus` numbers win: TIMEOUT < FAILED < INCOMPLETE < REMOTE_FAILURE.
+        assert_eq!(
+            TestStatus::Timeout.aggregate(TestStatus::Failed),
+            TestStatus::Failed
+        );
+        assert_eq!(
+            TestStatus::Failed.aggregate(TestStatus::Timeout),
+            TestStatus::Failed
+        );
+        assert_eq!(
+            TestStatus::Failed.aggregate(TestStatus::RemoteFailure),
+            TestStatus::RemoteFailure
+        );
+        assert_eq!(
+            TestStatus::Passed.aggregate(TestStatus::Flaky),
+            TestStatus::Flaky
+        );
+    }
+
+    #[test]
+    fn stats_split_remote_failures_and_color_modes() {
+        let results = vec![
+            ("a".to_string(), TestStatus::Failed),
+            ("b".to_string(), TestStatus::Failed),
+            ("c".to_string(), TestStatus::NoStatus),
+        ];
+        let marked = format_stats_marked(0, &results, &|l| l == "b");
+        assert_eq!(
+            marked,
+            "\nExecuted 0 out of 3 tests: {#ERROR#}1 fails locally{#DEFAULT#}, {#ERROR#}1 fails remotely{#DEFAULT#}, and {#WARNING#}1 was skipped{#DEFAULT#}.\n"
+        );
+        assert_eq!(
+            strip_ansi_modes(&marked),
+            "\nExecuted 0 out of 3 tests: 1 fails locally, 1 fails remotely, and 1 was skipped.\n"
+        );
+        let mut color = AnsiPrinter::new(true);
+        assert_eq!(
+            color.render("a{#ERROR#}b{#DEFAULT#}c{#DEFAULT#}"),
+            "a\x1b[0m\x1b[31m\x1b[1mb\x1b[0mc"
+        );
+        assert_eq!(
+            AnsiPrinter::new(false).render("a{#INFO#}b{#DEFAULT#}"),
+            "ab"
+        );
+        assert_eq!(
+            format_check_up_to_date_stats_marked(&results),
+            "\nFinished with 0 passing and {#ERROR#}2 failing{#DEFAULT#} tests up to date, {#ERROR#}1 out of date.{#DEFAULT#}\n"
+        );
     }
 
     #[cfg(unix)]
