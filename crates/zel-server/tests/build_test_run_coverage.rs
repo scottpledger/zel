@@ -1822,6 +1822,22 @@ fn print_relative_test_log_paths_uses_client_cwd_prefix_and_convenience_links() 
     ]);
     assert!(res.out.contains("/execroot/"), "{}", res.out);
     assert!(!res.out.contains("bazel-testlogs"), "{}", res.out);
+    // Every accepted spelling of "no links", and prefixes that create none, print full paths.
+    for extra in [
+        "--experimental_convenience_symlinks=NO",
+        "--experimental_convenience_symlinks=f",
+        "--symlink_prefix=../out-",
+        "--symlink_prefix=/abs-",
+    ] {
+        let res = w.run(&[
+            "test",
+            "--print_relative_test_log_paths",
+            extra,
+            &cwd_arg,
+            "//pkg:fails",
+        ]);
+        assert!(res.out.contains("/execroot/"), "{extra}: {}", res.out);
+    }
 }
 
 #[test]

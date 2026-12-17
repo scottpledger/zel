@@ -46,6 +46,12 @@ pub struct SymlinkRequest<'a> {
     pub ambiguous_config: bool,
 }
 
+/// Whether `--symlink_prefix=prefix` creates any links: absolute prefixes (including `/`, which
+/// disables them) and prefixes with a `..` segment create none.
+pub fn prefix_creates_links(prefix: &str) -> bool {
+    !(prefix.starts_with('/') || prefix.split('/').any(|seg| seg == ".."))
+}
+
 /// Returns the (link path, target) pairs for a request, honoring `--symlink_prefix`.
 pub fn convenience_links(req: &SymlinkRequest) -> Vec<(String, String)> {
     links_with_kind(req)
@@ -61,7 +67,7 @@ fn links_with_kind(req: &SymlinkRequest) -> Vec<(String, String, bool)> {
         .symlink_prefix
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("{}-", req.product_name));
-    if prefix.starts_with('/') || prefix.split('/').any(|seg| seg == "..") {
+    if !prefix_creates_links(&prefix) {
         return Vec::new();
     }
     let base = |name: &str| -> String {

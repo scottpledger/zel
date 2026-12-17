@@ -433,11 +433,16 @@ impl BlazeRuntime {
     ) -> Vec<(String, String)> {
         let symlink_prefix =
             exec_phase::opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
-        let conv_symlinks = exec_phase::opt_last(parsed, "experimental_convenience_symlinks");
+        // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
+        // (in any accepted spelling) or for prefixes that create none.
+        let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
+            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .unwrap_or_default();
         if matches!(
-            conv_symlinks.as_deref(),
-            Some("ignore" | "false" | "0" | "clean")
-        ) || symlink_prefix == "/"
+            mode,
+            zel_exec::symlinks::ConvenienceSymlinksMode::Ignore
+                | zel_exec::symlinks::ConvenienceSymlinksMode::Clean
+        ) || !zel_exec::symlinks::prefix_creates_links(&symlink_prefix)
         {
             return Vec::new();
         }
