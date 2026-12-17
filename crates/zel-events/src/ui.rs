@@ -2482,7 +2482,10 @@ fn split_console_location(rest: &str) -> (Option<crate::Location>, &str) {
     }
     let b = file.as_bytes();
     let absolute = file.starts_with('/')
-        || (b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'));
+        || (b.len() > 2
+            && b[0].is_ascii_alphabetic()
+            && b[1] == b':'
+            && matches!(b[2], b'/' | b'\\'));
     if !absolute {
         return (None, rest);
     }
@@ -2529,7 +2532,11 @@ mod tests {
         );
         let locs: Vec<_> = evs
             .iter()
-            .map(|e| e.location.as_ref().map(|l| (l.file.as_str(), l.line, l.column)))
+            .map(|e| {
+                e.location
+                    .as_ref()
+                    .map(|l| (l.file.as_str(), l.line, l.column))
+            })
             .collect();
         assert_eq!(
             locs,
@@ -2545,7 +2552,10 @@ mod tests {
         );
         assert_eq!(evs[0].message, "boom: x");
         // Re-printing reproduces the original text.
-        assert_eq!(evs[0].format_console_line(), "ERROR: /ws/pkg/BUILD:3:5: boom: x");
+        assert_eq!(
+            evs[0].format_console_line(),
+            "ERROR: /ws/pkg/BUILD:3:5: boom: x"
+        );
         assert_eq!(evs[4].format_console_line(), "INFO: /usr/bin/foo: gone");
         let opts = UiOptions {
             attempt_to_print_relative_paths: true,
@@ -2606,10 +2616,7 @@ mod tests {
         assert_eq!(out.out_string(), "bold\n");
         h.write_raw_stderr(b"\x1b[31mred\x1b[0m\n");
         h.write_raw_stderr(b"\x1b[31m\xff\n");
-        assert_eq!(
-            out.take_err(),
-            b"red\n\x1b[31m\xff\n".to_vec()
-        );
+        assert_eq!(out.take_err(), b"red\n\x1b[31m\xff\n".to_vec());
     }
 
     #[test]
