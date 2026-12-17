@@ -232,6 +232,15 @@ impl Runfiles {
                 .cloned()
                 .collect();
             let mut extra = Vec::new();
+            // `PythonUtils`: on Windows, `__init__.py` presence is checked case-insensitively.
+            let fold = |p: &str| {
+                if cfg!(windows) {
+                    p.to_ascii_lowercase()
+                } else {
+                    p.to_string()
+                }
+            };
+            let mut present: BTreeSet<String> = working.keys().map(|k| fold(k)).collect();
             for p in &py_paths {
                 let mut cur = p.as_str();
                 while let Some((dir, _)) = cur.rsplit_once('/') {
@@ -245,7 +254,8 @@ impl Runfiles {
                     }
                     let init_py = format!("{cur}/__init__.py");
                     let init_pyc = format!("{cur}/__init__.pyc");
-                    if !working.contains_key(&init_py) && !working.contains_key(&init_pyc) {
+                    if !present.contains(&fold(&init_py)) && !present.contains(&fold(&init_pyc)) {
+                        present.insert(fold(&init_py));
                         extra.push(init_py);
                     }
                 }
