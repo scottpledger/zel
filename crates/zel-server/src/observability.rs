@@ -560,7 +560,22 @@ impl BuildObserver {
 
         // Terminal UI.
         let ui_opts = match UiOptions::from_flags(&get, &get_all) {
-            Ok(o) => o,
+            Ok(mut o) => {
+                if o.attempt_to_print_relative_paths {
+                    if !workspace_dir.is_empty() {
+                        o.relative_path_roots.push(workspace_dir.to_string());
+                    }
+                    // Single-valued: only the effective (last) occurrence counts.
+                    if let Some(p) = get("package_path") {
+                        o.relative_path_roots.extend(
+                            p.split(':')
+                                .filter(|r| r.starts_with('/'))
+                                .map(String::from),
+                        );
+                    }
+                }
+                o
+            }
             Err(e) => {
                 setup_errors.push(e);
                 UiOptions::default()

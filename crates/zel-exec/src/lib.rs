@@ -1193,6 +1193,13 @@ static COMPUTED_DIGEST_CACHE: std::sync::LazyLock<
     >,
 > = std::sync::LazyLock::new(|| std::sync::RwLock::new(std::collections::HashMap::new()));
 
+/// Drops every entry of the process-wide computed digest cache (`clean --expunge`).
+pub fn clear_computed_digests() {
+    if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
+        w.clear();
+    }
+}
+
 pub fn invalidate_computed_digest(path: &str) {
     if let Ok(mut w) = COMPUTED_DIGEST_CACHE.write() {
         for df in DigestFunction::ALL {

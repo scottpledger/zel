@@ -1265,7 +1265,12 @@ pub fn startup_flag(startup: &StartupOptions, name: &str, default: bool) -> bool
         .parsed_options
         .get(name)
         .and_then(|d| d.raw_values.last())
-        .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "f" | "n"
+            )
+        })
         .unwrap_or(default)
 }
 
@@ -1449,6 +1454,13 @@ fn run_background_daemon(args: &[String]) -> i32 {
         create_default_runtime(workspace_dir, output_base, install_base, output_user_root);
     match zel_server::daemon::serve_grpc(listener, runtime, cfg) {
         Ok(()) => 0,
+        Err(e)
+            if e.get_ref()
+                .is_some_and(|i| i.is::<zel_server::daemon::PidFileLost>()) =>
+        {
+            eprintln!("FATAL: {e}");
+            ExitCode::BLAZE_INTERNAL_ERROR.numeric_exit_code()
+        }
         Err(e) => {
             eprintln!("FATAL: server failed: {e}");
             ExitCode::LOCAL_ENVIRONMENTAL_ERROR.numeric_exit_code()

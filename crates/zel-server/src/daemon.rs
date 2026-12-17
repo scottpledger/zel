@@ -72,6 +72,40 @@ struct Daemon {
     active_gc_cancel: Mutex<Option<Arc<AtomicBool>>>,
     running: Mutex<usize>,
     shutdown: AtomicBool,
+    /// Cancel flag of the running command when it was started with `RunRequest.preemptible`
+    /// (`CommandManager.preemptEligibleCommands`).
+    preemptible: Mutex<Option<Arc<AtomicBool>>>,
+    /// Set by the `PidFileWatcher` thread once `server.pid.txt` no longer names this server.
+    pid_lost: AtomicBool,
+}
+
+/// Returned by [`serve_grpc`] when `server.pid.txt` vanished or no longer names this server
+/// (`PidFileWatcher`): the caller must exit with `BLAZE_INTERNAL_ERROR` (37) and must not touch
+/// the status files, which now belong to somebody else.
+#[derive(Debug)]
+pub struct PidFileLost;
+
+impl std::fmt::Display for PidFileLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "server.pid.txt is missing or does not match this server's pid"
+        )
+    }
+}
+
+impl std::error::Error for PidFileLost {}
+
+impl Daemon {
+    /// Interrupts the running command if it is preemptible (a new command arrived).
+    fn preempt_eligible_commands(&self) {
+        if let Some(flag) = self.preemptible.lock().unwrap().as_ref() {
+            flag.store(true, Ordering::SeqCst);
+            // Even when the flag was already set (e.g. the client disconnected), the command's
+            // spawns may still be in flight.
+            zel_sandbox::process_wrapper::request_global_cancel();
+        }
+    }
 }
 
 /// RAII guard tracking an accepted client transport or in-flight RPC stream so idle background
@@ -428,11 +462,19 @@ fn handle_run(d: &Arc<Daemon>, st: &Stream, payload: &[u8]) -> io::Result<()> {
 
     *d.running.lock().unwrap() += 1;
     d.cancel_disk_cache_gc();
-    let result = run_locked(d, st, &req, &id, &cancel, &sink);
+    let ran = AtomicBool::new(false);
+    let result = run_locked(d, st, &req, &id, &cancel, &sink, &ran);
     d.cancels.lock().unwrap().remove(&id);
     d.sinks.lock().unwrap().remove(&id);
     *d.running.lock().unwrap() -= 1;
     d.touch();
+    // A requested shutdown (e.g. async expunge) completes whether or not the response (or the
+    // stream) survives.
+    // Only the handler that actually ran the command (it holds the lock, so it is the one that
+    // requested the shutdown) completes it.
+    if ran.load(Ordering::SeqCst) && d.rt.shutdown_requested.load(Ordering::SeqCst) {
+        d.shutdown.store(true, Ordering::SeqCst);
+    }
     let (final_resp, shut) = match result {
         Ok(v) => v,
         Err(e) => {
@@ -457,6 +499,7 @@ fn run_locked(
     id: &str,
     cancel: &Arc<AtomicBool>,
     sink: &Arc<crate::live::LiveSink>,
+    ran: &AtomicBool,
 ) -> io::Result<(RunResponse, bool)> {
     let desc = if req.client_description.is_empty() {
         "unknown".to_string()
@@ -487,6 +530,23 @@ fn run_locked(
             if cancel.load(Ordering::SeqCst) {
                 return Ok((interrupted(d), false));
             }
+            // The client may give up while it waits for the lock.
+            match st.recv(Some(Instant::now())) {
+                Ok(Event::Reset(_)) => {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Ok((interrupted(d), false));
+                }
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+                Err(_) => {
+                    cancel.store(true, Ordering::SeqCst);
+                    return Ok((interrupted(d), false));
+                }
+                _ => {}
+            }
+            // Only a waiter whose client is still connected may preempt the running command.
+            if req.block_for_lock {
+                d.preempt_eligible_commands();
+            }
             if timeout == Some(Duration::ZERO) {
                 let msg = format!("Another command ({other}) is running. Exiting immediately.");
                 let mut r = final_failure(
@@ -513,14 +573,33 @@ fn run_locked(
             }
             cur = d.cv.wait_timeout(cur, wait).unwrap().0;
         }
+        // A reset / cancel that arrived while we waited must not claim the lock.
+        if cancel.load(Ordering::SeqCst) {
+            return Ok((interrupted(d), false));
+        }
+        match st.recv(Some(Instant::now())) {
+            Ok(Event::Reset(_)) => {
+                cancel.store(true, Ordering::SeqCst);
+                return Ok((interrupted(d), false));
+            }
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {}
+            Err(_) => {
+                cancel.store(true, Ordering::SeqCst);
+                return Ok((interrupted(d), false));
+            }
+            _ => {}
+        }
         *cur = Some(desc);
+        *d.preemptible.lock().unwrap() = req.preemptible.then(|| Arc::clone(cancel));
         zel_sandbox::process_wrapper::clear_global_cancel();
+        ran.store(true, Ordering::SeqCst);
     }
 
     // ---- run
     struct CommandLockGuard(Arc<Daemon>);
     impl Drop for CommandLockGuard {
         fn drop(&mut self) {
+            *self.0.preemptible.lock().unwrap() = None;
             *self.0.current.lock().unwrap() = None;
             self.0.cv.notify_all();
         }
@@ -550,7 +629,14 @@ fn run_locked(
                     {
                         panic!("test forced command panic");
                     }
-                    d2.rt.dispatch_command(&req2, &d2.cfg.response_cookie)
+                    let resp = d2.rt.dispatch_command(&req2, &d2.cfg.response_cookie);
+                    // Early failures return before the command writes its log: record their
+                    // output now (no-op once the log was finished normally).
+                    let _ = crate::live::finish_command_log(
+                        &resp.standard_error,
+                        &resp.standard_output,
+                    );
+                    resp
                 }));
                 crate::live::set_current(None);
                 match panic_res {
@@ -680,6 +766,64 @@ fn run_locked(
     Ok((out, shut))
 }
 
+const PID_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
+
+/// `PidFileWatcher`: every few seconds `server.pid.txt` must still name this server. Runs on its
+/// own thread so blocking idle work (action cache save, GC) cannot delay it; if the serve loop
+/// does not exit promptly after ownership is lost, halt like Bazel (exit 37) without touching any
+/// status file.
+fn spawn_pid_file_watcher(
+    d: &Arc<Daemon>,
+    pid_file: zel_vfs::PathFragment,
+    done: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let d = Arc::clone(d);
+    std::thread::Builder::new()
+        .name("zel-pid-watcher".into())
+        .spawn(move || {
+            let sleep_until = |dur: Duration| {
+                let t = Instant::now();
+                while t.elapsed() < dur && !done.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            };
+            while !done.load(Ordering::SeqCst) {
+                sleep_until(PID_FILE_CHECK_INTERVAL);
+                if done.load(Ordering::SeqCst) {
+                    return;
+                }
+                let shutting_down = |d: &Daemon| {
+                    d.shutdown.load(Ordering::SeqCst)
+                        || d.rt.shutdown_requested.load(Ordering::SeqCst)
+                        || d.rt.expunge_requested.load(Ordering::SeqCst)
+                };
+                // The shutdown flags are re-read after the pid read: an async expunge sets them
+                // before it moves the output base (and the pid file) away.
+                if !pid_file_matches(&d, &pid_file) && !shutting_down(&d)
+                {
+                    eprintln!(
+                        "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
+                        d.rt.server_pid
+                    );
+                    d.pid_lost.store(true, Ordering::SeqCst);
+                    sleep_until(Duration::from_secs(10));
+                    if !done.load(Ordering::SeqCst) {
+                        std::process::exit(37);
+                    }
+                    return;
+                }
+            }
+        })
+        .map(|_| ())
+}
+
+fn pid_file_matches(d: &Daemon, pid_file: &zel_vfs::PathFragment) -> bool {
+    match d.rt.fs.read_file(pid_file) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).trim() == d.rt.server_pid.to_string(),
+        Err(_) => false,
+    }
+}
+
 /// Writes `server/jvm.out`-style status files, then serves the gRPC `CommandServer` until
 /// shutdown (the `shutdown`/`clean` commands), idle timeout, or SIGTERM-driven removal of the
 /// pid file.  Returns when the server should exit.
@@ -712,6 +856,8 @@ pub fn serve_grpc(
         active_gc_cancel: Mutex::new(None),
         running: Mutex::new(0),
         shutdown: AtomicBool::new(false),
+        preemptible: Mutex::new(None),
+        pid_lost: AtomicBool::new(false),
     });
     listener.set_nonblocking(true)?;
     crate::sys::install_handler(crate::sys::SIGTERM);
@@ -725,6 +871,16 @@ pub fn serve_grpc(
     // A pass that found the cache busy is retried after this instant.
     let mut repo_cache_gc_retry_at: Option<Instant> = None;
     let mut pid_file_lost = false;
+    let serve_done = Arc::new(AtomicBool::new(false));
+    struct DoneGuard(Arc<AtomicBool>);
+    impl Drop for DoneGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    let _done_guard = DoneGuard(Arc::clone(&serve_done));
+    // Without the watcher a replaced daemon would keep using someone else's output base.
+    spawn_pid_file_watcher(&d, pid_file.clone(), Arc::clone(&serve_done))?;
     loop {
         let mut accepted_client = false;
         match listener.accept() {
@@ -753,7 +909,10 @@ pub fn serve_grpc(
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(20));
             }
-            Err(_) => {}
+            Err(_) => {
+                // e.g. EMFILE/ENFILE: do not spin at 100% CPU while the condition persists.
+                std::thread::sleep(Duration::from_millis(20));
+            }
         }
         if let Some(ref gc) = active_disk_cache_gc {
             if gc.handle.is_finished() {
@@ -948,11 +1107,23 @@ pub fn serve_grpc(
                 }
             }
         }
-        // If someone removed our pid file (e.g. `clean --expunge`), stop when no command is running.
-        if *d.running.lock().unwrap() == 0 && !d.rt.fs.exists(&pid_file, true) {
+        // `PidFileWatcher` runs on its own thread (it must not be delayed by idle work here).
+        if d.pid_lost.load(Ordering::SeqCst) {
             pid_file_lost = true;
             break;
         }
+    }
+    // Idle/signal exits must not clean up after a successor either: re-validate ownership.
+    if !pid_file_lost
+        && !d.rt.expunge_requested.load(Ordering::SeqCst)
+        && !d.rt.shutdown_requested.load(Ordering::SeqCst)
+        && !pid_file_matches(&d, &pid_file)
+    {
+        pid_file_lost = true;
+        eprintln!(
+            "E server.pid.txt is missing or does not match this server's pid (pid {}); exiting.",
+            d.rt.server_pid
+        );
     }
     if let Some((cancel, h)) = repo_cache_gc.take() {
         cancel.store(true, Ordering::SeqCst);
@@ -972,6 +1143,11 @@ pub fn serve_grpc(
     }
     *d.active_gc_cancel.lock().unwrap() = None;
     crate::exec_phase::clear_disk_cache_gc_config(d.rt.dirs.output_base.path_string());
+    if pid_file_lost {
+        // Exit like `PidFileWatcher` (halt): leave every status file alone, and do not touch
+        // workers or sandboxes (Bazel halts without teardown; a successor may own them now).
+        return Err(io::Error::other(PidFileLost));
+    }
     crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
     if !pid_file_lost
         && !d.rt.expunge_requested.load(Ordering::SeqCst)
@@ -1111,10 +1287,11 @@ mod tests {
         );
         assert!(p2.exists(), "newer blob within max_size should survive");
 
-        // Trigger clean daemon shutdown by removing server.pid.txt.
+        // `PidFileWatcher`: removing server.pid.txt makes the daemon bail out (exit 37).
         let pid_file = ob.join("server").join("server.pid.txt");
         let _ = std::fs::remove_file(&pid_file);
-        handle.join().unwrap().unwrap();
+        let err = handle.join().unwrap().unwrap_err();
+        assert!(err.get_ref().is_some_and(|e| e.is::<PidFileLost>()));
 
         assert!(
             crate::exec_phase::disk_cache_gc_config(&ob_str).is_none(),
