@@ -1939,7 +1939,7 @@ pub(crate) fn native_run_environment(target: &Target) -> zel_util::action_env::A
         return Default::default();
     }
     let fixed = match rule.attr_or_default("env") {
-        Some(AttrValue::StrDict(d)) => d,
+        Some(AttrValue::StrDict(d)) => d.into_iter().collect(),
         _ => BTreeMap::new(),
     };
     let inherited = match rule.attr_or_default("env_inherit") {
@@ -2006,7 +2006,7 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
             a.args = l;
         }
         if let Some(AttrValue::StrDict(d)) = r.attr_or_default("env") {
-            a.env = d;
+            a.env = d.into_iter().collect();
         }
         if let Some(AttrValue::StrList(l)) = r.attr_or_default("tags") {
             a.tags = l;
