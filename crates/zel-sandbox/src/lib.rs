@@ -832,6 +832,9 @@ pub fn map_for_runfiles(
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
+    /// Label of the execution platform (`Spawn.getExecutionPlatformLabel`); `None` is the host
+    /// platform, the only one actions run on here.
+    pub execution_platform: Option<String>,
     pub mnemonic: String,
     pub owner_label: String,
     pub argv: Vec<String>,

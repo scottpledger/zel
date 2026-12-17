@@ -249,6 +249,8 @@ pub struct StrategyOptions {
     pub remote_local_fallback_strategy: String,
     /// `InvocationPolicy.strategy_policy`: allowlists applied by the registry.
     pub policy: StrategyPolicy,
+    /// `--allowed_strategies_by_exec_platform=<label>=a,b` in command-line order.
+    pub allowed_by_exec_platform: Vec<(String, Vec<String>)>,
 }
 
 impl Default for StrategyOptions {
@@ -264,6 +266,7 @@ impl Default for StrategyOptions {
             // `--remote_local_fallback_strategy` defaults to `local`.
             remote_local_fallback_strategy: "local".to_string(),
             policy: StrategyPolicy::default(),
+            allowed_by_exec_platform: Vec::new(),
         }
     }
 }
@@ -464,6 +467,16 @@ pub struct SpawnStrategyRegistry {
     policy: StrategyPolicy,
     remote_exec: bool,
     worker_allowlist: Vec<String>,
+    /// `--allowed_strategies_by_exec_platform`: normalized platform label -> allowed strategies
+    /// (repeated flags for one platform accumulate).
+    platform_filters: BTreeMap<String, Vec<StrategyKind>>,
+}
+
+/// The execution platform of spawns that name none: the host platform.
+const HOST_PLATFORM: &str = "@@platforms//host:host";
+
+fn normalize_platform_label(l: &str) -> String {
+    l.trim_start_matches('@').to_string()
 }
 
 impl SpawnStrategyRegistry {
@@ -655,7 +668,20 @@ impl SpawnStrategyRegistry {
                 "'{class}' was requested for the remote fallback strategy but is not an abstract spawn strategy (which is required for remote fallback execution)."
             ));
         }
+        let mut platform_filters: BTreeMap<String, Vec<StrategyKind>> = BTreeMap::new();
+        for (label, ids) in &opts.allowed_by_exec_platform {
+            let kinds = Self::to_strategies(&map, ids, "allowed strategies by exec platform")?;
+            let entry = platform_filters
+                .entry(normalize_platform_label(label))
+                .or_default();
+            for k in kinds {
+                if !entry.contains(&k) {
+                    entry.push(k);
+                }
+            }
+        }
         Ok(Self {
+            platform_filters,
             identifier_to_kind: map,
             default_strategies,
             mnemonic_to_strategies,
@@ -808,6 +834,16 @@ impl SpawnStrategyRegistry {
         description: Option<&str>,
     ) -> Result<(Vec<StrategyKind>, Option<String>), String> {
         let (strategies, progress) = self.get_strategies_opt(&spawn.mnemonic, description);
+        // `StrategyPlatformFilter.getStrategies`: keep only what the exec platform allows.
+        let platform =
+            normalize_platform_label(spawn.execution_platform.as_deref().unwrap_or(HOST_PLATFORM));
+        let strategies: Vec<StrategyKind> = match self.platform_filters.get(&platform) {
+            Some(allowed) => strategies
+                .into_iter()
+                .filter(|s| allowed.contains(s))
+                .collect(),
+            None => strategies,
+        };
         let execable: Vec<StrategyKind> = strategies
             .iter()
             .copied()
@@ -1079,6 +1115,32 @@ mod tests {
         assert!(e.contains("'remote' was requested"));
         let parsed = StrategyOptions::from_raw(&[], &[], &["noequals".into()], &[]).unwrap();
         assert_eq!(parsed.strategy, vec![("".into(), vec!["noequals".into()])]);
+    }
+
+    #[test]
+    fn allowed_strategies_by_exec_platform_filters_candidates() {
+        let r = reg(StrategyOptions {
+            spawn_strategy: vec!["sandboxed".into(), "local".into()],
+            allowed_by_exec_platform: vec![("@platforms//host:host".into(), vec!["local".into()])],
+            ..Default::default()
+        });
+        let (k, _) = r.resolve(&sp("CppCompile"), "x").unwrap();
+        assert_eq!(k, [StrategyKind::Standalone]);
+        let mut other = sp("CppCompile");
+        other.execution_platform = Some("//:linux".into());
+        assert_eq!(r.resolve(&other, "x").unwrap().0.len(), 2);
+        let r = reg(StrategyOptions {
+            spawn_strategy: vec!["local".into()],
+            allowed_by_exec_platform: vec![(
+                "@@platforms//host:host".into(),
+                vec!["worker".into()],
+            )],
+            ..Default::default()
+        });
+        assert!(r
+            .resolve(&sp("CppCompile"), "x")
+            .unwrap_err()
+            .contains("cannot be executed with any of the available strategies: []"));
     }
 
     fn mp(default: &[&str], per: &[(&str, &[&str])]) -> zel_options::MnemonicPolicy {
