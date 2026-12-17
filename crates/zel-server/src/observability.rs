@@ -301,6 +301,12 @@ pub(crate) struct BuildObserver {
     cpu_at_start: f64,
     command: String,
     perform_build: bool,
+    /// `--embed_label`: `BUILD_EMBED_LABEL` of the `WorkspaceStatus` event.
+    embed_label: String,
+    /// `--tool_tag` reported by `OptionsParsed`.
+    tool_tag: String,
+    /// `SOURCE_DATE_EPOCH` of the client environment (seconds), if a valid integer.
+    source_date_epoch: Option<i64>,
     record_all_mnemonics: bool,
     memory_profile: bool,
     namer: std::sync::Mutex<bep::ArtifactGroupNamer>,
@@ -836,6 +842,13 @@ impl BuildObserver {
             cpu_at_start,
             command: command.to_string(),
             perform_build,
+            embed_label: get("embed_label").unwrap_or_default(),
+            tool_tag: get("tool_tag").unwrap_or_default(),
+            // `BazelWorkspaceStatusModule.getCurrentTimeMillis`: an unparsable value falls back to
+            // the current time.
+            source_date_epoch: client_env
+                .get("SOURCE_DATE_EPOCH")
+                .and_then(|v| v.trim().parse::<i64>().ok()),
             record_all_mnemonics,
             memory_profile,
             namer: std::sync::Mutex::new(bep::ArtifactGroupNamer::new()),
@@ -1036,7 +1049,7 @@ impl BuildObserver {
             &[],
             exp_before_dash,
             exp_before_dash,
-            "",
+            &self.tool_tag,
         ));
         let structured = |label: &str| {
             BepBuilder::structured_command_line(
@@ -1054,14 +1067,19 @@ impl BuildObserver {
         let mut late = self.late_nodes.lock().unwrap();
         late.clear();
         late.push_back(structured("canonical"));
+        // `BazelWorkspaceStatusAction`: the sorted union of the stable and volatile maps.
+        let stamp_secs = self
+            .source_date_epoch
+            .unwrap_or_else(|| zel_events::now_millis() / 1000);
         late.push_back(BepBuilder::workspace_status(&[
-            ("BUILD_EMBED_LABEL".to_string(), String::new()),
+            ("BUILD_EMBED_LABEL".to_string(), self.embed_label.clone()),
             ("BUILD_HOST".to_string(), host),
-            (
-                "BUILD_TIMESTAMP".to_string(),
-                (zel_events::now_millis() / 1000).to_string(),
-            ),
+            ("BUILD_TIMESTAMP".to_string(), stamp_secs.to_string()),
             ("BUILD_USER".to_string(), user),
+            (
+                "FORMATTED_DATE".to_string(),
+                zel_analysis::format_utc_build_date(stamp_secs),
+            ),
         ]));
     }
 
@@ -1092,6 +1110,12 @@ impl BuildObserver {
             CUMULATIVE_BUILDS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         self.ui.analysis_complete_silent();
+        if self.bep_enabled && !self.perform_build {
+            // `BuildEventStreamer.noExecution(NoExecutionEvent)`.
+            self.reporter
+                .bep_streamer()
+                .add_abort_reason("NO_BUILD", "");
+        }
         self.ui.execution_phase_started();
         let total_actions: u64 = configured.iter().map(|c| c.actions.len() as u64).sum();
         self.ui.set_total_actions(total_actions);
@@ -1806,14 +1830,12 @@ impl BuildObserver {
         if self.bep_enabled {
             let r = &self.reporter;
             let s = r.bep_streamer();
-            s.add_abort_reason(
-                if code == ExitCode::INTERRUPTED {
-                    "USER_INTERRUPTED"
-                } else {
-                    "INCOMPLETE"
-                },
-                "",
-            );
+            if code == ExitCode::INTERRUPTED {
+                s.add_abort_reason("USER_INTERRUPTED", "");
+            } else if self.perform_build || code != ExitCode::SUCCESS {
+                // `--nobuild` already reported NO_BUILD and succeeds, so it is not INCOMPLETE.
+                s.add_abort_reason("INCOMPLETE", "");
+            }
             for (url, ok) in zel_bzlmod::registry::take_recorded_fetches() {
                 r.post_bep_node(BepBuilder::fetch(&url, ok));
             }

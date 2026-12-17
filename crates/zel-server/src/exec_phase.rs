@@ -4982,7 +4982,9 @@ fn post_test_bep_events(
         label,
         &cfg,
         overall,
-        n_units,
+        // `TestSummary.totalRuns`: one result per run and shard.
+        runs as i32 * shards.max(1) as i32,
+        runs as i32,
         if shards > 1 { shards as i32 } else { 0 },
         attempt_count,
         &passed,
