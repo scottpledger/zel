@@ -4079,14 +4079,16 @@ pub(crate) fn run_tests(
             } else {
                 Some(run_coverage_actions(input, &registered, gen_ct, reporter))
             };
-            if let Some(err) = sched
+            let mat_failed = if let Some(err) = sched
                 .as_ref()
                 .and_then(|sc| sc.materialization_error.as_ref())
             {
                 report_failed = true;
                 gen_msgs.push_str(&format!("ERROR: {err}\n"));
-                plans.clear();
-            }
+                true
+            } else {
+                false
+            };
             for plan in &plans {
                 let out_file = &plan.out_file;
                 let rep = plan.rep;
@@ -4122,6 +4124,9 @@ pub(crate) fn run_tests(
                             continue;
                         }
                     }
+                }
+                if mat_failed {
+                    continue;
                 }
                 if plan.spawn && !out_file.exists() {
                     let _ = std::fs::write(out_file, b"");
