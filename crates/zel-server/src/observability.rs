@@ -390,6 +390,8 @@ pub(crate) struct BuildObserver {
     cpu_at_start: f64,
     command: String,
     perform_build: bool,
+    /// `--execution_log_compact_file`: published to `BuildToolLogs` as `execution_log.binpb.zst`.
+    exec_log_compact_file: Option<String>,
     /// `--embed_label`: `BUILD_EMBED_LABEL` of the `WorkspaceStatus` event.
     embed_label: String,
     /// `--tool_tag` reported by `OptionsParsed`.
@@ -866,6 +868,7 @@ impl BuildObserver {
 
         // Execution logs.
         let exec_opts = ExecLogOptions::from_flags(&get);
+        let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
                 Ok(w) => Some(w),
@@ -949,6 +952,7 @@ impl BuildObserver {
             cpu_at_start,
             command: command.to_string(),
             perform_build,
+            exec_log_compact_file,
             embed_label: get("embed_label").unwrap_or_default(),
             tool_tag: get("tool_tag").unwrap_or_default(),
             // `BazelWorkspaceStatusModule.getCurrentTimeMillis`: an unparsable value falls back to
@@ -2002,6 +2006,10 @@ impl BuildObserver {
             }
         }
 
+        // The profiler is stopped and written before the BEP closes so the profile can be listed in
+        // `BuildToolLogs` (`BuildSummaryStatsModule.buildComplete`).
+        let profile_file = self.write_profile(fs);
+
         // BEP completion. A deferred `Finished` recorded by the command wins over `code` for the
         // exit name/number (the command knows e.g. PARSING_FAILURE vs BUILD_FAILURE).
         let deferred = self.reporter.take_deferred_exit();
@@ -2021,6 +2029,7 @@ impl BuildObserver {
         if self.bep_enabled {
             let r = &self.reporter;
             let s = r.bep_streamer();
+            let base_dir_for_logs = self.working_dir.lock().unwrap().clone();
             if code == ExitCode::INTERRUPTED {
                 s.add_abort_reason("USER_INTERRUPTED", "");
             } else if self.perform_build || code != ExitCode::SUCCESS {
@@ -2058,8 +2067,21 @@ impl BuildObserver {
                     failure,
                 ));
             }
-            let tool_logs = self.tool_logs.lock().unwrap().clone();
-            r.post_bep_node(BepBuilder::build_tool_logs(&tool_logs));
+            // Local files published by other components (e.g. coverage reports) follow the
+            // profile and execution log.
+            let mut entries = self.build_tool_log_entries(
+                &text,
+                profile_file.as_deref(),
+                base_dir_for_logs.as_deref(),
+                critical_path_ns,
+            );
+            for (name, path) in self.tool_logs.lock().unwrap().iter() {
+                entries.push(bep::BepLogFile::LocalPath {
+                    name: name.clone(),
+                    path: path.clone(),
+                });
+            }
+            r.post_bep_node(BepBuilder::build_tool_logs_entries(&entries));
             r.post_bep_node(BepBuilder::build_metrics(
                 self.build_metrics_msg(critical_path_ns),
             ));
@@ -2162,48 +2184,6 @@ impl BuildObserver {
                 ));
             }
         }
-        // Profile.
-        if let Some((path, _)) = &self.profile_path {
-            if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
-                executor.set_profiler(None);
-            }
-            self.profiler.stop();
-            let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
-            if self.default_profile && path == &default_cmd_profile {
-                let per_inv = format!(
-                    "{}/command-{}.profile.gz",
-                    self.output_base, self.invocation_id
-                );
-                let per_inv_pf = PathFragment::create(&per_inv);
-                if let Err(e) = self.profiler.write_to(fs, &per_inv_pf) {
-                    self.reporter.handle(Event::error(
-                        None,
-                        format!("Error while writing profile file: {e}"),
-                    ));
-                } else {
-                    let link_path = std::path::Path::new(&default_cmd_profile);
-                    let _ = std::fs::remove_file(link_path);
-                    #[cfg(unix)]
-                    let linked = {
-                        let target_name = format!("command-{}.profile.gz", self.invocation_id);
-                        std::os::unix::fs::symlink(&target_name, link_path).is_ok()
-                    };
-                    #[cfg(not(unix))]
-                    let linked = false;
-                    if !linked {
-                        let _ = std::fs::copy(&per_inv, link_path);
-                    }
-                }
-            } else {
-                let p = PathFragment::create(path);
-                if let Err(e) = self.profiler.write_to(fs, &p) {
-                    self.reporter.handle(Event::error(
-                        None,
-                        format!("Error while writing profile file: {e}"),
-                    ));
-                }
-            }
-        }
         self.ui.after_command();
         stderr.extend(self.out.take_err());
         let _ = (&self.started, DetailedExitCode::success());
@@ -2251,6 +2231,107 @@ impl BuildObserver {
             .iter()
             .map(|s| s.description.clone())
             .collect()
+    }
+
+    /// `BuildToolLogCollection`: direct values (elapsed time, critical path, process stats) come
+    /// first, then local files (profile, compact execution log), as `BuildToolLogs.asStreamProto`.
+    fn build_tool_log_entries(
+        &self,
+        stderr_text: &str,
+        profile_file: Option<&str>,
+        working_dir: Option<&str>,
+        critical_path_ns: i64,
+    ) -> Vec<bep::BepLogFile> {
+        let mut logs = vec![bep::BepLogFile::Contents {
+            name: "elapsed time".to_string(),
+            contents: format!("{:.6}", self.started.elapsed().as_secs_f64()).into_bytes(),
+        }];
+        if self.critical_path_profiling {
+            let ns = critical_path_ns;
+            logs.push(bep::BepLogFile::Contents {
+                name: "critical path".to_string(),
+                contents: format!("Critical Path: {:.2}s", ns as f64 / 1e9).into_bytes(),
+            });
+        }
+        // `SpawnStats.convertSummaryToString`, as printed in the `INFO: N processes...` line.
+        let process_stats = stderr_text
+            .lines()
+            .rev()
+            .filter_map(|l| l.strip_prefix("INFO: "))
+            .find(|l| {
+                l.split_once(' ').is_some_and(|(n, rest)| {
+                    n.parse::<u64>().is_ok() && (rest.starts_with("process"))
+                })
+            })
+            .unwrap_or("0 processes.");
+        logs.push(bep::BepLogFile::Contents {
+            name: "process stats".to_string(),
+            contents: process_stats.as_bytes().to_vec(),
+        });
+        if let Some(p) = profile_file {
+            logs.push(bep::BepLogFile::LocalPath {
+                name: "command.profile.gz".to_string(),
+                path: p.to_string(),
+            });
+        }
+        if let Some(raw) = &self.exec_log_compact_file {
+            logs.push(bep::BepLogFile::LocalPath {
+                name: "execution_log.binpb.zst".to_string(),
+                path: resolve_bep_file_path(raw, working_dir),
+            });
+        }
+        logs
+    }
+
+    /// Stops the profiler and writes the profile (`BuildSummaryStatsModule.buildComplete` does this
+    /// before the BEP is closed). Returns the local file that holds the profile, if any.
+    fn write_profile(&self, fs: &dyn FileSystem) -> Option<String> {
+        let mut published = None;
+        if let Some((path, _)) = &self.profile_path {
+            if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
+                executor.set_profiler(None);
+            }
+            self.profiler.stop();
+            let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
+            if self.default_profile && path == &default_cmd_profile {
+                let per_inv = format!(
+                    "{}/command-{}.profile.gz",
+                    self.output_base, self.invocation_id
+                );
+                let per_inv_pf = PathFragment::create(&per_inv);
+                if let Err(e) = self.profiler.write_to(fs, &per_inv_pf) {
+                    self.reporter.handle(Event::error(
+                        None,
+                        format!("Error while writing profile file: {e}"),
+                    ));
+                } else {
+                    published = Some(per_inv.clone());
+                    let link_path = std::path::Path::new(&default_cmd_profile);
+                    let _ = std::fs::remove_file(link_path);
+                    #[cfg(unix)]
+                    let linked = {
+                        let target_name = format!("command-{}.profile.gz", self.invocation_id);
+                        std::os::unix::fs::symlink(&target_name, link_path).is_ok()
+                    };
+                    #[cfg(not(unix))]
+                    let linked = false;
+                    if !linked {
+                        let _ = std::fs::copy(&per_inv, link_path);
+                    }
+                }
+            } else {
+                let p = PathFragment::create(path);
+                if let Err(e) = self.profiler.write_to(fs, &p) {
+                    self.reporter.handle(Event::error(
+                        None,
+                        format!("Error while writing profile file: {e}"),
+                    ));
+                } else {
+                    published = Some(path.clone());
+                }
+            }
+        }
+        published
     }
 
     fn build_metrics_msg(&self, critical_path_ns: i64) -> zel_proto::dynamic::Msg {
@@ -2848,6 +2929,11 @@ mod tests {
             "\"expanded\":{}",
             "\"configuration\":{\"mnemonic\":\"",
             "\"buildMetrics\":{\"actionSummary\":{",
+            "\"name\":\"elapsed time\"",
+            "\"name\":\"critical path\"",
+            "\"name\":\"process stats\"",
+            "\"name\":\"command.profile.gz\"",
+            "\"name\":\"execution_log.binpb.zst\"",
         ] {
             assert!(json.contains(needle), "missing {needle} in {json}");
         }
