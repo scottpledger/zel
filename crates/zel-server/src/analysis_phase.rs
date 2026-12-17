@@ -529,6 +529,30 @@ impl BlazeRuntime {
         result
     }
 
+    /// `StarlarkExecTransitionLoader`: loads a custom `--experimental_exec_config` transition
+    /// (reporting a bad value as a command error) and installs the evaluator `to_exec_for` uses.
+    fn install_exec_config_hook(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<(), String> {
+        let spec = parsed
+            .get_str("experimental_exec_config")
+            .map(str::to_string)
+            .filter(|s| !s.is_empty() && !s.starts_with("@_builtins"));
+        let Some(spec) = spec else {
+            zel_analysis::set_exec_config_hook(None);
+            return Ok(());
+        };
+        let hook = Arc::new(StarlarkExecConfigHook {
+            loader: loader.clone(),
+            rel: self.command_relative_dir(parsed),
+        });
+        hook.transition(&spec)?;
+        zel_analysis::set_exec_config_hook(Some(hook));
+        Ok(())
+    }
+
     /// The top-level target configuration (`BuildOptions`) derived from the command line.
     pub(crate) fn build_config_key(
         &self,
@@ -543,6 +567,7 @@ impl BlazeRuntime {
             &cpu,
             &opt_list(parsed, "allowed_cpu_values"),
         )?;
+        self.install_exec_config_hook(parsed, loader)?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
         key.user_defines = parsed.user_defines.clone();
         // `--define=k=v` (repeatable; later values win).
@@ -2851,6 +2876,33 @@ pub(crate) fn skyframe_configured_target_function(
             (loader, acfg, cfg.clone())
         }),
     )
+}
+
+/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions.
+struct StarlarkExecConfigHook {
+    loader: Arc<PackageLoader>,
+    rel: zel_vfs::PathFragment,
+}
+
+impl StarlarkExecConfigHook {
+    fn transition(&self, spec: &str) -> Result<zel_starlark::Value, String> {
+        let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
+            format!("Invalid --experimental_exec_config '{spec}': expected <label>%<symbol>")
+        })?;
+        let label = BlazeRuntime::canonical_option_label(&self.loader, file, &self.rel)?;
+        self.loader.load_bzl_export(&label, name)
+    }
+}
+
+impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
+    fn apply(
+        &self,
+        spec: &str,
+        exec_cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        let transition = self.transition(spec)?;
+        zel_analysis::transition::apply_transition(&transition, exec_cfg, None)
+    }
 }
 
 #[cfg(test)]

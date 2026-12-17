@@ -160,6 +160,43 @@ pub fn transition_directory_name_fragment<'a>(opts: impl IntoIterator<Item = &'a
     format!("ST-{}", &zel_util::to_hex(&d)[..12])
 }
 
+/// Evaluates a custom `--experimental_exec_config=<//pkg:file.bzl%symbol>` Starlark transition
+/// (`StarlarkExecTransitionLoader`). Installed by the server, which owns the package loader.
+pub trait ExecConfigHook: Send + Sync {
+    /// Applies the transition named by `spec` to the exec configuration `exec_cfg`.
+    fn apply(
+        &self,
+        spec: &str,
+        exec_cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String>;
+}
+
+static EXEC_CONFIG_HOOK: std::sync::RwLock<Option<std::sync::Arc<dyn ExecConfigHook>>> =
+    std::sync::RwLock::new(None);
+
+/// Installs (or clears) the custom exec transition evaluator.
+pub fn set_exec_config_hook(hook: Option<std::sync::Arc<dyn ExecConfigHook>>) {
+    *EXEC_CONFIG_HOOK.write().unwrap() = hook;
+}
+
+/// `--experimental_propagate_custom_flag` entries as (defines, starlark flag labels). Accepts
+/// `--define=k`, `define=k`, `k` (a define name) and `//pkg:flag` / `@repo//pkg:flag` labels.
+fn propagated_custom_flags(raw: &[String]) -> (Vec<String>, Vec<String>) {
+    let mut defines = Vec::new();
+    let mut labels = Vec::new();
+    for entry in raw {
+        let e = entry.trim().trim_start_matches("--");
+        if let Some(d) = e.strip_prefix("define=") {
+            defines.push(d.to_string());
+        } else if e.contains("//") || e.starts_with('@') {
+            labels.push(e.trim_start_matches('@').to_string());
+        } else if !e.is_empty() {
+            defines.push(e.to_string());
+        }
+    }
+    (defines, labels)
+}
+
 impl Default for BuildConfigurationKey {
     fn default() -> Self {
         Self::target("k8", "fastbuild")
@@ -486,6 +523,16 @@ impl BuildConfigurationKey {
             false,
         );
         let keep_test_opts = !self.bool_option("trim_test_configuration", true);
+        // `--experimental_propagate_custom_flag`: custom flags kept even when defines / Starlark
+        // flags are otherwise excluded from the exec configuration.
+        let (propagated_defines, propagated_labels) = propagated_custom_flags(&match self
+            .native
+            .get("experimental_propagate_custom_flag")
+            .map(|n| &n.value)
+        {
+            Some(build_options::ConfigValue::List(l)) => l.clone(),
+            _ => Vec::new(),
+        });
         let is_preserved_native = |name: &str| -> bool {
             // `builtin_exec_platforms.bzl` `_java_options` overwrites both from `tool_java_*`
             // even though `JavaOptions` lists them in `propagate`.
@@ -493,7 +540,7 @@ impl BuildConfigurationKey {
                 return false;
             }
             if name == "define" {
-                return !exclude_defines;
+                return !exclude_defines || !propagated_defines.is_empty();
             }
             if matches!(
                 name,
@@ -518,12 +565,39 @@ impl BuildConfigurationKey {
         };
         out.post_exec.clear();
         if exclude_defines {
-            out.user_defines.clear();
+            out.user_defines
+                .retain(|k, _| propagated_defines.contains(k));
+            let keeps = |entry: &str| {
+                let key = entry.split_once('=').map_or(entry, |(k, _)| k);
+                propagated_defines.iter().any(|d| d == key)
+            };
+            let sep = build_options::MULTI_OPT_SEP.to_string();
+            if let Some(raw) = out.options.get("define").cloned() {
+                let kept: Vec<&str> = raw
+                    .split(build_options::MULTI_OPT_SEP)
+                    .filter(|e| keeps(e))
+                    .collect();
+                if kept.is_empty() {
+                    out.options.remove("define");
+                } else {
+                    out.options.insert("define".into(), kept.join(&sep));
+                }
+            }
+            if let Some(n) = out.native.get_mut("define") {
+                if let build_options::ConfigValue::List(l) = &mut n.value {
+                    l.retain(|e| keeps(e));
+                    n.raw = l.join(&sep);
+                }
+            }
+            if out.native.get("define").is_some_and(|n| n.raw.is_empty()) {
+                out.native.remove("define");
+            }
         }
+        let norm = |n: &str| n.trim_start_matches('@').to_string();
         let keep_starlark = |name: &str| match self.flag_scopes.get(name).map(String::as_str) {
             Some("PROJECT" | "UNIVERSAL") => true,
             Some("TARGET") => false,
-            _ => !exclude_starlark_flags,
+            _ => !exclude_starlark_flags || propagated_labels.contains(&norm(name)),
         };
         out.flag_values.retain(|name, _| keep_starlark(name));
         out.flag_list_values.retain(|name, _| keep_starlark(name));
@@ -643,7 +717,30 @@ impl BuildConfigurationKey {
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
         }
-        out
+        self.apply_custom_exec_config(out)
+    }
+
+    /// Applies a custom `--experimental_exec_config=<//pkg:file.bzl%symbol>` Starlark transition on
+    /// top of the exec configuration. The default (`@_builtins//...%bazel_exec_transition`) is the
+    /// built-in rewrite above. A transition that fails to load or run leaves the built-in result;
+    /// the server validates the flag up front and reports the error.
+    fn apply_custom_exec_config(&self, exec: Self) -> Self {
+        let Some(spec) = self
+            .option_str("experimental_exec_config")
+            .filter(|s| !s.is_empty() && !s.starts_with("@_builtins"))
+        else {
+            return exec;
+        };
+        let Some(hook) = EXEC_CONFIG_HOOK.read().unwrap().clone() else {
+            return exec;
+        };
+        match hook.apply(&spec, &exec) {
+            Ok(mut custom) => {
+                custom.is_exec = true;
+                custom
+            }
+            Err(_) => exec,
+        }
     }
 
     /// Output directory name: `<cpu>-<compilation_mode>[-<platform_suffix>][-ST-<hash>]`, e.g.
