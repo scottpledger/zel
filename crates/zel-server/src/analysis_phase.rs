@@ -544,9 +544,11 @@ impl BlazeRuntime {
             zel_analysis::set_exec_config_hook(None);
             return Ok(());
         };
+        let resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver> =
+            TargetResolver::new(loader.clone(), AnalysisConfig::new());
         let hook = Arc::new(StarlarkExecConfigHook {
             loader: loader.clone(),
-            rel: self.command_relative_dir(parsed),
+            resolver,
         });
         hook.transition(&spec)?;
         zel_analysis::set_exec_config_hook(Some(hook));
@@ -719,6 +721,13 @@ impl BlazeRuntime {
             &key,
         )?;
         mapped.keep_test = false;
+        // A custom `--experimental_exec_config` that loads but fails to run is a command error.
+        if parsed
+            .get_str("experimental_exec_config")
+            .is_some_and(|s| !s.is_empty() && !s.starts_with("@_builtins"))
+        {
+            mapped.try_to_exec_for("@@platforms//host:host")?;
+        }
         Ok(mapped)
     }
 
@@ -2878,19 +2887,29 @@ pub(crate) fn skyframe_configured_target_function(
     )
 }
 
-/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions.
+/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions
+/// (`StarlarkExecTransitionLoader`).
 struct StarlarkExecConfigHook {
     loader: Arc<PackageLoader>,
-    rel: zel_vfs::PathFragment,
+    resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver>,
 }
 
 impl StarlarkExecConfigHook {
     fn transition(&self, spec: &str) -> Result<zel_starlark::Value, String> {
-        let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
-            format!("Invalid --experimental_exec_config '{spec}': expected <label>%<symbol>")
-        })?;
-        let label = BlazeRuntime::canonical_option_label(&self.loader, file, &self.rel)?;
-        self.loader.load_bzl_export(&label, name)
+        let flag = "--experimental_exec_config";
+        let bad =
+            |msg: String| format!("Bad Starlark transition reference from {flag}: {spec}. {msg}.");
+        let (file, name) = spec
+            .split_once('%')
+            .filter(|(_, n)| !n.is_empty())
+            .ok_or_else(|| bad("Doesn't match expected form //pkg:file.bzl%symbol".into()))?;
+        let label = zel_cmdline::Label::parse_canonical(file)
+            .map_err(|e| bad(format!("Bad label {file}: {e}")))?;
+        let value = self.loader.load_bzl_export(&label, name).map_err(bad)?;
+        if !matches!(value, zel_starlark::Value::Struct(_)) {
+            return Err(bad(format!("{name} is not a Starlark transition")));
+        }
+        Ok(value)
     }
 }
 
@@ -2901,7 +2920,12 @@ impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
         exec_cfg: &BuildConfigurationKey,
     ) -> Result<BuildConfigurationKey, String> {
         let transition = self.transition(spec)?;
-        zel_analysis::transition::apply_transition(&transition, exec_cfg, None)
+        zel_analysis::transition::apply_transition_with_resolver(
+            &transition,
+            exec_cfg,
+            None,
+            Some(self.resolver.as_ref()),
+        )
     }
 }
 

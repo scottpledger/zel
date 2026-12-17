@@ -661,19 +661,22 @@ pub fn auto_cpu_for(os: &str, arch: &str) -> &'static str {
     }
 }
 
-/// Checks `--cpu` against `--allowed_cpu_values` (empty list allows everything).
+/// Checks `--cpu` against `--allowed_cpu_values` (`BuildConfigurationValue.reportInvalidOptions`).
+/// Values are compared as given (no trimming); an empty list allows everything. The list is the
+/// sorted, de-duplicated set `CommaSeparatedOptionSetConverter` produces.
 pub fn check_allowed_cpu(cpu: &str, allowed: &[String]) -> Result<(), String> {
-    let allowed: Vec<&str> = allowed
+    let mut allowed: Vec<&str> = allowed
         .iter()
-        .flat_map(|v| v.split(','))
-        .map(str::trim)
         .filter(|v| !v.is_empty())
+        .flat_map(|v| v.split(','))
         .collect();
+    allowed.sort_unstable();
+    allowed.dedup();
     if allowed.is_empty() || allowed.contains(&cpu) {
         return Ok(());
     }
     Err(format!(
-        "--cpu={cpu} is not in the list of allowed values (--allowed_cpu_values): {}",
+        "Invalid --cpu value \"{cpu}\": allowed values are {}.",
         allowed.join(", ")
     ))
 }
@@ -1407,6 +1410,12 @@ mod tests {
         assert!(check_allowed_cpu("k8", &[]).is_ok());
         assert!(check_allowed_cpu("k8", &["k8".into(), "aarch64".into()]).is_ok());
         assert!(check_allowed_cpu("k8", &["x,k8".into()]).is_ok());
-        assert!(check_allowed_cpu("arm", &["k8".into()]).is_err());
+        // No trimming: a padded entry does not match, and a blank entry is a real restriction.
+        assert!(check_allowed_cpu("aarch64", &[" aarch64".into()]).is_err());
+        assert!(check_allowed_cpu("k8", &[" ".into()]).is_err());
+        assert_eq!(
+            check_allowed_cpu("arm", &["k8,aarch64".into()]).unwrap_err(),
+            "Invalid --cpu value \"arm\": allowed values are aarch64, k8."
+        );
     }
 }

@@ -179,22 +179,26 @@ pub fn set_exec_config_hook(hook: Option<std::sync::Arc<dyn ExecConfigHook>>) {
     *EXEC_CONFIG_HOOK.write().unwrap() = hook;
 }
 
-/// `--experimental_propagate_custom_flag` entries as (defines, starlark flag labels). Accepts
-/// `--define=k`, `define=k`, `k` (a define name) and `//pkg:flag` / `@repo//pkg:flag` labels.
-fn propagated_custom_flags(raw: &[String]) -> (Vec<String>, Vec<String>) {
+/// `--experimental_propagate_custom_flag` entries (`CustomFlagConverter`): an entry starting with
+/// `//` or `@` is a Starlark flag label (a `/...` suffix makes it a package-prefix pattern),
+/// anything else is a `--define` key. Returns (define keys, flag labels, label prefixes) with the
+/// leading `@`s of labels dropped so spellings compare equal.
+fn propagated_custom_flags(raw: &[String]) -> (Vec<String>, Vec<String>, Vec<String>) {
     let mut defines = Vec::new();
     let mut labels = Vec::new();
+    let mut prefixes = Vec::new();
     for entry in raw {
-        let e = entry.trim().trim_start_matches("--");
-        if let Some(d) = e.strip_prefix("define=") {
-            defines.push(d.to_string());
-        } else if e.contains("//") || e.starts_with('@') {
-            labels.push(e.trim_start_matches('@').to_string());
-        } else if !e.is_empty() {
-            defines.push(e.to_string());
+        if entry.starts_with("//") || entry.starts_with('@') {
+            let e = entry.trim_start_matches('@');
+            match e.strip_suffix("/...") {
+                Some(prefix) => prefixes.push(prefix.to_string()),
+                None => labels.push(e.to_string()),
+            }
+        } else if !entry.is_empty() {
+            defines.push(entry.clone());
         }
     }
-    (defines, labels)
+    (defines, labels, prefixes)
 }
 
 impl Default for BuildConfigurationKey {
@@ -210,34 +214,85 @@ impl BuildConfigurationKey {
             .unwrap_or(true)
     }
 
-    /// The platform part of the output directory name (`OutputPathMnemonicComputer`): a
-    /// `multi-platform-<hash>` name unless `--platforms` has exactly one value, then the
+    /// The platform part of the output directory name
+    /// (`OutputPathMnemonicComputer.handlePlatformCpuDescriptor` / `computePlatformName`):
+    /// a literal `multi-platform` when `--platforms` has more than one value, otherwise the
     /// `--experimental_override_platform_cpu_name` name, then (with
     /// `--experimental_use_platforms_in_output_dir_legacy_heuristic`, the default) the platform
-    /// label's short name, and otherwise a hash of the platform label.
+    /// label's name (the CPU for the default platforms), and otherwise
+    /// `platform-<hex of Java's String.hashCode of the unambiguous label>`.
     fn platform_output_dir_segment(&self, override_name: Option<String>) -> String {
-        let hash = |items: &[&str]| {
-            transition_directory_name_fragment(items.iter().copied())
-                .trim_start_matches("ST-")
-                .to_string()
-        };
-        if self.platforms.len() != 1 {
-            let all: Vec<&str> = self.platforms.iter().map(String::as_str).collect();
-            return format!("multi-platform-{}", hash(&all));
+        if self.platforms.len() > 1 {
+            return "multi-platform".to_string();
         }
         if let Some(o) = override_name {
             return o;
         }
-        let p = self.platforms[0].as_str();
+        let platform = self.target_platform_label();
         let legacy = self
             .option_str("experimental_use_platforms_in_output_dir_legacy_heuristic")
             .map(|v| !matches!(v.to_ascii_lowercase().as_str(), "false" | "no" | "0"))
             .unwrap_or(true);
         if legacy {
-            p.rsplit([':', '/']).next().unwrap_or(p).to_string()
+            // `Label.getName()`: the target name after `:` (or the last path segment of `//a/b`).
+            let name = match platform.rsplit_once(':') {
+                Some((_, n)) => n,
+                None => platform.rsplit('/').next().unwrap_or(platform.as_str()),
+            };
+            // `PlatformOptions.platformIsDefault`.
+            if matches!(
+                name,
+                "host" | "host_platform" | "target_platform" | "default_host" | "default_target"
+            ) {
+                self.cpu.clone()
+            } else {
+                name.to_string()
+            }
         } else {
-            hash(&[p])
+            let unambiguous = if platform.starts_with("@@") {
+                platform
+            } else if platform.starts_with('@') {
+                format!("@{platform}")
+            } else {
+                format!("@@{platform}")
+            };
+            let mut h: i32 = 0;
+            for u in unambiguous.encode_utf16() {
+                h = h.wrapping_mul(31).wrapping_add(u as i32);
+            }
+            format!("platform-{:X}", h as u32)
         }
+    }
+
+    /// `PlatformOptions.computeTargetPlatform`: the first `--platforms` entry, else `--host_platform`.
+    fn target_platform_label(&self) -> String {
+        self.platforms
+            .first()
+            .cloned()
+            .or_else(|| self.option_str("host_platform").filter(|p| !p.is_empty()))
+            .unwrap_or_else(|| "@bazel_tools//tools:host_platform".to_string())
+    }
+
+    /// `CoreOptions.usePlatformInOutputDir` for a target (non-exec) configuration with
+    /// `--experimental_platform_in_output_dir=yes`: honors
+    /// `--incompatible_limit_platforms_in_output_dir_to`.
+    fn platform_allowed_in_output_dir(&self, platform: &str) -> bool {
+        let name = "incompatible_limit_platforms_in_output_dir_to";
+        let limit: Vec<String> = match self.native.get(name).map(|n| &n.value) {
+            Some(build_options::ConfigValue::List(l)) => l.clone(),
+            _ => self
+                .options
+                .get(name)
+                .map(|s| {
+                    s.split([build_options::MULTI_OPT_SEP, ','])
+                        .filter(|e| !e.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default(),
+        };
+        let norm = |l: &str| l.trim_start_matches('@').to_string();
+        limit.is_empty() || limit.iter().any(|l| norm(l) == norm(platform))
     }
 
     pub fn target(cpu: impl Into<String>, compilation_mode: impl Into<String>) -> Self {
@@ -503,6 +558,27 @@ impl BuildConfigurationKey {
     /// platform suffix `exec`. The baseline for the `ST-<hash>` diff stays the original
     /// top-level configuration.
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
+        self.try_to_exec_for(exec_platform)
+            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform))
+    }
+
+    /// Like [`to_exec_for`](Self::to_exec_for) but reports a custom
+    /// `--experimental_exec_config` transition that fails to load or run.
+    pub fn try_to_exec_for(&self, exec_platform: &str) -> Result<Self, String> {
+        if self.is_exec
+            && self.platforms.len() == 1
+            && self.platforms[0] == exec_platform
+            && self.post_exec.is_empty()
+        {
+            // Already an exec configuration for this platform (the custom transition, if any,
+            // has been applied).
+            return Ok(self.clone());
+        }
+        let exec = self.to_exec_for_builtin(exec_platform);
+        self.apply_custom_exec_config(exec)
+    }
+
+    fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
         // The exec transition is idempotent once in a plain exec configuration for the same
         // execution platform (`post_exec` is empty); if a post-exec transition mutated options
         // (such as `coverage_tool_configs` setting `java_runtime_version`), re-running the exec
@@ -525,14 +601,15 @@ impl BuildConfigurationKey {
         let keep_test_opts = !self.bool_option("trim_test_configuration", true);
         // `--experimental_propagate_custom_flag`: custom flags kept even when defines / Starlark
         // flags are otherwise excluded from the exec configuration.
-        let (propagated_defines, propagated_labels) = propagated_custom_flags(&match self
-            .native
-            .get("experimental_propagate_custom_flag")
-            .map(|n| &n.value)
-        {
-            Some(build_options::ConfigValue::List(l)) => l.clone(),
-            _ => Vec::new(),
-        });
+        let (propagated_defines, propagated_labels, propagated_prefixes) =
+            propagated_custom_flags(&match self
+                .native
+                .get("experimental_propagate_custom_flag")
+                .map(|n| &n.value)
+            {
+                Some(build_options::ConfigValue::List(l)) => l.clone(),
+                _ => Vec::new(),
+            });
         let is_preserved_native = |name: &str| -> bool {
             // `builtin_exec_platforms.bzl` `_java_options` overwrites both from `tool_java_*`
             // even though `JavaOptions` lists them in `propagate`.
@@ -597,7 +674,15 @@ impl BuildConfigurationKey {
         let keep_starlark = |name: &str| match self.flag_scopes.get(name).map(String::as_str) {
             Some("PROJECT" | "UNIVERSAL") => true,
             Some("TARGET") => false,
-            _ => !exclude_starlark_flags || propagated_labels.contains(&norm(name)),
+            _ => {
+                !exclude_starlark_flags || {
+                    let n = norm(name);
+                    propagated_labels.contains(&n)
+                        || propagated_prefixes
+                            .iter()
+                            .any(|p| n.starts_with(p.as_str()))
+                }
+            }
         };
         out.flag_values.retain(|name, _| keep_starlark(name));
         out.flag_list_values.retain(|name, _| keep_starlark(name));
@@ -616,6 +701,54 @@ impl BuildConfigurationKey {
                 out.options.insert(name, nat.raw.clone());
             } else {
                 out.options.remove(&name);
+            }
+        }
+        if exclude_defines {
+            // Defines dropped from the exec configuration must not keep influencing its
+            // `ST-<hash>` through their recorded transition change.
+            let key = "//command_line_option:define";
+            // The recorded value is Java list rendering (`[k=v, k2=v2]`).
+            let filter = |v: &str| -> String {
+                let v = v.trim();
+                let inner = v.strip_prefix('[').unwrap_or(v);
+                let inner = inner.strip_suffix(']').unwrap_or(inner);
+                let kept: Vec<String> = inner
+                    .split(", ")
+                    .filter(|e| {
+                        let key = e.split('=').next().unwrap_or(e);
+                        propagated_defines.iter().any(|d| d == key)
+                    })
+                    .map(str::to_string)
+                    .collect();
+                if kept.is_empty() {
+                    String::new()
+                } else {
+                    render_list(&kept)
+                }
+            };
+            if let Some(v) = out.transition_changes.get(key).cloned() {
+                let kept = filter(&v);
+                if kept.is_empty() {
+                    out.transition_changes.remove(key);
+                } else {
+                    out.transition_changes.insert(key.to_string(), kept);
+                }
+            }
+            if let Some(Some(v)) = out.transition_baseline.get(key).cloned() {
+                let kept = filter(&v);
+                if kept.is_empty() {
+                    out.transition_baseline.remove(key);
+                } else {
+                    out.transition_baseline.insert(key.to_string(), Some(kept));
+                }
+            }
+        }
+        if exclude_defines {
+            let key = "//command_line_option:define";
+            if out.transition_changes.get(key).map(String::as_str)
+                == out.transition_baseline.get(key).and_then(|b| b.as_deref())
+            {
+                out.transition_changes.remove(key);
             }
         }
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
@@ -717,30 +850,27 @@ impl BuildConfigurationKey {
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
         }
-        self.apply_custom_exec_config(out)
+        out
     }
 
     /// Applies a custom `--experimental_exec_config=<//pkg:file.bzl%symbol>` Starlark transition on
     /// top of the exec configuration. The default (`@_builtins//...%bazel_exec_transition`) is the
-    /// built-in rewrite above. A transition that fails to load or run leaves the built-in result;
-    /// the server validates the flag up front and reports the error.
-    fn apply_custom_exec_config(&self, exec: Self) -> Self {
+    /// built-in rewrite. The transition's outputs are part of the exec transition itself, so they
+    /// are not recorded as post-exec changes.
+    fn apply_custom_exec_config(&self, exec: Self) -> Result<Self, String> {
         let Some(spec) = self
             .option_str("experimental_exec_config")
             .filter(|s| !s.is_empty() && !s.starts_with("@_builtins"))
         else {
-            return exec;
+            return Ok(exec);
         };
         let Some(hook) = EXEC_CONFIG_HOOK.read().unwrap().clone() else {
-            return exec;
+            return Ok(exec);
         };
-        match hook.apply(&spec, &exec) {
-            Ok(mut custom) => {
-                custom.is_exec = true;
-                custom
-            }
-            Err(_) => exec,
-        }
+        let mut custom = hook.apply(&spec, &exec)?;
+        custom.is_exec = true;
+        custom.post_exec = exec.post_exec;
+        Ok(custom)
     }
 
     /// Output directory name: `<cpu>-<compilation_mode>[-<platform_suffix>][-ST-<hash>]`, e.g.
@@ -843,23 +973,15 @@ impl BuildConfigurationKey {
             .or_else(|| self.option_str("host_platform"))
             .and_then(|p| Label::parse_canonical(&p).ok())
             .and_then(|p| self.platform_cpu_name_override(&p));
-        let cpu_part = if self.is_exec && self.platform_in_output_dir() {
-            self.platforms
-                .first()
-                .filter(|p| {
-                    !matches!(
-                        p.as_str(),
-                        "@@platforms//host:host" | "@platforms//host:host"
-                    )
-                })
-                .map(|_| self.platform_output_dir_segment(override_name.clone()))
-                .unwrap_or_else(|| self.cpu.clone())
-        } else if !self.is_exec && matches!(mode_setting.as_str(), "YES" | "TRUE" | "1") {
-            if self.platforms.is_empty() {
-                override_name.clone().unwrap_or_else(|| self.cpu.clone())
-            } else {
-                self.platform_output_dir_segment(override_name.clone())
-            }
+        let use_platform = if self.is_exec {
+            self.platform_in_output_dir()
+        } else {
+            matches!(mode_setting.as_str(), "YES" | "TRUE" | "1")
+                && (self.platforms.len() > 1
+                    || self.platform_allowed_in_output_dir(&self.target_platform_label()))
+        };
+        let cpu_part = if use_platform {
+            self.platform_output_dir_segment(override_name.clone())
         } else {
             self.cpu.clone()
         };
@@ -2991,6 +3113,138 @@ mod tests {
     }
     use super::*;
 
+    static HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn propagate_custom_flag_keeps_listed_defines_in_exec() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        for (k, v) in [("keep", "1"), ("drop", "2")] {
+            cfg.user_defines.insert(k.into(), v.into());
+        }
+        let set = |cfg: &mut BuildConfigurationKey, name: &str, v: build_options::ConfigValue| {
+            cfg.native.insert(
+                name.into(),
+                NativeSetting {
+                    raw: String::new(),
+                    value: v,
+                },
+            );
+        };
+        set(
+            &mut cfg,
+            "experimental_exclude_defines_from_exec_config",
+            build_options::ConfigValue::Scalar("true".into()),
+        );
+        assert!(cfg.to_exec().user_defines.is_empty());
+        set(
+            &mut cfg,
+            "experimental_propagate_custom_flag",
+            build_options::ConfigValue::List(vec!["keep".into()]),
+        );
+        let exec = cfg.to_exec();
+        assert_eq!(exec.user_defines.len(), 1);
+        assert!(exec.user_defines.contains_key("keep"));
+    }
+
+    #[test]
+    fn custom_exec_config_hook_is_applied() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct H;
+        impl ExecConfigHook for H {
+            fn apply(
+                &self,
+                spec: &str,
+                exec: &BuildConfigurationKey,
+            ) -> Result<BuildConfigurationKey, String> {
+                let mut c = exec.clone();
+                c.compilation_mode = spec.to_string();
+                Ok(c)
+            }
+        }
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("experimental_exec_config".into(), "//x:t.bzl%custom".into());
+        set_exec_config_hook(Some(std::sync::Arc::new(H)));
+        let exec = cfg.to_exec();
+        set_exec_config_hook(None);
+        assert_eq!(exec.compilation_mode, "//x:t.bzl%custom");
+        assert!(exec.is_exec);
+    }
+
+    #[test]
+    fn exec_define_transition_change_is_filtered_from_java_list_rendering() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.transition_changes.insert(
+            "//command_line_option:define".into(),
+            "[keep=1, drop=2]".into(),
+        );
+        let set = |cfg: &mut BuildConfigurationKey, name: &str, v: build_options::ConfigValue| {
+            cfg.native.insert(
+                name.into(),
+                NativeSetting {
+                    raw: String::new(),
+                    value: v,
+                },
+            );
+        };
+        set(
+            &mut cfg,
+            "experimental_exclude_defines_from_exec_config",
+            build_options::ConfigValue::Scalar("true".into()),
+        );
+        set(
+            &mut cfg,
+            "experimental_propagate_custom_flag",
+            build_options::ConfigValue::List(vec!["keep".into()]),
+        );
+        let exec = cfg.to_exec();
+        assert_eq!(
+            exec.transition_changes
+                .get("//command_line_option:define")
+                .map(String::as_str),
+            Some("[keep=1]")
+        );
+    }
+
+    #[test]
+    fn propagate_custom_flag_labels_and_prefix_patterns() {
+        let (d, l, p) =
+            propagated_custom_flags(&["a".into(), "@@//pkg:flag".into(), "//other/...".into()]);
+        assert_eq!(d, vec!["a"]);
+        assert_eq!(l, vec!["//pkg:flag"]);
+        assert_eq!(p, vec!["//other"]);
+    }
+
+    #[test]
+    fn failing_custom_exec_config_is_reported_and_outputs_are_not_post_exec() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct H(bool);
+        impl ExecConfigHook for H {
+            fn apply(
+                &self,
+                _spec: &str,
+                exec: &BuildConfigurationKey,
+            ) -> Result<BuildConfigurationKey, String> {
+                if self.0 {
+                    return Err("boom".into());
+                }
+                let mut c = exec.clone();
+                c.post_exec.insert("x".into(), "y".into());
+                Ok(c)
+            }
+        }
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("experimental_exec_config".into(), "//x:t.bzl%t".into());
+        set_exec_config_hook(Some(std::sync::Arc::new(H(true))));
+        let err = cfg.try_to_exec_for("@@platforms//host:host");
+        set_exec_config_hook(Some(std::sync::Arc::new(H(false))));
+        let ok = cfg.try_to_exec_for("@@platforms//host:host");
+        set_exec_config_hook(None);
+        assert_eq!(err.unwrap_err(), "boom");
+        assert!(ok.unwrap().post_exec.is_empty());
+    }
+
     #[test]
     fn platform_output_dir_segment_naming() {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
@@ -3008,9 +3262,14 @@ mod tests {
             "false".into(),
         );
         let hashed = cfg.base_mnemonic();
-        assert!(hashed.ends_with("-fastbuild") && !hashed.starts_with("linux_x86"));
+        // Java: "@@//p:linux_x86".hashCode() formatted with %X.
+        let mut h: i32 = 0;
+        for u in "@@//p:linux_x86".encode_utf16() {
+            h = h.wrapping_mul(31).wrapping_add(u as i32);
+        }
+        assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
         cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
-        assert!(cfg.base_mnemonic().starts_with("multi-platform-"));
+        assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
     }
 
     #[test]
