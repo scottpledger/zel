@@ -39,9 +39,9 @@ impl BlazeRuntime {
             return ExitCode::BUILD_FAILURE;
         }
         // `PostAnalysisQueryCommand`: analysis queries need the in-memory analysis state.
-        if !crate::exec_phase::opt_bool(parsed, "track_incremental_state", true)
-            || !crate::exec_phase::opt_bool(parsed, "keep_state_after_build", true)
-        {
+        // (`SkyframeExecutor.tracksStateForIncrementality`; `--batch --discard_analysis_cache`
+        // also disables it implicitly, which is not modelled here.)
+        if !crate::exec_phase::opt_bool(parsed, "track_incremental_state", true) {
             writeln_bytes(
                 stderr,
                 "ERROR: Queries based on analysis results are not allowed if incrementality state is not being kept",
