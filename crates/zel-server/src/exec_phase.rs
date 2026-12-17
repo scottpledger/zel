@@ -3335,7 +3335,7 @@ pub(crate) fn run_tests(
                     Some(r) => writeln(
                         summary_out,
                         &zel_exec::test_runner::strip_ansi_modes(&summary_line(
-                            label,
+                            &display_label(label, input.main_mapping),
                             r,
                             opt_bool(parsed, "verbose_test_summary", true),
                         )),
@@ -3344,7 +3344,7 @@ pub(crate) fn run_tests(
                         summary_out,
                         &format!(
                             "{:<width$} {}",
-                            label,
+                            display_label(label, input.main_mapping),
                             status.name(),
                             width = 78 - status.name().len()
                         ),
