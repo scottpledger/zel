@@ -686,6 +686,21 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
             tools.extend(cc_artifacts(field(tc, f).as_ref()));
         }
     }
+    // With include scanning on, expose the toolchain's `grep-includes` helper (if it provides
+    // one) so large sources can be extracted by it.
+    if exec_reqs.contains_key("zel-include-scanning") {
+        if let Some(grep) = cc_kw(pos, kw, 2, "cc_toolchain")
+            .and_then(|tc| field(tc, "_grep_includes"))
+            .as_ref()
+            .and_then(artifact_of)
+        {
+            exec_reqs.insert(
+                "zel-grep-includes".to_string(),
+                grep.exec_path.path_string().to_string(),
+            );
+            tools.push(grep);
+        }
+    }
     let label_name = source.exec_path.path_string().to_string();
     let prefix = match cc_kw(pos, kw, 100, "progress_message_prefix") {
         Some(Value::String(s)) => s.clone(),
