@@ -1976,3 +1976,83 @@ filegroup(name = "t")
         "changing the effective (first) target platform must discard the analysis cache: {err}"
     );
 }
+
+#[test]
+fn convenience_symlinks_created_by_cold_build_do_not_invalidate_root_dirents_repo() {
+    let w = Ws::new("warm-root-dirents");
+    let fetch_log = w.root.join("fetch_count.log");
+
+    w.write(
+        "MODULE.bazel",
+        r#"
+module(name = "w")
+ext = use_extension("//:ext.bzl", "ext")
+use_repo(ext, "scan")
+"#,
+    );
+    // Like `rules_auto_dotnet`'s `dotnet_projects`: a repository rule that lists the workspace root.
+    w.write(
+        "ext.bzl",
+        &format!(
+            r#"
+def _repo_impl(rctx):
+    {append_fetch}
+    root = rctx.path(Label("//:BUILD")).dirname
+    names = [p.basename for p in root.readdir(watch = "yes")]
+    rctx.file("BUILD.bazel", 'exports_files(["names.txt"])\n')
+    rctx.file("names.txt", "\n".join(sorted(names)) + "\n")
+
+_scan_repo = repository_rule(implementation = _repo_impl)
+
+def _ext_impl(mctx):
+    _scan_repo(name = "scan")
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+            append_fetch = starlark_append_line_exec("rctx", &fetch_log, "fetch"),
+        ),
+    );
+    w.write(
+        "BUILD",
+        r#"
+genrule(name = "app", srcs = ["@scan//:names.txt"], outs = ["app.out"], cmd = "cat $< > $@")
+"#,
+    );
+
+    let line_count = |p: &PathBuf| -> usize {
+        std::fs::read_to_string(p)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Seed MODULE.bazel.lock (and then drop the repo and convenience symlinks again), as in a
+    // checked-in workspace: only the symlinks appear between the cold build and the warm one.
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = w.run(&["clean", "--expunge"]);
+    assert_eq!(code, 0, "{err}");
+    std::fs::write(&fetch_log, "").unwrap();
+
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(line_count(&fetch_log), 1, "repo fetched once cold");
+    let has_convenience_link = std::fs::read_dir(&w.ws)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .any(|e| {
+            e.file_name().to_string_lossy().starts_with("bazel-")
+                && e.file_type().map(|t| t.is_symlink()).unwrap_or(false)
+        });
+    assert!(
+        has_convenience_link,
+        "cold build must create bazel-* convenience symlinks in the workspace root"
+    );
+
+    let (code, _, err) = w.run(&["build", "//:app"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        line_count(&fetch_log),
+        1,
+        "first warm build must not re-fetch a repo whose DIRENTS input is the workspace root"
+    );
+}

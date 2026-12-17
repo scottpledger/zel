@@ -589,6 +589,40 @@ pub fn recorded_inputs_outdated(
 /// Like [`recorded_inputs_outdated`], additionally validating `REPO_MAPPING:` entries against
 /// `repo_mapping_lookup(source_repo)` (`None` if `source_repo` no longer exists).
 #[allow(clippy::type_complexity)]
+/// Sorted entry names of `dir` as hashed for `DIRENTS:` recorded inputs.
+///
+/// For the workspace root, convenience symlinks (`bazel-bin`, `bazel-out`, ...: symlinks that point
+/// into the output base) are skipped. The build command creates them only *after* the first
+/// evaluation recorded its directory listing, so counting them would make the very next command see
+/// "directory entries changed" and needlessly re-run every repository rule that listed the root.
+pub fn dirent_names(
+    dir: &std::path::Path,
+    workspace: &std::path::Path,
+    output_base: &std::path::Path,
+) -> Vec<String> {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let is_root = dir == workspace || real(dir) == real(workspace);
+    let ob_real = real(output_base);
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    if !is_root {
+                        return true;
+                    }
+                    match std::fs::read_link(e.path()) {
+                        Ok(t) => !(t.starts_with(output_base) || t.starts_with(&ob_real)),
+                        Err(_) => true,
+                    }
+                })
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
 pub fn recorded_inputs_outdated_with_lookup(
     inputs: &[String],
     env: &BTreeMap<String, String>,
@@ -662,14 +696,8 @@ pub fn recorded_inputs_outdated_with_lookup(
             if !path.is_dir() {
                 return Some(format!("directory entries of {p} changed"));
             }
-            let mut names: Vec<String> = std::fs::read_dir(&path)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
+            let output_base = external.parent().unwrap_or(external);
+            let names = dirent_names(&path, workspace, output_base);
             if Some(
                 crate::hash::Fingerprint::new()
                     .add_strings(&names)
