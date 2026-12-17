@@ -134,7 +134,7 @@ impl ResourceSet {
     /// a `cpu:<n>` / `resources:<name>:<amount>` tag first, then the same keys of
     /// `execution_requirements`, which win.
     pub fn apply_execution_info(&mut self, info: &BTreeMap<String, String>) -> Result<(), String> {
-        for (k, v) in info {
+        for k in info.keys() {
             let Some(prop) = k.strip_prefix("exec-property:") else {
                 continue;
             };
