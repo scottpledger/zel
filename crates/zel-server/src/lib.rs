@@ -3412,30 +3412,46 @@ impl BlazeRuntime {
                     }
                 }
             }
-            let out = exec_phase::run_tests(
-                &exec_phase::TestPhaseInput {
-                    configured: &test_configured,
-                    pkg_targets: &pkg_map,
-                    failed_targets: &build_out.failed_targets,
-                    implicit_labels: &implicit_labels,
-                    skipped_tests: &skipped_tests,
-                    parsed: &parsed,
-                    execroot: &execroot,
-                    testlogs_dir: &testlogs_dir,
-                    output_base: &self.dirs.output_base,
-                    workspace_dir: &self.dirs.workspace_dir,
-                    workspace_name,
-                    coverage: command == "coverage"
-                        || (command == "test"
-                            && exec_phase::opt_bool(&parsed, "collect_code_coverage", false)),
-                    runtime: build_out.runtime.as_ref(),
-                    client_env: &self.client_env(),
-                    skipped_incompatible: &analysis.skipped_incompatible,
-                },
-                reporter,
-                stderr,
-                &mut test_summary_buf,
-            );
+            let out = {
+                let test_cache_guard = self.action_cache.lock().unwrap();
+                let test_dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
+                let test_action_cache = if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
+                    &*test_cache_guard
+                } else {
+                    &test_dummy_cache
+                };
+                let tests_out = exec_phase::run_tests(
+                    &exec_phase::TestPhaseInput {
+                        configured: &test_configured,
+                        pkg_targets: &pkg_map,
+                        failed_targets: &build_out.failed_targets,
+                        implicit_labels: &implicit_labels,
+                        skipped_tests: &skipped_tests,
+                        parsed: &parsed,
+                        execroot: &execroot,
+                        testlogs_dir: &testlogs_dir,
+                        output_base: &self.dirs.output_base,
+                        workspace_dir: &self.dirs.workspace_dir,
+                        workspace_name,
+                        coverage: command == "coverage"
+                            || (command == "test"
+                                && exec_phase::opt_bool(&parsed, "collect_code_coverage", false)),
+                        runtime: build_out.runtime.as_ref(),
+                        client_env: &self.client_env(),
+                        skipped_incompatible: &analysis.skipped_incompatible,
+                        action_cache: test_action_cache,
+                        fs: &self.fs,
+                    },
+                    reporter,
+                    stderr,
+                    &mut test_summary_buf,
+                );
+                if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
+                    let _ = test_action_cache
+                        .save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
+                }
+                tests_out
+            };
             let skipped_set: std::collections::HashSet<&str> =
                 skipped_tests.iter().map(String::as_str).collect();
             any_test_failed = out.results.iter().any(|(l, s)| {

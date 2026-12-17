@@ -2453,6 +2453,98 @@ pub(crate) struct TestPhaseInput<'a> {
     pub client_env: &'a BTreeMap<String, String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
     pub skipped_incompatible: &'a [String],
+    /// The action cache and filesystem used to run the coverage report actions.
+    pub action_cache: &'a CompactPersistentActionCache,
+    pub fs: &'a Arc<dyn FileSystem>,
+}
+
+/// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
+/// output directory).
+fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
+    Artifact {
+        is_source: false,
+        is_tree_artifact: false,
+        root: zel_analysis::ArtifactRoot::Bin,
+        is_unresolved_symlink: false,
+        is_constant_metadata: false,
+        exec_path: PathFragment::create(exec_path),
+        root_relative_path: PathFragment::create(exec_path),
+        owner_label: owner.clone(),
+    }
+}
+
+/// Runs the registered coverage report actions through the action scheduler (action cache,
+/// spawn strategies, tool runfiles of the report generator).
+fn run_coverage_actions(
+    input: &TestPhaseInput,
+    actions: &[zel_analysis::ActionAnalysisMetadata],
+    gen_ct: Option<&ConfiguredTarget>,
+    reporter: &Reporter,
+) -> ScheduleResult {
+    let parsed = input.parsed;
+    let refs: Vec<&zel_analysis::ActionAnalysisMetadata> = actions.iter().collect();
+    let mut tool_runfiles = BTreeMap::new();
+    if let Some(ct) = gen_ct {
+        if let Some(rs) = &ct.runfiles_support {
+            tool_runfiles.insert(
+                rs.executable.exec_path.path_string().to_string(),
+                zel_exec::ToolRunfilesSpec {
+                    workspace_name: rs.workspace_name.clone(),
+                    entries: runfiles_entries(ct, &rs.workspace_name),
+                    repo_mapping: rs.repo_mapping.clone(),
+                    enable_runfiles: runfiles_enabled(parsed),
+                    legacy_external_runfiles: opt_bool(parsed, "legacy_external_runfiles", false),
+                    unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
+                },
+            );
+        }
+    }
+    let opts = ExecOptions {
+        announce_subcommands: parsed.subcommands,
+        config_checksums: input
+            .configured
+            .iter()
+            .map(|ct| (ct.configuration.mnemonic(), ct.configuration.checksum()))
+            .collect(),
+        verbose_failures: parsed.verbose_failures,
+        workspace_dir: Some(input.workspace_dir.clone()),
+        runtime: input.runtime.cloned(),
+        digest: server_digest_function(),
+        client_env: input.client_env.clone(),
+        rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
+        experimental_max_repeated_lost_inputs: 20,
+        cache_computed_file_digests: 50000,
+        tool_runfiles,
+        action_execution_salt: action_execution_salt(parsed),
+        file_cache: Some(Arc::new(
+            zel_exec::file_cache::SingleBuildFileCache::new_owned(
+                input.execroot.clone(),
+                Some(input.workspace_dir.clone()),
+                PathFragment::create("bazel-out"),
+                Arc::new(zel_vfs::LocalFileSystem::default()),
+                server_digest_function(),
+            ),
+        )),
+        ..Default::default()
+    };
+    // Reports produced remotely are read locally by the test phase: materialize them.
+    let report_outputs: Vec<String> = actions
+        .iter()
+        .flat_map(|a| a.outputs())
+        .map(|o| o.exec_path.path_string().to_string())
+        .filter(|p| p.ends_with("_report.dat"))
+        .collect();
+    execute_actions_with_materialization(
+        &refs,
+        2,
+        true,
+        input.execroot,
+        input.fs.as_ref(),
+        input.action_cache,
+        reporter,
+        &opts,
+        &report_outputs,
+    )
 }
 
 /// Default `PATH` of coverage report actions (`--action_env` default shell environment).
@@ -3951,33 +4043,6 @@ pub(crate) fn run_tests(
                 .filter(|p| std::fs::metadata(p).map(|m| m.len() > 0).unwrap_or(false))
                 .collect();
             covs.extend(baselines.iter().cloned());
-            // `CoverageReportActionFactory`: the report generator is `--coverage_report_generator`
-            // (default: the lcov merger / coverage output generator).
-            let custom_gen: Option<(PathBuf, String)> =
-                opt_last(parsed, "coverage_report_generator").and_then(|s| {
-                    if !(s.starts_with("//") || s.starts_with('@')) {
-                        return None;
-                    }
-                    input
-                        .configured
-                        .iter()
-                        .find(|ct| ct.label.canonical_form() == s || ct.label.to_string() == s)
-                        .and_then(|ct| {
-                            ct.default_info.executable.as_ref().map(|a| {
-                                // The generator runs in the exec configuration.
-                                let shown = a.exec_path.path_string().replacen(
-                                    "-fastbuild/bin/",
-                                    "-opt-exec/bin/",
-                                    1,
-                                );
-                                (
-                                    PathBuf::from(input.execroot.path_string())
-                                        .join(a.exec_path.path_string()),
-                                    shown,
-                                )
-                            })
-                        })
-                });
             // `CoverageReportActionBuilder`: without any coverage artifact (no test produced a
             // `coverage.dat` and no target has a baseline report) there is no report to build.
             let any_cov_artifact = jobs
@@ -4003,116 +4068,181 @@ pub(crate) fn run_tests(
             let owner = first_test.map(|j| j.label.clone()).unwrap_or_default();
             let mut gen_stdout: Vec<u8> = Vec::new();
             let mut gen_msgs = String::new();
-            for (rep, list_name, files) in if report_failed {
-                Vec::new()
-            } else {
-                vec![
+            // `CoverageReportActionBuilder`: the baseline and the combined report are produced by
+            // registered actions (a `LazyWritePathsFileAction` listing the inputs and a
+            // `CoverageReportAction` running the generator), so they go through the action cache
+            // and the spawn strategies like every other action.
+            let owner_label = zel_cmdline::Label::parse_canonical(&owner).ok();
+            let gen_ct = opt_last(parsed, "coverage_report_generator")
+                .filter(|s| s.starts_with("//") || s.starts_with('@'))
+                .and_then(|s| {
+                    input
+                        .configured
+                        .iter()
+                        .find(|ct| ct.label.canonical_form() == s || ct.label.to_string() == s)
+                });
+            let default_merger = coverage_tools.as_ref().map(|(_, m)| m.clone());
+            struct ReportPlan {
+                rep: &'static str,
+                out_file: PathBuf,
+                empty_inputs: bool,
+                spawn: bool,
+            }
+            let mut plans: Vec<ReportPlan> = Vec::new();
+            let mut registered: Vec<zel_analysis::ActionAnalysisMetadata> = Vec::new();
+            let rel_exec = |f: &Path| -> String {
+                f.strip_prefix(&exroot)
+                    .unwrap_or(f)
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            if let (false, Some(owner_label)) = (report_failed, owner_label.as_ref()) {
+                for (rep, list_name, files) in [
                     (
                         "_baseline_report.dat",
                         "baseline_lcov_files.tmp",
                         &baselines,
                     ),
                     ("_coverage_report.dat", "coverage_lcov_files.tmp", &covs),
-                ]
-            } {
-                let rels: Vec<String> = files
-                    .iter()
-                    .map(|f| {
-                        f.strip_prefix(&exroot)
-                            .unwrap_or(f)
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect();
-                let list_body = if rels.is_empty() {
-                    String::new()
-                } else {
-                    format!("{}\n", rels.join("\n"))
-                };
-                let _ = std::fs::write(cov_dir.join(list_name), list_body);
-                let out_file = cov_dir.join(rep);
-                let args = [
-                    format!("--reports_file=bazel-out/_coverage/{list_name}"),
-                    format!("--output_file=bazel-out/_coverage/{rep}"),
-                ];
-                if let Some((exe, shown)) = &custom_gen {
-                    let _ = std::fs::remove_file(&out_file);
-                    let res = std::process::Command::new(exe)
-                        .current_dir(&exroot)
-                        .env_clear()
-                        .env("PATH", COVERAGE_ACTION_PATH)
-                        .args(&args)
-                        .output();
-                    match res {
-                        Ok(o) => {
+                ] {
+                    let rels: Vec<String> = files.iter().map(|f| rel_exec(f)).collect();
+                    let list_body = if rels.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", rels.join("\n"))
+                    };
+                    let list_rel = format!("bazel-out/_coverage/{list_name}");
+                    let out_rel = format!("bazel-out/_coverage/{rep}");
+                    let args = [
+                        format!("--reports_file={list_rel}"),
+                        format!("--output_file={out_rel}"),
+                    ];
+                    let list_art = coverage_artifact(&list_rel, owner_label);
+                    let out_art = coverage_artifact(&out_rel, owner_label);
+                    let spawn = gen_ct.is_some() || (!files.is_empty() && default_merger.is_some());
+                    registered.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+                        owner: owner_label.clone(),
+                        output: list_art.clone(),
+                        content: list_body.into_bytes(),
+                        is_executable: false,
+                        inputs: Vec::new(),
+                        param_file_spec: None,
+                    });
+                    if spawn {
+                        let mut inputs: Vec<Artifact> = vec![list_art];
+                        inputs.extend(
+                            files
+                                .iter()
+                                .map(|f| coverage_artifact(&rel_exec(f), owner_label)),
+                        );
+                        let (exe, tools) = if let Some(a) =
+                            gen_ct.and_then(|ct| ct.default_info.executable.as_ref())
+                        {
+                            inputs.push(a.clone());
+                            (a.exec_path.path_string().to_string(), vec![a.clone()])
+                        } else {
+                            (
+                                default_merger
+                                    .as_ref()
+                                    .map(|m| m.to_string_lossy().into_owned())
+                                    .unwrap_or_default(),
+                                Vec::new(),
+                            )
+                        };
+                        registered.push(zel_analysis::ActionAnalysisMetadata::SpawnAction {
+                            owner: owner_label.clone(),
+                            mnemonic: "CoverageReport".to_string(),
+                            progress_message: "Coverage report generation".to_string(),
+                            argv: vec![exe, args[0].clone(), args[1].clone()],
+                            env: BTreeMap::from([(
+                                "PATH".to_string(),
+                                COVERAGE_ACTION_PATH.to_string(),
+                            )]),
+                            inherited_env: Default::default(),
+                            unset_env: Default::default(),
+                            inputs,
+                            outputs: vec![out_art],
+                            // The installed default merger is a client-local script that cannot be staged
+                            // remotely.
+                            execution_info: if gen_ct.is_some() {
+                                BTreeMap::new()
+                            } else {
+                                BTreeMap::from([
+                                    ("local".to_string(), String::new()),
+                                    ("no-remote".to_string(), String::new()),
+                                ])
+                            },
+                            tools,
+                            unused_inputs_list: None,
+                            java_compile: None,
+                            deferred_command_line: None,
+                            resource_set: Default::default(),
+                        });
+                    }
+                    plans.push(ReportPlan {
+                        rep,
+                        out_file: cov_dir.join(rep),
+                        empty_inputs: files.is_empty(),
+                        spawn,
+                    });
+                }
+            }
+            let sched = if registered.is_empty() {
+                None
+            } else {
+                Some(run_coverage_actions(input, &registered, gen_ct, reporter))
+            };
+            let mat_failed = if let Some(err) = sched
+                .as_ref()
+                .and_then(|sc| sc.materialization_error.as_ref())
+            {
+                report_failed = true;
+                gen_msgs.push_str(&format!("ERROR: {err}\n"));
+                true
+            } else {
+                false
+            };
+            for plan in &plans {
+                let out_file = &plan.out_file;
+                let rep = plan.rep;
+                if plan.empty_inputs && !plan.spawn {
+                    let _ = std::fs::write(out_file, b"");
+                }
+                if let Some(sched) = &sched {
+                    let out_rel = format!("bazel-out/_coverage/{rep}");
+                    let res = sched.actions.iter().find(|a| a.outputs.contains(&out_rel));
+                    if let Some(res) = res {
+                        if let Some(e) = &res.io_error {
+                            report_failed = true;
+                            gen_msgs.push_str(&format!("ERROR: {loc}: {e}\n"));
+                            continue;
+                        }
+                        if let Some(o) = &res.outcome {
                             gen_stdout.extend_from_slice(&o.stdout);
-                            if !o.status.success() {
+                            if let Some(f) = &o.failure {
                                 report_failed = true;
-                                let code = o.status.code().unwrap_or(1);
-                                let base = exe
-                                    .file_name()
-                                    .map(|n| n.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                gen_msgs.push_str(&format!(
-                                    "ERROR: {loc}: Coverage report generation failed: (Exit {code}): {base} failed: error executing CoverageReport command (from {} rule target {owner}) {shown} '{}' '{}'\n",
-                                    input.configured.iter().find(|ct| ct.label.canonical_form() == owner).map(|ct| ct.rule_class.as_str()).unwrap_or("sh_test"),
-                                    args[0], args[1]
-                                ));
-                                if !opt_bool(parsed, "sandbox_debug", false) {
-                                    gen_msgs.push_str("Use --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging\n");
+                                for m in &f.messages {
+                                    gen_msgs.push_str(m);
+                                    gen_msgs.push('\n');
                                 }
                                 gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
                                 continue;
                             }
-                            gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
-                        }
-                        Err(e) => {
+                            // The default merger reports an empty result itself (below).
+                            if gen_ct.is_some() {
+                                gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
+                            }
+                        } else if res.state != zel_exec::ActionState::Succeeded {
                             report_failed = true;
-                            gen_msgs.push_str(&format!(
-                                "ERROR: {loc}: Coverage report generation failed: {e}\n"
-                            ));
                             continue;
                         }
                     }
-                } else if let Some((_, merger)) = &coverage_tools {
-                    if files.is_empty() {
-                        let _ = std::fs::write(&out_file, b"");
-                    } else {
-                        let _ = std::fs::remove_file(&out_file);
-                        let res = std::process::Command::new(merger)
-                            .current_dir(&exroot)
-                            .env_clear()
-                            .env("PATH", COVERAGE_ACTION_PATH)
-                            .args(&args)
-                            .output();
-                        match res {
-                            Ok(o) if o.status.success() => {
-                                // The merger's own "no coverage found" warning is reported below.
-                                if !out_file.exists() {
-                                    let _ = std::fs::write(&out_file, b"");
-                                }
-                            }
-                            Ok(o) => {
-                                report_failed = true;
-                                let code = o.status.code().unwrap_or(1);
-                                gen_msgs.push_str(&format!(
-                                    "ERROR: {loc}: Coverage report generation failed: (Exit {code}): lcov_merger failed: error executing CoverageReport command (from {} rule target {owner}) {} '{}' '{}'\n",
-                                    input.configured.iter().find(|ct| ct.label.canonical_form() == owner).map(|ct| ct.rule_class.as_str()).unwrap_or("sh_test"),
-                                    merger.display(),
-                                    args[0], args[1]
-                                ));
-                                gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
-                                continue;
-                            }
-                            Err(e) => {
-                                report_failed = true;
-                                gen_msgs.push_str(&format!(
-                                    "ERROR: {loc}: Coverage report generation failed: {e}\n"
-                                ));
-                                continue;
-                            }
-                        }
-                    }
+                }
+                if mat_failed {
+                    continue;
+                }
+                if plan.spawn && !out_file.exists() {
+                    let _ = std::fs::write(out_file, b"");
                 }
                 if out_file.exists() {
                     coverage_logs.push((
@@ -4125,8 +4255,8 @@ pub(crate) fn run_tests(
                     ));
                 }
                 gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
-                if custom_gen.is_none()
-                    && std::fs::metadata(&out_file)
+                if gen_ct.is_none()
+                    && std::fs::metadata(out_file)
                         .map(|m| m.len() == 0)
                         .unwrap_or(true)
                 {

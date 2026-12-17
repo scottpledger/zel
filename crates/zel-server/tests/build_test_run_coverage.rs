@@ -3177,3 +3177,34 @@ fn test_coverage_report_generator_failure_fails_build() {
         .join()
         .unwrap();
 }
+
+#[test]
+fn test_coverage_report_generator_is_action_cached() {
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(|| {
+            let w = coverage_generator_ws(
+                "cov-gen-cached",
+                "#!/bin/sh\necho CUSTOM_GEN_RAN\nfor a in \"$@\"; do case \"$a\" in --output_file=*) : > \"${a#--output_file=}\";; esac; done\nexit 0\n",
+            );
+            let args = [
+                "test",
+                "--collect_code_coverage",
+                "--coverage_report_generator=//tools:gen",
+                "//pkg:t",
+            ];
+            let first = w.run(&args);
+            assert_eq!(first.code, 0, "{}", first.err);
+            assert!(first.out.contains("CUSTOM_GEN_RAN"), "{}", first.out);
+            let second = w.run(&args);
+            assert_eq!(second.code, 0, "{}", second.err);
+            assert!(
+                !second.out.contains("CUSTOM_GEN_RAN"),
+                "report generator re-ran despite unchanged inputs: {}",
+                second.out
+            );
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
