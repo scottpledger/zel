@@ -106,8 +106,8 @@ impl InactivityWatchdog {
                         }
                     } else if let Some(m) = ui.still_waiting_message() {
                         // The UI handler only refreshes its bar on progress events, so the
-                        // notice itself is written out explicitly.
-                        ui.write_raw_stderr(format!("{m}\n").as_bytes());
+                        // notice itself goes out as a stderr event (locked, bar cleared and redrawn).
+                        reporter.handle(Event::stderr(format!("{m}\n")));
                         reporter.handle(Event::progress(m));
                     }
                 }
