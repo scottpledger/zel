@@ -4090,9 +4090,9 @@ pub(crate) fn run_tests(
                 .filter(|l| Path::new(l.as_str()) != r.log_path)
                 .cloned()
                 .collect();
-            if r.failed_logs.is_empty() && !status.is_passed() {
-                failed_logs.push(r.log_path.to_string_lossy().into_owned());
-            } else if r.failed_logs.iter().any(|l| Path::new(l) == r.log_path) {
+            if (r.failed_logs.is_empty() && !status.is_passed())
+                || r.failed_logs.iter().any(|l| Path::new(l) == r.log_path)
+            {
                 failed_logs.push(r.log_path.to_string_lossy().into_owned());
             }
             let passed_logs: Vec<String> = if status.is_passed() {
