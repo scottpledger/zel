@@ -1213,6 +1213,7 @@ impl BuildObserver {
     }
 
     /// Posts the pattern expansion, configuration and `TargetConfigured` events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn analysis_done(
         &self,
         patterns: &[String],
@@ -1221,6 +1222,7 @@ impl BuildObserver {
         cpu: &str,
         mode: &str,
         execroot: &str,
+        targets: &[zel_packages::Target],
     ) {
         // The progress bar is only drawn while `UiEventHandler::build_started` is in effect, which
         // needs a live output sink; command output is still buffered by the daemon, so only the
@@ -1367,12 +1369,40 @@ impl BuildObserver {
             if !roots.contains(&l) {
                 continue;
             }
+            // `TargetConfiguredEvent.asStreamProto`: the target kind, the raw `tags` attribute and,
+            // for test rules, the declared size.
+            let target = targets.iter().find(|t| t.label() == &ct.label);
+            let kind = target
+                .map(|t| t.target_kind())
+                .unwrap_or_else(|| format!("{} rule", ct.rule_class));
+            let mut tags: Vec<String> = Vec::new();
+            let mut test_size: Option<&'static str> = None;
+            if let Some(zel_packages::Target::Rule(r)) = target {
+                if let Some(zel_packages::attr::AttrValue::StrList(l)) = r.attr_or_default("tags") {
+                    tags = l;
+                }
+                // `TargetUtils.isTestRule`; analysis clears `is_test` on roots excluded by filters.
+                if ct.is_test || r.rule_class.ends_with("_test") {
+                    // `TestSize.getTestSize`: an unset (empty) or unknown size is `UNKNOWN`.
+                    let size = match r.attr_or_default("size") {
+                        Some(zel_packages::attr::AttrValue::Str(s)) => s,
+                        _ => String::new(),
+                    };
+                    test_size = Some(match size.as_str() {
+                        "small" => "SMALL",
+                        "medium" => "MEDIUM",
+                        "large" => "LARGE",
+                        "enormous" => "ENORMOUS",
+                        _ => "UNKNOWN",
+                    });
+                }
+            }
             let n = BepBuilder::target_configured(
                 &l,
                 &cfg_id,
-                &format!("{} rule", ct.rule_class),
-                &[],
-                None,
+                &kind,
+                &tags,
+                test_size,
                 self.perform_build,
             );
             self.reporter.post_bep_node(n);
@@ -2770,7 +2800,7 @@ mod tests {
         std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
         std::fs::write(
             ws.join("p/BUILD"),
-            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\ngenrule(name='bad', outs=['bad.txt'], cmd='exit 3')\n",
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@', tags=['mytag'])\ngenrule(name='bad', outs=['bad.txt'], cmd='exit 3')\n",
         )
         .unwrap();
         let rt = runtime(&root, &ws);
@@ -2813,7 +2843,7 @@ mod tests {
             "\"namedSet\":{\"id\":\"0\"}",
             "\"name\":\"p/ok.txt\"",
             "\"pathPrefix\":[\"bazel-out\"",
-            "\"configured\":{\"targetKind\":\"genrule rule\"}",
+            "\"configured\":{\"targetKind\":\"genrule rule\",\"tag\":[\"mytag\"]}",
             "\"exitCode\":{\"name\":\"SUCCESS\"}",
             "\"expanded\":{}",
             "\"configuration\":{\"mnemonic\":\"",
