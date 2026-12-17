@@ -1246,8 +1246,9 @@ fn is_shared_file(path: &Path) -> bool {
     }
     #[cfg(not(unix))]
     {
+        // No link count available: assume the output may share its inode with a cache entry.
         let _ = path;
-        false
+        true
     }
 }
 
