@@ -39,7 +39,7 @@ pub mod watcher;
 pub use cycles::{CycleInfo, CyclesReporter};
 pub use engine::{
     ChangeLog, Environment, ErrorInfo, EvaluationChange, EvaluationOptions, EvaluationResult,
-    EvaluationStats, FocusResult, InMemoryMemoizingEvaluator, Version,
+    EvaluationStats, FocusResult, GraphStats, InMemoryMemoizingEvaluator, Version,
 };
 pub use executor::{loading_signature, SkyframeExecutor, SyncReport};
 pub use watcher::{WatchFsDiffAwareness, WatchView};

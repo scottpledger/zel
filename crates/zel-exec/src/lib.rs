@@ -2764,8 +2764,17 @@ fn execute_action_with_rewind(
             && missing_generated_inputs().is_empty()
             && reason == MustExecuteReason::UpToDate
         {
+            action_cache::account_hit();
             return Ok(ActionExecutionOutcome::ok(true));
         }
+        // `ActionCacheChecker.mustExecute` miss accounting.
+        action_cache::account_miss(if is_unconditional {
+            action_cache::MissReason::UnconditionalExecution
+        } else if reason == MustExecuteReason::NotCached {
+            action_cache::MissReason::NotCached
+        } else {
+            action_cache::MissReason::DigestMismatch
+        });
         if let Some(path) = &opts.explain {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new()
