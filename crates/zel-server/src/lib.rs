@@ -6049,6 +6049,22 @@ genrule(
             assert_eq!(code_exit, 2, "{cmd}");
             assert_eq!(c, Category::named(cat, code), "{cmd}");
         }
+        // The detail message is the parser's, even if the expression contains `': `.
+        let req = RunRequest {
+            cookie: "req".to_string(),
+            arg: ["query", "'a': +"]
+                .iter()
+                .map(|a| a.as_bytes().to_vec())
+                .collect(),
+            client_description: "test".to_string(),
+            ..Default::default()
+        };
+        let msg = rt
+            .dispatch_command(&req, "resp")
+            .failure_detail
+            .unwrap()
+            .message;
+        assert!(msg.starts_with("unexpected token"), "{msg}");
         // The detail of one command must not leak into the next.
         let (_, cat) = detail(&["version"]);
         assert_eq!(cat, None);

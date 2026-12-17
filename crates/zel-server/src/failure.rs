@@ -81,15 +81,16 @@ pub(crate) fn set_read_query_failure(msg: &str) {
 /// Query-parse failure of `query` (`Query.SYNTAX_ERROR`), `cquery`
 /// (`ConfigurableQuery.EXPRESSION_PARSE_FAILURE`) or `aquery`
 /// (`ActionQuery.EXPRESSION_PARSE_FAILURE`). `full` is the reported
-/// `Error while parsing '...': ...` line; `query` carries only the inner message.
-pub(crate) fn set_query_parse_failure(cmd_kind: &str, full: &str) {
+/// `Error while parsing '<expr>': <detail>` line (without `ERROR: `); `query` carries only
+/// `<detail>`, which is found by stripping the exact prefix built from `expr`.
+pub(crate) fn set_query_parse_failure(cmd_kind: &str, expr: &str, full: &str) {
     match cmd_kind {
         "query" => {
-            let inner = full
-                .split_once("': ")
-                .map(|(_, m)| m)
-                .unwrap_or(full)
-                .to_string();
+            let prefix = format!(
+                "Error while parsing '{}': ",
+                zel_query::parse::truncate(expr)
+            );
+            let inner = full.strip_prefix(&prefix).unwrap_or(full);
             set_pending("query", "SYNTAX_ERROR", inner);
         }
         "cquery" => set_pending("configurable_query", "EXPRESSION_PARSE_FAILURE", full),

@@ -247,7 +247,7 @@ impl BlazeRuntime {
                             zel_query::parse::truncate(expr),
                             e.0
                         );
-                        crate::failure::set_query_parse_failure(cmd_kind, &msg);
+                        crate::failure::set_query_parse_failure(cmd_kind, expr, &msg);
                         writeln_bytes(stderr, &format!("ERROR: {msg}"));
                         return ExitCode::COMMAND_LINE_ERROR;
                     }
@@ -332,7 +332,7 @@ impl BlazeRuntime {
         };
         let outcome = run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts);
         if outcome.exit_code != 0 {
-            crate::query_cmd::classify_query_failure(cmd_kind, &outcome.stderr);
+            crate::query_cmd::classify_query_failure(cmd_kind, expr, &outcome.stderr);
         }
         if let Some((file_path, f)) = opened_file.as_mut() {
             for l in &outcome.stderr {

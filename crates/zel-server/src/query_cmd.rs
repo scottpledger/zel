@@ -272,7 +272,7 @@ impl BlazeRuntime {
                 };
                 let outcome = zel_query::run_query(&resolver, &expr_str, &opts, &fmt);
                 if outcome.exit_code != 0 {
-                    classify_query_failure(cmd_kind, &outcome.stderr);
+                    classify_query_failure(cmd_kind, &expr_str, &outcome.stderr);
                 }
                 if let Some((file_path, mut f)) = opened_file.take() {
                     if let Err(code) =
@@ -307,7 +307,7 @@ impl BlazeRuntime {
 
 /// Attaches the `Query`/`ConfigurableQuery`/`ActionQuery` failure detail Bazel reports for a
 /// command that failed with `lines` on stderr (parse failures, invalid output format, ...).
-pub(crate) fn classify_query_failure(cmd_kind: &str, lines: &[String]) {
+pub(crate) fn classify_query_failure(cmd_kind: &str, expr: &str, lines: &[String]) {
     for l in lines {
         let Some(msg) = l.strip_prefix("ERROR: ") else {
             continue;
@@ -322,7 +322,7 @@ pub(crate) fn classify_query_failure(cmd_kind: &str, lines: &[String]) {
                     msg,
                 );
             } else {
-                crate::failure::set_query_parse_failure(cmd_kind, msg);
+                crate::failure::set_query_parse_failure(cmd_kind, expr, msg);
             }
             return;
         }
