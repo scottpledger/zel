@@ -1736,6 +1736,31 @@ use_tc(name = "app")
     );
 }
 
+#[test]
+fn fetch_target_patterns_inject_nobuild_but_explicit_build_overrides() {
+    let w = Ws::new("fetch-nobuild-override");
+    w.write("MODULE.bazel", "module(name = \"w\")\n");
+    w.write(
+        "BUILD",
+        r#"
+genrule(name = "gen", outs = ["gen.txt"], cmd = "echo hi > $@")
+"#,
+    );
+    let (code, _, err) = w.run(&["fetch", "//:gen"]);
+    assert_eq!(code, 0, "{err}");
+    let produced = || w.bin_dir().join("gen.txt").exists();
+    assert!(
+        !produced(),
+        "fetch //:gen runs with --nobuild and must not execute the genrule: {err}"
+    );
+    let (code, _, err) = w.run(&["fetch", "--build", "//:gen"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        produced(),
+        "an explicit --build must override the injected --nobuild: {err}"
+    );
+}
+
 fn bep_cache_hits_and_misses(bep: &Path) -> (i64, i64) {
     let text = std::fs::read_to_string(bep).unwrap();
     let field = |name: &str| -> i64 {
