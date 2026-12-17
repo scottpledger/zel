@@ -2747,7 +2747,10 @@ impl SandboxRunner {
             }
             return Err(io::Error::new(
                 e.kind(),
-                format!("moving outputs out of sandbox {}: {e}", layout.sandbox_path.display()),
+                format!(
+                    "moving outputs out of sandbox {}: {e}",
+                    layout.sandbox_path.display()
+                ),
             ));
         }
         if result.status == SpawnStatus::Success {
