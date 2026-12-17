@@ -212,6 +212,207 @@ mod tests {
         assert!(read("third_party/grpc/bazel/generate_cc.bzl").is_some());
         assert!(read("third_party/grpc/bazel/cc_grpc_library.bzl").is_some());
         assert!(read("third_party/protobuf/BUILD").is_some());
+        assert!(read("tools/launcher/launcher.exe")
+            .unwrap()
+            .starts_with(b"MZ"));
+        assert!(read("tools/launcher/launcher_maker.exe")
+            .unwrap()
+            .starts_with(b"MZ"));
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            read("tools/launcher/launcher.exe"),
+            read("tools/launcher/windows-x86_64/launcher.exe")
+        );
+        #[cfg(target_arch = "aarch64")]
+        assert_eq!(
+            read("tools/launcher/launcher.exe"),
+            read("tools/launcher/windows-arm64/launcher.exe")
+        );
+    }
+
+    #[cfg(windows)]
+    fn windows_tool(name: &str) -> std::path::PathBuf {
+        let result = std::process::Command::new("where.exe")
+            .arg(name)
+            .output()
+            .unwrap_or_else(|e| panic!("where.exe {name}: {e}"));
+        assert!(
+            result.status.success(),
+            "where.exe {name}: {}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        // Skip the System32 WSL `bash.exe` shim; prefer a real (e.g. Git for Windows) bash.
+        let stdout = String::from_utf8_lossy(&result.stdout).into_owned();
+        let candidates: Vec<&str> = stdout.lines().map(str::trim).collect();
+        let is_system32 = |p: &str| p.to_ascii_lowercase().contains("\\windows\\system32\\");
+        let chosen: &str = candidates
+            .iter()
+            .copied()
+            .find(|p| !is_system32(p))
+            .or_else(|| candidates.first().copied())
+            .unwrap_or_else(|| panic!("where.exe {name}: no match"));
+        std::path::PathBuf::from(chosen)
+    }
+
+    #[cfg(windows)]
+    fn make_windows_launcher(dir: &Path, name: &str, launch_info: &str) -> std::path::PathBuf {
+        let params = dir.join(format!("{name}.params"));
+        let output = dir.join(format!("{name}.exe"));
+        std::fs::write(&params, launch_info).unwrap();
+        let result = std::process::Command::new(dir.join("tools/launcher/launcher_maker.exe"))
+            .arg(dir.join("tools/launcher/launcher.exe"))
+            .arg(&params)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        output
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prebuilt_launcher_maker_creates_a_runnable_launcher() {
+        let dir = std::env::temp_dir().join(format!("zel-launcher-maker-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        materialize(&dir).unwrap();
+        let params = dir.join("launch.params");
+        let output = dir.join("generated.exe");
+        std::fs::write(&params, "binary_type=unknown\n").unwrap();
+        let result = std::process::Command::new(dir.join("tools/launcher/launcher_maker.exe"))
+            .arg(dir.join("tools/launcher/launcher.exe"))
+            .arg(&params)
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let result = std::process::Command::new(&output).output().unwrap();
+        assert!(!result.status.success());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("Unknown binary type"),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[test]
+    fn prebuilt_launchers_run_bash_python_and_java_without_a_cxx_toolchain() {
+        let dir = std::env::temp_dir().join(format!("zel-launcher-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        materialize(&dir).unwrap();
+
+        let runfiles = dir.join("runfiles");
+        let workspace = runfiles.join("zel_launcher_test");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let bash = windows_tool("bash.exe");
+        let bash_script = runfiles.join("echo_args.sh");
+        std::fs::write(&bash_script, "printf '%s\\n' \"$@\"\n").unwrap();
+        let launcher = make_windows_launcher(
+            &dir,
+            "bash",
+            &format!(
+                "binary_type=Bash\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\nbash_bin_path={}\nbash_file_rlocationpath=echo_args.sh\n",
+                bash.display()
+            ),
+        );
+        let result = std::process::Command::new(launcher)
+            .env("RUNFILES_DIR", &runfiles)
+            .args(["arg with spaces", "quote\"value", "back\\slash"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).replace("\r\n", "\n"),
+            "arg with spaces\nquote\"value\nback\\slash\n"
+        );
+
+        let python = windows_tool("python.exe");
+        std::fs::write(
+            workspace.join("echo_args.py"),
+            "import sys\nprint('|'.join(sys.argv[1:]))\n",
+        )
+        .unwrap();
+        let launcher = make_windows_launcher(
+            &dir,
+            "python",
+            &format!(
+                "binary_type=Python\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\npython_bin_path={}\npython_file_short_path=echo_args.py\n",
+                python.display()
+            ),
+        );
+        let result = std::process::Command::new(launcher)
+            .env("RUNFILES_DIR", &runfiles)
+            .args(["arg with spaces", "second"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout).trim(),
+            "arg with spaces|second"
+        );
+
+        let javac = windows_tool("javac.exe");
+        let java = windows_tool("java.exe");
+        let java_src = dir.join("EchoArgs.java");
+        let java_classes = dir.join("classes");
+        std::fs::create_dir_all(&java_classes).unwrap();
+        std::fs::write(
+            &java_src,
+            "public class EchoArgs { public static void main(String[] args) { System.out.print(String.join(\"|\", args)); } }\n",
+        )
+        .unwrap();
+        let result = std::process::Command::new(javac)
+            .args(["-encoding", "UTF-8", "-d"])
+            .arg(&java_classes)
+            .arg(&java_src)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let launcher = make_windows_launcher(
+            &dir,
+            "java",
+            &format!(
+                "binary_type=Java\nworkspace_name=zel_launcher_test\nsymlink_runfiles_enabled=1\njava_bin_path={}\nclasspath={}\njvm_flags=-Xshare:auto\njava_start_class=EchoArgs\n",
+                java.display(),
+                java_classes.display()
+            ),
+        );
+        let result = std::process::Command::new(launcher)
+            .env("RUNFILES_DIR", &runfiles)
+            .args(["arg with spaces", "second"])
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "arg with spaces|second"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

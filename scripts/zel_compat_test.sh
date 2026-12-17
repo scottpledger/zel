@@ -59,12 +59,27 @@ esac
 
 ZEL_BIN="${REL_DIR}/zel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 BAZEL_BIN="${REL_DIR}/bazel-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+WORKSPACE_LOG_BIN="${REL_DIR}/zel-workspace-log-parser-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 NOJDK_BIN="${REL_DIR}/bazel_nojdk-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
 
 [[ -x "${ZEL_BIN}" ]] || { echo "FAIL: Missing executable ${ZEL_BIN}" >&2; exit 1; }
 [[ -f "${ZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${ZEL_BIN}.sha256" >&2; exit 1; }
 [[ -x "${BAZEL_BIN}" ]] || { echo "FAIL: Missing executable ${BAZEL_BIN}" >&2; exit 1; }
 [[ -f "${BAZEL_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${BAZEL_BIN}.sha256" >&2; exit 1; }
+[[ -x "${WORKSPACE_LOG_BIN}" && -f "${WORKSPACE_LOG_BIN}.sha256" ]] || { echo "FAIL: Missing workspace log parser or checksum" >&2; exit 1; }
+"${WORKSPACE_LOG_BIN}" --log_path="${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-workspace-os.log" | grep -q 'os_event {'
+
+EXECLOG_PARSER="${REL_DIR}/zel-execlog-parser-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+EXECLOG_CONVERTER="${REL_DIR}/zel-execlog-converter-${READ_VERSION}-${OS_NAME}-${BAZELISK_ARCH}"
+for tool in "${EXECLOG_PARSER}" "${EXECLOG_CONVERTER}"; do
+  [[ -x "${tool}" && -f "${tool}.sha256" ]] || { echo "FAIL: Missing ${tool} or checksum" >&2; exit 1; }
+done
+"${EXECLOG_CONVERTER}" \
+  --input="binary:${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-execlog.binary" \
+  --output="json:${TEST_TMP}/execlog.json"
+"${EXECLOG_CONVERTER}" --input="json:${TEST_TMP}/execlog.json" --output="binary:${TEST_TMP}/execlog.binary"
+cmp "${TEST_TMP}/execlog.binary" "${WORKSPACE_ROOT}/crates/zel-proto/tests/fixtures/bazel-9.3.2-execlog.binary"
+"${EXECLOG_PARSER}" --log_path="${TEST_TMP}/execlog.json" | grep -q 'target_label: "//:first"'
 [[ -x "${NOJDK_BIN}" ]] || { echo "FAIL: Missing executable ${NOJDK_BIN}" >&2; exit 1; }
 [[ -f "${NOJDK_BIN}.sha256" ]] || { echo "FAIL: Missing sha256 ${NOJDK_BIN}.sha256" >&2; exit 1; }
 cmp -s "${ZEL_BIN}" "${BAZEL_BIN}" && cmp -s "${ZEL_BIN}" "${NOJDK_BIN}" || {
