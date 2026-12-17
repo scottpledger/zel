@@ -986,20 +986,31 @@ fn start_slow_build(e: &Env, startup: &[&str], extra: &[&str]) -> std::process::
         .spawn()
         .unwrap();
     let mut stderr = child.stderr.take().unwrap();
+    // Read on a helper thread so a stalled daemon cannot hang the test: bounded wait, then kill.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 1024];
+        loop {
+            match stderr.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let _ = tx.send(String::from_utf8_lossy(&buf[..n]).into_owned());
+                }
+            }
+        }
+    });
     let start = Instant::now();
     let mut seen = String::new();
-    let mut buf = [0u8; 1024];
     while !seen.contains("Analyzed target //:slow") {
-        let n = stderr.read(&mut buf).unwrap();
-        assert!(n > 0, "stream closed early: {seen}");
-        seen.push_str(&String::from_utf8_lossy(&buf[..n]));
-        assert!(start.elapsed() < Duration::from_secs(100), "{seen}");
+        let left = Duration::from_secs(100).saturating_sub(start.elapsed());
+        match rx.recv_timeout(left) {
+            Ok(chunk) => seen.push_str(&chunk),
+            Err(_) => {
+                let _ = child.kill();
+                panic!("no analysis output (timed out or stream closed): {seen}");
+            }
+        }
     }
-    // Keep draining so the client never blocks on a full pipe.
-    std::thread::spawn(move || {
-        let mut sink = Vec::new();
-        let _ = stderr.read_to_end(&mut sink);
-    });
     child
 }
 

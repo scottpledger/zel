@@ -968,13 +968,11 @@ impl BlazeRuntime {
                     &mut stderr,
                     &mut termination_expected,
                 );
-                // `CleanCommand.Code.OUTPUT_BASE_DELETE_FAILURE` for a failed synchronous expunge.
+                // `CleanCommand.Code.OUTPUT_BASE_DELETE_FAILURE` for a failed deletion during `clean`
+                // (cache files, convenience links, or the output base itself).
                 if code == ExitCode::LOCAL_ENVIRONMENTAL_ERROR {
                     let text = String::from_utf8_lossy(&stderr).into_owned();
-                    if let Some(line) = text
-                        .lines()
-                        .find(|l| l.starts_with("ERROR: Cannot delete output base:"))
-                    {
+                    if let Some(line) = text.lines().find(|l| l.starts_with("ERROR: ")) {
                         if let Some(cat) =
                             Category::named("clean_command", "OUTPUT_BASE_DELETE_FAILURE")
                         {

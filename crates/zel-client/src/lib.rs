@@ -1265,7 +1265,12 @@ pub fn startup_flag(startup: &StartupOptions, name: &str, default: bool) -> bool
         .parsed_options
         .get(name)
         .and_then(|d| d.raw_values.last())
-        .map(|v| !matches!(v.as_str(), "false" | "0" | "no"))
+        .map(|v| {
+            !matches!(
+                v.to_ascii_lowercase().as_str(),
+                "false" | "0" | "no" | "f" | "n"
+            )
+        })
         .unwrap_or(default)
 }
 

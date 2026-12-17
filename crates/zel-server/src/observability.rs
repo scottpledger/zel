@@ -565,7 +565,8 @@ impl BuildObserver {
                     if !workspace_dir.is_empty() {
                         o.relative_path_roots.push(workspace_dir.to_string());
                     }
-                    for p in get_all("package_path") {
+                    // Single-valued: only the effective (last) occurrence counts.
+                    for p in get("package_path") {
                         o.relative_path_roots.extend(
                             p.split(':')
                                 .filter(|r| r.starts_with('/'))

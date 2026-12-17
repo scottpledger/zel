@@ -733,9 +733,13 @@ const PID_FILE_CHECK_INTERVAL: Duration = Duration::from_secs(3);
 /// own thread so blocking idle work (action cache save, GC) cannot delay it; if the serve loop
 /// does not exit promptly after ownership is lost, halt like Bazel (exit 37) without touching any
 /// status file.
-fn spawn_pid_file_watcher(d: &Arc<Daemon>, pid_file: zel_vfs::PathFragment, done: Arc<AtomicBool>) {
+fn spawn_pid_file_watcher(
+    d: &Arc<Daemon>,
+    pid_file: zel_vfs::PathFragment,
+    done: Arc<AtomicBool>,
+) -> io::Result<()> {
     let d = Arc::clone(d);
-    let _ = std::thread::Builder::new()
+    std::thread::Builder::new()
         .name("zel-pid-watcher".into())
         .spawn(move || {
             let sleep_until = |dur: Duration| {
@@ -770,7 +774,8 @@ fn spawn_pid_file_watcher(d: &Arc<Daemon>, pid_file: zel_vfs::PathFragment, done
                     return;
                 }
             }
-        });
+        })
+        .map(|_| ())
 }
 
 fn pid_file_matches(d: &Daemon, pid_file: &zel_vfs::PathFragment) -> bool {
@@ -831,7 +836,8 @@ pub fn serve_grpc(
         }
     }
     let _done_guard = DoneGuard(Arc::clone(&serve_done));
-    spawn_pid_file_watcher(&d, pid_file.clone(), Arc::clone(&serve_done));
+    // Without the watcher a replaced daemon would keep using someone else's output base.
+    spawn_pid_file_watcher(&d, pid_file.clone(), Arc::clone(&serve_done))?;
     loop {
         let mut accepted_client = false;
         match listener.accept() {
