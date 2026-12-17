@@ -2131,11 +2131,18 @@ impl PackageLoader {
             }
             if k == "shard_count" && rc.name.ends_with("_test") {
                 if let AttrValue::Int(n) = &conv {
-                    if !(0..=50).contains(n) {
+                    let msg = if *n < 0 {
+                        Some("Must not be negative.")
+                    } else if *n > 50 {
+                        Some("Having more than 50 shards is indicative of poor test organization. Please reduce the number of shards.")
+                    } else {
+                        None
+                    };
+                    if let Some(msg) = msg {
                         return Err(herr(
                             ctx,
                             format!(
-                                "in shard_count attribute of {} rule {}: Invalid shard count {n}: must be between 0 and 50 inclusive",
+                                "in shard_count attribute of {} rule {}: {msg}",
                                 rc.name,
                                 label.canonical_form()
                             ),

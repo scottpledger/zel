@@ -1959,7 +1959,7 @@ pub fn format_check_up_to_date_stats(results: &[(String, TestStatus)]) -> String
 /// Per-unit log directory (`TestRunnerAction`): `run_R_of_T`, `shard_S_of_N`, or, when both
 /// apply, the single combined `shard_S_of_N_run_R_of_T`. `run`/`shard` are 0-based.
 pub fn unit_log_dir(base: &Path, run: u32, runs: u32, shard: u32, shard_count: u32) -> PathBuf {
-    match (runs > 1, shard_count > 0) {
+    match (runs > 1, shard_count > 1) {
         (true, true) => base.join(format!(
             "shard_{}_of_{}_run_{}_of_{}",
             shard + 1,
