@@ -461,10 +461,10 @@ fn install_analysis_modules(ctx: &mut EvalContext) {
     ctx.globals.entry("apple_common".into()).and_modify(|v| {
         if let Value::Struct(st) = v {
             if st.fields.is_empty() {
-                *v = mk_struct(vec![(
-                    "apple_toolchain",
-                    host("apple_common.apple_toolchain"),
-                )]);
+                *v = mk_struct(vec![
+                    ("apple_toolchain", host("apple_common.apple_toolchain")),
+                    ("platform", crate::builtins::apple_platform_enum()),
+                ]);
             }
         }
     });

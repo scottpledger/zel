@@ -764,15 +764,8 @@ impl BuildConfigurationKey {
                 base.push_str("-ST-d57f47055a04");
             }
         } else {
-            if let Some(tag) = self
-                .native
-                .get("cc_output_directory_tag")
-                .map(|n| n.value.display())
-                .filter(|s| !s.is_empty())
-            {
-                base.push('-');
-                base.push_str(&tag);
-            }
+            // Bazel's `OutputPathMnemonicComputer`: `platform_suffix`, then each fragment's
+            // `processForOutputPathMnemonic` in fragment-class order (android, apple, cpp).
             if let Some(sfx) = self
                 .options
                 .get("platform_suffix")
@@ -780,6 +773,52 @@ impl BuildConfigurationKey {
             {
                 base.push('-');
                 base.push_str(sfx);
+            }
+            let native_str = |k: &str| {
+                self.native
+                    .get(k)
+                    .map(|n| n.value.display())
+                    .or_else(|| self.options.get(k).cloned())
+                    .filter(|s| !s.is_empty() && s != "null")
+            };
+            if native_str("Android configuration distinguisher")
+                .is_some_and(|d| d.eq_ignore_ascii_case("android"))
+                && !native_str("incompatible_remove_ctx_android_fragment")
+                    .is_some_and(|d| d.eq_ignore_ascii_case("true"))
+            {
+                base.push_str("-android");
+            }
+            // `AppleConfiguration.processForOutputPathMnemonic`.
+            let mut apple: Vec<String> = Vec::new();
+            if let Some(split) = native_str("apple_split_cpu") {
+                let ptype = native_str("apple_platform_type")
+                    .map(|p| p.to_ascii_lowercase())
+                    .unwrap_or_else(|| {
+                        ["ios", "visionos", "watchos", "tvos", "catalyst"]
+                            .into_iter()
+                            .find(|p| self.cpu.starts_with(&format!("{p}_")))
+                            .unwrap_or("macos")
+                            .to_string()
+                    });
+                apple.push(ptype);
+                apple.push(split);
+                if let Some(min) = native_str("minimum_os_version") {
+                    apple.push(format!("min{min}"));
+                }
+            }
+            if let Some(d) = native_str("apple configuration distinguisher")
+                .map(|d| d.to_ascii_lowercase())
+                .filter(|d| d != "unknown")
+            {
+                apple.push(d);
+            }
+            if !apple.is_empty() {
+                base.push('-');
+                base.push_str(&apple.join("-"));
+            }
+            if let Some(tag) = native_str("cc_output_directory_tag") {
+                base.push('-');
+                base.push_str(&tag);
             }
         }
         base
@@ -2736,6 +2775,26 @@ pub fn constraint_collection_settings(cc: &ConstraintCollectionData) -> Vec<zel_
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn mnemonic_includes_fragment_output_path_components() {
+        let mut cfg = BuildConfigurationKey::target("ios_arm64", "fastbuild");
+        assert_eq!(cfg.base_mnemonic(), "ios_arm64-fastbuild");
+        cfg.options.insert("platform_suffix".into(), "sfx".into());
+        cfg.options.insert("apple_split_cpu".into(), "arm64".into());
+        cfg.options
+            .insert("apple_platform_type".into(), "IOS".into());
+        cfg.options.insert(
+            "apple configuration distinguisher".into(),
+            "applebin_ios".into(),
+        );
+        cfg.options
+            .insert("cc_output_directory_tag".into(), "tag".into());
+        assert_eq!(
+            cfg.base_mnemonic(),
+            "ios_arm64-fastbuild-sfx-ios-arm64-applebin_ios-tag"
+        );
+    }
+
     #[test]
     fn platform_name_follows_bep_cpu_from_platform() {
         let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");

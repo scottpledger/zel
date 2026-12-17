@@ -134,3 +134,43 @@ fn policy_text_parser_merges_like_textformat() {
         Some(zel_options::PolicyOperation::UseDefault(_))
     ));
 }
+
+#[test]
+fn repeatable_string_flags_are_not_comma_split() {
+    use zel_options::ParsedCommandOptions;
+    let args: Vec<String> = vec!["--adb_arg=a,b".into(), "--adb_arg=-s".into()];
+    let p = ParsedCommandOptions::parse_for_command("mobile-install", &args).unwrap();
+    let v = &p.parsed_options.get("adb_arg").unwrap().value;
+    assert_eq!(format!("{v:?}"), r#"List([String("a,b"), String("-s")])"#);
+}
+
+#[test]
+fn dotted_version_bounds_checks_trailing_digits() {
+    for ok in ["1", "1.2.3", "10.0a2", "1.2beta3"] {
+        assert!(
+            canon(&[
+                "--for_command=build",
+                "--",
+                &format!("--ios_sdk_version={ok}")
+            ])
+            .is_ok(),
+            "{ok}"
+        );
+    }
+    for bad in [
+        "99999999999",
+        "1.99999999999",
+        "1a99999999999",
+        "1.0a2b99999999999",
+    ] {
+        assert!(
+            canon(&[
+                "--for_command=build",
+                "--",
+                &format!("--ios_sdk_version={bad}")
+            ])
+            .is_err(),
+            "{bad}"
+        );
+    }
+}

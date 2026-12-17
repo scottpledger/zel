@@ -574,7 +574,18 @@ fn declared_fragments(st: &CtxState) -> Vec<String> {
 fn is_known_fragment(name: &str) -> bool {
     matches!(
         name,
-        "cpp" | "platform" | "java" | "bazel_py" | "py" | "proto" | "objc" | "apple" | "coverage"
+        "cpp"
+            | "platform"
+            | "java"
+            | "bazel_py"
+            | "py"
+            | "proto"
+            | "objc"
+            | "apple"
+            | "coverage"
+            | "android"
+            | "bazel_android"
+            | "j2objc"
     )
 }
 

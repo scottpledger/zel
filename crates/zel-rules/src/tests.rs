@@ -2474,8 +2474,14 @@ bin = rule(implementation = _bin, fragments = ["cpp", "platform"], attrs = {"src
         };
         String::from_utf8(content.render()).unwrap()
     };
-    assert_eq!(run(false), "-O1,-Wall|@@platforms//host:host||False");
-    assert_eq!(run(true), "-O1,-Wall|@@platforms//host:host|m.c,a.c|True");
+    assert_eq!(
+        run(false),
+        "-O1,-Wall|@@bazel_tools//tools:host_platform||False"
+    );
+    assert_eq!(
+        run(true),
+        "-O1,-Wall|@@bazel_tools//tools:host_platform|m.c,a.c|True"
+    );
 }
 
 #[test]
