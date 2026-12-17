@@ -12,7 +12,12 @@ fn java_native(
     Some(match n {
         "_check_java_toolchain_is_declared_on_rule" => Ok(Value::None),
         "target_kind" => Ok(Value::String(
-            a(0, "target").and_then(target_of).map(|t| t.rule_class.clone()).unwrap_or_default(),
+            // `JavaStarlarkCommon.getTargetKind`: follows aliases; file targets have no kind.
+            a(0, "target")
+                .and_then(target_of)
+                .map(|t| t.actual_rule_class_name().to_string())
+                .filter(|k| !matches!(k.as_str(), "source file" | "generated file"))
+                .unwrap_or_default(),
         )),
         "get_runtime_classpath_for_archive" => {
             let cp = a(0, "runtime_classpath").cloned().unwrap_or(Value::None);
@@ -65,7 +70,7 @@ fn java_native(
                     .find_map(|k| fields.get(*k).and_then(artifact_of));
                 let Some(art) = f else { continue };
                 let fname = art.exec_path.path_string().rsplit('/').next().unwrap_or("").to_string();
-                if fname.ends_with(".ifso") || fname.ends_with(".tbd") || fname.ends_with(".lib") {
+                if fname.ends_with(".ifso") || fname.ends_with(".tbd") || fname.ends_with(".lib") || fname.ends_with(".dll.a") {
                     continue;
                 }
                 let shared = fname.ends_with(".so")
@@ -1943,5 +1948,27 @@ mod java_compile_lowering_tests {
         let res_errs = st.rule_errors.lock().unwrap().clone();
         assert_eq!(res_errs.len(), 1, "{res_errs:?}");
         assert!(res_errs[0].contains("not a declared prerequisite"), "{res_errs:?}");
+    }
+}
+
+#[cfg(test)]
+mod java_target_kind_tests {
+    use super::*;
+    use super::java_compile_lowering_tests::test_ctx_state;
+
+    #[test]
+    fn target_kind_follows_aliases_and_blanks_file_targets() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = test_ctx_state(&label);
+        let kind = |rule_class: &str, actual: Option<&str>| {
+            let mut t = ConfiguredTarget::new(label.clone(), BuildConfigurationKey::default(), rule_class.into());
+            t.actual_rule_class = actual.map(str::to_string);
+            let args = vec![target_value(Arc::new(t))];
+            java_native(&st, "java_common_internal_do_not_use.target_kind", &args, &BTreeMap::new()).unwrap().unwrap()
+        };
+        assert_eq!(kind("java_library", None), Value::String("java_library".into()));
+        assert_eq!(kind("alias", Some("java_binary")), Value::String("java_binary".into()));
+        assert_eq!(kind("source file", None), Value::String(String::new()));
+        assert_eq!(kind("alias", Some("generated file")), Value::String(String::new()));
     }
 }
