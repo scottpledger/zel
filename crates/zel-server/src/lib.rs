@@ -3171,7 +3171,10 @@ impl BlazeRuntime {
         }
 
         // Invalid remote / execution configuration discovered while setting up the runtime.
-        stdout.extend_from_slice(&build_out.action_stdout);
+        // Action stdout bypasses the UI event stream: apply `--color=no` stripping here.
+        for chunk in &build_out.action_stdout {
+            stdout.extend_from_slice(&obs.ui().strip_ansi_if_no_color(chunk));
+        }
         if let Some(code) = build_out.fatal {
             if code != 34 {
                 writeln_bytes(

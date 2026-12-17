@@ -916,7 +916,9 @@ pub(crate) struct BuildOutcome {
     /// Failed non-test top-level targets, the candidates of `Target X failed to build` lines.
     pub failed_printable: HashSet<String>,
     /// Standard output of the actions (`FileOutErr` dump), printed to the command's stdout.
-    pub action_stdout: Vec<u8>,
+    /// One entry per action, so that `--color=no` stripping judges each action's text/binary
+    /// output on its own.
+    pub action_stdout: Vec<Vec<u8>>,
     pub schedule: ScheduleResult,
     #[allow(dead_code)]
     pub elapsed: std::time::Duration,
@@ -1378,7 +1380,7 @@ pub(crate) fn run_build_actions(
         }
     }
     // Action output / failures in completion order.
-    let mut action_stdout: Vec<u8> = Vec::new();
+    let mut action_stdout: Vec<Vec<u8>> = Vec::new();
     let mut failure_reported = false;
     let mut out_counter = 1usize;
     for &i in &sched.completion_order {
@@ -1443,11 +1445,10 @@ pub(crate) fn run_build_actions(
             )
         };
         if eff_stdout.len() > max_bytes {
-            action_stdout.extend_from_slice(
-                skip_note("stdout", eff_stdout.len(), &mut out_counter).as_bytes(),
-            );
+            action_stdout
+                .push(skip_note("stdout", eff_stdout.len(), &mut out_counter).into_bytes());
         } else {
-            action_stdout.extend_from_slice(eff_stdout);
+            action_stdout.push(eff_stdout.to_vec());
         }
         if eff_stderr.len() > max_bytes {
             stderr.extend_from_slice(
