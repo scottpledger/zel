@@ -200,7 +200,7 @@ fn cc_eval_per_file_opts(
 /// Handles `cc_internal.<name>` natives that need analysis state; `None` if `name` is not one.
 fn cc_native(
     st: &Arc<CtxState>,
-    _ctx: &mut EvalContext,
+    ctx: &mut EvalContext,
     name: &str,
     pos: &[Value],
     kw: &BTreeMap<String, Value>,
@@ -212,6 +212,20 @@ fn cc_native(
             Some(v @ Value::Host(k, _)) if k == "file" => Ok(mk_list(vec![v.clone()])),
             _ => err("TreeArtifactExpander.expand: expected a File"),
         });
+    }
+    if name.ends_with("java_common_internal_do_not_use.create_compilation_action") {
+        // `JavaCompilationHelper.computePerPackageData`: data of each toolchain package
+        // configuration matching this target joins the compile action's mandatory inputs. The
+        // `matches` callbacks are Starlark, so they are evaluated here (where the interpreter is
+        // available) and handed to the native as an extra keyword.
+        let mut kw = kw.clone();
+        match java_per_package_data(st, ctx, pos, &kw) {
+            Ok(data) => {
+                kw.insert(JAVA_PACKAGE_DATA_KW.to_string(), mk_list(data));
+            }
+            Err(e) => return Some(Err(e)),
+        }
+        return java_native(st, name, pos, &kw);
     }
     if let Some(r) = java_native(st, name, pos, kw) {
         return Some(r);
