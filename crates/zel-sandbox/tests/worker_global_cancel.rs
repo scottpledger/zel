@@ -80,16 +80,20 @@ fn wait_until(limit: std::time::Duration, f: impl Fn() -> bool) -> bool {
     f()
 }
 
-#[test]
-fn global_cancel_interrupts_a_running_worker_request() {
-    let env = setup("global_cancel");
-    let r = runner(&env, WorkerOptions::default());
+fn global_cancel_interrupts_a_running_worker_request(
+    name: &str,
+    opts: WorkerOptions,
+    info: &[(&str, &str)],
+) {
+    let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+    let env = setup(name);
+    let r = runner(&env, opts);
     let spawn = worker_spawn(
         &env,
         "slow.out",
         "slow",
         &["--ready_file=slow.ready", "--sleep_ms=30000"],
-        &[],
+        info,
     );
     let ready = env.exec_root.join("slow.ready");
     let canceller = std::thread::spawn(move || {
@@ -110,4 +114,24 @@ fn global_cancel_interrupts_a_running_worker_request() {
     );
     zel_sandbox::process_wrapper::clear_global_cancel();
     r.pool.shutdown();
+}
+
+/// Singleplex workers poll for cancellation only on unix (no portable non-blocking pipe read).
+#[cfg(unix)]
+#[test]
+fn global_cancel_interrupts_singleplex_worker() {
+    global_cancel_interrupts_a_running_worker_request("gc_single", WorkerOptions::default(), &[]);
+}
+
+#[test]
+fn global_cancel_interrupts_multiplex_worker() {
+    let opts = WorkerOptions {
+        multiplex: true,
+        ..Default::default()
+    };
+    global_cancel_interrupts_a_running_worker_request(
+        "gc_mux",
+        opts,
+        &[("supports-multiplex-workers", "1")],
+    );
 }
