@@ -67,8 +67,8 @@ while [ $# -gt 0 ]; do
     --sources_to_replace_file)
       [ $# -gt 0 ] || { echo "lcov_merger: --sources_to_replace_file requires a value" >&2; exit 1; }
       replace_file="$1"; shift ;;
-    --legacy_branches|--legacy_branches=true|--legacy_branches=1) legacy=1 ;;
-    --nolegacy_branches|--legacy_branches=false|--legacy_branches=0) legacy=0 ;;
+    --legacy_branches|--legacy_branches=[Tt][Rr][Uu][Ee]|--legacy_branches=1) legacy=1 ;;
+    --nolegacy_branches|--legacy_branches=[Ff][Aa][Ll][Ss][Ee]|--legacy_branches=0) legacy=0 ;;
     --parse_parallelism=*) ;;
     --parse_parallelism)
       [ $# -gt 0 ] || { echo "lcov_merger: --parse_parallelism requires a value" >&2; exit 1; }
@@ -94,6 +94,7 @@ fi
 
 if [ -n "$reports_file" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
+    f="${f%"$(printf '\r')"}"
     [ -n "$f" ] && printf '%s\n' "$f" >> "$tmp/files"
   done < "$reports_file"
 elif [ -d "$coverage_dir" ]; then
@@ -136,7 +137,7 @@ fi
 # lines that do not yield exactly two parts are ignored; a duplicate key is fatal).
 : > "$tmp/replace"
 if [ -n "$replace_file" ]; then
-  if [ -f "$replace_file" ]; then
+  if [ -f "$replace_file" ] && [ -r "$replace_file" ]; then
     awk -v TAB="$TAB" '
     { sub(/\r$/, ""); line = $0
       while (substr(line, length(line), 1) == ":") line = substr(line, 1, length(line) - 1)
