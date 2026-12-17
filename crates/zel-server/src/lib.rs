@@ -29,6 +29,7 @@ mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod result_printer;
 mod skymeld;
 pub mod sys;
 pub mod system_monitors;
@@ -415,6 +416,29 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     #[cfg(not(target_os = "macos"))]
     {
         Err("--experimental_prevent_sleep is only supported on macOS".to_string())
+    }
+}
+
+/// Prints the planned `BuildResultPrinter` lines: only the successful results when nothing
+/// failed, everything (failed targets and aspects included) otherwise.
+fn emit_aspect_result_lines(
+    build_out: &exec_phase::BuildOutcome,
+    lines: &result_printer::ResultLines,
+    stderr: &mut Vec<u8>,
+) {
+    if lines.suppressed {
+        return;
+    }
+    let failed = !build_out.failed_targets.is_empty()
+        || !build_out.failed_printable.is_empty()
+        || !build_out.failed_aspects.is_empty();
+    let printed: Vec<&String> = if failed {
+        lines.all_lines().collect()
+    } else {
+        lines.success_lines().collect()
+    };
+    for line in printed {
+        writeln_bytes(stderr, line);
     }
 }
 
@@ -3303,6 +3327,20 @@ impl BlazeRuntime {
                 );
             }
         }
+        // `BuildResultPrinter` with top-level aspects (`Aspect <name> of <label> ...` lines).
+        let aspect_result_lines = if exec_phase::opt_bool(&parsed, "build", true) {
+            result_printer::plan(&result_printer::PlanInput {
+                parsed: &parsed,
+                roots: &valid_roots,
+                execroot: &execroot,
+                pretty_links: &pretty_links,
+                failed_targets: &build_out.failed_targets,
+                failed_printable: &build_out.failed_printable,
+                failed_aspects: &build_out.failed_aspects,
+            })
+        } else {
+            None
+        };
         let check_tests_up_to_date = exec_phase::opt_bool(&parsed, "check_tests_up_to_date", false);
         if build_failed
             && command != "test"
@@ -3314,6 +3352,10 @@ impl BlazeRuntime {
                     || parsed.targets == vec!["..."]))
             && !check_tests_up_to_date
         {
+            if let Some(lines) = &aspect_result_lines {
+                emit_aspect_result_lines(&build_out, lines, stderr);
+                build_out.results_printed = true;
+            }
             analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             // A remote-execution capabilities failure fails the build with `REMOTE_ERROR`.
             let final_code = if String::from_utf8_lossy(stderr)
@@ -3362,7 +3404,6 @@ impl BlazeRuntime {
 
         let fail_on_unknown_output_groups =
             exec_phase::opt_bool(&parsed, "incompatible_fail_on_unknown_output_groups", false);
-        let hide_output_groups = loading::opt_list(&parsed, "hide_output_group_results");
         let requested_output_groups = loading::opt_list(&parsed, "output_groups");
         for g in &requested_output_groups {
             let bare = g
@@ -3647,41 +3688,23 @@ impl BlazeRuntime {
         let show_result = exec_phase::opt_last(&parsed, "show_result")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
-        if perform_execution && (valid_roots.len() as i64) <= show_result {
+        if let Some(lines) = &aspect_result_lines {
+            // Top-level aspects change the budget accounting: the planned lines (already printed
+            // on the build-failure path) replace the target-only printing below.
+            if perform_execution && !build_out.results_printed {
+                emit_aspect_result_lines(&build_out, lines, stderr);
+                build_out.results_printed = true;
+            }
+        } else if perform_execution && (valid_roots.len() as i64) <= show_result {
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
                 if build_out.failed_targets.contains(&l) {
                     continue;
                 }
-                let mut artifacts: Vec<&zel_analysis::Artifact> = Vec::new();
-                if requested_output_groups.is_empty() {
-                    artifacts.extend(ct.default_info.files.iter());
-                } else {
-                    let mut seen = std::collections::HashSet::new();
-                    for s in &requested_output_groups {
-                        let bare = s.trim_start_matches(['+', '-']);
-                        if bare != "default"
-                            && seen.insert(bare)
-                            && analysis_phase::selected_group(&parsed, bare)
-                            && !hide_output_groups.iter().any(|h| h == bare)
-                        {
-                            if let Some(arts) = ct.output_groups.groups.get(bare) {
-                                artifacts.extend(arts);
-                            }
-                        }
-                    }
-                    if analysis_phase::selected_group(&parsed, "default") {
-                        artifacts.extend(ct.default_info.files.iter());
-                    }
-                }
-                let files: Vec<String> = artifacts
-                    .iter()
-                    .filter(|a| !a.is_source)
-                    .map(|a| {
-                        let full = execroot.get_relative(&a.exec_path);
-                        exec_phase::pretty_path(full.path_string(), &pretty_links)
-                    })
-                    .collect();
+                let files = result_printer::target_files(&parsed, ct, &|a| {
+                    let full = execroot.get_relative(&a.exec_path);
+                    exec_phase::pretty_path(full.path_string(), &pretty_links)
+                });
                 if ct.rule_class == "source file" {
                     // (announced right after analysis)
                 } else if !files.is_empty() {

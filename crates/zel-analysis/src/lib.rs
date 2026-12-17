@@ -2554,6 +2554,20 @@ pub struct ConfiguredTarget {
         BTreeMap<String, BTreeMap<String, std::sync::Arc<ConfiguredTarget>>>,
     /// Toolchain Make variables (`TemplateVariableInfo`) of this target, exposed via `ctx.rule.var`.
     pub extra_make_variables: BTreeMap<String, String>,
+    /// Top-level aspects (`--aspects`) applied to this root target, in application order. Their
+    /// providers and actions are merged into this target; this records what each one contributed
+    /// so `BuildResultPrinter` can report `Aspect <name> of <label> ...` lines separately.
+    pub top_level_aspects: Vec<TopLevelAspect>,
+}
+
+/// What one top-level aspect (`AspectKey`) contributed to a root target: its `AspectClass` name
+/// (`//pkg:file.bzl%name`, or `ValidateTarget` for the native validation aspect), the outputs of
+/// the actions it registered, and the artifacts it added to each output group.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TopLevelAspect {
+    pub name: String,
+    pub action_outputs: Vec<String>,
+    pub output_groups: Vec<(String, Vec<Artifact>)>,
 }
 
 /// Reason a configured target is incompatible with its target platform (`IncompatiblePlatformProvider`).
@@ -2628,6 +2642,7 @@ impl ConfiguredTarget {
             exec_group_toolchains: BTreeMap::new(),
             exec_group_toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
+            top_level_aspects: Vec::new(),
         }
     }
 
