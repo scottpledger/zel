@@ -125,6 +125,7 @@ pub fn define_provider(
         }
     };
     let _ = zel_starlark::HOST_IS_IMMUTABLE.set(host_is_immutable);
+    let _ = zel_starlark::PROVIDER_KEY_RESOLVER.set(resolve_instance_key);
     let mut reg = REGISTRY.lock().unwrap();
     reg.push(ProviderDef {
         key: None,
@@ -148,6 +149,7 @@ pub fn define_provider(
 /// (`<canonical bzl label>%<exported name>`), returning the shared `Value::Host("provider", id)`.
 pub fn exported_builtin_provider(key: &str, fields: Option<&[&str]>) -> Value {
     let _ = zel_starlark::HOST_IS_IMMUTABLE.set(host_is_immutable);
+    let _ = zel_starlark::PROVIDER_KEY_RESOLVER.set(resolve_instance_key);
     let mut reg = REGISTRY.lock().unwrap();
     if let Some((idx, _)) = reg
         .iter()
