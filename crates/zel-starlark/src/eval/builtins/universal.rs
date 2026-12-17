@@ -109,7 +109,7 @@ pub fn label_attr_enabled(name: &str, semantics: &StarlarkSemantics) -> bool {
 pub fn dir_attrs(x: &Value) -> Vec<String> {
     let mut attrs = Vec::new();
     match x {
-        Value::Struct(s) => attrs.extend(s.fields.keys().cloned()),
+        Value::Struct(s) => attrs.extend(s.visible_fields().map(|(k, _)| k.clone())),
         Value::ProviderInstance { fields, .. } => attrs.extend(fields.keys().cloned()),
         Value::Dict(_) => attrs.extend(DICT_METHODS.iter().map(|s| (*s).to_string())),
         Value::List(_) => attrs.extend(LIST_METHODS.iter().map(|s| (*s).to_string())),
@@ -687,7 +687,7 @@ pub fn eval_universal_function_with_semantics(
                 })?;
 
             let res = match x {
-                Value::Struct(s) => s.fields.contains_key(name),
+                Value::Struct(s) => s.visible_fields().any(|(k, _)| k == name),
                 Value::Dict(_) => DICT_METHODS.contains(&name),
                 Value::ProviderInstance { fields, .. } => fields.contains_key(name),
                 Value::Depset(_) => name == "to_list",

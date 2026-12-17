@@ -29,6 +29,8 @@ pub struct OptionDefinition {
     pub expansion: Option<&'static [&'static str]>,
     pub implicit_requirements: &'static [&'static str],
     pub old_name: Option<&'static str>,
+    /// `@Option(oldNameWarning)`: whether using `old_name` emits a deprecation warning (default `true`).
+    pub old_name_warning: bool,
     pub deprecation_warning: Option<&'static str>,
     pub category: &'static str,
     pub documentation_category: OptionDocumentationCategory,
@@ -88,6 +90,7 @@ impl OptionDefinition {
             expansion,
             implicit_requirements,
             old_name,
+            old_name_warning: true,
             deprecation_warning,
             category,
             documentation_category,
@@ -103,6 +106,12 @@ impl OptionDefinition {
             value_help,
             java_class,
         }
+    }
+
+    /// Sets `@Option(oldNameWarning = false)`; used by the generated flag tables.
+    pub const fn with_old_name_warning(mut self, warn: bool) -> Self {
+        self.old_name_warning = warn;
+        self
     }
 
     pub fn is_expansion(&self) -> bool {

@@ -5,7 +5,7 @@
 //! and `ProtoConfiguration` (Bazel 9). Options come from `BuildConfigurationKey::options`
 //! (bare option name → value; list options are comma-joined).
 
-use crate::starlark_rule::{mk_list, mk_struct};
+use crate::starlark_rule::{mk_builtin, mk_list, mk_struct};
 use crate::BuildConfigurationKey;
 use std::sync::Arc;
 use zel_cmdline::Label;
@@ -223,6 +223,27 @@ impl<'a> Opts<'a> {
         self.list_unsplit(k)
     }
 
+    /// Comma-separated list option (`Converters.CommaSeparatedOptionListConverter`) that keeps
+    /// empty segments, e.g. `--j2objc_translation_flags=a,,b`. Repeated occurrences are joined with
+    /// `MULTI_OPT_SEP`.
+    fn list_keep_empty(&self, k: &str) -> Vec<String> {
+        let split = |v: &str| -> Vec<String> {
+            v.split(crate::build_options::MULTI_OPT_SEP)
+                .flat_map(|part| part.split(','))
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        };
+        if let Some(v) = self.cfg.options.get(k) {
+            return if v.is_empty() { Vec::new() } else { split(v) };
+        }
+        if let Some(n) = self.cfg.native.get(k) {
+            if !n.raw.is_empty() {
+                return split(&n.raw);
+            }
+        }
+        self.list(k)
+    }
+
     #[allow(dead_code)]
     fn list_v(&self, k: &str) -> Value {
         mk_list(self.list(k).into_iter().map(Value::String).collect())
@@ -254,12 +275,15 @@ fn sv(s: &str) -> Value {
 }
 
 fn apple_platform_struct(name: &str, plist: &str, platform_type: &str, is_device: bool) -> Value {
-    mk_struct(vec![
-        ("name", sv(name)),
-        ("name_in_plist", sv(plist)),
-        ("platform_type", sv(platform_type)),
-        ("is_device", Value::Bool(is_device)),
-    ])
+    mk_builtin(
+        "apple_platform",
+        vec![
+            ("name", sv(name)),
+            ("name_in_plist", sv(plist)),
+            ("platform_type", sv(platform_type)),
+            ("is_device", Value::Bool(is_device)),
+        ],
+    )
 }
 
 fn parse_apple_target_cpu(cpu: &str) -> Option<(&'static str, &str)> {
@@ -385,7 +409,7 @@ fn apple_cpus_for_platform(o: &Opts<'_>, ptype: &str) -> Result<Vec<String>, Str
         "catalyst" => "catalyst_cpus",
         other => return Err(format!("Unsupported platform type \"{other}\"")),
     };
-    let explicit = o.list(flag);
+    let explicit = o.list_keep_empty(flag);
     if !explicit.is_empty() {
         return Ok(explicit);
     }
@@ -599,11 +623,16 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
     let mode = cfg.compilation_mode.as_str();
     Ok(Some(match name {
         "cpp" => {
-            let strip = o.s("strip", "sometimes");
+            // `CppConfiguration` / `FissionOptions`: `--strip` is matched case-insensitively and
+            // `--fission` is `yes` / `no` as a whole value or a list of compilation modes.
+            let strip = o.s("strip", "sometimes").to_ascii_lowercase();
             let strip_binaries = strip == "always" || (strip == "sometimes" && mode == "fastbuild");
-            let fission = o.list("fission");
-            let fission_active = fission.iter().any(|m| m == mode || m == "yes")
-                && !fission.iter().any(|m| m == "no");
+            let fission_raw = o.s("fission", "no").trim().to_ascii_lowercase();
+            let fission_active = match fission_raw.as_str() {
+                "yes" => true,
+                "no" | "" => false,
+                list => list.split(',').any(|m| m.trim() == mode),
+            };
             let omitfp = o.b("experimental_omitfp", false);
             let raw_copts = o.list_unsplit("copt");
             let mut copts: Vec<Value> = Vec::new();
@@ -727,7 +756,7 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                 ),
                 f(
                     "objc_should_strip_binary",
-                    Value::Bool(o.b("objc_enable_binary_stripping", false) && strip_binaries),
+                    Value::Bool(o.b("objc_enable_binary_stripping", false) && mode == "opt"),
                 ),
                 f("do_not_use_macos_set_install_name", Value::Bool(true)),
                 // Methods.
@@ -845,7 +874,9 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
             let platform_label =
                 |s: Option<&String>| match s.and_then(|p| Label::parse_canonical(p).ok()) {
                     Some(l) => Value::Label(l),
-                    None => Value::Label(Label::parse_canonical("@platforms//host:host").unwrap()),
+                    None => Value::Label(
+                        Label::parse_canonical("@bazel_tools//tools:host_platform").unwrap(),
+                    ),
                 };
             let target_plat = platform_label(cfg.platforms.first());
             let host_plat = platform_label(cfg.options.get("host_platform"));
@@ -992,9 +1023,7 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                 f(
                     "bytecode_optimization_pass_actions",
                     Value::Int(zel_starlark::BigInt::from(
-                        o.s("bytecode_optimization_pass_actions", "1")
-                            .trim()
-                            .parse::<i64>()
+                        java_integer_decode(&o.s("bytecode_optimization_pass_actions", "1"))
                             .unwrap_or(1),
                     )),
                 ),
@@ -1048,6 +1077,10 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
             ),
         ]),
         "py" => {
+            // `--incompatible_remove_ctx_py_fragment` hides `ctx.fragments.py` entirely.
+            if o.b("incompatible_remove_ctx_py_fragment", true) {
+                return Ok(None);
+            }
             let build_zip = match o.raw("build_python_zip") {
                 Some(v) => match v.trim().to_ascii_lowercase().as_str() {
                     "true" | "yes" | "1" => true,
@@ -1063,6 +1096,147 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                     "default_to_explicit_init_py",
                     Value::Bool(o.b("incompatible_default_to_explicit_init_py", false)),
                 ),
+                ("use_toolchains", Value::Bool(true)),
+                (
+                    "disallow_native_rules",
+                    Value::Bool(o.b("incompatible_python_disallow_native_rules", false)),
+                ),
+                (
+                    "native_rules_allowlist",
+                    o.label("python_native_rules_allowlist"),
+                ),
+                ("include_label_in_linkstamp", Value::Bool(true)),
+            ])
+        }
+        "bazel_android" => mk_struct(vec![(
+            "merge_android_manifest_permissions",
+            Value::Bool(o.b("merge_android_manifest_permissions", false)),
+        )]),
+        "j2objc" => {
+            // `J2ObjcConfiguration`: translation flags are passed through verbatim (empty segments
+            // included) except for the flags Bazel rejects.
+            let flags = o.list_keep_empty("j2objc_translation_flags");
+            for fl in &flags {
+                for bad in ["--prefixes", "--prefix", "-x"] {
+                    if fl == bad || fl.starts_with(&format!("{bad}=")) {
+                        return Err(format!("J2Objc flag {bad} is not supported"));
+                    }
+                }
+            }
+            mk(vec![
+                f(
+                    "translation_flags",
+                    mk_list(flags.into_iter().map(Value::String).collect()),
+                ),
+                f("dead_code_report", o.label("j2objc_dead_code_report")),
+            ])
+        }
+        "android" => {
+            if o.b("incompatible_remove_ctx_android_fragment", false) {
+                return Ok(None);
+            }
+            let shrinking = o.b("android_resource_shrinking", false)
+                || o.b("experimental_android_resource_shrinking", false);
+            let desugar8 = o.b("desugar_for_android", true);
+            let desugar8_libs = o.b("desugar_java8_libs", false);
+            let shards =
+                java_integer_decode(&o.s("experimental_incremental_dexing_after_proguard", "50"))
+                    .unwrap_or(50);
+            if shards < 0 {
+                return Err(
+                    "--experimental_incremental_dexing_after_proguard must be a positive number"
+                        .into(),
+                );
+            }
+            if desugar8_libs && !desugar8 {
+                return Err(
+                    "Java 8 library support requires --desugar_java8 to be enabled.".into(),
+                );
+            }
+            let signing = o.s("apk_signing_method", "v1_v2").to_ascii_lowercase();
+            let (v1, v2, v4) = match signing.as_str() {
+                "v1" => (true, false, Value::None),
+                "v2" => (false, true, Value::None),
+                "v4" => (false, false, Value::Bool(true)),
+                _ => (true, true, Value::None),
+            };
+            let distinguisher = o.s("Android configuration distinguisher", "main");
+            let out_dir = if distinguisher.eq_ignore_ascii_case("android") {
+                sv("android")
+            } else {
+                Value::None
+            };
+            mk(vec![
+                f(
+                    "incremental_dexing_shards_after_proguard",
+                    Value::Int(zel_starlark::BigInt::from(shards)),
+                ),
+                f("apk_signing_method_v1", Value::Bool(v1)),
+                f("apk_signing_method_v2", Value::Bool(v2)),
+                f("apk_signing_method_v4", v4),
+                f("desugar_java8", Value::Bool(desugar8)),
+                f("desugar_java8_libs", Value::Bool(desugar8_libs)),
+                f("use_android_resource_shrinking", Value::Bool(shrinking)),
+                f(
+                    "use_android_resource_cycle_shrinking",
+                    Value::Bool(o.b("experimental_android_resource_cycle_shrinking", false)),
+                ),
+                f(
+                    "use_android_resource_path_shortening",
+                    Value::Bool(o.b("experimental_android_resource_path_shortening", false)),
+                ),
+                f(
+                    "use_android_resource_name_obfuscation",
+                    Value::Bool(o.b("experimental_android_resource_name_obfuscation", false)),
+                ),
+                f(
+                    "compress_java_resources",
+                    Value::Bool(o.b("experimental_android_compress_java_resources", false)),
+                ),
+                f(
+                    "get_exports_manifest_default",
+                    Value::Bool(o.b(
+                        "experimental_android_library_exports_manifest_default",
+                        false,
+                    )),
+                ),
+                f(
+                    "fixed_resource_neverlinking",
+                    Value::Bool(o.b("android_fixed_resource_neverlinking", true)),
+                ),
+                f(
+                    "persistent_busybox_tools",
+                    Value::Bool(o.b("internal_persistent_busybox_tools", false)),
+                ),
+                f(
+                    "persistent_multiplex_busybox_tools",
+                    Value::Bool(o.b("internal_persistent_multiplex_busybox_tools", false)),
+                ),
+                f(
+                    "persistent_android_dex_desugar",
+                    Value::Bool(o.b("internal_persistent_android_dex_desugar", false)),
+                ),
+                f(
+                    "persistent_multiplex_android_dex_desugar",
+                    Value::Bool(o.b("internal_persistent_multiplex_android_dex_desugar", false)),
+                ),
+                f(
+                    "get_java_resources_from_optimized_jar",
+                    Value::Bool(o.b(
+                        "experimental_get_android_java_resources_from_optimized_jar",
+                        false,
+                    )),
+                ),
+                f(
+                    "get_dexopts_supported_in_dex_sharder",
+                    mk_list(
+                        o.list("dexopts_supported_in_dexsharder")
+                            .into_iter()
+                            .map(Value::String)
+                            .collect(),
+                    ),
+                ),
+                f("get_output_directory_name", out_dir),
             ])
         }
         "proto" => {
@@ -1308,6 +1482,31 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
         }
         _ => return Ok(None),
     }))
+}
+
+/// `Integer.decode`: optional sign, then `0x`/`0X`/`#` hex, leading-`0` octal, or decimal.
+pub(crate) fn java_integer_decode(raw: &str) -> Option<i64> {
+    let t = raw.trim();
+    let (neg, rest) = match t.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, t.strip_prefix('+').unwrap_or(t)),
+    };
+    let (radix, digits) =
+        if let Some(r) = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X")) {
+            (16, r)
+        } else if let Some(r) = rest.strip_prefix('#') {
+            (16, r)
+        } else if rest.len() > 1 && rest.starts_with('0') {
+            (8, &rest[1..])
+        } else {
+            (10, rest)
+        };
+    if digits.is_empty() || digits.starts_with(['-', '+']) {
+        return None;
+    }
+    let n = i64::from_str_radix(digits, radix).ok()?;
+    let n = if neg { -n } else { n };
+    i32::try_from(n).ok().map(i64::from)
 }
 
 fn cfg_is_windows() -> bool {
@@ -1755,6 +1954,7 @@ mod tests {
     #[test]
     fn py_fragment_build_python_zip_tristate_and_explicit_init_py() {
         let mut cfg = BuildConfigurationKey::default();
+        set_scalar(&mut cfg, "incompatible_remove_ctx_py_fragment", "false");
         set_scalar(&mut cfg, "build_python_zip", "yes");
         set_scalar(&mut cfg, "incompatible_default_to_explicit_init_py", "true");
         set_scalar(
@@ -2195,6 +2395,168 @@ mod tests {
         assert_eq!(
             cpus_struct.fields["watchos_cpus"],
             Value::Tuple(vec![sv("arm64_32"), sv("device_arm64e")])
+        );
+    }
+
+    /// Value of a fragment method (`m(...)` wraps a constant in a zero-arg function).
+    fn method_value(v: &Value, k: &str) -> Value {
+        match struct_field(v, k) {
+            Value::UserFunction(def) => match def.body.first() {
+                Some(Stmt::Return(Some(Expr::Literal(l)), _)) => l.clone(),
+                _ => panic!("unexpected method body"),
+            },
+            other => other.clone(),
+        }
+    }
+
+    fn opt_cfg(pairs: &[(&str, &str)]) -> BuildConfigurationKey {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        for (k, v) in pairs {
+            cfg.options.insert((*k).into(), (*v).into());
+        }
+        cfg
+    }
+
+    #[test]
+    fn cpp_strip_fission_and_objc_strip_follow_bazel() {
+        let cfg = opt_cfg(&[("strip", "ALWAYS"), ("fission", "Yes")]);
+        let cpp = fragment_checked("cpp", &cfg).unwrap().unwrap();
+        assert_eq!(
+            &method_value(&cpp, "should_strip_binaries"),
+            &Value::Bool(true)
+        );
+        assert_eq!(
+            &method_value(&cpp, "fission_active_for_current_compilation_mode"),
+            &Value::Bool(true)
+        );
+        // `yes` / `no` only count as the whole value, not as a list member.
+        let cfg = opt_cfg(&[("fission", "yes,no")]);
+        let cpp = fragment_checked("cpp", &cfg).unwrap().unwrap();
+        assert_eq!(
+            &method_value(&cpp, "fission_active_for_current_compilation_mode"),
+            &Value::Bool(false)
+        );
+        let cfg = opt_cfg(&[("fission", "fastbuild")]);
+        let cpp = fragment_checked("cpp", &cfg).unwrap().unwrap();
+        assert_eq!(
+            &method_value(&cpp, "fission_active_for_current_compilation_mode"),
+            &Value::Bool(true)
+        );
+        // `objc_should_strip_binary` depends on `-c opt`, not `--strip`.
+        let mut cfg = opt_cfg(&[
+            ("objc_enable_binary_stripping", "true"),
+            ("strip", "always"),
+        ]);
+        let cpp = fragment_checked("cpp", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&cpp, "objc_should_strip_binary"),
+            &Value::Bool(false)
+        );
+        cfg.compilation_mode = "opt".into();
+        let cpp = fragment_checked("cpp", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&cpp, "objc_should_strip_binary"),
+            &Value::Bool(true)
+        );
+    }
+
+    #[test]
+    fn platform_fragment_defaults_to_bazel_tools_host_platform() {
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        let p = fragment_checked("platform", &cfg).unwrap().unwrap();
+        let want =
+            Value::Label(Label::parse_canonical("@bazel_tools//tools:host_platform").unwrap());
+        assert_eq!(struct_field(&p, "platform"), &want);
+        assert_eq!(struct_field(&p, "host_platform"), &want);
+    }
+
+    #[test]
+    fn py_fragment_fields_and_removal_flag() {
+        let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        assert!(fragment_checked("py", &cfg).unwrap().is_none());
+        let cfg = opt_cfg(&[
+            ("incompatible_remove_ctx_py_fragment", "false"),
+            ("incompatible_python_disallow_native_rules", "true"),
+        ]);
+        let py = fragment_checked("py", &cfg).unwrap().unwrap();
+        assert_eq!(struct_field(&py, "use_toolchains"), &Value::Bool(true));
+        assert_eq!(
+            struct_field(&py, "disallow_native_rules"),
+            &Value::Bool(true)
+        );
+        assert_eq!(
+            struct_field(&py, "include_label_in_linkstamp"),
+            &Value::Bool(true)
+        );
+        assert_eq!(struct_field(&py, "native_rules_allowlist"), &Value::None);
+    }
+
+    #[test]
+    fn android_bazel_android_and_j2objc_fragments() {
+        let cfg = opt_cfg(&[
+            ("merge_android_manifest_permissions", "true"),
+            ("apk_signing_method", "v4"),
+            ("android_resource_shrinking", "true"),
+            ("j2objc_translation_flags", "-g,,--foo"),
+        ]);
+        let ba = fragment_checked("bazel_android", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&ba, "merge_android_manifest_permissions"),
+            &Value::Bool(true)
+        );
+        let a = fragment_checked("android", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&a, "apk_signing_method_v1"),
+            &Value::Bool(false)
+        );
+        assert_eq!(
+            struct_field(&a, "apk_signing_method_v4"),
+            &Value::Bool(true)
+        );
+        assert_eq!(
+            struct_field(&a, "use_android_resource_shrinking"),
+            &Value::Bool(true)
+        );
+        assert_eq!(struct_field(&a, "desugar_java8"), &Value::Bool(true));
+        assert_eq!(struct_field(&a, "get_output_directory_name"), &Value::None);
+        let bad = opt_cfg(&[
+            ("desugar_java8_libs", "true"),
+            ("desugar_for_android", "false"),
+        ]);
+        assert!(fragment_checked("android", &bad).is_err());
+
+        let j = fragment_checked("j2objc", &cfg).unwrap().unwrap();
+        assert_eq!(
+            struct_field(&j, "translation_flags"),
+            &mk_list(vec![sv("-g"), sv(""), sv("--foo")])
+        );
+        assert_eq!(struct_field(&j, "dead_code_report"), &Value::None);
+        for flag in ["--prefixes=x", "--prefix", "-x"] {
+            let cfg = opt_cfg(&[("j2objc_translation_flags", flag)]);
+            assert!(fragment_checked("j2objc", &cfg).is_err(), "{flag}");
+        }
+    }
+
+    #[test]
+    fn java_integer_decode_matches_java() {
+        assert_eq!(java_integer_decode("0x10"), Some(16));
+        assert_eq!(java_integer_decode("#ff"), Some(255));
+        assert_eq!(java_integer_decode("010"), Some(8));
+        assert_eq!(java_integer_decode("-0x1"), Some(-1));
+        assert_eq!(java_integer_decode("7"), Some(7));
+        assert_eq!(java_integer_decode("0"), Some(0));
+        assert_eq!(java_integer_decode("0x"), None);
+        assert_eq!(java_integer_decode("08"), None);
+        assert_eq!(java_integer_decode("99999999999"), None);
+    }
+
+    #[test]
+    fn ios_multi_cpus_keeps_empty_segments() {
+        let cfg = opt_cfg(&[("ios_multi_cpus", "arm64,,x86_64")]);
+        let o = Opts::new(&cfg);
+        assert_eq!(
+            apple_cpus_for_platform(&o, "ios").unwrap(),
+            vec!["arm64".to_string(), String::new(), "x86_64".to_string()]
         );
     }
 }

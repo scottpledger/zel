@@ -550,8 +550,8 @@ const BZL_BUILTIN_NAMES: &[&str] = &[
     "Args",
     "PackageSpecificationInfo",
     "FilesToRunProvider",
-    "ToolchainInfo",
-    "TemplateVariableInfo",
+    "AnalysisFailureInfo",
+    "AnalysisTestResultInfo",
     "ProguardSpecProvider",
     "CcSharedLibraryInfo",
     "CcToolchainConfigInfo",
@@ -1096,6 +1096,13 @@ impl Rt {
             "native".into(),
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
+        for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
+            ctx.globals
+                .entry(n.to_string())
+                .or_insert_with(|| Value::Provider {
+                    name: n.to_string(),
+                });
+        }
         let rt2 = self.clone();
         let (cr, cp) = (ctx_repo.to_string(), ctx_pkg.to_string());
         ctx.load_hook = Some(Arc::new(move |label: &str| rt2.load_bzl(label, &cr, &cp)));
@@ -1377,6 +1384,11 @@ impl Rt {
         // Predeclared names (`json`, `proto`, `attr`, ...) are not exports of the module unless the module
         // rebinds them (`json = struct(...)` in rules_jvm_external's `specs.bzl` is a real export).
         let pristine = self.new_context("", repo, pkg).globals;
+        let assigned: std::collections::HashSet<&str> = ctx
+            .exported_assignments
+            .iter()
+            .map(|(n, _)| n.as_str())
+            .collect();
         let mut exports = BTreeMap::new();
         for (k, v) in ctx.globals {
             let predeclared = matches!(
@@ -1395,6 +1407,16 @@ impl Rt {
                 && pristine
                     .get(&k)
                     .is_none_or(|p| format!("{p:?}") == format!("{v:?}"))
+            {
+                continue;
+            }
+            // Provider names bound by `new_context` are predeclared, not exports, unless rebound.
+            if matches!(k.as_str(), "AnalysisFailureInfo" | "AnalysisTestResultInfo")
+                && !assigned.contains(k.as_str())
+                && matches!(v, Value::Provider { .. })
+                && pristine
+                    .get(&k)
+                    .is_some_and(|p| format!("{p:?}") == format!("{v:?}"))
             {
                 continue;
             }

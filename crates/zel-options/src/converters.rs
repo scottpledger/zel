@@ -695,6 +695,14 @@ pub fn convert_option_with_home(
             return r;
         }
     }
+    // Repeatable options with the plain `String` converter (`--copt`, `--adb_arg`, ...) take each
+    // occurrence verbatim; only `CommaSeparatedOptionListConverter` options split on commas.
+    if def.option_type == OptionType::ListString
+        && def.allow_multiple
+        && def.type_converter == Some("String")
+    {
+        return Ok(string_list(vec![raw.to_string()]));
+    }
     convert_value_with_home(raw, &def.option_type, home)
 }
 

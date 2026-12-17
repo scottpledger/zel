@@ -30,6 +30,7 @@ rust_library(
     compile_data = glob(["zel-proto/protos/**/*.proto"]),
     crate_name = "zel_proto",
     edition = "2021",
+    deps = ["@crates//:ruzstd"],
 )
 
 rust_test(
@@ -42,6 +43,30 @@ rust_binary(
     name = "zel_flags_dump",
     srcs = ["zel-proto/src/bin/zel-flags-dump.rs"],
     crate_name = "zel_flags_dump",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
+rust_binary(
+    name = "zel_workspace_log_parser",
+    srcs = ["zel-proto/src/bin/zel-workspace-log-parser.rs"],
+    crate_name = "zel_workspace_log_parser",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
+rust_binary(
+    name = "zel_execlog_parser",
+    srcs = ["zel-proto/src/bin/zel-execlog-parser.rs"],
+    crate_name = "zel_execlog_parser",
+    edition = "2021",
+    deps = [":zel_proto"],
+)
+
+rust_binary(
+    name = "zel_execlog_converter",
+    srcs = ["zel-proto/src/bin/zel-execlog-converter.rs"],
+    crate_name = "zel_execlog_converter",
     edition = "2021",
     deps = [":zel_proto"],
 )
@@ -160,6 +185,14 @@ emit() {
     rel=$${f#*$$2/}
     rel=$${rel%.zel_data}
     echo "    (\\"$$rel\\", include_bytes!(\\"$$up$$f\\")),"
+    case "$$rel" in
+      tools/launcher/windows-x86_64/*.exe) arch=x86_64 ;;
+      tools/launcher/windows-arm64/*.exe) arch=aarch64 ;;
+      *) continue ;;
+    esac
+    base=$${rel##*/}
+    echo "    #[cfg(target_arch = \\"$$arch\\")]"
+    echo "    (\\"tools/launcher/$$base\\", include_bytes!(\\"$$up$$f\\")),"
   done
   echo "];"
 }
@@ -396,6 +429,8 @@ rust_library(
         ":zel_bzlmod",
         ":zel_cmdline",
         ":zel_events",
+        ":zel_options",
+        ":zel_packages",
         ":zel_proto",
         ":zel_remote",
         ":zel_sandbox",

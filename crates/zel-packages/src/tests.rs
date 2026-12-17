@@ -3601,3 +3601,121 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     );
     assert!(r_direct.drain_new_events().is_empty());
 }
+
+#[test]
+fn bazelignore_parsing_matches_bazel() {
+    use crate::lookup::parse_bazelignore;
+    // Lines are not trimmed: an indented `#` is a path, whitespace-only lines are entries.
+    let v = parse_bazelignore("# c\n  # not a comment\n\nfoo/..\n.\nbar/\n").unwrap();
+    let s: Vec<_> = v.iter().map(|p| p.path_string().to_string()).collect();
+    assert_eq!(s, ["  # not a comment", "", "", "bar"]);
+    assert!(parse_bazelignore("/abs\n").is_err());
+    assert!(parse_bazelignore("../up\n").is_err());
+    assert!(crate::lookup::parse_bazelignore_bytes(&[0xff, 0xfe]).is_err());
+}
+
+mod utf8_enforcement {
+    use super::*;
+    use zel_starlark::Utf8EnforcementMode as Mode;
+
+    const INVALID: &[u8] = b"# caf\xe9\nfilegroup(name = 'a')\n";
+
+    fn ws_with(build: &[u8]) -> Ws {
+        let ws = Ws::new(&[]);
+        ws.fs
+            .write_file(&ws.root.get_relative_str("BUILD"), build)
+            .unwrap();
+        ws
+    }
+
+    fn load(ws: &Ws, mode: Mode) -> Result<Package, PackageLoadError> {
+        ws.loader_with(|c| c.semantics.incompatible_enforce_starlark_utf8 = mode)
+            .load_package(&pid(""))
+    }
+
+    fn warnings(p: &Package) -> Vec<String> {
+        p.events
+            .iter()
+            .filter(|e| e.kind == EventKind::Warning)
+            .map(|e| e.render())
+            .collect()
+    }
+
+    #[test]
+    fn build_file_warning_mode_warns_and_loads() {
+        let p = load(&ws_with(INVALID), Mode::Warning).unwrap();
+        assert!(p.targets.contains_key("a"));
+        let w = warnings(&p);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("not a valid UTF-8 encoded file"), "{w:?}");
+    }
+
+    #[test]
+    fn build_file_off_mode_is_silent() {
+        let p = load(&ws_with(INVALID), Mode::Off).unwrap();
+        assert!(p.targets.contains_key("a"));
+        assert!(warnings(&p).is_empty());
+    }
+
+    #[test]
+    fn build_file_error_mode_fails_to_load() {
+        let e = load(&ws_with(INVALID), Mode::Error).unwrap_err();
+        assert!(
+            e.message.contains("not a valid UTF-8 encoded file"),
+            "{}",
+            e.message
+        );
+        assert!(e.events[0]
+            .message
+            .contains("--incompatible_enforce_starlark_utf8"));
+    }
+
+    #[test]
+    fn valid_utf8_is_never_reported() {
+        let ws = ws_with("# café\nfilegroup(name = 'a')\n".as_bytes());
+        for mode in [Mode::Off, Mode::Warning, Mode::Error] {
+            let p = load(&ws, mode).unwrap();
+            assert!(warnings(&p).is_empty());
+        }
+    }
+
+    #[test]
+    fn bzl_file_follows_the_mode() {
+        let ws = ws_with(b"load(':x.bzl', 'v')\nfilegroup(name = 'a')\n");
+        ws.fs
+            .write_file(&ws.root.get_relative_str("x.bzl"), b"# caf\xe9\nv = 1\n")
+            .unwrap();
+        let p = load(&ws, Mode::Warning).unwrap();
+        assert_eq!(warnings(&p).len(), 1, "{:?}", p.events);
+        assert!(load(&ws, Mode::Off)
+            .map(|p| warnings(&p).is_empty())
+            .unwrap());
+        let err = load(&ws, Mode::Error);
+        let msg = match err {
+            Ok(p) => errors(&p).join("\n"),
+            Err(e) => e.message,
+        };
+        assert!(msg.contains("not a valid UTF-8 encoded file"), "{msg}");
+    }
+
+    #[test]
+    fn repo_file_follows_the_mode() {
+        let ws = ws_with(b"filegroup(name = 'a')\n");
+        ws.fs
+            .write_file(&ws.root.get_relative_str("REPO.bazel"), b"# caf\xe9\n")
+            .unwrap();
+        let p = load(&ws, Mode::Warning).unwrap();
+        assert_eq!(warnings(&p).len(), 1, "{:?}", p.events);
+        assert!(load(&ws, Mode::Error).is_err());
+    }
+
+    #[test]
+    fn mode_parsing() {
+        assert_eq!(Mode::parse("OFF"), Some(Mode::Off));
+        assert_eq!(Mode::parse("warning"), Some(Mode::Warning));
+        assert_eq!(Mode::parse("Error"), Some(Mode::Error));
+        assert_eq!(Mode::parse("true"), Some(Mode::Error));
+        assert_eq!(Mode::parse("0"), Some(Mode::Off));
+        assert_eq!(Mode::parse("bogus"), None);
+    }
+}

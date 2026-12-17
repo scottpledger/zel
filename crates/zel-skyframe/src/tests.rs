@@ -48,7 +48,7 @@ fn old_style_evaluator(
             Arc::new(FileStateFunction::new(Arc::clone(&dynfs))),
         )
         .register_function(
-            SkyFunctionName::DIRECTORY_LISTING,
+            SkyFunctionName::DIRECTORY_LISTING_STATE,
             Arc::new(DirectoryListingStateFunction::new(Arc::clone(&dynfs))),
         )
         .register_function(
@@ -240,7 +240,7 @@ fn stat_diff_detects_modification_deletion_creation_on_a_real_file_system() {
         Arc::new(FileStateFunction::new(Arc::clone(&fs))),
     );
     e.register_function(
-        SkyFunctionName::DIRECTORY_LISTING,
+        SkyFunctionName::DIRECTORY_LISTING_STATE,
         Arc::new(DirectoryListingStateFunction::new(Arc::clone(&fs))),
     );
     let keys: Vec<SkyKey> = ["a.txt", "gone.txt", "absent.txt"]
@@ -345,7 +345,7 @@ fn explicit_diff_awareness_maps_paths_to_keys() {
         Arc::new(FileStateFunction::new(Arc::clone(&dynfs))),
     );
     e.register_function(
-        SkyFunctionName::DIRECTORY_LISTING,
+        SkyFunctionName::DIRECTORY_LISTING_STATE,
         Arc::new(DirectoryListingStateFunction::new(dynfs)),
     );
     let f = SkyKey::FileState(rooted(&ws, "d/f"));
@@ -2366,4 +2366,18 @@ fn watchfs_absolute_root_keys_never_watch_workspace_parent_directory() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn directory_listing_state_has_its_own_function_name() {
+    let key = SkyKey::DirectoryListingState(rooted(&PathFragment::create("/workspace"), "app"));
+    assert_eq!(
+        key.function_name(),
+        SkyFunctionName::DIRECTORY_LISTING_STATE
+    );
+    assert_ne!(key.function_name(), SkyFunctionName::DIRECTORY_LISTING);
+    assert_eq!(
+        key.function_name().hermeticity(),
+        FunctionHermeticity::NonHermetic
+    );
 }

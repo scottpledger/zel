@@ -124,6 +124,7 @@ pub(crate) fn builtins_module(predeclared: &BTreeMap<String, Value>) -> Value {
                     "dotted_version",
                     Value::BuiltinFunction("host:builtins.apple_common.dotted_version".into()),
                 ),
+                ("platform", apple_platform_enum()),
             ]),
         ),
         ("py_builtins", stubs("py_builtins", PY_BUILTINS_NATIVES)),
@@ -282,4 +283,42 @@ impl RepoResolver for BuiltinsResolver {
     fn autoload_module_repo(&self, module_name: &str, repo_name: &str) -> Option<RepositoryName> {
         self.inner.autoload_module_repo(module_name, repo_name)
     }
+}
+
+/// `apple_common.platform`: the `ApplePlatform` constants (`AppleCommon.java`), each with
+/// `name`, `name_in_plist`, `platform_type` and `is_device`.
+pub(crate) fn apple_platform_enum() -> Value {
+    let plat = |name: &str, plist: &str, ptype: &str, is_device: bool| {
+        (
+            name.to_string(),
+            Value::Struct(Arc::new(StructValue::new_builtin(
+                [
+                    ("name", Value::String(name.to_string())),
+                    ("name_in_plist", Value::String(plist.to_string())),
+                    ("platform_type", Value::String(ptype.to_string())),
+                    ("is_device", Value::Bool(is_device)),
+                ]
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect(),
+                "apple_platform",
+            ))),
+        )
+    };
+    Value::Struct(Arc::new(StructValue::new(
+        [
+            plat("ios_device", "iPhoneOS", "ios", true),
+            plat("ios_simulator", "iPhoneSimulator", "ios", false),
+            plat("macos", "MacOSX", "macos", true),
+            plat("tvos_device", "AppleTVOS", "tvos", true),
+            plat("tvos_simulator", "AppleTVSimulator", "tvos", false),
+            plat("visionos_device", "XROS", "visionos", true),
+            plat("visionos_simulator", "XRSimulator", "visionos", false),
+            plat("watchos_device", "WatchOS", "watchos", true),
+            plat("watchos_simulator", "WatchSimulator", "watchos", false),
+            plat("catalyst", "MacOSX", "catalyst", true),
+        ]
+        .into_iter()
+        .collect(),
+    )))
 }

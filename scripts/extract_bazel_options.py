@@ -650,6 +650,8 @@ def convert_option(od, idx, unresolved):
     o = {}
     o["name"] = s("name")
     o["old_name"] = s("oldName")
+    # `@Option(oldNameWarning = false)` suppresses the deprecation warning for the old name (default true).
+    o["old_name_warning"] = not (am.get("oldNameWarning") and am["oldNameWarning"][0][1] == "false")
     ab = am.get("abbrev")
     o["abbrev"] = ab[0][1] if ab and ab[0][0] == "char" else None
     o["default_value"] = s("defaultValue", None)
@@ -1530,7 +1532,7 @@ def emit_option(out, o, commands):
     out.write("        %s,\n" % ("true" if o["boolean_syntax"] else "false"))
     out.write('        "%s",\n' % escape_rust_string(o["value_help"]))
     out.write('        "%s",\n' % escape_rust_string(cls.java_class))
-    out.write("    ),\n")
+    out.write("    )%s,\n" % ("" if o["old_name_warning"] else ".with_old_name_warning(false)"))
 
 
 def emit_flags_json(model, sorted_cmds, path):

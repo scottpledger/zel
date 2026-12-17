@@ -159,7 +159,7 @@ fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
     }
     InvocationPolicy {
         flag_policies,
-        config_policies: p.config_policies.clone(),
+        strategy_policy: p.strategy_policy.clone(),
     }
 }
 
@@ -199,7 +199,7 @@ impl BlazeRuntime {
         for fp in effective {
             if fp.flag_name == "config" {
                 return Err(format!(
-                    "Invocation policy is applied after --config expansion, changing config values now would have no effect and is disallowed to prevent confusion. To add a --config to the command line, use config_policies instead. Please remove the following policy : {}",
+                    "Invocation policy is applied after --config expansion, changing config values now would have no effect and is disallowed to prevent confusion. Please remove the following policy : {}",
                     single_flag_policy_text(fp).trim_end()
                 ));
             }
@@ -464,6 +464,17 @@ impl BlazeRuntime {
         // are errors even when the flag itself is not touched.
         if !policy_arg.is_empty() {
             if let Ok(p) = InvocationPolicy::parse(&policy_arg) {
+                // `--config` is rejected while scanning the original list, before command filtering.
+                if let Some(fp) = p.flag_policies.iter().find(|f| f.flag_name == "config") {
+                    writeln_bytes(
+                        stderr,
+                        &format!(
+                            "ERROR: Invocation policy is applied after --config expansion, changing config values now would have no effect and is disallowed to prevent confusion. Please remove the following policy : {}",
+                            single_flag_policy_text(fp).trim_end()
+                        ),
+                    );
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
                 if let Err(msg) =
                     self.validate_flag_policies(&policy_for_command(&p, &for_command), &for_command)
                 {

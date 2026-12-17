@@ -29,13 +29,18 @@ impl fmt::Display for DecodeError {
 
 impl std::error::Error for DecodeError {}
 
-/// Low-level Protobuf binary wire-format primitives (proto3).
+pub mod delimited;
 pub mod dynamic;
 pub mod embedded;
+pub mod exec_log;
+mod exec_log_compact;
+mod exec_log_json;
+pub mod json;
 pub mod output_service;
 pub mod reapi;
 pub mod schema;
 
+/// Low-level Protobuf binary wire-format primitives (proto3).
 pub mod wire {
     use super::DecodeError;
 
@@ -207,6 +212,7 @@ impl Any {
 pub mod failure_details {
     use super::{wire, DecodeError};
 
+    /// `Interrupted.Code`; every value of the Bazel 9.3.2 enum is represented.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
     #[repr(i32)]
     pub enum InterruptedCode {
@@ -216,6 +222,44 @@ pub mod failure_details {
         Interrupted = 28,
         /// `DEPRECATED_BUILD = 4`.
         Build = 4,
+        DeprecatedBuildCompletion = 5,
+        DeprecatedPackageLoadingSync = 6,
+        DeprecatedExecutorCompletion = 7,
+        DeprecatedCommandDispatch = 8,
+        DeprecatedInfoItem = 9,
+        DeprecatedAfterQuery = 10,
+        DeprecatedFetchCommand = 17,
+        DeprecatedSyncCommand = 18,
+        DeprecatedCleanCommand = 20,
+        DeprecatedMobileInstallCommand = 21,
+        DeprecatedQuery = 22,
+        DeprecatedRunCommand = 23,
+        DeprecatedOptionsParsing = 27,
+    }
+
+    impl InterruptedCode {
+        /// Maps a wire value to a known code; `None` for numbers outside the enum.
+        pub fn from_i32(v: i32) -> Option<Self> {
+            Some(match v {
+                0 => Self::InterruptedUnknown,
+                28 => Self::Interrupted,
+                4 => Self::Build,
+                5 => Self::DeprecatedBuildCompletion,
+                6 => Self::DeprecatedPackageLoadingSync,
+                7 => Self::DeprecatedExecutorCompletion,
+                8 => Self::DeprecatedCommandDispatch,
+                9 => Self::DeprecatedInfoItem,
+                10 => Self::DeprecatedAfterQuery,
+                17 => Self::DeprecatedFetchCommand,
+                18 => Self::DeprecatedSyncCommand,
+                20 => Self::DeprecatedCleanCommand,
+                21 => Self::DeprecatedMobileInstallCommand,
+                22 => Self::DeprecatedQuery,
+                23 => Self::DeprecatedRunCommand,
+                27 => Self::DeprecatedOptionsParsing,
+                _ => return None,
+            })
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -227,6 +271,8 @@ pub mod failure_details {
         AnotherCommandRunning = 2,
         PreviouslyShutdown = 3,
         StarlarkCpuProfileFileInitializationFailure = 4,
+        StarlarkCpuProfilingInitializationFailure = 5,
+        StarlarkCpuProfileFileWriteFailure = 6,
         InvocationPolicyParseFailure = 7,
         InvocationPolicyInvalid = 8,
         OptionsParseFailure = 9,
@@ -234,6 +280,29 @@ pub mod failure_details {
         ArgumentsNotRecognized = 11,
         NotInWorkspace = 12,
         InOutputDirectory = 14,
+    }
+
+    impl CommandCode {
+        /// Maps a wire value to a known code; `None` for numbers outside the enum.
+        pub fn from_i32(v: i32) -> Option<Self> {
+            Some(match v {
+                0 => Self::CommandFailureUnknown,
+                1 => Self::CommandNotFound,
+                2 => Self::AnotherCommandRunning,
+                3 => Self::PreviouslyShutdown,
+                4 => Self::StarlarkCpuProfileFileInitializationFailure,
+                5 => Self::StarlarkCpuProfilingInitializationFailure,
+                6 => Self::StarlarkCpuProfileFileWriteFailure,
+                7 => Self::InvocationPolicyParseFailure,
+                8 => Self::InvocationPolicyInvalid,
+                9 => Self::OptionsParseFailure,
+                10 => Self::StarlarkOptionsParseFailure,
+                11 => Self::ArgumentsNotRecognized,
+                12 => Self::NotInWorkspace,
+                14 => Self::InOutputDirectory,
+                _ => return None,
+            })
+        }
     }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -345,10 +414,71 @@ pub mod failure_details {
             .unwrap_or_default()
     }
 
+    /// `failure_details.Throwable` (element of `Crash.causes`).
+    #[derive(Debug, Clone, Default, PartialEq, Eq)]
+    pub struct Throwable {
+        pub throwable_class: String,
+        pub message: String,
+        pub stack_trace: Vec<String>,
+    }
+
+    impl Throwable {
+        pub fn encode_to_vec(&self) -> Vec<u8> {
+            let mut buf = Vec::new();
+            wire::encode_string(1, &self.throwable_class, &mut buf);
+            wire::encode_string(2, &self.message, &mut buf);
+            for line in &self.stack_trace {
+                wire::encode_bytes_always(3, line.as_bytes(), &mut buf);
+            }
+            buf
+        }
+
+        pub fn decode(buf: &[u8]) -> Result<Self, DecodeError> {
+            let mut t = Self::default();
+            let mut pos = 0;
+            while pos < buf.len() {
+                let (f, w) = wire::decode_tag(buf, &mut pos)?;
+                match (f, w) {
+                    (1, wire::WIRE_TYPE_LENGTH_DELIMITED) => {
+                        t.throwable_class = wire::decode_string(buf, &mut pos)?
+                    }
+                    (2, wire::WIRE_TYPE_LENGTH_DELIMITED) => {
+                        t.message = wire::decode_string(buf, &mut pos)?
+                    }
+                    (3, wire::WIRE_TYPE_LENGTH_DELIMITED) => {
+                        t.stack_trace.push(wire::decode_string(buf, &mut pos)?)
+                    }
+                    _ => wire::skip_field(w, buf, &mut pos)?,
+                }
+            }
+            Ok(t)
+        }
+    }
+
+    /// `FailureDetail` field numbers of the categories that carry structured subfields.
+    const CRASH_FIELD: u32 = 108;
+    const SPAWN_FIELD: u32 = 123;
+    const INCLUDE_SCANNING_FIELD: u32 = 139;
+
+    /// A `FailureDetail`. Beyond the oneof category and its `code`, the structured subfields of
+    /// `Spawn`, `Crash` and `IncludeScanning` are preserved, as are any other (unknown) subfields
+    /// of the category submessage, so a decode/encode round trip is lossless.
     #[derive(Debug, Clone, Default, PartialEq, Eq)]
     pub struct FailureDetail {
         pub message: String,
         pub category: Option<Category>,
+        /// `Spawn.catastrophic` (field 2).
+        pub spawn_catastrophic: bool,
+        /// `Spawn.spawn_exit_code` (field 3).
+        pub spawn_exit_code: i32,
+        /// `Crash.causes` (field 2).
+        pub crash_causes: Vec<Throwable>,
+        /// `Crash.oom_cause_category` (field 4), as the raw enum number.
+        pub crash_oom_cause_category: i32,
+        /// `IncludeScanning.package_loading_code` (field 2), as the raw enum number.
+        pub include_scanning_package_loading_code: i32,
+        /// Encoded category-submessage fields that are not modelled above (preserved verbatim).
+        pub unknown_category_fields: Vec<u8>,
     }
 
     impl FailureDetail {
@@ -356,6 +486,7 @@ pub mod failure_details {
             Self {
                 message: message.into(),
                 category: Some(category),
+                ..Self::default()
             }
         }
 
@@ -376,6 +507,23 @@ pub mod failure_details {
             if let Some(ref cat) = self.category {
                 let mut sub = Vec::new();
                 wire::encode_int32(1, cat.subcategory_code(), &mut sub);
+                match cat.field_number() {
+                    SPAWN_FIELD => {
+                        wire::encode_bool(2, self.spawn_catastrophic, &mut sub);
+                        wire::encode_int32(3, self.spawn_exit_code, &mut sub);
+                    }
+                    CRASH_FIELD => {
+                        for cause in &self.crash_causes {
+                            wire::encode_bytes_always(2, &cause.encode_to_vec(), &mut sub);
+                        }
+                        wire::encode_int32(4, self.crash_oom_cause_category, &mut sub);
+                    }
+                    INCLUDE_SCANNING_FIELD => {
+                        wire::encode_int32(2, self.include_scanning_package_loading_code, &mut sub);
+                    }
+                    _ => {}
+                }
+                sub.extend_from_slice(&self.unknown_category_fields);
                 wire::encode_bytes_always(cat.field_number(), &sub, &mut buf);
             }
             buf
@@ -394,34 +542,63 @@ pub mod failure_details {
                         let sub_bytes = wire::decode_bytes(buf, &mut pos)?;
                         let mut sub_pos = 0;
                         let mut code = 0i32;
+                        // The oneof keeps only the last member; drop fields of an earlier one.
+                        detail.spawn_catastrophic = false;
+                        detail.spawn_exit_code = 0;
+                        detail.crash_causes.clear();
+                        detail.crash_oom_cause_category = 0;
+                        detail.include_scanning_package_loading_code = 0;
+                        detail.unknown_category_fields.clear();
                         while sub_pos < sub_bytes.len() {
+                            let field_start = sub_pos;
                             let (sf, sw) = wire::decode_tag(sub_bytes, &mut sub_pos)?;
-                            if sf == 1 && sw == wire::WIRE_TYPE_VARINT {
-                                code = wire::decode_varint(sub_bytes, &mut sub_pos)? as i32;
-                            } else {
-                                wire::skip_field(sw, sub_bytes, &mut sub_pos)?;
+                            match (f, sf, sw) {
+                                (_, 1, wire::WIRE_TYPE_VARINT) => {
+                                    code = wire::decode_varint(sub_bytes, &mut sub_pos)? as i32;
+                                }
+                                (SPAWN_FIELD, 2, wire::WIRE_TYPE_VARINT) => {
+                                    detail.spawn_catastrophic =
+                                        wire::decode_varint(sub_bytes, &mut sub_pos)? != 0;
+                                }
+                                (SPAWN_FIELD, 3, wire::WIRE_TYPE_VARINT) => {
+                                    detail.spawn_exit_code =
+                                        wire::decode_varint(sub_bytes, &mut sub_pos)? as i32;
+                                }
+                                (CRASH_FIELD, 2, wire::WIRE_TYPE_LENGTH_DELIMITED) => {
+                                    let t = wire::decode_bytes(sub_bytes, &mut sub_pos)?;
+                                    detail.crash_causes.push(Throwable::decode(t)?);
+                                }
+                                (CRASH_FIELD, 4, wire::WIRE_TYPE_VARINT) => {
+                                    detail.crash_oom_cause_category =
+                                        wire::decode_varint(sub_bytes, &mut sub_pos)? as i32;
+                                }
+                                (INCLUDE_SCANNING_FIELD, 2, wire::WIRE_TYPE_VARINT) => {
+                                    detail.include_scanning_package_loading_code =
+                                        wire::decode_varint(sub_bytes, &mut sub_pos)? as i32;
+                                }
+                                _ => {
+                                    wire::skip_field(sw, sub_bytes, &mut sub_pos)?;
+                                    detail
+                                        .unknown_category_fields
+                                        .extend_from_slice(&sub_bytes[field_start..sub_pos]);
+                                }
                             }
                         }
                         detail.category = Some(match f {
-                            101 => Category::Interrupted(match code {
-                                28 => InterruptedCode::Interrupted,
-                                4 => InterruptedCode::Build,
-                                _ => InterruptedCode::InterruptedUnknown,
-                            }),
-                            122 => Category::Command(match code {
-                                1 => CommandCode::CommandNotFound,
-                                2 => CommandCode::AnotherCommandRunning,
-                                3 => CommandCode::PreviouslyShutdown,
-                                4 => CommandCode::StarlarkCpuProfileFileInitializationFailure,
-                                7 => CommandCode::InvocationPolicyParseFailure,
-                                8 => CommandCode::InvocationPolicyInvalid,
-                                9 => CommandCode::OptionsParseFailure,
-                                10 => CommandCode::StarlarkOptionsParseFailure,
-                                11 => CommandCode::ArgumentsNotRecognized,
-                                12 => CommandCode::NotInWorkspace,
-                                14 => CommandCode::InOutputDirectory,
-                                _ => CommandCode::CommandFailureUnknown,
-                            }),
+                            101 => match InterruptedCode::from_i32(code) {
+                                Some(c) => Category::Interrupted(c),
+                                None => Category::Submessage {
+                                    field_number: f,
+                                    code,
+                                },
+                            },
+                            122 => match CommandCode::from_i32(code) {
+                                Some(c) => Category::Command(c),
+                                None => Category::Submessage {
+                                    field_number: f,
+                                    code,
+                                },
+                            },
                             124 => Category::GrpcServer(match code {
                                 1 => GrpcServerCode::NotCompiledIn,
                                 2 => GrpcServerCode::ServerBindFailure,

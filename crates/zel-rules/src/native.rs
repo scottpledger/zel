@@ -20,7 +20,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use zel_analysis::location::{expand_make_variables, LocationMode};
 use zel_analysis::starlark_rule::{
-    default_info_provider, files_depset, mk_list, provider_instance, target_runfiles, DepResolver,
+    default_info_provider, files_depset, mk_list, provider_instance, target_runfiles,
+    target_runfiles_with, DepResolver,
 };
 use zel_analysis::{
     Action, ActionKind, Artifact, ArtifactRoot, BuildConfigurationKey, CommandLineArgs,
@@ -174,7 +175,7 @@ impl Nctx<'_> {
     }
 
     /// `RuleContext.attributeError`: `in <attr> attribute of <rule class> rule <label>: <msg>`.
-    fn attr_err(&self, attr: &str, msg: &str) -> String {
+    pub(crate) fn attr_err(&self, attr: &str, msg: &str) -> String {
         let loc = self.rule.extra.location.clone().unwrap_or_default();
         let prefix = if loc.is_empty() {
             String::new()
@@ -289,22 +290,36 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
     // `Filegroup.java`: default runfiles = `RunfilesSupport.addRunfiles(DEFAULT_RUNFILES)`; data
     // runfiles = `filesToBuild` + `addRunfiles(DATA_RUNFILES)` (`incompatible_filegroup_runfiles_for_data`).
     // `data` deps contribute their data runfiles *and* their files (`alwaysIncludeFilesToBuildInData`).
+    let always_files = n
+        .cfg
+        .bool_option("incompatible_always_include_files_in_data", true);
+    let rf_for_data = n
+        .cfg
+        .bool_option("incompatible_filegroup_runfiles_for_data", true);
     let mut default_rf = Runfiles::default();
     let mut data_rf = Runfiles {
         artifacts: files.clone(),
         ..Default::default()
     };
+    // Each `data` dep contributes its files (when `always_include_files_in_data`) *before* its data
+    // runfiles; the `srcs` runfiles follow.
     for d in &data {
-        let r = target_runfiles(d, true).merge(&Runfiles {
-            artifacts: d.default_info.files.clone(),
-            ..Default::default()
-        });
+        let mut r = Runfiles::default();
+        if always_files {
+            r = Runfiles {
+                artifacts: d.default_info.files.clone(),
+                ..Default::default()
+            };
+        }
+        r = r.merge(&target_runfiles_with(d, true, false));
         default_rf = default_rf.merge(&r);
         data_rf = data_rf.merge(&r);
     }
     for s in &srcs {
         default_rf = default_rf.merge(&target_runfiles(s, false));
-        data_rf = data_rf.merge(&target_runfiles(s, true));
+        // `--noincompatible_filegroup_runfiles_for_data`: the data runfiles are built from the
+        // srcs' default runfiles, as for non-data attributes.
+        data_rf = data_rf.merge(&target_runfiles(s, rf_for_data));
     }
     // `Filegroup.getExecutable`: the single file of the group, if there is exactly one.
     let exe = if files.len() == 1 {
@@ -313,10 +328,14 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
         None
     };
     let mut ct = finish(n, files.clone(), default_rf, data_rf, exe, vec![])?;
+    // `Filegroup.java` exposes no `default`/`compilation_outputs` output groups of its own.
+    ct.output_groups.groups.remove("default");
+    ct.output_groups.groups.remove("compilation_outputs");
     let mut inst_files = Vec::new();
     let mut meta_files = Vec::new();
     let mut cov_env = BTreeMap::new();
     let mut sup_files = Vec::new();
+    let mut baseline_files = Vec::new();
     if n.cfg.bool_option("collect_code_coverage", false) {
         let include_gen = n.cfg.bool_option(
             "experimental_collect_code_coverage_for_generated_files",
@@ -333,6 +352,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 meta_files.extend(i.metadata_files.iter().cloned());
                 cov_env.extend(i.environment.iter().map(|(k, v)| (k.clone(), v.clone())));
                 sup_files.extend(i.support_files.iter().cloned());
+                baseline_files.extend(i.baseline_coverage_files.iter().cloned());
             }
         }
     }
@@ -344,6 +364,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
         metadata_files: meta_files,
         environment: cov_env,
         support_files: sup_files,
+        baseline_coverage_files: dedup(baseline_files),
     });
     Ok(ct)
 }
@@ -384,14 +405,13 @@ pub(crate) fn genquery(n: &Nctx) -> Result<ConfiguredTarget, String> {
         },
     );
     a.outputs.push(out.clone());
-    finish(
-        n,
-        vec![out],
-        Runfiles::default(),
-        Runfiles::default(),
-        None,
-        vec![a],
-    )
+    // `GenQuery.java`: the output artifact is part of the default runfiles (and the validation
+    // outputs of the scope's dependencies, if any, are transitive validations).
+    let rf = Runfiles {
+        artifacts: vec![out.clone()],
+        ..Default::default()
+    };
+    finish(n, vec![out], rf.clone(), rf, None, vec![a])
 }
 
 pub(crate) fn alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
@@ -404,6 +424,18 @@ pub(crate) fn alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
             ))
         }
     };
+    // `Alias.java`: aliasing into `@bazel_tools//platforms` is not allowed.
+    if actual.repository().name() == "bazel_tools"
+        && actual.package_identifier().package_fragment().path_string() == "platforms"
+    {
+        return Err(n.attr_err(
+            "actual",
+            &format!(
+                "alias '{}' cannot refer to a target in @bazel_tools//platforms",
+                n.rule.label.canonical_form()
+            ),
+        ));
+    }
     let is_host_plat = n.rule.label.canonical_form() == "@bazel_tools//tools:host_platform"
         || n.rule.label.canonical_form() == "@@bazel_tools//tools:host_platform";
     let cfg = if is_host_plat {
@@ -542,7 +574,7 @@ pub(crate) fn test_suite(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     }
                 }
             }
-            if !dep_tags.is_empty() && !matches_suite_tags(&dep_tags) {
+            if !matches_suite_tags(&dep_tags) {
                 continue;
             }
             transitive_tests.push(Value::Label(actual.label.clone()));
@@ -606,6 +638,17 @@ fn label_build_setting(n: &Nctx, is_flag: bool) -> Result<ConfiguredTarget, Stri
             ))
         }
     };
+    // `LabelBuildSetting.java`: `scope` is one of `universal`, `target` or `project`.
+    if let Some(AttrValue::Str(scope)) = n.value("scope")? {
+        if !matches!(scope.as_str(), "universal" | "target" | "project") {
+            return Err(n.attr_err(
+                "scope",
+                &format!(
+                    "invalid scope '{scope}': must be one of 'universal', 'target' or 'project'"
+                ),
+            ));
+        }
+    }
     let key = n.rule.label.canonical_form();
     let actual = match n.cfg.flag_values.get(&key) {
         Some(v) => {
@@ -1343,12 +1386,18 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     if let Some(e) = singleton_err.into_inner() {
         return Err(n.attr_err(cmd_attr, &e));
     }
-    let setup_label = Label::parse_canonical("@bazel_tools//tools/genrule:genrule-setup.sh")
-        .unwrap_or_else(|_| {
-            Label::parse_canonical("@@bazel_tools//tools/genrule:genrule-setup.sh").unwrap()
-        });
+    // `$genrule_setup` (an implicit attribute; `GenRuleBase` reads it from the rule's attributes).
+    let setup_label = match n.value("$genrule_setup")? {
+        Some(AttrValue::Label(Some(l))) => l,
+        _ => Label::parse_canonical("@bazel_tools//tools/genrule:genrule-setup.sh").unwrap_or_else(
+            |_| Label::parse_canonical("@@bazel_tools//tools/genrule:genrule-setup.sh").unwrap(),
+        ),
+    };
     let setup_art = Artifact::source_with_layout(
-        zel_vfs::PathFragment::create("tools/genrule/genrule-setup.sh"),
+        setup_label
+            .package_identifier()
+            .package_fragment()
+            .get_relative_str(setup_label.name()),
         setup_label.clone(),
         sibling_layout,
     );
@@ -1528,9 +1577,13 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             shell_command: spawn_shell_cmd,
         },
     );
-    if !message.is_empty() {
-        action.progress_message = Some(format!("{message} {label}"));
-    }
+    // `GenRuleBase`: the default progress message is "Executing genrule".
+    let message = if message.is_empty() {
+        "Executing genrule".to_string()
+    } else {
+        message
+    };
+    action.progress_message = Some(format!("{message} {label}"));
     action.execution_requirements = exec_info;
     if needs_bash_setup {
         if let Ok(setup_ct) = n.resolver.configured_target(&setup_label, n.cfg) {
@@ -1624,6 +1677,11 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     "coverage_environment",
                     zel_analysis::starlark_rule::mk_dict(vec![]),
                 ),
+                (
+                    "baseline_coverage_files",
+                    files_depset(&info.baseline_coverage_files),
+                ),
+                ("reported_to_actual_sources", files_depset(&[])),
             ],
         ),
     );

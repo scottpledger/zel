@@ -27,7 +27,7 @@ const WARNING_MESSAGE: &str = "This information is intended for consumption by d
 pub(crate) const SKY_FUNCTIONS: &[SkyFunctionName] = &[
     SkyFunctionName::FILE_STATE,
     SkyFunctionName::FILE,
-    SkyFunctionName::DIRECTORY_LISTING,
+    SkyFunctionName::DIRECTORY_LISTING_STATE,
     SkyFunctionName::PACKAGE_LOOKUP,
     SkyFunctionName::BZL_LOAD,
     SkyFunctionName::PACKAGE,

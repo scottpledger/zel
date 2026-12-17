@@ -89,6 +89,7 @@ pub(crate) fn analyze_legacy(
                     unused_inputs_list: None,
                     java_compile: None,
                     deferred_command_line: None,
+                    resource_set: Default::default(),
                 });
             }
         }
@@ -169,6 +170,7 @@ pub(crate) fn analyze_legacy(
                     unused_inputs_list: None,
                     java_compile: None,
                     deferred_command_line: None,
+                    resource_set: Default::default(),
                 });
             } else {
                 actions.push(ActionAnalysisMetadata::FileWriteAction {

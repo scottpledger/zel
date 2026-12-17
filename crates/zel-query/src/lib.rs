@@ -269,11 +269,13 @@ pub fn run_genquery(
     for o in opts {
         let o = o.as_str();
         match o {
-            "--keep_going" | "--nokeep_going" => {
-                return Err("option --keep_going is not allowed".to_string())
-            }
+            // `GenQuery.java`: only `--keep_going=true` is rejected; `--nokeep_going` is the default.
+            "--keep_going" => return Err("option --keep_going is not allowed".to_string()),
+            "--nokeep_going" => {}
             _ if o.starts_with("--keep_going=") => {
-                return Err("option --keep_going is not allowed".to_string())
+                if parse_bool_opt(o, &o["--keep_going=".len()..])? {
+                    return Err("option --keep_going is not allowed".to_string());
+                }
             }
             "--implicit_deps" => qopts.implicit_deps = true,
             "--noimplicit_deps" => qopts.implicit_deps = false,
@@ -386,6 +388,8 @@ pub fn run_genquery(
                 }
                 fmt.graph_conditional_edges_limit = v;
             }
+            // An empty `--universe_scope=` leaves the option at its default (an empty list).
+            "--universe_scope=" => {}
             _ if o.starts_with("--universe_scope") => {
                 return Err("option --universe_scope is not allowed".to_string())
             }
@@ -452,6 +456,14 @@ pub fn run_genquery(
     env.toplevel = expr.to_truncated_string();
     let mut patterns = Vec::new();
     expr.collect_target_patterns(&mut patterns);
+    // `GenQuery` evaluates label patterns only: no recursive (`//pkg/...`) or filename patterns.
+    for p in &patterns {
+        if !(p.starts_with("//") || p.starts_with('@')) {
+            return Err(format!(
+                "query failed: filename or relative pattern '{p}' is not allowed in a genquery expression; use a label"
+            ));
+        }
+    }
     let patterns_for_preload = patterns.clone();
     let eval_result = {
         let mut engine = Engine::new(&mut env, false, patterns);

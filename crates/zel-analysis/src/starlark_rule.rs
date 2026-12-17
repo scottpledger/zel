@@ -291,6 +291,17 @@ pub fn mk_dict(items: Vec<(Value, Value)>) -> Value {
     val
 }
 
+/// A builtin object of its own Starlark type (see `StructValue::new_builtin`).
+pub fn mk_builtin(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
+    Value::Struct(Arc::new(StructValue::new_builtin(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        type_name,
+    )))
+}
+
 pub fn mk_struct(fields: Vec<(&str, Value)>) -> Value {
     Value::Struct(Arc::new(StructValue::new(
         fields
@@ -415,6 +426,9 @@ struct CtxState {
     rule_errors: Mutex<Vec<String>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
+    /// Unique identity of this context, carried by `Host("ctx", id)` values so a context
+    /// returned from another rule is not resolved against the current rule's state.
+    ctx_id: String,
     /// `ctx.rule` for aspects (`attr`, `file`, `files`, `executable`, `kind`).
     rule_struct: Option<Value>,
     /// `ctx.aspect_ids` for aspects.
@@ -1805,4 +1819,11 @@ mod transition_attr_wrapping_tests {
         assert!(matches!(bundle.attr_fields["target_unset"], Value::None));
         assert!(!bundle.split_fields.contains_key("target_unset"));
     }
+}
+
+/// Next unique `ctx` identity (never `"0"`, which marks an identity-less legacy context).
+pub(crate) fn next_ctx_id() -> String {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        .to_string()
 }

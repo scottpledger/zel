@@ -17,6 +17,9 @@ use crate::types::value::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 
+/// `opaque_class` prefix marking a builtin (non-`struct`) object type.
+const BUILTIN_PREFIX: &str = "builtin:";
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct StructValue {
     pub fields: BTreeMap<String, Value>,
@@ -68,6 +71,31 @@ impl StructValue {
         }
     }
 
+    /// A builtin Starlark object that Bazel exposes as its own type (not a `struct`): it reports
+    /// `type_name`, is unhashable, does not support `+`, and hides `_`-prefixed internal fields.
+    pub fn new_builtin(fields: BTreeMap<String, Value>, type_name: &str) -> Self {
+        Self {
+            fields,
+            is_attr: false,
+            is_native: false,
+            opaque_class: Some(format!("{BUILTIN_PREFIX}{type_name}")),
+        }
+    }
+
+    /// Fields Starlark can see: all of them, except the internal `_`-prefixed ones of a builtin
+    /// object (see [`StructValue::new_builtin`]).
+    pub fn visible_fields(&self) -> impl Iterator<Item = (&String, &Value)> {
+        let hide = self.builtin_type().is_some();
+        self.fields
+            .iter()
+            .filter(move |(k, _)| !(hide && k.starts_with('_')))
+    }
+
+    /// The builtin type name set by [`StructValue::new_builtin`].
+    pub fn builtin_type(&self) -> Option<&str> {
+        self.opaque_class.as_deref()?.strip_prefix(BUILTIN_PREFIX)
+    }
+
     /// `repr`/`str` of this struct (`struct(a = "x")`, with strings quoted like Bazel does).
     pub fn repr(&self) -> String {
         let mut out = String::new();
@@ -77,6 +105,12 @@ impl StructValue {
     }
 
     pub fn repr_into(&self, out: &mut String, stack: &mut Vec<usize>) {
+        if let Some(t) = self.builtin_type() {
+            out.push('<');
+            out.push_str(t);
+            out.push('>');
+            return;
+        }
         if let Some(c) = &self.opaque_class {
             out.push_str("<unknown object ");
             out.push_str(c);
@@ -96,6 +130,14 @@ impl StructValue {
     }
 
     pub fn get(&self, attr: &str) -> Result<Value, StarlarkError> {
+        if let Some(t) = self.builtin_type() {
+            return match self.fields.get(attr) {
+                Some(v) if !attr.starts_with('_') => Ok(v.clone()),
+                _ => Err(StarlarkError(format!(
+                    "'{t}' value has no field or method '{attr}'"
+                ))),
+            };
+        }
         if let Some(val) = self.fields.get(attr) {
             Ok(val.clone())
         } else if self.is_attr {
@@ -120,6 +162,13 @@ impl StructValue {
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, StarlarkError> {
+        if self.builtin_type().is_some() || other.builtin_type().is_some() {
+            return Err(StarlarkError(format!(
+                "unsupported binary operation: {} + {}",
+                self.builtin_type().unwrap_or("struct"),
+                other.builtin_type().unwrap_or("struct")
+            )));
+        }
         if self.is_attr || other.is_attr {
             return Err(StarlarkError(
                 "unsupported binary operation: + on repository attributes".to_string(),

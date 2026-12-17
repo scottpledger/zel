@@ -630,14 +630,55 @@ pub fn convert_raws(
 
 /// `AutoCpuConverter` for the host (`HOST_CPU` on this machine).
 pub fn auto_host_cpu() -> &'static str {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => "darwin_arm64",
-        ("macos", _) => "darwin_x86_64",
-        ("linux", "aarch64") => "aarch64",
-        ("linux", "x86_64") => "k8",
-        ("windows", _) => "x64_windows",
-        (_, arch) => arch,
+    auto_cpu_for(std::env::consts::OS, std::env::consts::ARCH)
+}
+
+/// `AutoCpuConverter.convert` for an OS / architecture pair (Rust `std::env::consts` spellings).
+pub fn auto_cpu_for(os: &str, arch: &str) -> &'static str {
+    match os {
+        "macos" | "darwin" => match arch {
+            "aarch64" | "arm64" => "darwin_arm64",
+            _ => "darwin_x86_64",
+        },
+        "freebsd" => "freebsd",
+        "openbsd" => "openbsd",
+        "windows" => match arch {
+            "aarch64" | "arm64" => "arm64_windows",
+            _ => "x64_windows",
+        },
+        "linux" => match arch {
+            "x86" | "i386" | "i486" | "i586" | "i686" => "piii",
+            "x86_64" | "amd64" => "k8",
+            "powerpc" | "powerpc64" | "powerpc64le" | "ppc" | "ppc64" | "ppc64le" => "ppc",
+            "arm" | "armv7" | "armv7l" => "arm",
+            "aarch64" | "arm64" => "aarch64",
+            "s390x" => "s390x",
+            "mips64" => "mips64",
+            "riscv64" => "riscv64",
+            _ => "unknown",
+        },
+        _ => "unknown",
     }
+}
+
+/// Checks `--cpu` against `--allowed_cpu_values` (`BuildConfigurationValue.reportInvalidOptions`).
+/// Values are compared as given (no trimming); an empty list allows everything. The list is the
+/// sorted, de-duplicated set `CommaSeparatedOptionSetConverter` produces.
+pub fn check_allowed_cpu(cpu: &str, allowed: &[String]) -> Result<(), String> {
+    let mut allowed: Vec<&str> = allowed
+        .iter()
+        .filter(|v| !v.is_empty())
+        .flat_map(|v| v.split(','))
+        .collect();
+    allowed.sort_unstable();
+    allowed.dedup();
+    if allowed.is_empty() || allowed.contains(&cpu) {
+        return Ok(());
+    }
+    Err(format!(
+        "Invalid --cpu value \"{cpu}\": allowed values are {}.",
+        allowed.join(", ")
+    ))
 }
 
 /// The option's value when it is not set on the command line.
@@ -1345,6 +1386,36 @@ mod tests {
         assert_eq!(
             ru.display(),
             "LabelRunUnder[value=//pkg:bin \"a b\", options=[a b], label=@@//pkg:bin]"
+        );
+    }
+
+    #[test]
+    fn auto_cpu_mapping_matches_auto_cpu_converter() {
+        assert_eq!(auto_cpu_for("windows", "aarch64"), "arm64_windows");
+        assert_eq!(auto_cpu_for("windows", "x86_64"), "x64_windows");
+        assert_eq!(auto_cpu_for("linux", "x86"), "piii");
+        assert_eq!(auto_cpu_for("linux", "powerpc64"), "ppc");
+        assert_eq!(auto_cpu_for("linux", "arm"), "arm");
+        assert_eq!(auto_cpu_for("linux", "s390x"), "s390x");
+        assert_eq!(auto_cpu_for("linux", "mips64"), "mips64");
+        assert_eq!(auto_cpu_for("linux", "riscv64"), "riscv64");
+        assert_eq!(auto_cpu_for("freebsd", "x86_64"), "freebsd");
+        assert_eq!(auto_cpu_for("openbsd", "aarch64"), "openbsd");
+        assert_eq!(auto_cpu_for("linux", "loongarch64"), "unknown");
+        assert_eq!(auto_cpu_for("haiku", "x86_64"), "unknown");
+    }
+
+    #[test]
+    fn allowed_cpu_values_are_enforced() {
+        assert!(check_allowed_cpu("k8", &[]).is_ok());
+        assert!(check_allowed_cpu("k8", &["k8".into(), "aarch64".into()]).is_ok());
+        assert!(check_allowed_cpu("k8", &["x,k8".into()]).is_ok());
+        // No trimming: a padded entry does not match, and a blank entry is a real restriction.
+        assert!(check_allowed_cpu("aarch64", &[" aarch64".into()]).is_err());
+        assert!(check_allowed_cpu("k8", &[" ".into()]).is_err());
+        assert_eq!(
+            check_allowed_cpu("arm", &["k8,aarch64".into()]).unwrap_err(),
+            "Invalid --cpu value \"arm\": allowed values are aarch64, k8."
         );
     }
 }

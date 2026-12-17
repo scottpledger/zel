@@ -299,6 +299,10 @@ impl BlazeRuntime {
         };
         cfg.semantics.experimental_builtins_injection_override =
             opt_list(parsed, "experimental_builtins_injection_override");
+        cfg.semantics.incompatible_enforce_starlark_utf8 = parsed
+            .get_str("incompatible_enforce_starlark_utf8")
+            .and_then(zel_starlark::Utf8EnforcementMode::parse)
+            .unwrap_or_default();
         if parsed.get_str("default_visibility") == Some("public") {
             cfg.default_visibility = Some(vec![zel_cmdline::Label::parse_canonical(
                 "//visibility:public",
@@ -365,6 +369,10 @@ impl BlazeRuntime {
             format!(
                 "builtins_override={:?}",
                 cfg.semantics.experimental_builtins_injection_override
+            ),
+            format!(
+                "enforce_utf8={:?}",
+                cfg.semantics.incompatible_enforce_starlark_utf8
             ),
             format!("default_visibility={:?}", cfg.default_visibility),
             format!("allow_empty_glob={}", cfg.allow_empty_glob),

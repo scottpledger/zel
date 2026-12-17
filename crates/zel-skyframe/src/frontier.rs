@@ -159,7 +159,7 @@ impl VersionedChangesValidator {
                     .filter(|dep| {
                         matches!(
                             dep.function_name().0,
-                            "FILE_STATE" | "FILE" | "DIRECTORY_LISTING"
+                            "FILE_STATE" | "FILE" | "DIRECTORY_LISTING_STATE"
                         )
                     })
                     .cloned(),
@@ -167,7 +167,7 @@ impl VersionedChangesValidator {
             for dep in &entry.direct_deps {
                 if matches!(
                     dep.function_name().0,
-                    "FILE_STATE" | "FILE" | "DIRECTORY_LISTING"
+                    "FILE_STATE" | "FILE" | "DIRECTORY_LISTING_STATE"
                 ) {
                     continue;
                 }

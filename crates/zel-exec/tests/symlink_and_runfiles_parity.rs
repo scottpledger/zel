@@ -98,6 +98,7 @@ fn tool_runfiles_tree_materialized_and_invalidated_on_mapping_change() {
         unused_inputs_list: None,
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
     };
 
     let mut entries = BTreeMap::new();
@@ -207,6 +208,7 @@ fn executable_symlink_validation_tree_dangling_check_self_cycle_and_minimal_runf
         unused_inputs_list: None,
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
     };
     let r_tree = execute_action_with(
         &dangling_tree,
@@ -241,6 +243,7 @@ fn executable_symlink_validation_tree_dangling_check_self_cycle_and_minimal_runf
         unused_inputs_list: None,
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
     };
     let acts = [&self_cycle];
     let sched = zel_exec::execute_actions(
@@ -368,6 +371,7 @@ fn tool_runfiles_unresolved_relative_symlink_executes_in_sandbox() {
         unused_inputs_list: None,
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
     };
 
     let mut entries = BTreeMap::new();

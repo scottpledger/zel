@@ -83,9 +83,127 @@ impl ResourceSet {
         }
     }
 
+    /// Converts the analysis-time request of a spawn (`ctx.actions.run(resource_set=...)`).
+    pub fn from_analysis(rs: &zel_analysis::action::ResourceSet) -> Self {
+        Self {
+            memory_mb: rs.memory_mb,
+            cpu: rs.cpu,
+            local_test_count: rs.local_test_count,
+            extra: BTreeMap::new(),
+        }
+    }
+
+    /// Applies one `cpu:<n>` / `resources:<name>:<amount>` execution requirement (a test tag, an
+    /// `execution_requirements` key or an `exec_properties` key of the same form). Anything that does
+    /// not start with one of the two prefixes is ignored; malformed or negative values are errors
+    /// (`ExecutionRequirements.CPU` / `ExecutionRequirements.RESOURCES` parsing).
+    pub fn apply_requirement(&mut self, tag: &str) -> Result<(), String> {
+        if let Some(n) = tag.strip_prefix("cpu:") {
+            // `cpu:<n>` is a whole number of CPUs, at least 1.
+            match n.parse::<u32>() {
+                Ok(v) if v >= 1 => self.cpu = v as f64,
+                _ => {
+                    return Err(format!(
+                        "Invalid CPU requirement '{tag}': the number of CPUs must be a positive integer"
+                    ))
+                }
+            }
+        } else if let Some(r) = tag.strip_prefix("resources:") {
+            let bad = || {
+                format!(
+                    "Invalid resource requirement '{tag}': expected resources:<name>:<non-negative number>"
+                )
+            };
+            let (name, amount) = r.split_once(':').ok_or_else(bad)?;
+            let v = amount.parse::<f64>().map_err(|_| bad())?;
+            if name.is_empty() || !v.is_finite() || v < 0.0 {
+                return Err(bad());
+            }
+            match name {
+                "cpu" => self.cpu = v,
+                "memory" => self.memory_mb = v,
+                other => {
+                    self.extra.insert(other.to_string(), v);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `ExecutionRequirements.parseResources`: the `cpu:<n>` / `resources:<name>:<amount>` entries
+    /// of a map. An entry with a value is normalized to tag form (`resources:cpu` = `4` is
+    /// `resources:cpu:4`; `cpu` = `4` is `cpu:4`). Invalid values and duplicate resources are errors.
+    pub fn parse_resources(
+        map: &BTreeMap<String, String>,
+    ) -> Result<BTreeMap<String, f64>, String> {
+        let mut out: BTreeMap<String, f64> = BTreeMap::new();
+        for (k, v) in map {
+            let tag = if v.is_empty() {
+                k.clone()
+            } else {
+                format!("{k}:{v}")
+            };
+            if !(tag.starts_with("cpu:") || tag.starts_with("resources:")) {
+                continue;
+            }
+            ResourceSet::default().apply_requirement(&tag)?; // validates the entry
+            let (name, amount) = if let Some(n) = tag.strip_prefix("cpu:") {
+                ("cpu".to_string(), n.parse::<f64>().unwrap_or(0.0))
+            } else {
+                let r = tag.strip_prefix("resources:").unwrap_or_default();
+                let (n, a) = r.split_once(':').unwrap_or((r, "0"));
+                (n.to_string(), a.parse::<f64>().unwrap_or(0.0))
+            };
+            if out.insert(name.clone(), amount).is_some() {
+                return Err(format!(
+                    "'{tag}' has more than one entry for resource '{name}', but duplicates aren't allowed"
+                ));
+            }
+        }
+        Ok(out)
+    }
+
+    /// `ResourceSet.withResourceOverrides(parseResources(executionInfo), parseResources(execProperties))`:
+    /// execution requirements first, then `exec_properties` (the later one wins).
+    pub fn apply_execution_info(&mut self, info: &BTreeMap<String, String>) -> Result<(), String> {
+        let mut requirements = BTreeMap::new();
+        let mut properties = BTreeMap::new();
+        for (k, v) in info {
+            match k.strip_prefix("exec-property:") {
+                Some(prop) => properties.insert(prop.to_string(), v.clone()),
+                None => requirements.insert(k.clone(), v.clone()),
+            };
+        }
+        for overrides in [
+            Self::parse_resources(&requirements)?,
+            Self::parse_resources(&properties)?,
+        ] {
+            for (name, amount) in overrides {
+                match name.as_str() {
+                    "cpu" => self.cpu = amount,
+                    "memory" => self.memory_mb = amount,
+                    _ => {
+                        self.extra.insert(name, amount);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Resources of a spawn: the action's `resource_set` with its execution info overrides.
+    pub fn for_spawn(
+        base: &zel_analysis::action::ResourceSet,
+        info: &BTreeMap<String, String>,
+    ) -> Result<Self, String> {
+        let mut rs = Self::from_analysis(base);
+        rs.apply_execution_info(info)?;
+        Ok(rs)
+    }
+
     /// `TestTargetProperties`: resources by test size, adjusted by `cpu:N` and
-    /// `resources:<name>:<amount>` tags.
-    pub fn for_test(size: &str, tags: &[String]) -> Self {
+    /// `resources:<name>:<amount>` tags. Invalid tags are rejected.
+    pub fn try_for_test(size: &str, tags: &[String]) -> Result<Self, String> {
         let (ram, cpu) = match size {
             "small" => (20.0, 1.0),
             "medium" => (100.0, 1.0),
@@ -100,26 +218,35 @@ impl ResourceSet {
             extra: BTreeMap::new(),
         };
         for t in tags {
-            if let Some(n) = t.strip_prefix("cpu:") {
-                if let Ok(v) = n.parse::<f64>() {
-                    rs.cpu = v;
-                }
-            } else if let Some(r) = t.strip_prefix("resources:") {
-                if let Some((name, amount)) = r.split_once(':') {
-                    if let Ok(v) = amount.parse::<f64>() {
-                        match name {
-                            "cpu" => rs.cpu = v,
-                            "memory" => rs.memory_mb = v,
-                            other => {
-                                rs.extra.insert(other.to_string(), v);
-                            }
-                        }
-                    }
-                }
-            }
+            rs.apply_requirement(t)?;
         }
-        rs
+        Ok(rs)
     }
+
+    /// Like [`Self::try_for_test`] but falls back to the size defaults when a tag is invalid.
+    pub fn for_test(size: &str, tags: &[String]) -> Self {
+        Self::try_for_test(size, tags)
+            .unwrap_or_else(|_| Self::try_for_test(size, &[]).expect("size defaults are valid"))
+    }
+}
+
+/// `ResourceManager.ResourcePriority`: local requests queue FIFO, dynamic-execution requests LIFO
+/// (newer actions are more likely to win the race); queues are served in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ResourcePriority {
+    Local,
+    DynamicWorker,
+    DynamicStandalone,
+}
+
+/// `ResourceManager.MIN_NECESSARY_RATIO` for CPU: a request is admitted when this fraction of it
+/// fits next to the CPU already in use (the full amount is still charged once running).
+pub const MIN_NECESSARY_CPU_RATIO: f64 = 0.6;
+
+struct Waiter {
+    id: u64,
+    priority: ResourcePriority,
+    rs: ResourceSet,
 }
 
 struct Used {
@@ -128,6 +255,8 @@ struct Used {
     tests: i32,
     extra: BTreeMap<String, f64>,
     active: usize,
+    waiters: Vec<Waiter>,
+    next_waiter: u64,
 }
 
 /// `ResourceManager`.
@@ -190,16 +319,17 @@ impl ResourceManager {
                 tests: 0,
                 extra: BTreeMap::new(),
                 active: 0,
+                waiters: Vec::new(),
+                next_waiter: 0,
             }),
             cv: Condvar::new(),
         }
     }
 
-    fn available(&self, u: &Used, rs: &ResourceSet) -> bool {
-        // If nothing is running, one action is always allowed (so over-sized actions still run).
-        if u.active == 0 && self.allow_one_when_unavailable {
-            return true;
-        }
+    /// `ResourceManager.areResourcesAvailable`: each resource is checked on its own; one that is
+    /// not in use at all is always available when `allow_one_when_unavailable` is set (so an
+    /// over-sized request still runs when that resource is idle).
+    fn fits(&self, u: &Used, rs: &ResourceSet) -> bool {
         if (self.cpu_load_scheduling || self.memory_load_scheduling) && u.active > 0 {
             if self.cpu_load_scheduling && u.cpu >= self.available_cpu {
                 return false;
@@ -208,25 +338,119 @@ impl ResourceManager {
                 return false;
             }
         }
+        let allow_one = self.allow_one_when_unavailable;
+        let ok = |requested: f64, used: f64, available: f64| {
+            // Usage is a running float sum: treat rounding residue as idle.
+            requested == 0.0 || (allow_one && used.abs() < 1e-9) || used + requested <= available
+        };
         let test_ok = rs.local_test_count == 0
             || self.local_test_jobs == 0
-            || u.tests + rs.local_test_count <= self.local_test_jobs as i32;
+            || ok(
+                rs.local_test_count as f64,
+                u.tests as f64,
+                self.local_test_jobs as f64,
+            );
         let extra_ok = rs.extra.iter().all(|(k, v)| {
-            let cap = self.available_extra.get(k).copied().unwrap_or(0.0);
-            u.extra.get(k).copied().unwrap_or(0.0) + v <= cap
+            ok(
+                *v,
+                u.extra.get(k).copied().unwrap_or(0.0),
+                self.available_extra.get(k).copied().unwrap_or(0.0),
+            )
         });
         test_ok
             && extra_ok
-            && u.cpu + rs.cpu <= self.available_cpu
-            && u.mem + rs.memory_mb <= self.available_mem_mb
+            && ok(rs.cpu * MIN_NECESSARY_CPU_RATIO, u.cpu, self.available_cpu)
+            && ok(rs.memory_mb, u.mem, self.available_mem_mb)
     }
 
-    /// Blocks until the resources can be granted.
-    pub fn acquire(&self, rs: &ResourceSet) -> ResourceHandle<'_> {
+    /// Requests that can never run: untracked resources (`UNTRACKED_RESOURCE`) and, when
+    /// `--noallow_one_action_on_resource_unavailable`, requests above total capacity
+    /// (`NOT_ENOUGH_LOCAL_RESOURCE`).
+    fn check_request(&self, rs: &ResourceSet) -> Result<(), String> {
+        for k in rs.extra.keys() {
+            if !self.available_extra.contains_key(k) {
+                let mut tracked = vec!["cpu".to_string(), "memory".to_string()];
+                tracked.extend(self.available_extra.keys().cloned());
+                return Err(format!(
+                    "UNTRACKED_RESOURCE: resource '{k}' is not tracked; tracked resources: {}",
+                    tracked.join(", ")
+                ));
+            }
+        }
+        if !self.allow_one_when_unavailable {
+            let over = |what: &str, req: f64, cap: f64| {
+                (req > cap).then(|| {
+                    format!(
+                        "NOT_ENOUGH_LOCAL_RESOURCE: requested {req} of '{what}' but only {cap} is available"
+                    )
+                })
+            };
+            let tests = (self.local_test_jobs != 0
+                && rs.local_test_count as i64 > self.local_test_jobs as i64)
+                .then(|| {
+                    format!(
+                        "NOT_ENOUGH_LOCAL_RESOURCE: requested {} local test slots but only {} are available",
+                        rs.local_test_count, self.local_test_jobs
+                    )
+                });
+            if let Some(e) = tests
+                .or_else(|| over("cpu", rs.cpu, self.available_cpu))
+                .or_else(|| over("memory", rs.memory_mb, self.available_mem_mb))
+                .or_else(|| {
+                    rs.extra
+                        .iter()
+                        .find_map(|(k, v)| over(k, *v, self.available_extra[k]))
+                })
+            {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
+
+    /// The waiter served next: local requests in arrival order (FIFO), then dynamic ones newest
+    /// first (LIFO); the first one that currently fits.
+    fn next_waiter(&self, u: &Used) -> Option<u64> {
+        let mut order: Vec<&Waiter> = u.waiters.iter().collect();
+        order.sort_by_key(|w| {
+            let seq = if w.priority == ResourcePriority::Local {
+                w.id as i128
+            } else {
+                -(w.id as i128)
+            };
+            (w.priority, seq)
+        });
+        order
+            .into_iter()
+            .find(|w| self.fits(u, &w.rs))
+            .map(|w| w.id)
+    }
+
+    /// Blocks until the resources can be granted (local, first-in-first-out).
+    pub fn acquire(&self, rs: &ResourceSet) -> Result<ResourceHandle<'_>, String> {
+        self.acquire_with(rs, ResourcePriority::Local)
+    }
+
+    /// `ResourceManager.acquireResources`: rejects untracked / impossible requests, then queues by
+    /// `priority` until the resources fit.
+    pub fn acquire_with(
+        &self,
+        rs: &ResourceSet,
+        priority: ResourcePriority,
+    ) -> Result<ResourceHandle<'_>, String> {
+        self.check_request(rs)?;
         let mut u = self.used.lock().unwrap();
-        while !self.available(&u, rs) {
+        let id = u.next_waiter;
+        u.next_waiter += 1;
+        u.waiters.push(Waiter {
+            id,
+            priority,
+            rs: rs.clone(),
+        });
+        while self.next_waiter(&u) != Some(id) {
             u = self.cv.wait(u).unwrap();
         }
+        u.waiters.retain(|w| w.id != id);
         u.cpu += rs.cpu;
         u.mem += rs.memory_mb;
         u.tests += rs.local_test_count;
@@ -236,10 +460,12 @@ impl ResourceManager {
         u.active += 1;
         GLOBAL_CPU_MILLI.fetch_add((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_add((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
-        ResourceHandle {
+        // The queue head changed: let the next waiter re-evaluate.
+        self.cv.notify_all();
+        Ok(ResourceHandle {
             mgr: self,
             rs: rs.clone(),
-        }
+        })
     }
 
     fn release(&self, rs: &ResourceSet) {
@@ -253,6 +479,13 @@ impl ResourceManager {
             }
         }
         u.active -= 1;
+        if u.active == 0 {
+            // No live handles: drop accumulated floating-point residue.
+            u.cpu = 0.0;
+            u.mem = 0.0;
+            u.tests = 0;
+            u.extra.clear();
+        }
         GLOBAL_CPU_MILLI.fetch_sub((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_sub((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
         self.cv.notify_all();
@@ -269,11 +502,13 @@ mod tests {
     #[test]
     fn estimated_usage_tracks_live_handles() {
         let m = ResourceManager::new(8.0, 4096.0, BTreeMap::new(), 0);
-        let h = m.acquire(&ResourceSet {
-            cpu: 2.0,
-            memory_mb: 100.0,
-            ..Default::default()
-        });
+        let h = m
+            .acquire(&ResourceSet {
+                cpu: 2.0,
+                memory_mb: 100.0,
+                ..Default::default()
+            })
+            .unwrap();
         let (c1, m1) = estimated_usage();
         // Parallel tests may add their own reservations, so only a lower bound is stable.
         assert!(c1 >= 2.0 - 1e-6 && m1 >= 100.0 - 1e-6);
@@ -345,11 +580,13 @@ mod tests {
             for _ in 0..8 {
                 let (m, peak, cur) = (m.clone(), peak.clone(), cur.clone());
                 s.spawn(move || {
-                    let _h = m.acquire(&ResourceSet {
-                        cpu: 1.0,
-                        memory_mb: 10.0,
-                        ..Default::default()
-                    });
+                    let _h = m
+                        .acquire(&ResourceSet {
+                            cpu: 1.0,
+                            memory_mb: 10.0,
+                            ..Default::default()
+                        })
+                        .unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(30));
@@ -359,11 +596,13 @@ mod tests {
         });
         assert_eq!(peak.load(Ordering::SeqCst), 2);
         // An over-sized action still runs when idle.
-        let _h = m.acquire(&ResourceSet {
-            cpu: 100.0,
-            memory_mb: 1e9,
-            ..Default::default()
-        });
+        let _h = m
+            .acquire(&ResourceSet {
+                cpu: 100.0,
+                memory_mb: 1e9,
+                ..Default::default()
+            })
+            .unwrap();
         assert_eq!(m.in_use().0, 100.0);
     }
 
@@ -381,7 +620,7 @@ mod tests {
                     let rs = ResourceSet::for_test("small", &["resources:gpu:1".to_string()]);
                     let mut rs2 = rs.clone();
                     rs2.extra.clear(); // slots only
-                    let _h = m.acquire(&rs2);
+                    let _h = m.acquire(&rs2).unwrap();
                     let n = cur.fetch_add(1, Ordering::SeqCst) + 1;
                     peak.fetch_max(n, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -400,10 +639,12 @@ mod tests {
             for _ in 0..4 {
                 let (m, gcur, gpu_peak) = (m.clone(), gcur.clone(), gpu_peak.clone());
                 s.spawn(move || {
-                    let _h = m.acquire(&ResourceSet::for_test(
-                        "small",
-                        &["resources:gpu:1".to_string()],
-                    ));
+                    let _h = m
+                        .acquire(&ResourceSet::for_test(
+                            "small",
+                            &["resources:gpu:1".to_string()],
+                        ))
+                        .unwrap();
                     let n = gcur.fetch_add(1, Ordering::SeqCst) + 1;
                     gpu_peak.fetch_max(n, Ordering::SeqCst);
                     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -419,5 +660,147 @@ mod tests {
         let r = ResourceSet::for_test("large", &["cpu:4".into(), "resources:memory:1000".into()]);
         assert_eq!((r.cpu, r.memory_mb, r.local_test_count), (4.0, 1000.0, 1));
         assert_eq!(ResourceSet::for_test("small", &[]).memory_mb, 20.0);
+    }
+
+    #[test]
+    fn requirement_tags_are_validated() {
+        for bad in [
+            "cpu:-1",
+            "cpu:0",
+            "cpu:1.5",
+            "cpu:x",
+            "cpu:",
+            "resources:gpu",
+            "resources:gpu:-1",
+            "resources:gpu:nan",
+            "resources:gpu:abc",
+            "resources::1",
+        ] {
+            let mut rs = ResourceSet::default_action();
+            assert!(rs.apply_requirement(bad).is_err(), "{bad} must be rejected");
+            assert_eq!(
+                rs,
+                ResourceSet::default_action(),
+                "{bad} must not change anything"
+            );
+        }
+        assert!(ResourceSet::try_for_test("small", &["cpu:-2".into()]).is_err());
+        let mut rs = ResourceSet::default_action();
+        rs.apply_requirement("cpu:4").unwrap();
+        rs.apply_requirement("resources:memory:1000").unwrap();
+        rs.apply_requirement("resources:gpu:0.5").unwrap();
+        rs.apply_requirement("local").unwrap(); // unrelated tags are ignored
+        assert_eq!((rs.cpu, rs.memory_mb, rs.extra["gpu"]), (4.0, 1000.0, 0.5));
+    }
+
+    #[test]
+    fn spawn_resources_apply_execution_info_overrides() {
+        let base = zel_analysis::action::ResourceSet {
+            memory_mb: 500.0,
+            cpu: 2.0,
+            local_test_count: 0,
+        };
+        let none = ResourceSet::for_spawn(&base, &BTreeMap::new()).unwrap();
+        assert_eq!((none.cpu, none.memory_mb), (2.0, 500.0));
+        let mut info = BTreeMap::new();
+        // exec_properties: key is the resource prefix, value the amount.
+        info.insert("exec-property:resources:cpu".to_string(), "3".to_string());
+        info.insert("exec-property:resources:gpu".to_string(), "1".to_string());
+        info.insert("resources:memory:900".to_string(), String::new());
+        info.insert("no-sandbox".to_string(), String::new());
+        info.insert("exec-property:OSFamily".to_string(), "linux".to_string());
+        let rs = ResourceSet::for_spawn(&base, &info).unwrap();
+        assert_eq!((rs.cpu, rs.memory_mb, rs.extra["gpu"]), (3.0, 900.0, 1.0));
+        // exec_properties win over execution requirements (applied last).
+        info.insert("cpu:6".to_string(), String::new());
+        assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 3.0);
+        info.remove("exec-property:resources:cpu");
+        assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 6.0);
+        info.insert("exec-property:cpu".to_string(), "4".to_string());
+        assert_eq!(ResourceSet::for_spawn(&base, &info).unwrap().cpu, 4.0);
+        // Invalid values and duplicates are rejected.
+        let mut bad = BTreeMap::new();
+        bad.insert("cpu:-1".to_string(), String::new());
+        assert!(ResourceSet::for_spawn(&base, &bad).is_err());
+        let mut dup = BTreeMap::new();
+        dup.insert("cpu:2".to_string(), String::new());
+        dup.insert("resources:cpu:3".to_string(), String::new());
+        assert!(ResourceSet::for_spawn(&base, &dup).is_err());
+    }
+
+    #[test]
+    fn untracked_and_oversized_requests_are_rejected() {
+        let m = ResourceManager::new(2.0, 100.0, BTreeMap::new(), 0);
+        let mut rs = ResourceSet::default_action();
+        rs.extra.insert("gpu".into(), 1.0);
+        let e = m.acquire(&rs).err().unwrap();
+        assert!(e.starts_with("UNTRACKED_RESOURCE"), "{e}");
+
+        let mut m = ResourceManager::new(2.0, 100.0, BTreeMap::new(), 0);
+        let big = ResourceSet {
+            cpu: 4.0,
+            memory_mb: 10.0,
+            ..Default::default()
+        };
+        assert!(m.acquire(&big).is_ok(), "allowed by default");
+        m.allow_one_when_unavailable = false;
+        let e = m.acquire(&big).err().unwrap();
+        assert!(e.starts_with("NOT_ENOUGH_LOCAL_RESOURCE"), "{e}");
+        assert!(m.acquire(&ResourceSet::default_action()).is_err()); // 250 MB > 100 MB
+
+        let mut m = ResourceManager::new(8.0, 1e6, BTreeMap::new(), 1);
+        m.allow_one_when_unavailable = false;
+        let two_slots = ResourceSet {
+            local_test_count: 2,
+            ..ResourceSet::default_action()
+        };
+        assert!(m.acquire(&two_slots).is_err(), "must not wait forever");
+    }
+
+    #[test]
+    fn cpu_admission_uses_min_necessary_ratio() {
+        let m = ResourceManager::new(2.0, 1e6, BTreeMap::new(), 0);
+        let rs = |cpu| ResourceSet {
+            cpu,
+            memory_mb: 1.0,
+            ..Default::default()
+        };
+        let _a = m.acquire(&rs(1.5)).unwrap();
+        // 1.5 + 0.6 * 0.8 = 1.98 <= 2: admitted although 1.5 + 0.8 > 2.
+        let _b = m.acquire(&rs(0.8)).unwrap();
+        assert!(m.in_use().0 > 2.0);
+    }
+
+    #[test]
+    fn local_waiters_are_served_fifo_and_dynamic_lifo() {
+        use std::sync::Mutex;
+        for (priority, expected) in [
+            (ResourcePriority::Local, vec![0, 1, 2]),
+            (ResourcePriority::DynamicWorker, vec![2, 1, 0]),
+        ] {
+            let m = ResourceManager::new(1.0, 1e6, BTreeMap::new(), 0);
+            let order = Mutex::new(Vec::new());
+            let one = ResourceSet {
+                cpu: 1.0,
+                memory_mb: 1.0,
+                ..Default::default()
+            };
+            let holder = m.acquire(&one).unwrap();
+            std::thread::scope(|s| {
+                for i in 0..3 {
+                    let (m, order, one) = (&m, &order, &one);
+                    s.spawn(move || {
+                        let _h = m.acquire_with(one, priority).unwrap();
+                        order.lock().unwrap().push(i);
+                    });
+                    // Make queue arrival order deterministic.
+                    while m.used.lock().unwrap().waiters.len() < i + 1 {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                }
+                drop(holder);
+            });
+            assert_eq!(*order.lock().unwrap(), expected, "{priority:?}");
+        }
     }
 }

@@ -7,26 +7,23 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 - Partial: 10
 - Source review: Bazel 9.3.2 (`5951e93c05876016377063a150f8b56f38276461`) versus zel (`2084b3f5a9bd343f38ffbc7633d65f21bab0f654`)
 - Complete review: [bazel-code-differences.md](bazel-code-differences.md)
+- The failure counts above describe the initial source-review snapshot; issue #74 adds runtime support and tests for selected utilities below.
 
 ### `src/tools/bzlmod/blazel_utils.bzl`
 - Bazel lines: 29
-- Zel counterpart: `/workspace/zel-cursor/crates/zel-starlark/src/lib.rs`
+- Zel counterpart: `crates/zel-bazel-tools/resources/src/tools/bzlmod/blazel_utils.bzl`, `crates/zel-starlark/src/lib.rs`
 - Verdict: partial
 - Differences:
-  - [P1] `get_canonical_repo_name` and `get_repo_root` both resolve through `Label` in the defining `.bzl` repo mapping. For an apparent name that mapping does not contain, Bazel builds a non-visible repo and `.workspace_name` / `.workspace_root` fail (`'…' is not allowed on invalid Label`, including the “did you mean” suffix). Zel rewrites that name to a visible repo whose name is `[unknown repo '…' requested from @@…]` and returns that string (and `external/` plus that string) instead of failing.
-  - [P1] Zel skips that unknown-repo check for apparent names `bazel_tools` and `platforms`. If they are absent from the mapping, the helpers return those names and `external/bazel_tools` or `external/platforms`. Bazel still treats them as non-visible and the attribute access fails.
-  - [P1] `get_repo_root` follows `Label.workspace_root`: empty for the main repo, `external/<canonical>` otherwise, and `../<canonical>` when `--experimental_sibling_repository_layout` is set. Zel always returns `external/<name>` for a non-main repo and ignores that flag.
-  - [P2] Both attributes exist only when `--incompatible_enable_deprecated_label_apis` is true (Bazel default). Zel exposes `.workspace_name` and `.workspace_root` even when that flag is false, so the helpers still return values instead of failing.
+  - Zel embeds the upstream helpers. Its `Label` implementation rejects non-visible repositories, uses the sibling-layout flag for repository roots, and gates deprecated `workspace_name` and `workspace_root` attributes on `--incompatible_enable_deprecated_label_apis`.
+  - Existing Starlark parity tests cover non-visible labels, sibling roots, and disabled deprecated attributes. The helpers themselves have not been differentially tested against Bazel for all repository mappings.
 
 ### `src/tools/bzlmod/utils.bzl`
 - Bazel lines: 178
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-bazel-tools/resources/src/tools/bzlmod/utils.bzl`
+- Verdict: implemented
 - Differences:
-  - [P3] Zel has no helper that reads a lockfile and, for `registryFileHashes` URLs ending in `/source.json` whose repo name is in the required list, downloads that `source.json` (lockfile `sha256`, after deleting `./tempfile`) and emits `{integrity, url}` for `source.json`'s `url` plus each `patches` and `overlay` entry at `<source.json dir>/patches/<name>` and `<source.json dir>/overlay/<name>`. Repo names are `bazel_tools` and `platforms` unchanged and `name+` otherwise. The version path segment is ignored.
-  - [P3] Zel has no scan of every `moduleExtensions` value's `generatedRepoSpecs` that keeps rules whose `ruleClassName`, or else `repoRuleId`, ends with `http_archive`, `http_file`, or `http_jar`, names them `{module_repo}+{extension}+{local_name}` (`@@…//` prefix before `//`, otherwise an empty module repo, extension after `%`), and records `sha256` and `integrity` (explicit `None` when absent) plus `urls[0]` if that key exists, otherwise `url`, failing if neither URL key exists.
-  - [P3] Zel does not fail with `Could not find all required repos, missing: …` when a required repo is absent from those two scans, does not return the first-seen deduped `source.json` repo-name set, and does not return every `registryFileHashes` entry as `{sha256, url}` (empty when that map is missing). Direct indexing of `registryFileHashes` and `moduleExtensions` is also absent, so a lockfile missing those keys is not failed the same way.
-  - [P2] Zel does not re-export `get_canonical_repo_name` or `get_repo_root` (apparent repo to `Label.workspace_name` / `Label.workspace_root`, adding `@` when missing).
+  - Zel embeds the upstream helper in `@bazel_tools`; it scans registry source files and generated repository specs, collects patch/overlay artifacts, and re-exports `get_canonical_repo_name` and `get_repo_root` from `blazel_utils.bzl`.
+  - Regression coverage evaluates the embedded Starlark helper against lockfile data, including root and external extension names, per-platform specs, URLs, patch/overlay hashes, and missing required repos. The separate `blazel_utils.bzl` section above describes its `Label` dependencies.
 
 ### `src/tools/diskcache/Gc.java`
 - Bazel lines: 125
@@ -38,54 +35,44 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ConverterOptions.java`
 - Bazel lines: 123
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-converter.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No execution-log converter option surface: `--input` and `--output` (default null, `type:path`) and `--sort` (boolean, default false, “sort the output in a deterministic order”).
-  - [P2] No `binary`, `json`, or `compact` format token. Accepted names are the enum names lowercased with `Locale.US`, and the token is matched case-sensitively against those keys.
-  - [P2] No `type:path` parse: split on the first `:` only; reject anything other than two parts with `Expected input to be in the form of <type>:<path>, where <type> is one of binary,json,compact.`; reject an unknown type with `Invalid type '<token>' specified; valid types: binary,json,compact`; reject an empty path with `Empty path specified, expected input to be in the form of <type>:<path>.`; otherwise keep the path as an NIO `Path` without requiring the file to exist.
-  - [P2] No converter type description `type:path, where type is one of binary json compact`.
+  - Zel accepts `--input`, `--output`, and `--sort` with `type:path` values; error text is not identical to Bazel.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ExecLogConverter.java`
 - Bazel lines: 98
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-converter.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No tool reads an existing execution log and writes it in another format. Bazel requires `--input` and `--output` as `<type>:<path>` (`binary`, `json`, or `compact`); a missing flag prints to stderr and exits 1, and an unreadable input path does the same.
-  - [P2] Input `binary` is a length-delimited `SpawnExec` stream, `json` is a JSON `SpawnExec` stream, and `compact` is expanded by `SpawnLogReconstructor`. Output accepts only `binary` and `json`; `compact` throws `AssertionError` (`unsupported output format`).
-  - [P2] Without `--sort` (default false), messages are copied in input order. With `--sort`, `StableSort.stableSort` reorders them so a producer precedes its consumers and otherwise by primary output path.
+  - Zel reads binary, protobuf JSON, and compact logs; it writes binary or protobuf JSON. `--sort` orders producers before consumers and otherwise by Bazel's primary-output key.
+  - JSON parsing preserves protobuf defaults, 64-bit values, timestamps, and metrics. Compact reconstruction expands transitive inputs, tools, directories, and runfiles trees, including collisions, empty files, and both repository layouts.
+  - CLI and fixture tests cover format detection and conversion. Differential validation against newly generated real Bazel compact logs remains pending.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ExecLogParser.java`
 - Bazel lines: 291
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No tool sniffs an execution log (zstd magic `28 b5 2f fd` then compact reconstruction, `{` plus newline then JSON `SpawnExec`, otherwise length-delimited binary) and streams `SpawnExec` messages.
-  - [P2] No `--restrict_to_runner` filter that keeps only entries whose runner string equals the flag.
-  - [P2] No text dump of each `SpawnExec` followed by the dashed delimiter, to stdout or `--output_path`.
-  - [P2] No two-file mode: the first log is emitted in order and becomes the golden keyed by the first listed output; the second log is reordered by that golden position, with unmatched actions appended in input order. Duplicate first outputs keep the later golden index.
-  - [P2] No CLI checks for leftover arguments, a missing `--log_path`, more than two `--log_path` values, more `--output_path` values than logs, or anything other than exactly two `--output_path` values when two logs are given.
+  - Zel detects binary, JSON, or compact input, filters runners, emits protobuf text, and supports two-file ordering by first output.
+  - CLI tests cover all three input formats and JSON/binary conversion; error diagnostics differ from Bazel.
 
 ### `src/tools/execlog/src/main/java/com/google/devtools/build/execlog/ParserOptions.java`
 - Bazel lines: 63
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-execlog-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] No execution-log parser option set. `--log_path` is a repeatable list, default unset: one path is parsed as-is; a second path is accepted so its actions can be reordered to the first by matching the first output’s name, with unmatched actions appended.
-  - [P2] `--output_path` is a repeatable list, default unset (stdout). When two `--log_path` values are given, the option contract requires exactly two output paths.
-  - [P2] `--restrict_to_runner` is an optional string, default unset. When set, only executions whose runner equals that value are emitted.
+  - Zel accepts the repeatable `--log_path` and `--output_path` options and `--restrict_to_runner`; its parser is independent of Bazel's generic options library.
 
 ### `src/tools/execlog/test/main/java/com/google/devtools/build/execlog/ExecLogParserTest.java`
 - Bazel lines: 353
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/tests/execlog_cli.rs`
+- Verdict: partial
 - Differences:
-  - [P3] No reader sniffs an execution log: zstd magic `28 b5 2f fd` is a compact `ExecLogEntry` stream reconstructed to `SpawnExec` (invocation dropped, spawn args become `commandArgs`); a file starting with `{\n` is newline-delimited JSON `SpawnExec`; anything else is length-delimited binary `SpawnExec`.
-  - [P3] No runner filter. An exact `runner` match yields those spawns in order; a null filter yields every spawn; non-matches are skipped; end of stream is null.
-  - [P3] No golden reorder. Spawns are matched on the first listed output, emitted in the golden file’s position order, with unmatched input spawns appended in input order. Golden entries with no input counterpart are omitted, and the original spawn (including command args) is kept rather than replaced by the golden stub.
-  - [P3] Zel only writes JSON, binary, and compact execution logs (`/workspace/zel-cursor/crates/zel-events/src/exec_log.rs`) and round-trips a known compact frame. It does not detect a format, reconstruct `SpawnExec` from compact entries, filter by runner, or reorder against a golden log.
+  - CLI tests cover format sniffing, binary/JSON/compact input, runner filtering, and ordering a second log against a golden log. Compact runfiles tests cover transitive sets, path collisions, empty files, and both repository layouts.
 
 ### `src/tools/launcher/bash_launcher.cc`
+- Windows runtime note: Zel uses SHA-verified upstream Bazel 9.3.2 `launcher.exe` and `launcher_maker.exe` prebuilts for x86-64 and ARM64, selected for the Zel binary's target architecture. The source-level differences below describe the absence of a Rust port; the bundled native launchers provide the runtime behavior without a C++ rebuild. They require the matching Microsoft Visual C++ Redistributable, which Zel does not bundle.
 - Bazel lines: 81
 - Zel counterpart: `none`
 - Verdict: missing
@@ -1055,29 +1042,22 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 
 ### `src/tools/workspacelog/src/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParser.java`
 - Bazel lines: 112
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-workspace-log-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] Zel has no CLI that parses a workspace-rules log. Bazel requires `--log_path`, rejects leftover arguments with `Unexpected options: …` and exit 1, and exits 1 with `--log_path needs to be specified.` when the path is null or empty.
-  - [P2] Bazel reads length-delimited `WorkspaceEvent` protos and drops every event whose `context` is in the repeated `--exclude_rule` set (a null list excludes nothing). Reading stops when `InputStream.available()` is 0.
-  - [P2] Each kept event is printed as protobuf text, then the fixed delimiter line of 57 dashes, to stdout or to `--output_path` (the file is truncated). The writer is UTF-8 and auto-flushed.
-  - [P2] The only related zel text is the unused flag help for `experimental_workspace_rules_log_file`. Nothing writes or parses those protos.
+  - Zel parses Bazel's delimited `WorkspaceEvent` stream and emits text with the same delimiter, including filtering by event context. Error diagnostics are not identical.
+  - [P2] Zel accepts `experimental_workspace_rules_log_file` but does not yet write workspace event logs.
 
 ### `src/tools/workspacelog/src/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParserOptions.java`
 - Bazel lines: 52
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/src/bin/zel-workspace-log-parser.rs`
+- Verdict: partial
 - Differences:
-  - [P2] Zel has no workspace-log parser options. Bazel defines `--log_path` (string, default null: path of the workspace rules log to parse), `--output_path` (string, default null: output file, documented as stdout when left empty), and repeatable `--exclude_rule` (list of strings, default null, `allowMultiple`: rules to filter out).
-  - [P2] All three are logging-category options with effect tag UNKNOWN. Zel only has `--experimental_workspace_rules_log_file`, which writes delimited WorkspaceEvent protos and does not parse a log or filter rules.
+  - Zel accepts `--log_path`, `--output_path`, and repeatable `--exclude_rule`; an empty `--output_path` writes to standard output. Its option parser is independent of Bazel's generic options library.
 
 ### `src/tools/workspacelog/test/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParserTest.java`
 - Bazel lines: 127
-- Zel counterpart: `none`
-- Verdict: missing
+- Zel counterpart: `crates/zel-proto/tests/workspace_log_cli.rs`
+- Verdict: partial
 - Differences:
-  - [P3] Zel has no `ExcludingLogParser` over a delimited `WorkspaceEvent` stream, so none of these `getNext` cases exist.
-  - [P3] An empty stream returns null both when the exclusion set is null and when it is non-empty.
-  - [P3] An event is skipped when its `context` is in the exclusion set (match anywhere in the set), and the next call is null if nothing remains.
-  - [P3] An event whose `context` is not excluded is returned once, equal to the original event (`context` and `location`), and the following call is null.
-  - [P3] A mixed sequence yields only non-excluded events in input order, then null.
+  - Zel tests filtering, malformed records, empty output paths, and a real Bazel 9.3.2 event with a `protoc`-verified text golden.

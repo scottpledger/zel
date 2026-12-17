@@ -215,6 +215,7 @@ const CONFIG_OPTIONS: &[&str] = &[
     "incompatible_disallow_ctx_resolve_tools",
     "experimental_cpp_modules",
     "experimental_platforms_api",
+    "experimental_google_legacy_api",
     "skip_incompatible_explicit_targets",
     "java_language_version",
     "java_runtime_version",
@@ -528,6 +529,32 @@ impl BlazeRuntime {
         result
     }
 
+    /// `StarlarkExecTransitionLoader`: loads a custom `--experimental_exec_config` transition
+    /// (reporting a bad value as a command error) and installs the evaluator `to_exec_for` uses.
+    fn install_exec_config_hook(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+    ) -> Result<(), String> {
+        let spec = parsed
+            .get_str("experimental_exec_config")
+            .map(str::to_string)
+            .filter(|s| !s.is_empty() && !s.starts_with("@_builtins"));
+        let Some(spec) = spec else {
+            zel_analysis::set_exec_config_hook(None);
+            return Ok(());
+        };
+        let resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver> =
+            TargetResolver::new(loader.clone(), AnalysisConfig::new());
+        let hook = Arc::new(StarlarkExecConfigHook {
+            loader: loader.clone(),
+            resolver,
+        });
+        hook.transition(&spec)?;
+        zel_analysis::set_exec_config_hook(Some(hook));
+        Ok(())
+    }
+
     /// The top-level target configuration (`BuildOptions`) derived from the command line.
     pub(crate) fn build_config_key(
         &self,
@@ -538,6 +565,11 @@ impl BlazeRuntime {
             Some(c) if !c.is_empty() => c.to_string(),
             _ => Self::host_cpu().to_string(),
         };
+        zel_analysis::build_options::check_allowed_cpu(
+            &cpu,
+            &opt_list(parsed, "allowed_cpu_values"),
+        )?;
+        self.install_exec_config_hook(parsed, loader)?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
         key.user_defines = parsed.user_defines.clone();
         // `--define=k=v` (repeatable; later values win).
@@ -689,6 +721,13 @@ impl BlazeRuntime {
             &key,
         )?;
         mapped.keep_test = false;
+        // A custom `--experimental_exec_config` that loads but fails to run is a command error.
+        if parsed
+            .get_str("experimental_exec_config")
+            .is_some_and(|s| !s.is_empty() && !s.starts_with("@_builtins"))
+        {
+            mapped.try_to_exec_for("@@platforms//host:host")?;
+        }
         Ok(mapped)
     }
 
@@ -802,38 +841,111 @@ impl BlazeRuntime {
                 })?;
                 let mut best_rule: Option<zel_packages::Target> = None;
                 let target_name = r.label().name();
-                for t in pkg.targets.values() {
-                    if let zel_packages::Target::Rule(rule) = t {
-                        let mut has_dep = false;
-                        match rule.attr_or_default("srcs") {
-                            Some(zel_packages::attr::AttrValue::StrList(srcs)) => {
-                                if srcs.iter().any(|s| {
-                                    s == target_name || s.ends_with(&format!(":{target_name}"))
-                                }) {
-                                    has_dep = true;
+                // Candidates in BUILD declaration order (`target_locations` carry `file:line:col`).
+                let decl_pos = |name: &str| -> (usize, usize) {
+                    let mut it = pkg
+                        .target_locations
+                        .get(name)
+                        .map(|l| l.rsplitn(3, ':').collect::<Vec<_>>())
+                        .unwrap_or_default()
+                        .into_iter();
+                    let col = it.next().and_then(|c| c.parse().ok()).unwrap_or(usize::MAX);
+                    let line = it.next().and_then(|c| c.parse().ok()).unwrap_or(usize::MAX);
+                    (line, col)
+                };
+                let mut rules: Vec<&zel_packages::RuleInstance> = pkg
+                    .targets
+                    .values()
+                    .filter_map(|t| match t {
+                        zel_packages::Target::Rule(rule) => Some(rule),
+                        _ => None,
+                    })
+                    .collect();
+                rules.sort_by_key(|rule| decl_pos(rule.label.name()));
+                // `srcs` entries as (package, name) keys, so that same-named files or targets in
+                // other packages never match.
+                let src_keys = |rule: &zel_packages::RuleInstance| -> Vec<(
+                    zel_cmdline::PackageIdentifier,
+                    String,
+                )> {
+                    let own_pkg = rule.label.package_identifier().clone();
+                    match rule.attr_or_default("srcs") {
+                        Some(zel_packages::attr::AttrValue::StrList(srcs)) => srcs
+                            .iter()
+                            .filter_map(|s| {
+                                if s.starts_with("//") || s.starts_with('@') {
+                                    zel_cmdline::Label::parse_canonical(s).ok().map(|l| {
+                                        (l.package_identifier().clone(), l.name().to_string())
+                                    })
+                                } else {
+                                    Some((own_pkg.clone(), s.trim_start_matches(':').to_string()))
+                                }
+                            })
+                            .collect(),
+                        Some(v) => v
+                            .labels()
+                            .iter()
+                            .map(|l| (l.package_identifier().clone(), l.name().to_string()))
+                            .collect(),
+                        None => Vec::new(),
+                    }
+                };
+                let file_key = (pkg_id.clone(), target_name.to_string());
+                // Whether `rule`'s `srcs` reach the file, directly or through `filegroup`
+                // srcs and `genrule` outputs, in whatever package those live.
+                let reaches = |rule: &zel_packages::RuleInstance| -> bool {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut work = src_keys(rule);
+                    while let Some(key) = work.pop() {
+                        if key == file_key {
+                            return true;
+                        }
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        let Ok(dep_pkg) = loader.load_package(&key.0) else {
+                            continue;
+                        };
+                        match dep_pkg.targets.get(&key.1) {
+                            Some(zel_packages::Target::Rule(dep))
+                                if matches!(dep.rule_class.as_str(), "filegroup" | "genrule") =>
+                            {
+                                work.extend(src_keys(dep));
+                            }
+                            Some(zel_packages::Target::OutputFile {
+                                generating_rule, ..
+                            }) => {
+                                if let Ok(gp) =
+                                    loader.load_package(generating_rule.package_identifier())
+                                {
+                                    if let Some(zel_packages::Target::Rule(g)) =
+                                        gp.targets.get(generating_rule.name())
+                                        .filter(|t| matches!(t, zel_packages::Target::Rule(g) if g.rule_class == "genrule"))
+                                    {
+                                        work.extend(src_keys(g));
+                                    }
                                 }
                             }
-                            Some(v) => {
-                                if v.labels().iter().any(|l| l == r.label()) {
-                                    has_dep = true;
-                                }
-                            }
-                            None => {}
+                            _ => {}
                         }
-                        if has_dep {
-                            let rc = &rule.rule_class;
-                            let is_preferred = (target_name.ends_with(".c")
-                                || target_name.ends_with(".cc")
-                                || target_name.ends_with(".h"))
-                                && (rc == "cc_library" || rc == "cc_binary" || rc == "cc_test");
-                            if is_preferred {
-                                best_rule = Some(t.clone());
-                                break;
-                            }
-                            if best_rule.is_none() {
-                                best_rule = Some(t.clone());
-                            }
-                        }
+                    }
+                    false
+                };
+                for rule in rules {
+                    if !reaches(rule) {
+                        continue;
+                    }
+                    let rc = rule.rule_class.as_str();
+                    let is_preferred = matches!(
+                        rc,
+                        "cc_library" | "cc_binary" | "cc_test" | "java_library" | "py_library"
+                    );
+                    if is_preferred {
+                        best_rule = Some(zel_packages::Target::Rule(rule.clone()));
+                        break;
+                    }
+                    if best_rule.is_none() {
+                        best_rule = Some(zel_packages::Target::Rule(rule.clone()));
                     }
                 }
                 if let Some(rule_target) = best_rule {
@@ -1132,18 +1244,7 @@ impl BlazeRuntime {
                     if test_cmd && rule.is_test_rule() {
                         // kept: a test to run
                     } else {
-                        let mut tags = Vec::new();
-                        if let Some(zel_packages::attr::AttrValue::StrList(ts)) =
-                            rule.attr_or_default("tags")
-                        {
-                            tags = ts;
-                        }
-                        if rule.attr_or_default("local")
-                            == Some(zel_packages::attr::AttrValue::Bool(true))
-                            && !tags.iter().any(|t| t == "local")
-                        {
-                            tags.push("local".to_string());
-                        }
+                        let tags = rule.rule_tags();
                         let mut pos_filters = Vec::new();
                         let mut excluded = false;
                         for raw in &build_tag_filters {
@@ -1154,7 +1255,7 @@ impl BlazeRuntime {
                                         break;
                                     }
                                 } else {
-                                    pos_filters.push(f.trim_start_matches('+'));
+                                    pos_filters.push(f.strip_prefix('+').unwrap_or(f));
                                 }
                             }
                             if excluded {
@@ -1177,6 +1278,15 @@ impl BlazeRuntime {
             // `--test_tag_filters` select the tests to run, not the targets to build.
             let _ = &tag_filters;
             if has_wildcard && r.target_kind() == "test_suite rule" {
+                continue;
+            }
+            let expand_suites = crate::exec_phase::opt_bool(parsed, "expand_test_suites", true);
+            let is_suite =
+                matches!(r, zel_packages::Target::Rule(rule) if rule.rule_class == "test_suite");
+            if is_suite && !expand_suites {
+                if !root_labels.contains(r.label()) {
+                    root_labels.push(r.label().clone());
+                }
                 continue;
             }
             match resolver.expand_test_suites(r.label(), &[]) {
@@ -1535,6 +1645,7 @@ impl BlazeRuntime {
                                 &testlogs_dir,
                                 &source_artifacts,
                                 &loader.config().lookup.package_roots,
+                                crate::commands::product_name(),
                             ) {
                                 writeln_bytes(
                                     stderr,
@@ -2774,6 +2885,48 @@ pub(crate) fn skyframe_configured_target_function(
             (loader, acfg, cfg.clone())
         }),
     )
+}
+
+/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions
+/// (`StarlarkExecTransitionLoader`).
+struct StarlarkExecConfigHook {
+    loader: Arc<PackageLoader>,
+    resolver: Arc<dyn zel_analysis::starlark_rule::DepResolver>,
+}
+
+impl StarlarkExecConfigHook {
+    fn transition(&self, spec: &str) -> Result<zel_starlark::Value, String> {
+        let flag = "--experimental_exec_config";
+        let bad =
+            |msg: String| format!("Bad Starlark transition reference from {flag}: {spec}. {msg}.");
+        let (file, name) = spec
+            .split_once('%')
+            .filter(|(_, n)| !n.is_empty())
+            .ok_or_else(|| bad("Doesn't match expected form //pkg:file.bzl%symbol".into()))?;
+        let label = zel_cmdline::Label::parse_canonical(file)
+            .map_err(|e| bad(format!("Bad label {file}: {e}")))?;
+        let value = self.loader.load_bzl_export(&label, name).map_err(bad)?;
+        if !matches!(value, zel_starlark::Value::Struct(_)) {
+            return Err(bad(format!("{name} is not a Starlark transition")));
+        }
+        Ok(value)
+    }
+}
+
+impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
+    fn apply(
+        &self,
+        spec: &str,
+        exec_cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        let transition = self.transition(spec)?;
+        zel_analysis::transition::apply_transition_with_resolver(
+            &transition,
+            exec_cfg,
+            None,
+            Some(self.resolver.as_ref()),
+        )
+    }
 }
 
 #[cfg(test)]

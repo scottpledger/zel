@@ -33,6 +33,21 @@ pub static HOST_REPR: std::sync::OnceLock<fn(&str, &str) -> Option<String>> =
 
 /// Embedder hook checking whether a `Host(kind, id)` value is immutable (and therefore hashable).
 /// Used for unexported Starlark `provider()` symbols, which are not hashable until exported.
+/// Host object kinds that are mutable identity objects in Bazel (so unhashable), independent of
+/// whether the embedder installed [`HOST_IS_IMMUTABLE`].
+pub fn host_kind_is_mutable(kind: &str) -> bool {
+    matches!(
+        kind,
+        "args"
+            | "repository_ctx"
+            | "module_ctx"
+            | "module_extension"
+            | "tag_class"
+            | "feature_configuration"
+            | "FeatureConfiguration"
+    )
+}
+
 pub static HOST_IS_IMMUTABLE: std::sync::OnceLock<fn(&str, &str) -> bool> =
     std::sync::OnceLock::new();
 
@@ -185,6 +200,15 @@ impl Value {
             {
                 "RepoDefinition"
             }
+            Self::Struct(s) if s.builtin_type().is_some() => match s.builtin_type() {
+                Some("exec_group") => "exec_group",
+                Some("configuration_field") => "configuration_field",
+                Some("toolchain_type") => "toolchain_type",
+                Some("platform_common") => "platform_common",
+                Some("apple_platform") => "apple_platform",
+                Some("rule_attributes") => "rule_attributes",
+                _ => "builtin_object",
+            },
             Self::Struct(_) => "struct",
             Self::Provider { .. } => "Provider",
             Self::ProviderInstance { .. } => "struct",
@@ -200,6 +224,8 @@ impl Value {
                 "args" => "Args",
                 "actions" => "actions",
                 "ctx" => "ctx",
+                "FeatureConfiguration" | "feature_configuration" => "FeatureConfiguration",
+                "cc_toolchain_variables" => "CcToolchainVariables",
                 "subrule_ctx" => "subrule_ctx",
                 "provider" | "provider_raw" => "Provider",
                 "rule" => "rule",
@@ -262,7 +288,10 @@ impl Value {
                 !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
                     && fields.values().all(|x| x.is_immutable())
             }
-            Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
+            Self::Host(k, id) => {
+                !host_kind_is_mutable(k)
+                    && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+            }
         }
     }
 
@@ -279,7 +308,9 @@ impl Value {
             | Self::Provider { .. }
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
-            Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
+            Self::Struct(s) => {
+                s.builtin_type().is_none() && s.fields.values().all(|x| x.is_hashable())
+            }
             Self::ProviderInstance {
                 provider_name,
                 fields,
@@ -288,7 +319,9 @@ impl Value {
                     && fields.values().all(|x| x.is_hashable())
             }
             Self::Host(k, id) => {
-                k != "repo_metadata" && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
+                k != "repo_metadata"
+                    && !host_kind_is_mutable(k)
+                    && HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true)
             }
             Self::List(_)
             | Self::Dict(_)

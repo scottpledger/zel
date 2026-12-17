@@ -1278,6 +1278,7 @@ impl Action {
                     unused_inputs_list: self.unused_inputs_list.clone(),
                     java_compile: java_compile.map(Box::new),
                     deferred_command_line: deferred.then(|| Box::new(self.clone())),
+                    resource_set: self.resource_set.clone(),
                 });
             }
             ActionKind::FileWrite {
@@ -2404,6 +2405,30 @@ mod tests {
             Some("linux")
         );
         assert!(execution_info.contains_key("no-sandbox"));
+    }
+
+    #[test]
+    fn spawn_action_lowering_preserves_resource_set() {
+        let mut act = Action::new(
+            Label::parse_canonical("//a:b").unwrap(),
+            "Spawn",
+            ActionKind::Spawn {
+                executable: "tool".to_string(),
+                arguments: Vec::new(),
+                shell_command: None,
+            },
+        );
+        act.outputs.push(art("a/out"));
+        act.resource_set = ResourceSet {
+            memory_mb: 1234.0,
+            cpu: 3.0,
+            local_test_count: 0,
+        };
+        let lowered = act.lower();
+        let Some(ActionAnalysisMetadata::SpawnAction { resource_set, .. }) = lowered.first() else {
+            panic!("expected SpawnAction");
+        };
+        assert_eq!(resource_set, &act.resource_set);
     }
 
     #[test]

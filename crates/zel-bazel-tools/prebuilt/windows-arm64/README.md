@@ -1,0 +1,21 @@
+# Windows ARM64 launcher prebuilts
+
+These native ARM64 launchers are from the official Bazel 9.3.2 release, under
+Apache License 2.0 (see `LICENSE` and the `src/tools/launcher` source headers).
+They require the Microsoft Visual C++ ARM64 runtime, like Bazel itself.
+
+Extracted from `embedded_tools/tools/launcher/` in
+https://github.com/bazelbuild/bazel/releases/download/9.3.2/bazel_nojdk-9.3.2-windows-arm64.exe.
+The release and its published checksum were verified before extraction:
+`165e2a45601fbc3d59f9fb4dea6769fe646d17118d3835f6db1a0e4d8b6e9eb1`.
+
+| File | SHA-256 |
+| --- | --- |
+| launcher.exe | `b595b725b2a03ac8e62d594bd4760de0fd518e59eb84a7aca0d22d771b41f341` |
+| launcher_maker.exe | `2bc16706893c8c62fb6b6b9b2bfe5edd6623b57c1f5f185d7ef761779c3df1f8` |
+
+Cargo and Bazel embed both architectures, and select the default launcher using
+the Zel binary's target architecture, not the machine doing the compilation.
+No VC runtime DLLs are redistributed by Zel. Install the corresponding
+[Microsoft Visual C++ Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)
+on the execution machine.

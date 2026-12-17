@@ -756,6 +756,42 @@ fn aquery_skyframe_state_omits_var_ref() {
     assert_ne!(r.code, 2, "{}", r.err);
 }
 
+#[cfg(unix)]
+#[test]
+fn post_analysis_query_command_edges() {
+    let w = make_ws("pa-query-edges");
+    w.write(
+        "p/BUILD",
+        "genrule(name = \"g\", outs = [\"g.out\"], cmd = \"touch $@\")\n",
+    );
+    // Rejected without incremental state.
+    for q in ["cquery", "aquery"] {
+        let r = w.run(&[q, "--notrack_incremental_state", "//p:g"]);
+        assert_eq!(r.code, 2, "{}", r.err);
+        assert!(
+            r.err.contains("incrementality state is not being kept"),
+            "{}",
+            r.err
+        );
+    }
+    // Empty expression + universe_scope is not a top-level target spec.
+    let r = w.run(&[
+        "aquery",
+        "--skyframe_state",
+        "--universe_scope=//p:g",
+        "--output=textproto",
+    ]);
+    assert!(
+        !r.err
+            .contains("with --skyframe_state is currently not supported"),
+        "{}",
+        r.err
+    );
+    // `--output_file` is opened before evaluation: an unwritable path fails with 36.
+    let r = w.run(&["cquery", "--output_file=/nonexistent-dir/x", "//p:g"]);
+    assert_eq!(r.code, 36, "{}", r.err);
+}
+
 #[test]
 fn canonicalize_flags_for_command_aliases_and_policy_bool() {
     let w = make_ws("canon-flags");

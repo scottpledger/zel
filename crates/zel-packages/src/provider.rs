@@ -47,6 +47,7 @@ fn host_is_immutable(kind: &str, id: &str) -> bool {
         }
         return false;
     }
+    // Always-mutable host kinds are handled by `zel_starlark::host_kind_is_mutable`.
     true
 }
 

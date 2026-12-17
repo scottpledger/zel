@@ -796,7 +796,7 @@ fn apply_aspect_path(
             rule_make_vars.insert(k.clone(), v.clone());
         }
 
-        let rule_struct = mk_struct(vec![
+        let rule_struct = crate::starlark_rule::mk_builtin("rule_attributes", vec![
             ("kind", Value::String(rule.rule_class.clone())),
             ("attr", rule_bundle.attr_struct()),
             ("file", Value::Struct(Arc::new(StructValue::new(rule_bundle.file_fields.clone())))),
@@ -862,6 +862,7 @@ fn apply_aspect_path(
             ),
             make_vars,
             frozen: Mutex::new(false),
+            ctx_id: crate::starlark_rule::next_ctx_id(),
             rule_struct: Some(rule_struct),
             aspect_ids,
             aspect_fragments: def.fragments.clone(),
@@ -904,7 +905,7 @@ fn apply_aspect_path(
         let ret = ectx
             .call_value(
                 def.implementation.clone(),
-                vec![target_v, Value::Host("ctx".into(), "0".into())],
+                vec![target_v, Value::Host("ctx".into(), st.ctx_id.clone())],
                 BTreeMap::new(),
             )
             .map_err(|e| wrap(format!("\n{}", e.0)));
@@ -1060,6 +1061,21 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
         _ => BTreeMap::new(),
     };
     let asp_support = files("coverage_support_files")?;
+    let asp_baseline = files("baseline_coverage_files")?;
+    // `reported_to_actual_sources`: union of the target's existing mapping and the aspect's.
+    let mut reported_parts: Vec<Arc<zel_starlark::Depset>> = Vec::new();
+    if let Some(Value::ProviderInstance { fields: prev, .. }) = ct.providers.get("InstrumentedFilesInfo") {
+        if let Some(Value::Depset(d)) = get_field(prev, "reported_to_actual_sources") {
+            reported_parts.push(d.clone());
+        }
+    }
+    if let Some(Value::Depset(d)) = get_field(fields, "reported_to_actual_sources") {
+        reported_parts.push(d.clone());
+    }
+    let asp_reported = Value::Depset(Arc::new(
+        zel_starlark::Depset::new(zel_starlark::DepsetOrder::Default, vec![], reported_parts)
+            .map_err(|e| e.0)?,
+    ));
 
     let mut merged = ct.instrumented_files.clone().unwrap_or_default();
     merged.instrumented_files.extend(asp_inst);
@@ -1069,6 +1085,8 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
     merged.environment.extend(asp_env);
     merged.support_files.extend(asp_support);
     merged.support_files = dedup(merged.support_files);
+    merged.baseline_coverage_files.extend(asp_baseline);
+    merged.baseline_coverage_files = dedup(merged.baseline_coverage_files);
 
     let mut env_dict = StarlarkDict::new();
     for (k, val) in &merged.environment {
@@ -1083,6 +1101,11 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
                 ("metadata_files", files_depset(&merged.metadata_files)),
                 ("coverage_environment", Value::Dict(Arc::new(Mutex::new(env_dict)))),
                 ("coverage_support_files", files_depset(&merged.support_files)),
+                (
+                    "baseline_coverage_files",
+                    files_depset(&merged.baseline_coverage_files),
+                ),
+                ("reported_to_actual_sources", asp_reported),
             ],
         ),
     );

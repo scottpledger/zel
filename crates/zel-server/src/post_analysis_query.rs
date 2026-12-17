@@ -38,13 +38,27 @@ impl BlazeRuntime {
             writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
             return ExitCode::BUILD_FAILURE;
         }
+        // `PostAnalysisQueryCommand`: analysis queries need the in-memory analysis state.
+        // (`SkyframeExecutor.tracksStateForIncrementality`; `--batch --discard_analysis_cache`
+        // also disables it implicitly, which is not modelled here.)
+        if !crate::exec_phase::opt_bool(parsed, "track_incremental_state", true) {
+            let msg = "Queries based on analysis results are not allowed if incrementality state is not being kept";
+            crate::failure::set_pending("query", "ANALYSIS_QUERY_PREREQ_UNMET", msg);
+            writeln_bytes(stderr, &format!("ERROR: {msg}"));
+            return ExitCode::COMMAND_LINE_ERROR;
+        }
         let resolver = self.pattern_resolver(parsed);
         let config = match self
             .build_config_key(parsed, resolver.loader())
             .map(|mut c| {
                 // `CqueryCommand`: `--show_config_fragments=X` implicitly sets
                 // `--include_config_fragments_provider=X` (COMMAND_LINE priority).
-                if !aquery {
+                // An explicit `--include_config_fragments_provider` wins over the implied one.
+                if !aquery
+                    && parsed
+                        .get_str("include_config_fragments_provider")
+                        .is_none()
+                {
                     if let Some(v) = parsed
                         .get_str("show_config_fragments")
                         .filter(|v| *v != "off")
@@ -228,14 +242,13 @@ impl BlazeRuntime {
                 match zel_query::parse::parse(expr, &zel_query::parse::all_functions()) {
                     Ok(e) => e.collect_target_patterns(&mut pats),
                     Err(e) => {
-                        writeln_bytes(
-                            stderr,
-                            &format!(
-                                "ERROR: Error while parsing '{}': {}",
-                                zel_query::parse::truncate(expr),
-                                e.0
-                            ),
+                        let msg = format!(
+                            "Error while parsing '{}': {}",
+                            zel_query::parse::truncate(expr),
+                            e.0
                         );
+                        crate::failure::set_query_parse_failure(cmd_kind, expr, &msg);
+                        writeln_bytes(stderr, &format!("ERROR: {msg}"));
                         return ExitCode::COMMAND_LINE_ERROR;
                     }
                 }
@@ -243,20 +256,24 @@ impl BlazeRuntime {
             // QueryCommandUtils.getTopLevelTargets: dedup in encounter order and omit $var references.
             let mut seen_pats = std::collections::HashSet::new();
             pats.retain(|p| !(p.starts_with('$') && p.len() > 1) && seen_pats.insert(p.clone()));
-            let top = if qopts.universe_scope.is_empty() {
+            // With an empty expression there are no top-level targets, whatever the universe.
+            let top = if qopts.universe_scope.is_empty() || expr.trim().is_empty() {
                 pats
             } else {
                 qopts.universe_scope.clone()
             };
             if !top.is_empty() {
-                writeln_bytes(
-                    stderr,
-                    &format!(
-                        "ERROR: Error while parsing '{}': Specifying build target(s) [{}] with --skyframe_state is currently not supported.",
-                        zel_query::parse::truncate(expr),
-                        top.join(", ")
-                    ),
+                let msg = format!(
+                    "Error while parsing '{}': Specifying build target(s) [{}] with --skyframe_state is currently not supported.",
+                    zel_query::parse::truncate(expr),
+                    top.join(", ")
                 );
+                crate::failure::set_pending(
+                    "action_query",
+                    "SKYFRAME_STATE_WITH_COMMAND_LINE_EXPRESSION",
+                    msg.clone(),
+                );
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
                 return ExitCode::COMMAND_LINE_ERROR;
             }
             if !matches!(
@@ -298,15 +315,31 @@ impl BlazeRuntime {
                 }
             }
         }
-        let outcome = run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts);
+        // `QueryRuntimeHelper.create`: open/truncate `--output_file` before evaluation.
         let output_file = parsed.get_str("output_file").filter(|s| !s.is_empty());
-        if let Some(out_path) = output_file {
+        let mut opened_file = match output_file {
+            Some(out_path) => {
+                let file_path = cwd.join(out_path);
+                match crate::query_cmd::open_query_output_file(&file_path, stderr) {
+                    Ok(f) => Some((file_path, f)),
+                    Err(code) => {
+                        writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                        return code;
+                    }
+                }
+            }
+            None => None,
+        };
+        let outcome = run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts);
+        if outcome.exit_code != 0 {
+            crate::query_cmd::classify_query_failure(cmd_kind, expr, &outcome.stderr);
+        }
+        if let Some((file_path, f)) = opened_file.as_mut() {
             for l in &outcome.stderr {
                 writeln_bytes(stderr, l);
             }
-            let file_path = cwd.join(out_path);
             if let Err(code) =
-                crate::query_cmd::write_query_output_file(&file_path, &outcome.stdout, stderr)
+                crate::query_cmd::finish_query_output_file(file_path, f, &outcome.stdout, stderr)
             {
                 writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
                 return code;

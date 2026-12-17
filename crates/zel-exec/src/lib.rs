@@ -63,7 +63,9 @@ pub fn plant_symlink_forest(
     bazel_testlogs: &PathFragment,
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
+    product_name: &str,
 ) -> io::Result<()> {
+    let prefix = format!("{product_name}-");
     fs.create_directory_and_parents(execroot)?;
     // `SymlinkForest`: one symlink per top-level workspace entry (so every source file is
     // visible in the execroot), `external/<repo>` links, and a real `bazel-out`.
@@ -71,7 +73,7 @@ pub fn plant_symlink_forest(
         let er = std::path::Path::new(execroot.path_string());
         let ws = std::path::Path::new(workspace_dir.path_string());
         if ws.is_dir() && er.is_absolute() {
-            let ignored = layout::read_bazelignore(ws);
+            let ignored = layout::read_ignored_subdirectories(ws)?;
             if package_roots.len() > 1
                 || package_roots
                     .first()
@@ -89,12 +91,12 @@ pub fn plant_symlink_forest(
                 layout::plant_multi_root_symlink_forest(
                     er,
                     &roots,
-                    "bazel-",
+                    &prefix,
                     &ignored,
                     &required_sources,
                 )?;
             } else {
-                layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+                layout::plant_symlink_forest(er, ws, &prefix, &ignored)?;
             }
             if let Some(ob) = er.parent().and_then(|p| p.parent()) {
                 layout::plant_external_repo_links(er, ob)?;
@@ -2644,7 +2646,7 @@ fn execute_action_with_rewind(
             let target = execroot.get_relative_str(p);
             fs.read_symbolic_link_raw(&target)
                 .ok()
-                .map(|t| digest.hex(t.as_bytes()))
+                .map(|t| digest.hex_unresolved_symlink(&t))
         } else if let Some(fc) = &opts.file_cache {
             if let Some(src_art) = source_by_exec.get(p) {
                 match fc.get_artifact_metadata(src_art) {
@@ -2738,7 +2740,7 @@ fn execute_action_with_rewind(
         if o.is_unresolved_symlink {
             fs.read_symbolic_link_raw(&p)
                 .ok()
-                .map(|t| digest.hex(t.as_bytes()))
+                .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
             hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
         }
@@ -3444,6 +3446,7 @@ fn execute_action_with_rewind(
             tools,
             unused_inputs_list,
             java_compile,
+            resource_set,
             ..
         } => {
             for so in spawn_outputs {
@@ -3733,10 +3736,30 @@ fn execute_action_with_rewind(
                 }
                 announce(zel_events::SpawnPhase::Scheduling, "");
                 // Resources (`ResourceManager.acquire`) are held for the duration of the spawn.
-                let _held = opts.runtime.as_ref().map(|r| {
-                    r.resources
-                        .acquire(&resources::ResourceSet::default_action())
-                });
+                // The action's `resource_set` with its `cpu:*` / `resources:*` execution
+                // requirements and `exec_properties` applied (invalid or untracked requests fail).
+                let _held = match opts.runtime.as_ref() {
+                    Some(r) => {
+                        let acquired =
+                            resources::ResourceSet::for_spawn(resource_set, execution_info)
+                                .and_then(|rs| r.resources.acquire(&rs));
+                        match acquired {
+                            Ok(h) => Some(h),
+                            // The spawn may run remotely, where local capacity is irrelevant.
+                            Err(_) if r.remote.is_some() => None,
+                            Err(msg) => {
+                                return Ok(fail(
+                                    vec![format!("ERROR: {loc}: {msg}")],
+                                    1,
+                                    Vec::new(),
+                                    Vec::new(),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    None => None,
+                };
                 if builtin_ijar || opts.runtime.is_none() {
                     announce(zel_events::SpawnPhase::Running, "local");
                 }
@@ -5200,6 +5223,7 @@ mod tests {
             unused_inputs_list: None,
             java_compile: None,
             deferred_command_line: None,
+            resource_set: Default::default(),
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -5557,6 +5581,7 @@ mod tests {
                         unused_inputs_list: None,
                         java_compile: None,
                         deferred_command_line: None,
+                        resource_set: Default::default(),
                     });
                 }
                 Ok(acts)

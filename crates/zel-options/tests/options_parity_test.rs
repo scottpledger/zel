@@ -519,7 +519,7 @@ flag_policies {
         .unwrap_err();
     assert_eq!(
         err.message,
-        "Subcommands are strictly disallowed by company policy"
+        "User set a value for option '--subcommands' which is not permitted by the invocation policy. This flag value will always be overridden to [false]. Subcommands are strictly disallowed by company policy"
     );
 }
 

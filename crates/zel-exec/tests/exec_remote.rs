@@ -207,6 +207,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
@@ -284,6 +285,7 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
     let opts = ExecOptions {
@@ -408,6 +410,7 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             tools: Vec::new(),
             java_compile: None,
             deferred_command_line: None,
+            resource_set: Default::default(),
             unused_inputs_list: None,
         };
         let reporter = Reporter::new();
@@ -517,6 +520,7 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
             tools: Vec::new(),
             java_compile: None,
             deferred_command_line: None,
+            resource_set: Default::default(),
             unused_inputs_list: None,
         }
     };
@@ -870,14 +874,14 @@ fn dynamic_with_only_one_branch_runs_it_directly() {
     )
     .unwrap();
     assert_eq!(r.runner_name, "remote");
-    let e = run(
+    // `getExecutionPolicy` checks `no-remote` first, so a spawn with both tags is local-only.
+    let r = run(
         &rt,
         &root,
         &spawn("true", &[], &[], &[("no-local", ""), ("no-remote", "")]),
     )
-    .unwrap_err();
-    // `DynamicSpawnStrategy.canExec` is false, so the resolver reports it.
-    assert!(e.starts_with("Gen spawn cannot be executed with any of the available strategies: [DynamicSpawnStrategy]"), "{e}");
+    .unwrap();
+    assert_eq!(r.runner_name, "processwrapper-sandbox");
 }
 
 #[test]
@@ -1346,6 +1350,7 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
 
@@ -1612,6 +1617,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
 
@@ -1639,6 +1645,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
 
@@ -1992,6 +1999,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
     let act_ext_tree = ActionAnalysisMetadata::SpawnAction {
@@ -2008,6 +2016,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
     let act_my_tree = ActionAnalysisMetadata::SpawnAction {
@@ -2024,6 +2033,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         tools: Vec::new(),
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
         unused_inputs_list: None,
     };
 

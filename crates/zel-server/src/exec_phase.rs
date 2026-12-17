@@ -54,8 +54,10 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
 pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> bool {
     match opt_last(p, name).as_deref() {
         None => default,
-        Some("0") | Some("false") | Some("no") => false,
-        Some(_) => true,
+        Some(v) => !matches!(
+            v.to_ascii_lowercase().as_str(),
+            "0" | "false" | "f" | "no" | "n"
+        ),
     }
 }
 
@@ -93,6 +95,8 @@ pub(crate) struct ExecConfig {
     pub digest: DigestFunction,
     pub experimental_cpu_load_scheduling: bool,
     pub experimental_memory_load_scheduling: bool,
+    /// `--allow_one_action_on_resource_unavailable`.
+    pub allow_one_action_on_resource_unavailable: bool,
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
@@ -231,7 +235,15 @@ pub(crate) fn exec_config_with_env(
     strategy_opts.local_lockfree_output =
         opt_bool(parsed, "experimental_local_lockfree_output", false);
     strategy_opts.remote_local_fallback_strategy =
-        opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_default();
+        opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
+    // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
+    if let Some(p) = parsed
+        .get_str("invocation_policy")
+        .filter(|p| !p.is_empty())
+        .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
+    {
+        strategy_opts.policy = p.strategy_policy;
+    }
 
     // `RemoteModule.beforeCommand`: remote options are validated before anything runs. The
     // server's digest function is what the remote client must use.
@@ -455,6 +467,11 @@ pub(crate) fn exec_config_with_env(
             "experimental_memory_load_scheduling",
             false,
         ),
+        allow_one_action_on_resource_unavailable: opt_bool(
+            parsed,
+            "allow_one_action_on_resource_unavailable",
+            true,
+        ),
     })
 }
 
@@ -482,7 +499,7 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
                 .strip_prefix('-')
                 .or_else(|| token.strip_prefix('+'))
                 .unwrap_or(token);
-            if !allowed.contains(&bare) {
+            if !allowed.contains(&bare.to_ascii_lowercase().as_str()) {
                 return Err(format!("While parsing option --test_size_filters={v}: Invalid test size filter '{token}' in the input '{v}'"));
             }
         }
@@ -802,6 +819,7 @@ pub(crate) fn build_runtime(
     let mut resources = resources;
     resources.cpu_load_scheduling = cfg.experimental_cpu_load_scheduling;
     resources.memory_load_scheduling = cfg.experimental_memory_load_scheduling;
+    resources.allow_one_when_unavailable = cfg.allow_one_action_on_resource_unavailable;
     Ok(Arc::new(ExecRuntime {
         registry: cfg.registry,
         sandbox_runners: runners,
@@ -1939,6 +1957,8 @@ pub(crate) struct TestAttrs {
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub tags: Vec<String>,
+    /// `Rule.getRuleTags()` (explicit plus implicit tags) matched by `--test_tag_filters`.
+    pub filter_tags: Vec<String>,
     /// Language prefix of the rule class (`sh` for `sh_test`) for `--test_lang_filters`.
     pub lang: String,
     /// `short`/`moderate`/`long`/`eternal` for `--test_timeout_filters`.
@@ -1954,11 +1974,13 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
         args: Vec::new(),
         env: BTreeMap::new(),
         tags: Vec::new(),
+        filter_tags: Vec::new(),
         lang: String::new(),
         timeout_kind: String::new(),
     };
     let mut timeout_attr: Option<String> = None;
     if let Some(Target::Rule(r)) = rule {
+        a.filter_tags = r.rule_tags();
         a.lang = r
             .rule_class
             .strip_suffix("_test")
@@ -1975,7 +1997,7 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
             }
         }
         if let Some(AttrValue::Int(n)) = r.attr_or_default("shard_count") {
-            a.shard_count = n.max(0) as u32;
+            a.shard_count = n.clamp(0, 50) as u32;
         }
         if let Some(AttrValue::Bool(b)) = r.attr_or_default("flaky") {
             a.flaky = b;
@@ -2012,6 +2034,12 @@ pub(crate) fn test_attrs(rule: Option<&Target>, parsed: &ParsedCommandOptions) -
     // --test_timeout=[short,moderate,long,eternal] or a single number applies to all tests.
     if let Some(v) = opt_last(parsed, "test_timeout") {
         let parts: Vec<&str> = v.split(',').collect();
+        // Empty tokens (`30,`, `,30`, `1,,2,3,4`) are not valid values: ignore the flag.
+        let parts: Vec<&str> = if parts.iter().any(|s| s.trim().is_empty()) {
+            Vec::new()
+        } else {
+            parts
+        };
         let pick = |i: usize| {
             parts
                 .get(i)
@@ -2073,7 +2101,7 @@ fn parse_filter_list(spec: &str, norm: impl Fn(&str) -> String) -> (Vec<String>,
         if let Some(x) = f.strip_prefix('-') {
             exc.push(norm(x));
         } else {
-            inc.push(norm(f.trim_start_matches('+')));
+            inc.push(norm(f.strip_prefix('+').unwrap_or(f)));
         }
     }
     (inc, exc)
@@ -2092,7 +2120,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
             }
             inc.is_empty() || inc.iter().any(|t| values.iter().any(|v| v == t))
         };
-    let tags: Vec<&str> = attrs.tags.iter().map(|s| s.as_str()).collect();
+    let tags: Vec<&str> = attrs.filter_tags.iter().map(|s| s.as_str()).collect();
     // `TestTargetUtils.sortTagsBySense`: a bare `manual` is not a filter (it is a test_suite property).
     let tag_spec = opt_last(parsed, "test_tag_filters").map(|v| {
         v.split(',')
@@ -2108,7 +2136,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
         "m" => "medium".to_string(),
         "l" => "large".to_string(),
         "e" => "enormous".to_string(),
-        o => o.to_string(),
+        o => o.to_ascii_lowercase(),
     };
     if !matches_values(
         opt_last(parsed, "test_size_filters"),
@@ -2120,7 +2148,7 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
     if !matches_values(
         opt_last(parsed, "test_timeout_filters"),
         &[attrs.timeout_kind.as_str()],
-        &ident,
+        &|s: &str| s.to_ascii_lowercase(),
     ) {
         return false;
     }
@@ -2145,6 +2173,31 @@ pub(crate) fn passes_filters_for_label(
     passes_filters(&attrs, parsed)
 }
 
+/// `Integer.decode`: optional sign, then decimal, `0x`/`0X`/`#` hex, or leading-`0` octal.
+fn parse_java_decode(s: &str) -> Option<i64> {
+    let (neg, rest) = match s.strip_prefix('-') {
+        Some(r) => (true, r),
+        None => (false, s.strip_prefix('+').unwrap_or(s)),
+    };
+    let (radix, digits) = if let Some(r) = rest
+        .strip_prefix("0x")
+        .or_else(|| rest.strip_prefix("0X"))
+        .or_else(|| rest.strip_prefix('#'))
+    {
+        (16, r)
+    } else if rest.len() > 1 && rest.starts_with('0') {
+        (8, &rest[1..])
+    } else {
+        (10, rest)
+    };
+    if digits.is_empty() || digits.starts_with(['+', '-']) {
+        return None;
+    }
+    let v = i64::from_str_radix(digits, radix).ok()?;
+    let v = if neg { -v } else { v };
+    i32::try_from(v).ok().map(i64::from)
+}
+
 /// `--test_sharding_strategy` (`explicit`, `disabled`, `forced=k`): effective shard count.
 pub(crate) fn effective_shard_count(explicit: u32, strategy: Option<&str>) -> Result<u32, String> {
     let Some(v) = strategy else {
@@ -2155,9 +2208,7 @@ pub(crate) fn effective_shard_count(explicit: u32, strategy: Option<&str>) -> Re
         "disabled" => Ok(0),
         l if l.starts_with("forced=") => {
             let val = &l["forced=".len()..];
-            let k: i64 = val
-                .parse()
-                .map_err(|_| format!("'{val}' is not an int"))?;
+            let k: i64 = parse_java_decode(val).ok_or_else(|| format!("'{val}' is not an int"))?;
             if k < 0 {
                 return Err("Forced shards count cannot be negative.".to_string());
             }
@@ -2639,7 +2690,8 @@ pub(crate) fn run_tests(
         let mut entries_map = runfiles_entries(ct, input.workspace_name);
         let mut unresolved_symlinks = runfiles_unresolved_symlinks(ct);
         if let Some(ru) = opt_last(parsed, "run_under") {
-            let first = ru.split_whitespace().next().unwrap_or("");
+            let ru_tokens = zel_exec::test_runner::shell_tokenize_words(ru.trim());
+            let first = ru_tokens.first().map(String::as_str).unwrap_or("");
             if first.starts_with("//") || first.starts_with('@') {
                 if let Some(ru_ct) = input.configured.iter().find(|c| {
                     let cf = c.label.canonical_form();
@@ -2882,7 +2934,8 @@ pub(crate) fn run_tests(
                 .filter(|v| !v.is_empty()),
         );
         if let Some(ru) = opt_last(parsed, "run_under") {
-            let first = ru.split_whitespace().next().unwrap_or("");
+            let ru_tokens = zel_exec::test_runner::shell_tokenize_words(ru.trim());
+            let first = ru_tokens.first().map(String::as_str).unwrap_or("");
             if first.starts_with("//") || first.starts_with('@') {
                 if let Some(ru_ct) = input.configured.iter().find(|c| {
                     let cf = c.label.canonical_form();
@@ -2946,17 +2999,20 @@ pub(crate) fn run_tests(
             info.entry("no-remote-exec".into())
                 .or_insert_with(|| "1".into());
         }
-        if is_streamed
-            || test_strat.as_deref() == Some("standalone")
-            || test_strat.as_deref() == Some("local")
-        {
+        if is_streamed || test_strat.as_deref() == Some("local") {
             info.entry("local".into()).or_insert_with(|| "1".into());
         }
         if attrs.tags.iter().any(|t| t == "local" || t == "no-sandbox") {
             info.entry("no-sandbox".into())
                 .or_insert_with(|| "1".into());
         }
-        let resources = resources::ResourceSet::for_test(&attrs.size, &attrs.tags);
+        let resources = resources::ResourceSet::try_for_test(&attrs.size, &attrs.tags)
+            .unwrap_or_else(|e| {
+                // Invalid `cpu:` / `resources:` tags are ignored (size defaults apply) with a
+                // warning instead of silently accepting bogus values.
+                reporter.handle(zel_events::Event::warning(None, format!("{label}: {e}")));
+                resources::ResourceSet::for_test(&attrs.size, &[])
+            });
         jobs.push(Job {
             config_checksum: ct.configuration.checksum(),
             inputs,
@@ -4823,9 +4879,22 @@ fn summary_line(label: &str, r: &TestResult, verbose: bool) -> String {
 
 const SPLIT_COVERAGE_PREREQ: &str = "coverageDirectoryTreeArtifact is null: --experimental_split_coverage_postprocessing depends on --experimental_fetch_all_coverage_outputs being enabled";
 
+/// Quote a token so that `shell_tokenize_words` returns it unchanged.
+fn shell_quote_word(w: &str) -> String {
+    let plain = !w.is_empty()
+        && w.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_./=:@%+,".contains(c));
+    if plain {
+        w.to_string()
+    } else {
+        format!("'{}'", w.replace('\'', "'\\''"))
+    }
+}
+
 /// `--run_under=//label args`: the label becomes the built executable's path (`TestTargetExecutionSettings`).
 fn resolve_run_under(ru: &str, input: &TestPhaseInput) -> String {
-    let mut words = ru.split_whitespace();
+    let tokens = zel_exec::test_runner::shell_tokenize_words(ru.trim());
+    let mut words = tokens.iter().map(String::as_str);
     let Some(first) = words.next() else {
         return ru.to_string();
     };
@@ -4849,7 +4918,7 @@ fn resolve_run_under(ru: &str, input: &TestPhaseInput) -> String {
         });
     match exe {
         Some(p) => std::iter::once(p)
-            .chain(words.map(str::to_string))
+            .chain(words.map(shell_quote_word))
             .collect::<Vec<_>>()
             .join(" "),
         None => ru.to_string(),
@@ -4875,14 +4944,13 @@ fn post_test_bep_events(
     let runs = r.runs.max(1) as u32;
     let shards = r.attempts.iter().map(|a| a.shard + 1).max().unwrap_or(1);
     let unit_dir = |run: u32, shard: u32| {
-        let mut d = dir.clone();
-        if runs > 1 {
-            d = d.join(format!("run_{}_of_{}", run + 1, runs));
-        }
-        if shards > 1 {
-            d = d.join(format!("shard_{}_of_{}", shard + 1, shards));
-        }
-        d
+        zel_exec::test_runner::unit_log_dir(
+            &dir,
+            run,
+            runs,
+            shard,
+            if shards > 1 { shards } else { 0 },
+        )
     };
     let uri = |p: &std::path::Path| zel_bzlmod::file_url_for_path(p);
     let mut units: std::collections::BTreeMap<
@@ -5555,4 +5623,33 @@ fn java_integer_decode(raw: &str) -> Option<i64> {
         rest.parse::<i64>().ok()?
     };
     Some(if negative { -magnitude } else { magnitude })
+}
+
+#[cfg(test)]
+mod issue102_tests {
+    use super::*;
+
+    #[test]
+    fn java_decode_matches_integer_decode() {
+        assert_eq!(parse_java_decode("12"), Some(12));
+        assert_eq!(parse_java_decode("0x10"), Some(16));
+        assert_eq!(parse_java_decode("#1F"), Some(31));
+        assert_eq!(parse_java_decode("010"), Some(8));
+        assert_eq!(parse_java_decode("-3"), Some(-3));
+        assert_eq!(parse_java_decode("0"), Some(0));
+        assert_eq!(parse_java_decode("abc"), None);
+        assert_eq!(parse_java_decode(""), None);
+        assert_eq!(effective_shard_count(0, Some("forced=0x3")), Ok(3));
+    }
+
+    #[test]
+    fn shell_quote_round_trips() {
+        for w in ["a b", "it's", "plain", "", "x\"y"] {
+            let q = shell_quote_word(w);
+            assert_eq!(
+                zel_exec::test_runner::shell_tokenize_words(&q),
+                vec![w.to_string()]
+            );
+        }
+    }
 }

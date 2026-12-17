@@ -1088,20 +1088,24 @@ fn run_attempt(
     let res = match exec {
         // Through the strategy registry (remote / dynamic / sandboxed / local ...), holding the
         // test's resources for the duration of the spawn.
-        Some(e) => {
-            let _held = e.runtime.resources.acquire(&e.resources);
-            let desc = format!("Testing {}", spec.label);
-            let exec_res = if hooks.stream_out.is_some() {
-                e.runtime
-                    .execute_with_hooks(&sp, &desc, &execroot, &fs, e.reporter, &hooks)
-            } else {
-                e.runtime.execute(&sp, &desc, &execroot, &fs, e.reporter)
-            };
-            match exec_res {
-                Ok(r) => r,
-                Err(msg) => Err(std::io::Error::other(format!("{} failed: {msg}", desc))),
+        Some(e) => match e.runtime.resources.acquire(&e.resources) {
+            // The test may run remotely, where local capacity is irrelevant.
+            Err(msg) if e.runtime.remote.is_none() => Err(std::io::Error::other(msg)),
+            held => {
+                let _held = held.ok();
+                let desc = format!("Testing {}", spec.label);
+                let exec_res = if hooks.stream_out.is_some() {
+                    e.runtime
+                        .execute_with_hooks(&sp, &desc, &execroot, &fs, e.reporter, &hooks)
+                } else {
+                    e.runtime.execute(&sp, &desc, &execroot, &fs, e.reporter)
+                };
+                match exec_res {
+                    Ok(r) => r,
+                    Err(msg) => Err(std::io::Error::other(format!("{} failed: {msg}", desc))),
+                }
             }
-        }
+        },
         None => zel_sandbox::execute_spawn_local_with(&sp, &execroot, &fs, &hooks),
     };
     hooks.stream_out = None;
@@ -1399,17 +1403,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
             if cancelled_shards.contains(&shard) {
                 continue;
             }
-            let base = if runs > 1 {
-                spec.test_log_dir
-                    .join(format!("run_{}_of_{}", run + 1, runs))
-            } else {
-                spec.test_log_dir.clone()
-            };
-            let base = if spec.shard_count > 0 {
-                base.join(format!("shard_{}_of_{}", shard + 1, spec.shard_count))
-            } else {
-                base
-            };
+            let base = unit_log_dir(&spec.test_log_dir, run, runs, shard, spec.shard_count);
             std::fs::create_dir_all(&base)?;
             for stale_dir in [
                 "test.outputs",
@@ -1610,7 +1604,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
     }
     let log_path = spec.test_log_dir.join("test.log");
     let xml_path = spec.test_log_dir.join("test.xml");
-    if runs > 1 || spec.shard_count > 0 {
+    if runs > 1 || spec.shard_count > 1 {
         // Aggregate: top-level test.log concatenates all units.
         std::fs::write(&log_path, &full_log)?;
         if let Some(x) = xml_src {
@@ -1663,17 +1657,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         unit_cases: (0..runs)
             .flat_map(|run| (0..shards).map(move |shard| (run, shard)))
             .map(|(run, shard)| {
-                let base = if runs > 1 {
-                    spec.test_log_dir
-                        .join(format!("run_{}_of_{}", run + 1, runs))
-                } else {
-                    spec.test_log_dir.clone()
-                };
-                let base = if spec.shard_count > 0 {
-                    base.join(format!("shard_{}_of_{}", shard + 1, spec.shard_count))
-                } else {
-                    base
-                };
+                let base = unit_log_dir(&spec.test_log_dir, run, runs, shard, spec.shard_count);
                 parse_xml_file(&base.join("test.xml"))
             })
             .collect(),
@@ -1975,6 +1959,23 @@ pub fn format_check_up_to_date_stats(results: &[(String, TestStatus)]) -> String
     )
 }
 
+/// Per-unit log directory (`TestRunnerAction`): `run_R_of_T`, `shard_S_of_N`, or, when both
+/// apply, the single combined `shard_S_of_N_run_R_of_T`. `run`/`shard` are 0-based.
+pub fn unit_log_dir(base: &Path, run: u32, runs: u32, shard: u32, shard_count: u32) -> PathBuf {
+    match (runs > 1, shard_count > 1) {
+        (true, true) => base.join(format!(
+            "shard_{}_of_{}_run_{}_of_{}",
+            shard + 1,
+            shard_count,
+            run + 1,
+            runs
+        )),
+        (true, false) => base.join(format!("run_{}_of_{}", run + 1, runs)),
+        (false, true) => base.join(format!("shard_{}_of_{}", shard + 1, shard_count)),
+        (false, false) => base.to_path_buf(),
+    }
+}
+
 /// `ShellUtils.tokenize`: whitespace separated words with single/double quotes and backslash escapes.
 pub fn shell_tokenize_words(input: &str) -> Vec<String> {
     let mut out = Vec::new();
@@ -2068,6 +2069,21 @@ fn logged_test_inputs(spec: &TestSpec, dir: &Path) -> Vec<(String, bool)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unit_log_dir_layout_matches_bazel() {
+        let b = Path::new("/l");
+        assert_eq!(unit_log_dir(b, 0, 1, 0, 0), PathBuf::from("/l"));
+        assert_eq!(unit_log_dir(b, 1, 3, 0, 0), PathBuf::from("/l/run_2_of_3"));
+        assert_eq!(
+            unit_log_dir(b, 0, 1, 1, 4),
+            PathBuf::from("/l/shard_2_of_4")
+        );
+        assert_eq!(
+            unit_log_dir(b, 1, 3, 1, 4),
+            PathBuf::from("/l/shard_2_of_4_run_2_of_3")
+        );
+    }
+
     use super::*;
 
     #[test]
@@ -2227,7 +2243,7 @@ mod tests {
         assert!(log.contains("shard 2 of 3"));
         assert!(sp
             .test_log_dir
-            .join("run_2_of_2/shard_3_of_3/test.log")
+            .join("shard_3_of_3_run_2_of_2/test.log")
             .exists());
         assert!(format_summary_line("//pkg:t", &r).contains("Stats over 6 runs"));
 

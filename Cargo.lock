@@ -1257,6 +1257,8 @@ dependencies = [
  "zel-bzlmod",
  "zel-cmdline",
  "zel-events",
+ "zel-options",
+ "zel-packages",
  "zel-proto",
  "zel-remote",
  "zel-sandbox",
@@ -1299,6 +1301,9 @@ dependencies = [
 [[package]]
 name = "zel-proto"
 version = "0.0.1"
+dependencies = [
+ "ruzstd",
+]
 
 [[package]]
 name = "zel-query"

@@ -33,6 +33,7 @@ pub mod executor;
 pub mod frontier;
 pub mod recording_fs;
 pub mod serialization;
+pub mod timestamp_granularity;
 pub mod watcher;
 
 pub use cycles::{CycleInfo, CyclesReporter};
@@ -74,6 +75,7 @@ impl SkyFunctionName {
     pub const FILE_STATE: Self = Self("FILE_STATE");
     pub const FILE: Self = Self("FILE");
     pub const DIRECTORY_LISTING: Self = Self("DIRECTORY_LISTING");
+    pub const DIRECTORY_LISTING_STATE: Self = Self("DIRECTORY_LISTING_STATE");
     pub const PACKAGE_LOOKUP: Self = Self("PACKAGE_LOOKUP");
     pub const CONTAINING_PACKAGE_LOOKUP: Self = Self("CONTAINING_PACKAGE_LOOKUP");
     pub const BZL_LOAD: Self = Self("BZL_LOAD");
@@ -92,7 +94,7 @@ impl SkyFunctionName {
 
     pub fn hermeticity(&self) -> FunctionHermeticity {
         match self.0 {
-            "FILE_STATE" | "DIRECTORY_LISTING" | "ACTION_EXECUTION" => {
+            "FILE_STATE" | "DIRECTORY_LISTING" | "DIRECTORY_LISTING_STATE" | "ACTION_EXECUTION" => {
                 FunctionHermeticity::NonHermetic
             }
             _ => FunctionHermeticity::Hermetic,
@@ -142,7 +144,7 @@ impl SkyKey {
         match self {
             Self::FileState(_) => SkyFunctionName::FILE_STATE,
             Self::File(_) => SkyFunctionName::FILE,
-            Self::DirectoryListingState(_) => SkyFunctionName::DIRECTORY_LISTING,
+            Self::DirectoryListingState(_) => SkyFunctionName::DIRECTORY_LISTING_STATE,
             Self::ActionExecution(_) => SkyFunctionName::ACTION_EXECUTION,
             Self::PackageLookup(_) => SkyFunctionName::PACKAGE_LOOKUP,
             Self::ContainingPackageLookup(_) => SkyFunctionName::CONTAINING_PACKAGE_LOOKUP,
@@ -743,6 +745,7 @@ pub struct FileStateFunction {
     digests: std::sync::Mutex<std::collections::HashMap<PathFragment, (u64, u64, Vec<u8>)>>,
     watch_hook: Option<WatchHook>,
     profiler: Option<ProfilerSlot>,
+    timestamp_monitor: Option<Arc<timestamp_granularity::TimestampGranularityMonitor>>,
 }
 
 impl FileStateFunction {
@@ -752,6 +755,7 @@ impl FileStateFunction {
             digests: Default::default(),
             watch_hook: None,
             profiler: None,
+            timestamp_monitor: None,
         }
     }
 
@@ -761,6 +765,7 @@ impl FileStateFunction {
             digests: Default::default(),
             watch_hook: Some(watch_hook),
             profiler: None,
+            timestamp_monitor: None,
         }
     }
 
@@ -774,7 +779,18 @@ impl FileStateFunction {
             digests: Default::default(),
             watch_hook: Some(watch_hook),
             profiler: Some(profiler),
+            timestamp_monitor: None,
         }
+    }
+
+    /// Reports the mtime of every regular file this function observes to `monitor`
+    /// (`FileStateValue.create` -> `TimestampGranularityMonitor.notifyDependenceOnFileTime`).
+    pub fn with_timestamp_monitor(
+        mut self,
+        monitor: Arc<timestamp_granularity::TimestampGranularityMonitor>,
+    ) -> Self {
+        self.timestamp_monitor = Some(monitor);
+        self
     }
 
     /// Computes the current state of `path` (shared with the diff checker).
@@ -821,6 +837,9 @@ impl FileStateFunction {
                         observed_ms,
                     })
                 } else {
+                    if let Some(m) = &self.timestamp_monitor {
+                        m.notify_dependence_on_file_time(st.last_modified_time_ms);
+                    }
                     // A cached digest is trusted only if the file's mtime is meaningful (non-zero)
                     // and was not racy when the digest was computed.
                     let racy = st.last_modified_time_ms == 0
@@ -1281,10 +1300,9 @@ impl SkyFunction for PackageLookupFunction {
         ) {
             match self.fs.read_file(&ignore_path) {
                 Ok(bytes) => {
-                    zel_packages::lookup::parse_bazelignore(&String::from_utf8_lossy(&bytes))
-                        .map_err(|e| {
-                            SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
-                        })?
+                    zel_packages::lookup::parse_bazelignore_bytes(&bytes).map_err(|e| {
+                        SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
+                    })?
                 }
                 Err(e) => {
                     return Err(SkyFunctionError::transient(format!(

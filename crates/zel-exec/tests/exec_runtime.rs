@@ -72,6 +72,7 @@ fn spawn(
         unused_inputs_list: None,
         java_compile: None,
         deferred_command_line: None,
+        resource_set: Default::default(),
     }
 }
 
@@ -1490,6 +1491,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             unused_inputs_list: None,
             java_compile: None,
             deferred_command_line: None,
+            resource_set: Default::default(),
         }
     };
 

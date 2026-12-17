@@ -38,7 +38,7 @@ pub use eval::modules::json::{json_decode, json_encode, json_encode_with_host, j
 pub use eval::modules::proto::proto_encode_text;
 pub use eval::thread::{register_source, source_line, StarlarkThread};
 pub use profiler::{start_cpu_profile, stop_cpu_profile};
-pub use semantics::StarlarkSemantics;
+pub use semantics::{StarlarkSemantics, Utf8EnforcementMode};
 pub use syntax::ast::{
     extract_doc_comments, pattern_names, AssignOp, AssignTarget, BinaryOpKind, ClosureEnv, CmpOp,
     Comment, CompClause, DocComments, Expr, LoadStatement, ModuleEnv, ParamDef, Pattern, Scope,
@@ -5352,6 +5352,89 @@ fn construct_native_provider(
     mut eval_kw: BTreeMap<String, Value>,
 ) -> Result<BTreeMap<String, Value>, StarlarkError> {
     match name {
+        "ToolchainInfo" => {
+            if eval_pos.len() > 1 {
+                return Err(StarlarkError(format!(
+                    "ToolchainInfo() accepts at most 1 positional argument, got {}",
+                    eval_pos.len()
+                )));
+            }
+            // Bazel rewrites leading `$`/`:` in field names to `_`.
+            let fix = |k: &str| match k.chars().next() {
+                Some('$') | Some(':') => format!("_{}", &k[1..]),
+                _ => k.to_string(),
+            };
+            let mut out = BTreeMap::new();
+            if let Some(p) = eval_pos.first() {
+                let Value::Dict(d) = p else {
+                    return Err(StarlarkError(format!(
+                        "ToolchainInfo() positional argument must be a dict, got {}",
+                        p.type_name()
+                    )));
+                };
+                for (k, v) in d.lock().unwrap().entries.iter() {
+                    let Value::String(ks) = k else {
+                        return Err(StarlarkError(format!(
+                            "ToolchainInfo() dict keys must be strings, got {}",
+                            k.type_name()
+                        )));
+                    };
+                    if out.insert(fix(ks), v.clone()).is_some() {
+                        return Err(StarlarkError(format!(
+                            "ToolchainInfo() got multiple values for field '{}'",
+                            fix(ks)
+                        )));
+                    }
+                }
+            }
+            for (k, v) in eval_kw {
+                let fk = fix(&k);
+                if out.insert(fk.clone(), v).is_some() {
+                    return Err(StarlarkError(format!(
+                        "ToolchainInfo() got multiple values for field '{fk}'"
+                    )));
+                }
+            }
+            Ok(out)
+        }
+        "FeatureFlagInfo" => {
+            if !eval_pos.is_empty() {
+                return Err(StarlarkError(
+                    "FeatureFlagInfo() accepts no positional arguments".to_string(),
+                ));
+            }
+            for k in eval_kw.keys() {
+                if k != "value" && k != "error" && k != "valid_values" {
+                    return Err(StarlarkError(format!(
+                        "FeatureFlagInfo() got unexpected keyword argument '{k}'"
+                    )));
+                }
+            }
+            match eval_kw.get("value") {
+                None => {
+                    return Err(StarlarkError(
+                        "FeatureFlagInfo() missing 1 required named argument: value".to_string(),
+                    ))
+                }
+                Some(Value::String(_)) => {}
+                Some(v) => {
+                    return Err(StarlarkError(format!(
+                    "FeatureFlagInfo() got value of type '{}' for parameter 'value', want 'string'",
+                    v.type_name()
+                )))
+                }
+            }
+            if let Some(e) = eval_kw.get("error") {
+                if !matches!(e, Value::String(_) | Value::None) {
+                    return Err(StarlarkError(format!(
+                        "FeatureFlagInfo() got value of type '{}' for parameter 'error', want 'string'",
+                        e.type_name()
+                    )));
+                }
+            }
+            eval_kw.entry("error".to_string()).or_insert(Value::None);
+            Ok(eval_kw)
+        }
         "ExecutionInfo" => {
             if eval_pos.len() > 2 {
                 return Err(StarlarkError(format!(
@@ -5695,9 +5778,14 @@ fn construct_native_provider(
             out.insert("dwp_file".to_string(), dwp_file);
             Ok(out)
         }
-        "IncompatiblePlatformProvider" => Err(StarlarkError(
-            "'IncompatiblePlatformProvider' object is not callable".to_string(),
-        )),
+        "IncompatiblePlatformProvider"
+        | "Actions"
+        | "FilesToRunProvider"
+        | "PlatformInfo"
+        | "ConstraintSettingInfo"
+        | "ConstraintValueInfo"
+        | "AnalysisFailureInfo"
+        | "InstrumentedFilesInfo" => Err(StarlarkError(format!("'{name}' object is not callable"))),
         _ => Ok(eval_kw),
     }
 }

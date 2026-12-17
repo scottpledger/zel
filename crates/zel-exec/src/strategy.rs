@@ -25,6 +25,7 @@
 //! if none can, `SpawnStrategyResolver`'s error is produced.
 
 use std::collections::BTreeMap;
+use zel_options::StrategyPolicy;
 use zel_sandbox::{sandbox, Spawn};
 use zel_util::java_regex::Regex;
 
@@ -43,6 +44,16 @@ pub enum StrategyKind {
 }
 
 impl StrategyKind {
+    /// For strategies that are not an `AbstractSpawnStrategy` in Bazel (and so cannot back
+    /// `--remote_local_fallback_strategy`), the Java class' simple name.
+    pub fn non_abstract_spawn_strategy_class(self) -> Option<&'static str> {
+        match self {
+            StrategyKind::Dynamic => Some("DynamicSpawnStrategy"),
+            StrategyKind::Worker => Some("WorkerSpawnStrategy"),
+            _ => None,
+        }
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             StrategyKind::Standalone => "standalone",
@@ -219,7 +230,7 @@ impl StrategyAvailability {
 }
 
 /// Parsed strategy flags.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StrategyOptions {
     /// `--spawn_strategy` values, comma-split and concatenated in command-line order.
     pub spawn_strategy: Vec<String>,
@@ -234,8 +245,27 @@ pub struct StrategyOptions {
     pub dynamic_remote: Vec<(String, Vec<String>)>,
     /// `--experimental_local_lockfree_output`: adds `standalone` to the default dynamic local list.
     pub local_lockfree_output: bool,
-    /// `--remote_local_fallback_strategy` (empty = `local`).
+    /// `--remote_local_fallback_strategy` (default `local`; an empty value is an unknown identifier).
     pub remote_local_fallback_strategy: String,
+    /// `InvocationPolicy.strategy_policy`: allowlists applied by the registry.
+    pub policy: StrategyPolicy,
+}
+
+impl Default for StrategyOptions {
+    fn default() -> Self {
+        Self {
+            spawn_strategy: Vec::new(),
+            genrule_strategy: Vec::new(),
+            strategy: Vec::new(),
+            strategy_regexp: Vec::new(),
+            dynamic_local: Vec::new(),
+            dynamic_remote: Vec::new(),
+            local_lockfree_output: false,
+            // `--remote_local_fallback_strategy` defaults to `local`.
+            remote_local_fallback_strategy: "local".to_string(),
+            policy: StrategyPolicy::default(),
+        }
+    }
 }
 
 fn split_commas(v: &str) -> Vec<String> {
@@ -431,6 +461,7 @@ pub struct SpawnStrategyRegistry {
     dynamic_local: BTreeMap<String, Vec<StrategyKind>>,
     dynamic_remote: BTreeMap<String, Vec<StrategyKind>>,
     remote_local_fallback: StrategyKind,
+    policy: StrategyPolicy,
     remote_exec: bool,
     worker_allowlist: Vec<String>,
 }
@@ -533,6 +564,7 @@ impl SpawnStrategyRegistry {
             }
             spawn_strategies.push("local".into());
         }
+        let spawn_strategies = opts.policy.mnemonic_policy.apply_default(&spawn_strategies);
         let default_strategies =
             Self::to_strategies(&map, &spawn_strategies, "explicit default strategies")?;
 
@@ -546,6 +578,7 @@ impl SpawnStrategyRegistry {
             last.insert(m, ids);
         }
         for (m, ids) in last {
+            let ids = opts.policy.mnemonic_policy.apply(&m, &ids);
             let ks = Self::to_strategies(&map, &ids, &format!("mnemonic {m}"))?;
             if !ks.is_empty() && !m.is_empty() {
                 mnemonic_to_strategies.insert(m, ks);
@@ -589,6 +622,7 @@ impl SpawnStrategyRegistry {
                 local_ids.insert(m.clone(), ids.clone());
             }
             for (m, ids) in local_ids {
+                let ids = opts.policy.dynamic_local_policy.apply(&m, &ids);
                 let ks = Self::to_strategies(&map, &ids, &format!("local mnemonic {m}"))?;
                 dynamic_local.insert(m, ks);
             }
@@ -601,15 +635,14 @@ impl SpawnStrategyRegistry {
                 remote_ids.insert(String::new(), vec!["remote".into()]);
             }
             for (m, ids) in remote_ids {
+                let ids = opts.policy.dynamic_remote_policy.apply(&m, &ids);
                 let ks = Self::to_strategies(&map, &ids, &format!("remote mnemonic {m}"))?;
                 dynamic_remote.insert(m, ks);
             }
         }
-        let fb_id = if opts.remote_local_fallback_strategy.is_empty() {
-            "local"
-        } else {
-            opts.remote_local_fallback_strategy.as_str()
-        };
+        // `SpawnStrategyRegistry.Builder.build`: the fallback must name a registered strategy (an empty
+        // identifier included) that is an `AbstractSpawnStrategy`; the policy does not filter it.
+        let fb_id = opts.remote_local_fallback_strategy.as_str();
         let remote_local_fallback = Self::lookup(&map, fb_id).ok_or_else(|| {
             let keys: Vec<String> = map.iter().map(|(i, _)| i.clone()).collect();
             format!(
@@ -617,6 +650,11 @@ impl SpawnStrategyRegistry {
                 java_hashmap_order(&keys).join(", ")
             )
         })?;
+        if let Some(class) = remote_local_fallback.non_abstract_spawn_strategy_class() {
+            return Err(format!(
+                "'{class}' was requested for the remote fallback strategy but is not an abstract spawn strategy (which is required for remote fallback execution)."
+            ));
+        }
         Ok(Self {
             identifier_to_kind: map,
             default_strategies,
@@ -625,6 +663,7 @@ impl SpawnStrategyRegistry {
             dynamic_local,
             dynamic_remote,
             remote_local_fallback,
+            policy: opts.policy.clone(),
             remote_exec: av.remote_exec,
             worker_allowlist: av.worker_allowlist.clone(),
         })
@@ -662,7 +701,11 @@ impl SpawnStrategyRegistry {
     /// The first local-branch strategy able to run `spawn`, or `None` (`getLocalStrategy`).
     pub fn dynamic_can_exec_local(&self, spawn: &Spawn) -> Option<StrategyKind> {
         // `ExecutionPolicy.canRunLocally`: `Spawns.mayBeExecutedLocally`.
-        if spawn.execution_info.contains_key("no-local") {
+        // A spawn that also cannot run remotely (`no-remote`) has nowhere else to go, so `no-local`
+        // alone is what excludes the local branch.
+        if spawn.execution_info.contains_key("no-local")
+            && zel_remote::spawn_runner::may_be_executed_remotely(spawn)
+        {
             return None;
         }
         Self::dynamic_list(&self.dynamic_local, &spawn.mnemonic)
@@ -702,8 +745,19 @@ impl SpawnStrategyRegistry {
                 for (f, ks, ids) in &self.regex_filters {
                     if f.is_included(description) {
                         let progress = format!("{description} with context [{}]", ids.join(", "));
+                        // The mnemonic policy is applied to the identifiers at query time.
+                        let sanitized = self.policy.mnemonic_policy.apply(mnemonic, ids);
+                        let ks: Vec<StrategyKind> = if sanitized.len() == ids.len() {
+                            ks.clone()
+                        } else {
+                            sanitized
+                                .iter()
+                                .filter(|i| !i.is_empty())
+                                .filter_map(|i| Self::lookup(&self.identifier_to_kind, i))
+                                .collect()
+                        };
                         if !ks.is_empty() {
-                            return (ks.clone(), Some(progress));
+                            return (ks, Some(progress));
                         }
                         // Matched but resolved to no strategies: Bazel falls through (empty list).
                         return self.after_regex(mnemonic, Some(progress));
@@ -1025,6 +1079,125 @@ mod tests {
         assert!(e.contains("'remote' was requested"));
         let parsed = StrategyOptions::from_raw(&[], &[], &["noequals".into()], &[]).unwrap();
         assert_eq!(parsed.strategy, vec![("".into(), vec!["noequals".into()])]);
+    }
+
+    fn mp(default: &[&str], per: &[(&str, &[&str])]) -> zel_options::MnemonicPolicy {
+        zel_options::MnemonicPolicy {
+            default_allowlist: default.iter().map(|s| s.to_string()).collect(),
+            strategy_allowlist: per
+                .iter()
+                .map(|(m, ss)| zel_options::StrategiesForMnemonic {
+                    mnemonic: m.to_string(),
+                    strategies: ss.iter().map(|s| s.to_string()).collect(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn mnemonic_policy_filters_default_and_per_mnemonic_strategies() {
+        let r = reg(StrategyOptions {
+            strategy: vec![("CppCompile".into(), vec!["local".into(), "worker".into()])],
+            policy: StrategyPolicy {
+                mnemonic_policy: mp(&["local"], &[("CppCompile", &["worker"])]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        // Default list `worker, sandboxed, local` keeps only the default allowlist.
+        assert_eq!(r.default_strategies(), [StrategyKind::Standalone]);
+        let (ks, _) = r.get_strategies("CppCompile", "");
+        assert_eq!(ks, vec![StrategyKind::Worker]);
+        // A disallowed unknown identifier is dropped silently instead of being reported.
+        let r = reg(StrategyOptions {
+            strategy: vec![("X".into(), vec!["bogus".into()])],
+            policy: StrategyPolicy {
+                mnemonic_policy: mp(&["local"], &[]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(r.get_strategies("X", "").0, r.default_strategies());
+    }
+
+    #[test]
+    fn regexp_filter_strategies_are_filtered_by_policy_at_query_time() {
+        let r = reg(StrategyOptions {
+            strategy_regexp: vec![("foo".into(), vec!["worker".into(), "local".into()])],
+            policy: StrategyPolicy {
+                mnemonic_policy: mp(&["local"], &[]),
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        assert_eq!(
+            r.get_strategies("Genrule", "foo bar").0,
+            vec![StrategyKind::Standalone]
+        );
+    }
+
+    #[test]
+    fn dynamic_policies_filter_branch_strategies() {
+        let mut a = av();
+        a.dynamic = true;
+        a.remote = true;
+        let r = SpawnStrategyRegistry::build(
+            &StrategyOptions {
+                dynamic_local: vec![("".into(), vec!["worker".into(), "local".into()])],
+                policy: StrategyPolicy {
+                    dynamic_local_policy: mp(&["local"], &[]),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            &a,
+        )
+        .unwrap();
+        assert_eq!(r.dynamic_local[""], vec![StrategyKind::Standalone]);
+    }
+
+    #[test]
+    fn remote_local_fallback_validation() {
+        let build = |fb: &str| {
+            let mut a = av();
+            a.dynamic = true;
+            a.remote = true;
+            SpawnStrategyRegistry::build(
+                &StrategyOptions {
+                    remote_local_fallback_strategy: fb.into(),
+                    ..Default::default()
+                },
+                &a,
+            )
+        };
+        assert_eq!(
+            build("local").unwrap().remote_local_fallback(),
+            StrategyKind::Standalone
+        );
+        assert!(build("")
+            .unwrap_err()
+            .starts_with("'' was requested for remote fallback strategy"));
+        assert_eq!(
+            build("dynamic").unwrap_err(),
+            "'DynamicSpawnStrategy' was requested for the remote fallback strategy but is not an abstract spawn strategy (which is required for remote fallback execution)."
+        );
+    }
+
+    #[test]
+    fn no_local_and_no_remote_runs_locally() {
+        let mut a = av();
+        a.dynamic = true;
+        a.remote = true;
+        let r = SpawnStrategyRegistry::build(&StrategyOptions::default(), &a).unwrap();
+        let mut spawn = sp("CppCompile");
+        spawn
+            .execution_info
+            .insert("no-local".into(), String::new());
+        assert!(r.dynamic_can_exec_local(&spawn).is_none());
+        spawn
+            .execution_info
+            .insert("no-remote".into(), String::new());
+        assert!(r.dynamic_can_exec_local(&spawn).is_some());
     }
 
     #[test]

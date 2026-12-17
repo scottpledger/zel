@@ -36,7 +36,7 @@ fn encode_struct_message(
     out: &mut String,
     indent: usize,
 ) -> Result<(), StarlarkError> {
-    encode_fields(s.fields.iter(), out, indent)
+    encode_fields(s.visible_fields(), out, indent)
 }
 
 fn encode_fields<'a>(

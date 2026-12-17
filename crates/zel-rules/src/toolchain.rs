@@ -297,6 +297,10 @@ pub fn platform_has_value(p: &ConfiguredTarget, cv: &ConfiguredTarget) -> bool {
             },
             match fields.get("default_constraint_value") {
                 Some(Value::Label(l)) => Some(l.clone()),
+                Some(Value::ProviderInstance { fields: dv, .. }) => match dv.get("label") {
+                    Some(Value::Label(l)) => Some(l.clone()),
+                    _ => None,
+                },
                 _ => None,
             },
         ),
