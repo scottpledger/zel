@@ -358,7 +358,7 @@ struct BepState {
 pub struct Reporter {
     events: Mutex<Vec<Event>>,
     error_sensing: Mutex<(bool, Option<zel_util::DetailedExitCode>)>,
-    handlers: Mutex<Vec<Arc<dyn EventHandler>>>,
+    handlers: Arc<Mutex<Vec<Arc<dyn EventHandler>>>>,
     output_filter: Mutex<OutputFilter>,
     bep: Mutex<BepState>,
     invocation_id: Mutex<String>,
@@ -374,7 +374,7 @@ impl Default for Reporter {
         Self {
             events: Mutex::new(Vec::new()),
             error_sensing: Mutex::new((false, None)),
-            handlers: Mutex::new(Vec::new()),
+            handlers: Arc::new(Mutex::new(Vec::new())),
             output_filter: Mutex::new(OutputFilter::OutputEverything),
             bep: Mutex::new(BepState {
                 streamer: None,
@@ -623,6 +623,12 @@ impl Reporter {
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
         s.set_outerr_chunk_size(st.outerr_chunk_size);
+        let handlers = self.handlers.clone();
+        s.set_transport_closed_listener(Arc::new(move |id| {
+            for h in handlers.lock().unwrap().clone() {
+                h.bep_transport_closed(id);
+            }
+        }));
         st.streamer = Some(s.clone());
         s
     }
@@ -751,20 +757,16 @@ impl Reporter {
             let st = self.bep.lock().unwrap();
             (st.streamer.clone(), st.transports.clone())
         };
-        let handlers = self.handlers.lock().unwrap().clone();
-        let on_closed = |id: usize| {
-            for h in &handlers {
-                h.bep_transport_closed(id);
-            }
-        };
         match s {
-            // Each transport is reported closed as soon as it finishes closing.
-            Some(s) => s.close_notifying(&on_closed),
+            Some(s) => s.close(),
             // No event ever created the streamer: close the transports directly.
             None => {
+                let handlers = self.handlers.lock().unwrap().clone();
                 for t in &transports {
                     let _ = t.close();
-                    on_closed(transport_id(t));
+                    for h in &handlers {
+                        h.bep_transport_closed(transport_id(t));
+                    }
                 }
             }
         }
