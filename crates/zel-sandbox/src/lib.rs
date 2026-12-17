@@ -1180,7 +1180,7 @@ impl ExecHooks {
         self.lock_outputs.as_ref().is_none_or(|f| f(exit_code))
     }
     pub fn is_cancelled(&self) -> bool {
-        self.cancel.as_ref().is_some_and(|c| c.is_cancelled())
+        process_wrapper::is_cancelled(self.cancel.as_ref())
     }
 }
 

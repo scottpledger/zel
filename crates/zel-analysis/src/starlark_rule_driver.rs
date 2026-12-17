@@ -735,6 +735,7 @@ pub fn analyze_starlark_rule(
     cfg: &BuildConfigurationKey,
     inputs: AnalysisInputs,
 ) -> Result<ConfiguredTarget, String> {
+    zel_util::cancel::check_interrupted().map_err(str::to_string)?;
     let rc = rule
         .extra
         .rule_class

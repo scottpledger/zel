@@ -34,6 +34,7 @@ pub fn default_bazel_version() -> String {
 }
 
 pub mod action_env;
+pub mod cancel;
 pub mod classfile;
 pub mod deflate;
 pub mod file_type;

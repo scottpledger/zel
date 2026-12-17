@@ -1091,7 +1091,7 @@ impl SandboxHelpers {
         let mut last_file: Option<PathFragment> = None;
 
         for (HierarchicalPath(path), entry) in input_map {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             if let Some(prev) = &last_file {
@@ -1238,7 +1238,7 @@ impl SandboxHelpers {
         }
 
         for path in dirs_to_create {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             if path.is_empty() {
@@ -1326,7 +1326,7 @@ impl SandboxHelpers {
         }
         let mut prefix_dirs: BTreeSet<PathFragment> = BTreeSet::new();
         for dir in dirs_to_create.iter() {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let mut parent = dir.parent_directory();
@@ -1374,7 +1374,7 @@ impl SandboxHelpers {
     ) -> io::Result<()> {
         let execroot = work_dir.parent().unwrap_or(work_dir);
         for (name, target) in &stash.file_map {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let abs_path = root.join(name);
@@ -1391,7 +1391,7 @@ impl SandboxHelpers {
             }
         }
         for (name, sub) in &stash.dir_map {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let abs_path = root.join(name);
@@ -1431,7 +1431,7 @@ impl SandboxHelpers {
             Err(e) => return Err(e),
         };
         for entry in rd {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let entry = entry?;
