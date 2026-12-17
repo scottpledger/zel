@@ -1026,29 +1026,35 @@ pub(crate) fn auto_output_filter_for<'a>(
     ))
 }
 
-/// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
-/// Bazel's format, and reports which targets failed to build.
+/// Everything `run_build_actions` sets up before the first action runs: the execution runtime,
+/// the action options and the filesystem actions see.
+pub(crate) struct PreparedExecution {
+    started: std::time::Instant,
+    runtime: Option<Arc<ExecRuntime>>,
+    quit_workers: bool,
+    jobs: usize,
+    fatal: Option<i32>,
+    opts: ExecOptions,
+    fs: Arc<dyn FileSystem>,
+    requested_remote_outputs: Vec<String>,
+}
+
+/// Sets up execution. `Err` is the finished outcome of a build that runs no actions (`--nobuild`,
+/// or an unwritable `--explain` file).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_build_actions(
+pub(crate) fn prepare_execution(
     targets: &[ConfiguredTarget],
     parsed: &ParsedCommandOptions,
     execroot: &PathFragment,
     workspace_dir: &PathFragment,
     base_fs: &Arc<dyn FileSystem>,
-    cache: &CompactPersistentActionCache,
     reporter: &Reporter,
     top_level: &HashSet<String>,
     stderr: &mut Vec<u8>,
     client_env: &BTreeMap<String, String>,
-) -> BuildOutcome {
+) -> Result<PreparedExecution, Box<BuildOutcome>> {
     let started = std::time::Instant::now();
-    let mut fs: &dyn FileSystem = base_fs.as_ref();
-    // `--nobuild` (`--build=false`): analysis only, no execution phase.
-    let actions: Vec<&zel_analysis::ActionAnalysisMetadata> = if opt_bool(parsed, "build", true) {
-        targets.iter().flat_map(|ct| ct.actions.iter()).collect()
-    } else {
-        Vec::new()
-    };
+    let mut fs: Arc<dyn FileSystem> = base_fs.clone();
     zel_exec::PRETTY_SUBCOMMANDS.store(
         opt_last(parsed, "subcommands")
             .is_some_and(|value| value.eq_ignore_ascii_case("pretty_print")),
@@ -1166,7 +1172,7 @@ pub(crate) fn run_build_actions(
         }
     }
     if explain_failed || !opt_bool(parsed, "build", true) {
-        return BuildOutcome {
+        return Err(Box::new(BuildOutcome {
             success: true,
             total_actions: 0,
             executed_actions: 0,
@@ -1185,7 +1191,7 @@ pub(crate) fn run_build_actions(
             runtime,
             fatal,
             proc: ProcStats::default(),
-        };
+        }));
     }
     let output_filter = opt_last(parsed, "output_filter")
         .or_else(|| auto_output_filter_pattern(parsed, top_level.iter().map(String::as_str)));
@@ -1305,14 +1311,12 @@ pub(crate) fn run_build_actions(
     };
     // With an output service the union of local and remote-only outputs is the filesystem that
     // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
-    let union_fs;
     if let Some(remote) = runtime
         .as_ref()
         .and_then(|rt| rt.remote.as_ref())
         .filter(|remote| remote.output_service_active())
     {
-        union_fs = remote.action_filesystem(execroot.clone(), base_fs.clone());
-        fs = &union_fs;
+        fs = Arc::new(remote.action_filesystem(execroot.clone(), base_fs.clone()));
     }
     let mut requested_remote_outputs = Vec::new();
     if runtime
@@ -1339,17 +1343,83 @@ pub(crate) fn run_build_actions(
         requested_remote_outputs.sort();
         requested_remote_outputs.dedup();
     }
+    Ok(PreparedExecution {
+        started,
+        runtime,
+        quit_workers,
+        jobs,
+        fatal,
+        opts,
+        fs,
+        requested_remote_outputs,
+    })
+}
+
+/// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
+/// Bazel's format, and reports which targets failed to build.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_build_actions(
+    targets: &[ConfiguredTarget],
+    parsed: &ParsedCommandOptions,
+    execroot: &PathFragment,
+    workspace_dir: &PathFragment,
+    base_fs: &Arc<dyn FileSystem>,
+    cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    top_level: &HashSet<String>,
+    stderr: &mut Vec<u8>,
+    client_env: &BTreeMap<String, String>,
+) -> BuildOutcome {
+    let prep = match prepare_execution(
+        targets,
+        parsed,
+        execroot,
+        workspace_dir,
+        base_fs,
+        reporter,
+        top_level,
+        stderr,
+        client_env,
+    ) {
+        Ok(prep) => prep,
+        Err(outcome) => return *outcome,
+    };
+    let actions: Vec<&zel_analysis::ActionAnalysisMetadata> =
+        targets.iter().flat_map(|ct| ct.actions.iter()).collect();
     let sched = execute_actions_with_materialization(
         &actions,
-        jobs,
+        prep.jobs,
         parsed.keep_going,
         execroot,
-        fs,
+        prep.fs.as_ref(),
         cache,
         reporter,
-        &opts,
-        &requested_remote_outputs,
+        &prep.opts,
+        &prep.requested_remote_outputs,
     );
+    finish_execution(prep, sched, targets, parsed, execroot, top_level, stderr)
+}
+
+/// Reports what the scheduled actions did: output, failures, failed top-level targets.
+pub(crate) fn finish_execution(
+    prep: PreparedExecution,
+    sched: ScheduleResult,
+    targets: &[ConfiguredTarget],
+    parsed: &ParsedCommandOptions,
+    execroot: &PathFragment,
+    top_level: &HashSet<String>,
+    stderr: &mut Vec<u8>,
+) -> BuildOutcome {
+    let PreparedExecution {
+        started,
+        runtime,
+        quit_workers,
+        mut fatal,
+        opts,
+        fs,
+        ..
+    } = prep;
+    let fs: &dyn FileSystem = fs.as_ref();
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
