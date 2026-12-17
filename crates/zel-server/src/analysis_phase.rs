@@ -538,6 +538,10 @@ impl BlazeRuntime {
             Some(c) if !c.is_empty() => c.to_string(),
             _ => Self::host_cpu().to_string(),
         };
+        zel_analysis::build_options::check_allowed_cpu(
+            &cpu,
+            &opt_list(parsed, "allowed_cpu_values"),
+        )?;
         let mut key = BuildConfigurationKey::target(cpu, &parsed.compilation_mode);
         key.user_defines = parsed.user_defines.clone();
         // `--define=k=v` (repeatable; later values win).
