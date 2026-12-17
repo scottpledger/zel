@@ -300,6 +300,15 @@ fn server_dir_entry_outlives_command(name: &std::ffi::OsStr) -> bool {
 /// returns one message per entry that could not be deleted.
 fn delete_server_dir_contents(server_dir: &Path) -> Vec<String> {
     let mut failures = Vec::new();
+    // A symlink / junction is removed, never traversed (its target is not ours to delete).
+    if zel_vfs::is_junction_or_symlink(server_dir) {
+        if let Err(e) =
+            std::fs::remove_file(server_dir).or_else(|_| std::fs::remove_dir(server_dir))
+        {
+            failures.push(format!("{}: {e}", server_dir.display()));
+        }
+        return failures;
+    }
     let rd = match std::fs::read_dir(server_dir) {
         Ok(rd) => rd,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return failures,
@@ -601,7 +610,11 @@ impl BlazeRuntime {
             // The `server` directory is deleted too, except what must outlive the command (see
             // `delete_server_dir_contents`), so an undeletable entry is reported by this command
             // instead of being silently ignored when the daemon exits.
-            failures.extend(delete_server_dir_contents(&output_base.join("server")));
+            // Only once everything else is gone: a failed expunge keeps the server running, and
+            // it must still be findable (`command_port`, cookies).
+            if failures.is_empty() {
+                failures.extend(delete_server_dir_contents(&output_base.join("server")));
+            }
             if !failures.is_empty() {
                 // `CleanCommand`: OUTPUT_BASE_DELETE failure; the server keeps running.
                 return fail(
@@ -725,6 +738,21 @@ mod tests {
         assert!(delete_server_dir_contents(&base.join("none")).is_empty());
         std::fs::write(base.join("file"), "x").unwrap();
         assert_eq!(delete_server_dir_contents(&base.join("file")).len(), 1);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_dir_symlink_is_removed_without_touching_its_target() {
+        let base = std::env::temp_dir().join(format!("zel-clean-link-{}", std::process::id()));
+        let target = base.join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("keep"), "x").unwrap();
+        let server = base.join("server");
+        std::os::unix::fs::symlink(&target, &server).unwrap();
+        assert!(delete_server_dir_contents(&server).is_empty());
+        assert!(std::fs::symlink_metadata(&server).is_err());
+        assert!(target.join("keep").exists());
         std::fs::remove_dir_all(base).unwrap();
     }
 }
