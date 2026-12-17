@@ -29,12 +29,20 @@ fn read_each(
         // fall back to delimited binary parsing when it is not valid JSON.
         let mut data = Vec::new();
         input.read_to_end(&mut data).map_err(|e| e.to_string())?;
-        match exec_log::read("json", &mut data.as_slice()) {
-            Ok(records) => records.into_iter().try_for_each(filtered),
-            Err(json_err) => exec_log::read_each("binary", &mut data.as_slice(), &mut filtered)
-                .map_err(|binary_err| {
-                    format!("not valid JSON ({json_err}) or binary ({binary_err})")
-                }),
+        // Records stream straight through; only a failure before the first record is
+        // parsed counts as "not JSON" and falls back to binary.
+        let mut parsed = 0usize;
+        let result = exec_log::read_each("json", &mut data.as_slice(), &mut |record| {
+            parsed += 1;
+            filtered(record)
+        });
+        match result {
+            Err(json_err) if parsed == 0 => {
+                exec_log::read_each("binary", &mut data.as_slice(), &mut filtered).map_err(
+                    |binary_err| format!("not valid JSON ({json_err}) or binary ({binary_err})"),
+                )
+            }
+            other => other,
         }
     } else {
         exec_log::read_each("binary", &mut input, &mut filtered)
