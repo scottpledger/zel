@@ -82,6 +82,15 @@ impl StructValue {
         }
     }
 
+    /// Fields Starlark can see: all of them, except the internal `_`-prefixed ones of a builtin
+    /// object (see [`StructValue::new_builtin`]).
+    pub fn visible_fields(&self) -> impl Iterator<Item = (&String, &Value)> {
+        let hide = self.builtin_type().is_some();
+        self.fields
+            .iter()
+            .filter(move |(k, _)| !(hide && k.starts_with('_')))
+    }
+
     /// The builtin type name set by [`StructValue::new_builtin`].
     pub fn builtin_type(&self) -> Option<&str> {
         self.opaque_class.as_deref()?.strip_prefix(BUILTIN_PREFIX)
@@ -153,9 +162,10 @@ impl StructValue {
     }
 
     pub fn add(&self, other: &Self) -> Result<Self, StarlarkError> {
-        if let Some(t) = self.builtin_type().or_else(|| other.builtin_type()) {
+        if self.builtin_type().is_some() || other.builtin_type().is_some() {
             return Err(StarlarkError(format!(
-                "unsupported binary operation: {t} + {}",
+                "unsupported binary operation: {} + {}",
+                self.builtin_type().unwrap_or("struct"),
                 other.builtin_type().unwrap_or("struct")
             )));
         }

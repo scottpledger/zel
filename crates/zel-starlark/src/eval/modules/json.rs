@@ -134,7 +134,7 @@ fn encode_val(
         }
         Value::Struct(s) => {
             out.push('{');
-            for (i, (k, v)) in s.fields.iter().enumerate() {
+            for (i, (k, v)) in s.visible_fields().enumerate() {
                 if i > 0 {
                     out.push(',');
                 }

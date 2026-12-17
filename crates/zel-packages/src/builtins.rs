@@ -291,7 +291,7 @@ pub(crate) fn apple_platform_enum() -> Value {
     let plat = |name: &str, plist: &str, ptype: &str, is_device: bool| {
         (
             name.to_string(),
-            Value::Struct(Arc::new(StructValue::new(
+            Value::Struct(Arc::new(StructValue::new_builtin(
                 [
                     ("name", Value::String(name.to_string())),
                     ("name_in_plist", Value::String(plist.to_string())),
@@ -301,6 +301,7 @@ pub(crate) fn apple_platform_enum() -> Value {
                 .into_iter()
                 .map(|(k, v)| (k.to_string(), v))
                 .collect(),
+                "apple_platform",
             ))),
         )
     };
