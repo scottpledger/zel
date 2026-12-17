@@ -1233,6 +1233,8 @@ impl PackageLoader {
             }
         }
         let run_finalizers = run_macros && !state.lock().unwrap().contains_errors;
+        // Whether only the pieces needed by `lazy_target` were expanded (a partial package).
+        let mut lazily_expanded = false;
         let macro_ok = if run_finalizers {
             ctx.captured_prints = Some(Vec::new());
             let lazy_target = lazy_target.filter(|_| {
@@ -1243,6 +1245,7 @@ impl PackageLoader {
                         |target| matches!(target, Target::Rule(rule) if rule.rule_class == "test_suite"),
                     )
             });
+            lazily_expanded = lazy_target.is_some();
             let mut ok = if let Some(target_name) = lazy_target {
                 self.run_macro_queue_for_target(&mut ctx, &state, target_name)
             } else {
@@ -1300,8 +1303,8 @@ impl PackageLoader {
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
         };
-        // Lazy macro-expansion loads evaluate only a piece of the package: not a package load.
-        if fatal.is_none() && lazy_target.is_none() && crate::metrics::has_listener() {
+        // A lazily expanded piece is only part of the package: not a package load.
+        if fatal.is_none() && !lazily_expanded && crate::metrics::has_listener() {
             crate::metrics::notify(&crate::metrics::PackageLoadMetrics {
                 name: if id.repository().is_main() {
                     format!("//{}", id.package_fragment())
