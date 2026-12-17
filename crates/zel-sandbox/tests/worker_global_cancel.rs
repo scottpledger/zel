@@ -80,6 +80,9 @@ fn wait_until(limit: std::time::Duration, f: impl Fn() -> bool) -> bool {
     f()
 }
 
+/// The global flag is process-wide, so the tests in this binary must not overlap.
+static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn global_cancel_interrupts_a_running_worker_request(
     name: &str,
     opts: WorkerOptions,
