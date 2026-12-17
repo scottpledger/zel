@@ -271,9 +271,42 @@ fn label_list(v: &Value) -> Vec<Label> {
 
 fn toolchain_requests(v: Option<&Value>) -> Vec<ToolchainTypeRequest> {
     let Some(v) = v else { return Vec::new() };
-    zel_starlark::eval::builtins::value_to_sequence(v)
-        .unwrap_or_default()
-        .into_iter()
+    toolchain_requests_from(&zel_starlark::eval::builtins::value_to_sequence(v).unwrap_or_default())
+}
+
+/// Adds the toolchain types of `subrules` (transitively) to `types`. A mandatory declaration
+/// anywhere makes the merged request mandatory.
+pub(crate) fn merge_subrule_toolchain_requests(
+    types: &mut Vec<ToolchainTypeRequest>,
+    subrules: &[Value],
+) {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut pending: Vec<Value> = subrules.to_vec();
+    while let Some(sr) = pending.pop() {
+        let Value::Host(_, id) = &sr else { continue };
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let Some(def) = zel_packages::aspect::subrule_of(&sr) else {
+            continue;
+        };
+        for t in toolchain_requests_from(&def.toolchains) {
+            match types
+                .iter_mut()
+                .find(|x| x.toolchain_type == t.toolchain_type)
+            {
+                Some(existing) => existing.mandatory |= t.mandatory,
+                None => types.push(t),
+            }
+        }
+        pending.extend(def.subrules.iter().cloned());
+    }
+}
+
+fn toolchain_requests_from(items: &[Value]) -> Vec<ToolchainTypeRequest> {
+    items
+        .iter()
+        .cloned()
         .filter_map(|x| match &x {
             Value::Struct(s)
                 if s.fields.contains_key("toolchain_type")
@@ -641,7 +674,15 @@ fn analyze_rule_inner(
             let _ = resolver.check_dependency(rule, "$target_platform", &plat_ct);
             toolchain::record_exec_platform_edge(rule, &cfg, &resolver, acfg);
         }
-        let types = toolchain_requests(spec.kwargs.get("toolchains"));
+        let mut types = toolchain_requests(spec.kwargs.get("toolchains"));
+        // Subrules own toolchains too: resolve those of every subrule the rule declares
+        // (transitively) alongside the rule's own.
+        let declared_subrules = spec
+            .kwargs
+            .get("subrules")
+            .and_then(|v| zel_starlark::eval::builtins::value_to_sequence(v).ok())
+            .unwrap_or_default();
+        merge_subrule_toolchain_requests(&mut types, &declared_subrules);
         let mut rule_ecw: Vec<Label> = spec
             .kwargs
             .get("exec_compatible_with")

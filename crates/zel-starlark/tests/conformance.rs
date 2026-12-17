@@ -669,3 +669,26 @@ if True: g = 7; h = 8
         .unwrap();
     assert_eq!(stmts.len(), 3);
 }
+
+#[test]
+fn test_proto_encode_text_kwarg_range_and_provider_instance() {
+    let mut ctx = EvalContext::default();
+    ctx.globals
+        .insert("provider".into(), Value::BuiltinFunction("provider".into()));
+    ctx.eval_str(
+        r#"
+P = provider()
+txt = proto.encode_text(x = struct(r = range(2), p = P(a = 1)))
+top = proto.encode_text(P(b = "s"))
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        ctx.globals.get("txt"),
+        Some(&Value::String("p {\n  a: 1\n}\nr: 0\nr: 1\n".to_string()))
+    );
+    assert_eq!(
+        ctx.globals.get("top"),
+        Some(&Value::String("b: \"s\"\n".to_string()))
+    );
+}
