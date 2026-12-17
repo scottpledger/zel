@@ -705,6 +705,20 @@ fn initial_value(opt: &ConfigOption, host_cpu: &str) -> ConfigValue {
     convert_raws(opt, &raws, &canonical_label_default, host_cpu).unwrap_or(ConfigValue::Null)
 }
 
+/// Java `String.hashCode()`.
+pub fn java_string_hash(s: &str) -> i32 {
+    let mut h: i32 = 0;
+    for u in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(i32::from(u));
+    }
+    h
+}
+
+/// Java `BuildOptions.hashCode()`: `31 + checksum().hashCode()`.
+pub fn options_hash_code(o: &BuildOptions) -> i32 {
+    31i32.wrapping_add(java_string_hash(&o.checksum()))
+}
+
 /// Full option state of a configuration.
 #[derive(Debug, Clone)]
 pub struct BuildOptions {
@@ -1036,9 +1050,29 @@ impl BuildOptions {
             let v = get(&o, from);
             o.set(to, v);
         }
-        // ExecTransitionFinalizer: state copied from the source configuration.
+        // `ExecTransitionFinalizer`: the platform becomes the execution platform, then the exec
+        // configuration distinguisher is applied, and only afterwards the remaining options are
+        // copied from the source configuration (so `full_hash` does not cover them).
+        if let Some(v) = orig.get("flag_alias") {
+            o.set("flag_alias", v.clone());
+        }
+        o.set(
+            "platforms",
+            ConfigValue::List(vec![exec_platform.to_string()]),
+        );
+        let distinguisher = orig
+            .get("experimental_exec_configuration_distinguisher")
+            .map(|v| v.display().to_ascii_uppercase());
+        let suffix = match distinguisher.as_deref() {
+            Some("LEGACY") => format!("exec-{:X}", java_string_hash(exec_platform) as u32),
+            Some("FULL_HASH") => {
+                // `result.hashCode()` of the options with `platform_suffix = ""`.
+                o.set("platform_suffix", ConfigValue::Scalar(String::new()));
+                format!("exec-{:X}", options_hash_code(&o) as u32)
+            }
+            _ => "exec".to_string(),
+        };
         for name in [
-            "flag_alias",
             "modify_execution_info",
             "experimental_override_platform_cpu_name",
             "incompatible_disable_select_on",
@@ -1048,23 +1082,6 @@ impl BuildOptions {
                 o.set(name, v.clone());
             }
         }
-        o.set(
-            "platforms",
-            ConfigValue::List(vec![exec_platform.to_string()]),
-        );
-        let suffix = if orig
-            .get("experimental_exec_configuration_distinguisher")
-            .map(|v| v.display().to_ascii_uppercase())
-            == Some("LEGACY".to_string())
-        {
-            let mut h: i32 = 0;
-            for u in exec_platform.encode_utf16() {
-                h = h.wrapping_mul(31).wrapping_add(u as i32);
-            }
-            format!("exec-{:X}", h as u32)
-        } else {
-            "exec".to_string()
-        };
         o.set("platform_suffix", ConfigValue::Scalar(suffix));
         o
     }

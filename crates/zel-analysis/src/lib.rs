@@ -988,22 +988,32 @@ impl BuildConfigurationKey {
         let mut base = format!("{}-{}", cpu_part, self.compilation_mode);
         if self.is_exec {
             base.push_str("-exec");
-            if self
+            let distinguisher = self
                 .native
                 .get("experimental_exec_configuration_distinguisher")
-                .map(|n| n.value.display().to_ascii_uppercase())
-                == Some("LEGACY".to_string())
-            {
+                .map(|n| n.value.display().to_ascii_uppercase());
+            if distinguisher.as_deref() == Some("LEGACY") {
                 let plat = self
                     .platforms
                     .first()
                     .map(String::as_str)
                     .unwrap_or("@@platforms//host:host");
-                let mut h: i32 = 0;
-                for u in plat.encode_utf16() {
-                    h = h.wrapping_mul(31).wrapping_add(u as i32);
+                base.push_str(&format!(
+                    "-{:X}",
+                    build_options::java_string_hash(plat) as u32
+                ));
+            } else if distinguisher.as_deref() == Some("FULL_HASH") {
+                // `ExecutionTransitionFactory`: `platform_suffix = exec-<hash of the whole
+                // configuration>`; the suffix is already `exec-...` so drop the `-exec` pushed above.
+                let suffix = self
+                    .untrimmed_build_options()
+                    .get("platform_suffix")
+                    .map(|v| v.display())
+                    .unwrap_or_default();
+                if let Some(hash) = suffix.strip_prefix("exec-") {
+                    base.push('-');
+                    base.push_str(hash);
                 }
-                base.push_str(&format!("-{:08X}", h as u32));
             } else if !self.platform_in_output_dir() {
                 base.push_str("-ST-d57f47055a04");
             }
@@ -3272,6 +3282,59 @@ mod tests {
         assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
         cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
         assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
+    }
+
+    #[test]
+    fn exec_configuration_distinguisher_full_hash_names_exec_dir_after_options_hash() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "opt");
+        let set = |cfg: &mut BuildConfigurationKey, v: &str| {
+            cfg.native.insert(
+                "experimental_exec_configuration_distinguisher".into(),
+                NativeSetting {
+                    raw: v.into(),
+                    value: build_options::ConfigValue::Scalar(v.to_ascii_uppercase()),
+                },
+            );
+        };
+        set(&mut cfg, "full_hash");
+        let exec = cfg.to_exec();
+        let opts = exec.untrimmed_build_options();
+        let suffix = opts.get("platform_suffix").unwrap().display();
+        let hash = suffix.strip_prefix("exec-").expect("exec-<hash> suffix");
+        // `exec-%X` of `BuildOptions.hashCode()` taken with `platform_suffix = ""`.
+        let mut hashed = opts.clone();
+        hashed.set(
+            "platform_suffix",
+            build_options::ConfigValue::Scalar(String::new()),
+        );
+        assert_eq!(
+            hash,
+            format!("{:X}", build_options::options_hash_code(&hashed) as u32)
+        );
+        assert_eq!(exec.base_mnemonic(), format!("{host_cpu}-opt-exec-{hash}"));
+        // A different option yields a different exec directory.
+        let mut other = cfg.clone();
+        other.native.insert(
+            "host_copt".into(),
+            NativeSetting {
+                raw: "-DX".into(),
+                value: build_options::ConfigValue::List(vec!["-DX".into()]),
+            },
+        );
+        assert_ne!(other.to_exec().base_mnemonic(), exec.base_mnemonic());
+        // `legacy` hashes the execution platform instead; `off` keeps a plain `exec`.
+        set(&mut cfg, "legacy");
+        let h = build_options::java_string_hash("@@platforms//host:host") as u32;
+        assert_eq!(
+            cfg.to_exec().base_mnemonic(),
+            format!("{host_cpu}-opt-exec-{h:X}")
+        );
+        set(&mut cfg, "off");
+        assert_eq!(
+            cfg.to_exec().base_mnemonic(),
+            format!("{host_cpu}-opt-exec")
+        );
     }
 
     #[test]
