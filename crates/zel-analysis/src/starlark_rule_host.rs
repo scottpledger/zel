@@ -417,7 +417,7 @@ fn files_to_run_for(deps: Option<&Vec<Arc<ConfiguredTarget>>>, exe: &Value) -> V
 }
 
 /// The scope (subrule definition) of a live `subrule_ctx`, or the "locked" error.
-pub(crate) fn subrule_scope(st: &CtxState, id: &str) -> Result<Arc<zel_packages::aspect::SubruleDef>, StarlarkError> {
+fn subrule_scope(st: &CtxState, id: &str) -> Result<Arc<zel_packages::aspect::SubruleDef>, StarlarkError> {
     let id: u64 = id.parse().unwrap_or(0);
     st.subrule_scopes
         .lock()
