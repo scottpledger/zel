@@ -200,8 +200,16 @@ fn host_method(
                 let mut list: Vec<Value> = Vec::new();
                 for d in &def.toolchains {
                     let k = transform_toolchain_key(st, ctx, d)?;
-                    if let Ok(l) = Label::parse_canonical(&k) {
-                        list.push(Value::Label(l));
+                    // Only types that actually resolved (optional ones may not have).
+                    if st
+                        .inputs
+                        .toolchains
+                        .keys()
+                        .any(|c| *c == k || (k.starts_with("//") && c.starts_with("@@") && c.ends_with(&k)))
+                    {
+                        if let Ok(l) = Label::parse_canonical(&k) {
+                            list.push(Value::Label(l));
+                        }
                     }
                 }
                 Ok(mk_list(list))

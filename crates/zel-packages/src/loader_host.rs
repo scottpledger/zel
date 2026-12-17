@@ -3333,7 +3333,23 @@ impl PackageLoader {
                     .map_err(|_| herr(ctx, type_mismatch(k, v, "sequence", "subrule"))),
             }
         };
-        let toolchains = seq("toolchains")?;
+        // Resolve string toolchain types against the defining package/repo mapping now, so
+        // later consumers (rule and aspect toolchain resolution) see canonical labels.
+        let mapping = self.cfg.lookup.resolver.mapping(owner.repository());
+        let cctx = ConvertCtx {
+            pkg: owner,
+            mapping: &mapping,
+            rule_class: "subrule",
+        };
+        let toolchains: Vec<Value> = seq("toolchains")?
+            .into_iter()
+            .map(|v| match &v {
+                Value::String(s) if s.starts_with('@') || s.starts_with("//") || s.starts_with(':') => {
+                    crate::attr::convert_label(s, &cctx).map(Value::Label).unwrap_or(v)
+                }
+                _ => v,
+            })
+            .collect();
         let raw_fragments = seq("fragments")?;
         let mut fragments = Vec::with_capacity(raw_fragments.len());
         for fv in raw_fragments {
