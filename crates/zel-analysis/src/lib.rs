@@ -765,6 +765,9 @@ impl BuildConfigurationKey {
         }
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
             Some("platforms") => true,
+            // Options explicit in the directory name stay recorded for the legacy naming scheme
+            // (`affected by Starlark transition` is copied to the exec configuration).
+            Some("cpu" | "compilation_mode" | "platform_suffix") => true,
             Some(name) => is_preserved_native(name),
             None => keep_starlark(k),
         };
@@ -928,6 +931,10 @@ impl BuildConfigurationKey {
         b.transition_baseline.clear();
         b.post_exec.clear();
         b.keep_test_exec = false;
+        b.core_only = false;
+        b.test_options_trimmed = false;
+        b.platform_mapping_applied = false;
+        b.flag_scopes.retain(|k, _| b.flag_values.contains_key(k));
         let overridden: Vec<String> = self
             .options
             .keys()
