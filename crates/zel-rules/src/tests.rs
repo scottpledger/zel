@@ -324,11 +324,17 @@ bin(name = "x", deps = [":a", ":b"])
     ]);
     let ct = ws.analyze("//:x").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
+    let default_shell = zel_analysis::command_helper::resolve_shell_with(
+        None,
+        &Default::default(),
+        std::env::var("BAZEL_SH").ok().as_deref(),
+        std::env::consts::OS,
+    );
     assert_eq!(mn, "MyGen");
     assert_eq!(
         argv,
         vec![
-            "/bin/bash",
+            default_shell.as_str(),
             "-c",
             "echo hi > $1",
             "",
@@ -349,6 +355,35 @@ bin(name = "x", deps = [":a", ":b"])
         Some("Generating x.out for //:x")
     );
     assert_eq!(a.env["A"], "b");
+}
+
+#[test]
+fn run_shell_spills_long_commands_and_honors_requires_darwin() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "echo " + "x" * 70000 + " > $1",
+        arguments = [out.path],
+        execution_requirements = {"requires-darwin": ""},
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+r = rule(implementation = _impl)
+"#,
+        ),
+        ("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"x\")\n"),
+    ]);
+    let ct = ws.analyze("//:x").unwrap();
+    let (_, argv, inputs, _) = spawn_of(&ct, 1);
+    assert_eq!(argv[0], "/bin/bash");
+    assert!(argv[1].ends_with(".run_shell_0.sh"), "{argv:?}");
+    assert_eq!(argv[2], "bazel-out/k8-fastbuild/bin/x.out");
+    assert!(inputs.contains(&argv[1]));
 }
 
 #[test]
@@ -603,7 +638,15 @@ genrule(
     let ct = ws.analyze("//p:g").unwrap();
     let (mn, argv, inputs, outputs) = spawn_of(&ct, 0);
     assert_eq!(mn, "Genrule");
-    assert_eq!(argv[0], "/bin/bash");
+    assert_eq!(
+        argv[0],
+        zel_analysis::command_helper::resolve_shell_with(
+            None,
+            &Default::default(),
+            std::env::var("BAZEL_SH").ok().as_deref(),
+            std::env::consts::OS,
+        )
+    );
     assert_eq!(argv[1], "-c");
     assert_eq!(
         argv[2],
