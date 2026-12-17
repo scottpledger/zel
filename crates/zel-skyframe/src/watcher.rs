@@ -848,7 +848,7 @@ mod linux {
         pub fn sync_watches(&self, evaluator: &InMemoryMemoizingEvaluator) -> bool {
             let nodes = evaluator.snapshot_values(&[
                 SkyFunctionName::FILE_STATE,
-                SkyFunctionName::DIRECTORY_LISTING,
+                SkyFunctionName::DIRECTORY_LISTING_STATE,
             ]);
             let mut state = self.state.lock().unwrap();
             let mut all_already_covered = true;
@@ -941,7 +941,7 @@ mod linux {
 
             let nodes = evaluator.snapshot_values(&[
                 SkyFunctionName::FILE_STATE,
-                SkyFunctionName::DIRECTORY_LISTING,
+                SkyFunctionName::DIRECTORY_LISTING_STATE,
             ]);
 
             let (view, unwatched_indices) = {

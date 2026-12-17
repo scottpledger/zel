@@ -2646,7 +2646,7 @@ fn execute_action_with_rewind(
             let target = execroot.get_relative_str(p);
             fs.read_symbolic_link_raw(&target)
                 .ok()
-                .map(|t| digest.hex(t.as_bytes()))
+                .map(|t| digest.hex_unresolved_symlink(&t))
         } else if let Some(fc) = &opts.file_cache {
             if let Some(src_art) = source_by_exec.get(p) {
                 match fc.get_artifact_metadata(src_art) {
@@ -2740,7 +2740,7 @@ fn execute_action_with_rewind(
         if o.is_unresolved_symlink {
             fs.read_symbolic_link_raw(&p)
                 .ok()
-                .map(|t| digest.hex(t.as_bytes()))
+                .map(|t| digest.hex_unresolved_symlink(&t))
         } else {
             hybrid_path_digest(digest, fs, execroot, rel, remote_runner, check_ttl)
         }

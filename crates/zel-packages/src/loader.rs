@@ -226,6 +226,9 @@ struct BzlModule {
     /// the Bazel binary, which has no counterpart here).
     digest: [u8; 32],
     observed_files: Vec<(PathFragment, [u8; 32])>,
+    /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
+    /// every importer, also when the module is served from the cache.
+    warnings: Vec<PackageEvent>,
 }
 
 /// Failure to load a `.bzl` file.
@@ -819,9 +822,27 @@ impl PackageLoader {
                         })
                     }
                 };
+                let utf8_warning = match check_starlark_utf8(
+                    self.cfg.semantics.incompatible_enforce_starlark_utf8,
+                    &build_file,
+                    &bytes,
+                ) {
+                    Utf8Check::Ok => None,
+                    Utf8Check::Warning(ev) => Some(ev),
+                    Utf8Check::Error(ev, message) => {
+                        return Err(PackageLoadError {
+                            message: format!("error loading package '{pkg_display}': {message}"),
+                            events: vec![ev],
+                            repo_fetch_error: None,
+                        })
+                    }
+                };
                 let source = zel_starlark::source_from_bytes(&bytes);
-                let (pkg, fatal) =
+                let (mut pkg, fatal) =
                     self.evaluate_source_impl(id, &build_file, &source, Some(&bytes), target_name);
+                if let Some(ev) = utf8_warning {
+                    pkg.events.insert(0, ev);
+                }
                 match fatal {
                     None => Ok(pkg),
                     Some(msg) => Err(PackageLoadError {
@@ -991,7 +1012,15 @@ impl PackageLoader {
             st.args.default_testonly = Some(true);
         }
         // repo() defaults from REPO.bazel apply to every package of the repository.
-        match eval_repo_file_checked(self.fs(), &repo_root, id.repository(), &st.mapping) {
+        let mut repo_file_warnings: Vec<PackageEvent> = Vec::new();
+        match eval_repo_file_checked(
+            self.fs(),
+            &repo_root,
+            id.repository(),
+            &st.mapping,
+            self.cfg.semantics.incompatible_enforce_starlark_utf8,
+            &mut repo_file_warnings,
+        ) {
             Ok(Some((_, repo_args))) => {
                 st.args.merge_from(&repo_args);
             }
@@ -1019,6 +1048,7 @@ impl PackageLoader {
         if st.args.default_visibility.is_none() {
             st.args.default_visibility = self.cfg.default_visibility.clone();
         }
+        st.events.extend(repo_file_warnings);
         let state = Arc::new(Mutex::new(st));
 
         let mut ctx = EvalContext::new(pkg_dir.clone(), Some(Arc::clone(&self.cfg.lookup.fs)));
@@ -1587,6 +1617,7 @@ impl PackageLoader {
                             return Err(vis_err);
                         }
                     }
+                    sink.lock().unwrap().extend(m.warnings.iter().cloned());
                     child_digests
                         .lock()
                         .unwrap()
@@ -1811,6 +1842,7 @@ impl PackageLoader {
                             visibility: BzlVisibility::Public,
                             digest: [0u8; 32],
                             observed_files: Vec::new(),
+                            warnings: Vec::new(),
                         })
                     })
                     .map_err(|message| BzlError {
@@ -2426,6 +2458,24 @@ impl PackageLoader {
             },
         })?;
         let own_hash = zel_util::sha256::digest(&bytes);
+        let mut utf8_warning = None;
+        if !is_builtins {
+            match check_starlark_utf8(
+                self.cfg.semantics.incompatible_enforce_starlark_utf8,
+                path,
+                &bytes,
+            ) {
+                Utf8Check::Ok => {}
+                Utf8Check::Warning(ev) => utf8_warning = Some(ev),
+                Utf8Check::Error(ev, message) => {
+                    return Err(BzlError {
+                        events: vec![ev],
+                        message,
+                        observed_files: vec![(path.clone(), Some(own_hash))],
+                    })
+                }
+            }
+        }
         let mut ctx = EvalContext::new(
             path.parent_directory().unwrap_or_else(PathFragment::empty),
             Some(Arc::clone(&self.cfg.lookup.fs)),
@@ -2573,6 +2623,9 @@ impl PackageLoader {
             .take()
             .unwrap_or(BzlVisibility::Public);
         let mut events: Vec<PackageEvent> = std::mem::take(&mut *sink.lock().unwrap());
+        if let Some(ev) = utf8_warning {
+            events.insert(0, ev);
+        }
         if let Some(prints) = ctx.captured_prints.take() {
             for (loc, msg) in prints {
                 events.push(PackageEvent {
@@ -2703,6 +2756,11 @@ impl PackageLoader {
                 visibility: recorded_visibility,
                 digest: module_digest,
                 observed_files,
+                warnings: events
+                    .iter()
+                    .filter(|e| e.kind == EventKind::Warning)
+                    .cloned()
+                    .collect(),
             }),
             ctx.globals,
         ))
@@ -3027,8 +3085,49 @@ pub fn parse_repo_file_checked(
         repo_root,
         &RepositoryName::main(),
         &RepositoryMapping::always_fallback(),
+        // No semantics are available to this entry point (it only needs `ignore_directories`).
+        zel_starlark::Utf8EnforcementMode::Off,
+        &mut Vec::new(),
     )
     .map(|result| result.map(|(file, _)| file))
+}
+
+/// Message of Bazel's `StarlarkUtil.UTF8_WARNING`-style event for a file that is not valid UTF-8.
+const INVALID_UTF8_MESSAGE: &str = "not a valid UTF-8 encoded file; this can lead to inconsistent behavior and will be disallowed in a future version of Bazel";
+
+/// Outcome of the `--incompatible_enforce_starlark_utf8` check (`StarlarkUtil.checkUtf8`).
+enum Utf8Check {
+    Ok,
+    /// `WARNING`: the file is still loaded; the event is reported against it.
+    Warning(PackageEvent),
+    /// `ERROR`: the file is not loaded. Carries the error event and the exception message.
+    Error(PackageEvent, String),
+}
+
+fn check_starlark_utf8(
+    mode: zel_starlark::Utf8EnforcementMode,
+    path: &PathFragment,
+    bytes: &[u8],
+) -> Utf8Check {
+    use zel_starlark::Utf8EnforcementMode as M;
+    if mode == M::Off || std::str::from_utf8(bytes).is_ok() {
+        return Utf8Check::Ok;
+    }
+    let location = Some(path.path_string().to_string());
+    if mode == M::Warning {
+        return Utf8Check::Warning(PackageEvent {
+            kind: EventKind::Warning,
+            location,
+            message: INVALID_UTF8_MESSAGE.to_string(),
+        });
+    }
+    let detail = format!(
+        "{INVALID_UTF8_MESSAGE}. For a temporary workaround, see the --incompatible_enforce_starlark_utf8 flag."
+    );
+    Utf8Check::Error(
+        PackageEvent::error(location, detail),
+        format!("{}: {INVALID_UTF8_MESSAGE}", path.path_string()),
+    )
 }
 
 fn eval_repo_file_checked(
@@ -3036,6 +3135,8 @@ fn eval_repo_file_checked(
     repo_root: &PathFragment,
     repo: &RepositoryName,
     repo_mapping: &RepositoryMapping,
+    utf8: zel_starlark::Utf8EnforcementMode,
+    warnings: &mut Vec<PackageEvent>,
 ) -> Result<Option<(RepoFile, PackageArgs)>, String> {
     let path = repo_root.get_relative_str("REPO.bazel");
     let bytes = match fs.read_file(&path) {
@@ -3043,6 +3144,11 @@ fn eval_repo_file_checked(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("error reading REPO.bazel file at {path}: {e}")),
     };
+    match check_starlark_utf8(utf8, &path, &bytes) {
+        Utf8Check::Ok => {}
+        Utf8Check::Warning(ev) => warnings.push(ev),
+        Utf8Check::Error(_, _) => return Err(format!("error reading REPO.bazel file at {path}")),
+    }
     #[derive(Default, Clone)]
     struct RepoEvalState {
         file: RepoFile,

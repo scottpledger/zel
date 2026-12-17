@@ -97,6 +97,17 @@ impl DigestFunction {
         to_hex(&self.hash(data))
     }
 
+    /// Digest of an unresolved symlink's target string (`FileArtifactValue.createForUnresolvedSymlink`):
+    /// the digest of the link target with byte 0 XORed with `0xff`, so a symlink to `foo` never
+    /// shares a digest with a regular file whose contents are `foo`.
+    pub fn hex_unresolved_symlink(self, target: &str) -> String {
+        let mut d = self.hash(target.as_bytes());
+        if let Some(b) = d.first_mut() {
+            *b ^= 0xff;
+        }
+        to_hex(&d)
+    }
+
     /// Digest of a file's contents.
     pub fn hex_file(self, path: &std::path::Path) -> std::io::Result<String> {
         Ok(self.hex(&std::fs::read(path)?))
@@ -590,6 +601,19 @@ pub fn blake3(data: &[u8]) -> [u8; 32] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unresolved_symlink_digest_differs_from_file_digest() {
+        for f in DigestFunction::ALL {
+            let file = f.hex(b"foo");
+            let link = f.hex_unresolved_symlink("foo");
+            assert_ne!(file, link);
+            // Only byte 0 differs, and it is flipped.
+            assert_eq!(file[2..], link[2..]);
+            let b0 = u8::from_str_radix(&file[..2], 16).unwrap();
+            assert_eq!(format!("{:02x}", b0 ^ 0xff), link[..2]);
+        }
+    }
 
     #[test]
     fn sha1_vectors() {

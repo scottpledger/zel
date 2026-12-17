@@ -260,7 +260,7 @@ impl DiffAwareness for StatDiffAwareness {
     ) -> ModifiedFileSet {
         let nodes = evaluator.snapshot_values(&[
             SkyFunctionName::FILE_STATE,
-            SkyFunctionName::DIRECTORY_LISTING,
+            SkyFunctionName::DIRECTORY_LISTING_STATE,
         ]);
         if nodes.is_empty() {
             return ModifiedFileSet::Nothing;
@@ -334,7 +334,7 @@ impl DiffAwareness for ExplicitDiffAwareness {
         let set: std::collections::HashSet<PathFragment> = paths.iter().cloned().collect();
         for (k, _) in evaluator.snapshot_values(&[
             SkyFunctionName::FILE_STATE,
-            SkyFunctionName::DIRECTORY_LISTING,
+            SkyFunctionName::DIRECTORY_LISTING_STATE,
         ]) {
             match &k {
                 SkyKey::FileState(rp) if set.contains(&rp.as_path()) => keys.push(k.clone()),
@@ -368,7 +368,7 @@ pub fn apply_diff(evaluator: &InMemoryMemoizingEvaluator, diff: &ModifiedFileSet
         ModifiedFileSet::EverythingModified | ModifiedFileSet::EverythingDeleted => {
             let all_fs_keys = evaluator.keys_by_function(&[
                 SkyFunctionName::FILE_STATE,
-                SkyFunctionName::DIRECTORY_LISTING,
+                SkyFunctionName::DIRECTORY_LISTING_STATE,
             ]);
             evaluator.invalidate(&all_fs_keys)
         }
