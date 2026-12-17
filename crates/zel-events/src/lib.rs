@@ -334,6 +334,15 @@ pub trait EventHandler: Send + Sync {
     fn handle(&self, event: &Event);
     /// Flushes any buffered output (partial lines, progress bar).
     fn flush(&self) {}
+    /// `AnnounceBuildEventTransportsEvent`: the transports as `(identity, name)`.
+    fn bep_transports_announced(&self, _transports: &[(usize, String)]) {}
+    /// `BuildEventTransportClosedEvent`: matched by transport identity.
+    fn bep_transport_closed(&self, _id: usize) {}
+}
+
+/// Identity of a transport (its allocation address), as Bazel matches closed transports.
+fn transport_id(t: &Arc<dyn BuildEventTransport>) -> usize {
+    Arc::as_ptr(t) as *const () as usize
 }
 
 struct BepState {
@@ -579,6 +588,17 @@ impl Reporter {
                 Err(e) => errors.push(e),
             }
         }
+        let announced: Vec<(usize, String)> = st
+            .transports
+            .iter()
+            .map(|t| (transport_id(t), t.name()))
+            .collect();
+        drop(st);
+        if !announced.is_empty() {
+            for h in self.handlers.lock().unwrap().clone() {
+                h.bep_transports_announced(&announced);
+            }
+        }
         errors
     }
 
@@ -717,9 +737,18 @@ impl Reporter {
 
     /// Closes the BEP stream (aborting unposted announced events) and its transports.
     pub fn finish_bep(&self) {
-        let s = self.bep.lock().unwrap().streamer.clone();
+        let (s, ids) = {
+            let st = self.bep.lock().unwrap();
+            let ids: Vec<usize> = st.transports.iter().map(transport_id).collect();
+            (st.streamer.clone(), ids)
+        };
         if let Some(s) = s {
             s.close();
+            for h in self.handlers.lock().unwrap().clone() {
+                for id in &ids {
+                    h.bep_transport_closed(*id);
+                }
+            }
         }
     }
 
