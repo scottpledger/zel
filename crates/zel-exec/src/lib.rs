@@ -3371,9 +3371,19 @@ fn execute_action_with_rewind(
                 let out_abs = execroot.get_relative(&o.exec_path);
                 let _ = fs.delete(&out_abs);
                 if o.is_tree_artifact {
-                    fs.create_directory_and_parents(&out_abs)?;
+                    fs.create_directory_and_parents(&out_abs).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("creating output directory {}: {e}", out_abs.path_string()),
+                        )
+                    })?;
                 } else if let Some(parent) = out_abs.parent_directory() {
-                    fs.create_directory_and_parents(&parent)?;
+                    fs.create_directory_and_parents(&parent).map_err(|e| {
+                        io::Error::new(
+                            e.kind(),
+                            format!("creating output directory {}: {e}", parent.path_string()),
+                        )
+                    })?;
                 }
             }
             // `add_all(tree_artifact)` placeholders expand to the files of the (now produced)
