@@ -2029,7 +2029,6 @@ impl BuildObserver {
         if self.bep_enabled {
             let r = &self.reporter;
             let s = r.bep_streamer();
-            let base_dir_for_logs = self.working_dir.lock().unwrap().clone();
             if code == ExitCode::INTERRUPTED {
                 s.add_abort_reason("USER_INTERRUPTED", "");
             } else if self.perform_build || code != ExitCode::SUCCESS {
@@ -2072,7 +2071,6 @@ impl BuildObserver {
             let mut entries = self.build_tool_log_entries(
                 &text,
                 profile_file.as_ref(),
-                base_dir_for_logs.as_deref(),
                 critical_path_ns,
                 analysis_ran,
             );
@@ -2240,7 +2238,6 @@ impl BuildObserver {
         &self,
         stderr_text: &str,
         profile_file: Option<&(String, String)>,
-        working_dir: Option<&str>,
         critical_path_ns: i64,
         analysis_ran: bool,
     ) -> Vec<bep::BepLogFile> {
@@ -2282,7 +2279,10 @@ impl BuildObserver {
             analysis_ran,
             self.actions.exec_log.is_some(),
         ) {
-            let path = resolve_bep_file_path(raw, working_dir);
+            // `ExecutionLogWriter` writes the path as given, relative to the server's directory.
+            let path = std::path::absolute(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| raw.clone());
             if std::path::Path::new(&path).exists() {
                 logs.push(bep::BepLogFile::LocalPath {
                     name: "execution_log.binpb.zst".to_string(),
@@ -2330,10 +2330,12 @@ impl BuildObserver {
                     }
                 }
             } else {
-                // `Profiler` destinations are relative to the workspace (`WORKSPACE_OR_HOME`).
-                let ws = self.workspace_dir.lock().unwrap().clone();
-                let resolved = resolve_bep_file_path(path, Some(ws.as_str()));
-                let p = PathFragment::create(&resolved);
+                // The profile is written where the path points from the server's directory; list
+                // that same absolute location in `BuildToolLogs`.
+                let resolved = std::path::absolute(path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                let p = PathFragment::create(path);
                 if let Err(e) = self.profiler.write_to(fs, &p) {
                     self.reporter.handle(Event::error(
                         None,
