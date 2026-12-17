@@ -3458,7 +3458,7 @@ fn execute_action_with_rewind(
                     ("BUILD_TIMESTAMP".to_string(), "0".to_string()),
                     (
                         "FORMATTED_DATE".to_string(),
-                        "1970 Jan 1 00 00 00 Thu".to_string(),
+                        "1970 Jan 01 00 00 00 Thu".to_string(),
                     ),
                 ])
             } else {
