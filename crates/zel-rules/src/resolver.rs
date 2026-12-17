@@ -2648,7 +2648,8 @@ impl DepResolver for TargetResolver {
         let list = zel_starlark::Value::List(Arc::new(Mutex::new(
             zel_starlark::StarlarkList::new(def.toolchains.clone()),
         )));
-        let types = crate::toolchain_requests(Some(&list));
+        let mut types = crate::toolchain_requests(Some(&list));
+        crate::merge_subrule_toolchain_requests(&mut types, &def.subrules);
         let ecw: Vec<Label> = def
             .exec_compatible_with
             .iter()
