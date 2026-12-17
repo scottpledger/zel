@@ -2475,8 +2475,8 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
 
 /// Exec path of a test's `InstrumentedFileManifestAction` output
 /// (`<bin>/<package>/<name>.instrumented_files`).
-fn coverage_manifest_exec_path(ct: &ConfiguredTarget) -> String {
-    Artifact::derived(
+fn coverage_manifest_exec_path(ct: &ConfiguredTarget, parsed: &ParsedCommandOptions) -> String {
+    Artifact::derived_with_layout(
         &ct.configuration.mnemonic(),
         PathFragment::create(&format!(
             "{}.instrumented_files",
@@ -2487,6 +2487,7 @@ fn coverage_manifest_exec_path(ct: &ConfiguredTarget) -> String {
                 .path_string()
         )),
         ct.label.clone(),
+        opt_bool(parsed, "experimental_sibling_repository_layout", false),
     )
     .exec_path
     .path_string()
@@ -2773,7 +2774,7 @@ pub(crate) fn run_tests(
                 }
                 pre_actions.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
                     owner: owner.clone(),
-                    output: coverage_artifact(&coverage_manifest_exec_path(ct), owner),
+                    output: coverage_artifact(&coverage_manifest_exec_path(ct, parsed), owner),
                     content: body.into_bytes(),
                     is_executable: false,
                     inputs: Vec::new(),
@@ -3069,7 +3070,10 @@ pub(crate) fn run_tests(
         let shard_count = effective_shard_count(attrs.shard_count, sharding_strategy.as_deref())
             .unwrap_or(attrs.shard_count);
         let coverage_manifest = if input.coverage {
-            Some(PathBuf::from(input.execroot.path_string()).join(coverage_manifest_exec_path(ct)))
+            Some(
+                PathBuf::from(input.execroot.path_string())
+                    .join(coverage_manifest_exec_path(ct, parsed)),
+            )
         } else {
             None
         };
