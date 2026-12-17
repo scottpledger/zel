@@ -23,20 +23,17 @@ fn err(src: &str) -> String {
 
 #[test]
 fn float_rejects_invalid_strings_and_overflow() {
-    for s in [
-        "infinity",
-        " 1 ",
-        "1e309",
-        "-infinity",
-        "nan(1)",
-        "0x10",
-        "1_0",
-        "",
-    ] {
+    for s in ["infinity", "1e309", "nan(1)", "0x10", "1_0", ""] {
         let e = err(&format!("x = float({s:?})\n"));
-        assert!(e.contains("could not convert string to float"), "{s}: {e}");
+        assert!(
+            e.contains("invalid float literal")
+                || e.contains("floating-point number too large")
+                || e.contains("empty string"),
+            "{s}: {e}"
+        );
     }
     ok("assert_ = float('inf') > 1e308 and float('-inf') < 0 and float('1e308') > 0\nx = float('NaN')\n");
+    ok("assert_ = float('INF') > 1e308 and float('-Infinity') < 0 and float(' 1 ') == 1.0\nx = float('nAn')\n");
     ok("x = float('.5') + float('5.') + float('1E3') + float('-1e-2')\n");
 }
 
@@ -86,7 +83,11 @@ fn json_decode_rfc8259() {
 
 #[test]
 fn str_format_fields_and_indices() {
-    ok("assert_ = '{a.b}'.format(**{'a.b': 1}) == '1'\nx = '{a b}'.format(**{'a b': 2})\n");
+    ok("x = '{a b}'.format(**{'a b': 2})\n");
+    for f in ["{a.b}", "{a[0]}", "{a,b}", "{a]}"] {
+        let e = err(&format!("x = {f:?}.format(a = 1)\n"));
+        assert!(e.contains("Invalid character"), "{f}: {e}");
+    }
     let e = err("x = '{} {0}'.format(1)\n");
     assert!(e.contains("Cannot mix manual and automatic"), "{e}");
     // Mixing is reported before the negative index check.
@@ -135,7 +136,10 @@ fn fail_print_and_set_flags() {
         ..StarlarkSemantics::default()
     };
     let e = c.eval_str("x = set([1])\n").unwrap_err().0;
-    assert!(e.contains("'set' is not defined"), "{e}");
+    assert!(
+        e.contains("Use of set() requires --experimental_enable_starlark_set"),
+        "{e}"
+    );
     ok("x = set([1])\n");
 }
 

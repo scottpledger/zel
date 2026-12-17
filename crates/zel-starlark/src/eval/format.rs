@@ -203,6 +203,13 @@ pub fn str_format(
             let field: String = chars[start..end].iter().collect();
             i = end + 1; // move past `}`
 
+            // Bazel's FormatParser.ILLEGAL_IN_FIELD.
+            if let Some(fc) = field.chars().find(|c| matches!(c, '.' | '[' | ']' | ',')) {
+                return Err(StarlarkError(format!(
+                    "Invalid character '{fc}' inside replacement field"
+                )));
+            }
+
             if field.is_empty() {
                 // Automatic numbering
                 if mode == Some(false) {
@@ -219,7 +226,12 @@ pub fn str_format(
                 }
                 output.push_str(&args[auto_idx].to_string());
                 auto_idx += 1;
-            } else if let Ok(idx) = field.parse::<i32>() {
+            } else if let Some(idx) = field
+                .chars()
+                .all(|c| c.is_ascii_digit() || c == '-')
+                .then(|| field.parse::<i32>().ok())
+                .flatten()
+            {
                 // Manual numbering
                 if mode == Some(true) {
                     return Err(StarlarkError(

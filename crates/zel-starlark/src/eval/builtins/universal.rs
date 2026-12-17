@@ -506,28 +506,44 @@ pub fn eval_universal_function_with_semantics(
                         0.0
                     }
                 }
-                Value::String(s) => match s.as_str() {
-                    "NaN" | "nan" | "+NaN" | "+nan" | "-NaN" | "-nan" => f64::NAN,
-                    "+Inf" | "+inf" | "Inf" | "inf" => f64::INFINITY,
-                    "-Inf" | "-inf" => f64::NEG_INFINITY,
-                    other => {
-                        let err = || {
-                            StarlarkError(format!("could not convert string to float: {other:?}"))
-                        };
-                        // Rust's parser accepts "infinity"/"nan" spellings that Bazel
-                        // rejects; only digits, sign, '.', and exponent are valid here.
-                        if !other.bytes().all(|c| {
-                            c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')
-                        }) {
-                            return Err(err());
+                Value::String(s) => {
+                    // Mirrors MethodLibrary.floatForStarlark.
+                    let eq = |t: &str| s.eq_ignore_ascii_case(t);
+                    if s.is_empty() {
+                        return Err(StarlarkError("empty string".to_string()));
+                    }
+                    let last = s.chars().last().map(|c| c.to_ascii_lowercase());
+                    if matches!(last, Some('n' | 'f' | 'y')) {
+                        if eq("nan") || eq("+nan") || eq("-nan") {
+                            f64::NAN
+                        } else if eq("inf") || eq("+inf") || eq("+infinity") {
+                            f64::INFINITY
+                        } else if eq("-inf") || eq("-infinity") {
+                            f64::NEG_INFINITY
+                        } else {
+                            return Err(StarlarkError(format!("invalid float literal: {s}")));
                         }
-                        let f = other.parse::<f64>().map_err(|_| err())?;
+                    } else {
+                        // Java's Double.parseDouble trims whitespace (chars <= ' ') and
+                        // accepts a trailing d/D/f/F type suffix; hex floats are not supported.
+                        let t = s.trim_matches(|c: char| c <= ' ');
+                        let t = t.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(t);
+                        let ok = !t.is_empty()
+                            && t.bytes().all(|c| {
+                                c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')
+                            });
+                        let f = if ok { t.parse::<f64>().ok() } else { None };
+                        let Some(f) = f else {
+                            return Err(StarlarkError(format!("invalid float literal: {s}")));
+                        };
                         if !f.is_finite() {
-                            return Err(err());
+                            return Err(StarlarkError(
+                                "floating-point number too large".to_string(),
+                            ));
                         }
                         f
                     }
-                },
+                }
                 other => {
                     return Err(StarlarkError(format!(
                         "cannot convert {} to float",
@@ -951,7 +967,9 @@ pub fn eval_universal_function_with_semantics(
         }
         "set" => {
             if !semantics.experimental_enable_starlark_set {
-                return Err(StarlarkError("name 'set' is not defined".to_string()));
+                return Err(StarlarkError(
+                    "Use of set() requires --experimental_enable_starlark_set".to_string(),
+                ));
             }
             let x = bind_1pos("set", "elements", pos_args, kw_args, true)?;
             let Some(v) = x else {

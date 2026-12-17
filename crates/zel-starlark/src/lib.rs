@@ -3678,10 +3678,7 @@ impl EvalContext {
 
                 // The recursion check happens after argument binding succeeded.
                 if let Err(e) = self.thread.check_recursion(&func.name) {
-                    // The recursive frame is entered before the error is reported.
-                    let _ = self
-                        .thread
-                        .push_frame_for(&func.name, usize::MAX, loc.clone());
+                    // The recursive frame is already entered (pushed above).
                     return Err(StarlarkError(format!("{def_loc}: {}", e.0)));
                 }
 
