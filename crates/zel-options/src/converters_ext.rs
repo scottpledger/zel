@@ -1205,6 +1205,18 @@ fn enum_type_name(def: &OptionDefinition, converter: &str) -> &'static str {
         .unwrap_or(def.name)
 }
 
+/// `BoolOrEnumConverter` users that are not modelled as `OptionType::Enum`: `(true constant, false constant)`
+/// as passed to the converter's constructor (Bazel 9.3.2).
+fn bool_or_enum_constants(flag: &str) -> Option<(&'static str, &'static str)> {
+    Some(match flag {
+        "experimental_cancel_concurrent_tests" => ("ON_PASSED", "NEVER"),
+        "guard_against_concurrent_changes" => ("FULL", "OFF"),
+        "incompatible_enforce_starlark_utf8" => ("ERROR", "OFF"),
+        "incompatible_require_repo_extension_metadata" => ("all", "false"),
+        _ => return None,
+    })
+}
+
 /// Validating conversion for `OptionType::Custom` options; `None` when the converter is not modelled here.
 pub(crate) fn convert_custom_ext(def: &OptionDefinition, name: &str, raw: &str) -> Option<R> {
     if !EXPLICIT_ENUM_CONVERTERS.contains(&name)
@@ -1213,6 +1225,16 @@ pub(crate) fn convert_custom_ext(def: &OptionDefinition, name: &str, raw: &str) 
     {
         let converted = enum_convert(enum_type_name(def, name), def.enum_values, raw);
         // `BoolOrEnumConverter`: the enum constants win, otherwise the standard boolean spellings are accepted.
+        // Bazel stores the converted constant, so the value is canonicalized to the constant's `toString()`.
+        if let Some((true_c, false_c)) = bool_or_enum_constants(def.name) {
+            if let Some(c) = def.enum_values.iter().find(|v| v.eq_ignore_ascii_case(raw)) {
+                return Some(ok(c));
+            }
+            if let Ok(b) = crate::converters::convert_boolean(raw) {
+                return Some(ok(if b { true_c } else { false_c }));
+            }
+            return Some(converted.and_then(|_| ok(raw)));
+        }
         if converted.is_err()
             && def.boolean_syntax
             && crate::converters::convert_boolean(raw).is_ok()
@@ -1546,4 +1568,57 @@ fn lazy_macro_packages(raw: &str) -> R {
         parse_package_ids(strings.into_iter())?;
     }
     ok(raw)
+}
+
+#[cfg(test)]
+mod bool_or_enum_tests {
+    use crate::converters::convert_option_with_home;
+    use crate::flag_tables::get_command_options_map;
+    use crate::types::OptionValue;
+
+    fn conv(flag: &str, raw: &str) -> Result<String, String> {
+        let def = get_command_options_map()[flag];
+        match convert_option_with_home(raw, def, None) {
+            Ok(OptionValue::String(s)) => Ok(s),
+            Ok(o) => panic!("{o:?}"),
+            Err(e) => Err(e.message),
+        }
+    }
+
+    #[test]
+    fn canonical_constants() {
+        assert_eq!(
+            conv("experimental_cancel_concurrent_tests", "1").unwrap(),
+            "ON_PASSED"
+        );
+        assert_eq!(
+            conv("experimental_cancel_concurrent_tests", "no").unwrap(),
+            "NEVER"
+        );
+        assert_eq!(
+            conv("experimental_cancel_concurrent_tests", "never").unwrap(),
+            "NEVER"
+        );
+        assert_eq!(
+            conv("experimental_cancel_concurrent_tests", "On_Failed").unwrap(),
+            "ON_FAILED"
+        );
+        assert_eq!(
+            conv("guard_against_concurrent_changes", "true").unwrap(),
+            "FULL"
+        );
+        assert_eq!(
+            conv("guard_against_concurrent_changes", "lite").unwrap(),
+            "LITE"
+        );
+        assert_eq!(
+            conv("incompatible_enforce_starlark_utf8", "0").unwrap(),
+            "OFF"
+        );
+        assert_eq!(
+            conv("incompatible_require_repo_extension_metadata", "yes").unwrap(),
+            "all"
+        );
+        assert!(conv("guard_against_concurrent_changes", "bogus").is_err());
+    }
 }

@@ -3674,7 +3674,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         true,
         "",
         "com.google.devtools.build.lib.dynamic.DynamicExecutionOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "default_override",
         None,
@@ -3890,7 +3890,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         true,
         "",
         "com.google.devtools.build.lib.rules.android.AndroidConfiguration$Options",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "device",
         None,
@@ -4226,7 +4226,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         false,
         "",
         "com.google.devtools.build.lib.dynamic.DynamicExecutionOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "dynamic_local_strategy",
         None,
@@ -8618,7 +8618,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         false,
         "",
         "com.google.devtools.build.lib.analysis.config.CoreOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "experimental_parallel_aquery_output",
         None,
@@ -12578,7 +12578,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         false,
         "",
         "com.google.devtools.build.lib.runtime.MemoryPressureOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "generate_json_trace_profile",
         None,
@@ -13058,7 +13058,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         true,
         "",
         "com.google.devtools.build.lib.runtime.CommonCommandOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "hide_aspect_results",
         None,
@@ -21770,7 +21770,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         false,
         "",
         "com.google.devtools.build.lib.bazel.repository.RepositoryOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "repo_contents_cache_gc_idle_delay",
         None,
@@ -21962,7 +21962,7 @@ pub static ALL_COMMAND_OPTIONS: &[OptionDefinition] = &[
         true,
         "",
         "com.google.devtools.build.lib.sandbox.SandboxOptions",
-    ),
+    ).with_old_name_warning(false),
     OptionDefinition::new(
         "rewind_lost_inputs",
         None,
