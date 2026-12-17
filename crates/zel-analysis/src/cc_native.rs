@@ -599,6 +599,29 @@ fn cc_collect_compilation_context_inputs(ctxv: Option<&Value>, inputs: &mut Vec<
     inputs.extend(cc_artifacts(field(ctxv, "_direct_module_maps").as_ref()));
 }
 
+/// With include scanning on, expose the toolchain's `grep-includes` helper (if it provides one)
+/// so large sources can be extracted by it.
+fn cc_attach_grep_includes(
+    toolchain: Option<&Value>,
+    exec_reqs: &mut BTreeMap<String, String>,
+    tools: &mut Vec<Artifact>,
+) {
+    if !exec_reqs.contains_key("zel-include-scanning") {
+        return;
+    }
+    if let Some(grep) = toolchain
+        .and_then(|tc| field(tc, "_grep_includes"))
+        .as_ref()
+        .and_then(artifact_of)
+    {
+        exec_reqs.insert(
+            "zel-grep-includes".to_string(),
+            grep.exec_path.path_string().to_string(),
+        );
+        tools.push(grep);
+    }
+}
+
 fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let fc = cc_kw(pos, kw, 5, "feature_configuration")
         .and_then(|v| cc_features::lookup::<FeatureConfiguration>(v, cc_features::KIND_FEATURE_CONFIGURATION))
@@ -686,21 +709,7 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
             tools.extend(cc_artifacts(field(tc, f).as_ref()));
         }
     }
-    // With include scanning on, expose the toolchain's `grep-includes` helper (if it provides
-    // one) so large sources can be extracted by it.
-    if exec_reqs.contains_key("zel-include-scanning") {
-        if let Some(grep) = cc_kw(pos, kw, 2, "cc_toolchain")
-            .and_then(|tc| field(tc, "_grep_includes"))
-            .as_ref()
-            .and_then(artifact_of)
-        {
-            exec_reqs.insert(
-                "zel-grep-includes".to_string(),
-                grep.exec_path.path_string().to_string(),
-            );
-            tools.push(grep);
-        }
-    }
+    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut tools);
     let label_name = source.exec_path.path_string().to_string();
     let prefix = match cc_kw(pos, kw, 100, "progress_message_prefix") {
         Some(Value::String(s)) => s.clone(),
@@ -812,6 +821,7 @@ fn cc_create_compile_action_template(st: &Arc<CtxState>, pos: &[Value], kw: &BTr
             tools.extend(cc_artifacts(field(tc, f).as_ref()));
         }
     }
+    cc_attach_grep_includes(cc_kw(pos, kw, 2, "cc_toolchain"), &mut exec_reqs, &mut tools);
     let mut a = Action::new(
         st.label.clone(),
         cc_default_compile_mnemonic(&action_name),
