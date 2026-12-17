@@ -227,33 +227,28 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> State<A> {
 pub struct ActionSubmitter<'a, A> {
     state: &'a Mutex<State<A>>,
     cv: &'a Condvar,
-    released: std::sync::atomic::AtomicBool,
-    held: Mutex<Vec<A>>,
+    /// `(released, queued)`. Held across the graph insertion so submissions are added in the
+    /// order they were made: a consumer can never overtake a still-queued producer.
+    gate: Mutex<(bool, Vec<A>)>,
 }
 
 impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
     /// Submits actions. Until [`release`](Self::release) they are only queued, which models
     /// `--experimental_skymeld_analysis_overlap_percentage` holding back execution tasks.
     pub fn submit(&self, actions: Vec<A>) {
-        if !self.released.load(std::sync::atomic::Ordering::SeqCst) {
-            let mut held = self.held.lock().unwrap();
-            // Re-check under the lock so a concurrent `release` cannot strand these.
-            if !self.released.load(std::sync::atomic::Ordering::SeqCst) {
-                held.extend(actions);
-                return;
-            }
+        let mut gate = self.gate.lock().unwrap();
+        if gate.0 {
+            self.add(actions);
+        } else {
+            gate.1.extend(actions);
         }
-        self.add(actions);
     }
 
     /// Lets queued and future submissions run.
     pub fn release(&self) {
-        let queued = {
-            let mut held = self.held.lock().unwrap();
-            self.released
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            std::mem::take(&mut *held)
-        };
+        let mut gate = self.gate.lock().unwrap();
+        gate.0 = true;
+        let queued = std::mem::take(&mut gate.1);
         if !queued.is_empty() {
             self.add(queued);
         }
@@ -268,6 +263,20 @@ impl<A: Borrow<ActionAnalysisMetadata> + Clone> ActionSubmitter<'_, A> {
     fn add(&self, actions: Vec<A>) {
         let mut st = self.state.lock().unwrap();
         st.add_actions(actions, &HashMap::new());
+        self.cv.notify_all();
+    }
+}
+
+/// Marks the graph closed when dropped, so workers drain and exit even if the producer panics
+/// (otherwise `thread::scope` would wait forever on idle workers and swallow the panic).
+struct CloseOnDrop<'a, A> {
+    state: &'a Mutex<State<A>>,
+    cv: &'a Condvar,
+}
+
+impl<A> Drop for CloseOnDrop<'_, A> {
+    fn drop(&mut self) {
+        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
         self.cv.notify_all();
     }
 }
@@ -603,8 +612,7 @@ where
     let submitter = ActionSubmitter {
         state: &state,
         cv: &cv,
-        released: std::sync::atomic::AtomicBool::new(false),
-        held: Mutex::new(Vec::new()),
+        gate: Mutex::new((false, Vec::new())),
     };
 
     let produced = std::thread::scope(|scope| {
@@ -724,11 +732,13 @@ where
                 cv.notify_all();
             });
         }
+        let _close = CloseOnDrop {
+            state: &state,
+            cv: &cv,
+        };
         let produced = produce(&submitter);
         // Whatever was held back for the overlap threshold runs now.
         submitter.release();
-        state.lock().unwrap().closed = true;
-        cv.notify_all();
         produced
     });
 
@@ -1737,6 +1747,42 @@ mod tests {
             assert!(exists_within(&path, 20));
         });
         assert_eq!(res.actions[0].state, ActionState::Succeeded);
+    }
+
+    #[test]
+    fn streaming_producer_panic_does_not_deadlock_the_workers() {
+        let r = root("stream-panic");
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            stream(&r, 2, false, |_sub| panic!("analysis blew up"))
+        }));
+        assert!(caught.is_err());
+    }
+
+    #[test]
+    fn streaming_submissions_keep_their_order_across_release() {
+        let r = root("stream-order");
+        let a_out = out("bazel-out/k8-fastbuild/bin/pkg/o1.out");
+        let a = sh(
+            "sleep 0.2; echo a > bazel-out/k8-fastbuild/bin/pkg/o1.out",
+            vec![],
+            vec![a_out.clone()],
+        );
+        let b = sh(
+            "cat bazel-out/k8-fastbuild/bin/pkg/o1.out > bazel-out/k8-fastbuild/bin/pkg/o2.out",
+            vec![a_out],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/o2.out")],
+        );
+        let res = stream(&r, 2, false, |sub| {
+            sub.submit(vec![std::sync::Arc::new(a)]);
+            std::thread::scope(|s| {
+                s.spawn(|| sub.release());
+                s.spawn(|| sub.submit(vec![std::sync::Arc::new(b)]));
+            });
+        });
+        assert!(res
+            .actions
+            .iter()
+            .all(|a| a.state == ActionState::Succeeded));
     }
 
     #[test]
