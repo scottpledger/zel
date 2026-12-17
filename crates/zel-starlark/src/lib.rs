@@ -38,7 +38,7 @@ pub use eval::modules::json::{json_decode, json_encode, json_encode_with_host, j
 pub use eval::modules::proto::proto_encode_text;
 pub use eval::thread::{register_source, source_line, StarlarkThread};
 pub use profiler::{start_cpu_profile, stop_cpu_profile};
-pub use semantics::StarlarkSemantics;
+pub use semantics::{StarlarkSemantics, Utf8EnforcementMode};
 pub use syntax::ast::{
     extract_doc_comments, pattern_names, AssignOp, AssignTarget, BinaryOpKind, ClosureEnv, CmpOp,
     Comment, CompClause, DocComments, Expr, LoadStatement, ModuleEnv, ParamDef, Pattern, Scope,

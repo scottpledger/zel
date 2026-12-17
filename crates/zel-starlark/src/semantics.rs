@@ -15,6 +15,32 @@
 //! Starlark language semantics flags mirroring Bazel's `BuildLanguageOptions`
 //! and `StarlarkSemantics`.
 
+/// `--incompatible_enforce_starlark_utf8` (`StarlarkUtil.Utf8EnforcementMode`): what to do when a
+/// `BUILD`, `.bzl` or `REPO.bazel` file is not valid UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Utf8EnforcementMode {
+    /// Do not check.
+    Off,
+    /// Report a warning and keep going (Bazel's default).
+    #[default]
+    Warning,
+    /// Report an error and refuse to load the file.
+    Error,
+}
+
+impl Utf8EnforcementMode {
+    /// Parses the flag's value: `off`/`warning`/`error` (case-insensitive) or a boolean spelling
+    /// (`true`/`yes`/`t`/`y`/`1` mean `ERROR`; `false`/`no`/`f`/`n`/`0` mean `OFF`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.to_ascii_lowercase().as_str() {
+            "off" | "false" | "no" | "f" | "n" | "0" => Some(Self::Off),
+            "warning" => Some(Self::Warning),
+            "error" | "true" | "yes" | "t" | "y" | "1" => Some(Self::Error),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StarlarkSemantics {
     // Core Language, Types, and Syntax Flags
@@ -25,7 +51,7 @@ pub struct StarlarkSemantics {
     pub experimental_starlark_type_checking: String,
     pub experimental_starlark_types_allowed_paths: Vec<String>,
     pub experimental_enable_starlark_set: bool,
-    pub incompatible_enforce_starlark_utf8: bool,
+    pub incompatible_enforce_starlark_utf8: Utf8EnforcementMode,
     pub internal_starlark_utf_8_byte_strings: bool,
     pub max_computation_steps: u64,
     pub force_starlark_stack_trace: bool,
@@ -108,7 +134,7 @@ impl Default for StarlarkSemantics {
             experimental_starlark_type_checking: "off".to_string(),
             experimental_starlark_types_allowed_paths: Vec::new(),
             experimental_enable_starlark_set: true,
-            incompatible_enforce_starlark_utf8: true,
+            incompatible_enforce_starlark_utf8: Utf8EnforcementMode::Warning,
             internal_starlark_utf_8_byte_strings: false,
             max_computation_steps: 0,
             force_starlark_stack_trace: false,

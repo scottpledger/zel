@@ -708,6 +708,7 @@ impl BlazeRuntime {
         let mut stdout = Vec::new();
         let mut stderr = Vec::new();
         self.begin_introspection(command, cmd_args);
+        self.skyframe.set_command_start_time();
         let mut exec_request: Option<ExecRequest> = None;
         let mut termination_expected = false;
         let mut failure_detail: Option<FailureDetail> = None;
@@ -875,7 +876,7 @@ impl BlazeRuntime {
                     zel_skyframe::SkyFunctionName::PACKAGE_LOAD,
                     zel_skyframe::SkyFunctionName::FILE_STATE,
                     zel_skyframe::SkyFunctionName::FILE,
-                    zel_skyframe::SkyFunctionName::DIRECTORY_LISTING,
+                    zel_skyframe::SkyFunctionName::DIRECTORY_LISTING_STATE,
                 ]);
                 self.skyframe.reset_diff_awareness();
                 zel_exec::invalidate_computed_digests_under_prefix(
@@ -1137,6 +1138,10 @@ impl BlazeRuntime {
                 );
             }
         }
+
+        // `BlazeCommandDispatcher`: do not finish the command while an observed file's mtime
+        // shares the command-start tick (`TimestampGranularityMonitor.waitForTimestampGranularity`).
+        self.skyframe.wait_for_timestamp_granularity(&mut stderr);
 
         let failure_detail =
             failure_detail.or_else(|| failure::default_for(exit_code, command, &stderr));

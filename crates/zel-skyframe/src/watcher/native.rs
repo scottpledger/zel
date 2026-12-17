@@ -426,7 +426,7 @@ impl WatchFsDiffAwareness {
     pub fn sync_watches(&self, evaluator: &InMemoryMemoizingEvaluator) -> bool {
         let nodes = evaluator.snapshot_values(&[
             SkyFunctionName::FILE_STATE,
-            SkyFunctionName::DIRECTORY_LISTING,
+            SkyFunctionName::DIRECTORY_LISTING_STATE,
         ]);
         let mut state = self.state.lock().unwrap();
         let old = state.watched.len();
@@ -483,7 +483,7 @@ impl DiffAwareness for WatchFsDiffAwareness {
         }
         let nodes = evaluator.snapshot_values(&[
             SkyFunctionName::FILE_STATE,
-            SkyFunctionName::DIRECTORY_LISTING,
+            SkyFunctionName::DIRECTORY_LISTING_STATE,
         ]);
         let mut state = self.state.lock().unwrap();
         if state.reconcile {

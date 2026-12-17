@@ -63,6 +63,7 @@ pub struct SkyframeExecutor {
     package_load_keep_going: std::sync::atomic::AtomicBool,
     package_load_threads: std::sync::atomic::AtomicUsize,
     profiler: ProfilerSlot,
+    timestamp_monitor: Arc<crate::timestamp_granularity::TimestampGranularityMonitor>,
 }
 
 impl SkyframeExecutor {
@@ -88,6 +89,8 @@ impl SkyframeExecutor {
         repo_resolver: zel_packages::lookup::RepoResolverSlot,
     ) -> Arc<Self> {
         let mut evaluator = InMemoryMemoizingEvaluator::new();
+        let timestamp_monitor =
+            Arc::new(crate::timestamp_granularity::TimestampGranularityMonitor::default());
         let profiler = Arc::new(RwLock::new(None));
         let pkg_ctx = Arc::new(PackageLoadContext::default());
         let deleted_packages = Arc::new(RwLock::new(std::collections::BTreeSet::new()));
@@ -102,15 +105,18 @@ impl SkyframeExecutor {
         evaluator
             .register_function(
                 SkyFunctionName::FILE_STATE,
-                Arc::new(FileStateFunction::with_watch_hook_and_profiler(
-                    Arc::clone(&raw_fs),
-                    Arc::clone(&watch_hook),
-                    Arc::clone(&profiler),
-                )),
+                Arc::new(
+                    FileStateFunction::with_watch_hook_and_profiler(
+                        Arc::clone(&raw_fs),
+                        Arc::clone(&watch_hook),
+                        Arc::clone(&profiler),
+                    )
+                    .with_timestamp_monitor(Arc::clone(&timestamp_monitor)),
+                ),
             )
             .register_function(SkyFunctionName::FILE, Arc::new(crate::FileFunction))
             .register_function(
-                SkyFunctionName::DIRECTORY_LISTING,
+                SkyFunctionName::DIRECTORY_LISTING_STATE,
                 Arc::new(DirectoryListingStateFunction::with_watch_hook_and_profiler(
                     Arc::clone(&raw_fs),
                     watch_hook,
@@ -169,6 +175,7 @@ impl SkyframeExecutor {
             package_load_keep_going: std::sync::atomic::AtomicBool::new(true),
             package_load_threads: std::sync::atomic::AtomicUsize::new(4),
             profiler,
+            timestamp_monitor,
         })
     }
 
@@ -205,6 +212,18 @@ impl SkyframeExecutor {
 
     pub fn diff_awareness_name(&self) -> &'static str {
         self.diff.read().unwrap().name()
+    }
+
+    /// `TimestampGranularityMonitor.setCommandStartTime()`: call at the start of every command.
+    pub fn set_command_start_time(&self) {
+        self.timestamp_monitor.set_command_start_time();
+    }
+
+    /// `TimestampGranularityMonitor.waitForTimestampGranularity()`: call at the end of every
+    /// command. Blocks until the clock passes the command-start tick when any observed file's
+    /// mtime shared it, so a rapid follow-up edit changes the mtime (or is otherwise detected).
+    pub fn wait_for_timestamp_granularity(&self, out: &mut dyn std::io::Write) {
+        self.timestamp_monitor.wait_for_timestamp_granularity(out);
     }
 
     pub fn reset_diff_awareness(&self) {
