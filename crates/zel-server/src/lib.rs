@@ -48,7 +48,7 @@ use zel_proto::failure_details::{Category, CommandCode, FailureDetail, GrpcServe
 use zel_proto::grpc_framing::{read_grpc_frame, write_grpc_frame};
 use zel_remote::DiskCacheClient;
 use zel_skyframe::{SkyFunction, SkyFunctionName, SkyframeExecutor};
-use zel_util::{ExitCode, Os};
+use zel_util::ExitCode;
 use zel_vfs::{FileSystem, LocalFileSystem, PathFragment};
 
 pub fn build_label() -> String {
@@ -572,14 +572,7 @@ impl BlazeRuntime {
     }
 
     pub fn host_cpu() -> &'static str {
-        match (Os::current(), std::env::consts::ARCH) {
-            (Os::Darwin, "aarch64") => "darwin_arm64",
-            (Os::Darwin, _) => "darwin_x86_64",
-            (Os::Linux, "aarch64") => "aarch64",
-            (Os::Linux, _) => "k8",
-            (Os::Windows, _) => "x64_windows",
-            _ => std::env::consts::ARCH,
-        }
+        zel_analysis::build_options::auto_host_cpu()
     }
 
     /// Executes a single Bazel command and returns a `RunResponse`.
