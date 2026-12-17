@@ -36,6 +36,19 @@ pub static HOST_REPR: std::sync::OnceLock<fn(&str, &str) -> Option<String>> =
 pub static HOST_IS_IMMUTABLE: std::sync::OnceLock<fn(&str, &str) -> bool> =
     std::sync::OnceLock::new();
 
+/// Embedder hook mapping the placeholder key of a `ProviderInstance` created before its provider
+/// was exported (`%anonymous#<idx>%...`) to the provider's key once exported.
+pub static PROVIDER_KEY_RESOLVER: std::sync::OnceLock<fn(&str) -> String> =
+    std::sync::OnceLock::new();
+
+/// The current provider key of an instance, resolving a placeholder if its provider was exported.
+pub fn resolve_provider_instance_key(name: &str) -> String {
+    match PROVIDER_KEY_RESOLVER.get() {
+        Some(f) if name.starts_with("%anonymous#") => f(name),
+        _ => name.to_string(),
+    }
+}
+
 /// Java class name Bazel prints for repository-rule context objects without a `repr` override
 /// (`<unknown object com.google...>`).
 fn unknown_object_class(kind: &str) -> Option<&'static str> {
@@ -245,7 +258,7 @@ impl Value {
                 provider_name,
                 fields,
             } => {
-                !provider_name.starts_with("%anonymous#")
+                !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
                     && fields.values().all(|x| x.is_immutable())
             }
             Self::Host(k, id) => HOST_IS_IMMUTABLE.get().map(|f| f(k, id)).unwrap_or(true),
@@ -270,7 +283,7 @@ impl Value {
                 provider_name,
                 fields,
             } => {
-                !provider_name.starts_with("%anonymous#")
+                !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
                     && fields.values().all(|x| x.is_hashable())
             }
             Self::Host(k, id) => {

@@ -63,8 +63,9 @@ pub use types::select::{SelectorElement, SelectorList};
 pub use types::set::StarlarkSet;
 pub use types::struct_value::StructValue;
 pub use types::value::{
-    format_float, int_equals_float, set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE,
-    HOST_REPR,
+    format_float, int_equals_float, resolve_provider_instance_key,
+    set_ambiguous_label_stringification, Value, HOST_IS_IMMUTABLE, HOST_REPR,
+    PROVIDER_KEY_RESOLVER,
 };
 
 use std::cmp::Ordering;
@@ -2084,10 +2085,11 @@ impl EvalContext {
                 provider_name,
                 fields,
             } => fields.get(attr).cloned().ok_or_else(|| {
-                let printable = if provider_name.starts_with("%anonymous#") {
+                let resolved = resolve_provider_instance_key(&provider_name);
+                let printable = if resolved.starts_with("%anonymous#") {
                     "<no name>"
                 } else {
-                    provider_name.rsplit('%').next().unwrap_or(&provider_name)
+                    resolved.rsplit('%').next().unwrap_or(&resolved)
                 };
                 let avail: Vec<&str> = fields.keys().map(|k| k.as_str()).collect();
                 StarlarkError(format!(
