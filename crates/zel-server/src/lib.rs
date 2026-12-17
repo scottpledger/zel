@@ -28,6 +28,7 @@ mod observability;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod skymeld;
 pub mod sys;
 pub mod system_monitors;
 
@@ -2271,16 +2272,24 @@ impl BlazeRuntime {
             return ExitCode::BUILD_FAILURE;
         }
         let topo_targets = order;
-        // Skymeld (the default): analysis and execution are one interleaved phase.
-        obs.mark_phase(
-            if exec_phase::opt_bool(&parsed, "build", true)
-                && matches!(command, "build" | "test" | "run" | "coverage")
-            {
-                zel_events::profiler::ProfilePhase::ANALYZE_AND_EXECUTE
-            } else {
-                zel_events::profiler::ProfilePhase::ANALYZE
-            },
-        );
+        // Skymeld (the default): analysis and execution are one interleaved phase, unless the
+        // flag is off or an incompatible option (`--nobuild`, `--explain`, ...) turns it off.
+        let skymeld = skymeld::SkymeldInputs::from_parsed(&parsed, command).decide();
+        for note in &skymeld.notes {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(self.dirs.output_base.path_string()),
+                self.server_pid,
+                zel_exec::layout::server_start_secs(),
+                &format!("INFO: {note}"),
+            );
+        }
+        let skymeld_phase =
+            skymeld.enabled && matches!(command, "build" | "test" | "run" | "coverage");
+        obs.mark_phase(if skymeld_phase {
+            zel_events::profiler::ProfilePhase::ANALYZE_AND_EXECUTE
+        } else {
+            zel_events::profiler::ProfilePhase::ANALYZE
+        });
 
         // Analysis: dependency-aware configured-target analysis of the requested targets.
         let build_loader = Arc::clone(resolver.loader());
@@ -2876,7 +2885,8 @@ impl BlazeRuntime {
             .map(|root| DiskCacheClient::new(root.clone()));
 
         // Under Skymeld the interleaved phase marked above already covers execution.
-        if !matches!(command, "build" | "test" | "run" | "coverage") {
+        // `--nobuild` runs no execution phase at all.
+        if !skymeld_phase && exec_phase::opt_bool(&parsed, "build", true) {
             obs.mark_phase(zel_events::profiler::ProfilePhase::EXECUTE);
         }
         let workspace_name_owned = self.dirs.execroot_workspace_name();
