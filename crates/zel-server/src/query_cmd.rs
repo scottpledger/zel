@@ -340,6 +340,7 @@ pub(crate) fn finish_query_output_file(
 /// Writes `--output_file` like `QueryRuntimeHelper.FileQueryRuntimeHelper`: failing to open the
 /// file is `ERROR: Could not open query output file <path>` with exit code 36
 /// (`QUERY_OUTPUT_WRITE_FAILURE`, a local environmental error).
+#[cfg(test)]
 pub(crate) fn write_query_output_file(
     path: &std::path::Path,
     data: &[u8],
