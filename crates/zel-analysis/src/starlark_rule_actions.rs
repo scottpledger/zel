@@ -192,6 +192,22 @@ fn host_method(
             }
             other => err(format!("'toolchains' value has no field or method '{other}'")),
         },
+        "subrule_toolchains" => match method {
+            "toolchain_types" => {
+                check_kwargs("toolchain_types", pos, kw, &[])?;
+                let Value::Host(_, id) = recv else { return err("invalid subrule toolchains") };
+                let def = subrule_scope(st, id)?;
+                let mut list: Vec<Value> = Vec::new();
+                for d in &def.toolchains {
+                    let k = transform_toolchain_key(st, ctx, d)?;
+                    if let Ok(l) = Label::parse_canonical(&k) {
+                        list.push(Value::Label(l));
+                    }
+                }
+                Ok(mk_list(list))
+            }
+            other => err(format!("'toolchains' value has no field or method '{other}'")),
+        },
         "exec_group_toolchains" => match method {
             "toolchain_types" => {
                 check_kwargs("toolchain_types", pos, kw, &[])?;

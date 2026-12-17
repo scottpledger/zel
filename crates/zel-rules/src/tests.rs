@@ -2683,6 +2683,57 @@ nested = _mk(outer_sub)
 }
 
 #[test]
+fn subrule_owned_toolchains_are_resolved_and_scoped() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _tc(ctx):
+    return [platform_common.ToolchainInfo(name = "tc")]
+tc = rule(implementation = _tc)
+def _sub_impl(ctx):
+    out = ctx.actions.declare_file("sub.out")
+    ctx.actions.write(out, ctx.toolchains["//:tt"].name + ":" + str(len(ctx.toolchains.toolchain_types())))
+    return out
+sub = subrule(implementation = _sub_impl, toolchains = ["//:tt"])
+def _other_impl(ctx):
+    return ctx.toolchains["//:tt"]
+other = subrule(implementation = _other_impl)
+def _r(ctx):
+    return [DefaultInfo(files = depset([sub()]))]
+r = rule(implementation = _r, subrules = [sub])
+def _bad(ctx):
+    other()
+    return []
+bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
+"##,
+        ),
+        (
+            "BUILD",
+            "load(':defs.bzl', 'r', 'bad', 'tc')\ntoolchain_type(name = 'tt')\ntc(name = 'impl')\ntoolchain(name = 'reg', toolchain_type = ':tt', toolchain = ':impl')\nr(name = 'r')\nbad(name = 'bad')\n",
+        ),
+    ]);
+    let mut acfg = AnalysisConfig::new();
+    acfg.registered_toolchains = vec![Label::parse_canonical("//:reg").unwrap()];
+    let (r, cfg) = ws.resolver_with(
+        BuildConfigurationKey::target("k8", "fastbuild"),
+        acfg.clone(),
+    );
+    let ct = r
+        .analyze(&Label::parse_canonical("//:r").unwrap(), &cfg)
+        .unwrap();
+    let ActionKind::FileWrite { content, .. } = &ct.typed_actions[0].kind else {
+        panic!()
+    };
+    assert_eq!(content.render(), b"tc:1");
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
+    let e = r
+        .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(e.to_string().contains("declared by the subrule"), "{e}");
+}
+
+#[test]
 fn tree_artifact_args_expand_at_execution() {
     let ws = Ws::new(&[
         (

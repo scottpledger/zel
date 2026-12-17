@@ -417,7 +417,7 @@ fn files_to_run_for(deps: Option<&Vec<Arc<ConfiguredTarget>>>, exe: &Value) -> V
 }
 
 /// The scope (subrule definition) of a live `subrule_ctx`, or the "locked" error.
-fn subrule_scope(st: &CtxState, id: &str) -> Result<Arc<zel_packages::aspect::SubruleDef>, StarlarkError> {
+pub(crate) fn subrule_scope(st: &CtxState, id: &str) -> Result<Arc<zel_packages::aspect::SubruleDef>, StarlarkError> {
     let id: u64 = id.parse().unwrap_or(0);
     st.subrule_scopes
         .lock()
@@ -930,7 +930,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                 other => err(format!("'subrule_ctx' value has no field or method '{other}'")),
             }
         }
-        "subrule_toolchains" => err(format!("'toolchains' value has no field or method '{attr}'")),
+        "subrule_toolchains" => {
+            if attr == "toolchain_types" {
+                Ok(Value::BuiltinFunction("host:method:subrule_toolchains.toolchain_types".into()))
+            } else {
+                err(format!("'toolchains' value has no field or method '{attr}'"))
+            }
+        }
         "subrule_fragments" => {
             let Value::Host(_, id) = recv else { return err("invalid subrule fragments") };
             let def = subrule_scope(st, id)?;
@@ -1123,7 +1129,7 @@ fn host_index(
         }
         "toolchains" | "subrule_toolchains" => {
             let st = _st;
-            if !has_toolchain_context(st) {
+            if kind == "toolchains" && !has_toolchain_context(st) {
                 return err("Toolchains are not valid in this context");
             }
             let k = transform_toolchain_key(st, ctx, key)?;
