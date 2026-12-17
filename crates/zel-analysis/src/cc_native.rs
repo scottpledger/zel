@@ -368,20 +368,16 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         Some(Value::String(s)) => s.clone(),
         _ => return err("declare_compile_output_file: output_name must be a string"),
     };
-    // `CppHelper.getCompileOutputArtifact`: `<package path>/_objs/<target name>/<output_name>`, where
-    // the package path of an external repository is `external/<repo>/<pkg>` unless the sibling
-    // repository layout is in use (`PackageIdentifier.getPackagePath`).
+    // `CppHelper.getCompileOutputArtifact`: `<package path>/_objs/<target name>/<output_name>` where the
+    // package path (`external/<repo>/<pkg>` for external repositories outside the sibling layout) and
+    // the bin root come from the *label's* repository, not the declaring rule's.
     let pkg = label.package_identifier().package_fragment().path_string().to_string();
-    let repo = label.package_identifier().repository();
-    let pkg_path = if repo.is_main() || st.inputs.sibling_repository_layout {
-        pkg
-    } else if pkg.is_empty() {
-        format!("external/{}", repo.name())
-    } else {
-        format!("external/{}/{pkg}", repo.name())
-    };
-    let rel = if pkg_path.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg_path}/_objs/{}/{output_name}", label.name()) };
-    Ok(file_value(&st.derived(PathFragment::create(&rel))))
+    let rel = if pkg.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg}/_objs/{}/{output_name}", label.name()) };
+    let mut artifact = Artifact::derived_in_root_with_layout(
+        &st.cfg.mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+    );
+    artifact.owner_label = st.label.clone();
+    Ok(file_value(&artifact))
 }
 
 fn cc_declare_other_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
@@ -1336,6 +1332,22 @@ mod cc_native_tests {
     use crate::ArtifactRoot;
     use zel_builtins::cc_features::ToolchainFeatures;
     use zel_starlark::StructValue;
+
+    #[test]
+    fn compile_output_uses_label_repository_prefix_once() {
+        let rule = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&rule);
+        let out = |label: &str| {
+            let kw = BTreeMap::from([
+                ("label".to_string(), Value::Label(Label::parse_canonical(label).unwrap())),
+                ("output_name".to_string(), Value::String("x.o".into())),
+            ]);
+            let v = cc_declare_compile_output(&st, &[], &kw).unwrap();
+            artifact_of(&v).unwrap().exec_path.path_string().to_string()
+        };
+        assert!(out("@@ext//lib:foo").ends_with("/bin/external/ext/lib/_objs/foo/x.o"), "{}", out("@@ext//lib:foo"));
+        assert!(out("//lib:foo").ends_with("/bin/lib/_objs/foo/x.o"), "{}", out("//lib:foo"));
+    }
 
     #[test]
     fn wrap_link_actions_checks_package_prefix_unless_shareable() {
