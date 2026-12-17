@@ -252,6 +252,8 @@ pub struct BlazeRuntime {
     pub action_cache: Mutex<CompactPersistentActionCache>,
     pub server_pid: u32,
     pub shutdown_requested: AtomicBool,
+    /// Set by `clean` when a local deletion failed (`OUTPUT_BASE_DELETE_FAILURE`).
+    pub clean_delete_failed: AtomicBool,
     pub expunge_requested: AtomicBool,
     pub skip_action_cache_save: AtomicBool,
     /// External repository resolver of the running command (per runtime, not process-global).
@@ -460,6 +462,7 @@ impl BlazeRuntime {
             action_cache: Mutex::new(action_cache),
             server_pid,
             shutdown_requested: AtomicBool::new(false),
+            clean_delete_failed: AtomicBool::new(false),
             expunge_requested: AtomicBool::new(false),
             skip_action_cache_save: AtomicBool::new(false),
             repo_resolver,
@@ -962,6 +965,7 @@ impl BlazeRuntime {
             "clean" => {
                 *self.last_build_options.lock().unwrap() = None;
                 *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
+                self.clean_delete_failed.store(false, Ordering::SeqCst);
                 let code = self.cmd_clean(
                     cmd_args,
                     &mut stdout,
@@ -970,7 +974,9 @@ impl BlazeRuntime {
                 );
                 // `CleanCommand.Code.OUTPUT_BASE_DELETE_FAILURE` for a failed deletion during `clean`
                 // (cache files, convenience links, or the output base itself).
-                if code == ExitCode::LOCAL_ENVIRONMENTAL_ERROR {
+                if code == ExitCode::LOCAL_ENVIRONMENTAL_ERROR
+                    && self.clean_delete_failed.load(Ordering::SeqCst)
+                {
                     let text = String::from_utf8_lossy(&stderr).into_owned();
                     if let Some(line) = text.lines().find(|l| l.starts_with("ERROR: ")) {
                         if let Some(cat) =

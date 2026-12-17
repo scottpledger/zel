@@ -456,7 +456,10 @@ impl BlazeRuntime {
         writeln_bytes(stderr, &format!("INFO: {banner}"));
 
         let output_base = PathBuf::from(self.dirs.output_base.path_string());
+        // Local deletion failures (`OUTPUT_BASE_DELETE_FAILURE`); remote output service errors
+        // are reported without this marker.
         let fail = |stderr: &mut Vec<u8>, msg: String| {
+            self.clean_delete_failed.store(true, Ordering::SeqCst);
             writeln_bytes(stderr, &format!("ERROR: {msg}"));
             ExitCode::LOCAL_ENVIRONMENTAL_ERROR
         };
@@ -491,7 +494,8 @@ impl BlazeRuntime {
         // `--experimental_remote_output_service`: the service owns the output tree, so it must be
         // told to drop it (`BazelOutputService.Clean`) before local state is removed.
         if let Err(msg) = self.clean_remote_output_service(&parsed, &output_base) {
-            return fail(stderr, msg);
+            writeln_bytes(stderr, &format!("ERROR: {msg}"));
+            return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
         }
 
         let symlink_prefix = match parsed.get_str("symlink_prefix") {
