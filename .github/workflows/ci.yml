@@ -71,10 +71,23 @@ jobs:
           echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
           df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
 
+      # Incremental artifacts and debuginfo are wasted work on throwaway CI
+      # runners; skipping them speeds up macOS compile/link and shrinks the cache.
+      - name: Speed up macOS Cargo builds
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
+          echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
+          echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
+
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || '' }}
+          key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || matrix.os == 'macos-latest' && 'macos-debug0-v1' || '' }}
+          # Only main writes the cache; PRs restore it. Avoids per-PR cache
+          # churn (many open PRs x 3 OSes) evicting the useful main cache.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
         if: runner.os != 'Windows'
