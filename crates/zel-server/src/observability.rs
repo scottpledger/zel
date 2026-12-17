@@ -566,7 +566,7 @@ impl BuildObserver {
                         o.relative_path_roots.push(workspace_dir.to_string());
                     }
                     // Single-valued: only the effective (last) occurrence counts.
-                    for p in get("package_path") {
+                    if let Some(p) = get("package_path") {
                         o.relative_path_roots.extend(
                             p.split(':')
                                 .filter(|r| r.starts_with('/'))
