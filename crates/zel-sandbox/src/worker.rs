@@ -1013,7 +1013,7 @@ impl WorkerExecRoot {
         cancel: Option<&crate::process_wrapper::CancelFlag>,
     ) -> io::Result<()> {
         for fragment in inputs_to_create {
-            if cancel.is_some_and(|c| c.is_cancelled()) {
+            if crate::process_wrapper::is_cancelled(cancel) {
                 return Err(cancelled_error());
             }
             let key = dir.join(fragment.path_string());
@@ -1492,7 +1492,7 @@ impl WorkerProcess {
                 return Err(format!("could not send request: {e}"));
             }
             loop {
-                if cancel.is_some_and(|c| c.is_cancelled()) {
+                if crate::process_wrapper::is_cancelled(cancel) {
                     self.cancelled_receivers
                         .lock()
                         .unwrap()
@@ -1525,7 +1525,7 @@ impl WorkerProcess {
         {
             use std::os::unix::io::AsRawFd;
             loop {
-                if cancel.is_some_and(|c| c.is_cancelled()) {
+                if crate::process_wrapper::is_cancelled(cancel) {
                     return Err("cancelled".to_string());
                 }
                 if !io.stdout.buffer().is_empty() {
@@ -2129,7 +2129,7 @@ pub fn expand_argument_with_cancel(
     out: &mut Vec<String>,
     cancel: Option<&crate::process_wrapper::CancelFlag>,
 ) -> std::io::Result<()> {
-    if cancel.is_some_and(|c| c.is_cancelled()) {
+    if crate::process_wrapper::is_cancelled(cancel) {
         return Err(cancelled_error());
     }
     let is_external = is_external_repo_arg(arg);
