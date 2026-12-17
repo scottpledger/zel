@@ -235,7 +235,15 @@ pub(crate) fn exec_config_with_env(
     strategy_opts.local_lockfree_output =
         opt_bool(parsed, "experimental_local_lockfree_output", false);
     strategy_opts.remote_local_fallback_strategy =
-        opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_default();
+        opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
+    // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
+    if let Some(p) = parsed
+        .get_str("invocation_policy")
+        .filter(|p| !p.is_empty())
+        .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
+    {
+        strategy_opts.policy = p.strategy_policy;
+    }
 
     // `RemoteModule.beforeCommand`: remote options are validated before anything runs. The
     // server's digest function is what the remote client must use.

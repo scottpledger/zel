@@ -24,7 +24,8 @@ use crate::flag_tables::{
     is_command_allowed, ALL_COMMAND_OPTIONS,
 };
 use crate::invocation_policy::{
-    InvocationPolicy, PolicyOperation, ReplacementValue, SetValueBehavior,
+    flag_policy_text, FlagPolicy, InvocationPolicy, PolicyOperation, ReplacementValue, SetValue,
+    SetValueBehavior, UseDefault,
 };
 use crate::priority::{OptionPriority, PriorityCategory};
 use crate::spellcheck::did_you_mean;
@@ -59,6 +60,25 @@ pub struct StarlarkOccurrence {
 
 /// Returns true iff `arg` starts with one of Bazel's `OptionsParser.STARLARK_SKIPPED_PREFIXES`
 /// (`--//`, `--@`, `--no//`, `--no@`), which also matches canonical repo prefixes (`--@@`, `--no@@`).
+/// A flag policy after command filtering and expansion (`FlagPolicyWithContext`).
+#[derive(Clone)]
+struct EffectivePolicy {
+    /// The name as written in the policy (the child's own name for expanded policies).
+    flag_name: String,
+    def: &'static OptionDefinition,
+    operation: Option<PolicyOperation>,
+    custom_error_message: Option<String>,
+    /// The original policy, for error messages.
+    raw: FlagPolicy,
+}
+
+fn undefined_behavior(p: &EffectivePolicy) -> OptionsParsingError {
+    OptionsParsingError::new(format!(
+        "SetValue operation from invocation policy for has an undefined behavior: {}",
+        flag_policy_text(&p.raw).trim_end()
+    ))
+}
+
 pub(crate) fn is_starlark_skipped_prefix(arg: &str) -> bool {
     arg.starts_with("--//")
         || arg.starts_with("--@")
@@ -951,11 +971,18 @@ impl ParsedCommandOptions {
                 }
             }
 
-            if def.old_name == Some(lookup_name.as_str()) && def.name != lookup_name.as_str() {
-                self.old_name_warnings.push(format!(
+            // `oldNameWarning = false` suppresses the warning; each distinct warning is reported once.
+            if def.old_name == Some(lookup_name.as_str())
+                && def.name != lookup_name.as_str()
+                && def.old_name_warning
+            {
+                let warning = format!(
                     "Option '{}' is deprecated: Use --{} instead",
                     lookup_name, def.name
-                ));
+                );
+                if !self.old_name_warnings.contains(&warning) {
+                    self.old_name_warnings.push(warning);
+                }
             }
 
             // Check if option is allowed on the current command
@@ -1305,59 +1332,261 @@ impl ParsedCommandOptions {
         Ok((pre_residue, post_residue))
     }
 
-    /// Enforces an invocation policy onto these parsed options.
+    /// The `OptionDefinition` a policy's `flag_name` (or an expansion's child flag) resolves to for
+    /// `command`: matched by name or old name and required to be valid for the command.
+    fn policy_flag_definition(name: &str, command: &str) -> Option<&'static OptionDefinition> {
+        ALL_COMMAND_OPTIONS.iter().find(|d| {
+            (d.name == name || d.old_name == Some(name)) && is_command_allowed(command, d)
+        })
+    }
+
+    /// Parses one expansion / implicit-requirement argument (`--name`, `--name=value`, `--noname`)
+    /// into the child definition and its unconverted value.
+    fn policy_child_flag(
+        arg: &str,
+        command: &str,
+    ) -> Option<(&'static OptionDefinition, Option<String>)> {
+        let body = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
+        let (name, value) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (body, None),
+        };
+        if let Some(def) = Self::policy_flag_definition(name, command) {
+            let value = match value {
+                None if def.uses_boolean_syntax() => Some("1".to_string()),
+                v => v,
+            };
+            return Some((def, value));
+        }
+        let stripped = name.strip_prefix("no")?;
+        let def = Self::policy_flag_definition(stripped, command)?;
+        def.uses_boolean_syntax()
+            .then(|| (def, Some("0".to_string())))
+    }
+
+    /// `InvocationPolicyEnforcer.expandPolicy`: transfers a policy on an expansion flag (or a flag
+    /// with implicit requirements) onto its children.
+    fn expand_policy(
+        policy: &EffectivePolicy,
+        command: &str,
+        out: &mut Vec<EffectivePolicy>,
+    ) -> Result<(), OptionsParsingError> {
+        let def = policy.def;
+        let is_expansion = def.is_expansion();
+        let children: Vec<&str> = def
+            .expansion
+            .unwrap_or(&[])
+            .iter()
+            .chain(def.implicit_requirements.iter())
+            .copied()
+            .collect();
+        if children.is_empty() {
+            out.push(policy.clone());
+            return Ok(());
+        }
+        let mut repeatable: Vec<(&'static OptionDefinition, Vec<String>)> = Vec::new();
+        for arg in children {
+            let Some((child, value)) = Self::policy_child_flag(arg, command) else {
+                continue;
+            };
+            match &policy.operation {
+                Some(PolicyOperation::SetValue(sv)) => {
+                    if child.allow_multiple {
+                        let v = value.unwrap_or_default();
+                        match repeatable.iter_mut().find(|(d, _)| d.name == child.name) {
+                            Some((_, vals)) => vals.push(v),
+                            None => repeatable.push((child, vec![v])),
+                        }
+                    } else {
+                        let sub = Self::set_value_subpolicy(
+                            child,
+                            value.into_iter().collect(),
+                            policy,
+                            sv,
+                        )?;
+                        Self::expand_policy(&sub, command, out)?;
+                    }
+                }
+                Some(PolicyOperation::UseDefault(_)) => {
+                    let sub = EffectivePolicy {
+                        flag_name: child.name.to_string(),
+                        def: child,
+                        operation: Some(PolicyOperation::UseDefault(UseDefault)),
+                        custom_error_message: None,
+                        raw: policy.raw.clone(),
+                    };
+                    Self::expand_policy(&sub, command, out)?;
+                }
+                Some(PolicyOperation::AllowValues(_)) if is_expansion => {
+                    return Err(OptionsParsingError::new(format!(
+                        "Allow_Values on expansion flags like {} is not allowed.",
+                        policy.flag_name
+                    )));
+                }
+                Some(PolicyOperation::DisallowValues(_)) if is_expansion => {
+                    return Err(OptionsParsingError::new(format!(
+                        "Disallow_Values on expansion flags like {} is not allowed.",
+                        policy.flag_name
+                    )));
+                }
+                // Implicit requirements are set for every value of the parent: nothing to do.
+                Some(PolicyOperation::AllowValues(_) | PolicyOperation::DisallowValues(_)) => {}
+                None => {
+                    return Err(OptionsParsingError::new(format!(
+                        "Flag policy for flag '{}' does not have an operation",
+                        policy.flag_name
+                    )));
+                }
+            }
+        }
+        if let Some(PolicyOperation::SetValue(sv)) = &policy.operation {
+            for (child, values) in repeatable {
+                let sub = Self::set_value_subpolicy(child, values, policy, sv)?;
+                out.push(sub);
+            }
+        }
+        if !is_expansion {
+            out.push(policy.clone());
+        }
+        Ok(())
+    }
+
+    /// `InvocationPolicyEnforcer.getSetValueSubflagAsPolicy`.
+    fn set_value_subpolicy(
+        child: &'static OptionDefinition,
+        mut values: Vec<String>,
+        original: &EffectivePolicy,
+        sv: &SetValue,
+    ) -> Result<EffectivePolicy, OptionsParsingError> {
+        if values.is_empty() && child.option_type == OptionType::Void && !child.is_expansion() {
+            // A void flag carries no value; give it an empty one so the policy is applicable.
+            values.push(String::new());
+        }
+        let behavior = match sv.behavior {
+            SetValueBehavior::Undefined => return Err(undefined_behavior(original)),
+            SetValueBehavior::FinalValueIgnoreOverrides | SetValueBehavior::Append => {
+                SetValueBehavior::FinalValueIgnoreOverrides
+            }
+            SetValueBehavior::AllowOverrides => {
+                if child.allow_multiple {
+                    SetValueBehavior::Append
+                } else {
+                    SetValueBehavior::AllowOverrides
+                }
+            }
+            SetValueBehavior::FinalValueThrowOnOverride => {
+                SetValueBehavior::FinalValueThrowOnOverride
+            }
+        };
+        Ok(EffectivePolicy {
+            flag_name: child.name.to_string(),
+            def: child,
+            operation: Some(PolicyOperation::SetValue(SetValue {
+                flag_values: values,
+                behavior,
+                behavior_set: true,
+            })),
+            custom_error_message: None,
+            raw: original.raw.clone(),
+        })
+    }
+
+    /// `InvocationPolicyEnforcer.getEffectivePolicies`: policies applicable to `command`, expanded
+    /// onto expansion flags' children, with only the last policy kept for each flag.
+    fn effective_policies(
+        policy: &InvocationPolicy,
+        command: &str,
+    ) -> Result<Vec<EffectivePolicy>, OptionsParsingError> {
+        let mut expanded: Vec<EffectivePolicy> = Vec::new();
+        for fp in &policy.flag_policies {
+            if fp.flag_name == "config" {
+                return Err(OptionsParsingError::new(format!(
+                    "Invocation policy is applied after --config expansion, changing config values now would have no effect and is disallowed to prevent confusion. Please remove the following policy : {}",
+                    flag_policy_text(fp).trim_end()
+                )));
+            }
+            if !InvocationPolicy::applies_to_command(&fp.commands, command) {
+                continue;
+            }
+            // Policies on flags the command does not know are ignored (version compatibility).
+            let Some(def) = Self::policy_flag_definition(&fp.flag_name, command) else {
+                continue;
+            };
+            let eff = EffectivePolicy {
+                flag_name: fp.flag_name.clone(),
+                def,
+                operation: fp.operation.clone(),
+                custom_error_message: fp.custom_error_message.clone(),
+                raw: fp.clone(),
+            };
+            Self::expand_policy(&eff, command, &mut expanded)?;
+        }
+        // `buildKeepingLast`: the last value wins, at the position of the key's first occurrence.
+        let mut effective: Vec<EffectivePolicy> = Vec::new();
+        for p in expanded {
+            match effective.iter_mut().find(|e| e.flag_name == p.flag_name) {
+                Some(e) => *e = p,
+                None => effective.push(p),
+            }
+        }
+        Ok(effective)
+    }
+
+    /// Enforces an invocation policy onto these parsed options
+    /// (`InvocationPolicyEnforcer.enforce`).
     pub fn apply_invocation_policy(
         &mut self,
         policy: &InvocationPolicy,
         command: &str,
     ) -> Result<(), OptionsParsingError> {
+        if policy.flag_policies.is_empty() {
+            return Ok(());
+        }
         let cmd_map = get_command_options_map();
-
-        for flag_policy in &policy.flag_policies {
-            if !InvocationPolicy::applies_to_command(&flag_policy.commands, command) {
-                continue;
-            }
-
-            let Some(def) = cmd_map.get(flag_policy.flag_name.as_str()) else {
-                // Silently ignore policies for flags unknown on this command
-                continue;
-            };
-
-            let Some(ref op) = flag_policy.operation else {
-                continue;
+        for ep in Self::effective_policies(policy, command)? {
+            let def = ep.def;
+            let Some(ref op) = ep.operation else {
+                return Err(OptionsParsingError::new(format!(
+                    "Flag policy for flag '{}' does not have an operation",
+                    ep.flag_name
+                )));
             };
 
             match op {
                 PolicyOperation::SetValue(ref sv) => {
-                    let should_apply = match sv.behavior {
-                        SetValueBehavior::AllowOverrides => {
-                            // Only set if not already set by user
-                            !self.parsed_options.contains_key(def.name)
-                        }
-                        SetValueBehavior::Append => true,
-                        SetValueBehavior::FinalValueIgnoreOverrides => true,
-                        SetValueBehavior::FinalValueThrowOnOverride => {
-                            if self.parsed_options.contains_key(def.name) {
-                                let msg = flag_policy
-                                    .custom_error_message
-                                    .clone()
-                                    .unwrap_or_else(|| {
-                                        format!(
-                                            "Flag '{}' is set by invocation policy and cannot be overridden",
-                                            def.name
-                                        )
-                                    });
-                                return Err(OptionsParsingError::new(msg));
-                            }
-                            true
-                        }
-                        SetValueBehavior::Undefined => true,
-                    };
-
-                    if should_apply {
-                        if sv.behavior != SetValueBehavior::Append {
+                    if sv.flag_values.is_empty() {
+                        return Err(OptionsParsingError::new(format!(
+                            "SetValue operation from invocation policy for option '--{}' does not have a value",
+                            def.name
+                        )));
+                    }
+                    if sv.flag_values.len() > 1 && !def.allow_multiple {
+                        return Err(OptionsParsingError::new(format!(
+                            "SetValue operation from invocation policy sets multiple values for option '--{}' which does not allow multiple values",
+                            def.name
+                        )));
+                    }
+                    let user_set = self.parsed_options.contains_key(def.name);
+                    match sv.behavior {
+                        SetValueBehavior::Undefined => return Err(undefined_behavior(&ep)),
+                        // The user's value is kept.
+                        SetValueBehavior::AllowOverrides if user_set => continue,
+                        SetValueBehavior::AllowOverrides | SetValueBehavior::Append => {}
+                        SetValueBehavior::FinalValueIgnoreOverrides => {
                             self.reset_policy_value_to_default(def, &cmd_map);
                         }
+                        SetValueBehavior::FinalValueThrowOnOverride => {
+                            if user_set {
+                                return Err(OptionsParsingError::new(format!(
+                                    "User set a value for option '--{}' which is not permitted by the invocation policy. This flag value will always be overridden to [{}]. {}",
+                                    def.name,
+                                    sv.flag_values.join(", "),
+                                    ep.custom_error_message.clone().unwrap_or_default()
+                                )));
+                            }
+                        }
+                    }
+                    {
                         let priority =
                             OptionPriority::lowest_at_category(PriorityCategory::InvocationPolicy);
                         for val_str in &sv.flag_values {
@@ -2040,6 +2269,22 @@ mod tests {
             parsed.starlark_options.get("@myrepo//cc:opt").unwrap(),
             "true"
         );
+    }
+
+    #[test]
+    fn old_name_warning_is_reported_once_and_can_be_suppressed() {
+        let args = vec![
+            "--experimental_repository_cache=/a".to_string(),
+            "--experimental_repository_cache=/b".to_string(),
+        ];
+        let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
+        assert_eq!(
+            parsed.old_name_warnings,
+            vec!["Option 'experimental_repository_cache' is deprecated: Use --repository_cache instead".to_string()]
+        );
+        let def = get_command_options_map()["repository_cache"];
+        assert!(def.old_name_warning);
+        assert!(!def.clone().with_old_name_warning(false).old_name_warning);
     }
 
     #[test]

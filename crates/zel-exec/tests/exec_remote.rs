@@ -874,14 +874,14 @@ fn dynamic_with_only_one_branch_runs_it_directly() {
     )
     .unwrap();
     assert_eq!(r.runner_name, "remote");
-    let e = run(
+    // `getExecutionPolicy` checks `no-remote` first, so a spawn with both tags is local-only.
+    let r = run(
         &rt,
         &root,
         &spawn("true", &[], &[], &[("no-local", ""), ("no-remote", "")]),
     )
-    .unwrap_err();
-    // `DynamicSpawnStrategy.canExec` is false, so the resolver reports it.
-    assert!(e.starts_with("Gen spawn cannot be executed with any of the available strategies: [DynamicSpawnStrategy]"), "{e}");
+    .unwrap();
+    assert_eq!(r.runner_name, "processwrapper-sandbox");
 }
 
 #[test]
