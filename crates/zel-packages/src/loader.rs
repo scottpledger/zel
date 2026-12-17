@@ -1156,7 +1156,8 @@ impl PackageLoader {
                 .unwrap_or(false)
             {
                 match self.load_prelude(id.repository(), &prelude) {
-                    Ok(exports) => {
+                    Ok((exports, loaded)) => {
+                        loaded_modules.lock().unwrap().extend(loaded);
                         for (k, v) in exports {
                             ctx.globals.insert(k, v);
                         }
@@ -1299,7 +1300,8 @@ impl PackageLoader {
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
         };
-        if fatal.is_none() && crate::metrics::has_listener() {
+        // Lazy macro-expansion loads evaluate only a piece of the package: not a package load.
+        if fatal.is_none() && lazy_target.is_none() && crate::metrics::has_listener() {
             crate::metrics::notify(&crate::metrics::PackageLoadMetrics {
                 name: if id.repository().is_main() {
                     format!("//{}", id.package_fragment())
@@ -1812,7 +1814,7 @@ impl PackageLoader {
         self: &Arc<Self>,
         repo: &RepositoryName,
         path: &PathFragment,
-    ) -> Result<BTreeMap<String, Value>, BzlError> {
+    ) -> Result<(BTreeMap<String, Value>, Vec<String>), BzlError> {
         let pkg =
             PackageIdentifier::create(repo.clone(), PathFragment::create("tools/build_rules"))
                 .map_err(|e| BzlError {
@@ -1827,8 +1829,10 @@ impl PackageLoader {
         })?;
         self.eval_bzl_module(&label, path, &[], true)
             .map(|(m, all_globals)| {
-                let _ = m;
-                all_globals
+                // The prelude and everything it loads count as loaded by the package.
+                let mut loaded = vec![label.canonical_form()];
+                loaded.extend(m.transitive_loads.iter().cloned());
+                (all_globals, loaded)
             })
     }
 
