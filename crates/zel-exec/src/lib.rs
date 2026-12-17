@@ -1320,11 +1320,24 @@ fn create_output_directories(
                 }
             }
             Ok(_) => {
-                fs.delete(p)?;
-                fs.create_directory(p)?;
+                // Another action may have replaced the blocker concurrently; only delete what
+                // is still a non-directory and accept a directory that appeared meanwhile.
+                if fs.stat(p, false).is_ok_and(|st| st.is_directory) {
+                    continue;
+                }
+                let _ = fs.delete(p);
+                if let Err(e) = fs.create_directory(p) {
+                    if !fs.stat(p, false).is_ok_and(|st| st.is_directory) {
+                        return Err(e);
+                    }
+                }
             }
-            Err(_) => {
-                fs.create_directory(p)?;
+            Err(e) => {
+                if let Err(e2) = fs.create_directory(p) {
+                    if !fs.stat(p, false).is_ok_and(|st| st.is_directory) {
+                        return Err(if p == dir { e2 } else { e });
+                    }
+                }
             }
         }
     }
@@ -1988,7 +2001,6 @@ pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut in_deps = false;
-    let mut saw_rule_text = false;
     let mut i = 0;
     let flush = |cur: &mut String, in_deps: bool, out: &mut Vec<String>| {
         if !cur.is_empty() {
@@ -2011,17 +2023,14 @@ pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
                 }
                 Some(' ') => {
                     cur.push(' ');
-                    saw_rule_text = true;
                     i += 1;
                 }
                 _ => {
                     cur.push('\\');
-                    saw_rule_text = true;
                 }
             },
             '$' if chars.get(i + 1) == Some(&'$') => {
                 cur.push('$');
-                saw_rule_text = true;
                 i += 1;
             }
             ':' if !in_deps
@@ -2036,20 +2045,16 @@ pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
             '\n' | '\r' => {
                 flush(&mut cur, in_deps, &mut out);
                 if ch == '\n' || chars.get(i + 1) != Some(&'\n') {
-                    if saw_rule_text && !in_deps {
-                        return Err("depfile rule is missing a ':' separator".to_string());
-                    }
                     in_deps = false;
-                    saw_rule_text = false;
                 }
             }
             c => {
                 cur.push(c);
-                saw_rule_text = true;
             }
         }
         i += 1;
     }
+    flush(&mut cur, in_deps, &mut out);
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
     Ok(out)
@@ -4689,6 +4694,7 @@ fn execute_action_with_rewind(
     // the metadata digest over declared + discovered inputs (from `.d` depfiles and `/showIncludes`).
     if let Some(primary) = outputs.first() {
         let mut discovered: Vec<String> = Vec::new();
+        let mut malformed_depfile = false;
         if let Some(reachable) = &include_scan_reachable {
             discovered.extend(
                 reachable
@@ -4718,7 +4724,16 @@ fn execute_action_with_rewind(
             for o in &outputs {
                 if o.exec_path.path_string().ends_with(".d") {
                     if let Ok(b) = fs.read_file(&execroot.get_relative(&o.exec_path)) {
-                        for dep in parse_depfile(&decode_latin1(&b)).unwrap_or_default() {
+                        let deps = match parse_depfile(&decode_latin1(&b)) {
+                            Ok(deps) => deps,
+                            Err(_) => {
+                                // Malformed depfile: do not record a cache entry, so the action
+                                // re-executes instead of trusting incomplete discovered inputs.
+                                malformed_depfile = true;
+                                Vec::new()
+                            }
+                        };
+                        for dep in deps {
                             if let Some(rel) =
                                 normalize_discovered_header(&dep, execroot.path_string())
                             {
@@ -4789,16 +4804,18 @@ fn execute_action_with_rewind(
         // Drop stale entries keyed by secondary outputs (e.g. left by a previous action shape
         // that had a different primary output); the entry lives under the primary output only.
         action_cache.remove_all(outputs.iter().skip(1).map(|o| o.exec_path.path_string()));
-        action_cache.put_entry(
-            primary.exec_path.path_string(),
-            ActionCacheEntry {
-                action_key,
-                used_client_env_digest: env_digest,
-                md_digest: recorded_md,
-                files,
-                discovered_inputs: discovered,
-            },
-        );
+        if !malformed_depfile {
+            action_cache.put_entry(
+                primary.exec_path.path_string(),
+                ActionCacheEntry {
+                    action_key,
+                    used_client_env_digest: env_digest,
+                    md_digest: recorded_md,
+                    files,
+                    discovered_inputs: discovered,
+                },
+            );
+        }
     }
     if action.mnemonic() != "TestRunner" {
         let owner_str = action.owner().to_string();
@@ -5456,7 +5473,11 @@ mod tests {
         );
         // Malformed.
         assert!(parse_depfile("out.o: a.h").is_err());
-        assert!(parse_depfile("no separator here\n").is_err());
+        assert_eq!(
+            parse_depfile("no separator here\nout.o: a.h\n").unwrap(),
+            vec!["a.h"]
+        );
+        assert_eq!(parse_depfile("out.o: a.h \\\n").unwrap(), vec!["a.h"]);
         assert_eq!(parse_depfile("").unwrap(), Vec::<String>::new());
     }
 
