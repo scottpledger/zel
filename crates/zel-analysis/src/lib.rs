@@ -3095,6 +3095,64 @@ mod tests {
     }
     use super::*;
 
+    static HOOK_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn propagate_custom_flag_keeps_listed_defines_in_exec() {
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        for (k, v) in [("keep", "1"), ("drop", "2")] {
+            cfg.user_defines.insert(k.into(), v.into());
+        }
+        let set = |cfg: &mut BuildConfigurationKey, name: &str, v: build_options::ConfigValue| {
+            cfg.native.insert(
+                name.into(),
+                NativeSetting {
+                    raw: String::new(),
+                    value: v,
+                },
+            );
+        };
+        set(
+            &mut cfg,
+            "experimental_exclude_defines_from_exec_config",
+            build_options::ConfigValue::Scalar("true".into()),
+        );
+        assert!(cfg.to_exec().user_defines.is_empty());
+        set(
+            &mut cfg,
+            "experimental_propagate_custom_flag",
+            build_options::ConfigValue::List(vec!["keep".into()]),
+        );
+        let exec = cfg.to_exec();
+        assert_eq!(exec.user_defines.len(), 1);
+        assert!(exec.user_defines.contains_key("keep"));
+    }
+
+    #[test]
+    fn custom_exec_config_hook_is_applied() {
+        let _guard = HOOK_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct H;
+        impl ExecConfigHook for H {
+            fn apply(
+                &self,
+                spec: &str,
+                exec: &BuildConfigurationKey,
+            ) -> Result<BuildConfigurationKey, String> {
+                let mut c = exec.clone();
+                c.compilation_mode = spec.to_string();
+                Ok(c)
+            }
+        }
+        let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+        cfg.options
+            .insert("experimental_exec_config".into(), "//x:t.bzl%custom".into());
+        set_exec_config_hook(Some(std::sync::Arc::new(H)));
+        let exec = cfg.to_exec();
+        set_exec_config_hook(None);
+        assert_eq!(exec.compilation_mode, "//x:t.bzl%custom");
+        assert!(exec.is_exec);
+    }
+
     #[test]
     fn propagate_custom_flag_labels_and_prefix_patterns() {
         let (d, l, p) =
