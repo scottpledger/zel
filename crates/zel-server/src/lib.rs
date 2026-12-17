@@ -1022,7 +1022,12 @@ impl BlazeRuntime {
             }
             "fetch" if self.fetch_requests_targets(command, cmd_args) => {
                 // `cmd_build_or_test` owns the build observer (terminal UI, BEP, profile).
-                let code = self.cmd_build_or_test(command, cmd_args, &mut stdout, &mut stderr);
+                // `FetchCommand` injects `--nobuild` at computed-default priority: it is placed
+                // before the user's options, so an explicit `--build` (or `--nobuild`) wins.
+                let mut fetch_args = Vec::with_capacity(cmd_args.len() + 1);
+                fetch_args.push("--nobuild".to_string());
+                fetch_args.extend(cmd_args.iter().cloned());
+                let code = self.cmd_build_or_test(command, &fetch_args, &mut stdout, &mut stderr);
                 if code == ExitCode::SUCCESS {
                     writeln_bytes(
                         &mut stderr,
