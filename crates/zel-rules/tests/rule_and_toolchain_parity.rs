@@ -1944,6 +1944,8 @@ def _leaf_impl(ctx):
         ffi = str([
             config_common.FeatureFlagInfo("x").value,
             config_common.FeatureFlagInfo(value = "x").is_valid_value("anything"),
+            ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("configured"),
+            ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("nope"),
         ]),
         ls_files = [f.short_path for f in ctx.attr._ls[DefaultInfo].files.to_list()],
     )]
@@ -2034,7 +2036,7 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         Some("transitioned default_foo")
     );
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
-    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True]"));
+    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");
 
     let ff_def = r

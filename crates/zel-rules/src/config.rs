@@ -1177,7 +1177,17 @@ pub(crate) fn config_feature_flag(n: &Nctx) -> Result<ConfiguredTarget, String> 
     let mut ct = base(n);
     ct.providers.insert(
         "FeatureFlagInfo".into(),
-        provider_instance("FeatureFlagInfo", vec![("value", Value::String(value))]),
+        provider_instance(
+            "FeatureFlagInfo",
+            vec![
+                ("value", Value::String(value)),
+                // Backs `is_valid_value`; native flags only allow `allowed_values`.
+                (
+                    "valid_values",
+                    Value::Tuple(allowed.iter().cloned().map(Value::String).collect()),
+                ),
+            ],
+        ),
     );
     Ok(ct)
 }

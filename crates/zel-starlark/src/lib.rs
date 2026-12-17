@@ -5448,7 +5448,7 @@ fn construct_native_provider(
                 eval_kw.insert("value".to_string(), v.clone());
             }
             for k in eval_kw.keys() {
-                if k != "value" && k != "error" && k != "valid_values" {
+                if k != "value" && k != "error" {
                     return Err(StarlarkError(format!(
                         "FeatureFlagInfo() got unexpected keyword argument '{k}'"
                     )));
