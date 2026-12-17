@@ -817,6 +817,9 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
         }
         "action" => {
             let a = action_of(recv).ok_or_else(|| StarlarkError("invalid Action".into()))?;
+            if attr == "execution_info" && !st.cfg.bool_option("experimental_google_legacy_api", false) {
+                return err("'Action.execution_info' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_google_legacy_api");
+            }
             action_attr(&a, attr)
         }
         "expanded_directory" => {
@@ -974,7 +977,16 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                 _ => err(format!("'ConstraintCollection' value has no field or method '{attr}'")),
             }
         }
-        "ctx" => ctx_attr(st, attr),
+        "ctx" => {
+            let foreign = matches!(&pos[0], Value::Host(_, id) if *id != st.ctx_id);
+            if foreign || *st.frozen.lock().unwrap() {
+                return err(format!(
+                    "cannot access field or method '{attr}' of rule context for '{}' outside of its own rule implementation function",
+                    st.label.canonical_form()
+                ));
+            }
+            ctx_attr(st, attr)
+        }
         "subrule_ctx" => {
             let Value::Host(_, id) = recv else { return err("invalid subrule_ctx") };
             subrule_scope(st, id)?;
@@ -1224,11 +1236,11 @@ fn host_index(
             let Value::String(name) = key else {
                 return err(format!("invalid exec group key of type '{}'", key.type_name()));
             };
-            if !_st.exec_groups.contains(name) {
+            if name == "default" || !_st.exec_groups.contains(name) {
                 return err(format!(
                     "In rule '{}', unrecognized exec group '{name}'. Available exec groups: [{}]",
                     _st.label.canonical_form(),
-                    _st.exec_groups.iter().cloned().collect::<Vec<_>>().join(", ")
+                    _st.exec_groups.iter().filter(|g| *g != "default").cloned().collect::<Vec<_>>().join(", ")
                 ));
             }
             Ok(mk_struct(vec![
@@ -1358,7 +1370,9 @@ fn host_contains(
             };
             Ok(Value::Bool(st.inputs.toolchains.contains_key(&k)))
         }
-        "exec_groups" => Ok(Value::Bool(matches!(key, Value::String(n) if st.exec_groups.contains(n)))),
+        "exec_groups" => Ok(Value::Bool(
+            matches!(key, Value::String(n) if n != "default" && st.exec_groups.contains(n)),
+        )),
         "exec_group_toolchains" => {
             let Value::Host(_, group) = recv else { return Ok(Value::Bool(false)) };
             let k = transform_toolchain_key(st, ctx, key)?;

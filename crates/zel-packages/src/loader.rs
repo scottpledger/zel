@@ -399,8 +399,6 @@ const ANALYSIS_ONLY_GLOBALS: &[&str] = &[
     "InstrumentedFilesInfo",
     "CcToolchainConfigInfo",
     "IncompatiblePlatformProvider",
-    "ToolchainInfo",
-    "TemplateVariableInfo",
     "FilesToRunProvider",
     "analysis_test_transition",
     "cc_common",

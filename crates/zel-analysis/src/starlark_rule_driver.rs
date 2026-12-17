@@ -929,6 +929,7 @@ pub fn analyze_starlark_rule(
         rule_errors: Mutex::new(attr_errors),
         make_vars,
         frozen: Mutex::new(false),
+        ctx_id: crate::starlark_rule::next_ctx_id(),
         rule_struct: None,
         aspect_ids: Vec::new(),
         aspect_fragments: Vec::new(),
@@ -991,7 +992,7 @@ pub fn analyze_starlark_rule(
     let st2 = st.clone();
     ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
     let ret = ectx
-        .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), "0".into())], BTreeMap::new());
+        .call_value(spec.implementation.clone(), vec![Value::Host("ctx".into(), st.ctx_id.clone())], BTreeMap::new());
     // `StarlarkRuleContext.close()`: an extended rule's implementation must call `ctx.super()`.
     if ret.is_ok()
         && !is_analysis_test

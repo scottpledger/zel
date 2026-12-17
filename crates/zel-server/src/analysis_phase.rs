@@ -215,6 +215,7 @@ const CONFIG_OPTIONS: &[&str] = &[
     "incompatible_disallow_ctx_resolve_tools",
     "experimental_cpp_modules",
     "experimental_platforms_api",
+    "experimental_google_legacy_api",
     "skip_incompatible_explicit_targets",
     "java_language_version",
     "java_runtime_version",
