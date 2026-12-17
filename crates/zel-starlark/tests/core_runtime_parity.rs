@@ -53,7 +53,7 @@ fn int_to_float_overflow_fails() {
         "'%f' % (B)",
     ] {
         let m = err(&format!(
-            "B = 1 << 30\nB = B * B\nB = B * B\nB = B * B\nB = B * B\nB = B * B\nx = {e}\n"
+            "B = 1 << 30\nB = B * B\nB = B * B\nB = B * B\nB = B * B\nB = B * B\nB = B * B\nx = {e}\n"
         ));
         assert!(m.contains("int too large to convert to float"), "{e}: {m}");
     }
