@@ -335,6 +335,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let mut meta_files = Vec::new();
     let mut cov_env = BTreeMap::new();
     let mut sup_files = Vec::new();
+    let mut baseline_files = Vec::new();
     if n.cfg.bool_option("collect_code_coverage", false) {
         let include_gen = n.cfg.bool_option(
             "experimental_collect_code_coverage_for_generated_files",
@@ -351,6 +352,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
                 meta_files.extend(i.metadata_files.iter().cloned());
                 cov_env.extend(i.environment.iter().map(|(k, v)| (k.clone(), v.clone())));
                 sup_files.extend(i.support_files.iter().cloned());
+                baseline_files.extend(i.baseline_coverage_files.iter().cloned());
             }
         }
     }
@@ -362,7 +364,7 @@ pub(crate) fn filegroup(n: &Nctx) -> Result<ConfiguredTarget, String> {
         metadata_files: meta_files,
         environment: cov_env,
         support_files: sup_files,
-        ..Default::default()
+        baseline_coverage_files: dedup(baseline_files),
     });
     Ok(ct)
 }
@@ -1675,6 +1677,11 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     "coverage_environment",
                     zel_analysis::starlark_rule::mk_dict(vec![]),
                 ),
+                (
+                    "baseline_coverage_files",
+                    files_depset(&info.baseline_coverage_files),
+                ),
+                ("reported_to_actual_sources", files_depset(&[])),
             ],
         ),
     );

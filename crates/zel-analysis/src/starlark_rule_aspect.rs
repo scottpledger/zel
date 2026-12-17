@@ -1060,6 +1060,11 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
         _ => BTreeMap::new(),
     };
     let asp_support = files("coverage_support_files")?;
+    let asp_baseline = files("baseline_coverage_files")?;
+    let asp_reported = match get_field(fields, "reported_to_actual_sources") {
+        Some(val @ Value::Depset(_)) => val.clone(),
+        _ => files_depset(&[]),
+    };
 
     let mut merged = ct.instrumented_files.clone().unwrap_or_default();
     merged.instrumented_files.extend(asp_inst);
@@ -1069,6 +1074,8 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
     merged.environment.extend(asp_env);
     merged.support_files.extend(asp_support);
     merged.support_files = dedup(merged.support_files);
+    merged.baseline_coverage_files.extend(asp_baseline);
+    merged.baseline_coverage_files = dedup(merged.baseline_coverage_files);
 
     let mut env_dict = StarlarkDict::new();
     for (k, val) in &merged.environment {
@@ -1083,6 +1090,11 @@ fn merge_instrumented_files(ct: &mut ConfiguredTarget, v: &Value) -> Result<(), 
                 ("metadata_files", files_depset(&merged.metadata_files)),
                 ("coverage_environment", Value::Dict(Arc::new(Mutex::new(env_dict)))),
                 ("coverage_support_files", files_depset(&merged.support_files)),
+                (
+                    "baseline_coverage_files",
+                    files_depset(&merged.baseline_coverage_files),
+                ),
+                ("reported_to_actual_sources", asp_reported),
             ],
         ),
     );
