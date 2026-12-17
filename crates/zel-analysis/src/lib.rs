@@ -709,7 +709,9 @@ impl BuildConfigurationKey {
             let key = "//command_line_option:define";
             // The recorded value is Java list rendering (`[k=v, k2=v2]`).
             let filter = |v: &str| -> String {
-                let inner = v.trim().trim_start_matches('[').trim_end_matches(']');
+                let v = v.trim();
+                let inner = v.strip_prefix('[').unwrap_or(v);
+                let inner = inner.strip_suffix(']').unwrap_or(inner);
                 let kept: Vec<String> = inner
                     .split(", ")
                     .filter(|e| {
@@ -739,6 +741,14 @@ impl BuildConfigurationKey {
                 } else {
                     out.transition_baseline.insert(key.to_string(), Some(kept));
                 }
+            }
+        }
+        if exclude_defines {
+            let key = "//command_line_option:define";
+            if out.transition_changes.get(key).map(String::as_str)
+                == out.transition_baseline.get(key).and_then(|b| b.as_deref())
+            {
+                out.transition_changes.remove(key);
             }
         }
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
