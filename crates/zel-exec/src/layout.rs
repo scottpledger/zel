@@ -32,33 +32,69 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
+use zel_packages::lookup::IgnoredSubdirectories;
+use zel_vfs::PathFragment;
+
 /// `SymlinkForest.symlinkShouldBePlanted`: links not starting with `<product>-` (the output
-/// convenience symlinks), not `external`, and not ignored via `.bazelignore`.
-pub fn symlink_should_be_planted(prefix: &str, ignored: &[String], base_name: &str) -> bool {
-    !base_name.starts_with(prefix)
-        && base_name != "external"
-        && !ignored.iter().any(|i| i == base_name)
+/// convenience symlinks), not `external`, and not ignored via `.bazelignore` /
+/// `REPO.bazel` `ignore_directories()`. `rel` is the path of the entry relative to the source
+/// root.
+pub fn symlink_should_be_planted(
+    prefix: &str,
+    ignored: &IgnoredSubdirectories,
+    rel: &PathFragment,
+) -> bool {
+    let at_top = rel.segment_count() <= 1;
+    if at_top && (rel.base_name().starts_with(prefix) || rel.base_name() == "external") {
+        return false;
+    }
+    !ignored.is_ignored(rel)
 }
 
-/// Top-level entries of `.bazelignore` (`IgnoredSubdirectories`): one path per line, `#` comments,
-/// only the first path segment matters for the top-level forest.
-pub fn read_bazelignore(workspace: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(workspace.join(".bazelignore")) else {
-        return Vec::new();
-    };
-    let mut v = Vec::new();
-    for l in text.lines() {
-        let l = l.trim();
-        if l.is_empty() || l.starts_with('#') {
-            continue;
-        }
-        let l = l.trim_start_matches("./").trim_end_matches('/');
-        // Only whole top-level directories can be left out of the forest.
-        if !l.contains('/') {
-            v.push(l.to_string());
-        }
+/// Whether something strictly below `rel` is ignored, so a directory at `rel` has to be
+/// re-created as a real directory (with per-child symlinks) instead of being linked wholesale.
+pub fn has_ignored_below(ignored: &IgnoredSubdirectories, rel: &PathFragment) -> bool {
+    if ignored
+        .prefixes
+        .iter()
+        .any(|p| p.starts_with(rel) && p != rel)
+    {
+        return true;
     }
-    v
+    let segs = rel.segments();
+    ignored.patterns.iter().any(|pat| {
+        let psegs: Vec<&str> = pat.split('/').collect();
+        if psegs.len() <= segs.len() && !psegs.contains(&"**") {
+            return false;
+        }
+        // The pattern could match something below `rel` if its leading segments match `rel`.
+        let n = segs.len().min(psegs.len());
+        let lead = &psegs[..n];
+        lead.contains(&"**") || zel_packages::glob::path_matches(lead, &segs[..n])
+    })
+}
+
+/// Reads the ignore rules of `workspace`: `.bazelignore` (multi-segment entries included) and
+/// `REPO.bazel` `ignore_directories()`. Read and parse errors are propagated.
+pub fn read_ignored_subdirectories(workspace: &Path) -> io::Result<IgnoredSubdirectories> {
+    let prefixes = match std::fs::read(workspace.join(".bazelignore")) {
+        Ok(bytes) => zel_packages::lookup::parse_bazelignore_bytes(&bytes)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("error reading .bazelignore: {e}"),
+            ))
+        }
+    };
+    let root = PathFragment::create(&workspace.to_string_lossy());
+    let patterns =
+        zel_packages::loader::parse_repo_file_checked(&zel_vfs::LocalFileSystem::default(), &root)
+            .map_err(io::Error::other)?
+            .map(|r| r.ignored_directories)
+            .unwrap_or_default();
+    Ok(IgnoredSubdirectories { prefixes, patterns })
 }
 
 /// `deleteTreesBelowNotPrefixed`: removes everything under `dir` whose name does not start with
@@ -107,7 +143,7 @@ pub fn plant_symlink_forest(
     execroot: &Path,
     source_root: &Path,
     prefix: &str,
-    ignored: &[String],
+    ignored: &IgnoredSubdirectories,
 ) -> io::Result<BTreeSet<String>> {
     std::fs::create_dir_all(execroot)?;
     delete_trees_below_not_prefixed(execroot, prefix)?;
@@ -124,19 +160,9 @@ pub fn plant_symlink_forest(
         if targets.len() == 1 {
             let target = &targets[0];
             let base = target.file_name().unwrap().to_string_lossy().into_owned();
-            if symlink_should_be_planted(prefix, ignored, &base) {
-                #[cfg(unix)]
-                std::os::unix::fs::symlink(target, execroot.join(&base))?;
-                #[cfg(not(unix))]
-                {
-                    let dst = execroot.join(&base);
-                    if target.is_dir() {
-                        zel_vfs::create_directory_junction_or_symlink(target, &dst)
-                            .or_else(|_| copy_tree_fallback(target, &dst))?;
-                    } else {
-                        copy_tree_fallback(target, &dst)?;
-                    }
-                }
+            let rel = PathFragment::create_for_os(&base, zel_vfs::OsPathPolicy::host());
+            if symlink_should_be_planted(prefix, ignored, &rel) {
+                plant_filtered(target, &execroot.join(&base), &rel, ignored)?;
             }
         } else {
             conflicts.insert(lower);
@@ -145,12 +171,36 @@ pub fn plant_symlink_forest(
     Ok(conflicts)
 }
 
+/// Links `src` at `dest`; a directory with ignored entries below it becomes a real directory
+/// whose non-ignored children are planted recursively (`SymlinkForest.plantSymlinkForestWithFullTraversal`).
+fn plant_filtered(
+    src: &Path,
+    dest: &Path,
+    rel: &PathFragment,
+    ignored: &IgnoredSubdirectories,
+) -> io::Result<()> {
+    if src.is_dir() && has_ignored_below(ignored, rel) {
+        std::fs::create_dir_all(dest)?;
+        for e in std::fs::read_dir(src)? {
+            let e = e?;
+            let name = e.file_name();
+            let child_rel = rel.get_relative_str(&name.to_string_lossy());
+            if ignored.is_ignored(&child_rel) {
+                continue;
+            }
+            plant_filtered(&e.path(), &dest.join(&name), &child_rel, ignored)?;
+        }
+        return Ok(());
+    }
+    plant_source_link(src, dest)
+}
+
 /// Plants a merged forest, selecting each package from the first root containing its BUILD file.
 pub fn plant_multi_root_symlink_forest(
     execroot: &Path,
     roots: &[PathBuf],
     prefix: &str,
-    ignored: &[String],
+    ignored: &IgnoredSubdirectories,
     required_sources: &[PathBuf],
 ) -> io::Result<()> {
     std::fs::create_dir_all(execroot)?;
@@ -165,7 +215,8 @@ pub fn plant_multi_root_symlink_forest(
         execroot,
         &candidates,
         None,
-        Some((prefix, ignored)),
+        (prefix, ignored),
+        &PathFragment::empty(),
         &mut Vec::new(),
         &required_sources
             .iter()
@@ -178,7 +229,8 @@ fn plant_merged_directory(
     dest: &Path,
     candidates: &[(usize, PathBuf)],
     inherited: Option<usize>,
-    top_level: Option<(&str, &[String])>,
+    filter: (&str, &IgnoredSubdirectories),
+    rel: &PathFragment,
     ancestors: &mut Vec<(usize, PathBuf)>,
     required_sources: &[PathBuf],
 ) -> io::Result<()> {
@@ -202,11 +254,9 @@ fn plant_merged_directory(
     for (i, dir) in candidates {
         for entry in std::fs::read_dir(dir)? {
             let entry = entry?;
-            if let Some((prefix, ignored)) = top_level {
-                if !symlink_should_be_planted(prefix, ignored, &entry.file_name().to_string_lossy())
-                {
-                    continue;
-                }
+            let entry_rel = rel.get_relative_str(&entry.file_name().to_string_lossy());
+            if !symlink_should_be_planted(filter.0, filter.1, &entry_rel) {
+                continue;
             }
             entries
                 .entry(entry.file_name())
@@ -215,6 +265,7 @@ fn plant_merged_directory(
         }
     }
     for (name, paths) in entries {
+        let child_rel = rel.get_relative_str(&name.to_string_lossy());
         let mut directories = Vec::new();
         for (i, path) in &paths {
             if source_is_directory(path)? {
@@ -250,6 +301,7 @@ fn plant_merged_directory(
                 plant_source_link(path, &dest.join(name))?;
             }
         } else if directories.len() == 1
+            && !has_ignored_below(filter.1, &child_rel)
             && (owner.is_none()
                 || chosen.is_some()
                 || directories[0].1.join("BUILD").is_file()
@@ -263,7 +315,8 @@ fn plant_merged_directory(
                 &child,
                 &directories,
                 owner,
-                None,
+                filter,
+                &child_rel,
                 ancestors,
                 required_sources,
             )?;
@@ -619,6 +672,43 @@ pub fn civil_from_unix(secs: u64) -> (i64, u32, u32, u32, u32, u32) {
 mod tests {
     use super::*;
 
+    fn ign(prefixes: &[&str], patterns: &[&str]) -> IgnoredSubdirectories {
+        IgnoredSubdirectories {
+            prefixes: prefixes.iter().map(|p| PathFragment::create(p)).collect(),
+            patterns: patterns.iter().map(|p| p.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn forest_honors_nested_ignores_and_patterns() {
+        let root = tmp("nested");
+        let ws = root.join("ws");
+        let er = root.join("ob/execroot/_main");
+        for d in ["a/keep", "a/drop/x", "gen/out", "gen2/out", "b"] {
+            std::fs::create_dir_all(ws.join(d)).unwrap();
+        }
+        std::fs::write(ws.join("a/f.txt"), "f").unwrap();
+        plant_symlink_forest(&er, &ws, "bazel-", &ign(&["a/drop"], &["gen/**"])).unwrap();
+        assert!(
+            !zel_vfs::is_junction_or_symlink(&er.join("a")),
+            "a is a real dir"
+        );
+        assert!(er.join("a/keep").exists());
+        assert!(er.join("a/f.txt").exists());
+        assert!(!er.join("a/drop").exists());
+        assert!(!er.join("gen/out").exists());
+        assert!(er.join("gen2/out").exists());
+        assert!(er.join("b").exists());
+        // `.` ignores everything.
+        plant_symlink_forest(&er, &ws, "bazel-", &ign(&["."], &[])).unwrap();
+        assert!(!er.join("b").exists());
+        // Custom product prefix keeps `foo-*` entries untouched.
+        std::fs::create_dir_all(ws.join("foo-out")).unwrap();
+        plant_symlink_forest(&er, &ws, "foo-", &IgnoredSubdirectories::default()).unwrap();
+        assert!(!er.join("foo-out").exists());
+        assert!(er.join("b").exists());
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("zel-layout-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -642,7 +732,7 @@ mod tests {
         std::fs::create_dir_all(er.join("bazel-out/k8-fastbuild/bin")).unwrap();
         std::fs::write(er.join("bazel-out/k8-fastbuild/bin/keep"), "k").unwrap();
         std::fs::create_dir_all(er.join("stale_dir")).unwrap();
-        let c = plant_symlink_forest(&er, &ws, "bazel-", &["skipme".to_string()]).unwrap();
+        let c = plant_symlink_forest(&er, &ws, "bazel-", &ign(&["skipme"], &[])).unwrap();
         assert!(c.is_empty());
         assert_eq!(std::fs::read_to_string(er.join("pkg/a.txt")).unwrap(), "a");
         assert!(zel_vfs::is_junction_or_symlink(&er.join("pkg")));
@@ -689,7 +779,14 @@ mod tests {
         std::fs::write(second.join("pkg/file"), "wrong").unwrap();
         std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
         std::fs::write(second.join("pkg/child/file"), "second").unwrap();
-        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[], &[]).unwrap();
+        plant_multi_root_symlink_forest(
+            &er,
+            &[first, second],
+            "bazel-",
+            &IgnoredSubdirectories::default(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(er.join("pkg/file")).unwrap(),
             "first"
@@ -716,7 +813,14 @@ mod tests {
         std::fs::write(actual.join("file"), "first").unwrap();
         std::fs::write(second.join("pkg/child/BUILD"), "").unwrap();
         std::fs::write(second.join("pkg/child/file"), "second").unwrap();
-        plant_multi_root_symlink_forest(&er, &[first, second], "bazel-", &[], &[]).unwrap();
+        plant_multi_root_symlink_forest(
+            &er,
+            &[first, second],
+            "bazel-",
+            &IgnoredSubdirectories::default(),
+            &[],
+        )
+        .unwrap();
         assert_eq!(
             std::fs::read_to_string(er.join("pkg/file")).unwrap(),
             "first"
@@ -741,7 +845,7 @@ mod tests {
             &root.join("execroot"),
             &[first, second],
             "bazel-",
-            &[],
+            &IgnoredSubdirectories::default(),
             &[],
         )
         .unwrap_err();
@@ -762,15 +866,33 @@ mod tests {
         std::fs::write(second.join("pkg/child/input"), "nested").unwrap();
         let roots = [first, second];
         let nested = PathBuf::from("pkg/child/input");
-        plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], std::slice::from_ref(&nested))
-            .unwrap();
+        plant_multi_root_symlink_forest(
+            &er,
+            &roots,
+            "bazel-",
+            &IgnoredSubdirectories::default(),
+            std::slice::from_ref(&nested),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(er.join(&nested)).unwrap(), "nested");
         let owner = PathBuf::from("pkg/child");
-        plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], std::slice::from_ref(&owner))
-            .unwrap();
+        plant_multi_root_symlink_forest(
+            &er,
+            &roots,
+            "bazel-",
+            &IgnoredSubdirectories::default(),
+            std::slice::from_ref(&owner),
+        )
+        .unwrap();
         assert_eq!(std::fs::read_to_string(er.join(&owner)).unwrap(), "owner");
-        let err = plant_multi_root_symlink_forest(&er, &roots, "bazel-", &[], &[owner, nested])
-            .unwrap_err();
+        let err = plant_multi_root_symlink_forest(
+            &er,
+            &roots,
+            "bazel-",
+            &IgnoredSubdirectories::default(),
+            &[owner, nested],
+        )
+        .unwrap_err();
         assert!(err
             .to_string()
             .contains("source file and nested package conflict"));
@@ -784,7 +906,15 @@ mod tests {
             "# c\nnode_modules\n./vendor/\nnested/dir\n\n",
         )
         .unwrap();
-        assert_eq!(read_bazelignore(&root), ["node_modules", "vendor"]);
+        let ig = read_ignored_subdirectories(&root).unwrap();
+        assert_eq!(
+            ig.prefixes,
+            [
+                PathFragment::create("node_modules"),
+                PathFragment::create("vendor"),
+                PathFragment::create("nested/dir")
+            ]
+        );
         let ob = root.join("ob");
         std::fs::create_dir_all(ob.join("external/rules_x+")).unwrap();
         std::fs::create_dir_all(ob.join("external/@bazel_tools.marker")).unwrap();

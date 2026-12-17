@@ -1980,7 +1980,7 @@ fn dispatch_object_inner(
                     Ok(contents) => zel_packages::lookup::parse_bazelignore(&contents)
                         .map_err(StarlarkError)?
                         .iter()
-                        .any(|prefix| !prefix.is_empty() && rel.starts_with(prefix.path_string())),
+                        .any(|prefix| prefix.is_empty() || rel.starts_with(prefix.path_string())),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
                     Err(e) => return err(format!("error reading {}: {e}", ignore_file.display())),
                 }

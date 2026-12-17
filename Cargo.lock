@@ -1257,6 +1257,7 @@ dependencies = [
  "zel-bzlmod",
  "zel-cmdline",
  "zel-events",
+ "zel-packages",
  "zel-proto",
  "zel-remote",
  "zel-sandbox",
