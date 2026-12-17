@@ -200,6 +200,15 @@ impl Value {
             {
                 "RepoDefinition"
             }
+            Self::Struct(s) if s.builtin_type().is_some() => match s.builtin_type() {
+                Some("exec_group") => "exec_group",
+                Some("configuration_field") => "configuration_field",
+                Some("toolchain_type") => "toolchain_type",
+                Some("platform_common") => "platform_common",
+                Some("apple_platform") => "apple_platform",
+                Some("rule_attributes") => "rule_attributes",
+                _ => "builtin_object",
+            },
             Self::Struct(_) => "struct",
             Self::Provider { .. } => "Provider",
             Self::ProviderInstance { .. } => "struct",
@@ -299,7 +308,9 @@ impl Value {
             | Self::Provider { .. }
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
-            Self::Struct(s) => s.fields.values().all(|x| x.is_hashable()),
+            Self::Struct(s) => {
+                s.builtin_type().is_none() && s.fields.values().all(|x| x.is_hashable())
+            }
             Self::ProviderInstance {
                 provider_name,
                 fields,

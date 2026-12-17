@@ -291,6 +291,17 @@ pub fn mk_dict(items: Vec<(Value, Value)>) -> Value {
     val
 }
 
+/// A builtin object of its own Starlark type (see `StructValue::new_builtin`).
+pub fn mk_builtin(type_name: &str, fields: Vec<(&str, Value)>) -> Value {
+    Value::Struct(Arc::new(StructValue::new_builtin(
+        fields
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect(),
+        type_name,
+    )))
+}
+
 pub fn mk_struct(fields: Vec<(&str, Value)>) -> Value {
     Value::Struct(Arc::new(StructValue::new(
         fields

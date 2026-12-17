@@ -5,7 +5,7 @@
 //! and `ProtoConfiguration` (Bazel 9). Options come from `BuildConfigurationKey::options`
 //! (bare option name → value; list options are comma-joined).
 
-use crate::starlark_rule::{mk_list, mk_struct};
+use crate::starlark_rule::{mk_builtin, mk_list, mk_struct};
 use crate::BuildConfigurationKey;
 use std::sync::Arc;
 use zel_cmdline::Label;
@@ -275,12 +275,15 @@ fn sv(s: &str) -> Value {
 }
 
 fn apple_platform_struct(name: &str, plist: &str, platform_type: &str, is_device: bool) -> Value {
-    mk_struct(vec![
-        ("name", sv(name)),
-        ("name_in_plist", sv(plist)),
-        ("platform_type", sv(platform_type)),
-        ("is_device", Value::Bool(is_device)),
-    ])
+    mk_builtin(
+        "apple_platform",
+        vec![
+            ("name", sv(name)),
+            ("name_in_plist", sv(plist)),
+            ("platform_type", sv(platform_type)),
+            ("is_device", Value::Bool(is_device)),
+        ],
+    )
 }
 
 fn parse_apple_target_cpu(cpu: &str) -> Option<(&'static str, &str)> {

@@ -153,7 +153,7 @@ fn dispatch(
         let mut f: BTreeMap<String, Value> = BTreeMap::new();
         f.insert("toolchain_type".into(), Value::Label(tc_lbl));
         f.insert("mandatory".into(), Value::Bool(mandatory));
-        return Ok(Value::Struct(Arc::new(StructValue::new(f))));
+        return Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "toolchain_type"))));
     }
     if name == "config_common.config_feature_flag_transition" {
         check_kwargs("config_feature_flag_transition", &pos, &kw, &["attribute"])?;
