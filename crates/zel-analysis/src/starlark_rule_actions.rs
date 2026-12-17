@@ -12,7 +12,7 @@ fn host_method(
     kw: &BTreeMap<String, Value>,
 ) -> HostResult {
     match kind {
-        "actions" => actions_method(st, ctx, method, pos, kw),
+        "actions" => actions_method(st, ctx, method, recv, pos, kw),
         "ctx" => ctx_method(st, ctx, method, pos, kw),
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
@@ -1063,9 +1063,13 @@ fn actions_method(
     st: &Arc<CtxState>,
     ctx: &mut EvalContext,
     method: &str,
+    recv: &Value,
     pos: &[Value],
     kw: &BTreeMap<String, Value>,
 ) -> HostResult {
+    // `cc_internal.wrap_link_actions` (`WrappedStarlarkActionFactory`): non-shareable link
+    // artifacts must live under the package directory (`RuleContext.getDerivedArtifact`).
+    let wrapped_unshareable = matches!(recv, Value::Host(k, id) if k == "actions" && id == "link:0");
     match method {
         "declare_file" => declare(st, "file", pos, kw, false, false),
         "declare_directory" => declare(st, "directory", pos, kw, true, false),
@@ -1079,6 +1083,18 @@ fn actions_method(
                 method,
                 "path",
             )?;
+            if wrapped_unshareable {
+                let frag = PathFragment::create(&path);
+                let pkg = st.package_directory();
+                if !starts_with_dir(frag.path_string(), pkg.path_string()) {
+                    return err(format!(
+                        "Output artifact '{}' not under package directory '{}' for target '{}'",
+                        frag.path_string(),
+                        pkg.path_string(),
+                        st.label.canonical_form()
+                    ));
+                }
+            }
             let mut a = st.derived(PathFragment::create(&path));
             if method == "declare_shareable_directory" {
                 a.is_tree_artifact = true;
