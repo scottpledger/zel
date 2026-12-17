@@ -1,6 +1,7 @@
 //! Port of `RepoOutputFormatter` (text mode): prints repo definitions for `mod show_repo`.
 
-use crate::model::RepoSpec;
+use super::RepoRuleAttr;
+use crate::model::{AttrVal, RepoSpec};
 
 /// What a canonical repo resolves to (`RepoDefinitionValue`).
 #[derive(Debug, Clone, PartialEq)]
@@ -68,11 +69,298 @@ pub fn print_starlark(key: &str, def: &RepoDefinition, _external_directory: &str
     out
 }
 
+/// Fills the typed value of `attr_pb` from `v`. Returns false if `v` cannot be represented.
+fn fill_attr(attr_pb: &mut zel_proto::dynamic::Msg, v: &crate::model::AttrVal) -> bool {
+    match v {
+        crate::model::AttrVal::None => return false,
+        crate::model::AttrVal::Float(f) => {
+            attr_pb.set_enum("type", "DOUBLE");
+            attr_pb.set_double("double_value", *f);
+        }
+        crate::model::AttrVal::Str(s) => {
+            attr_pb.set_enum("type", "STRING");
+            attr_pb.set_str("string_value", s);
+        }
+        crate::model::AttrVal::Label(s) => {
+            attr_pb.set_enum("type", "LABEL");
+            attr_pb.set_str("string_value", s);
+        }
+        crate::model::AttrVal::Int(i) => {
+            let Ok(v32) = i32::try_from(*i) else {
+                return false;
+            };
+            attr_pb.set_enum("type", "INTEGER");
+            attr_pb.set_int("int_value", i64::from(v32));
+        }
+        crate::model::AttrVal::BigInt(i) => {
+            let Some(v32) = i.to_i64().and_then(|n| i32::try_from(n).ok()) else {
+                return false;
+            };
+            attr_pb.set_enum("type", "INTEGER");
+            attr_pb.set_int("int_value", i64::from(v32));
+        }
+        crate::model::AttrVal::Bool(b) => {
+            // Bazel encodes booleans as int, string and boolean values.
+            attr_pb.set_enum("type", "BOOLEAN");
+            attr_pb.set_int("int_value", i64::from(*b));
+            attr_pb.set_str("string_value", if *b { "true" } else { "false" });
+            attr_pb.set_bool("boolean_value", *b);
+        }
+        crate::model::AttrVal::List(l) => {
+            let is_int_list = !l.is_empty()
+                && l.iter().all(|item| {
+                    matches!(
+                        item,
+                        crate::model::AttrVal::Int(_) | crate::model::AttrVal::BigInt(_)
+                    )
+                });
+            if is_int_list {
+                let mut ints = Vec::with_capacity(l.len());
+                let mut all_i32 = true;
+                for item in l {
+                    let v32 = match item {
+                        crate::model::AttrVal::Int(i) => i32::try_from(*i).ok(),
+                        crate::model::AttrVal::BigInt(i) => {
+                            i.to_i64().and_then(|n| i32::try_from(n).ok())
+                        }
+                        _ => None,
+                    };
+                    match v32 {
+                        Some(n) => ints.push(i64::from(n)),
+                        None => {
+                            all_i32 = false;
+                            break;
+                        }
+                    }
+                }
+                if !all_i32 {
+                    return false;
+                }
+                attr_pb.set_enum("type", "INTEGER_LIST");
+                for n in ints {
+                    attr_pb.set_int("int_list_value", n);
+                }
+            } else {
+                let is_label_list = !l.is_empty()
+                    && l.iter()
+                        .all(|i| matches!(i, crate::model::AttrVal::Label(_)));
+                attr_pb.set_enum(
+                    "type",
+                    if is_label_list {
+                        "LABEL_LIST"
+                    } else {
+                        "STRING_LIST"
+                    },
+                );
+                for item in l {
+                    attr_pb.set_str("string_list_value", item.as_str().unwrap_or(""));
+                }
+            }
+        }
+        crate::model::AttrVal::Dict(d) | crate::model::AttrVal::LabelDict(d) => {
+            let label_keyed = matches!(v, crate::model::AttrVal::LabelDict(_));
+            let list_valued = !label_keyed
+                && !d.is_empty()
+                && d.iter()
+                    .all(|(_, dv)| matches!(dv, crate::model::AttrVal::List(_)));
+            if list_valued {
+                // A dict whose lists hold labels is a `label_list_dict`.
+                let label_lists = d.iter().all(|(_, dv)| match dv {
+                    crate::model::AttrVal::List(items) => items
+                        .iter()
+                        .all(|i| matches!(i, crate::model::AttrVal::Label(_))),
+                    _ => false,
+                }) && d
+                    .iter()
+                    .any(|(_, dv)| matches!(dv, crate::model::AttrVal::List(i) if !i.is_empty()));
+                let (ty, msg, field) = if label_lists {
+                    (
+                        "LABEL_LIST_DICT",
+                        "blaze_query.LabelListDictEntry",
+                        "label_list_dict_value",
+                    )
+                } else {
+                    (
+                        "STRING_LIST_DICT",
+                        "blaze_query.StringListDictEntry",
+                        "string_list_dict_value",
+                    )
+                };
+                attr_pb.set_enum("type", ty);
+                for (dk, dv) in d {
+                    let mut entry = zel_proto::dynamic::Msg::new(msg);
+                    entry.set_str("key", dk);
+                    if let crate::model::AttrVal::List(items) = dv {
+                        for item in items {
+                            entry.set_str("value", item.as_str().unwrap_or(""));
+                        }
+                    }
+                    attr_pb.set_msg(field, entry);
+                }
+            } else {
+                let label_valued = !label_keyed
+                    && !d.is_empty()
+                    && d.iter()
+                        .all(|(_, dv)| matches!(dv, crate::model::AttrVal::Label(_)));
+                let (ty, msg, field) = if label_valued {
+                    (
+                        "LABEL_DICT_UNARY",
+                        "blaze_query.LabelDictUnaryEntry",
+                        "label_dict_unary_value",
+                    )
+                } else if label_keyed {
+                    (
+                        "LABEL_KEYED_STRING_DICT",
+                        "blaze_query.LabelKeyedStringDictEntry",
+                        "label_keyed_string_dict_value",
+                    )
+                } else {
+                    (
+                        "STRING_DICT",
+                        "blaze_query.StringDictEntry",
+                        "string_dict_value",
+                    )
+                };
+                attr_pb.set_enum("type", ty);
+                for (dk, dv) in d {
+                    let mut entry = zel_proto::dynamic::Msg::new(msg);
+                    entry.set_str("key", dk);
+                    entry.set_str("value", dv.as_str().unwrap_or(""));
+                    attr_pb.set_msg(field, entry);
+                }
+            }
+        }
+    }
+    true
+}
+
+/// The `Attribute.Discriminator` of an `attr.<kind>`.
+fn discriminator_for_kind(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "string" => "STRING",
+        "int" => "INTEGER",
+        "bool" => "BOOLEAN",
+        "string_list" => "STRING_LIST",
+        "int_list" => "INTEGER_LIST",
+        "string_dict" => "STRING_DICT",
+        "string_list_dict" => "STRING_LIST_DICT",
+        "label" => "LABEL",
+        "label_list" => "LABEL_LIST",
+        "label_keyed_string_dict" => "LABEL_KEYED_STRING_DICT",
+        "string_keyed_label_dict" => "LABEL_DICT_UNARY",
+        "label_list_dict" => "LABEL_LIST_DICT",
+        "output" => "OUTPUT",
+        "output_list" => "OUTPUT_LIST",
+        _ => return None,
+    })
+}
+
+/// Coerces a stored value to the representation implied by the rule's `attr.<kind>`.
+fn coerce_for_kind(kind: &str, v: &AttrVal) -> AttrVal {
+    let label = |x: &AttrVal| match x {
+        AttrVal::Str(s) => AttrVal::Label(s.clone()),
+        other => other.clone(),
+    };
+    match (kind, v) {
+        // `attr.bool` accepts the integers 0 and 1.
+        ("bool", AttrVal::Int(i)) if *i == 0 || *i == 1 => AttrVal::Bool(*i == 1),
+        ("label", v) => label(v),
+        ("label_list", AttrVal::List(l)) => AttrVal::List(l.iter().map(label).collect()),
+        ("label_list_dict", AttrVal::Dict(d)) => AttrVal::Dict(
+            d.iter()
+                .map(|(k, v)| {
+                    let v = match v {
+                        AttrVal::List(l) => AttrVal::List(l.iter().map(label).collect()),
+                        o => o.clone(),
+                    };
+                    (k.clone(), v)
+                })
+                .collect(),
+        ),
+        ("label_keyed_string_dict", AttrVal::Dict(d)) => AttrVal::LabelDict(d.clone()),
+        ("string_keyed_label_dict", AttrVal::Dict(d)) => {
+            AttrVal::Dict(d.iter().map(|(k, v)| (k.clone(), label(v))).collect())
+        }
+        _ => v.clone(),
+    }
+}
+
+/// The zero value Bazel uses when an attribute has no explicit value or default.
+fn zero_for_kind(kind: &str) -> Option<AttrVal> {
+    Some(match kind {
+        "string" => AttrVal::Str(String::new()),
+        "int" => AttrVal::Int(0),
+        "bool" => AttrVal::Bool(false),
+        "string_list" | "int_list" | "label_list" | "output_list" => AttrVal::List(vec![]),
+        "string_dict" | "string_list_dict" | "label_list_dict" | "string_keyed_label_dict" => {
+            AttrVal::Dict(vec![])
+        }
+        "label_keyed_string_dict" => AttrVal::LabelDict(vec![]),
+        _ => return None,
+    })
+}
+
+/// Builds one `blaze_query.Attribute`; `None` if the value cannot be represented.
+fn build_attr(
+    name: &str,
+    value: Option<&AttrVal>,
+    kind: Option<&str>,
+    explicit: bool,
+) -> Option<zel_proto::dynamic::Msg> {
+    let mut attr_pb = zel_proto::dynamic::Msg::new("blaze_query.Attribute");
+    attr_pb.set_str("name", name);
+    attr_pb.set_bool("explicitly_specified", explicit);
+    attr_pb.set_bool("nodep", false);
+    let disc = kind.and_then(discriminator_for_kind);
+    let value = match (value, kind) {
+        (Some(v), Some(k)) if !matches!(v, AttrVal::None) => Some(coerce_for_kind(k, v)),
+        (_, Some(k)) => zero_for_kind(k),
+        (Some(v), None) if !matches!(v, AttrVal::None) => Some(v.clone()),
+        _ => None,
+    };
+    match value {
+        // Typed empty attribute (e.g. a `label` without default).
+        None => {
+            attr_pb.set_enum("type", disc?);
+        }
+        Some(AttrVal::Dict(d)) if kind == Some("label_list_dict") => {
+            // The declared kind decides the field even when every list is empty.
+            attr_pb.set_enum("type", "LABEL_LIST_DICT");
+            for (dk, dv) in &d {
+                let mut entry = zel_proto::dynamic::Msg::new("blaze_query.LabelListDictEntry");
+                entry.set_str("key", dk);
+                if let AttrVal::List(items) = dv {
+                    for item in items {
+                        entry.set_str("value", item.as_str().unwrap_or(""));
+                    }
+                }
+                attr_pb.set_msg("label_list_dict_value", entry);
+            }
+        }
+        Some(v) => {
+            if !fill_attr(&mut attr_pb, &v) {
+                return None;
+            }
+            if let Some(d) = disc {
+                // Empty containers and output kinds are only distinguishable by the rule schema.
+                if matches!(v, AttrVal::List(ref l) if l.is_empty())
+                    || matches!(v, AttrVal::Dict(ref l) | AttrVal::LabelDict(ref l) if l.is_empty())
+                    || matches!(d, "OUTPUT" | "OUTPUT_LIST")
+                {
+                    attr_pb.set_enum("type", d);
+                }
+            }
+        }
+    }
+    Some(attr_pb)
+}
+
 /// Serializes a repo definition into a `build.Repository` protobuf message.
 pub fn serialize_repo_definition_as_proto(
     key: &str,
     def: &RepoDefinition,
     _external_directory: &str,
+    schema: Option<&[RepoRuleAttr]>,
 ) -> Option<zel_proto::dynamic::Msg> {
     match def {
         RepoDefinition::Found {
@@ -96,93 +384,33 @@ pub fn serialize_repo_definition_as_proto(
                 pb.set_str("original_name", o);
             }
 
-            for (k, v) in &spec.attrs {
-                let mut attr_pb = zel_proto::dynamic::Msg::new("blaze_query.Attribute");
-                attr_pb.set_str("name", k);
-                attr_pb.set_bool("explicitly_specified", true);
-                attr_pb.set_bool("nodep", false);
-                match v {
-                    crate::model::AttrVal::None => continue,
-                    crate::model::AttrVal::Float(f) => {
-                        attr_pb.set_enum("type", "DOUBLE");
-                        attr_pb.set_double("double_value", *f);
+            let schema_attr = |k: &str| schema.and_then(|s| s.iter().find(|a| a.name == k));
+            let mut emitted: Vec<&str> = vec![];
+            if let Some(schema) = schema {
+                for a in schema {
+                    if a.name == "name" {
+                        continue;
                     }
-                    crate::model::AttrVal::Str(s) | crate::model::AttrVal::Label(s) => {
-                        attr_pb.set_enum("type", "STRING");
-                        attr_pb.set_str("string_value", s);
-                    }
-                    crate::model::AttrVal::Int(i) => {
-                        let Ok(v32) = i32::try_from(*i) else {
-                            continue;
-                        };
-                        attr_pb.set_enum("type", "INTEGER");
-                        attr_pb.set_int("int_value", i64::from(v32));
-                    }
-                    crate::model::AttrVal::BigInt(i) => {
-                        let Some(v32) = i.to_i64().and_then(|n| i32::try_from(n).ok()) else {
-                            continue;
-                        };
-                        attr_pb.set_enum("type", "INTEGER");
-                        attr_pb.set_int("int_value", i64::from(v32));
-                    }
-                    crate::model::AttrVal::Bool(b) => {
-                        attr_pb.set_enum("type", "BOOLEAN");
-                        attr_pb.set_bool("boolean_value", *b);
-                    }
-                    crate::model::AttrVal::List(l) => {
-                        let is_int_list = !l.is_empty()
-                            && l.iter().all(|item| {
-                                matches!(
-                                    item,
-                                    crate::model::AttrVal::Int(_)
-                                        | crate::model::AttrVal::BigInt(_)
-                                )
-                            });
-                        if is_int_list {
-                            let mut ints = Vec::with_capacity(l.len());
-                            let mut all_i32 = true;
-                            for item in l {
-                                let v32 = match item {
-                                    crate::model::AttrVal::Int(i) => i32::try_from(*i).ok(),
-                                    crate::model::AttrVal::BigInt(i) => {
-                                        i.to_i64().and_then(|n| i32::try_from(n).ok())
-                                    }
-                                    _ => None,
-                                };
-                                match v32 {
-                                    Some(n) => ints.push(i64::from(n)),
-                                    None => {
-                                        all_i32 = false;
-                                        break;
-                                    }
-                                }
-                            }
-                            if !all_i32 {
-                                continue;
-                            }
-                            attr_pb.set_enum("type", "INTEGER_LIST");
-                            for n in ints {
-                                attr_pb.set_int("int_list_value", n);
-                            }
-                        } else {
-                            attr_pb.set_enum("type", "STRING_LIST");
-                            for item in l {
-                                attr_pb.set_str("string_list_value", item.as_str().unwrap_or(""));
-                            }
-                        }
-                    }
-                    crate::model::AttrVal::Dict(d) | crate::model::AttrVal::LabelDict(d) => {
-                        attr_pb.set_enum("type", "STRING_DICT");
-                        for (dk, dv) in d {
-                            let mut entry =
-                                zel_proto::dynamic::Msg::new("blaze_query.StringDictEntry");
-                            entry.set_str("key", dk);
-                            entry.set_str("value", dv.as_str().unwrap_or(""));
-                            attr_pb.set_msg("string_dict_value", entry);
-                        }
+                    let explicit = spec
+                        .attr(&a.name)
+                        .filter(|v| !matches!(v, crate::model::AttrVal::None));
+                    let value = explicit.cloned().or_else(|| a.default.clone());
+                    emitted.push(&a.name);
+                    if let Some(attr_pb) =
+                        build_attr(&a.name, value.as_ref(), Some(&a.kind), explicit.is_some())
+                    {
+                        pb.set_msg("attribute", attr_pb);
                     }
                 }
-                pb.set_msg("attribute", attr_pb);
+            }
+            for (k, v) in &spec.attrs {
+                if emitted.contains(&k.as_str()) || k == "name" {
+                    continue;
+                }
+                let kind = schema_attr(k).map(|a| a.kind.as_str());
+                if let Some(attr_pb) = build_attr(k, Some(v), kind, true) {
+                    pb.set_msg("attribute", attr_pb);
+                }
             }
 
             Some(pb)
@@ -191,13 +419,22 @@ pub fn serialize_repo_definition_as_proto(
     }
 }
 
+/// Looks up the declared attributes of a repo's rule.
+pub type SchemaFn<'a> = &'a dyn Fn(&RepoSpec) -> Option<Vec<RepoRuleAttr>>;
+
 pub fn print_streamed_jsonproto(
     definitions: &[(&str, &RepoDefinition)],
     external_directory: &str,
+    schemas: SchemaFn,
 ) -> String {
     let mut out = String::new();
     for (key, def) in definitions {
-        if let Some(pb) = serialize_repo_definition_as_proto(key, def, external_directory) {
+        if let Some(pb) = serialize_repo_definition_as_proto(
+            key,
+            def,
+            external_directory,
+            schema_of(def, schemas).as_deref(),
+        ) {
             out.push_str(&pb.to_json());
             out.push('\n');
         }
@@ -208,16 +445,29 @@ pub fn print_streamed_jsonproto(
 pub fn print_streamed_proto(
     definitions: &[(&str, &RepoDefinition)],
     external_directory: &str,
+    schemas: SchemaFn,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     for (key, def) in definitions {
-        if let Some(pb) = serialize_repo_definition_as_proto(key, def, external_directory) {
+        if let Some(pb) = serialize_repo_definition_as_proto(
+            key,
+            def,
+            external_directory,
+            schema_of(def, schemas).as_deref(),
+        ) {
             let bytes = pb.encode_to_vec();
             encode_varint_to(&mut out, bytes.len() as u64);
             out.extend_from_slice(&bytes);
         }
     }
     out
+}
+
+fn schema_of(def: &RepoDefinition, schemas: SchemaFn) -> Option<Vec<RepoRuleAttr>> {
+    match def {
+        RepoDefinition::Found { spec, .. } => schemas(spec),
+        RepoDefinition::RepoOverride { .. } => None,
+    }
 }
 
 fn encode_varint_to(buf: &mut Vec<u8>, mut v: u64) {

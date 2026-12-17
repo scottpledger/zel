@@ -568,6 +568,12 @@ impl ExecRuntime {
                     None => return Err("linux-sandbox is not available".into()),
                 }
             }
+            strategy::StrategyKind::WindowsSandbox => {
+                match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::Windows) {
+                    Some(r) => r.exec_with(spawn, hooks),
+                    None => return Err("windows-sandbox is not available".into()),
+                }
+            }
             strategy::StrategyKind::ProcessWrapperSandbox => {
                 match self.sandbox_runner(zel_sandbox::sandbox::SandboxKind::ProcessWrapper) {
                     Some(r) => r.exec_with(spawn, hooks),

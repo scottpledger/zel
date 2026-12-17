@@ -592,6 +592,35 @@ impl BlazeRuntime {
             self.dirs.install_base.path_string(),
         )));
         self.command_seq.fetch_add(1, Ordering::SeqCst);
+        // Idle repo contents cache GC settings are (re)registered by commands that open a module
+        // session; clearing them here keeps a stale cache path from outliving the command that
+        // configured it (e.g. `--repo_contents_cache=` on a later command disables the GC).
+        // Lease the cache the previous command used before forgetting its settings, so the
+        // repositories this output base links to stay protected while the command sets up.
+        {
+            let ob = std::path::Path::new(self.dirs.output_base.path_string());
+            if let Some(prev) = zel_bzlmod::repo_contents_cache::idle_gc_config(ob) {
+                let _ = zel_bzlmod::repo_contents_cache::acquire_gc_lease(ob, &prev.cache_path);
+            }
+            // ... and every cache the existing `external/*` links still point into.
+            zel_bzlmod::repo_contents_cache::acquire_leases_for_linked_caches(
+                ob,
+                &ob.join("external"),
+            );
+            zel_bzlmod::repo_contents_cache::register_idle_gc(ob, None);
+        }
+        // The shared cache lease taken by this command's registration ends with the command.
+        struct GcLeaseGuard(std::path::PathBuf);
+        impl Drop for GcLeaseGuard {
+            fn drop(&mut self) {
+                zel_bzlmod::repo_contents_cache::set_lease_managed(&self.0, false);
+                zel_bzlmod::repo_contents_cache::release_gc_lease(&self.0);
+            }
+        }
+        let _gc_lease_guard = GcLeaseGuard(std::path::PathBuf::from(
+            self.dirs.output_base.path_string(),
+        ));
+        zel_bzlmod::repo_contents_cache::set_lease_managed(&_gc_lease_guard.0, true);
         let args: Vec<String> = req
             .arg
             .iter()

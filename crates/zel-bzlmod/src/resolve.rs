@@ -152,6 +152,7 @@ pub struct ResolveOptions {
     #[allow(clippy::type_complexity)]
     pub repo_fetcher: Option<Arc<dyn Fn(&str, &RepoSpec) -> Result<PathBuf, String> + Send + Sync>>,
     pub credential_helpers: Vec<(String, PathBuf)>,
+    pub download_tuning: crate::download::DownloadTuning,
     pub client_env: BTreeMap<String, String>,
 }
 
@@ -184,6 +185,7 @@ impl ResolveOptions {
             downloader_rewriter: None,
             repo_fetcher: None,
             credential_helpers: vec![],
+            download_tuning: crate::download::DownloadTuning::default(),
             client_env: BTreeMap::new(),
         }
     }
@@ -1402,6 +1404,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
     let _auth_guard = crate::registry::push_auth_context(
         opts.credential_helpers.clone(),
         opts.client_env.clone(),
+        opts.download_tuning.clone(),
     );
     let mut warnings = Vec::new();
     let (root, overrides, root_paths) =
