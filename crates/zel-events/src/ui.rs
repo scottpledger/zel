@@ -1905,9 +1905,9 @@ impl UiEventHandler {
         let mut shown = loc.clone();
         if self.s.opts.attempt_to_print_relative_paths {
             for root in &self.s.opts.relative_path_roots {
-                let root = root.trim_end_matches('/');
+                let root = root.trim_end_matches(['/', '\\']);
                 if let Some(rest) = loc.file.strip_prefix(root) {
-                    if let Some(rest) = rest.strip_prefix('/') {
+                    if let Some(rest) = rest.strip_prefix(['/', '\\']) {
                         if !rest.is_empty() {
                             shown.file = rest.to_string();
                             break;

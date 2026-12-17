@@ -568,9 +568,12 @@ impl BuildObserver {
                     // Single-valued: only the effective (last) occurrence counts.
                     if let Some(p) = get("package_path") {
                         o.relative_path_roots.extend(
-                            p.split(':')
-                                .filter(|r| r.starts_with('/'))
-                                .map(String::from),
+                            crate::loading::package_path_roots(
+                                Some(&p),
+                                &PathFragment::create(workspace_dir),
+                            )
+                            .iter()
+                            .map(|r| r.path_string().to_string()),
                         );
                     }
                 }

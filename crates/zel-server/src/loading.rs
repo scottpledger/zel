@@ -212,27 +212,8 @@ impl BlazeRuntime {
             .parsed_options
             .get("package_path")
             .and_then(|d| d.raw_values.last())
-            .map(String::as_str)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("%workspace%");
-        cfg.lookup.package_roots = package_path
-            .split(if cfg!(windows) { ';' } else { ':' })
-            .filter(|root| !root.is_empty())
-            .map(|root| {
-                if let Some(suffix) = root.strip_prefix("%workspace%") {
-                    self.dirs
-                        .workspace_dir
-                        .get_relative_str(suffix.trim_start_matches('/'))
-                } else {
-                    let path = PathFragment::create(root);
-                    if path.is_absolute() {
-                        path
-                    } else {
-                        self.dirs.workspace_dir.get_relative(&path)
-                    }
-                }
-            })
-            .collect();
+            .map(String::as_str);
+        cfg.lookup.package_roots = package_path_roots(package_path, &self.dirs.workspace_dir);
         cfg.lazy_macro_expansion_packages =
             opt_list(parsed, "experimental_lazy_macro_expansion_packages");
         let mut deleted = BTreeSet::new();
@@ -890,6 +871,34 @@ impl BlazeRuntime {
         let _ = EventKind::Error;
         Ok(order)
     }
+}
+
+/// Parses `--package_path` into its roots (the loading phase and `--attempt_to_print_relative_paths`
+/// share this): entries are split on the platform path-list separator (`:`, or `;` on Windows so
+/// that drive letters survive), `%workspace%` expands to the workspace and relative entries
+/// (`../packages`) are resolved against it. Unset or empty means `%workspace%`.
+pub(crate) fn package_path_roots(
+    package_path: Option<&str>,
+    workspace_dir: &PathFragment,
+) -> Vec<PathFragment> {
+    package_path
+        .filter(|s| !s.is_empty())
+        .unwrap_or("%workspace%")
+        .split(if cfg!(windows) { ';' } else { ':' })
+        .filter(|root| !root.is_empty())
+        .map(|root| {
+            if let Some(suffix) = root.strip_prefix("%workspace%") {
+                workspace_dir.get_relative_str(suffix.trim_start_matches('/'))
+            } else {
+                let path = PathFragment::create(root);
+                if path.is_absolute() {
+                    path
+                } else {
+                    workspace_dir.get_relative(&path)
+                }
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -1830,5 +1839,29 @@ mod tests {
         drop(rt);
         drop(probe);
         std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn package_path_roots_handles_workspace_relative_and_absolute_roots() {
+        let ws = PathFragment::create("/ws/main");
+        let roots = |p: Option<&str>| -> Vec<String> {
+            package_path_roots(p, &ws)
+                .iter()
+                .map(|r| r.path_string().to_string())
+                .collect()
+        };
+        assert_eq!(roots(None), ["/ws/main"]);
+        assert_eq!(roots(Some("")), ["/ws/main"]);
+        if cfg!(windows) {
+            assert_eq!(
+                roots(Some("C:/x/y;../packages;%workspace%/sub")),
+                ["C:/x/y", "/ws/packages", "/ws/main/sub"]
+            );
+        } else {
+            assert_eq!(
+                roots(Some("/x/y:../packages:%workspace%/sub")),
+                ["/x/y", "/ws/packages", "/ws/main/sub"]
+            );
+        }
     }
 }
