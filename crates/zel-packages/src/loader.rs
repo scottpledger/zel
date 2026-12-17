@@ -229,6 +229,8 @@ struct BzlModule {
     /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
     /// every importer, also when the module is served from the cache.
     warnings: Vec<PackageEvent>,
+    /// Canonical labels of every module this module loads, directly or transitively.
+    transitive_loads: Arc<std::collections::BTreeSet<String>>,
 }
 
 /// Failure to load a `.bzl` file.
@@ -946,6 +948,7 @@ impl PackageLoader {
         raw_bytes: Option<&[u8]>,
         lazy_target: Option<&str>,
     ) -> (Package, Option<String>) {
+        let load_started = std::time::Instant::now();
         let repo_root = self
             .cfg
             .lookup
@@ -1118,6 +1121,7 @@ impl PackageLoader {
         self.install_host(&mut ctx, Some(Arc::clone(&state)), None, id.clone());
         let sink: Arc<Mutex<Vec<PackageEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let load_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>> = Default::default();
         self.install_load_hook(
             &mut ctx,
             id.repository().clone(),
@@ -1128,6 +1132,7 @@ impl PackageLoader {
             Vec::new(),
             Arc::new(Mutex::new(Vec::new())),
             None,
+            Arc::clone(&loaded_modules),
         );
         let build_label_display = Label::create(id.clone(), bf_name)
             .map(|l| l.canonical_form())
@@ -1294,6 +1299,23 @@ impl PackageLoader {
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
         };
+        if fatal.is_none() && crate::metrics::has_listener() {
+            crate::metrics::notify(&crate::metrics::PackageLoadMetrics {
+                name: if id.repository().is_main() {
+                    format!("//{}", id.package_fragment())
+                } else {
+                    format!(
+                        "{}//{}",
+                        id.repository().canonical_form(),
+                        id.package_fragment()
+                    )
+                },
+                load_duration: load_started.elapsed(),
+                num_targets: package.targets.len() as u64,
+                computation_steps: ctx.thread.steps,
+                num_transitive_loads: loaded_modules.lock().unwrap().len() as u64,
+            });
+        }
         (package, fatal)
     }
 
@@ -1606,6 +1628,7 @@ impl PackageLoader {
         chain: Vec<String>,
         child_digests: Arc<Mutex<Vec<([u8; 32], Vec<(PathFragment, [u8; 32])>)>>>,
         bzl_vis_failed: Option<Arc<Mutex<bool>>>,
+        loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>>,
     ) {
         let this = Arc::clone(self);
         ctx.load_hook = Some(Arc::new(move |module_label: &str| {
@@ -1633,6 +1656,11 @@ impl PackageLoader {
                         }
                     }
                     sink.lock().unwrap().extend(m.warnings.iter().cloned());
+                    {
+                        let mut loaded = loaded_modules.lock().unwrap();
+                        loaded.insert(label.canonical_form());
+                        loaded.extend(m.transitive_loads.iter().cloned());
+                    }
                     child_digests
                         .lock()
                         .unwrap()
@@ -1858,6 +1886,7 @@ impl PackageLoader {
                             digest: [0u8; 32],
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
+                            transitive_loads: Default::default(),
                         })
                     })
                     .map_err(|message| BzlError {
@@ -2604,6 +2633,7 @@ impl PackageLoader {
         #[allow(clippy::type_complexity)]
         let child_digests: Arc<Mutex<Vec<([u8; 32], Vec<(PathFragment, [u8; 32])>)>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>> = Default::default();
         let bzl_vis_failed = (!is_builtins && !is_prelude).then(|| Arc::new(Mutex::new(false)));
         let load_locs: Arc<Mutex<BTreeMap<String, (usize, usize)>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
@@ -2628,6 +2658,7 @@ impl PackageLoader {
             chain2,
             Arc::clone(&child_digests),
             bzl_vis_failed,
+            Arc::clone(&loaded_modules),
         );
         let res = ctx.eval_bytes_checked(&bytes, None);
         bzl_init.lock().unwrap().initializing = false;
@@ -2765,6 +2796,7 @@ impl PackageLoader {
                 exports.insert(k.clone(), v.clone());
             }
         }
+        let transitive_loads = Arc::new(loaded_modules.lock().unwrap().clone());
         Ok((
             Arc::new(BzlModule {
                 exports,
@@ -2776,6 +2808,7 @@ impl PackageLoader {
                     .filter(|e| e.kind == EventKind::Warning)
                     .cloned()
                     .collect(),
+                transitive_loads,
             }),
             ctx.globals,
         ))

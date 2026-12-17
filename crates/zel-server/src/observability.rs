@@ -399,6 +399,8 @@ pub(crate) struct BuildObserver {
     record_all_mnemonics: bool,
     /// `--experimental_record_skyframe_metrics`.
     record_skyframe_metrics: bool,
+    /// `PackageMetricsModule` recorder, when `--experimental_publish_package_metrics_in_bep`.
+    package_metrics: Option<crate::package_metrics::SharedRecorder>,
     /// `--progress_report_interval` (seconds, 0 = default back-off).
     progress_report_interval: i32,
     watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
@@ -920,6 +922,20 @@ impl BuildObserver {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
             .clamp(0, 3600);
+        let package_metrics = parse_bool("experimental_publish_package_metrics_in_bep", false)
+            .then(|| {
+                let top_n = get("log_top_n_packages")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .unwrap_or(10);
+                let recorder = Arc::new(std::sync::Mutex::new(
+                    crate::package_metrics::PackageMetricsRecorder::new(
+                        parse_bool("record_metrics_for_all_packages", false),
+                        top_n,
+                    ),
+                ));
+                crate::package_metrics::install_listener(&recorder);
+                recorder
+            });
         let record_skyframe_metrics = parse_bool("experimental_record_skyframe_metrics", false);
         let memory_profile = get("memory_profile").is_some_and(|s| !s.is_empty());
         // `ActionCache.resetStatistics`: counters only describe this command.
@@ -958,6 +974,7 @@ impl BuildObserver {
                 .and_then(|v| v.trim().parse::<i64>().ok()),
             record_all_mnemonics,
             record_skyframe_metrics,
+            package_metrics,
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
@@ -1640,6 +1657,10 @@ impl BuildObserver {
         }
         if let Some(w) = self.watchdog.lock().unwrap().take() {
             w.stop();
+        }
+        if self.package_metrics.is_some() {
+            // Stop collecting once loading is over; the recorder is read for the BEP below.
+            crate::package_metrics::remove_listener();
         }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
@@ -2405,6 +2426,11 @@ impl BuildObserver {
         // PackageMetrics
         let mut pm = Msg::new("build_event_stream.BuildMetrics.PackageMetrics");
         pm.set_int("packages_loaded", st.packages_loaded);
+        if let Some(recorder) = &self.package_metrics {
+            for m in recorder.lock().unwrap().package_load_metrics() {
+                pm.set_msg("package_load_metrics", crate::package_metrics::to_msg(&m));
+            }
+        }
         m.set_msg("package_metrics", pm);
 
         // TimingMetrics
