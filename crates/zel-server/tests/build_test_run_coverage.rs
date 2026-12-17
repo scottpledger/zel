@@ -1253,6 +1253,18 @@ fn coverage_default_body() {
         baseline.exists() || res.err.contains("coverage"),
         "baseline coverage should be generated"
     );
+    // `BaselineCoverageAction`: only `SF:` + `end_of_record` records.
+    if let Ok(body) = std::fs::read_to_string(&baseline) {
+        assert!(!body.contains("FNF:") && !body.contains("LF:"), "{body}");
+        assert!(body.contains("end_of_record"), "{body}");
+    }
+    // `InstrumentedFileManifestAction`: `<bin>/<pkg>/<name>.instrumented_files`.
+    let manifest = std::fs::read_dir(w.ob.join("execroot/_main/bazel-out"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.path().join("bin/pkg/t.instrumented_files"))
+        .find(|p| p.exists());
+    assert!(manifest.is_some(), "instrumented file manifest missing");
 }
 
 #[test]
