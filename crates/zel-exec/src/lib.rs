@@ -1989,72 +1989,68 @@ fn hybrid_path_digest(
 }
 
 /// Parses a Makefile-style dependency file (`.d`, as written by `gcc -MD`) into the prerequisite
-/// paths (`DepfileParser`): targets end at the first `:` followed by whitespace or end of input,
-/// a backslash-newline continuation is removed (joining the surrounding text), `\\ ` escapes a
-/// space, `$$` is `$`, and only spaces and newlines separate tokens (a tab is part of a token).
-/// Malformed input (no trailing newline, or a rule without a target separator) is rejected.
+/// paths, mirroring `DependencySet.process`: input must end in a newline; a `:` followed by a
+/// space or line break closes the target (anything before the target on a line is ignored);
+/// `\\`-newline continuations are removed (joining the surrounding text); `\\ ` is a literal
+/// space; `$$` is `$`; `\r` is ignored; and only spaces and newlines separate tokens (a tab is
+/// part of a token). A token ending right before a continuation at the very end of the file is
+/// dropped, as in Bazel.
 pub fn parse_depfile(text: &str) -> Result<Vec<String>, String> {
     if !text.is_empty() && !text.ends_with('\n') {
-        return Err("depfile does not end with a newline".to_string());
+        return Err("File does not end in a newline".to_string());
     }
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
-    let mut in_deps = false;
-    let mut i = 0;
-    let flush = |cur: &mut String, in_deps: bool, out: &mut Vec<String>| {
-        if !cur.is_empty() {
-            if in_deps {
-                out.push(std::mem::take(cur));
-            } else {
-                cur.clear();
+    let mut saw_target = false;
+    let mut r = 0;
+    while r < chars.len() {
+        let c = chars[r];
+        r += 1;
+        match c {
+            ' ' => {
+                if saw_target && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
             }
-        }
-    };
-    while i < chars.len() {
-        let ch = chars[i];
-        match ch {
-            '\\' => match chars.get(i + 1) {
-                Some('\n') => {
-                    i += 1;
+            '\r' => {}
+            '\n' => {
+                if saw_target && !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
                 }
-                Some('\r') if chars.get(i + 2) == Some(&'\n') => {
-                    i += 2;
+                cur.clear();
+                saw_target = false;
+            }
+            ':' => match chars.get(r) {
+                Some(' ' | '\n' | '\r') => {
+                    if !cur.is_empty() {
+                        cur.clear();
+                        saw_target = true;
+                    }
                 }
+                _ => cur.push(':'),
+            },
+            '\\' => match chars.get(r) {
                 Some(' ') => {
                     cur.push(' ');
-                    i += 1;
+                    r += 1;
                 }
-                _ => {
-                    cur.push('\\');
+                Some('\n') => r += 1,
+                Some('\r') => {
+                    r += 1;
+                    if chars.get(r) == Some(&'\n') {
+                        r += 1;
+                    }
                 }
+                _ => cur.push('\\'),
             },
-            '$' if chars.get(i + 1) == Some(&'$') => {
+            '$' if chars.get(r) == Some(&'$') => {
                 cur.push('$');
-                i += 1;
+                r += 1;
             }
-            ':' if !in_deps
-                && chars
-                    .get(i + 1)
-                    .is_none_or(|c| matches!(c, ' ' | '\t' | '\n' | '\r')) =>
-            {
-                cur.clear();
-                in_deps = true;
-            }
-            ' ' => flush(&mut cur, in_deps, &mut out),
-            '\n' | '\r' => {
-                flush(&mut cur, in_deps, &mut out);
-                if ch == '\n' || chars.get(i + 1) != Some(&'\n') {
-                    in_deps = false;
-                }
-            }
-            c => {
-                cur.push(c);
-            }
+            c => cur.push(c),
         }
-        i += 1;
     }
-    flush(&mut cur, in_deps, &mut out);
     let mut seen = std::collections::HashSet::new();
     out.retain(|p| seen.insert(p.clone()));
     Ok(out)
@@ -5478,6 +5474,8 @@ mod tests {
             vec!["a.h"]
         );
         assert_eq!(parse_depfile("out.o: a.h \\\n").unwrap(), vec!["a.h"]);
+        // As in Bazel, a token directly before a trailing continuation is dropped.
+        assert_eq!(parse_depfile("out.o: a.h b.h\\\n").unwrap(), vec!["a.h"]);
         assert_eq!(parse_depfile("").unwrap(), Vec::<String>::new());
     }
 
