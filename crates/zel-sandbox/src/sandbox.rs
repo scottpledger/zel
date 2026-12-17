@@ -2058,8 +2058,18 @@ impl SandboxRunner {
         if let Some(err) = &self.always_writable_error {
             return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
         }
+        // Held for the whole setup (input mapping reads and runfiles staging) so a concurrent
+        // tool runfiles rebuild cannot remove entries underneath it. Not re-entrant: do not
+        // take it again below.
+        let _rf_guard = crate::TOOL_RUNFILES_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
-        std::fs::create_dir_all(&sandbox_path)?;
+        io_context(
+            std::fs::create_dir_all(&sandbox_path),
+            "creating sandbox directory",
+            &sandbox_path,
+        )?;
         // The execroot of the sandboxed process must end with the workspace name.
         let ws_name = self
             .exec_root
@@ -2067,21 +2077,32 @@ impl SandboxRunner {
             .map(|s| s.to_os_string())
             .unwrap_or_else(|| "_main".into());
         let sandbox_exec_root = sandbox_path.join("execroot").join(ws_name);
-        std::fs::create_dir_all(&sandbox_exec_root)?;
-        let env =
-            rewrite_local_env_for_current_os(&spawn.env, &self.client_env, &spawn.execution_info)?;
+        io_context(
+            std::fs::create_dir_all(&sandbox_exec_root),
+            "creating sandbox exec root",
+            &sandbox_exec_root,
+        )?;
+        let env = io_context(
+            rewrite_local_env_for_current_os(&spawn.env, &self.client_env, &spawn.execution_info),
+            "rewriting local environment for sandbox",
+            &sandbox_path,
+        )?;
 
         let mut writable = self.always_writable.clone();
-        let extra = self.writable_dirs(&sandbox_exec_root, &env)?;
+        let extra = io_context(
+            self.writable_dirs(&sandbox_exec_root, &env),
+            "resolving writable sandbox directories",
+            &sandbox_exec_root,
+        )?;
         writable.extend(extra.iter().cloned());
 
         let input_map = spawn
             .build_input_mapping(&PathFragment::empty())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let (inputs, empty_dirs) = SandboxHelpers::process_input_files(
-            &input_map,
+        let (inputs, empty_dirs) = io_context(
+            SandboxHelpers::process_input_files(&input_map, &self.exec_root, hooks.cancel.as_ref()),
+            "processing sandbox inputs under",
             &self.exec_root,
-            hooks.cancel.as_ref(),
         )?;
         let outputs = SandboxHelpers::get_outputs(spawn);
 
@@ -2108,11 +2129,15 @@ impl SandboxRunner {
                 dirs_to_create.insert(d);
             }
         }
-        SandboxHelpers::create_directories(
-            &dirs_to_create,
+        io_context(
+            SandboxHelpers::create_directories(
+                &dirs_to_create,
+                &sandbox_exec_root,
+                true,
+                hooks.cancel.as_ref(),
+            ),
+            "creating sandbox input/output directories under",
             &sandbox_exec_root,
-            true,
-            hooks.cancel.as_ref(),
         )?;
         let use_hardlinks =
             self.kind == SandboxKind::Linux && self.options.use_hermetic_linux_sandbox;
@@ -2168,12 +2193,20 @@ impl SandboxRunner {
                         }
                     }
                     None => {
-                        std::fs::write(&dest, b"")?;
+                        io_context(
+                            std::fs::write(&dest, b""),
+                            "writing empty sandbox input",
+                            &dest,
+                        )?;
                     }
                 }
             } else if let Some(symlink_dest) = inputs.symlinks.get(fragment) {
                 #[cfg(unix)]
-                std::os::unix::fs::symlink(symlink_dest.path_string(), &dest)?;
+                io_context(
+                    std::os::unix::fs::symlink(symlink_dest.path_string(), &dest),
+                    "linking sandbox symlink input",
+                    &dest,
+                )?;
                 #[cfg(windows)]
                 {
                     let target = Path::new(symlink_dest.path_string());
@@ -2220,7 +2253,11 @@ impl SandboxRunner {
             let rf_src = self.exec_root.join(&rf_rel);
             if rf_src.is_dir() {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
-                stage_runfiles_dir(&rf_src, &rf_dest)?;
+                io_context(
+                    stage_runfiles_dir(&rf_src, &rf_dest),
+                    "staging runfiles tree",
+                    &rf_dest,
+                )?;
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
             let mf_src = self.exec_root.join(&mf_rel);
@@ -2309,7 +2346,11 @@ impl SandboxRunner {
             }
         }
 
-        let (layout, env) = self.prepare_with_hooks(spawn, id, hooks)?;
+        let (layout, env) = io_context(
+            self.prepare_with_hooks(spawn, id, hooks),
+            "preparing sandbox",
+            &self.sandbox_base.join(self.name()).join(id.to_string()),
+        )?;
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
                 delete_tree(&layout.sandbox_path)?;
@@ -2370,7 +2411,11 @@ impl SandboxRunner {
                 allow_net,
                 Some(&darwin_stats_path),
             );
-            std::fs::write(&config, text)?;
+            io_context(
+                std::fs::write(&config, text),
+                "writing darwin sandbox profile",
+                &config,
+            )?;
             if let Some(pw) = pw_bin.as_deref() {
                 let b = PwCommandLineBuilder {
                     wrapper: pw.to_string(),
@@ -2706,7 +2751,13 @@ impl SandboxRunner {
             if !self.options.debug {
                 let _ = delete_tree(&layout.sandbox_path);
             }
-            return Err(e);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "moving outputs out of sandbox {}: {e}",
+                    layout.sandbox_path.display()
+                ),
+            ));
         }
         if result.status == SpawnStatus::Success {
             let missing: Vec<String> = spawn
@@ -2756,7 +2807,11 @@ impl SandboxRunner {
             debug_output,
         });
         if !self.options.debug {
-            delete_tree(&layout.sandbox_path)?;
+            io_context(
+                delete_tree(&layout.sandbox_path),
+                "deleting sandbox directory",
+                &layout.sandbox_path,
+            )?;
         }
         Ok(result)
     }
@@ -2780,13 +2835,17 @@ impl SandboxRunner {
 }
 
 fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
-    std::fs::create_dir_all(dest_dir)?;
-    for entry in std::fs::read_dir(src_dir)? {
-        let entry = entry?;
+    io_context(
+        std::fs::create_dir_all(dest_dir),
+        "stage: create_dir_all",
+        dest_dir,
+    )?;
+    for entry in io_context(std::fs::read_dir(src_dir), "stage: read_dir", src_dir)? {
+        let entry = io_context(entry, "stage: next entry of", src_dir)?;
         let name = entry.file_name();
         let src = entry.path();
         let dest = dest_dir.join(&name);
-        let md = std::fs::symlink_metadata(&src)?;
+        let md = io_context(std::fs::symlink_metadata(&src), "stage: stat", &src)?;
         if md.is_dir() {
             stage_runfiles_dir(&src, &dest)?;
         } else if std::fs::symlink_metadata(&dest).is_err() {
@@ -2797,7 +2856,11 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
                 } else {
                     src.clone()
                 };
-                std::os::unix::fs::symlink(&target, &dest)?;
+                io_context(
+                    std::os::unix::fs::symlink(&target, &dest),
+                    "stage: symlink",
+                    &dest,
+                )?;
             }
             #[cfg(windows)]
             {
