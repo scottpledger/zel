@@ -2368,6 +2368,9 @@ pub(crate) struct TestPhaseInput<'a> {
     pub skipped_incompatible: &'a [String],
 }
 
+/// Default `PATH` of coverage report actions (`--action_env` default shell environment).
+const COVERAGE_ACTION_PATH: &str = "/bin:/usr/bin:/usr/local/bin";
+
 pub(crate) struct TestPhaseOutput {
     pub results: Vec<(String, TestStatus)>,
     pub executed: usize,
@@ -2378,6 +2381,8 @@ pub(crate) struct TestPhaseOutput {
     pub sharding_error: Option<String>,
     /// A coverage report generator spawn failed (the build did not succeed).
     pub report_failed: bool,
+    /// Combined coverage reports published in the BEP `BuildToolLogs` event (name, path).
+    pub coverage_logs: Vec<(String, String)>,
     /// Most severe system failure reported by any test action, if any.
     pub system_failure: Option<zel_util::ExitCode>,
     /// `SpawnStats` accounting of the test actions.
@@ -2572,12 +2577,9 @@ pub(crate) fn run_tests(
                 let baseline_file = log_dir.join("baseline_coverage.dat");
                 let mut content = String::new();
                 for src in &sources {
-                    content.push_str(&format!(
-                        "SF:{src}\nFNF:0\nFNH:0\nLH:0\nLF:0\nend_of_record\n"
-                    ));
-                    baseline_content.push_str(&format!(
-                        "SF:{src}\nFNF:0\nFNH:0\nLH:0\nLF:0\nend_of_record\n"
-                    ));
+                    // `BaselineCoverageAction`: only `SF:` + `end_of_record` per instrumented file.
+                    content.push_str(&format!("SF:{src}\nend_of_record\n"));
+                    baseline_content.push_str(&format!("SF:{src}\nend_of_record\n"));
                 }
                 let _ = std::fs::write(&baseline_file, content);
             }
@@ -3102,6 +3104,7 @@ pub(crate) fn run_tests(
             num_tests,
             sharding_error: None,
             report_failed: false,
+            coverage_logs: Vec::new(),
             system_failure: None,
             proc: TestProc {
                 cached_units: done
@@ -3759,6 +3762,7 @@ pub(crate) fn run_tests(
     // the baseline and combined reports are announced afterwards and an empty report prints the
     // generator's "no coverage found" warning.
     let mut report_failed = false;
+    let mut coverage_logs: Vec<(String, String)> = Vec::new();
     if input.coverage && !jobs.is_empty() && !opt_bool(parsed, "nobuild", false) {
         let rep_mode = opt_last(parsed, "combined_report")
             .unwrap_or_else(|| "lcov".into())
@@ -3861,6 +3865,20 @@ pub(crate) fn run_tests(
                             })
                         })
                 });
+            // `CoverageReportActionBuilder`: without any coverage artifact (no test produced a
+            // `coverage.dat` and no target has a baseline report) there is no report to build.
+            let any_cov_artifact = jobs
+                .iter()
+                .any(|j| j.spec.test_log_dir.join("coverage.dat").exists())
+                || results
+                    .iter()
+                    .any(|(_, _, r)| r.as_ref().is_some_and(|r| r.cached));
+            if !any_cov_artifact && baselines.is_empty() {
+                live_out.extend_from_slice(
+                    b"ERROR: Cannot generate coverage report - no coverage information was collected\n",
+                );
+                report_failed = true;
+            }
             let first_test = jobs.first();
             let loc = first_test
                 .and_then(|j| input.pkg_targets.get(&j.label))
@@ -3872,14 +3890,18 @@ pub(crate) fn run_tests(
             let owner = first_test.map(|j| j.label.clone()).unwrap_or_default();
             let mut gen_stdout: Vec<u8> = Vec::new();
             let mut gen_msgs = String::new();
-            for (rep, list_name, files) in [
-                (
-                    "_baseline_report.dat",
-                    "baseline_lcov_files.tmp",
-                    &baselines,
-                ),
-                ("_coverage_report.dat", "coverage_lcov_files.tmp", &covs),
-            ] {
+            for (rep, list_name, files) in if report_failed {
+                Vec::new()
+            } else {
+                vec![
+                    (
+                        "_baseline_report.dat",
+                        "baseline_lcov_files.tmp",
+                        &baselines,
+                    ),
+                    ("_coverage_report.dat", "coverage_lcov_files.tmp", &covs),
+                ]
+            } {
                 let rels: Vec<String> = files
                     .iter()
                     .map(|f| {
@@ -3904,6 +3926,8 @@ pub(crate) fn run_tests(
                     let _ = std::fs::remove_file(&out_file);
                     let res = std::process::Command::new(exe)
                         .current_dir(&exroot)
+                        .env_clear()
+                        .env("PATH", COVERAGE_ACTION_PATH)
                         .args(&args)
                         .output();
                     match res {
@@ -3941,15 +3965,51 @@ pub(crate) fn run_tests(
                     if files.is_empty() {
                         let _ = std::fs::write(&out_file, b"");
                     } else {
-                        let _ = std::process::Command::new(merger)
+                        let _ = std::fs::remove_file(&out_file);
+                        let res = std::process::Command::new(merger)
                             .current_dir(&exroot)
+                            .env_clear()
+                            .env("PATH", COVERAGE_ACTION_PATH)
                             .args(&args)
-                            .stderr(std::process::Stdio::null())
-                            .status();
-                        if !out_file.exists() {
-                            let _ = std::fs::write(&out_file, b"");
+                            .output();
+                        match res {
+                            Ok(o) if o.status.success() => {
+                                // The merger's own "no coverage found" warning is reported below.
+                                if !out_file.exists() {
+                                    let _ = std::fs::write(&out_file, b"");
+                                }
+                            }
+                            Ok(o) => {
+                                report_failed = true;
+                                let code = o.status.code().unwrap_or(1);
+                                gen_msgs.push_str(&format!(
+                                    "ERROR: {loc}: Coverage report generation failed: (Exit {code}): lcov_merger failed: error executing CoverageReport command (from {} rule target {owner}) {} '{}' '{}'\n",
+                                    input.configured.iter().find(|ct| ct.label.canonical_form() == owner).map(|ct| ct.rule_class.as_str()).unwrap_or("sh_test"),
+                                    merger.display(),
+                                    args[0], args[1]
+                                ));
+                                gen_msgs.push_str(&String::from_utf8_lossy(&o.stderr));
+                                continue;
+                            }
+                            Err(e) => {
+                                report_failed = true;
+                                gen_msgs.push_str(&format!(
+                                    "ERROR: {loc}: Coverage report generation failed: {e}\n"
+                                ));
+                                continue;
+                            }
                         }
                     }
+                }
+                if out_file.exists() {
+                    coverage_logs.push((
+                        if rep == "_baseline_report.dat" {
+                            "baseline_report.lcov".to_string()
+                        } else {
+                            "coverage_report.lcov".to_string()
+                        },
+                        out_file.to_string_lossy().into_owned(),
+                    ));
                 }
                 gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
                 if custom_gen.is_none()
@@ -4419,6 +4479,7 @@ pub(crate) fn run_tests(
         num_tests,
         sharding_error,
         report_failed,
+        coverage_logs,
         system_failure,
         proc: test_proc,
     }
