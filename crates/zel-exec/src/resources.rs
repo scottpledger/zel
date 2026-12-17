@@ -285,11 +285,10 @@ impl ResourceManager {
         }
     }
 
+    /// `ResourceManager.areResourcesAvailable`: each resource is checked on its own; one that is
+    /// not in use at all is always available when `allow_one_when_unavailable` is set (so an
+    /// over-sized request still runs when that resource is idle).
     fn fits(&self, u: &Used, rs: &ResourceSet) -> bool {
-        // If nothing is running, one action is always allowed (so over-sized actions still run).
-        if u.active == 0 && self.allow_one_when_unavailable {
-            return true;
-        }
         if (self.cpu_load_scheduling || self.memory_load_scheduling) && u.active > 0 {
             if self.cpu_load_scheduling && u.cpu >= self.available_cpu {
                 return false;
@@ -298,17 +297,28 @@ impl ResourceManager {
                 return false;
             }
         }
+        let allow_one = self.allow_one_when_unavailable;
+        let ok = |requested: f64, used: f64, available: f64| {
+            requested == 0.0 || (allow_one && used == 0.0) || used + requested <= available
+        };
         let test_ok = rs.local_test_count == 0
             || self.local_test_jobs == 0
-            || u.tests + rs.local_test_count <= self.local_test_jobs as i32;
+            || ok(
+                rs.local_test_count as f64,
+                u.tests as f64,
+                self.local_test_jobs as f64,
+            );
         let extra_ok = rs.extra.iter().all(|(k, v)| {
-            let cap = self.available_extra.get(k).copied().unwrap_or(0.0);
-            *v == 0.0 || u.extra.get(k).copied().unwrap_or(0.0) + v <= cap
+            ok(
+                *v,
+                u.extra.get(k).copied().unwrap_or(0.0),
+                self.available_extra.get(k).copied().unwrap_or(0.0),
+            )
         });
-        let cpu_ok =
-            rs.cpu == 0.0 || u.cpu + rs.cpu * MIN_NECESSARY_CPU_RATIO <= self.available_cpu;
-        let mem_ok = rs.memory_mb == 0.0 || u.mem + rs.memory_mb <= self.available_mem_mb;
-        test_ok && extra_ok && cpu_ok && mem_ok
+        test_ok
+            && extra_ok
+            && ok(rs.cpu * MIN_NECESSARY_CPU_RATIO, u.cpu, self.available_cpu)
+            && ok(rs.memory_mb, u.mem, self.available_mem_mb)
     }
 
     /// Requests that can never run: untracked resources (`UNTRACKED_RESOURCE`) and, when
