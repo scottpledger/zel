@@ -828,39 +828,74 @@ impl BlazeRuntime {
                     })
                     .collect();
                 rules.sort_by_key(|rule| decl_pos(rule.label.name()));
-                let names_file =
-                    |l: &str| l == target_name || l.ends_with(&format!(":{target_name}"));
-                let src_labels = |rule: &zel_packages::RuleInstance| -> Vec<String> {
+                // `srcs` entries as (package, name) keys, so that same-named files or targets in
+                // other packages never match.
+                let src_keys = |rule: &zel_packages::RuleInstance| -> Vec<(
+                    zel_cmdline::PackageIdentifier,
+                    String,
+                )> {
+                    let own_pkg = rule.label.package_identifier().clone();
                     match rule.attr_or_default("srcs") {
-                        Some(zel_packages::attr::AttrValue::StrList(srcs)) => srcs,
+                        Some(zel_packages::attr::AttrValue::StrList(srcs)) => srcs
+                            .iter()
+                            .filter_map(|s| {
+                                if s.starts_with("//") || s.starts_with('@') {
+                                    zel_cmdline::Label::parse_canonical(s).ok().map(|l| {
+                                        (l.package_identifier().clone(), l.name().to_string())
+                                    })
+                                } else {
+                                    Some((own_pkg.clone(), s.trim_start_matches(':').to_string()))
+                                }
+                            })
+                            .collect(),
                         Some(v) => v
                             .labels()
                             .iter()
-                            .map(|l| l.canonical_form().to_string())
+                            .map(|l| (l.package_identifier().clone(), l.name().to_string()))
                             .collect(),
                         None => Vec::new(),
                     }
                 };
-                // Whether `rule`'s `srcs` reach the file, through `filegroup`/`genrule` outputs.
+                let file_key = (pkg_id.clone(), target_name.to_string());
+                // Whether `rule`'s `srcs` reach the file, directly or through `filegroup`
+                // srcs and `genrule` outputs, in whatever package those live.
                 let reaches = |rule: &zel_packages::RuleInstance| -> bool {
-                    let srcs = src_labels(rule);
-                    if srcs.iter().any(|s| names_file(s)) {
-                        return true;
-                    }
-                    srcs.iter().any(|s| {
-                        let n = s.rsplit(':').next().unwrap_or(s).trim_start_matches(':');
-                        match pkg.targets.get(n) {
+                    let mut seen = std::collections::HashSet::new();
+                    let mut work = src_keys(rule);
+                    while let Some(key) = work.pop() {
+                        if key == file_key {
+                            return true;
+                        }
+                        if !seen.insert(key.clone()) {
+                            continue;
+                        }
+                        let Ok(dep_pkg) = loader.load_package(&key.0) else {
+                            continue;
+                        };
+                        match dep_pkg.targets.get(&key.1) {
                             Some(zel_packages::Target::Rule(dep))
-                                if dep.rule_class == "filegroup" =>
+                                if matches!(dep.rule_class.as_str(), "filegroup" | "genrule") =>
                             {
-                                src_labels(dep).iter().any(|x| names_file(x))
+                                work.extend(src_keys(dep));
                             }
                             Some(zel_packages::Target::OutputFile {
                                 generating_rule, ..
-                            }) => generating_rule.name() == target_name,
-                            _ => false,
+                            }) => {
+                                if let Ok(gp) =
+                                    loader.load_package(generating_rule.package_identifier())
+                                {
+                                    if let Some(zel_packages::Target::Rule(g)) =
+                                        gp.targets.get(generating_rule.name())
+                                        .filter(|t| matches!(t, zel_packages::Target::Rule(g) if g.rule_class == "genrule"))
+                                    {
+                                        work.extend(src_keys(g));
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
-                    })
+                    }
+                    false
                 };
                 for rule in rules {
                     if !reaches(rule) {
