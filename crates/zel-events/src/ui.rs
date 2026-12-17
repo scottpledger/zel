@@ -1926,17 +1926,12 @@ impl UiEventHandler {
         let mut t = self.term();
         match event.kind {
             EventKind::Stdout | EventKind::Stderr => {
+                // Color disabled (`--color=no`, or `auto` without a terminal): text streams must not carry ANSI escapes (explicit raw-byte events, e.g. protobuf output, are never touched).
                 let stripped;
                 let mut bytes = event.raw_bytes();
-                // Color disabled (`--color=no`, or `auto` without a terminal): text streams must not carry ANSI escapes (explicit raw-byte events, e.g. protobuf output, are never touched).
-                if !self.s.opts.use_color()
-                    && event.message_bytes.is_none()
-                    && bytes.contains(&0x1b)
-                {
-                    if let Some(clean) = strip_ansi_text(bytes) {
-                        stripped = clean;
-                        bytes = &stripped;
-                    }
+                if event.message_bytes.is_none() {
+                    stripped = self.strip_ansi_if_no_color(bytes);
+                    bytes = &stripped;
                 }
                 if !st.build_running {
                     if event.kind == EventKind::Stdout {
@@ -2372,8 +2367,19 @@ impl UiEventHandler {
         self.s.opts.filtered_event_kinds.contains(&kind)
     }
 
+    /// Under `--color=no` (or `auto` without a terminal) removes ANSI escapes from text; binary
+    /// (NUL-containing or non-UTF-8) data is returned unchanged.
+    pub fn strip_ansi_if_no_color<'a>(&self, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+        if !self.s.opts.use_color() && bytes.contains(&0x1b) {
+            if let Some(clean) = strip_ansi_text(bytes) {
+                return std::borrow::Cow::Owned(clean);
+            }
+        }
+        std::borrow::Cow::Borrowed(bytes)
+    }
+
     pub fn write_raw_stderr(&self, bytes: &[u8]) {
-        self.s.out.err(bytes);
+        self.s.out.err(&self.strip_ansi_if_no_color(bytes));
     }
 }
 
@@ -2505,6 +2511,12 @@ mod tests {
         });
         h.handle(&Event::stdout("\x1b[1mbold\x1b[0m\n"));
         assert_eq!(out.out_string(), "bold\n");
+        h.write_raw_stderr(b"\x1b[31mred\x1b[0m\n");
+        h.write_raw_stderr(b"\x1b[31m\xff\n");
+        assert_eq!(
+            out.take_err(),
+            b"red\n\x1b[31m\xff\n".to_vec()
+        );
     }
 
     #[test]
