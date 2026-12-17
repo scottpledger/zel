@@ -527,7 +527,6 @@ impl ToolchainFeatures {
                 });
             }
             let action_name = opt_str(field(a, "action_name")).unwrap_or_default();
-            validate_config_name("action_config", &action_name)?;
             let mut flag_sets = vec![];
             for s in items(&field(a, "flag_sets").unwrap_or(Value::None)) {
                 check_type(&s, "flag_set")?;
@@ -545,6 +544,7 @@ impl ToolchainFeatures {
             } else {
                 opt_str(field(a, "config_name")).unwrap_or_default()
             };
+            validate_config_name("action_config", &config_name)?;
             acs.push(ActionConfig {
                 config_name,
                 action_name,
