@@ -2842,6 +2842,33 @@ pub(crate) fn skyframe_configured_target_function(
     )
 }
 
+/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions.
+struct StarlarkExecConfigHook {
+    loader: Arc<PackageLoader>,
+    rel: zel_vfs::PathFragment,
+}
+
+impl StarlarkExecConfigHook {
+    fn transition(&self, spec: &str) -> Result<zel_starlark::Value, String> {
+        let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
+            format!("Invalid --experimental_exec_config '{spec}': expected <label>%<symbol>")
+        })?;
+        let label = BlazeRuntime::canonical_option_label(&self.loader, file, &self.rel)?;
+        self.loader.load_bzl_export(&label, name)
+    }
+}
+
+impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
+    fn apply(
+        &self,
+        spec: &str,
+        exec_cfg: &BuildConfigurationKey,
+    ) -> Result<BuildConfigurationKey, String> {
+        let transition = self.transition(spec)?;
+        zel_analysis::transition::apply_transition(&transition, exec_cfg, None)
+    }
+}
+
 #[cfg(test)]
 mod analysis_cache_tests {
     use super::*;
@@ -2935,32 +2962,5 @@ mod analysis_cache_tests {
             cache_invalidating_options(&a, &c),
             vec!["run_under".to_string()]
         );
-    }
-}
-
-/// Evaluates `--experimental_exec_config=<//pkg:file.bzl%symbol>` transitions.
-struct StarlarkExecConfigHook {
-    loader: Arc<PackageLoader>,
-    rel: zel_vfs::PathFragment,
-}
-
-impl StarlarkExecConfigHook {
-    fn transition(&self, spec: &str) -> Result<zel_starlark::Value, String> {
-        let (file, name) = spec.rsplit_once('%').ok_or_else(|| {
-            format!("Invalid --experimental_exec_config '{spec}': expected <label>%<symbol>")
-        })?;
-        let label = BlazeRuntime::canonical_option_label(&self.loader, file, &self.rel)?;
-        self.loader.load_bzl_export(&label, name)
-    }
-}
-
-impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
-    fn apply(
-        &self,
-        spec: &str,
-        exec_cfg: &BuildConfigurationKey,
-    ) -> Result<BuildConfigurationKey, String> {
-        let transition = self.transition(spec)?;
-        zel_analysis::transition::apply_transition(&transition, exec_cfg, None)
     }
 }
