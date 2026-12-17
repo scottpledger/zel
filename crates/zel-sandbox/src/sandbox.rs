@@ -2058,6 +2058,12 @@ impl SandboxRunner {
         if let Some(err) = &self.always_writable_error {
             return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
         }
+        // Held for the whole setup (input mapping reads and runfiles staging) so a concurrent
+        // tool runfiles rebuild cannot remove entries underneath it. Not re-entrant: do not
+        // take it again below.
+        let _rf_guard = crate::TOOL_RUNFILES_LOCK
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
         io_context(
             std::fs::create_dir_all(&sandbox_path),
@@ -2247,9 +2253,6 @@ impl SandboxRunner {
             let rf_src = self.exec_root.join(&rf_rel);
             if rf_src.is_dir() {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
-                let _rf_guard = crate::TOOL_RUNFILES_LOCK
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
                 io_context(
                     stage_runfiles_dir(&rf_src, &rf_dest),
                     "staging runfiles tree",
