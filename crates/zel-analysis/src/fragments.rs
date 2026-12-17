@@ -1136,11 +1136,9 @@ pub fn fragment_checked(name: &str, cfg: &BuildConfigurationKey) -> Result<Optio
                 || o.b("experimental_android_resource_shrinking", false);
             let desugar8 = o.b("desugar_for_android", true);
             let desugar8_libs = o.b("desugar_java8_libs", false);
-            let shards = o
-                .s("experimental_incremental_dexing_after_proguard", "50")
-                .trim()
-                .parse::<i64>()
-                .unwrap_or(50);
+            let shards =
+                java_integer_decode(&o.s("experimental_incremental_dexing_after_proguard", "50"))
+                    .unwrap_or(50);
             if shards < 0 {
                 return Err(
                     "--experimental_incremental_dexing_after_proguard must be a positive number"
