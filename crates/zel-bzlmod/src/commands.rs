@@ -139,6 +139,23 @@ pub fn run_bzlmod_command_with_env(
             return err_out(code, &e);
         }
     };
+    // These commands populate the repo contents cache too: feed the idle GC like build commands.
+    crate::repo_contents_cache::acquire_leases_for_linked_caches(
+        output_base,
+        &output_base.join("external"),
+    );
+    crate::repo_contents_cache::register_idle_gc(output_base, cfg.idle_gc_config());
+    // The lease lasts as long as this command (also for direct, daemon-less callers).
+    struct LeaseGuard<'a>(&'a Path);
+    impl Drop for LeaseGuard<'_> {
+        fn drop(&mut self) {
+            // Under the server, the command dispatch owns the lease until the command ends.
+            if !crate::repo_contents_cache::lease_managed(self.0) {
+                crate::repo_contents_cache::release_gc_lease(self.0);
+            }
+        }
+    }
+    let _lease_guard = LeaseGuard(output_base);
     match command {
         "fetch" => run_fetch(cfg, &parsed),
         "vendor" => run_vendor(cfg, &parsed),

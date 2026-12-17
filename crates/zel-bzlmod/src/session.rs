@@ -41,6 +41,7 @@ pub struct BzlmodConfig {
     pub main_mapping_errors: bool,
     pub download_retries: u32,
     pub experimental_scale_timeouts: String,
+    pub download_tuning: crate::download::DownloadTuning,
     pub force: bool,
     /// `--nofetch` (`--fetch=false`).
     pub nofetch: bool,
@@ -348,6 +349,17 @@ pub(crate) fn format_option_path_fragment(p: &Path, windows_mode: bool) -> Strin
 }
 
 impl BzlmodConfig {
+    /// Idle repo contents cache GC settings of this configuration (`None`: no shared cache).
+    pub fn idle_gc_config(&self) -> Option<crate::repo_contents_cache::IdleGcConfig> {
+        self.repo_contents_cache.clone().map(|cache_path| {
+            crate::repo_contents_cache::IdleGcConfig {
+                cache_path,
+                max_age: self.download_tuning.repo_contents_cache_gc_max_age,
+                idle_delay: self.download_tuning.repo_contents_cache_gc_idle_delay,
+            }
+        })
+    }
+
     pub fn from_parsed(
         parsed: &ParsedCommandOptions,
         workspace: &Path,
@@ -595,6 +607,34 @@ impl BzlmodConfig {
                 .last()
                 .cloned()
                 .unwrap_or_else(|| "1.0".to_string()),
+            download_tuning: {
+                let mut t = crate::download::DownloadTuning::default();
+                if let Some(v) = raw(parsed, "http_timeout_scaling").last() {
+                    t.http_timeout_scaling = v.clone();
+                }
+                let dur = |name: &str, default: std::time::Duration| {
+                    raw(parsed, name)
+                        .last()
+                        .and_then(|v| zel_options::converters::convert_duration(v).ok())
+                        .unwrap_or(default)
+                };
+                t.http_connector_retry_max_timeout = dur(
+                    "http_connector_retry_max_timeout",
+                    t.http_connector_retry_max_timeout,
+                );
+                t.repo_contents_cache_gc_max_age = dur(
+                    "repo_contents_cache_gc_max_age",
+                    t.repo_contents_cache_gc_max_age,
+                );
+                t.repo_contents_cache_gc_idle_delay = dur(
+                    "repo_contents_cache_gc_idle_delay",
+                    t.repo_contents_cache_gc_idle_delay,
+                );
+                t.repository_cache_hardlinks = parsed
+                    .get_bool("experimental_repository_cache_hardlinks")
+                    .unwrap_or(false);
+                t
+            },
             force: parsed.get_bool("force").unwrap_or(false),
             nofetch: parsed.get_bool("fetch") == Some(false),
             bazel_version: crate::resolve::default_bazel_version(),
@@ -656,6 +696,7 @@ impl BzlmodConfig {
             main_mapping_errors,
             download_retries,
             experimental_scale_timeouts,
+            download_tuning,
             force,
             nofetch,
             bazel_version,
@@ -694,6 +735,7 @@ impl BzlmodConfig {
             main_mapping_errors: o_main_mapping_errors,
             download_retries: o_download_retries,
             experimental_scale_timeouts: o_experimental_scale_timeouts,
+            download_tuning: o_download_tuning,
             force: o_force,
             nofetch: o_nofetch,
             bazel_version: o_bazel_version,
@@ -733,6 +775,7 @@ impl BzlmodConfig {
             && main_mapping_errors == o_main_mapping_errors
             && download_retries == o_download_retries
             && experimental_scale_timeouts == o_experimental_scale_timeouts
+            && download_tuning == o_download_tuning
             && force == o_force
             && nofetch == o_nofetch
             && bazel_version == o_bazel_version
@@ -766,6 +809,7 @@ impl BzlmodConfig {
                 .parse::<f64>()
                 .ok()
                 .unwrap_or(f64::NAN),
+            download_tuning: self.download_tuning.clone(),
             client_env: self.client_env.clone(),
             vendor_dir: self.vendor_dir.clone(),
             force: self.force,
@@ -1043,6 +1087,7 @@ impl Session {
         ro.vendor_dir = cfg.vendor_dir.clone();
         ro.downloader_rewriter = cfg.downloader_rewriter.clone();
         ro.credential_helpers = cfg.credential_helpers.clone();
+        ro.download_tuning = cfg.download_tuning.clone();
         ro.client_env = cfg.client_env.clone();
         match mode {
             LockfileMode::Off => {}

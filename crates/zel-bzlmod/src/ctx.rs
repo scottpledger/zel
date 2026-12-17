@@ -2309,6 +2309,8 @@ fn dispatch_object_inner(
                 canonical_id,
                 context: urls.first().cloned().unwrap_or_default(),
                 archive_type: type_suffix.clone().unwrap_or_default(),
+                // Only extracted archives are never touched by the rule afterwards.
+                may_hardlink: extract_after,
             };
             let extract_opts = if extract_after {
                 Some(ExtractOptions {
@@ -3384,6 +3386,10 @@ impl Rt {
             d.repo_cache = Some(RepositoryCache::new(c.clone()));
         }
         d.retries = self.opts.download_retries;
+        let tuning = &self.opts.download_tuning;
+        d.timeout_scaling = tuning.timeout_scaling();
+        d.retry_max_timeout = tuning.http_connector_retry_max_timeout;
+        d.cache_hardlinks = tuning.repository_cache_hardlinks;
         d.rewriter = self.opts.downloader_rewriter.clone();
         d.credential_helpers = self.opts.credential_helpers.clone();
         d.client_env = self.opts.client_env.clone();
