@@ -1611,6 +1611,7 @@ impl BlazeRuntime {
                                 &testlogs_dir,
                                 &source_artifacts,
                                 &loader.config().lookup.package_roots,
+                                crate::commands::product_name(),
                             ) {
                                 writeln_bytes(
                                     stderr,

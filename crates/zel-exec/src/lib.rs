@@ -63,7 +63,9 @@ pub fn plant_symlink_forest(
     bazel_testlogs: &PathFragment,
     source_artifacts: &[Artifact],
     package_roots: &[PathFragment],
+    product_name: &str,
 ) -> io::Result<()> {
+    let prefix = format!("{product_name}-");
     fs.create_directory_and_parents(execroot)?;
     // `SymlinkForest`: one symlink per top-level workspace entry (so every source file is
     // visible in the execroot), `external/<repo>` links, and a real `bazel-out`.
@@ -71,7 +73,7 @@ pub fn plant_symlink_forest(
         let er = std::path::Path::new(execroot.path_string());
         let ws = std::path::Path::new(workspace_dir.path_string());
         if ws.is_dir() && er.is_absolute() {
-            let ignored = layout::read_bazelignore(ws);
+            let ignored = layout::read_ignored_subdirectories(ws)?;
             if package_roots.len() > 1
                 || package_roots
                     .first()
@@ -89,12 +91,12 @@ pub fn plant_symlink_forest(
                 layout::plant_multi_root_symlink_forest(
                     er,
                     &roots,
-                    "bazel-",
+                    &prefix,
                     &ignored,
                     &required_sources,
                 )?;
             } else {
-                layout::plant_symlink_forest(er, ws, "bazel-", &ignored)?;
+                layout::plant_symlink_forest(er, ws, &prefix, &ignored)?;
             }
             if let Some(ob) = er.parent().and_then(|p| p.parent()) {
                 layout::plant_external_repo_links(er, ob)?;

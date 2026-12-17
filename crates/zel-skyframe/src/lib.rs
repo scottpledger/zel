@@ -1281,10 +1281,9 @@ impl SkyFunction for PackageLookupFunction {
         ) {
             match self.fs.read_file(&ignore_path) {
                 Ok(bytes) => {
-                    zel_packages::lookup::parse_bazelignore(&String::from_utf8_lossy(&bytes))
-                        .map_err(|e| {
-                            SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
-                        })?
+                    zel_packages::lookup::parse_bazelignore_bytes(&bytes).map_err(|e| {
+                        SkyFunctionError::persistent(format!("Error reading .bazelignore: {e}"))
+                    })?
                 }
                 Err(e) => {
                     return Err(SkyFunctionError::transient(format!(

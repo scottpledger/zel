@@ -300,20 +300,34 @@ pub struct RepoFile {
 }
 
 /// Parses `.bazelignore` contents like `PathFragmentLineProcessor` + `getIgnoredPrefixes`.
+///
+/// Lines are *not* trimmed: only empty lines and lines whose first character is `#` are skipped.
+/// Entries are normalized with host path semantics; an entry that normalizes to the empty path
+/// (`.`, `foo/..`) is kept and ignores the whole repository.
 pub fn parse_bazelignore(contents: &str) -> Result<Vec<PathFragment>, String> {
     let mut out = Vec::new();
-    for raw in contents.lines() {
-        let line = raw.trim();
+    for line in contents.lines() {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let frag = PathFragment::create(line);
+        let frag = PathFragment::create_for_os(line, zel_vfs::OsPathPolicy::host());
         if frag.is_absolute() {
             return Err(format!("'{frag}': cannot be an absolute path"));
+        }
+        if frag.contains_uplevel_references() {
+            return Err(format!("'{frag}': cannot contain '..' path segments"));
         }
         out.push(frag);
     }
     Ok(out)
+}
+
+/// Like [`parse_bazelignore`] but decodes strictly as UTF-8, reporting invalid input instead of
+/// replacing it.
+pub fn parse_bazelignore_bytes(bytes: &[u8]) -> Result<Vec<PathFragment>, String> {
+    let text =
+        std::str::from_utf8(bytes).map_err(|e| format!(".bazelignore is not valid UTF-8: {e}"))?;
+    parse_bazelignore(text)
 }
 
 /// Pre-parsed `.bazelignore` prefixes and `REPO.bazel` `ignore_directories()` patterns
@@ -327,7 +341,7 @@ pub struct IgnoredSubdirectories {
 impl IgnoredSubdirectories {
     pub fn ignored_reason(&self, frag: &PathFragment) -> Option<String> {
         for e in &self.prefixes {
-            if !e.is_empty() && frag.starts_with(e) {
+            if frag.starts_with(e) {
                 return Some("Package is considered deleted due to .bazelignore".to_string());
             }
         }
@@ -357,7 +371,7 @@ impl IgnoredSubdirectories {
     /// covering `frag`, if any (`IgnoredSubdirectories.matchingEntry`).
     pub fn matching_entry(&self, frag: &PathFragment) -> Option<String> {
         for e in &self.prefixes {
-            if !e.is_empty() && frag.starts_with(e) {
+            if frag.starts_with(e) {
                 return Some(e.path_string().to_string());
             }
         }
@@ -393,8 +407,9 @@ impl PackageLookupConfig {
             .fs
             .read_file(&repo_root.get_relative_str(".bazelignore"))
         {
-            Ok(bytes) => parse_bazelignore(&String::from_utf8_lossy(&bytes)),
-            Err(_) => Ok(Vec::new()),
+            Ok(bytes) => parse_bazelignore_bytes(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("error reading .bazelignore: {e}")),
         }
     }
 

@@ -3601,3 +3601,15 @@ fn recursive_pattern_emits_leaf_bzl_compile_error_events_once_and_drains_failed_
     );
     assert!(r_direct.drain_new_events().is_empty());
 }
+
+#[test]
+fn bazelignore_parsing_matches_bazel() {
+    use crate::lookup::parse_bazelignore;
+    // Lines are not trimmed: an indented `#` is a path, whitespace-only lines are entries.
+    let v = parse_bazelignore("# c\n  # not a comment\n\nfoo/..\n.\nbar/\n").unwrap();
+    let s: Vec<_> = v.iter().map(|p| p.path_string().to_string()).collect();
+    assert_eq!(s, ["  # not a comment", "", "", "bar"]);
+    assert!(parse_bazelignore("/abs\n").is_err());
+    assert!(parse_bazelignore("../up\n").is_err());
+    assert!(crate::lookup::parse_bazelignore_bytes(&[0xff, 0xfe]).is_err());
+}
