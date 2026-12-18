@@ -101,6 +101,7 @@ pub fn info_key_descriptions() -> Vec<(String, String)> {
         ),
         ("build-language", "A protobuffer with the build language structure".into()),
         ("default-package-path", "The default package path".into()),
+        ("defaults-package", "Returns the contents of the 'defaults' package.".into()),
         ("starlark-semantics", "The effective set of Starlark semantics option values.".into()),
         ("worker_metrics", "persistent worker metrics".into()),
         ("local_resources", "Auto detected local resources".into()),
@@ -113,7 +114,15 @@ pub fn info_key_descriptions() -> Vec<(String, String)> {
         ),
     ];
     v.sort_by(|a, b| a.0.cmp(b.0));
-    v.into_iter().map(|(k, d)| (k.to_string(), d)).collect()
+    let mut out: Vec<(String, String)> = v
+        .into_iter()
+        .map(|(k, d)| match k.strip_prefix("bazel-") {
+            Some(rest) => (format!("{p}-{rest}"), d),
+            None => (k.to_string(), d),
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// The hardwired info item names in declaration order (`getHardwiredInfoItemNames`), used by the
@@ -147,6 +156,7 @@ pub fn hardwired_info_item_names() -> Vec<String> {
         "character-encoding",
         "build-language",
         "default-package-path",
+        "defaults-package",
         "starlark-semantics",
         "worker_metrics",
         "local_resources",
@@ -303,16 +313,18 @@ impl BlazeRuntime {
         let client_env = self.client_env();
         let mut client_env_text = String::new();
         // `env.getAllowlistedActionEnv()` / `getAllowlistedTestEnv()`: last-op-wins allowlist of
-        // variables named without a value (`NAME` adds; `NAME=val` or `=NAME` removes), sorted.
+        // variables named without a value (`NAME` adds; `NAME=val`, `-NAME` or `=NAME` removes), sorted.
         for (flag, label) in [("action_env", "action_env"), ("test_env", "test_env")] {
             if let Some(d) = parsed.parsed_options.get(flag) {
                 let mut inherited = std::collections::BTreeSet::new();
                 for raw in &d.raw_values {
-                    if let Some(unset) = raw.strip_prefix('=') {
+                    if let Some(unset) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('=')) {
+                        // `-NAME` / `=NAME` unset a previously inherited variable.
                         inherited.remove(unset);
                     } else if let Some((k, _)) = raw.split_once('=') {
+                        // `NAME=value` pins a value;
                         inherited.remove(k);
-                    } else if !raw.starts_with('-') && !raw.is_empty() {
+                    } else if !raw.is_empty() {
                         inherited.insert(raw.clone());
                     }
                 }
@@ -499,6 +511,7 @@ impl BlazeRuntime {
             mk("character-encoding", false, false, text(character_encoding)),
             mk("build-language", true, true, build_language_proto()),
             mk("default-package-path", true, true, text(pkg_path)),
+            mk("defaults-package", true, false, text("")),
             mk("starlark-semantics", true, false, text(starlark_semantics)),
             mk("worker_metrics", true, false, text(worker_metrics)),
             mk(
@@ -636,10 +649,7 @@ impl BlazeRuntime {
             }
         }
         let print_keys = residue.len() != 1;
-        let is_proto_output = args.iter().any(|a| {
-            a.eq_ignore_ascii_case("--info_output_type=response_proto")
-                || a.eq_ignore_ascii_case("-info_output_type=response_proto")
-        }) || parsed
+        let is_proto_output = parsed
             .get_str("info_output_type")
             .is_some_and(|s| s.eq_ignore_ascii_case("response_proto"));
 

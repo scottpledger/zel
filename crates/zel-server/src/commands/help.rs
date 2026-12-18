@@ -140,7 +140,6 @@ const ALL_METADATA_TAGS: &[OptionMetadataTag] = &[
     OptionMetadataTag::Hidden,
     OptionMetadataTag::Internal,
     OptionMetadataTag::NonConfigurable,
-    OptionMetadataTag::FullyRedactedInLogs,
 ];
 
 const PATH_OPTIONS: &[&str] = &[
@@ -603,7 +602,9 @@ fn completion_line(d: &OptionDefinition, out: &mut String) {
     match &d.option_type {
         OptionType::Boolean => out.push_str(&format!("\n--no{}\n", d.name)),
         OptionType::TriState => out.push_str(&format!("={{auto,yes,no}}\n--no{}\n", d.name)),
-        OptionType::Enum(spec) => out.push_str(&format!("={{{}}}\n", spec.values.join(","))),
+        OptionType::Enum(spec) => {
+            out.push_str(&format!("={{{}}}\n", spec.values.join(",").to_lowercase()))
+        }
         OptionType::Label => out.push_str("=label\n"),
         OptionType::Void => out.push('\n'),
         OptionType::Custom(_) if !d.enum_values.is_empty() => out.push_str(&format!(
@@ -812,7 +813,7 @@ fn zsh_completion_options(defs: &[&OptionDefinition]) -> Vec<String> {
             OptionType::Void => out.push(format!("--{name}[--{name}]")),
             OptionType::Enum(spec) => out.push(format!(
                 "--{name}=[--{name}]:value:({})",
-                spec.values.join(" ")
+                spec.values.join(" ").to_lowercase()
             )),
             _ if !def.enum_values.is_empty() => out.push(format!(
                 "--{name}=[--{name}]:value:({})",
