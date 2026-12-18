@@ -219,7 +219,8 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
 
-  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
+  # macOS runs on self-hosted Macs (labels: self-hosted, macOS, zel-macos; the Mac Studio also
+  # carries macos-studio)
   # because GitHub-hosted macOS capacity is scarce. The job only runs on pushes,
   # manual runs, non-draft PRs, and PRs labeled `macos-compat`. The job name is
   # static so a skipped run still satisfies a required "Test & Self-Host
@@ -232,17 +233,17 @@ jobs:
   # repository settings: Settings > Actions > General > "Fork pull request
   # workflows" must be "Require approval for all external contributors" (and the
   # runner should live in a runner group limited to this repository). Never
-  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
+  # approve a fork PR's workflow run that touches .github/ or targets a self-hosted Mac. Setting the
   # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
   # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
-  # Studio is offline.
+  # self-hosted Macs are offline.
   test-macos:
     name: Test & Self-Host (macos-latest)
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'macos-compat')
-    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","macos-studio"]') || 'macos-latest' }}
+    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","zel-macos"]') || 'macos-latest' }}
     timeout-minutes: 90
     steps:
       # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
