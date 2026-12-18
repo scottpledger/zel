@@ -1260,24 +1260,11 @@ impl BuildObserver {
             .collect();
         // `GotOptionsEvent`: every parsed option, and the ones the user wrote on the command line.
         let startup = startup_option_args(&self.startup_options.lock().unwrap());
-        // Only what the user wrote: no rc options and no `--config` children.
-        let literal_args: Vec<String> = exp_before_dash
-            .iter()
-            .filter(|a| {
-                !(a.starts_with("--rc_source")
-                    || a.starts_with("--default_override")
-                    || a.starts_with("--client_env"))
-            })
-            .cloned()
-            .collect();
-        let explicit_parsed =
-            ParsedCommandOptions::parse_for_command_no_edit(&self.command, &literal_args)
-                .unwrap_or_default();
         r.post_bep_node(BepBuilder::options_parsed(
             &startup,
             &startup,
             &parsed_option_args(parsed, false, false),
-            &parsed_option_args(&explicit_parsed, false, true),
+            &parsed_option_args(parsed, false, true),
             &self.tool_tag,
             parsed
                 .get_str("invocation_policy")
@@ -3054,7 +3041,12 @@ fn parsed_option_args(
         if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
             continue;
         }
-        if explicit_only && !o.explicit {
+        // Explicit: written by the user on the command line itself (not rc-sourced, an expansion
+        // child or an implicit requirement). rc options carry `RcFile` priority.
+        if explicit_only
+            && !(o.explicit
+                && o.priority.category == zel_options::priority::PriorityCategory::CommandLine)
+        {
             continue;
         }
         let form = match (&o.bool_value, &o.value) {
@@ -3370,6 +3362,8 @@ mod tests {
                 "--compilation_mode=dbg",
                 "--experimental_spawn_scheduler",
                 "--platform_suffix=a b",
+                "--rc_source=/x/.bazelrc",
+                "--default_override=0:build=--linkopt=-Wrc",
                 "//p:fg",
             ],
         );
@@ -3407,6 +3401,8 @@ mod tests {
             cmd.contains("\"--platform_suffix\\u003da b\""),
             "{parsed_line}"
         );
+        assert!(cmd.contains("--linkopt\\u003d-Wrc"), "{parsed_line}");
+        assert!(!explicit.contains("-Wrc"), "{parsed_line}");
         assert!(
             explicit.contains("\"--experimental_spawn_scheduler\""),
             "{parsed_line}"
