@@ -231,9 +231,9 @@ pub fn collect_unreachable_modules() -> usize {
     let n = g.holds.len();
     let mut live = vec![false; n];
     let mut stack = Vec::new();
-    for i in 0..n {
+    for (i, is_live) in live.iter_mut().enumerate() {
         if g.opaque[i] || g.holds[i].external_candidates() > g.internal[i] {
-            live[i] = true;
+            *is_live = true;
             stack.push(i);
         }
     }
@@ -250,11 +250,8 @@ pub fn collect_unreachable_modules() -> usize {
     let mut taken_globals = Vec::new();
     let mut taken_scopes = Vec::new();
     let mut reclaimed = 0;
-    for i in 0..n {
-        if live[i] {
-            continue;
-        }
-        match &g.holds[i] {
+    for (hold, _) in g.holds.iter().zip(&live).filter(|(_, l)| !**l) {
+        match hold {
             Hold::Module(m) => {
                 if let Ok(mut globals) = m.globals.try_lock() {
                     taken_globals.push(std::mem::take(&mut *globals));
