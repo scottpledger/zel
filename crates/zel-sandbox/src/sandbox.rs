@@ -3082,19 +3082,22 @@ fn sandbox_debug_output(sandbox_path: &Path, interactive: Option<&str>) -> Strin
 /// `FileSystem.getPath`; unlike `PathFragment`, applies no Windows rules on Unix hosts.
 fn normalize_lexically(path: &Path) -> PathBuf {
     use std::path::Component;
-    let mut out = PathBuf::new();
+    let mut stack: Vec<Component> = Vec::new();
     for c in path.components() {
         match c {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !out.has_root() {
-                    out.push("..");
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
                 }
-            }
-            other => out.push(other.as_os_str()),
+                // `/..` is `/`.
+                Some(Component::RootDir | Component::Prefix(_)) => {}
+                _ => stack.push(c),
+            },
+            other => stack.push(other),
         }
     }
-    out
+    stack.iter().map(|c| c.as_os_str()).collect()
 }
 
 /// `SandboxModule.computeSandboxBase`: `<output_base>/sandbox`, or
@@ -3217,6 +3220,11 @@ mod tests {
     fn sandbox_base_normalizes_dot_segments() {
         let p = compute_sandbox_base("/ob", "/nonexistent-zel/a/../b/./c");
         assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/b/c")));
+        assert_eq!(
+            normalize_lexically(Path::new("../../d/./x/..")),
+            PathBuf::from("../../d")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../a")), PathBuf::from("/a"));
         #[cfg(unix)]
         {
             let p = compute_sandbox_base("/ob", "/nonexistent-zel/a\\b");
