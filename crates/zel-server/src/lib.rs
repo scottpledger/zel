@@ -3184,6 +3184,26 @@ impl BlazeRuntime {
             let out = match streamed {
                 Some((prep, prep_stderr, sched)) => {
                     stderr.extend_from_slice(&prep_stderr);
+                    // An action lost an input: only the batch scheduler rewinds. The actions that
+                    // already ran are cache hits, and their events are reported a second time.
+                    let lost_inputs = sched.actions.iter().any(|a| {
+                        a.outcome
+                            .as_ref()
+                            .and_then(|o| o.failure.as_ref())
+                            .is_some_and(|f| !f.lost_inputs.is_empty())
+                    });
+                    let sched = if lost_inputs {
+                        exec_phase::execute_prepared(
+                            &prep,
+                            &configured_targets,
+                            &parsed,
+                            &execroot,
+                            action_cache,
+                            reporter,
+                        )
+                    } else {
+                        sched
+                    };
                     exec_phase::finish_execution(
                         prep,
                         sched,

@@ -487,6 +487,11 @@ impl RootAnalysisHook for StreamingSession<'_> {
             root_labels.iter().cloned(),
             self.overlap,
         ));
+        // Test suites and patterns expand into more roots than were requested; nothing has been
+        // submitted yet, so giving up here costs nothing.
+        if root_labels.len() > MAX_OVERLAPPED_ROOTS {
+            self.abandon();
+        }
     }
 
     fn analysis_aborted(&mut self) {
