@@ -17,6 +17,8 @@
 //! gRPC `CommandServer` connection, streaming `RunResponse`, and `ExecRequest` execution).
 
 pub mod bazelisk;
+#[cfg(target_os = "linux")]
+mod cgroup;
 pub mod daemon_client;
 mod platform_fs;
 

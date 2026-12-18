@@ -1340,19 +1340,60 @@ fn start_server(
     let out2 = out.try_clone().map_err(|e| env_err(e.to_string()))?;
     let req_cookie = random_cookie();
     let resp_cookie = random_cookie();
-    let mut cmd = Command::new(&spec.exe);
-    cmd.arg("--internal_server_daemon")
-        .arg(format!("--request_cookie={req_cookie}"))
-        .arg(format!("--response_cookie={resp_cookie}"))
-        .args(args)
-        .current_dir(if spec.workspace_dir.is_empty() {
-            "/"
-        } else {
-            spec.workspace_dir
-        })
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(out))
-        .stderr(Stdio::from(out2));
+    let mut server_args: Vec<String> = vec![
+        "--internal_server_daemon".to_string(),
+        format!("--request_cookie={req_cookie}"),
+        format!("--response_cookie={resp_cookie}"),
+    ];
+    server_args.extend(args.iter().cloned());
+    // `--experimental_run_in_user_cgroup`: start the server in a transient user cgroup via
+    // `systemd-run --user --scope` (Linux only; falls back to a plain exec when unavailable).
+    #[cfg(target_os = "linux")]
+    let systemd_wrapper = if crate::startup_flag(spec.startup, "experimental_run_in_user_cgroup", false)
+            // systemd (>= 258) expands `$` in `systemd-run --scope` arguments, which would rewrite a
+        // wrapper path containing one: run without the user cgroup in that case.
+        && !server_dir.to_string_lossy().contains('$')
+        && crate::cgroup::systemd_run_usable()
+    {
+        let wrapper = server_dir.join("systemd-wrapper.sh");
+        let exe = spec.exe.to_string_lossy().into_owned();
+        fs::write(
+            &wrapper,
+            crate::cgroup::systemd_wrapper_script(&exe, &exe, &server_args),
+        )
+        .map_err(|e| env_err(format!("Failed to create {}: {e}", wrapper.display())))?;
+        Some(wrapper)
+    } else {
+        None
+    };
+    #[cfg(target_os = "linux")]
+    let mut cmd = match &systemd_wrapper {
+        Some(wrapper) => {
+            let mut c = Command::new("/usr/bin/systemd-run");
+            c.args(["--user", "--scope", "--", "/bin/bash"])
+                .arg(wrapper);
+            c
+        }
+        None => {
+            let mut c = Command::new(&spec.exe);
+            c.args(&server_args);
+            c
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let mut cmd = {
+        let mut c = Command::new(&spec.exe);
+        c.args(&server_args);
+        c
+    };
+    cmd.current_dir(if spec.workspace_dir.is_empty() {
+        "/"
+    } else {
+        spec.workspace_dir
+    })
+    .stdin(Stdio::null())
+    .stdout(Stdio::from(out))
+    .stderr(Stdio::from(out2));
     #[cfg(unix)]
     unsafe {
         cmd.pre_exec(|| {
@@ -1373,6 +1414,13 @@ fn start_server(
     let mut child = cmd
         .spawn()
         .map_err(|e| env_err(format!("cannot start server {}: {e}", spec.exe.display())))?;
+    // `--experimental_cgroup_parent`: move the server into the given (pre-set-up) cgroup.
+    #[cfg(target_os = "linux")]
+    if let Some(cg) =
+        startup_raw(spec.startup, "experimental_cgroup_parent").filter(|c| !c.is_empty())
+    {
+        crate::cgroup::move_to_cgroup(child.id(), &cg);
+    }
     if let Some(st) = proc_start_time(child.id() as i32) {
         let _ = fs::write(server_dir.join("server.starttime"), st);
     }
