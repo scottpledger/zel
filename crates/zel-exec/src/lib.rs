@@ -970,7 +970,7 @@ pub struct ExecOptions {
     pub announce_subcommands: bool,
     /// Configuration checksum (`BuildOptions.checksum()`) by output directory name
     /// (`bazel-out/<mnemonic>/...`), used by `--subcommands`/`--verbose_failures` output.
-    pub config_checksums: BTreeMap<String, String>,
+    pub config_checksums: SharedMap<String>,
     pub verbose_failures: bool,
     pub workspace_dir: Option<PathFragment>,
     /// Strategy registry / runners / resources; `None` runs every spawn through the local
@@ -1011,7 +1011,7 @@ pub struct ExecOptions {
     /// `--experimental_writable_outputs` (default `false`): output files/trees use `0755` when true, `0555` when false.
     pub writable_outputs: bool,
     /// Pre-configured tool runfiles trees, keyed by tool executable exec path.
-    pub tool_runfiles: BTreeMap<String, ToolRunfilesSpec>,
+    pub tool_runfiles: SharedMap<ToolRunfilesSpec>,
     /// Salt mixed into action cache keys (`ExecutorBuilder.setActionExecutionSalt`).
     pub action_execution_salt: String,
     /// Per-build source / non-derived input metadata cache (`SingleBuildFileCache`).
@@ -1063,6 +1063,74 @@ impl CompiledOutputFilter {
     /// Returns `true` once the underlying pattern cache has been populated.
     pub fn is_compiled(&self) -> bool {
         self.0.get().is_some()
+    }
+}
+
+/// A string-keyed map that can grow while actions already run against it (clones share the
+/// storage). Under Skymeld the per-target execution settings (configuration checksums, tool
+/// runfiles) are registered as each top-level target finishes analysis, before its actions are
+/// submitted.
+#[derive(Debug)]
+pub struct SharedMap<V>(Arc<std::sync::RwLock<BTreeMap<String, V>>>);
+
+impl<V> Clone for SharedMap<V> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
+}
+
+impl<V> Default for SharedMap<V> {
+    fn default() -> Self {
+        Self(Arc::default())
+    }
+}
+
+impl<V> From<BTreeMap<String, V>> for SharedMap<V> {
+    fn from(map: BTreeMap<String, V>) -> Self {
+        Self(Arc::new(std::sync::RwLock::new(map)))
+    }
+}
+
+impl<V> FromIterator<(String, V)> for SharedMap<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<BTreeMap<_, _>>())
+    }
+}
+
+impl<V: Clone> SharedMap<V> {
+    pub fn get(&self, key: &str) -> Option<V> {
+        self.0
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub fn insert(&self, key: String, value: V) {
+        self.0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, value);
+    }
+
+    /// Edits the entry for `key` in place, if present.
+    pub fn update(&self, key: &str, f: impl FnOnce(&mut V)) {
+        if let Some(v) = self
+            .0
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .get_mut(key)
+        {
+            f(v);
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -5009,7 +5077,7 @@ fn config_checksum_of(opts: &ExecOptions, outputs: &[Artifact]) -> String {
                 .nth(1)
                 .map(str::to_string)
         })
-        .find_map(|dir| opts.config_checksums.get(&dir).cloned())
+        .find_map(|dir| opts.config_checksums.get(&dir))
         .unwrap_or_default()
 }
 
@@ -5139,6 +5207,19 @@ mod tests {
     use super::*;
     use zel_cmdline::Label;
     use zel_vfs::InMemoryFileSystem;
+
+    #[test]
+    fn shared_map_clones_see_later_registrations() {
+        let map: SharedMap<String> = SharedMap::default();
+        let reader = map.clone();
+        assert_eq!(reader.get("k"), None);
+        map.insert("k".into(), "v1".into());
+        assert_eq!(reader.get("k").as_deref(), Some("v1"));
+        map.insert("k".into(), "v2".into());
+        reader.update("k", |v| v.push('!'));
+        assert_eq!(map.get("k").as_deref(), Some("v2!"));
+        assert_eq!(map.len(), 1);
+    }
 
     #[test]
     fn include_scanning_prunes_only_unreferenced_header_inputs() {
