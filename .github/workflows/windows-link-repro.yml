@@ -1,0 +1,80 @@
+# Fast loop for the Windows Bazel link failure (LNK1181, MSVC 260-char limit) seen when the
+# Rust toolchain in MODULE.bazel is 1.100.1. Builds only the rules_rust bootstrap
+# process_wrapper, so a try takes minutes instead of the ~30 minute full Windows job.
+# Runs on manual dispatch, and on pull requests that touch this file.
+name: Windows link repro
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Bazel target to build
+        default: "@rules_rust//util/process_wrapper:bootstrap_process_wrapper"
+      extra_flags:
+        description: Extra bazel flags
+        default: ""
+  pull_request:
+    paths:
+      - .github/workflows/windows-link-repro.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-link-repro-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bazel:
+    name: Real Bazel (${{ matrix.short }})
+    runs-on: windows-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        short: [short-output-base]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+        with:
+          tools: bazelisk
+      - name: Build target with real Bazel
+        shell: pwsh
+        env:
+          TARGET: ${{ inputs.target || '@rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+        run: |
+          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+          $flags = @()
+          if ($env:EXTRA_FLAGS) { $flags = $env:EXTRA_FLAGS -split ' ' }
+          bazelisk --output_base=(Join-Path $short "o") build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
+          exit $LASTEXITCODE
+
+  zel:
+    name: zel self-host link
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-deps
+        with:
+          tools: rust
+      - uses: Swatinem/rust-cache@v2
+      - name: Build target with zel
+        shell: pwsh
+        env:
+          TARGET: ${{ inputs.target || '@rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+        run: |
+          cargo build --locked --bin zel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zel = (Resolve-Path ".\target\debug\zel.exe").Path
+          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
+          $flags = @()
+          if ($env:EXTRA_FLAGS) { $flags = $env:EXTRA_FLAGS -split ' ' }
+          try {
+            & $zel --output_base=(Join-Path $short "o") --install_base=(Join-Path $short "i") build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
+            exit $LASTEXITCODE
+          } finally {
+            & $zel --output_base=(Join-Path $short "o") --install_base=(Join-Path $short "i") shutdown
+          }
