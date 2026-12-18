@@ -150,7 +150,16 @@ fn name_within_macro_namespace(name: &str, macro_name: &str) -> bool {
 
 static REGISTERED_TRANSITIONS: Mutex<Vec<Value>> = Mutex::new(Vec::new());
 
+fn register_host_gc() {
+    static GC: std::sync::Once = std::sync::Once::new();
+    GC.call_once(|| {
+        zel_starlark::gc::register_host_registry(&TransitionRegistry);
+        zel_starlark::gc::register_host_registry(&AttrRegistry);
+    });
+}
+
 fn register_transition_struct(mut fields: BTreeMap<String, Value>) -> Value {
+    register_host_gc();
     let mut reg = REGISTERED_TRANSITIONS.lock().unwrap();
     let idx = reg.len();
     fields.insert(
@@ -3028,14 +3037,15 @@ impl PackageLoader {
     }
 }
 
-static ATTR_DEFS: Mutex<Vec<Arc<StructValue>>> = Mutex::new(Vec::new());
+static ATTR_DEFS: Mutex<Vec<Option<Arc<StructValue>>>> = Mutex::new(Vec::new());
 
 /// Registers an `attr.*()` descriptor in the shared process-wide registry and returns the opaque
 /// `Value::Host("attribute", id)` value (`type(...) == "Attribute"`).
 pub fn register_attr_descriptor(fields: BTreeMap<String, Value>) -> Value {
+    register_host_gc();
     let mut reg = ATTR_DEFS.lock().unwrap();
     let idx = reg.len();
-    reg.push(Arc::new(StructValue::new(fields)));
+    reg.push(Some(Arc::new(StructValue::new(fields))));
     Value::Host("attribute".to_string(), idx.to_string())
 }
 
@@ -3048,7 +3058,7 @@ pub fn lookup_attr_descriptor(v: &Value) -> Option<Arc<StructValue>> {
         return None;
     }
     let idx: usize = id.parse().ok()?;
-    ATTR_DEFS.lock().unwrap().get(idx).cloned()
+    ATTR_DEFS.lock().unwrap().get(idx).cloned().flatten()
 }
 
 fn resolve_attr_struct(v: &Value) -> Result<Arc<StructValue>, Option<&'static str>> {
@@ -5623,4 +5633,72 @@ fn no_such_attribute(label: &Label, k: &str, rc: &RuleClass) -> String {
     }
     let dym = best.map(|s| format!(" (did you mean '{s}'?)")).unwrap_or_default();
     format!("{}: no such attribute '{k}' in '{}' rule{dym}", label.canonical_form(), rc.name)
+}
+
+
+/// Lets the Starlark collector reclaim `transition()` values of unreachable modules (#54). A
+/// transition is referenced through its `and_then` builtin (`host:transition_and_then:<idx>`).
+struct TransitionRegistry;
+
+impl zel_starlark::gc::HostRegistry for TransitionRegistry {
+    fn name(&self) -> &'static str {
+        "transitions"
+    }
+    fn resolve(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::BuiltinFunction(n) => n.strip_prefix("host:transition_and_then:")?.parse().ok(),
+            _ => None,
+        }
+    }
+    fn slots(&self) -> usize {
+        REGISTERED_TRANSITIONS.lock().unwrap().len()
+    }
+    fn children(&self, id: usize, out: &mut Vec<Value>) {
+        if let Some(v) = REGISTERED_TRANSITIONS.lock().unwrap().get(id) {
+            if !matches!(v, Value::None) {
+                out.push(v.clone());
+            }
+        }
+    }
+    fn clear(&self, ids: &[usize]) {
+        let taken: Vec<Value> = {
+            let mut reg = REGISTERED_TRANSITIONS.lock().unwrap();
+            ids.iter()
+                .filter_map(|&i| reg.get_mut(i).map(|v| std::mem::replace(v, Value::None)))
+                .collect()
+        };
+        drop(taken);
+    }
+}
+
+/// Lets the Starlark collector reclaim `attr.*()` descriptors of unreachable modules (#54).
+struct AttrRegistry;
+
+impl zel_starlark::gc::HostRegistry for AttrRegistry {
+    fn name(&self) -> &'static str {
+        "attributes"
+    }
+    fn resolve(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::Host(kind, id) if kind == "attribute" => id.parse().ok(),
+            _ => None,
+        }
+    }
+    fn slots(&self) -> usize {
+        ATTR_DEFS.lock().unwrap().len()
+    }
+    fn children(&self, id: usize, out: &mut Vec<Value>) {
+        if let Some(Some(s)) = ATTR_DEFS.lock().unwrap().get(id) {
+            out.push(Value::Struct(Arc::clone(s)));
+        }
+    }
+    fn clear(&self, ids: &[usize]) {
+        let taken: Vec<_> = {
+            let mut reg = ATTR_DEFS.lock().unwrap();
+            ids.iter()
+                .filter_map(|&i| reg.get_mut(i).and_then(Option::take))
+                .collect()
+        };
+        drop(taken);
+    }
 }

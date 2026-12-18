@@ -190,12 +190,37 @@ thread_local! {
 
 struct CommandStartGuard(Option<std::time::Instant>);
 
-/// Reclaims unreachable Starlark module environments when a command finishes (#54).
-struct ModuleGcGuard;
+/// Reclaims unreachable Starlark module environments when the last running command finishes
+/// (#54). Collecting while another command is evaluating could reclaim state that only that
+/// command reaches through host ids, so commands hold a shared lock and the collection runs only
+/// if it can take the lock exclusively (and holds off new commands while it runs).
+struct ModuleGcGuard(Option<std::sync::RwLockReadGuard<'static, ()>>);
+
+static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+impl ModuleGcGuard {
+    fn start() -> Self {
+        ModuleGcGuard(Some(
+            MODULE_GC_GATE.read().unwrap_or_else(|e| e.into_inner()),
+        ))
+    }
+}
 
 impl Drop for ModuleGcGuard {
     fn drop(&mut self) {
-        zel_starlark::gc::collect_unreachable_modules();
+        drop(self.0.take());
+        // A command that panicked while holding the shared lock leaves it fine, but be robust to
+        // poisoning anyway: collection must not silently stop for the life of the daemon.
+        match MODULE_GC_GATE.try_write() {
+            Ok(_exclusive) => {
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            Err(std::sync::TryLockError::Poisoned(exclusive)) => {
+                let _exclusive = exclusive.into_inner();
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
+        }
     }
 }
 
@@ -676,7 +701,7 @@ impl BlazeRuntime {
         let _cmd_start_guard = CommandStartGuard::start();
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
-        let _module_gc = ModuleGcGuard;
+        let _module_gc = ModuleGcGuard::start();
         let _scoped_our = zel_bzlmod::session::scoped_output_user_root(Some(std::path::Path::new(
             self.dirs.output_user_root.path_string(),
         )));
