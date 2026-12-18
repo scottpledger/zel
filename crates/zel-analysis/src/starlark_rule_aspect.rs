@@ -898,6 +898,9 @@ fn apply_aspect_path(
             .bool_option("incompatible_stop_exporting_build_file_path", false);
         ectx.semantics.incompatible_stop_exporting_build_file_path = stop_build_file_path;
         ectx.thread.semantics.incompatible_stop_exporting_build_file_path = stop_build_file_path;
+        let platforms_api = st.cfg.bool_option("experimental_platforms_api", false);
+        ectx.semantics.experimental_platforms_api = platforms_api;
+        ectx.thread.semantics.experimental_platforms_api = platforms_api;
         ectx.file_name = rule.extra.location.clone().unwrap_or_else(|| "BUILD".to_string());
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));

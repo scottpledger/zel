@@ -2041,6 +2041,20 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
     assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(fields["plat"].as_str(), Some("False"));
+    let mut cfg_api = cfg.clone();
+    cfg_api
+        .options
+        .insert("experimental_platforms_api".into(), "true".into());
+    let ct_api = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg_api)
+        .unwrap();
+    let Value::ProviderInstance {
+        fields: api_fields, ..
+    } = &ct_api.providers["//:defs.bzl%Info"]
+    else {
+        panic!("expected Info");
+    };
+    assert_eq!(api_fields["plat"].as_str(), Some("True"));
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");
 
     let ff_def = r
