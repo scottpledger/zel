@@ -304,6 +304,8 @@ pub struct BlazeRuntime {
     /// / `CommandEnvironment.getClientEnv`). Written once at the start of every command, under
     /// `command_lock` for the build-family commands that read it.
     client_env: Mutex<Arc<BTreeMap<String, String>>>,
+    /// Startup options of the command being dispatched (`OptionsParsed`).
+    startup_options: Mutex<Vec<String>>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
@@ -590,6 +592,7 @@ impl BlazeRuntime {
             repo_resolver,
             command_lock: Mutex::new(()),
             client_env: Mutex::new(Arc::new(BTreeMap::new())),
+            startup_options: Mutex::new(Vec::new()),
             last_resolver: Mutex::new(None),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -602,6 +605,13 @@ impl BlazeRuntime {
     }
 
     /// The client environment of the running command (`CommandEnvironment.getClientEnv`).
+    pub(crate) fn startup_options(&self) -> Vec<String> {
+        self.startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn client_env(&self) -> Arc<BTreeMap<String, String>> {
         Arc::clone(&self.client_env.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -807,6 +817,10 @@ impl BlazeRuntime {
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
         // build sets up its output tree.
+        *self
+            .startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = startup.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
@@ -1547,6 +1561,7 @@ impl BlazeRuntime {
             &self.client_env(),
         );
         obs.set_skyframe_executor(self.skyframe.clone());
+        obs.set_startup_options(&self.startup_options());
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
@@ -1686,7 +1701,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             args,
-            &observability::options_description(&parsed),
+            &parsed,
         );
         let code = inner(self, stdout, stderr);
         self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
@@ -2104,7 +2119,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             cmdline_args,
-            &observability::options_description(&parsed),
+            &parsed,
         );
         for e in obs.take_setup_errors() {
             writeln_bytes(stderr, &format!("ERROR: {e}"));

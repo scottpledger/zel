@@ -1549,6 +1549,7 @@ impl BepBuilder {
         cmd_line: &[String],
         explicit_cmd_line: &[String],
         tool_tag: &str,
+        empty_invocation_policy: bool,
     ) -> BuildEventNode {
         let mut b = Msg::new("build_event_stream.OptionsParsed");
         for (f, v) in [
@@ -1560,6 +1561,11 @@ impl BepBuilder {
             for s in v {
                 b.set_str(f, s.clone());
             }
+        }
+        if empty_invocation_policy {
+            // `setInvocationPolicy(InvocationPolicy.getDefaultInstance())`: present but empty.
+            let p = b.new_child("invocation_policy");
+            b.set_msg("invocation_policy", p);
         }
         b.set_str("tool_tag", tool_tag);
         // `GotOptionsEvent.postedAfter`: the build start and the unstructured command line.
