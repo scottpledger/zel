@@ -1132,7 +1132,7 @@ impl BuildObserver {
             .load(std::sync::atomic::Ordering::SeqCst);
         let desc =
             zel_options::parser::ParsedCommandOptions::parse_for_command(&self.command, &args)
-                .map(|p| options_description(&p.canonical_flags))
+                .map(|p| options_description(&p))
                 .unwrap_or_default();
         self.begin_build(
             &[],
@@ -2944,38 +2944,30 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
 }
 
 /// `OptionsUtils.asShellEscapedString` over the parsed options: the canonical, shell-escaped form of every
-/// non-hidden option (`--flag` / `--noflag` for booleans, `--name=value` otherwise), in parse order.
-pub(crate) fn options_description(canonical_flags: &[String]) -> String {
-    let defs = zel_options::flag_tables::get_command_options_map();
+/// non-hidden option (`--flag` / `--noflag` for booleans, `--name=value` otherwise), ordered by option
+/// priority (`OptionsParserImpl.asCompleteListOfParsedOptions` sorts stably by priority). Expansion
+/// children and implicit requirements are included; Starlark flags are not native parsed options.
+/// A single-valued option that was set more than once is listed once with its winning value.
+pub(crate) fn options_description(parsed: &zel_options::parser::ParsedCommandOptions) -> String {
+    use zel_options::tags::OptionMetadataTag as Tag;
+    use zel_options::types::{OptionType, OptionValue};
+    let mut entries: Vec<_> = parsed.parsed_options.values().collect();
+    entries.sort_by(|a, b| a.priority.cmp(&b.priority));
     let mut out: Vec<String> = Vec::new();
-    for flag in canonical_flags {
-        let Some(body) = flag.strip_prefix("--") else {
-            continue;
-        };
-        let (name, value) = match body.split_once('=') {
-            Some((n, v)) => (n, Some(v)),
-            None => (body, None),
-        };
-        let Some(def) = defs.get(name) else {
-            // Starlark flags and unknown names have no metadata: they are never hidden.
-            out.push(match value {
-                Some(v) => format!("--{name}={}", crate::shell_escape_word(v)),
-                None => format!("--{name}"),
-            });
-            continue;
-        };
-        use zel_options::tags::OptionMetadataTag as Tag;
+    for e in entries {
+        let def = e.definition;
         if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
             continue;
         }
-        if def.option_type == zel_options::types::OptionType::Boolean {
-            let on = !matches!(value, Some("0" | "false" | "no" | "f" | "n"));
+        if def.option_type == OptionType::Boolean {
+            let on = !matches!(e.value, OptionValue::Boolean(false));
             out.push(format!("--{}{}", if on { "" } else { "no" }, def.name));
+        } else if def.option_type == OptionType::Void {
+            out.push(format!("--{}", def.name));
         } else {
-            out.push(match value {
-                Some(v) => format!("--{}={}", def.name, crate::shell_escape_word(v)),
-                None => format!("--{}", def.name),
-            });
+            for v in &e.raw_values {
+                out.push(format!("--{}={}", def.name, crate::shell_escape_word(v)));
+            }
         }
     }
     out.join(" ")
@@ -3226,6 +3218,7 @@ mod tests {
                 &format!("--build_event_json_file={bep}"),
                 "--keep_going",
                 "--nocheck_visibility",
+                "--experimental_spawn_scheduler",
                 "--platform_suffix=a b",
                 "//p:fg",
             ],
@@ -3233,6 +3226,7 @@ mod tests {
         assert_eq!(code, 0, "{err}");
         let json = std::fs::read_to_string(&bep).unwrap();
         for want in [
+            "--spawn_strategy\\u003ddynamic",
             "--keep_going",
             "--nocheck_visibility",
             "--platform_suffix\\u003d\\u0027a b\\u0027",

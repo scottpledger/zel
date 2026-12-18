@@ -1660,7 +1660,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             args,
-            &observability::options_description(&parsed.canonical_flags),
+            &observability::options_description(&parsed),
         );
         let code = inner(self, stdout, stderr);
         self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
@@ -1983,7 +1983,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             cmdline_args,
-            &observability::options_description(&parsed.canonical_flags),
+            &observability::options_description(&parsed),
         );
         for e in obs.take_setup_errors() {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
