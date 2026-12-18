@@ -547,11 +547,12 @@ impl PackageLookupConfig {
         let mut cur = pkg_frag.clone();
         for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
             cur = cur.get_relative_str(seg);
-            let id = PackageIdentifier::create(
+            let Ok(id) = PackageIdentifier::create(
                 label.package_identifier().repository().clone(),
                 cur.clone(),
-            )
-            .ok()?;
+            ) else {
+                continue;
+            };
             if let PackageLookup::Found { .. } = self.lookup(&id) {
                 found = Some((i + 1, cur.clone()));
             }
@@ -560,10 +561,11 @@ impl PackageLookupConfig {
         let rest = segs[depth..].join("/");
         let label_str = label.canonical_form();
         let sub_display = sub.path_string().to_string();
-        let prefix = if label.package_identifier().repository().is_main() {
-            "//"
+        let repo = label.package_identifier().repository();
+        let prefix = if repo.is_main() {
+            "//".to_string()
         } else {
-            ""
+            format!("{}//", repo.canonical_form())
         };
         Some(format!(
             "Label '{label_str}' is invalid because '{sub_display}' is a subpackage; perhaps you meant to put the colon here: '{prefix}{sub_display}:{rest}'?"

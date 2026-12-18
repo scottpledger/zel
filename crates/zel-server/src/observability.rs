@@ -1130,10 +1130,23 @@ impl BuildObserver {
         let server_pid = self
             .initial_server_pid
             .load(std::sync::atomic::Ordering::SeqCst);
-        self.begin_build(&[], &args, &workspace, &working_dir, server_pid, &args);
+        let desc =
+            zel_options::parser::ParsedCommandOptions::parse_for_command(&self.command, &args)
+                .map(|p| options_description(&p))
+                .unwrap_or_default();
+        self.begin_build(
+            &[],
+            &args,
+            &workspace,
+            &working_dir,
+            server_pid,
+            &args,
+            &desc,
+        );
     }
 
     /// Posts `BuildStarted` with the standard announced children and the command line events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_build(
         &self,
         patterns: &[String],
@@ -1142,6 +1155,7 @@ impl BuildObserver {
         working_dir: &str,
         server_pid: u32,
         explicit_options: &[String],
+        options_description: &str,
     ) {
         *self.workspace_dir.lock().unwrap() = workspace.to_string();
         if !self.bep_enabled {
@@ -1170,7 +1184,7 @@ impl BuildObserver {
             &r.invocation_id(),
             self.start_time_millis,
             zel_events::BUILD_TOOL_VERSION,
-            "",
+            options_description,
             &self.command,
             working_dir,
             workspace,
@@ -1512,8 +1526,17 @@ impl BuildObserver {
                 .iter()
                 .map(|a| {
                     let p = a.exec_path.path_string().to_string();
-                    let (prefix, rest) = split_exec_path(&p);
-                    let full_path = format!("{execroot}/{p}");
+                    let (prefix, rest) = if a.is_source {
+                        split_source_exec_path(&p)
+                    } else {
+                        split_exec_path(&p)
+                    };
+                    let mut full_path = format!("{execroot}/{p}");
+                    if a.is_source {
+                        // The URI of a source file is its real location, not the symlink under
+                        // the execroot.
+                        full_path = resolve_execroot_link(execroot, &p);
+                    }
                     if a.is_tree_artifact {
                         let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
                         if seen_dir.insert(p) {
@@ -1603,7 +1626,6 @@ impl BuildObserver {
                         .files
                         .iter()
                         .chain(ct.default_info.executable.iter())
-                        .filter(|a| !a.is_source)
                         .collect(),
                 )];
                 // The artifacts top-level aspects merged into the target's output groups are
@@ -1614,10 +1636,7 @@ impl BuildObserver {
                     }
                     all.push((
                         name.clone(),
-                        crate::result_printer::target_group_files(ct, name)
-                            .into_iter()
-                            .filter(|a| !a.is_source)
-                            .collect(),
+                        crate::result_printer::target_group_files(ct, name),
                     ));
                 }
                 groups = self.bep_output_groups(
@@ -1677,12 +1696,7 @@ impl BuildObserver {
                     let all: Vec<(String, Vec<&zel_analysis::Artifact>)> = aspect
                         .groups
                         .iter()
-                        .map(|(name, files)| {
-                            (
-                                name.clone(),
-                                files.iter().filter(|a| !a.is_source).collect(),
-                            )
-                        })
+                        .map(|(name, files)| (name.clone(), files.iter().collect()))
                         .collect();
                     groups = self.bep_output_groups(
                         all,
@@ -2968,6 +2982,92 @@ fn config_id(cpu: &str, mode: &str) -> String {
 
 /// Splits `bazel-out/<cfg>/bin/x/y` into (`["bazel-out", "<cfg>", "bin"]`, `"x/y"`) like
 /// `Artifact.getRootRelativePath` / `File.path_prefix`; other paths have no prefix.
+/// `File.path_prefix` / `name` of a source artifact: the root is the package root, which for an
+/// external repository is `external/<repo>`.
+/// Maps an execroot-relative source path to its real location by following only the first
+/// symlink (the execroot's link into the source tree); links inside the source tree are kept.
+fn resolve_execroot_link(execroot: &str, p: &str) -> String {
+    let mut cur = std::path::PathBuf::from(execroot);
+    let mut parts = p.split('/');
+    while let Some(part) = parts.next() {
+        cur.push(part);
+        if let Ok(target) = std::fs::read_link(&cur) {
+            let mut resolved = if target.is_absolute() {
+                target
+            } else {
+                cur.parent()
+                    .unwrap_or(std::path::Path::new(""))
+                    .join(target)
+            };
+            for rest in parts {
+                resolved.push(rest);
+            }
+            return resolved.to_string_lossy().into_owned();
+        }
+    }
+    format!("{execroot}/{p}")
+}
+
+/// `OptionsUtils.asShellEscapedString` over the parsed options: the canonical, shell-escaped form of every
+/// non-hidden option (`--flag` / `--noflag` for booleans, `--name=value` otherwise), ordered by option
+/// priority (`OptionsParserImpl.asCompleteListOfParsedOptions` sorts stably by priority). Expansion
+/// children and implicit requirements are included; Starlark flags are not native parsed options.
+/// A single-valued option that was set more than once is listed once with its winning value.
+pub(crate) fn options_description(parsed: &zel_options::parser::ParsedCommandOptions) -> String {
+    use zel_options::tags::OptionMetadataTag as Tag;
+    use zel_options::types::{OptionType, OptionValue};
+    let mut entries: Vec<(&zel_options::priority::OptionPriority, String)> = Vec::new();
+    for e in parsed.parsed_options.values() {
+        let def = e.definition;
+        if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
+            continue;
+        }
+        if def.option_type == OptionType::Boolean {
+            let on = !matches!(e.value, OptionValue::Boolean(false));
+            entries.push((
+                &e.priority,
+                format!("--{}{}", if on { "" } else { "no" }, def.name),
+            ));
+        } else if def.option_type == OptionType::Void {
+            entries.push((&e.priority, format!("--{}", def.name)));
+        } else {
+            // Options with boolean syntax (TriState, boolean-style enums) keep Bazel's `1` / `0`
+            // unconverted values for the bare and negated forms.
+            let bare = e
+                .command_line_form
+                .as_deref()
+                .is_some_and(|f| !f.contains('='));
+            for (i, v) in e.raw_values.iter().enumerate() {
+                let v = match (def.uses_boolean_syntax() && bare, v.as_str()) {
+                    (true, "true") => "1",
+                    (true, "false") => "0",
+                    _ => v.as_str(),
+                };
+                let prio = e.value_priorities.get(i).unwrap_or(&e.priority);
+                entries.push((
+                    prio,
+                    format!("--{}={}", def.name, crate::shell_escape_word(v)),
+                ));
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let out: Vec<String> = entries.into_iter().map(|(_, s)| s).collect();
+    out.join(" ")
+}
+
+fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() > 2 && (parts[0] == "external" || parts[0] == "..") {
+        (
+            parts[..2].iter().map(|s| s.to_string()).collect(),
+            parts[2..].join("/"),
+        )
+    } else {
+        (Vec::new(), p.to_string())
+    }
+}
+
 fn split_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 3 && parts[0] == "bazel-out" {
@@ -3156,6 +3256,75 @@ mod tests {
 
     /// `analyze-profile` on that profile.
     #[cfg(unix)]
+    #[test]
+    fn bep_reports_source_files_of_filegroups() {
+        let root = std::env::temp_dir().join(format!("zel-obs-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(ws.join("p/src.txt"), "hello").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "filegroup(name='fg', srcs=['src.txt'])\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let bep = root.join("bep.json").to_str().unwrap().to_string();
+        let (code, err, _) = run(
+            &rt,
+            &["build", &format!("--build_event_json_file={bep}"), "//p:fg"],
+        );
+        assert_eq!(code, 0, "{err}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        assert!(
+            json.contains("\"name\":\"p/src.txt\""),
+            "source file missing from the named set: {json}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_started_reports_options_description() {
+        let root = std::env::temp_dir().join(format!("zel-obs-od-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(ws.join("p/BUILD"), "filegroup(name='fg')\n").unwrap();
+        let rt = runtime(&root, &ws);
+        let bep = root.join("bep.json").to_str().unwrap().to_string();
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                &format!("--build_event_json_file={bep}"),
+                "--keep_going",
+                "--nocheck_visibility",
+                "--copt=-Wa",
+                "--copt=-Wb",
+                "--experimental_spawn_scheduler",
+                "--platform_suffix=a b",
+                "//p:fg",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        for want in [
+            "--spawn_strategy\\u003ddynamic",
+            "--keep_going",
+            "--nocheck_visibility",
+            "--copt\\u003d-Wa --copt\\u003d-Wb",
+            "--platform_suffix\\u003d\\u0027a b\\u0027",
+        ] {
+            assert!(
+                json.lines().next().unwrap().contains(want),
+                "BuildStarted.optionsDescription lacks {want}: {json}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn build_produces_ui_bep_profile_and_analysis() {
         let root = std::env::temp_dir().join(format!("zel-obs-{}", std::process::id()));
