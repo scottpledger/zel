@@ -1347,21 +1347,23 @@ fn start_server(
     // `--experimental_run_in_user_cgroup`: start the server in a transient user cgroup via
     // `systemd-run --user --scope` (Linux only; falls back to a plain exec when unavailable).
     #[cfg(target_os = "linux")]
-    let systemd_wrapper =
-        if crate::startup_flag(spec.startup, "experimental_run_in_user_cgroup", false)
-            && crate::cgroup::systemd_run_usable()
-        {
-            let wrapper = server_dir.join("systemd-wrapper.sh");
-            let exe = spec.exe.to_string_lossy().into_owned();
-            fs::write(
-                &wrapper,
-                crate::cgroup::systemd_wrapper_script(&exe, &exe, &server_args),
-            )
-            .map_err(|e| env_err(format!("Failed to create {}: {e}", wrapper.display())))?;
-            Some(wrapper)
-        } else {
-            None
-        };
+    let systemd_wrapper = if crate::startup_flag(spec.startup, "experimental_run_in_user_cgroup", false)
+            // systemd (>= 258) expands `$` in `systemd-run --scope` arguments, which would rewrite a
+        // wrapper path containing one: run without the user cgroup in that case.
+        && !server_dir.to_string_lossy().contains('$')
+        && crate::cgroup::systemd_run_usable()
+    {
+        let wrapper = server_dir.join("systemd-wrapper.sh");
+        let exe = spec.exe.to_string_lossy().into_owned();
+        fs::write(
+            &wrapper,
+            crate::cgroup::systemd_wrapper_script(&exe, &exe, &server_args),
+        )
+        .map_err(|e| env_err(format!("Failed to create {}: {e}", wrapper.display())))?;
+        Some(wrapper)
+    } else {
+        None
+    };
     #[cfg(target_os = "linux")]
     let mut cmd = match &systemd_wrapper {
         Some(wrapper) => {

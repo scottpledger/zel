@@ -21,7 +21,11 @@ pub(crate) fn shell_escape(arg: &str) -> String {
 
 /// `WriteSystemdWrapper`: the script run by `systemd-run` that replaces itself with the server.
 pub(crate) fn systemd_wrapper_script(exe: &str, argv0: &str, args: &[String]) -> String {
-    let mut s = format!("#!/bin/bash\nexec -a {} {}", shell_escape(argv0), exe);
+    let mut s = format!(
+        "#!/bin/bash\nexec -a {} {}",
+        shell_escape(argv0),
+        shell_escape(exe)
+    );
     for a in args {
         s.push(' ');
         s.push_str(&shell_escape(a));
@@ -48,9 +52,9 @@ pub(crate) fn cgroup_procs_paths(mounts: &str, cgroup_path: &str) -> Vec<String>
 /// `MoveToCgroup`: moves `pid` into `cgroup_path` on every discovered cgroup hierarchy. Failures
 /// fall back to running without that cgroup.
 pub(crate) fn move_to_cgroup(pid: u32, cgroup_path: &str) {
+    // Without mount information the server simply keeps running without the requested cgroup.
     let Ok(mounts) = fs::read_to_string("/proc/self/mounts") else {
-        eprintln!("Failed to open /proc/self/mounts");
-        std::process::exit(1);
+        return;
     };
     for procs in cgroup_procs_paths(&mounts, cgroup_path) {
         let res = fs::OpenOptions::new()
@@ -97,7 +101,7 @@ mod tests {
         );
         assert_eq!(
             s,
-            "#!/bin/bash\nexec -a \"/bin/zel\" /bin/zel \"--a=\\$x\" \"b c\""
+            "#!/bin/bash\nexec -a \"/bin/zel\" \"/bin/zel\" \"--a=\\$x\" \"b c\""
         );
     }
 
