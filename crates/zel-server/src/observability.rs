@@ -1723,6 +1723,20 @@ impl BuildObserver {
                         None,
                     ));
             }
+            // `TargetSummaryPublisher`: tests publish theirs once the `TestSummary` is known; the
+            // overall build success also requires every top-level aspect to succeed.
+            if self.reporter.publish_target_summaries()
+                && (!success || !test_units.contains_key(&l))
+            {
+                let aspects_ok = aspects.get(&l).into_iter().flatten().all(|a| a.success);
+                self.reporter.post_bep_node(BepBuilder::target_summary(
+                    &l,
+                    &cfg_id,
+                    success && aspects_ok,
+                    false,
+                    None,
+                ));
+            }
         }
     }
 
