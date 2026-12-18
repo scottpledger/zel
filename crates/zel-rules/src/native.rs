@@ -757,6 +757,7 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
     // `:java_plugins` (exec configuration): the labels of `--plugin`.
     let exec_cfg = n.cfg.to_exec_for(&n.default_exec_platform()?);
     const PLUGIN_INFO: &str = "@@rules_java+//java/private:java_info.bzl%JavaPluginInfo";
+    const BUILTIN_PLUGIN_INFO: &str = "//java/private:java_info.bzl%JavaPluginInfo";
     let mut infos: Vec<zel_starlark::Value> = Vec::new();
     for raw in &raw_plugins {
         let norm_raw = if raw.starts_with("//") || raw.starts_with('@') {
@@ -770,7 +771,12 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
         let ct = n.resolver.configured_target(&l, &exec_cfg)?;
         n.resolver.check_dependency(n.rule, ":java_plugins", &ct)?;
         let actual = ct.get_actual();
-        match actual.providers.get(PLUGIN_INFO) {
+        // `getPrerequisites(":java_plugins", PROVIDER)`, falling back to `RULES_JAVA_PROVIDER`.
+        match actual
+            .providers
+            .get(BUILTIN_PLUGIN_INFO)
+            .or_else(|| actual.providers.get(PLUGIN_INFO))
+        {
             Some(i) => infos.push(i.clone()),
             None => {
                 return Err(format!(
@@ -793,7 +799,8 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
             }
         }
         Value::Depset(Arc::new(
-            Depset::new(DepsetOrder::Default, vec![], children).unwrap(),
+            // `JavaPluginData.merge` uses `NestedSetBuilder.naiveLinkOrder()` (`preorder`).
+            Depset::new(DepsetOrder::Preorder, vec![], children).unwrap(),
         ))
     };
     let data_key = "@@rules_java+//java/private:java_info.bzl%JavaPluginDataInfo";
