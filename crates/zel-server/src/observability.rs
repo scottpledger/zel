@@ -2978,7 +2978,10 @@ impl BuildObserver {
                 let gs = executor.evaluator.graph_stats();
                 bgm.set_int("post_invocation_skyframe_node_count", gs.node_count as i64);
                 for (field, map) in [
+                    ("dirtied_values", &gs.dirtied),
                     ("changed_values", &gs.changed),
+                    ("built_values", &gs.built),
+                    ("cleaned_values", &gs.cleaned),
                     ("evaluated_values", &gs.evaluated),
                 ] {
                     for (name, count) in map {

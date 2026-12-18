@@ -224,11 +224,19 @@ pub struct GraphStats {
     pub node_count: usize,
     pub evaluated: std::collections::BTreeMap<&'static str, i64>,
     pub changed: std::collections::BTreeMap<&'static str, i64>,
+    /// Nodes re-evaluated whose value changed (`EvaluationStats.built()`).
+    pub built: std::collections::BTreeMap<&'static str, i64>,
+    /// Nodes re-evaluated or verified whose value stayed equal (`EvaluationStats.cleaned()`).
+    pub cleaned: std::collections::BTreeMap<&'static str, i64>,
+    /// Nodes dirtied since the previous `graph_stats` call (`EvaluationStats.dirtied()`).
+    pub dirtied: std::collections::BTreeMap<&'static str, i64>,
 }
 
 #[derive(Default)]
 struct Graph {
     nodes: HashMap<SkyKey, Node>,
+    /// Per-function count of nodes dirtied since the last `graph_stats`.
+    dirtied: std::collections::BTreeMap<&'static str, i64>,
 }
 
 impl Graph {
@@ -256,6 +264,7 @@ impl Graph {
                 node.dirty = target;
             }
             n += 1;
+            *self.dirtied.entry(k.function_name().0).or_insert(0) += 1;
             for r in node.rdeps.iter() {
                 stack.push((r.clone(), false));
             }
@@ -631,15 +640,21 @@ impl InMemoryMemoizingEvaluator {
     /// evaluation (`EvaluationStats.evaluated()` / `changed()`), plus the graph size.
     pub fn graph_stats(&self) -> GraphStats {
         let version = self.version();
-        let core = self.core.lock().unwrap();
+        let mut core = self.core.lock().unwrap();
         let mut stats = GraphStats {
             node_count: core.graph.nodes.len(),
+            dirtied: std::mem::take(&mut core.graph.dirtied),
             ..Default::default()
         };
         for (key, node) in &core.graph.nodes {
             let name = key.function_name().0;
             if node.last_evaluated == version {
                 *stats.evaluated.entry(name).or_insert(0) += 1;
+                if node.last_changed == version {
+                    *stats.built.entry(name).or_insert(0) += 1;
+                } else {
+                    *stats.cleaned.entry(name).or_insert(0) += 1;
+                }
             }
             if node.last_changed == version {
                 *stats.changed.entry(name).or_insert(0) += 1;
