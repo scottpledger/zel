@@ -3017,7 +3017,8 @@ impl BlazeRuntime {
             );
             // An overlapped build planted the forest up front and staged sources incrementally;
             // planting again would unlink entries that running actions read.
-            if let Err(e) = if stream_session.is_some() {
+            // (An abandoned run has no executor left, so the regular pass is safe and needed.)
+            if let Err(e) = if stream_session.as_ref().is_some_and(|s| !s.abandoned) {
                 Ok(())
             } else {
                 plant_symlink_forest(
