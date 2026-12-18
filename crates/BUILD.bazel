@@ -226,6 +226,7 @@ rust_library(
     crate_name = "zel_builtins",
     edition = "2021",
     deps = [
+        ":zel_options",
         ":zel_starlark",
         ":zel_util",
     ],
