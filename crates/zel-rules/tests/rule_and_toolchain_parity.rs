@@ -1936,9 +1936,13 @@ tr = transition(
     outputs = ["//command_line_option:aliased_opt", "//:ff", "//:ls"],
 )
 
-Info = provider(fields = ["flag_val", "ff_val", "ls_files", "ffi"])
+Info = provider(fields = ["flag_val", "ff_val", "ls_files", "ffi", "sym"])
 def _leaf_impl(ctx):
+    f = ctx.actions.declare_file("sym.txt")
+    ctx.actions.write(f, "x")
+    e = ctx.runfiles(symlinks = {"p/q": f}).symlinks.to_list()[0]
     return [Info(
+        sym = str([type(e), e.path, e.target_file.basename]),
         flag_val = ctx.attr._f[BSI].value,
         ff_val = ctx.attr.ff[config_common.FeatureFlagInfo].value,
         ffi = str([
@@ -2036,6 +2040,10 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         Some("transitioned default_foo")
     );
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
+    assert_eq!(
+        fields["sym"].as_str(),
+        Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\"]")
+    );
     assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");
 

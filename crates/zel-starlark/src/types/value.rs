@@ -207,6 +207,7 @@ impl Value {
                 Some("platform_common") => "platform_common",
                 Some("apple_platform") => "apple_platform",
                 Some("rule_attributes") => "rule_attributes",
+                Some("SymlinkEntry") => "SymlinkEntry",
                 _ => "builtin_object",
             },
             Self::Struct(_) => "struct",
