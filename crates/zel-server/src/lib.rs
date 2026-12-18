@@ -2960,13 +2960,21 @@ impl BlazeRuntime {
                 }
             }
         }
+        let analysis_execroot = if stream_session.is_some() {
+            stream_execroot.clone()
+        } else {
+            self.dirs.execroot()
+        };
         obs.analysis_done(
             &patterns,
             &analysis.configured,
             &root_labels,
             config.cpu.as_str(),
             &parsed.compilation_mode,
-            self.dirs.execroot().path_string(),
+            // The execroot the (overlapped) execution runs in: `--enable_bzlmod` is process-global,
+            // so a fresh `self.dirs.execroot()` can name a different directory than the one the
+            // streaming session was started with.
+            analysis_execroot.path_string(),
             &bep_targets,
         );
         // Action events of the overlapped execution were held until analysis was reported.
