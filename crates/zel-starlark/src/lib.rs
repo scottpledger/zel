@@ -74,8 +74,6 @@ use std::sync::{Arc, Mutex};
 use zel_cmdline::Label;
 use zel_vfs::{evaluate_glob, FileSystem, PathFragment};
 
-/// Whether `--experimental_starlark_type_checking` is on (the flag is a string internally:
-/// anything other than `off`/`false`/`0`/empty enables the static checker).
 /// Members of the platform providers that Bazel enables only with
 /// `--experimental_platforms_api` (`enableOnlyWithFlag` on `PlatformInfoApi`,
 /// `ConstraintValueInfoApi` and `ConstraintSettingInfoApi`).
@@ -87,9 +85,9 @@ pub(crate) fn platforms_api_guarded(
     if semantics.experimental_platforms_api {
         return false;
     }
-    let resolved = resolve_provider_instance_key(provider_name);
-    let name = resolved.rsplit('%').next().unwrap_or(&resolved);
-    match name {
+    // Builtin providers have bare names; user-defined ones resolve to `//pkg:file.bzl%Name`.
+    let name = resolve_provider_instance_key(provider_name);
+    match name.as_str() {
         "PlatformInfo" => matches!(attr, "label" | "constraints"),
         "ConstraintValueInfo" => matches!(attr, "constraint" | "label"),
         "ConstraintSettingInfo" => matches!(attr, "label" | "default_constraint_value"),
@@ -97,6 +95,8 @@ pub(crate) fn platforms_api_guarded(
     }
 }
 
+/// Whether `--experimental_starlark_type_checking` is on (the flag is a string internally:
+/// anything other than `off`/`false`/`0`/empty enables the static checker).
 pub fn type_checking_enabled(semantics: &StarlarkSemantics) -> bool {
     !matches!(
         semantics.experimental_starlark_type_checking.as_str(),
