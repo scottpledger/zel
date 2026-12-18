@@ -1458,8 +1458,13 @@ impl WorkerProcess {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst)
-            && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+        let alive = !self.dead.load(Ordering::SeqCst)
+            && matches!(self.child.lock().unwrap().try_wait(), Ok(None));
+        if !alive {
+            // A worker that exited on its own is dropped without `destroy`.
+            self.count_destroyed();
+        }
+        alive
     }
 
     /// Ensures a sandboxed multiplex worker initializes `work_dir` once with only `worker_files`
@@ -1660,13 +1665,18 @@ impl WorkerProcess {
         }
     }
 
-    pub fn destroy(&self) {
+    /// Counts this worker as destroyed once, however it went away.
+    fn count_destroyed(&self) {
         if !self.destroy_counted.swap(true, Ordering::SeqCst) {
             let mut c = pool_counters();
             let e = c.entry(worker_key_hash(&self.key)).or_default();
             e.mnemonic = self.key.mnemonic.clone();
             e.destroyed += 1;
         }
+    }
+
+    pub fn destroy(&self) {
+        self.count_destroyed();
         self.dead.store(true, Ordering::SeqCst);
         *self.multiplex_tx.lock().unwrap() = None;
         *self.io.lock().unwrap() = None;

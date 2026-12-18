@@ -2498,7 +2498,14 @@ impl BuildObserver {
 
         // WorkerMetrics / WorkerPoolMetrics
         {
-            let rows = crate::exec_phase::live_worker_rows(&self.output_base);
+            let snapshot = crate::exec_phase::take_worker_snapshot(&self.output_base);
+            let (rows, all_counters) = match snapshot {
+                Some(s) => (s.rows, s.counters),
+                None => (
+                    crate::exec_phase::live_worker_rows(&self.output_base),
+                    zel_sandbox::worker::worker_pool_counters(),
+                ),
+            };
             let now_ms = zel_events::now_millis();
             for r in &rows {
                 let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
@@ -2508,7 +2515,7 @@ impl BuildObserver {
                 wm.set_bool("is_multiplex", r.multiplex);
                 wm.set_bool("is_sandbox", r.sandboxed);
                 wm.set_bool("is_measurable", true);
-                wm.set_int("worker_key_hash", r.key_hash as i64);
+                wm.set_int("worker_key_hash", r.key_hash as i32 as i64);
                 wm.set_enum("worker_status", "ALIVE");
                 wm.set_int("actions_executed", r.actions_executed as i64);
                 let mut ws = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics.WorkerStats");
@@ -2520,9 +2527,7 @@ impl BuildObserver {
                 m.set_msg("worker_metrics", wm);
             }
             let mut pools = Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics");
-            let mut counters: Vec<_> = zel_sandbox::worker::worker_pool_counters()
-                .into_iter()
-                .collect();
+            let mut counters: Vec<_> = all_counters.into_iter().collect();
             counters.sort_by_key(|(hash, _)| *hash);
             for (hash, now) in counters {
                 let before = self.worker_counters_at_start.get(&hash);

@@ -55,6 +55,15 @@ fn delta(now: NetworkCounters, before: NetworkCounters) -> NetworkCounters {
     }
 }
 
+fn record_peaks(s: &Shared, d: NetworkCounters, secs: f64) {
+    let per_sec = |v: u64| (v as f64 / secs) as u64;
+    let mut p = s.peaks.lock().unwrap();
+    p.peak_bytes_recv_per_sec = p.peak_bytes_recv_per_sec.max(per_sec(d.bytes_recv));
+    p.peak_bytes_sent_per_sec = p.peak_bytes_sent_per_sec.max(per_sec(d.bytes_sent));
+    p.peak_packets_recv_per_sec = p.peak_packets_recv_per_sec.max(per_sec(d.packets_recv));
+    p.peak_packets_sent_per_sec = p.peak_packets_sent_per_sec.max(per_sec(d.packets_sent));
+}
+
 impl NetworkUsage {
     /// `None` where the platform exposes no counters.
     pub(crate) fn start() -> Option<Self> {
@@ -73,6 +82,12 @@ impl NetworkUsage {
                             s.cv.wait_timeout_while(stopped, Duration::from_secs(1), |st| !*st)
                                 .unwrap();
                         if *stopped {
+                            // Final partial interval: a burst right before the end still counts.
+                            // Divided by at least a second so a short burst is not inflated.
+                            if let Some(now) = crate::sys::system_network_counters() {
+                                let secs = prev_at.elapsed().as_secs_f64().max(1.0);
+                                record_peaks(&s, delta(now, prev), secs);
+                            }
                             return;
                         }
                     }
@@ -80,17 +95,7 @@ impl NetworkUsage {
                         continue;
                     };
                     let secs = prev_at.elapsed().as_secs_f64().max(0.001);
-                    let d = delta(now, prev);
-                    let per_sec = |v: u64| (v as f64 / secs) as u64;
-                    let mut p = s.peaks.lock().unwrap();
-                    p.peak_bytes_recv_per_sec =
-                        p.peak_bytes_recv_per_sec.max(per_sec(d.bytes_recv));
-                    p.peak_bytes_sent_per_sec =
-                        p.peak_bytes_sent_per_sec.max(per_sec(d.bytes_sent));
-                    p.peak_packets_recv_per_sec =
-                        p.peak_packets_recv_per_sec.max(per_sec(d.packets_recv));
-                    p.peak_packets_sent_per_sec =
-                        p.peak_packets_sent_per_sec.max(per_sec(d.packets_sent));
+                    record_peaks(&s, delta(now, prev), secs);
                     prev = now;
                     prev_at = Instant::now();
                 }

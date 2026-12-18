@@ -551,6 +551,32 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
     Ok(())
 }
 
+/// Worker state captured right before end-of-build cleanup, so `--worker_quit_after_build` does
+/// not hide the workers the build used from the metrics.
+pub(crate) struct WorkerSnapshot {
+    pub rows: Vec<zel_sandbox::worker::WorkerMetricsRow>,
+    pub counters: HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
+}
+
+static WORKER_SNAPSHOTS: std::sync::LazyLock<Mutex<HashMap<String, WorkerSnapshot>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn snapshot_workers(output_base: &str) {
+    let snap = WorkerSnapshot {
+        rows: live_worker_rows(output_base),
+        counters: zel_sandbox::worker::worker_pool_counters(),
+    };
+    WORKER_SNAPSHOTS
+        .lock()
+        .unwrap()
+        .insert(output_base.to_string(), snap);
+}
+
+/// Takes the snapshot of the command that just finished, if cleanup ran.
+pub(crate) fn take_worker_snapshot(output_base: &str) -> Option<WorkerSnapshot> {
+    WORKER_SNAPSHOTS.lock().unwrap().remove(output_base)
+}
+
 /// Live persistent workers of `output_base` (`WorkerProcessMetricsCollector.collectMetrics`).
 pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::WorkerMetricsRow> {
     WORKER_POOLS
@@ -1449,6 +1475,14 @@ pub(crate) fn finish_execution(
         }
     }
     if let Some(rt) = &runtime {
+        if quit_workers {
+            if let Some(ob) = std::path::Path::new(execroot.path_string())
+                .parent()
+                .and_then(|p| p.parent())
+            {
+                snapshot_workers(&ob.to_string_lossy());
+            }
+        }
         rt.after_command(quit_workers);
         if quit_workers {
             if let Some(ob) = std::path::Path::new(execroot.path_string())
