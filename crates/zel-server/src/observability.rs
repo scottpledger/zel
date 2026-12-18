@@ -2951,25 +2951,43 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
 pub(crate) fn options_description(parsed: &zel_options::parser::ParsedCommandOptions) -> String {
     use zel_options::tags::OptionMetadataTag as Tag;
     use zel_options::types::{OptionType, OptionValue};
-    let mut entries: Vec<_> = parsed.parsed_options.values().collect();
-    entries.sort_by(|a, b| a.priority.cmp(&b.priority));
-    let mut out: Vec<String> = Vec::new();
-    for e in entries {
+    let mut entries: Vec<(&zel_options::priority::OptionPriority, String)> = Vec::new();
+    for e in parsed.parsed_options.values() {
         let def = e.definition;
         if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
             continue;
         }
         if def.option_type == OptionType::Boolean {
             let on = !matches!(e.value, OptionValue::Boolean(false));
-            out.push(format!("--{}{}", if on { "" } else { "no" }, def.name));
+            entries.push((
+                &e.priority,
+                format!("--{}{}", if on { "" } else { "no" }, def.name),
+            ));
         } else if def.option_type == OptionType::Void {
-            out.push(format!("--{}", def.name));
+            entries.push((&e.priority, format!("--{}", def.name)));
         } else {
-            for v in &e.raw_values {
-                out.push(format!("--{}={}", def.name, crate::shell_escape_word(v)));
+            // Options with boolean syntax (TriState, boolean-style enums) keep Bazel's `1` / `0`
+            // unconverted values for the bare and negated forms.
+            let bare = e
+                .command_line_form
+                .as_deref()
+                .is_some_and(|f| !f.contains('='));
+            for (i, v) in e.raw_values.iter().enumerate() {
+                let v = match (def.uses_boolean_syntax() && bare, v.as_str()) {
+                    (true, "true") => "1",
+                    (true, "false") => "0",
+                    _ => v.as_str(),
+                };
+                let prio = e.value_priorities.get(i).unwrap_or(&e.priority);
+                entries.push((
+                    prio,
+                    format!("--{}={}", def.name, crate::shell_escape_word(v)),
+                ));
             }
         }
     }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let out: Vec<String> = entries.into_iter().map(|(_, s)| s).collect();
     out.join(" ")
 }
 
@@ -3218,6 +3236,8 @@ mod tests {
                 &format!("--build_event_json_file={bep}"),
                 "--keep_going",
                 "--nocheck_visibility",
+                "--copt=-Wa",
+                "--copt=-Wb",
                 "--experimental_spawn_scheduler",
                 "--platform_suffix=a b",
                 "//p:fg",
@@ -3229,6 +3249,7 @@ mod tests {
             "--spawn_strategy\\u003ddynamic",
             "--keep_going",
             "--nocheck_visibility",
+            "--copt\\u003d-Wa --copt\\u003d-Wb",
             "--platform_suffix\\u003d\\u0027a b\\u0027",
         ] {
             assert!(
