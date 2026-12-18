@@ -2584,9 +2584,14 @@ impl PackageLoader {
             } else {
                 // `ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`.
                 let repo = label.package_identifier().repository().name().to_string();
-                let in_rules_android = repo == "rules_android"
-                    || repo.starts_with("rules_android+")
-                    || repo.starts_with("rules_android~");
+                // Java: `repo.matches(".*\\brules_android\\b.*")`, empty package prefix.
+                let in_rules_android = {
+                    let word = |c: char| c.is_alphanumeric() || c == '_';
+                    repo.match_indices("rules_android").any(|(i, m)| {
+                        !repo[..i].chars().next_back().is_some_and(word)
+                            && !repo[i + m.len()..].chars().next().is_some_and(word)
+                    })
+                };
                 if self.cfg.incompatible_stop_exporting_language_modules && !in_rules_android {
                     ctx.globals.remove("android_common");
                     ctx.guarded_globals.insert(

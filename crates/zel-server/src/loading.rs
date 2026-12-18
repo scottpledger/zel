@@ -366,6 +366,10 @@ impl BlazeRuntime {
                 cfg.incompatible_enable_deprecated_label_apis
             ),
             format!("dormant_deps={}", cfg.experimental_dormant_deps),
+            format!(
+                "stop_exporting_language_modules={}",
+                cfg.incompatible_stop_exporting_language_modules
+            ),
             format!("no_attr_license={}", cfg.incompatible_no_attr_license),
             format!(
                 "config_setting_visibility={}/{}",
