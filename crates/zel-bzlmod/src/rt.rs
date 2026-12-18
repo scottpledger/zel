@@ -1187,6 +1187,18 @@ impl Rt {
         );
         ctx.static_names = true;
         ctx.static_universe = BZL_BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+        // `--incompatible_stop_exporting_language_modules`: `android_common` is only available to
+        // `.bzl` files of `@rules_android` (same guard as the package loader).
+        if self.opts.incompatible_stop_exporting_language_modules
+            && !zel_packages::loader::is_rules_android_repo(repo)
+        {
+            ctx.static_universe.retain(|n| n != "android_common");
+            ctx.globals.remove("android_common");
+            ctx.guarded_globals.insert(
+                "android_common".to_string(),
+                zel_packages::loader::ANDROID_COMMON_GUARD_ERROR.to_string(),
+            );
+        }
         let eval_res = {
             let _phase = EvalPhaseGuard::enter(EvalPhase::BzlInit(Arc::clone(&ctx.module_env)));
             ctx.eval_file_checked(&src, None)

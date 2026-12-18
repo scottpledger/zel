@@ -400,6 +400,20 @@ fn fmt_loc(l: &Location) -> String {
     format!("{}:{}:{}", l.file, l.line, l.column)
 }
 
+/// Guard message for `android_common` under `--incompatible_stop_exporting_language_modules`
+/// (`ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`).
+pub const ANDROID_COMMON_GUARD_ERROR: &str = "android_common may only be used from one of the following repositories or prefixes: @@rules_android//. It may be temporarily re-enabled for general use by setting --incompatible_stop_exporting_language_modules=false";
+
+/// `ContextGuardedValue.onlyInAllowedRepos` for the `rules_android` entry: Java
+/// `repo.matches(".*\\brules_android\\b.*")` with an empty package prefix.
+pub fn is_rules_android_repo(repo: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    repo.match_indices("rules_android").any(|(i, m)| {
+        !repo[..i].chars().next_back().is_some_and(word)
+            && !repo[i + m.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Analysis-time API names that exist as predeclared symbols in `.bzl` files. They are bound to
 /// inert values so that `.bzl` files defining rule implementations resolve; they are not
 /// functional at load time.
@@ -2584,19 +2598,12 @@ impl PackageLoader {
             } else {
                 // `ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`.
                 let repo = label.package_identifier().repository().name().to_string();
-                // Java: `repo.matches(".*\\brules_android\\b.*")`, empty package prefix.
-                let in_rules_android = {
-                    let word = |c: char| c.is_alphanumeric() || c == '_';
-                    repo.match_indices("rules_android").any(|(i, m)| {
-                        !repo[..i].chars().next_back().is_some_and(word)
-                            && !repo[i + m.len()..].chars().next().is_some_and(word)
-                    })
-                };
+                let in_rules_android = is_rules_android_repo(&repo);
                 if self.cfg.incompatible_stop_exporting_language_modules && !in_rules_android {
                     ctx.globals.remove("android_common");
                     ctx.guarded_globals.insert(
                         "android_common".to_string(),
-                        "android_common may only be used from one of the following repositories or prefixes: @@rules_android//. It may be temporarily re-enabled for general use by setting --incompatible_stop_exporting_language_modules=false".to_string(),
+                        ANDROID_COMMON_GUARD_ERROR.to_string(),
                     );
                 }
                 for &(sym, bzl_label) in crate::autoload::REMOVED_BZL_SYMBOLS {
