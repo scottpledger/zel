@@ -17,6 +17,33 @@ fn dispatch(
             Some(crate::build_options::ConfigValue::List(list)) if !list.is_empty()
         )));
     }
+    // `BuiltinsInternalModule.get_flag(name)`: the value of a command-line option in the
+    // active configuration.
+    if name == "builtins.get_flag" {
+        let flag = match kw.get("flag").or_else(|| pos.first()) {
+            Some(Value::String(s)) => s.to_string(),
+            _ => return err("get_flag() expected a string argument: flag"),
+        };
+        let flag = flag.trim_start_matches("--");
+        return match st.cfg.build_options().get(flag) {
+            None | Some(crate::build_options::ConfigValue::Null) => {
+                err(format!("get_flag(): unknown flag '{flag}'"))
+            }
+            Some(crate::build_options::ConfigValue::Scalar(s)) => Ok(match s.as_str() {
+                "true" => Value::Bool(true),
+                "false" => Value::Bool(false),
+                _ => match s.parse::<i64>() {
+                    Ok(i) => Value::Int(i.into()),
+                    Err(_) => Value::String(s.clone()),
+                },
+            }),
+            Some(crate::build_options::ConfigValue::List(vs)) => Ok(Value::List(Arc::new(
+                Mutex::new(StarlarkList::new(
+                    vs.iter().map(|v| Value::String(v.clone())).collect(),
+                )),
+            ))),
+        };
+    }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
         return if enabled {
