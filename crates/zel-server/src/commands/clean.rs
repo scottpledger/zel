@@ -176,7 +176,8 @@ pub fn leftover_marker_name(token: &str) -> String {
 /// re-executes itself detached (own process group on Unix) with `--internal_async_clean`, so no
 /// host `sh`/`find`/`chmod`/`rm` is needed.
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
-    let target = parent.join(name);
+    // The helper runs from `parent`, so hand it a path that does not depend on its cwd.
+    let target = std::path::absolute(parent.join(name)).unwrap_or_else(|_| parent.join(name));
     if spawn_helper(
         "--internal_async_clean",
         &[target.as_os_str()],
