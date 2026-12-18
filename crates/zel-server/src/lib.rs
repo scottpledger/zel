@@ -21,6 +21,7 @@ pub mod daemon;
 mod exec_phase;
 mod extra_actions;
 mod failure;
+mod install_base_gc;
 mod introspection;
 pub mod live;
 mod loading;

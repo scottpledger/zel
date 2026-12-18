@@ -1044,6 +1044,8 @@ impl BuildObserver {
     }
 
     pub(crate) fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        // Each command reports only its own evaluation counts.
+        executor.evaluator.reset_run_stats();
         if self.profile_path.is_some() {
             executor.set_profiler(Some(self.profiler.clone()));
             if let Some(sampler) = &self.sampler {
@@ -1516,6 +1518,7 @@ impl BuildObserver {
         max_named_set_entries: Option<usize>,
         directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
         seen_dir: &mut HashSet<String>,
+        important: &mut (Vec<zel_proto::dynamic::Msg>, HashSet<String>),
     ) -> Vec<bep::BepOutputGroup> {
         let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
         for (name, files) in all {
@@ -1564,6 +1567,19 @@ impl BuildObserver {
                     }
                 })
                 .collect();
+            // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
+            // minus sources; directories are reported through `directory_output` instead.
+            if !name.starts_with('_') {
+                // The same artifact in several groups is reported once.
+                for (a, m) in dedup_files.iter().zip(&msgs) {
+                    if !a.is_source
+                        && !a.is_tree_artifact
+                        && important.1.insert(a.exec_path.path_string().to_string())
+                    {
+                        important.0.push(m.clone());
+                    }
+                }
+            }
             let group_mode = self.bep_opts.output_group_mode(&name);
             let mut file_sets = Vec::new();
             let mut inline_files = Vec::new();
@@ -1623,6 +1639,8 @@ impl BuildObserver {
             let success = !failed.contains(&l);
             let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
             let mut directory_outputs: Vec<zel_proto::dynamic::Msg> = Vec::new();
+            let mut important: (Vec<zel_proto::dynamic::Msg>, HashSet<String>) =
+                (Vec::new(), HashSet::new());
             let mut seen_dir = HashSet::new();
             if success {
                 let mut all: Vec<(String, Vec<_>)> = vec![(
@@ -1650,6 +1668,7 @@ impl BuildObserver {
                     max_named_set_entries,
                     &mut directory_outputs,
                     &mut seen_dir,
+                    &mut important,
                 );
             }
             let tags: Vec<String> = Vec::new();
@@ -1663,6 +1682,9 @@ impl BuildObserver {
                 &tags,
                 None,
             );
+            if self.bep_opts.legacy_important_outputs {
+                node = BepBuilder::with_important_outputs(node, important.0);
+            }
             // Named sets are chained in through progress events rather than announced here.
             node.children = Vec::new();
             if !success {
@@ -1709,6 +1731,7 @@ impl BuildObserver {
                         max_named_set_entries,
                         &mut Vec::new(),
                         &mut HashSet::new(),
+                        &mut (Vec::new(), HashSet::new()),
                     );
                 }
                 self.reporter
@@ -2957,7 +2980,10 @@ impl BuildObserver {
                 let gs = executor.evaluator.graph_stats();
                 bgm.set_int("post_invocation_skyframe_node_count", gs.node_count as i64);
                 for (field, map) in [
+                    ("dirtied_values", &gs.dirtied),
                     ("changed_values", &gs.changed),
+                    ("built_values", &gs.built),
+                    ("cleaned_values", &gs.cleaned),
                     ("evaluated_values", &gs.evaluated),
                 ] {
                     for (name, count) in map {

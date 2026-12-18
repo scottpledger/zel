@@ -195,7 +195,7 @@ pub const COMMANDS: &[CommandSpec] = &[
         false,
         true,
         "Runs the specified target.",
-        "label",
+        "label-bin",
     ),
     spec(
         "shutdown",

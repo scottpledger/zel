@@ -61,7 +61,7 @@ pub fn expand_command_args(
     // 3. Expand explicit --config references recursively first (ConfigExpander.expandConfigOptions)
     let mut expanded = Vec::new();
     let mut longest_chain = Vec::new();
-    let mut config_counts = std::collections::BTreeMap::new();
+    let mut config_counts: Vec<(String, usize)> = Vec::new();
     let mut found_notes: Vec<String> = Vec::new();
     expand_configs_recursive(
         rc_config,
@@ -74,6 +74,7 @@ pub fn expand_command_args(
         &mut found_notes,
         &mut expanded,
         false,
+        base_args.len() - cli_args.len(),
     )?;
 
     // 4. Evaluate --enable_platform_specific_config from the expanded args (last value wins)
@@ -102,6 +103,8 @@ pub fn expand_command_args(
         if has_platform_config {
             let mut plat_expanded = Vec::new();
             let mut plat_ancestors = Vec::new();
+            // The synthetic platform config is not reported as a duplicate expansion.
+            let mut plat_counts: Vec<(String, usize)> = Vec::new();
             let plat_opts = collect_config_definition(
                 rc_config,
                 command,
@@ -116,10 +119,11 @@ pub fn expand_command_args(
                 &plat_opts,
                 &mut plat_ancestors,
                 &mut longest_chain,
-                &mut config_counts,
+                &mut plat_counts,
                 &mut found_notes,
                 &mut plat_expanded,
                 false,
+                usize::MAX,
             )?;
             let pos = insert_after_idx + 1;
             expanded.splice(pos..pos, plat_expanded);
@@ -162,7 +166,7 @@ pub fn expand_cli_configs_only(
     let commands_to_parse = get_command_ancestry(command);
     let mut expanded = Vec::new();
     let mut longest_chain = Vec::new();
-    let mut config_counts = std::collections::BTreeMap::new();
+    let mut config_counts: Vec<(String, usize)> = Vec::new();
     let mut found_notes = Vec::new();
     expand_configs_recursive(
         rc_config,
@@ -175,6 +179,7 @@ pub fn expand_cli_configs_only(
         &mut found_notes,
         &mut expanded,
         false,
+        0,
     )?;
     Ok(expanded)
 }
@@ -203,7 +208,7 @@ pub fn expand_command_args_best_effort(
 
     let mut expanded = Vec::new();
     let mut longest_chain = Vec::new();
-    let mut config_counts = std::collections::BTreeMap::new();
+    let mut config_counts: Vec<(String, usize)> = Vec::new();
     let mut found_notes = Vec::new();
     let _ = expand_configs_recursive(
         rc_config,
@@ -216,6 +221,7 @@ pub fn expand_command_args_best_effort(
         &mut found_notes,
         &mut expanded,
         true,
+        base_args.len() - cli_args.len(),
     );
 
     let mut platform_enabled: Option<(bool, usize)> = None;
@@ -245,6 +251,8 @@ pub fn expand_command_args_best_effort(
         ) {
             let mut plat_expanded = Vec::new();
             let mut plat_ancestors = Vec::new();
+            // The synthetic platform config is not reported as a duplicate expansion.
+            let mut plat_counts: Vec<(String, usize)> = Vec::new();
             let _ = expand_configs_recursive(
                 rc_config,
                 command,
@@ -252,10 +260,11 @@ pub fn expand_command_args_best_effort(
                 &plat_opts,
                 &mut plat_ancestors,
                 &mut longest_chain,
-                &mut config_counts,
+                &mut plat_counts,
                 &mut found_notes,
                 &mut plat_expanded,
                 true,
+                usize::MAX,
             );
             let pos = insert_after_idx + 1;
             expanded.splice(pos..pos, plat_expanded);
@@ -275,7 +284,7 @@ pub fn expand_cli_configs_only_best_effort(
     let commands_to_parse = get_command_ancestry(command);
     let mut expanded = Vec::new();
     let mut longest_chain = Vec::new();
-    let mut config_counts = std::collections::BTreeMap::new();
+    let mut config_counts: Vec<(String, usize)> = Vec::new();
     let mut found_notes = Vec::new();
     let _ = expand_configs_recursive(
         rc_config,
@@ -288,6 +297,7 @@ pub fn expand_cli_configs_only_best_effort(
         &mut found_notes,
         &mut expanded,
         true,
+        0,
     );
     expanded
 }
@@ -353,15 +363,19 @@ fn expand_configs_recursive(
     args: &[String],
     config_ancestor_set: &mut Vec<String>,
     longest_chain: &mut Vec<String>,
-    config_counts: &mut std::collections::BTreeMap<String, usize>,
+    config_counts: &mut Vec<(String, usize)>,
     found_notes: &mut Vec<String>,
     out: &mut Vec<String>,
     lenient: bool,
+    cli_start: usize,
 ) -> Result<(), OptionsParsingError> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
+        // The residue separator ends expansion only for the command line itself (`i >= cli_start`); inside an rc
+        // config chunk (`ConfigExpander.getExpansion`) `--` is an ordinary token and later
+        // `--config` references are still expanded.
+        if arg == "--" && i >= cli_start {
             // Residue separator; don't expand any options after --
             out.extend_from_slice(&args[i..]);
             break;
@@ -407,7 +421,10 @@ fn expand_configs_recursive(
                 Err(e) => return Err(e),
             };
 
-            *config_counts.entry(cfg.clone()).or_default() += 1;
+            match config_counts.iter_mut().find(|(c, _)| *c == cfg) {
+                Some((_, n)) => *n += 1,
+                None => config_counts.push((cfg.clone(), 1)),
+            }
 
             config_ancestor_set.push(cfg);
             if config_ancestor_set.len() > longest_chain.len() {
@@ -425,6 +442,7 @@ fn expand_configs_recursive(
                 found_notes,
                 out,
                 lenient,
+                usize::MAX,
             )?;
 
             config_ancestor_set.pop();
@@ -478,6 +496,58 @@ mod tests {
         assert_eq!(
             expanded,
             vec!["-c", "opt", "--jobs=16", "-c", "opt", "--verbose_failures"]
+        );
+    }
+
+    #[test]
+    fn repeated_config_warning_keeps_expansion_order() {
+        let mut config = BazelrcConfig::default();
+        for name in ["zeta", "alpha"] {
+            config.sections.insert(
+                format!("build:{name}"),
+                vec![("--verbose_failures".to_string(), "rc".to_string())],
+            );
+        }
+        let args: Vec<String> = [
+            "--config=zeta",
+            "--config=alpha",
+            "--config=zeta",
+            "--config=alpha",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let (_, warnings) = expand_command_args(&config, "build", &args).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("expanded more than once: [zeta, alpha]")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn double_dash_in_rc_config_chunk_does_not_stop_expansion() {
+        let mut config = BazelrcConfig::default();
+        config.sections.insert(
+            "build:a".to_string(),
+            vec![
+                ("--".to_string(), "rc".to_string()),
+                ("--config=b".to_string(), "rc".to_string()),
+            ],
+        );
+        config.sections.insert(
+            "build:b".to_string(),
+            vec![("--verbose_failures".to_string(), "rc".to_string())],
+        );
+        let args: Vec<String> = ["--config=a", "--", "--config=b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (expanded, _) = expand_command_args(&config, "build", &args).unwrap();
+        assert_eq!(
+            expanded,
+            vec!["--", "--verbose_failures", "--", "--config=b"]
         );
     }
 

@@ -1,0 +1,11 @@
+load("@rules_python//python:py_binary.bzl", "py_binary")
+load("@rules_python//python:py_library.bzl", "py_library")
+load("@rules_python//python:py_test.bzl", "py_test")
+
+py_library(name = "lib", srcs = ["lib.py"])
+
+py_binary(name = "bin", srcs = ["bin.py"], deps = [":lib", "//examples/py_native/fibonacci"])
+
+py_test(name = "test", srcs = ["test.py"], deps = [":lib", "//examples/py_native/fibonacci"])
+
+py_test(name = "fail", srcs = ["fail.py"], deps = [":lib"])

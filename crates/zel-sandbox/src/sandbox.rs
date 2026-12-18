@@ -2589,6 +2589,11 @@ impl SandboxRunner {
                     for w in &writable {
                         tmp_roots.push(PathBuf::from(w));
                     }
+                    // The execroot contains symlinks into the workspace and into local
+                    // external repositories; inputs of the sandbox symlink through them via
+                    // absolute paths. When those targets live under /tmp they must stay
+                    // visible despite the hermetic /tmp (otherwise `sh_test` fails with 127).
+                    collect_execroot_symlink_targets(&self.exec_root, 0, &mut tmp_roots);
                     for p in &tmp_roots {
                         if let Ok(rel) = p.strip_prefix("/tmp") {
                             if let Some(first) = rel.components().next() {
@@ -2596,7 +2601,12 @@ impl SandboxRunner {
                                 if !first_s.is_empty() && seen_mounts.insert(first_s.to_string()) {
                                     let src = format!("/tmp/{first_s}");
                                     let dst = hermetic_tmp.join(&*first_s);
-                                    std::fs::create_dir_all(&dst)?;
+                                    if std::fs::metadata(&src).is_ok_and(|m| !m.is_dir()) {
+                                        // A plain file directly under /tmp needs a file mount point.
+                                        let _ = std::fs::File::create(&dst);
+                                    } else {
+                                        std::fs::create_dir_all(&dst)?;
+                                    }
                                     bind_mounts.push((dst.to_string_lossy().into_owned(), src));
                                 }
                             }
@@ -3805,5 +3815,33 @@ mod windows_sandbox_tests {
             "/definitely/missing/ws.exe"
         )));
         assert_eq!(SandboxKind::Windows.name(), "windows-sandbox");
+    }
+}
+
+/// Collects the targets (both as named and canonicalized) of symlinks found in the execroot, so
+/// that those living under `/tmp` can be kept visible inside the hermetic `/tmp`. The walk does
+/// not follow symlinks (so it cannot loop), has no depth bound and skips `bazel-out` (outputs hold no workspace links).
+fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for ent in rd.flatten() {
+        let Ok(ft) = ent.file_type() else { continue };
+        let path = ent.path();
+        if ft.is_symlink() {
+            if let Ok(target) = std::fs::read_link(&path) {
+                let named = if target.is_absolute() {
+                    target
+                } else {
+                    dir.join(target)
+                };
+                out.push(named);
+            }
+            if let Ok(real) = std::fs::canonicalize(&path) {
+                out.push(real);
+            }
+        } else if ft.is_dir() && !(depth == 0 && ent.file_name() == "bazel-out") {
+            collect_execroot_symlink_targets(&path, depth + 1, out);
+        }
     }
 }

@@ -1932,6 +1932,19 @@ impl BepBuilder {
         (ids::named_set(group_key), nodes)
     }
 
+    /// `TargetCompleteEvent` with `--legacy_important_outputs`: adds the legacy
+    /// `important_output` files directly to the `TargetComplete`.
+    pub fn with_important_outputs(mut node: BuildEventNode, files: Vec<Msg>) -> BuildEventNode {
+        if let Some(c) = node.payload.get_msg("completed") {
+            let mut c = c.clone();
+            for f in files {
+                c.set_msg("important_output", f);
+            }
+            node.payload.set_msg("completed", c);
+        }
+        node
+    }
+
     pub fn target_completed(
         label: &str,
         config_id: &str,
@@ -2484,6 +2497,8 @@ pub struct BepOptions {
     pub text_upload_mode: BepUploadMode,
     pub output_group_modes: Vec<(String, OutputGroupMode)>,
     pub publish_all_actions: bool,
+    /// `--legacy_important_outputs`: also report the default outputs directly on `TargetComplete`.
+    pub legacy_important_outputs: bool,
     /// `--experimental_bep_target_summary`: publish `TargetSummary` events.
     pub publish_target_summary: bool,
     /// `--build_event_max_named_set_of_file_entries`; `None` when negative (unlimited).
@@ -2662,6 +2677,7 @@ impl BepOptions {
             text_upload_mode: upload_mode("build_event_text_file_upload_mode"),
             output_group_modes,
             publish_all_actions: b("build_event_publish_all_actions", false),
+            legacy_important_outputs: b("legacy_important_outputs", false),
             publish_target_summary: b("experimental_bep_target_summary", false),
             max_named_set_entries: if max < 0 { None } else { Some(max as usize) },
             bes_backend: nonempty(get("bes_backend")),
@@ -2787,6 +2803,16 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_important_outputs_are_added_to_target_complete() {
+        let node = BepBuilder::target_completed("//a:b", "c1", true, &[], &[], None);
+        let f = BepBuilder::file("out.txt", "/x/out.txt", &[], Some(3), None);
+        let node = BepBuilder::with_important_outputs(node, vec![f]);
+        let tc = node.payload.get_msg("completed").unwrap();
+        assert_eq!(tc.get_msgs("important_output").len(), 1);
+        assert!(tc.get_bool("success"));
+    }
 
     #[test]
     fn target_summary_posts_after_completion_and_test_summary() {
