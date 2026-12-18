@@ -358,6 +358,16 @@ pub struct Reporter {
     deferred_finish: std::sync::atomic::AtomicBool,
     deferred_exit: Mutex<Option<(String, i32)>>,
     action_listeners: Mutex<Vec<Arc<dyn ActionListener>>>,
+    /// While `Some`, action events are queued instead of delivered
+    /// ([`Reporter::defer_action_events`]).
+    deferred_action_events: Mutex<Option<Vec<DeferredActionEvent>>>,
+}
+
+#[derive(Debug)]
+enum DeferredActionEvent {
+    Started(ActionInfo),
+    Phase(String, SpawnPhase, String),
+    Finished(ActionInfo, ActionResultInfo),
 }
 
 impl Default for Reporter {
@@ -380,6 +390,7 @@ impl Default for Reporter {
             deferred_finish: std::sync::atomic::AtomicBool::new(false),
             deferred_exit: Mutex::new(None),
             action_listeners: Mutex::new(Vec::new()),
+            deferred_action_events: Mutex::new(None),
         }
     }
 }
@@ -408,6 +419,9 @@ impl Reporter {
     }
 
     pub fn action_started(&self, a: &ActionInfo) {
+        if self.defer(|| DeferredActionEvent::Started(a.clone())) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_started(a);
@@ -415,6 +429,11 @@ impl Reporter {
     }
 
     pub fn action_phase(&self, action_id: &str, phase: SpawnPhase, strategy: &str) {
+        if self.defer(|| {
+            DeferredActionEvent::Phase(action_id.to_string(), phase, strategy.to_string())
+        }) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_phase(action_id, phase, strategy);
@@ -422,9 +441,65 @@ impl Reporter {
     }
 
     pub fn action_finished(&self, a: &ActionInfo, r: &ActionResultInfo) {
+        if self.defer(|| DeferredActionEvent::Finished(a.clone(), r.clone())) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_finished(a, r);
+        }
+    }
+
+    /// Queues `event` if deferral is active; true when it was queued.
+    fn defer(&self, event: impl FnOnce() -> DeferredActionEvent) -> bool {
+        match self.deferred_action_events.lock().unwrap().as_mut() {
+            Some(queue) => {
+                queue.push(event());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts queueing action events instead of delivering them. Under Skymeld actions can finish
+    /// before analysis is reported; the listeners (UI, BEP, profile) need the analysis results
+    /// first, so the events are replayed in order by [`flush_deferred_action_events`].
+    ///
+    /// [`flush_deferred_action_events`]: Reporter::flush_deferred_action_events
+    pub fn defer_action_events(&self) {
+        let mut queue = self.deferred_action_events.lock().unwrap();
+        if queue.is_none() {
+            *queue = Some(Vec::new());
+        }
+    }
+
+    /// Stops deferring and delivers the queued action events, oldest first. Events that arrive
+    /// while the queue is replayed are delivered after it, still in order.
+    pub fn flush_deferred_action_events(&self) {
+        loop {
+            let batch = {
+                let mut queue = self.deferred_action_events.lock().unwrap();
+                match queue.as_mut() {
+                    None => return,
+                    Some(q) if q.is_empty() => {
+                        *queue = None;
+                        return;
+                    }
+                    Some(q) => std::mem::take(q),
+                }
+            };
+            let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
+            for event in batch {
+                for l in &ls {
+                    match &event {
+                        DeferredActionEvent::Started(a) => l.action_started(a),
+                        DeferredActionEvent::Phase(id, phase, strategy) => {
+                            l.action_phase(id, *phase, strategy)
+                        }
+                        DeferredActionEvent::Finished(a, r) => l.action_finished(a, r),
+                    }
+                }
+            }
         }
     }
 
@@ -909,6 +984,51 @@ pub enum BepEvent {
 mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl ActionListener for Recorder {
+        fn action_started(&self, a: &ActionInfo) {
+            self.0.lock().unwrap().push(format!("started {}", a.id));
+        }
+        fn action_phase(&self, id: &str, phase: SpawnPhase, _strategy: &str) {
+            self.0.lock().unwrap().push(format!("{phase:?} {id}"));
+        }
+        fn action_finished(&self, a: &ActionInfo, _r: &ActionResultInfo) {
+            self.0.lock().unwrap().push(format!("finished {}", a.id));
+        }
+    }
+
+    fn info(id: &str) -> ActionInfo {
+        ActionInfo {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deferred_action_events_replay_in_order_after_flush() {
+        let reporter = Reporter::new();
+        let rec = Arc::new(Recorder::default());
+        reporter.add_action_listener(rec.clone());
+        reporter.action_started(&info("live"));
+        reporter.defer_action_events();
+        reporter.action_started(&info("a"));
+        reporter.action_phase("a", SpawnPhase::Running, "local");
+        reporter.action_finished(&info("a"), &ActionResultInfo::default());
+        assert_eq!(*rec.0.lock().unwrap(), ["started live"]);
+        reporter.flush_deferred_action_events();
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            ["started live", "started a", "Running a", "finished a"]
+        );
+        // After the flush events are delivered directly again; a second flush is a no-op.
+        reporter.action_started(&info("b"));
+        reporter.flush_deferred_action_events();
+        assert_eq!(rec.0.lock().unwrap().last().unwrap(), "started b");
+        assert_eq!(rec.0.lock().unwrap().len(), 5);
+    }
 
     #[test]
     fn reporter_json_file_uses_unresolvable_any_fallback() {
