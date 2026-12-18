@@ -15,8 +15,8 @@ use zel_exec::strategy::{
     WindowsSandboxMode,
 };
 use zel_exec::test_runner::{
-    default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
-    read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
+    default_timeout_for_size, install_test_setup, read_cache_status, run_test,
+    CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
     execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
@@ -916,7 +916,9 @@ pub(crate) struct BuildOutcome {
     /// Failed non-test top-level targets, the candidates of `Target X failed to build` lines.
     pub failed_printable: HashSet<String>,
     /// Standard output of the actions (`FileOutErr` dump), printed to the command's stdout.
-    pub action_stdout: Vec<u8>,
+    /// One entry per action, so that `--color=no` stripping judges each action's text/binary
+    /// output on its own.
+    pub action_stdout: Vec<Vec<u8>>,
     pub schedule: ScheduleResult,
     #[allow(dead_code)]
     pub elapsed: std::time::Duration,
@@ -967,6 +969,41 @@ pub(crate) fn pretty_path(file: &str, links: &[(String, String)]) -> String {
         }
     }
     file.to_string()
+}
+
+/// Applies `pretty_path` to every absolute path in `text` that starts with a link target
+/// (`PathPrettyPrinter.getPrettyPath` on each printed path). The first link whose target is a
+/// path prefix wins; a target only matches on a path-segment boundary.
+pub(crate) fn pretty_paths_in_text(text: &str, links: &[(String, String)]) -> String {
+    if links.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'outer: while i < text.len() {
+        let rest = &text[i..];
+        let at_boundary = i == 0
+            || !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+        if at_boundary && rest.starts_with('/') {
+            for (link, target) in links {
+                let target = target.trim_end_matches('/');
+                if let Some(after) = rest.strip_prefix(target) {
+                    if after.is_empty() || after.starts_with('/') {
+                        out.push_str(link);
+                        i += target.len();
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
 }
 
 /// A pattern that matches no tag, used for `--auto_output_filter=all` (`OutputFilter.OUTPUT_NOTHING`).
@@ -1026,29 +1063,66 @@ pub(crate) fn auto_output_filter_for<'a>(
     ))
 }
 
-/// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
-/// Bazel's format, and reports which targets failed to build.
+/// Registers the per-target execution settings actions look up while running: the configuration
+/// checksum of each output directory and the runfiles tree of each tool executable. Safe to
+/// call again as more targets are analyzed (the first registration of a key wins).
+pub(crate) fn register_execution_targets(
+    opts: &ExecOptions,
+    parsed: &ParsedCommandOptions,
+    targets: &[ConfiguredTarget],
+) {
+    let enable_rf = runfiles_enabled(parsed);
+    let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
+    for ct in targets {
+        // Later targets overwrite earlier ones, as the one-shot map construction did.
+        opts.config_checksums
+            .insert(ct.configuration.mnemonic(), ct.configuration.checksum());
+        if let Some(rs) = &ct.runfiles_support {
+            let entries = runfiles_entries(ct, &rs.workspace_name);
+            opts.tool_runfiles.insert(
+                rs.executable.exec_path.path_string().to_string(),
+                zel_exec::ToolRunfilesSpec {
+                    workspace_name: rs.workspace_name.clone(),
+                    entries,
+                    repo_mapping: rs.repo_mapping.clone(),
+                    enable_runfiles: enable_rf,
+                    legacy_external_runfiles: legacy_rf,
+                    unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
+                },
+            );
+        }
+    }
+}
+
+/// Everything `run_build_actions` sets up before the first action runs: the execution runtime,
+/// the action options and the filesystem actions see.
+pub(crate) struct PreparedExecution {
+    started: std::time::Instant,
+    runtime: Option<Arc<ExecRuntime>>,
+    quit_workers: bool,
+    jobs: usize,
+    fatal: Option<i32>,
+    opts: ExecOptions,
+    fs: Arc<dyn FileSystem>,
+    requested_remote_outputs: Vec<String>,
+}
+
+/// Sets up execution. `Err` is the finished outcome of a build that runs no actions (`--nobuild`,
+/// or an unwritable `--explain` file).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run_build_actions(
+pub(crate) fn prepare_execution(
     targets: &[ConfiguredTarget],
     parsed: &ParsedCommandOptions,
     execroot: &PathFragment,
     workspace_dir: &PathFragment,
     base_fs: &Arc<dyn FileSystem>,
-    cache: &CompactPersistentActionCache,
     reporter: &Reporter,
     top_level: &HashSet<String>,
     stderr: &mut Vec<u8>,
     client_env: &BTreeMap<String, String>,
-) -> BuildOutcome {
+) -> Result<PreparedExecution, Box<BuildOutcome>> {
     let started = std::time::Instant::now();
-    let mut fs: &dyn FileSystem = base_fs.as_ref();
-    // `--nobuild` (`--build=false`): analysis only, no execution phase.
-    let actions: Vec<&zel_analysis::ActionAnalysisMetadata> = if opt_bool(parsed, "build", true) {
-        targets.iter().flat_map(|ct| ct.actions.iter()).collect()
-    } else {
-        Vec::new()
-    };
+    let mut fs: Arc<dyn FileSystem> = base_fs.clone();
     zel_exec::PRETTY_SUBCOMMANDS.store(
         opt_last(parsed, "subcommands")
             .is_some_and(|value| value.eq_ignore_ascii_case("pretty_print")),
@@ -1166,7 +1240,7 @@ pub(crate) fn run_build_actions(
         }
     }
     if explain_failed || !opt_bool(parsed, "build", true) {
-        return BuildOutcome {
+        return Err(Box::new(BuildOutcome {
             success: true,
             total_actions: 0,
             executed_actions: 0,
@@ -1185,7 +1259,7 @@ pub(crate) fn run_build_actions(
             runtime,
             fatal,
             proc: ProcStats::default(),
-        };
+        }));
     }
     let output_filter = opt_last(parsed, "output_filter")
         .or_else(|| auto_output_filter_pattern(parsed, top_level.iter().map(String::as_str)));
@@ -1195,10 +1269,7 @@ pub(crate) fn run_build_actions(
         .unwrap_or_default();
     let opts = ExecOptions {
         announce_subcommands: parsed.subcommands,
-        config_checksums: targets
-            .iter()
-            .map(|ct| (ct.configuration.mnemonic(), ct.configuration.checksum()))
-            .collect(),
+        config_checksums: Default::default(),
         verbose_failures: parsed.verbose_failures,
         workspace_dir: Some(workspace_dir.clone()),
         runtime: runtime.clone(),
@@ -1265,28 +1336,7 @@ pub(crate) fn run_build_actions(
             false,
         ),
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
-        tool_runfiles: {
-            let mut tr = BTreeMap::new();
-            let enable_rf = runfiles_enabled(parsed);
-            let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
-            for ct in targets {
-                if let Some(rs) = &ct.runfiles_support {
-                    let entries = runfiles_entries(ct, &rs.workspace_name);
-                    tr.insert(
-                        rs.executable.exec_path.path_string().to_string(),
-                        zel_exec::ToolRunfilesSpec {
-                            workspace_name: rs.workspace_name.clone(),
-                            entries,
-                            repo_mapping: rs.repo_mapping.clone(),
-                            enable_runfiles: enable_rf,
-                            legacy_external_runfiles: legacy_rf,
-                            unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
-                        },
-                    );
-                }
-            }
-            tr
-        },
+        tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
@@ -1303,16 +1353,15 @@ pub(crate) fn run_build_actions(
             ),
         )),
     };
+    register_execution_targets(&opts, parsed, targets);
     // With an output service the union of local and remote-only outputs is the filesystem that
     // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
-    let union_fs;
     if let Some(remote) = runtime
         .as_ref()
         .and_then(|rt| rt.remote.as_ref())
         .filter(|remote| remote.output_service_active())
     {
-        union_fs = remote.action_filesystem(execroot.clone(), base_fs.clone());
-        fs = &union_fs;
+        fs = Arc::new(remote.action_filesystem(execroot.clone(), base_fs.clone()));
     }
     let mut requested_remote_outputs = Vec::new();
     if runtime
@@ -1339,17 +1388,83 @@ pub(crate) fn run_build_actions(
         requested_remote_outputs.sort();
         requested_remote_outputs.dedup();
     }
+    Ok(PreparedExecution {
+        started,
+        runtime,
+        quit_workers,
+        jobs,
+        fatal,
+        opts,
+        fs,
+        requested_remote_outputs,
+    })
+}
+
+/// Runs every action of `targets` with `--jobs` workers, prints action output and failures in
+/// Bazel's format, and reports which targets failed to build.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_build_actions(
+    targets: &[ConfiguredTarget],
+    parsed: &ParsedCommandOptions,
+    execroot: &PathFragment,
+    workspace_dir: &PathFragment,
+    base_fs: &Arc<dyn FileSystem>,
+    cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+    top_level: &HashSet<String>,
+    stderr: &mut Vec<u8>,
+    client_env: &BTreeMap<String, String>,
+) -> BuildOutcome {
+    let prep = match prepare_execution(
+        targets,
+        parsed,
+        execroot,
+        workspace_dir,
+        base_fs,
+        reporter,
+        top_level,
+        stderr,
+        client_env,
+    ) {
+        Ok(prep) => prep,
+        Err(outcome) => return *outcome,
+    };
+    let actions: Vec<&zel_analysis::ActionAnalysisMetadata> =
+        targets.iter().flat_map(|ct| ct.actions.iter()).collect();
     let sched = execute_actions_with_materialization(
         &actions,
-        jobs,
+        prep.jobs,
         parsed.keep_going,
         execroot,
-        fs,
+        prep.fs.as_ref(),
         cache,
         reporter,
-        &opts,
-        &requested_remote_outputs,
+        &prep.opts,
+        &prep.requested_remote_outputs,
     );
+    finish_execution(prep, sched, targets, parsed, execroot, top_level, stderr)
+}
+
+/// Reports what the scheduled actions did: output, failures, failed top-level targets.
+pub(crate) fn finish_execution(
+    prep: PreparedExecution,
+    sched: ScheduleResult,
+    targets: &[ConfiguredTarget],
+    parsed: &ParsedCommandOptions,
+    execroot: &PathFragment,
+    top_level: &HashSet<String>,
+    stderr: &mut Vec<u8>,
+) -> BuildOutcome {
+    let PreparedExecution {
+        started,
+        runtime,
+        quit_workers,
+        mut fatal,
+        opts,
+        fs,
+        ..
+    } = prep;
+    let fs: &dyn FileSystem = fs.as_ref();
     if let Some(remote) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in remote.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
@@ -1378,7 +1493,7 @@ pub(crate) fn run_build_actions(
         }
     }
     // Action output / failures in completion order.
-    let mut action_stdout: Vec<u8> = Vec::new();
+    let mut action_stdout: Vec<Vec<u8>> = Vec::new();
     let mut failure_reported = false;
     let mut out_counter = 1usize;
     for &i in &sched.completion_order {
@@ -1443,11 +1558,10 @@ pub(crate) fn run_build_actions(
             )
         };
         if eff_stdout.len() > max_bytes {
-            action_stdout.extend_from_slice(
-                skip_note("stdout", eff_stdout.len(), &mut out_counter).as_bytes(),
-            );
+            action_stdout
+                .push(skip_note("stdout", eff_stdout.len(), &mut out_counter).into_bytes());
         } else {
-            action_stdout.extend_from_slice(eff_stdout);
+            action_stdout.push(eff_stdout.to_vec());
         }
         if eff_stderr.len() > max_bytes {
             stderr.extend_from_slice(
@@ -2443,6 +2557,8 @@ pub(crate) struct TestPhaseInput<'a> {
     pub parsed: &'a ParsedCommandOptions,
     pub execroot: &'a PathFragment,
     pub testlogs_dir: &'a PathFragment,
+    /// `PathPrettyPrinter` links (`BlazeRuntime::pretty_path_links`): empty when paths are printed as-is.
+    pub pretty_links: &'a [(String, String)],
     pub output_base: &'a PathFragment,
     pub workspace_dir: &'a PathFragment,
     pub workspace_name: &'a str,
@@ -2453,9 +2569,61 @@ pub(crate) struct TestPhaseInput<'a> {
     pub client_env: &'a BTreeMap<String, String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
     pub skipped_incompatible: &'a [String],
+    /// The main repository's mapping (`Label.getDisplayForm(mainRepoMapping)`).
+    pub main_mapping: &'a zel_cmdline::RepositoryMapping,
     /// The action cache and filesystem used to run the coverage report actions.
     pub action_cache: &'a CompactPersistentActionCache,
     pub fs: &'a Arc<dyn FileSystem>,
+}
+
+/// `TestSummary.getStatusMode` (without the skipped case).
+fn status_mode(status: TestStatus) -> &'static str {
+    match status {
+        TestStatus::Passed => zel_exec::test_runner::MODE_INFO,
+        TestStatus::Flaky => zel_exec::test_runner::MODE_WARNING,
+        _ => zel_exec::test_runner::MODE_ERROR,
+    }
+}
+
+/// Whether the command's terminal output is colored (`UiOptions.useColor`).
+fn ui_use_color(parsed: &ParsedCommandOptions) -> bool {
+    let get = |n: &str| {
+        let d = parsed.parsed_options.get(n)?;
+        if !d.definition.allow_multiple {
+            match &d.value {
+                zel_options::OptionValue::Void => return None,
+                zel_options::OptionValue::String(s) => return Some(s.clone()),
+                _ => {}
+            }
+        }
+        d.raw_values.last().cloned()
+    };
+    let get_all = |n: &str| opt_all(parsed, n);
+    zel_events::ui::UiOptions::from_flags(&get, &get_all)
+        .map(|o| o.use_color())
+        .unwrap_or(false)
+}
+
+/// `Label.getDisplayForm(mainRepositoryMapping)` of a canonical label string: main-repo labels
+/// lose their repository, other repositories use the apparent name the main repository has for
+/// them (else the canonical `@@name`).
+fn display_label(label: &str, mapping: &zel_cmdline::RepositoryMapping) -> String {
+    let Some(rest) = label.strip_prefix("@@") else {
+        return label.to_string();
+    };
+    let Some((repo, tail)) = rest.split_once("//") else {
+        return label.to_string();
+    };
+    if repo.is_empty() {
+        return format!("//{tail}");
+    }
+    match mapping
+        .entries()
+        .find(|(_, canonical)| canonical.name() == repo)
+    {
+        Some((apparent, _)) => format!("@{apparent}//{tail}"),
+        None => label.to_string(),
+    }
 }
 
 /// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
@@ -2471,6 +2639,27 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
         root_relative_path: PathFragment::create(exec_path),
         owner_label: owner.clone(),
     }
+}
+
+/// Exec path of a test's `InstrumentedFileManifestAction` output
+/// (`<bin>/<package>/<name>.instrumented_files`).
+fn coverage_manifest_exec_path(ct: &ConfiguredTarget, parsed: &ParsedCommandOptions) -> String {
+    Artifact::derived_with_layout(
+        &ct.configuration.mnemonic(),
+        PathFragment::create(&format!(
+            "{}.instrumented_files",
+            ct.label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(ct.label.name())
+                .path_string()
+        )),
+        ct.label.clone(),
+        opt_bool(parsed, "experimental_sibling_repository_layout", false),
+    )
+    .exec_path
+    .path_string()
+    .to_string()
 }
 
 /// Runs the registered coverage report actions through the action scheduler (action cache,
@@ -2514,7 +2703,7 @@ fn run_coverage_actions(
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
         experimental_max_repeated_lost_inputs: 20,
         cache_computed_file_digests: 50000,
-        tool_runfiles,
+        tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
@@ -2736,34 +2925,80 @@ pub(crate) fn run_tests(
         None
     };
     if input.coverage {
+        // `BaselineCoverageAction` (per instrumented target) and `InstrumentedFileManifestAction`
+        // (per test) are registered actions: they run through the scheduler (action cache,
+        // incremental) ahead of the tests.
+        let exroot = PathBuf::from(input.execroot.path_string());
         let mut baseline_content = String::new();
+        let mut pre_actions: Vec<zel_analysis::ActionAnalysisMetadata> = Vec::new();
         for ct in input.configured {
+            let owner = &ct.label;
+            if ct.is_test {
+                let sources =
+                    instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
+                let mut body = sources.join("\n");
+                if !sources.is_empty() {
+                    body.push('\n');
+                }
+                pre_actions.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+                    owner: owner.clone(),
+                    output: coverage_artifact(&coverage_manifest_exec_path(ct, parsed), owner),
+                    content: body.into_bytes(),
+                    is_executable: false,
+                    inputs: Vec::new(),
+                    param_file_spec: None,
+                });
+            }
             if (ct.is_test && !opt_bool(parsed, "instrument_test_targets", false))
                 || input.implicit_labels.contains(&ct.label.canonical_form())
             {
                 continue;
             }
             let sources = instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
-            if !sources.is_empty() {
-                let target_rel = ct
-                    .label
-                    .package_identifier()
-                    .package_fragment()
-                    .get_relative_str(ct.label.name());
-                let log_dir =
-                    PathBuf::from(input.testlogs_dir.get_relative(&target_rel).path_string());
-                let _ = std::fs::create_dir_all(&log_dir);
-                let baseline_file = log_dir.join("baseline_coverage.dat");
-                let mut content = String::new();
-                for src in &sources {
-                    // `BaselineCoverageAction`: only `SF:` + `end_of_record` per instrumented file.
-                    content.push_str(&format!("SF:{src}\nend_of_record\n"));
-                    baseline_content.push_str(&format!("SF:{src}\nend_of_record\n"));
+            if sources.is_empty() {
+                continue;
+            }
+            let target_rel = ct
+                .label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(ct.label.name());
+            let baseline_file =
+                PathBuf::from(input.testlogs_dir.get_relative(&target_rel).path_string())
+                    .join("baseline_coverage.dat");
+            let mut content = String::new();
+            for src in &sources {
+                content.push_str(&format!("SF:{src}\nend_of_record\n"));
+            }
+            baseline_content.push_str(&content);
+            let rel = baseline_file
+                .strip_prefix(&exroot)
+                .unwrap_or(&baseline_file)
+                .to_string_lossy()
+                .into_owned();
+            pre_actions.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+                owner: owner.clone(),
+                output: coverage_artifact(&rel, owner),
+                content: content.into_bytes(),
+                is_executable: false,
+                inputs: Vec::new(),
+                param_file_spec: None,
+            });
+        }
+        if !pre_actions.is_empty() {
+            let sched = run_coverage_actions(input, &pre_actions, None, reporter);
+            for a in &sched.actions {
+                if let Some(e) = &a.io_error {
+                    live_out.extend_from_slice(format!("ERROR: {e}\n").as_bytes());
                 }
-                let _ = std::fs::write(&baseline_file, content);
+                if let Some(f) = a.outcome.as_ref().and_then(|o| o.failure.as_ref()) {
+                    for m in &f.messages {
+                        live_out.extend_from_slice(format!("{m}\n").as_bytes());
+                    }
+                }
             }
         }
-        let cov_dir = PathBuf::from(input.execroot.path_string()).join("bazel-out/_coverage");
+        let cov_dir = exroot.join("bazel-out/_coverage");
         let _ = std::fs::create_dir_all(&cov_dir);
         let _ = std::fs::write(cov_dir.join("_baseline_report.dat"), &baseline_content);
     }
@@ -3003,11 +3238,10 @@ pub(crate) fn run_tests(
         let shard_count = effective_shard_count(attrs.shard_count, sharding_strategy.as_deref())
             .unwrap_or(attrs.shard_count);
         let coverage_manifest = if input.coverage {
-            let sources = instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
-            let _ = std::fs::create_dir_all(&log_dir);
-            let p = log_dir.join("coverage_manifest.txt");
-            let _ = std::fs::write(&p, sources.join("\n"));
-            Some(p)
+            Some(
+                PathBuf::from(input.execroot.path_string())
+                    .join(coverage_manifest_exec_path(ct, parsed)),
+            )
         } else {
             None
         };
@@ -3282,13 +3516,17 @@ pub(crate) fn run_tests(
                 match r {
                     Some(r) => writeln(
                         summary_out,
-                        &summary_line(label, r, opt_bool(parsed, "verbose_test_summary", true)),
+                        &zel_exec::test_runner::strip_ansi_modes(&summary_line(
+                            &display_label(label, input.main_mapping),
+                            r,
+                            opt_bool(parsed, "verbose_test_summary", true),
+                        )),
                     ),
                     None => writeln(
                         summary_out,
                         &format!(
                             "{:<width$} {}",
-                            label,
+                            display_label(label, input.main_mapping),
                             status.name(),
                             width = 78 - status.name().len()
                         ),
@@ -4301,97 +4539,111 @@ pub(crate) fn run_tests(
     let max_test_output_bytes: i64 = opt_last(parsed, "max_test_output_bytes")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(-1);
+    let mut ansi = zel_exec::test_runner::AnsiPrinter::new(ui_use_color(parsed));
+    let print_relative_logs = opt_bool(parsed, "print_relative_test_log_paths", false);
+    let relative_prefix =
+        opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
+    // `TestLogPathFormatter.getPathStringToPrint`.
+    let fmt_log_path = |p: &str| -> String {
+        if print_relative_logs {
+            p.replace(
+                &format!("{}/", input.testlogs_dir.path_string()),
+                &format!("{relative_prefix}testlogs/"),
+            )
+        } else {
+            p.to_string()
+        }
+    };
     if mode == "all" || mode == "errors" {
-        for (label, _, r) in &results {
-            if let Some(r) = r {
-                if r.cached {
-                    if mode == "errors" && (!r.status.is_passed() || r.status == TestStatus::Flaky)
-                    {
-                        let fallback_log;
-                        let logs: &[String] = if !r.failed_logs.is_empty() {
-                            &r.failed_logs
-                        } else {
-                            fallback_log = [r.log_path.to_string_lossy().into_owned()];
-                            &fallback_log
-                        };
-                        for flog in logs {
-                            if let Ok(b) = std::fs::read(flog) {
-                                let stripped = strip_test_setup_header(&b);
-                                writeln(
-                                    summary_out,
-                                    &format!("==================== Test output for {label}:"),
-                                );
-                                if max_test_output_bytes >= 0
-                                    && (stripped.len() as i64) > max_test_output_bytes
-                                {
-                                    writeln(
-                                        summary_out,
-                                        &format!(
-                                            "Test log too large ({} > {}), skipping...",
-                                            stripped.len(),
-                                            max_test_output_bytes
-                                        ),
-                                    );
-                                } else {
-                                    summary_out.extend_from_slice(stripped);
-                                    if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                        summary_out.push(b'\n');
-                                    }
-                                }
-                                writeln(summary_out, &"=".repeat(80));
-                            }
-                        }
-                    } else if mode == "all" {
-                        for flog in &r.failed_logs {
-                            if Path::new(flog) == r.log_path {
-                                continue;
-                            }
-                            if let Ok(b) = std::fs::read(flog) {
-                                let stripped = strip_test_setup_header(&b);
-                                writeln(
-                                    summary_out,
-                                    &format!("==================== Test output for {label}:"),
-                                );
-                                summary_out.extend_from_slice(stripped);
-                                if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                    summary_out.push(b'\n');
-                                }
-                                writeln(summary_out, &"=".repeat(80));
-                            }
-                        }
-                        if r.status.is_passed() {
-                            writeln(
-                                summary_out,
-                                &format!("PASSED: {label} (see {})", r.log_path.display()),
-                            );
-                        }
-                        writeln(summary_out, &format!("INFO: From Testing {label}"));
-                        writeln(
-                            summary_out,
-                            &format!("==================== Test output for {label}:"),
-                        );
-                        if let Ok(b) = std::fs::read(&r.log_path) {
-                            let stripped = strip_test_setup_header(&b);
-                            if max_test_output_bytes >= 0
-                                && (stripped.len() as i64) > max_test_output_bytes
-                            {
-                                writeln(
-                                    summary_out,
-                                    &format!(
-                                        "Test log too large ({} > {}), skipping...",
-                                        stripped.len(),
-                                        max_test_output_bytes
-                                    ),
-                                );
-                            } else {
-                                summary_out.extend_from_slice(stripped);
-                                if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                    summary_out.push(b'\n');
-                                }
-                            }
-                        }
-                        writeln(summary_out, &"=".repeat(80));
+        // `TerminalTestResultNotifier.notify`: locally cached results print their logs again
+        // (`TestSummaryPrinter.printCachedOutput`) when `TestLogHelper.shouldOutputTestLog`.
+        let should_output = |passed: bool| mode == "all" || (!passed && mode == "errors");
+        for (label, status, r) in &results {
+            let Some(r) = r else { continue };
+            // Zel also replays the failed attempts of a cached `FLAKY` test under
+            // `--test_output=errors` (Bazel's `shouldOutputTestLog` treats `FLAKY` as passed).
+            if !r.cached
+                || !(should_output(status.is_passed())
+                    || (mode == "errors" && *status == TestStatus::Flaky))
+            {
+                continue;
+            }
+            // The failed logs (attempts first, the final `test.log` last) and the passed log.
+            let mut failed_logs: Vec<String> = r
+                .failed_logs
+                .iter()
+                .filter(|l| Path::new(l.as_str()) != r.log_path)
+                .cloned()
+                .collect();
+            if (r.failed_logs.is_empty() && !status.is_passed())
+                || r.failed_logs.iter().any(|l| Path::new(l) == r.log_path)
+            {
+                failed_logs.push(r.log_path.to_string_lossy().into_owned());
+            }
+            let passed_logs: Vec<String> = if status.is_passed() {
+                vec![r.log_path.to_string_lossy().into_owned()]
+            } else {
+                Vec::new()
+            };
+            let all_logs: Vec<String> = failed_logs
+                .iter()
+                .chain(passed_logs.iter())
+                .map(|l| fmt_log_path(l))
+                .collect();
+            let header = format!(
+                "{}{}: {}{label} (see {})",
+                status_mode(*status),
+                status.name().replace(' ', "_"),
+                zel_exec::test_runner::MODE_DEFAULT,
+                all_logs.join(" ")
+            );
+            writeln(summary_out, &ansi.render(&header));
+            writeln(
+                summary_out,
+                &ansi.render(&format!(
+                    "{}INFO: {}From Testing {label}",
+                    zel_exec::test_runner::MODE_INFO,
+                    zel_exec::test_runner::MODE_DEFAULT
+                )),
+            );
+            let mut write_log = |flog: &str| {
+                let Ok(b) = std::fs::read(flog) else {
+                    writeln(
+                        summary_out,
+                        &format!("==================== Could not read test output for {label}"),
+                    );
+                    return;
+                };
+                let stripped = strip_test_setup_header(&b);
+                writeln(
+                    summary_out,
+                    &format!("==================== Test output for {label}:"),
+                );
+                if max_test_output_bytes >= 0 && (b.len() as i64) > max_test_output_bytes {
+                    writeln(
+                        summary_out,
+                        &format!(
+                            "Test log too large ({} > {}), skipping...",
+                            b.len(),
+                            max_test_output_bytes
+                        ),
+                    );
+                } else {
+                    summary_out.extend_from_slice(stripped);
+                    if !stripped.is_empty() && !stripped.ends_with(b"\n") {
+                        summary_out.push(b'\n');
                     }
+                }
+                writeln(summary_out, &"=".repeat(80));
+            };
+            if should_output(false) {
+                for flog in &failed_logs {
+                    write_log(flog);
+                }
+            }
+            if should_output(true) {
+                for plog in &passed_logs {
+                    write_log(plog);
                 }
             }
         }
@@ -4405,7 +4657,7 @@ pub(crate) fn run_tests(
     let is_none = fmt == "none";
     let is_terse = fmt == "terse";
     let show_cached = fmt == "detailed" || fmt == "short";
-    let _show_no_status = is_detailed;
+    let show_no_status = is_detailed;
 
     let mut has_wrong_size = false;
     let verbose_timeout_warnings = opt_bool(parsed, "test_verbose_timeout_warnings", false);
@@ -4443,35 +4695,91 @@ pub(crate) fn run_tests(
     }
 
     if !is_none && !is_testcase {
-        for (label, status, r) in &results {
+        // `TerminalTestResultNotifier.duplicateLabels`: disambiguate by configuration mnemonic.
+        let with_config = {
+            let mut seen = HashSet::new();
+            results.iter().any(|(l, _, _)| !seen.insert(l.as_str()))
+        };
+        // The n-th result of a repeated label belongs to the n-th configured target of that label.
+        let mut seen_counts: HashMap<&str, usize> = HashMap::new();
+        let mnemonic_of = |label: &str, nth: usize| -> String {
+            input
+                .configured
+                .iter()
+                .filter(|c| c.label.canonical_form() == label)
+                .nth(nth)
+                .or_else(|| {
+                    input
+                        .configured
+                        .iter()
+                        .find(|c| c.label.canonical_form() == label)
+                })
+                .map(|c| c.configuration.mnemonic())
+                .unwrap_or_default()
+        };
+        let mut num_failed_to_build_reported = 0usize;
+        for (canonical_label, status, r) in &results {
+            let nth = {
+                let c = seen_counts.entry(canonical_label.as_str()).or_insert(0);
+                *c += 1;
+                *c - 1
+            };
+            // `printSummary`: the terse format hides passed tests and tests without status.
             if is_terse
                 && (*status == TestStatus::Passed
-                    || matches!(
-                        status,
-                        TestStatus::NoStatus | TestStatus::BlazeHaltedBeforeTesting
-                    ))
+                    || (!show_no_status && *status == TestStatus::NoStatus))
             {
                 continue;
             }
+            if *status == TestStatus::FailedToBuild {
+                if num_failed_to_build_reported == 5 {
+                    writeln(summary_out, "(Skipping other failed to build tests)");
+                }
+                num_failed_to_build_reported += 1;
+                if num_failed_to_build_reported > 5 {
+                    continue;
+                }
+            }
+            // `--test_summary=short_uncached`/`detailed_uncached` drop cached `PASSED` tests only.
+            if !show_cached
+                && *status == TestStatus::Passed
+                && r.as_ref().is_some_and(|r| r.cached || r.remotely_cached)
+            {
+                continue;
+            }
+            // `TestSummaryPrinter.print`: tests halted before testing, and (without
+            // `--verbose_test_summary`) tests that failed to build, print nothing.
+            if *status == TestStatus::BlazeHaltedBeforeTesting
+                || (!opt_bool(parsed, "verbose_test_summary", true)
+                    && *status == TestStatus::FailedToBuild)
+            {
+                continue;
+            }
+            let mut shown_label = display_label(canonical_label, input.main_mapping);
+            if with_config {
+                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
+            }
+            let label: &String = canonical_label;
             match r {
                 Some(r) => {
-                    if !show_cached && r.cached && status.is_passed() {
-                        continue;
-                    }
                     writeln(
                         summary_out,
-                        &summary_line(label, r, opt_bool(parsed, "verbose_test_summary", true)),
+                        &ansi.render(&summary_line(
+                            &shown_label,
+                            r,
+                            opt_bool(parsed, "verbose_test_summary", true),
+                        )),
                     );
                     if r.status == TestStatus::Passed && !r.cached {
                         let target_attr = target_timeout_of(label);
                         if let Some((t_name, sugg)) = check_test_size(r.duration_ms, &target_attr) {
                             if verbose_timeout_warnings {
                                 let dur_s = r.duration_ms as f64 / 1000.0;
-                                writeln(summary_out, &format!("  WARNING: {label}: Test execution time ({dur_s:.1}s excluding execution overhead) outside of range for {t_name} tests. Consider setting {sugg}."));
+                                writeln(summary_out, &ansi.render(&format!("  {}WARNING: {}{label}: Test execution time ({dur_s:.1}s excluding execution overhead) outside of range for {t_name} tests. Consider setting {sugg}.", zel_exec::test_runner::MODE_WARNING, zel_exec::test_runner::MODE_DEFAULT)));
                             }
                         }
                     }
-                    if is_detailed && !r.cached {
+                    if is_detailed {
                         // `TestSummaryPrinter.print` with `showAllTestCases`: passed, skipped, failed.
                         let units = unit_cases_of(r);
                         let (mut passed, mut skipped, mut failed) =
@@ -4480,19 +4788,23 @@ pub(crate) fn run_tests(
                             collect_cases(tc, &mut passed, &mut skipped, &mut failed);
                         }
                         for tc in passed.iter().chain(skipped.iter()) {
-                            print_test_case(tc, summary_out);
+                            print_test_case(tc, summary_out, &mut ansi);
                         }
                         if !status.is_passed() && *status == TestStatus::Failed {
                             if units.last().is_none_or(|u| u.is_none()) {
                                 writeln(
                                     summary_out,
-                                    "    (individual test case information not available) ",
+                                    &ansi.render(&format!(
+                                        "{}    (individual test case information not available) {}",
+                                        zel_exec::test_runner::MODE_WARNING,
+                                        zel_exec::test_runner::MODE_DEFAULT
+                                    )),
                                 );
                             } else {
                                 for tc in failed.iter().filter(|c| {
                                     c.status != Some(zel_exec::test_status::CaseStatus::Passed)
                                 }) {
-                                    print_test_case(tc, summary_out);
+                                    print_test_case(tc, summary_out, &mut ansi);
                                 }
                             }
                         }
@@ -4553,92 +4865,66 @@ pub(crate) fn run_tests(
                     }
                 }
                 None => {
-                    if *status == TestStatus::FailedToBuild {
-                        writeln(
-                            summary_out,
-                            &format!(
-                                "{:<width$} FAILED TO BUILD",
-                                label,
-                                width = 78 - "FAILED TO BUILD".len()
-                            ),
-                        );
-                    } else if *status == TestStatus::NoStatus
+                    // `TestSummaryPrinter.print`: skipped tests say `SKIPPED` in warning color.
+                    let (mode, text) = if *status == TestStatus::NoStatus
                         && input.skipped_incompatible.contains(label)
                     {
-                        writeln(
-                            summary_out,
-                            &format!("{:<width$} SKIPPED", label, width = 78 - "SKIPPED".len()),
-                        );
+                        (zel_exec::test_runner::MODE_WARNING, "SKIPPED".to_string())
                     } else {
-                        writeln(
-                            summary_out,
-                            &format!(
-                                "{:<width$} {}",
-                                label,
-                                status.name(),
-                                width = 78 - status.name().len()
-                            ),
-                        );
-                    }
+                        (status_mode(*status), status.name().to_string())
+                    };
+                    writeln(
+                        summary_out,
+                        &ansi.render(&format!(
+                            "{:<width$} {mode}{text}{}",
+                            shown_label,
+                            zel_exec::test_runner::MODE_DEFAULT,
+                            width = 78usize.saturating_sub(text.len())
+                        )),
+                    );
                 }
             }
         }
     }
     if is_detailed || is_testcase {
-        let mut total_cases = 0;
-        let mut pass_cases = 0;
-        let mut skip_cases = 0;
-        let mut fail_cases = 0;
-        let mut unknown_targets = 0;
-        for (_, status, r) in &results {
-            if let Some(r) = r {
-                if r.cached {
-                    total_cases += 1;
-                    unknown_targets += 1;
-                    continue;
-                }
-                for u in unit_cases_of(r) {
-                    match u {
-                        Some(tc) => {
-                            total_cases += count_test_cases(
-                                tc,
-                                &mut pass_cases,
-                                &mut skip_cases,
-                                &mut fail_cases,
-                            );
-                        }
-                        None => {
-                            total_cases += 1;
-                            unknown_targets += 1;
-                            if status.is_passed() {
-                                pass_cases += 1;
-                            } else {
-                                fail_cases += 1;
-                            }
-                        }
+        // `TestSummary.Builder.collectTestCases`: a test without test case information counts as
+        // one case of unknown status (neither passing, skipped nor failing).
+        let mut total_cases = 0usize;
+        let mut pass_cases = 0usize;
+        let mut skip_cases = 0usize;
+        let mut fail_cases = 0usize;
+        let mut unknown_cases = 0usize;
+        for (_, _, r) in &results {
+            let Some(r) = r else { continue };
+            for u in unit_cases_of(r) {
+                match u {
+                    Some(tc) => {
+                        total_cases +=
+                            count_test_cases(tc, &mut pass_cases, &mut skip_cases, &mut fail_cases);
+                    }
+                    None => {
+                        total_cases += 1;
+                        unknown_cases += 1;
                     }
                 }
-            } else {
-                total_cases += 1;
-                if status.is_passed() {
-                    pass_cases += 1;
-                } else {
-                    fail_cases += 1;
-                }
-                unknown_targets += 1;
             }
         }
-        let disclaimer = if unknown_targets > 0 {
-            " (some targets did not have test case information)"
-        } else {
-            ""
-        };
-        writeln(
-            summary_out,
-            &format!(
-                "Test cases: finished with {pass_cases} passing, {skip_cases} skipped and {fail_cases} failing out of {total_cases} test cases{disclaimer}"
-            ),
+        let _ = pass_cases;
+        let pass_count = total_cases
+            .saturating_sub(fail_cases)
+            .saturating_sub(unknown_cases)
+            .saturating_sub(skip_cases);
+        use zel_exec::test_runner::{MODE_DEFAULT, MODE_ERROR, MODE_INFO, MODE_WARNING};
+        let mut message = format!(
+            "Test cases: finished with {}{pass_count} passing{MODE_DEFAULT}, {}{skip_cases} skipped{MODE_DEFAULT} and {}{fail_cases} failing{MODE_DEFAULT} out of {total_cases} test cases",
+            if pass_count > 0 { MODE_INFO } else { "" },
+            if skip_cases > 0 { MODE_WARNING } else { "" },
+            if fail_cases > 0 { MODE_ERROR } else { "" },
         );
+        if unknown_cases != 0 {
+            message.push_str(" (some targets did not have test case information)");
+        }
+        writeln(summary_out, &ansi.render(&message));
     }
     for (label, status, r) in &results {
         let bep_status = {
@@ -4680,21 +4966,29 @@ pub(crate) fn run_tests(
     let simple: Vec<(String, TestStatus)> =
         results.iter().map(|(l, s, _)| (l.clone(), *s)).collect();
     if check_tests_up_to_date {
-        summary_out.extend_from_slice(
-            zel_exec::test_runner::format_check_up_to_date_stats(&simple).as_bytes(),
-        );
-    } else {
-        summary_out.extend_from_slice(format_stats(executed, &simple).as_bytes());
+        let t = zel_exec::test_runner::format_check_up_to_date_stats_marked(&simple);
+        summary_out.extend_from_slice(ansi.render(&t).as_bytes());
+    } else if !simple.is_empty() {
+        // Without any test target Bazel reports `No test targets were found` instead of stats.
+        let remote_labels: HashSet<&str> = results
+            .iter()
+            .filter(|(_, _, r)| r.as_ref().is_some_and(|r| r.is_remote_strategy))
+            .map(|(l, _, _)| l.as_str())
+            .collect();
+        let t = zel_exec::test_runner::format_stats_marked(executed, &simple, &|l| {
+            remote_labels.contains(l)
+        });
+        summary_out.extend_from_slice(ansi.render(&t).as_bytes());
     }
     if has_wrong_size {
         writeln(summary_out, "There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.");
     }
     if opt_bool(parsed, "print_relative_test_log_paths", false) {
-        // `PathPrettyPrinter` with the `<prefix>testlogs` convenience symlink.
-        let prefix = opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
-        let tail = String::from_utf8_lossy(&summary_out[summary_start..]).replace(
-            &format!("{}/", input.testlogs_dir.path_string()),
-            &format!("{prefix}testlogs/"),
+        // `TestCommand.makeTestLogPathFormatter`: `PathPrettyPrinter` over the convenience links,
+        // relative to the client's working directory.
+        let tail = pretty_paths_in_text(
+            &String::from_utf8_lossy(&summary_out[summary_start..]),
+            input.pretty_links,
         );
         summary_out.truncate(summary_start);
         summary_out.extend_from_slice(tail.as_bytes());
@@ -4825,6 +5119,26 @@ mod tests {
             pretty_path("/ob/execroot/_mainx/a", &links),
             "/ob/execroot/_mainx/a"
         );
+    }
+
+    #[test]
+    fn pretty_paths_in_text_rewrites_only_segment_aligned_prefixes() {
+        let links = vec![
+            (
+                "../../bazel-testlogs".to_string(),
+                "/ob/execroot/_main/bazel-out/k8-fastbuild/testlogs".to_string(),
+            ),
+            (
+                "../../bazel-out".to_string(),
+                "/ob/execroot/_main/bazel-out".to_string(),
+            ),
+        ];
+        let text = "//p:t  PASSED in 0.1s\n  /ob/execroot/_main/bazel-out/k8-fastbuild/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-out/k8-opt/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-outx/a\n";
+        assert_eq!(
+            pretty_paths_in_text(text, &links),
+            "//p:t  PASSED in 0.1s\n  ../../bazel-testlogs/p/t/test.log\n  ../../bazel-out/k8-opt/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-outx/a\n"
+        );
+        assert_eq!(pretty_paths_in_text(text, &[]), text);
     }
 
     #[test]
@@ -5031,15 +5345,20 @@ fn collect_cases<'a>(
 }
 
 /// `TestSummaryPrinter.printTestCase`.
-fn print_test_case(tc: &zel_exec::test_status::TestCase, out: &mut Vec<u8>) {
-    let status_str = match tc
+fn print_test_case(
+    tc: &zel_exec::test_status::TestCase,
+    out: &mut Vec<u8>,
+    ansi: &mut zel_exec::test_runner::AnsiPrinter,
+) {
+    use zel_exec::test_runner::{MODE_DEFAULT, MODE_ERROR, MODE_INFO, MODE_WARNING};
+    let status = tc
         .status
-        .unwrap_or(zel_exec::test_status::CaseStatus::Passed)
-    {
-        zel_exec::test_status::CaseStatus::Passed => "PASSED",
-        zel_exec::test_status::CaseStatus::Skipped => "SKIPPED",
-        zel_exec::test_status::CaseStatus::Failed => "FAILED",
-        zel_exec::test_status::CaseStatus::Error => "ERROR",
+        .unwrap_or(zel_exec::test_status::CaseStatus::Passed);
+    let (mode, status_str) = match status {
+        zel_exec::test_status::CaseStatus::Passed => (MODE_INFO, "PASSED"),
+        zel_exec::test_status::CaseStatus::Skipped => (MODE_WARNING, "SKIPPED"),
+        zel_exec::test_status::CaseStatus::Failed => (MODE_ERROR, "FAILED"),
+        zel_exec::test_status::CaseStatus::Error => (MODE_ERROR, "ERROR"),
     };
     let dur = tc
         .run_duration_millis
@@ -5047,13 +5366,13 @@ fn print_test_case(tc: &zel_exec::test_status::TestCase, out: &mut Vec<u8>) {
         .unwrap_or_default();
     writeln(
         out,
-        &format!(
-            "    {:<8}{}.{}{}",
+        &ansi.render(&format!(
+            "    {mode}{:<8}{MODE_DEFAULT}{}.{}{}",
             status_str,
             tc.class_name.as_deref().unwrap_or(""),
             tc.name.as_deref().unwrap_or(""),
             dur
-        ),
+        )),
     );
 }
 
@@ -5224,24 +5543,9 @@ fn flaky_attempts_for(specs: &[String], label: &str, attr_flaky: bool) -> u32 {
 }
 
 /// `TestSummaryPrinter.print`: without `--verbose_test_summary` the attempt and time summaries
-/// are left off.
+/// are left off. The status carries the printer's mode keywords.
 fn summary_line(label: &str, r: &TestResult, verbose: bool) -> String {
-    let line = format_summary_line(label, r);
-    if verbose {
-        return line;
-    }
-    let cache_msg = if r.cached
-        && !matches!(
-            r.status,
-            TestStatus::NoStatus | TestStatus::Incomplete | TestStatus::FailedToBuild
-        ) {
-        "(cached) "
-    } else {
-        ""
-    };
-    let message = format!("{}{}", cache_msg, r.status.name());
-    let pad = 78usize.saturating_sub(message.len());
-    format!("{label:<pad$} {message}")
+    zel_exec::test_runner::format_summary_line_marked(label, r, verbose)
 }
 
 const SPLIT_COVERAGE_PREREQ: &str = "coverageDirectoryTreeArtifact is null: --experimental_split_coverage_postprocessing depends on --experimental_fetch_all_coverage_outputs being enabled";

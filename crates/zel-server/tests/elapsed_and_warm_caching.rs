@@ -658,7 +658,26 @@ use_repo(ext, "local_data")
 
 #[test]
 fn first_warm_build_after_lockfile_writing_cold_build_reuses_cached_extensions() {
-    let w = Ws::new("warm-after-lockfile-write");
+    first_warm_build_after_cold_build_scenario("warm-after-lockfile-write", None);
+}
+
+/// A workspace whose checked-in lockfile predates the current lockfile version: the cold build
+/// upgrades it, and the first warm build afterwards must still hit the warm cache.
+#[test]
+fn first_warm_build_after_lockfile_upgrade_reuses_cached_extensions() {
+    first_warm_build_after_cold_build_scenario(
+        "warm-after-lockfile-upgrade",
+        Some(
+            "{\n  \"lockFileVersion\": 26,\n  \"registryFileHashes\": {},\n  \"selectedYankedVersions\": {},\n  \"moduleExtensions\": {}\n}\n",
+        ),
+    );
+}
+
+fn first_warm_build_after_cold_build_scenario(name: &str, seed_lockfile: Option<&str>) {
+    let w = Ws::new(name);
+    if let Some(lock) = seed_lockfile {
+        w.write("MODULE.bazel.lock", lock);
+    }
     let fetch_log = w.root.join("fetch_count.log");
     let ext_log = w.root.join("ext_count.log");
 

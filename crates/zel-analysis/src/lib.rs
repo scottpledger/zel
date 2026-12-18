@@ -86,6 +86,9 @@ pub struct BuildConfigurationKey {
     /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
     /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
     pub exec_platform_suffix: Option<String>,
+    /// The top-level configuration an exec configuration was derived from; the baseline of
+    /// `--experimental_output_directory_naming_scheme=diff_against_baseline` (`None` otherwise).
+    pub exec_baseline: Option<Box<BuildConfigurationKey>>,
     /// Options whose value differs from the baseline (top-level) configuration, as rendered by
     /// Java's `toString` (`[a, b]` for lists). Drives the `ST-<hash>` suffix of the output
     /// directory name; `cpu`, `compilation_mode` and `platform_suffix` never appear here (they
@@ -110,6 +113,14 @@ pub struct BuildConfigurationKey {
 pub struct NativeSetting {
     pub raw: String,
     pub value: build_options::ConfigValue,
+}
+
+/// `CoreOptions.OutputDirectoryNamingScheme`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutputDirectoryNamingScheme {
+    Legacy,
+    DiffAgainstBaseline,
+    DiffAgainstDynamicBaseline,
 }
 
 /// Options that are explicit in the output directory name and therefore excluded from the
@@ -318,6 +329,7 @@ impl BuildConfigurationKey {
             options: BTreeMap::new(),
             platforms: Vec::new(),
             exec_platform_suffix: None,
+            exec_baseline: None,
             transition_changes: BTreeMap::new(),
             transition_baseline: BTreeMap::new(),
             env: zel_util::action_env::EnvConfig::default(),
@@ -774,6 +786,9 @@ impl BuildConfigurationKey {
         }
         let keep_change = |k: &str| match k.strip_prefix("//command_line_option:") {
             Some("platforms") => true,
+            // Options explicit in the directory name stay recorded for the legacy naming scheme
+            // (`affected by Starlark transition` is copied to the exec configuration).
+            Some("cpu" | "compilation_mode" | "platform_suffix") => true,
             Some(name) => is_preserved_native(name),
             None => keep_starlark(k),
         };
@@ -871,6 +886,15 @@ impl BuildConfigurationKey {
         } else {
             out.transition_changes.insert(KEY.to_string(), new);
         }
+        out.exec_baseline =
+            if self.naming_scheme() == OutputDirectoryNamingScheme::DiffAgainstBaseline {
+                match &self.exec_baseline {
+                    Some(b) if self.is_exec => Some(b.clone()),
+                    _ => Some(Box::new(self.top_level_baseline())),
+                }
+            } else {
+                None
+            };
         out
     }
 
@@ -894,6 +918,172 @@ impl BuildConfigurationKey {
         Ok(custom)
     }
 
+    fn with_st_hash(base: String, entries: &[String]) -> String {
+        if entries.is_empty() {
+            base
+        } else {
+            format!(
+                "{base}-{}",
+                transition_directory_name_fragment(entries.iter().map(String::as_str))
+            )
+        }
+    }
+
+    /// `--experimental_output_directory_naming_scheme`.
+    fn naming_scheme(&self) -> OutputDirectoryNamingScheme {
+        match self
+            .option_str("experimental_output_directory_naming_scheme")
+            .map(|v| v.to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("legacy") => OutputDirectoryNamingScheme::Legacy,
+            Some("diff_against_baseline") => OutputDirectoryNamingScheme::DiffAgainstBaseline,
+            _ => OutputDirectoryNamingScheme::DiffAgainstDynamicBaseline,
+        }
+    }
+
+    /// The configuration the command line alone describes (`BaselineOptionsValue` without the
+    /// exec transition): this configuration with every transition effect reverted.
+    fn top_level_baseline(&self) -> BuildConfigurationKey {
+        let mut b = self.clone();
+        b.is_exec = false;
+        b.exec_baseline = None;
+        b.transition_changes.clear();
+        b.transition_baseline.clear();
+        b.post_exec.clear();
+        b.keep_test_exec = false;
+        b.core_only = false;
+        b.test_options_trimmed = false;
+        b.platform_mapping_applied = false;
+        b.flag_scopes.retain(|k, _| b.flag_values.contains_key(k));
+        let overridden: Vec<String> = self
+            .options
+            .keys()
+            .filter(|n| self.has_options_override(n))
+            .cloned()
+            .collect();
+        for n in overridden {
+            b.options.remove(&n);
+        }
+        for (label, base) in &self.flag_transition_baseline {
+            match base {
+                None => {
+                    b.flag_values.remove(label);
+                    b.flag_list_values.remove(label);
+                    b.flag_types.remove(label);
+                    b.flag_scopes.remove(label);
+                }
+                Some((value, ty, items)) => {
+                    b.flag_values.insert(label.clone(), value.clone());
+                    b.flag_types.insert(label.clone(), ty.clone());
+                    match items {
+                        Some(i) => b.flag_list_values.insert(label.clone(), i.clone()),
+                        None => b.flag_list_values.remove(label),
+                    };
+                }
+            }
+        }
+        b.flag_transition_baseline.clear();
+        b.platforms = match self.native.get("platforms").map(|n| &n.value) {
+            Some(build_options::ConfigValue::List(l)) => l.clone(),
+            _ => Vec::new(),
+        };
+        if let Some(n) = self.native.get("compilation_mode") {
+            b.compilation_mode = n.value.display();
+        }
+        if let Some(n) = self.native.get("cpu") {
+            b.cpu = n.value.display();
+        }
+        b
+    }
+
+    /// The `ST-<hash>` entries (`OutputPathMnemonicComputer.hashChosenOptions`) under the
+    /// non-default `--experimental_output_directory_naming_scheme` values. `None` keeps the
+    /// default (`diff_against_dynamic_baseline`) behavior driven by `transition_changes`.
+    fn scheme_st_entries(&self) -> Option<Vec<String>> {
+        let scheme = self.naming_scheme();
+        if scheme == OutputDirectoryNamingScheme::DiffAgainstDynamicBaseline
+            || (scheme == OutputDirectoryNamingScheme::DiffAgainstBaseline && !self.is_exec)
+        {
+            return None;
+        }
+        let to = self.build_options();
+        let mut chosen_native: Vec<String> = Vec::new();
+        let mut chosen_starlark: Vec<String> = Vec::new();
+        if scheme == OutputDirectoryNamingScheme::Legacy {
+            // `affected by Starlark transition`: every option a Starlark transition ever touched,
+            // hashed with its current value (no explicit-in-output-path exclusions).
+            for k in self
+                .transition_baseline
+                .keys()
+                .chain(self.transition_changes.keys())
+            {
+                match k.strip_prefix("//command_line_option:") {
+                    Some(name) => chosen_native.push(name.to_string()),
+                    None => chosen_starlark.push(k.clone()),
+                }
+            }
+        } else {
+            // `diff_against_baseline` in an exec configuration: diff against the top-level
+            // configuration (a test-trimmed one when this configuration is trimmed).
+            let baseline_key = match &self.exec_baseline {
+                Some(b) => (**b).clone(),
+                None => self.top_level_baseline(),
+            };
+            let mut base = baseline_key.untrimmed_build_options();
+            if !to.fragments.contains_key(build_options::TEST_OPTIONS) {
+                base = base.trim_test_configuration();
+            }
+            let (native, starlark) = to.diff_against(&base);
+            let mut explicit: Vec<&str> = vec!["compilation_mode", "platform_suffix"];
+            // `handlePlatformCpuDescriptor` / `Fragment.processForOutputPathMnemonic`.
+            if self.platforms.len() > 1 {
+                // multi-platform: nothing explicit, so the platforms feed the hash.
+            } else if self.platform_in_output_dir() {
+                explicit.push("platforms");
+            } else {
+                explicit.push("cpu");
+            }
+            explicit.extend([
+                "cc_output_directory_tag",
+                "Android configuration distinguisher",
+            ]);
+            chosen_native = native
+                .into_iter()
+                .filter(|n| !explicit.contains(&n.as_str()))
+                .collect();
+            chosen_starlark = starlark;
+        }
+        let mut to_hash: BTreeMap<String, Option<String>> = BTreeMap::new();
+        for name in chosen_native {
+            // Options absent from a trimmed configuration are skipped.
+            let Some((cls, _)) = build_options::find_option(&name) else {
+                continue;
+            };
+            if !to.fragments.contains_key(cls) {
+                continue;
+            }
+            let value = match to.get(&name) {
+                None | Some(build_options::ConfigValue::Null) => None,
+                Some(v) => Some(v.display()),
+            };
+            to_hash.insert(format!("//command_line_option:{name}"), value);
+        }
+        for label in chosen_starlark {
+            let value = to.starlark.get(&label).cloned();
+            to_hash.insert(label, value);
+        }
+        Some(
+            to_hash
+                .into_iter()
+                .map(|(k, v)| match v {
+                    Some(v) => format!("{k}={v}"),
+                    None => format!("{k}@null"),
+                })
+                .collect(),
+        )
+    }
+
     /// Output directory name: `<cpu>-<compilation_mode>[-<platform_suffix>][-ST-<hash>]`, e.g.
     /// `darwin_arm64-fastbuild`, `darwin_arm64-opt-exec`.
     pub fn mnemonic(&self) -> String {
@@ -901,6 +1091,9 @@ impl BuildConfigurationKey {
             return "fastbuild-noconfig".to_string();
         }
         let base = self.base_mnemonic();
+        if let Some(entries) = self.scheme_st_entries() {
+            return Self::with_st_hash(base, &entries);
+        }
         if self.transition_changes.is_empty() {
             return base;
         }
@@ -927,6 +1120,9 @@ impl BuildConfigurationKey {
     pub fn config_display_mnemonic(&self) -> String {
         if self.core_only {
             return "fastbuild-noconfig".to_string();
+        }
+        if let Some(entries) = self.scheme_st_entries() {
+            return Self::with_st_hash(self.base_mnemonic(), &entries);
         }
         let platform_in_output_dir = self.platform_in_output_dir();
         let entries: Vec<String> = self
@@ -3309,6 +3505,77 @@ mod tests {
         assert_eq!(hashed, format!("platform-{:X}-fastbuild", h as u32));
         cfg.platforms = vec!["//p:a".into(), "//p:b".into()];
         assert_eq!(cfg.base_mnemonic(), "multi-platform-fastbuild");
+    }
+
+    fn with_naming_scheme(cfg: &mut BuildConfigurationKey, scheme: &str) {
+        cfg.native.insert(
+            "experimental_output_directory_naming_scheme".into(),
+            NativeSetting {
+                raw: scheme.into(),
+                value: build_options::ConfigValue::Scalar(scheme.to_ascii_uppercase()),
+            },
+        );
+    }
+
+    #[test]
+    fn legacy_naming_scheme_hashes_affected_options_with_current_values() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        cfg.transition_baseline
+            .insert("//command_line_option:copt".into(), Some("[]".into()));
+        cfg.transition_changes
+            .insert("//command_line_option:copt".into(), "[-O2]".into());
+        // Default (dynamic baseline): the diff drives the hash.
+        let default_name = cfg.mnemonic();
+        with_naming_scheme(&mut cfg, "legacy");
+        let expected = format!(
+            "{host_cpu}-fastbuild-{}",
+            transition_directory_name_fragment(["//command_line_option:copt=[-O2]"])
+        );
+        assert_eq!(cfg.mnemonic(), expected);
+        assert_eq!(cfg.mnemonic(), default_name);
+        // A touched option whose value went back to the baseline is still part of the hash in
+        // legacy mode (`affected by Starlark transition` never shrinks).
+        cfg.transition_changes.clear();
+        assert_eq!(
+            cfg.mnemonic(),
+            format!(
+                "{host_cpu}-fastbuild-{}",
+                transition_directory_name_fragment(["//command_line_option:copt=[]"])
+            )
+        );
+        // No transition, no hash.
+        cfg.transition_baseline.clear();
+        assert_eq!(cfg.mnemonic(), format!("{host_cpu}-fastbuild"));
+    }
+
+    #[test]
+    fn diff_against_baseline_scheme_hashes_exec_diff_against_top_level() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        with_naming_scheme(&mut cfg, "diff_against_baseline");
+        // Non-exec configurations without transitions are the baseline.
+        assert_eq!(cfg.mnemonic(), format!("{host_cpu}-fastbuild"));
+        let exec = cfg.to_exec();
+        let entries = exec.scheme_st_entries().expect("exec uses the scheme");
+        assert!(entries.contains(&"//command_line_option:is exec configuration=true".to_string()));
+        for explicit in ["compilation_mode", "platform_suffix", "platforms", "cpu"] {
+            assert!(
+                !entries
+                    .iter()
+                    .any(|e| e.starts_with(&format!("//command_line_option:{explicit}="))),
+                "{explicit} is explicit in the directory name: {entries:?}"
+            );
+        }
+        let name = exec.mnemonic();
+        assert!(
+            name.starts_with(&format!("{host_cpu}-opt-exec-ST-")),
+            "{name}"
+        );
+        // The default scheme diffs against the post-exec baseline: no hash for the bare exec config.
+        let mut dynamic = cfg.clone();
+        with_naming_scheme(&mut dynamic, "diff_against_dynamic_baseline");
+        assert_eq!(dynamic.to_exec().mnemonic(), format!("{host_cpu}-opt-exec"));
     }
 
     #[test]
