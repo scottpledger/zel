@@ -196,6 +196,7 @@ toolchain(
         experimental_repository_ctx_execute_wasm: false,
         experimental_sibling_repository_layout: false,
         incompatible_enable_deprecated_label_apis: true,
+        incompatible_stop_exporting_language_modules: false,
         incompatible_no_implicit_watch_label: true,
         isolated_extension_usages: false,
         single_package_toolchain_binding: false,

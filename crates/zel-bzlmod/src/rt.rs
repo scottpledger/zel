@@ -38,6 +38,7 @@ pub struct ExternalOptions {
     pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
+    pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// `--incompatible_require_repo_extension_metadata`: `false`, `all` or `root`.
@@ -69,6 +70,7 @@ impl Default for ExternalOptions {
             isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
+            incompatible_stop_exporting_language_modules: false,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             require_repo_extension_metadata: "false".to_string(),
@@ -1304,6 +1306,8 @@ impl Rt {
         cfg.sibling_repository_layout = self.opts.experimental_sibling_repository_layout;
         cfg.incompatible_enable_deprecated_label_apis =
             self.opts.incompatible_enable_deprecated_label_apis;
+        cfg.incompatible_stop_exporting_language_modules =
+            self.opts.incompatible_stop_exporting_language_modules;
         // Helper .bzl files evaluated by the loader call repository rules and `repository_ctx` /
         // `module_ctx` methods; those belong to this runtime.
         let rt_o = Arc::downgrade(self);
