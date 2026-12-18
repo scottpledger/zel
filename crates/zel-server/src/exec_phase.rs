@@ -551,6 +551,16 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
     Ok(())
 }
 
+/// Live persistent workers of `output_base` (`WorkerProcessMetricsCollector.collectMetrics`).
+pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::WorkerMetricsRow> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.live_worker_metrics())
+        .unwrap_or_default()
+}
+
 /// `WorkerMetricsInfoItem.get`: one line per live persistent worker of `output_base`, or the "none" message.
 pub fn worker_metrics_text(output_base: &str) -> String {
     let rows: Vec<_> = WORKER_POOLS

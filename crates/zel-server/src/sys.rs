@@ -684,6 +684,54 @@ pub fn system_memory_used_bytes() -> Option<u64> {
     }
 }
 
+/// Cumulative network counters over non-loopback interfaces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct NetworkCounters {
+    pub bytes_recv: u64,
+    pub bytes_sent: u64,
+    pub packets_recv: u64,
+    pub packets_sent: u64,
+}
+
+/// Cumulative byte and packet counters (`NetworkMetricsCollector`); Linux only.
+pub fn system_network_counters() -> Option<NetworkCounters> {
+    #[cfg(target_os = "linux")]
+    {
+        parse_net_dev_counters(&std::fs::read_to_string("/proc/net/dev").ok()?)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
+#[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+fn parse_net_dev_counters(text: &str) -> Option<NetworkCounters> {
+    let mut total = NetworkCounters::default();
+    let mut found = false;
+    for line in text.lines().skip(2) {
+        let Some((iface, values)) = line.split_once(':') else {
+            continue;
+        };
+        if iface.trim() == "lo" {
+            continue;
+        }
+        let values: Vec<u64> = values
+            .split_whitespace()
+            .filter_map(|v| v.parse().ok())
+            .collect();
+        if values.len() < 10 {
+            continue;
+        }
+        total.bytes_recv = total.bytes_recv.saturating_add(values[0]);
+        total.packets_recv = total.packets_recv.saturating_add(values[1]);
+        total.bytes_sent = total.bytes_sent.saturating_add(values[8]);
+        total.packets_sent = total.packets_sent.saturating_add(values[9]);
+        found = true;
+    }
+    found.then_some(total)
+}
+
 /// Cumulative received/transmitted bytes over non-loopback interfaces on Linux.
 pub fn system_network_bytes() -> Option<(u64, u64)> {
     #[cfg(target_os = "linux")]

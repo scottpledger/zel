@@ -46,6 +46,22 @@ struct ActionSpan {
     outputs: Vec<String>,
 }
 
+/// Removes `, Critical Path: <n>s` from every `INFO: Elapsed time: ...` line of `text`.
+fn strip_critical_path_item(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            match body.strip_prefix("INFO: Elapsed time: ") {
+                Some(rest) => match rest.find(", Critical Path: ") {
+                    Some(i) => format!("INFO: Elapsed time: {}{}", &rest[..i], &line[body.len()..]),
+                    None => line.to_string(),
+                },
+                None => line.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
 /// action completed for `--progress_report_interval` seconds (10, 30, then 60 by default).
 struct InactivityWatchdog {
@@ -401,6 +417,11 @@ pub(crate) struct BuildObserver {
     record_skyframe_metrics: bool,
     /// `PackageMetricsModule` recorder, when `--experimental_publish_package_metrics_in_bep`.
     package_metrics: Option<crate::package_metrics::SharedRecorder>,
+    /// `NetworkMetricsCollector` for this command (where the platform has counters).
+    network: std::sync::Mutex<Option<crate::network_metrics::NetworkUsage>>,
+    /// Worker pool counters at command start (`WorkerPoolStats` are per invocation).
+    worker_counters_at_start:
+        std::collections::HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
     /// `--progress_report_interval` (seconds, 0 = default back-off).
     progress_report_interval: i32,
     watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
@@ -978,6 +999,12 @@ impl BuildObserver {
             record_all_mnemonics,
             record_skyframe_metrics,
             package_metrics,
+            network: std::sync::Mutex::new(
+                bep_enabled
+                    .then(crate::network_metrics::NetworkUsage::start)
+                    .flatten(),
+            ),
+            worker_counters_at_start: zel_sandbox::worker::worker_pool_counters(),
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
@@ -1591,6 +1618,15 @@ impl BuildObserver {
         self.profiler.mark_phase(phase);
     }
 
+    /// `BuildSummaryStatsModule`: without critical path profiling the `Elapsed time` line has no
+    /// `Critical Path` item.
+    fn without_critical_path(&self, text: &str) -> String {
+        if self.critical_path_profiling {
+            return text.to_string();
+        }
+        strip_critical_path_item(text)
+    }
+
     /// Converts the complete console lines written to `stderr` since the last call into events
     /// right away, so that the UI output reaches the client *while the command runs* (the daemon
     /// drains the UI buffer, see `live.rs`). `finish` handles whatever remains.
@@ -1600,7 +1636,7 @@ impl BuildObserver {
         };
         // The lines are consumed: `finish` only sees what is written afterwards.
         let chunk: Vec<u8> = stderr.drain(..=last_nl).collect();
-        let text = String::from_utf8_lossy(&chunk).into_owned();
+        let text = self.without_critical_path(&String::from_utf8_lossy(&chunk));
         for e in ui::events_from_console_text(&text) {
             self.reporter.handle(e);
         }
@@ -1684,7 +1720,7 @@ impl BuildObserver {
                     continue;
                 }
             }
-            for e in ui::events_from_console_text(line) {
+            for e in ui::events_from_console_text(&self.without_critical_path(line)) {
                 self.reporter.handle(e);
             }
         }
@@ -2437,6 +2473,81 @@ impl BuildObserver {
             m.set_msg("remote_analysis_cache_statistics", ra);
         }
 
+        // NetworkMetrics
+        if let Some(stats) = self
+            .network
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|usage| usage.finish())
+        {
+            let mut sys =
+                Msg::new("build_event_stream.BuildMetrics.NetworkMetrics.SystemNetworkStats");
+            sys.set_uint("bytes_sent", stats.bytes_sent);
+            sys.set_uint("bytes_recv", stats.bytes_recv);
+            sys.set_uint("packets_sent", stats.packets_sent);
+            sys.set_uint("packets_recv", stats.packets_recv);
+            sys.set_uint("peak_bytes_sent_per_sec", stats.peak_bytes_sent_per_sec);
+            sys.set_uint("peak_bytes_recv_per_sec", stats.peak_bytes_recv_per_sec);
+            sys.set_uint("peak_packets_sent_per_sec", stats.peak_packets_sent_per_sec);
+            sys.set_uint("peak_packets_recv_per_sec", stats.peak_packets_recv_per_sec);
+            let mut nm = Msg::new("build_event_stream.BuildMetrics.NetworkMetrics");
+            nm.set_msg("system_network_stats", sys);
+            m.set_msg("network_metrics", nm);
+        }
+
+        // WorkerMetrics / WorkerPoolMetrics
+        {
+            let rows = crate::exec_phase::live_worker_rows(&self.output_base);
+            let now_ms = zel_events::now_millis();
+            for r in &rows {
+                let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
+                wm.set_uint("worker_ids", r.worker_id);
+                wm.set_uint("process_id", r.pid as u64);
+                wm.set_str("mnemonic", r.mnemonic.clone());
+                wm.set_bool("is_multiplex", r.multiplex);
+                wm.set_bool("is_sandbox", r.sandboxed);
+                wm.set_bool("is_measurable", true);
+                wm.set_int("worker_key_hash", r.key_hash as i64);
+                wm.set_enum("worker_status", "ALIVE");
+                wm.set_int("actions_executed", r.actions_executed as i64);
+                let mut ws = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics.WorkerStats");
+                ws.set_int("collect_time_in_ms", now_ms);
+                if let Some(bytes) = crate::sys::process_resident_bytes(r.pid) {
+                    ws.set_int("worker_memory_in_kb", (bytes / 1024) as i64);
+                }
+                wm.set_msg("worker_stats", ws);
+                m.set_msg("worker_metrics", wm);
+            }
+            let mut pools = Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics");
+            let mut counters: Vec<_> = zel_sandbox::worker::worker_pool_counters()
+                .into_iter()
+                .collect();
+            counters.sort_by_key(|(hash, _)| *hash);
+            for (hash, now) in counters {
+                let before = self.worker_counters_at_start.get(&hash);
+                let created = now.created.saturating_sub(before.map_or(0, |b| b.created));
+                let destroyed = now
+                    .destroyed
+                    .saturating_sub(before.map_or(0, |b| b.destroyed));
+                let alive = rows.iter().filter(|r| r.key_hash == hash).count() as i64;
+                if created == 0 && destroyed == 0 && alive == 0 {
+                    continue;
+                }
+                let mut ps =
+                    Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics.WorkerPoolStats");
+                ps.set_int("hash", hash as i32 as i64);
+                ps.set_str("mnemonic", now.mnemonic.clone());
+                ps.set_int("created_count", created as i64);
+                // The reason a worker was destroyed is not tracked.
+                ps.set_int("destroyed_count", destroyed as i64);
+                ps.set_int("unknown_destroyed_count", destroyed as i64);
+                ps.set_int("alive_count", alive);
+                pools.set_msg("worker_pool_stats", ps);
+            }
+            m.set_msg("worker_pool_metrics", pools);
+        }
+
         // MemoryMetrics
         let mut mem = Msg::new("build_event_stream.BuildMetrics.MemoryMetrics");
         if self.memory_profile {
@@ -2705,6 +2816,21 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn critical_path_item_is_stripped_from_elapsed_time_lines() {
+        assert_eq!(
+            strip_critical_path_item(
+                "INFO: Found 1 target...\nINFO: Elapsed time: 1.234s, Critical Path: 0.50s\nINFO: 3 processes.\n"
+            ),
+            "INFO: Found 1 target...\nINFO: Elapsed time: 1.234s\nINFO: 3 processes.\n"
+        );
+        assert_eq!(
+            strip_critical_path_item("INFO: Elapsed time: 2.000s, Critical Path: 0.00s"),
+            "INFO: Elapsed time: 2.000s"
+        );
+        assert_eq!(strip_critical_path_item("other\n"), "other\n");
+    }
 
     #[test]
     fn watchdog_wait_times_back_off_unless_interval_is_set() {
