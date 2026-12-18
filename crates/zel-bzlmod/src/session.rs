@@ -1641,7 +1641,10 @@ fn fetch_targets(
 
     // 1. Initial repo discovery from target patterns (e.g. @@repo//pkg:target or @repo//pkg:target)
     for t in targets {
-        let t = t.trim_start_matches('-');
+        // Negative patterns don't cause their repositories to be fetched.
+        if t.starts_with('-') {
+            continue;
+        }
         if let Some(r) = t.strip_prefix("@@") {
             let (repo, _) = r.split_once("//").unwrap_or((r, ""));
             if !repo.is_empty() {
@@ -1683,7 +1686,19 @@ fn fetch_targets(
     let loader = rt.package_loader();
     let resolver =
         zel_packages::resolve::PatternResolver::new(loader.clone(), working_dir_rel.clone());
-    let outcome = resolver.resolve_patterns(targets);
+    // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
+    let resolve_inputs: Vec<String> = targets
+        .iter()
+        .filter(|t| {
+            // Keep main-repo negatives (`-@//pkg:t`, `-@@//pkg:t`); drop named external repos.
+            match t.strip_prefix("-@") {
+                Some(r) => r.trim_start_matches('@').starts_with("//"),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
+    let outcome = resolver.resolve_patterns(&resolve_inputs);
     for event in &outcome.events {
         rt.info(format!("WARNING: {}", event.message));
     }

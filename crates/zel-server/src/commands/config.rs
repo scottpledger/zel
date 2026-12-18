@@ -281,26 +281,14 @@ impl BlazeRuntime {
                 .iter()
                 .filter(|c| c.hash.starts_with(prefix))
                 .collect();
-            let mn_matches: Vec<&ConfigForOutput> = configs
-                .iter()
-                .filter(|c| {
-                    c.display_mnemonic.starts_with(prefix) || c.mnemonic.starts_with(prefix)
-                })
-                .collect();
-            let mut combined: Vec<&ConfigForOutput> = hash_matches.clone();
-            for m in &mn_matches {
-                if !combined.iter().any(|c| c.hash == m.hash) {
-                    combined.push(m);
-                }
-            }
-            match combined.len() {
-                1 => Ok(combined[0]),
+            // Bazel's `ConfigCommand.findConfigByPrefix` matches on the configuration checksum only.
+            match hash_matches.len() {
+                1 => Ok(hash_matches[0]),
                 0 => Err(format!("No configuration found with ID prefix {prefix}")),
-                _ if mn_matches.is_empty() => Err(format!(
+                _ => Err(format!(
                     "Configuration identifier '{prefix}' is ambiguous.\n'{prefix}' is a prefix of multiple configurations:\n {}\n\nUse a sufficient prefix to uniquely identify one configuration.",
                     hash_matches.iter().map(|c| c.hash.as_str()).collect::<Vec<_>>().join("\n ")
                 )),
-                _ => Err("Multiple configurations match this prefix. Please choose a specific checksum to disambiguate".into()),
             }
         };
         let residue = &parsed.targets;
