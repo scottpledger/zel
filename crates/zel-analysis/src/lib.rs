@@ -543,6 +543,8 @@ impl BuildConfigurationKey {
         let base = self.to_exec_on_host_platform();
         let mut untrimmed = base.clone();
         untrimmed.keep_test_exec = true;
+        // The untrimmed variant's exec transition ran on an untrimmed source (full_hash covers it).
+        untrimmed.refreeze_exec_suffix(false);
         let mut java = base;
         java.options.insert(
             "java_runtime_version".to_string(),
@@ -575,8 +577,10 @@ impl BuildConfigurationKey {
     /// platform suffix `exec`. The baseline for the `ST-<hash>` diff stays the original
     /// top-level configuration.
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
-        self.try_to_exec_for(exec_platform)
-            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).freeze_exec_suffix())
+        self.try_to_exec_for(exec_platform).unwrap_or_else(|_| {
+            self.to_exec_for_builtin(exec_platform)
+                .freeze_exec_suffix(self)
+        })
     }
 
     /// Like [`to_exec_for`](Self::to_exec_for) but reports a custom
@@ -593,23 +597,43 @@ impl BuildConfigurationKey {
         }
         let exec = self.to_exec_for_builtin(exec_platform);
         self.apply_custom_exec_config(exec)
-            .map(Self::freeze_exec_suffix)
+            .map(|e| e.freeze_exec_suffix(self))
     }
 
     /// Fixes `platform_suffix` for `--experimental_exec_configuration_distinguisher=full_hash`
     /// once the whole exec transition (built-in rewrite plus any custom transition) has run.
-    fn freeze_exec_suffix(mut self) -> Self {
+    fn freeze_exec_suffix(mut self, source: &Self) -> Self {
+        self.refreeze_exec_suffix(source.trims_tests());
+        self
+    }
+
+    /// Whether this configuration's options are test-trimmed (`TestTrimmingTransition`), as
+    /// [`build_options`](Self::build_options) decides.
+    fn trims_tests(&self) -> bool {
+        if self.core_only {
+            return false;
+        }
+        let trim = self
+            .untrimmed_build_options()
+            .get("trim_test_configuration")
+            .map(|v| v.display())
+            != Some("false".to_string());
+        trim && !((self.keep_test && !self.is_exec) || self.keep_test_exec)
+    }
+
+    /// Recomputes the frozen `full_hash` suffix for a source configuration that was (not)
+    /// test-trimmed.
+    fn refreeze_exec_suffix(&mut self, source_trimmed: bool) {
         self.exec_platform_suffix = None;
         if self
             .option_str("experimental_exec_configuration_distinguisher")
             .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
         {
             self.exec_platform_suffix = self
-                .untrimmed_build_options()
+                .untrimmed_options_for(Some(source_trimmed))
                 .get("platform_suffix")
                 .map(|v| v.display());
         }
-        self
     }
 
     fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
@@ -1303,6 +1327,12 @@ impl BuildConfigurationKey {
     /// test-capable target configuration (all fragments incl. `TestOptions`); for exec
     /// configurations the result of the exec transition (already test-trimmed).
     pub fn untrimmed_build_options(&self) -> build_options::BuildOptions {
+        self.untrimmed_options_for(None)
+    }
+
+    /// [`untrimmed_build_options`](Self::untrimmed_build_options); `source_trimmed` overrides whether
+    /// an exec configuration's source was test-trimmed (default: it was unless `keep_test_exec`).
+    fn untrimmed_options_for(&self, source_trimmed: Option<bool>) -> build_options::BuildOptions {
         use build_options::{find_option, BuildOptions, ConfigValue};
         let host_cpu = build_options::auto_host_cpu();
         let mut o = BuildOptions::defaults(host_cpu);
@@ -1463,8 +1493,10 @@ impl BuildConfigurationKey {
             // The source configuration is test-trimmed unless the exec transition applies directly
             // to a test target's attribute (`TestTrimmingTransition` runs after the exec transition
             // on the exec result, so `full_hash` covers the source's trimming state).
-            let source_trimmed = !self.keep_test_exec
-                && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into());
+            let source_trimmed = source_trimmed.unwrap_or_else(|| {
+                !self.keep_test_exec
+                    && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into())
+            });
             let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
                 if let Some((_, opt)) = find_option(name) {
@@ -3597,6 +3629,29 @@ mod tests {
         let mut dynamic = cfg.clone();
         with_naming_scheme(&mut dynamic, "diff_against_dynamic_baseline");
         assert_eq!(dynamic.to_exec().mnemonic(), format!("{host_cpu}-opt-exec"));
+    }
+
+    #[test]
+    fn full_hash_covers_test_options_only_for_untrimmed_sources() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        cfg.native.insert(
+            "experimental_exec_configuration_distinguisher".into(),
+            NativeSetting {
+                raw: "full_hash".into(),
+                value: build_options::ConfigValue::Scalar("FULL_HASH".into()),
+            },
+        );
+        let trimmed = cfg.to_exec().base_mnemonic();
+        // A test rule keeps `TestOptions`: its exec transition hashes the untrimmed options.
+        let mut test_cfg = cfg.clone();
+        test_cfg.keep_test = true;
+        let untrimmed = test_cfg.to_exec().base_mnemonic();
+        assert_ne!(trimmed, untrimmed);
+        // The coverage tools' untrimmed exec variant follows the same rule.
+        let tools = cfg.coverage_tool_configs();
+        assert_eq!(tools[0].base_mnemonic(), untrimmed);
+        assert_eq!(tools[1].base_mnemonic(), trimmed);
     }
 
     #[test]
