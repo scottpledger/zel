@@ -6066,10 +6066,11 @@ fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
         return argv[..argv.len() - tail.len()].to_vec();
     }
     if argv.len() == 3 && argv[1] == b"-c" {
-        let suffix: String = residue
-            .iter()
-            .map(|a| format!(" {}", shell_escape_word(a)))
-            .collect();
+        let mut suffix = String::new();
+        for a in residue {
+            suffix.push(' ');
+            suffix.push_str(&shell_escape_word(a));
+        }
         if let Some(cmd) = argv[2].strip_suffix(suffix.as_bytes()) {
             let mut out = argv.to_vec();
             out[2] = cmd.to_vec();
