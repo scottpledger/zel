@@ -530,7 +530,8 @@ impl BlazeRuntime {
             stdout.push(b'\n');
         }
         if flag("action_cache") {
-            if let Ok(cache) = self.action_cache.lock() {
+            {
+                let cache = &*self.action_cache;
                 cache.dump(stdout);
             }
             stdout.push(b'\n');

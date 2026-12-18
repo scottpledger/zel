@@ -287,7 +287,7 @@ pub struct BlazeRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
-    pub action_cache: Mutex<CompactPersistentActionCache>,
+    pub action_cache: Arc<CompactPersistentActionCache>,
     pub server_pid: u32,
     pub shutdown_requested: AtomicBool,
     /// Set by `clean` when a local deletion failed (`OUTPUT_BASE_DELETE_FAILURE`).
@@ -580,7 +580,7 @@ impl BlazeRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
-            action_cache: Mutex::new(action_cache),
+            action_cache: Arc::new(action_cache),
             server_pid,
             shutdown_requested: AtomicBool::new(false),
             clean_delete_failed: AtomicBool::new(false),
@@ -1692,6 +1692,101 @@ impl BlazeRuntime {
 
     /// Runs a build/test command inside a [`observability::BuildObserver`], so every exit path
     /// gets the terminal UI pipeline, the BEP stream (files / BES) and the JSON trace profile.
+    /// Prepares execution and starts the streaming executor for an overlapped (Skymeld) build.
+    /// Returns `None` when any preparation step fails: the sequential path then runs and reports
+    /// the problem as usual.
+    fn start_streaming_execution<'a>(
+        &'a self,
+        execroot: &PathFragment,
+        parsed: &'a ParsedCommandOptions,
+        config: &zel_analysis::BuildConfigurationKey,
+        package_roots: &[zel_vfs::PathFragment],
+        reporter: &Arc<zel_events::Reporter>,
+        implicit_labels: &std::collections::HashSet<String>,
+    ) -> Option<(
+        exec_phase::PreparedExecution,
+        Vec<u8>,
+        skymeld::StreamingSession<'a>,
+    )> {
+        let _ = implicit_labels;
+        let execroot = execroot.clone();
+        let cpu = config.cpu.as_str();
+        let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
+        let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
+        // The forest links the workspace's top-level entries; the sources each target needs are
+        // staged as it is analyzed.
+        plant_symlink_forest(
+            self.fs.as_ref(),
+            &self.dirs.workspace_dir,
+            &execroot,
+            &self.dirs.output_path(),
+            &bin_dir,
+            &testlogs_dir,
+            &[],
+            package_roots,
+            crate::commands::product_name(),
+        )
+        .ok()?;
+        self.write_workspace_status_files(parsed, &self.dirs.output_path())
+            .ok()?;
+        let bt_dir = std::path::PathBuf::from(
+            self.dirs
+                .output_base
+                .get_relative_str("external/bazel_tools")
+                .path_string(),
+        );
+        if !bt_dir.join("tools/genrule/genrule-setup.sh").exists() {
+            let _ = zel_bazel_tools::materialize(&bt_dir);
+        }
+        zel_exec::layout::plant_external_repo_links_with_layout(
+            &std::path::PathBuf::from(execroot.path_string()),
+            &std::path::PathBuf::from(self.dirs.output_base.path_string()),
+            parsed
+                .get_bool("experimental_sibling_repository_layout")
+                .unwrap_or(false),
+        )
+        .ok()?;
+        let mut prep_stderr = Vec::new();
+        let prep = exec_phase::prepare_execution(
+            &[],
+            parsed,
+            &execroot,
+            &self.dirs.workspace_dir,
+            &self.fs,
+            reporter,
+            &std::collections::HashSet::new(),
+            &mut prep_stderr,
+            &self.client_env(),
+        )
+        .ok()?;
+        if prep.runtime.as_ref().is_some_and(|rt| rt.remote.is_some()) {
+            return None;
+        }
+        reporter.defer_action_events();
+        let executor = skymeld::StreamingExecutor::start(
+            prep.jobs,
+            parsed.keep_going,
+            execroot.clone(),
+            prep.fs.clone(),
+            self.action_cache.clone(),
+            reporter.clone(),
+            prep.opts.clone(),
+        )
+        .ok()?;
+        let session = skymeld::StreamingSession::new(
+            executor,
+            reporter.clone(),
+            parsed,
+            prep.opts.clone(),
+            self.fs.as_ref(),
+            self.dirs.workspace_dir.clone(),
+            execroot,
+            self.dirs.output_base.clone(),
+            package_roots.to_vec(),
+        );
+        Some((prep, prep_stderr, session))
+    }
+
     fn cmd_build_or_test(
         &self,
         command: &str,
@@ -2516,11 +2611,48 @@ impl BlazeRuntime {
             return ExitCode::SUCCESS;
         }
         let pre_analysis_len = stderr.len();
+        // Skymeld: when the build allows it, execution starts while analysis is still running.
+        let package_roots = build_loader.config().lookup.package_roots.clone();
+        let stream_execroot = self.dirs.execroot();
+        let mut stream_prep: Option<(exec_phase::PreparedExecution, Vec<u8>)> = None;
+        let mut stream_session: Option<skymeld::StreamingSession<'_>> = None;
+        let workspace_is_only_root = package_roots.len() <= 1
+            && package_roots
+                .first()
+                .is_none_or(|r| r == &self.dirs.workspace_dir);
+        if skymeld::can_overlap(
+            &parsed,
+            command,
+            skymeld.enabled,
+            workspace_is_only_root,
+            resolved_targets.len(),
+        ) {
+            if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
+                &stream_execroot,
+                &parsed,
+                &config,
+                &package_roots,
+                reporter,
+                &implicit_labels,
+            ) {
+                stream_prep = Some((prep, prep_stderr));
+                stream_session = Some(session);
+            }
+        }
         let analysis = {
             let _prof = obs
                 .profiler
                 .profile(zel_events::profiler::ProfilerTask::INFO, "analyze_roots");
-            match self.analyze_roots(&parsed, &build_loader, &resolved_targets, &config, stderr) {
+            match self.analyze_roots_with_hook(
+                &parsed,
+                &build_loader,
+                &resolved_targets,
+                &config,
+                stderr,
+                stream_session
+                    .as_mut()
+                    .map(|s| s as &mut dyn skymeld::RootAnalysisHook),
+            ) {
                 Ok(a) => a,
                 Err(code) => {
                     // The workspace status action is a dependency of the whole build and fails
@@ -2832,6 +2964,8 @@ impl BlazeRuntime {
             self.dirs.execroot().path_string(),
             &bep_targets,
         );
+        // Action events of the overlapped execution were held until analysis was reported.
+        reporter.flush_deferred_action_events();
 
         let explain_present = parsed.get_str("explain").is_some();
         let mut printed_test_targets_count = false;
@@ -2868,7 +3002,11 @@ impl BlazeRuntime {
         }
 
         let cpu = config.cpu.as_str();
-        let execroot = self.dirs.execroot();
+        let execroot = if stream_session.is_some() {
+            stream_execroot.clone()
+        } else {
+            self.dirs.execroot()
+        };
         let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
         let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
 
@@ -2915,17 +3053,24 @@ impl BlazeRuntime {
                 zel_events::profiler::ProfilerTask::INFO,
                 format!("plant_symlink_forest(n={})", source_artifacts.len()),
             );
-            if let Err(e) = plant_symlink_forest(
-                self.fs.as_ref(),
-                &self.dirs.workspace_dir,
-                &execroot,
-                &self.dirs.output_path(),
-                &bin_dir,
-                &testlogs_dir,
-                &source_artifacts,
-                &build_loader.config().lookup.package_roots,
-                crate::commands::product_name(),
-            ) {
+            // An overlapped build planted the forest up front and staged sources incrementally;
+            // planting again would unlink entries that running actions read.
+            // (An abandoned run has no executor left, so the regular pass is safe and needed.)
+            if let Err(e) = if stream_session.as_ref().is_some_and(|s| !s.abandoned) {
+                Ok(())
+            } else {
+                plant_symlink_forest(
+                    self.fs.as_ref(),
+                    &self.dirs.workspace_dir,
+                    &execroot,
+                    &self.dirs.output_path(),
+                    &bin_dir,
+                    &testlogs_dir,
+                    &source_artifacts,
+                    &build_loader.config().lookup.package_roots,
+                    crate::commands::product_name(),
+                )
+            } {
                 writeln_bytes(
                     stderr,
                     &format!("ERROR: Source forest creation failed: {e}"),
@@ -2943,7 +3088,12 @@ impl BlazeRuntime {
             }
         }
 
-        if let Err(e) = self.write_workspace_status_files(&parsed, &self.dirs.output_path()) {
+        // An overlapped build wrote the status files up front; stamp actions may be reading them.
+        if let Err(e) = if stream_session.is_some() {
+            Ok(())
+        } else {
+            self.write_workspace_status_files(&parsed, &self.dirs.output_path())
+        } {
             // Remove the `INFO: Analyzed target ...` line when workspace status command fails before execution completes.
             if let Some(pos) = String::from_utf8_lossy(stderr).rfind("INFO: Analyzed ") {
                 stderr.truncate(pos);
@@ -3049,11 +3199,11 @@ impl BlazeRuntime {
         let workspace_name = workspace_name_owned.as_str();
         let use_action_cache = exec_phase::opt_bool(&parsed, "use_action_cache", true);
         let mut build_out = {
-            let cache_guard = self.action_cache.lock().unwrap();
+            let cache_guard = &*self.action_cache;
             let dummy_cache =
                 zel_exec::action_cache::CompactPersistentActionCache::new().without_statistics();
             let action_cache = if use_action_cache {
-                &*cache_guard
+                cache_guard
             } else {
                 &dummy_cache
             };
@@ -3064,18 +3214,58 @@ impl BlazeRuntime {
                 .filter(|c| !implicit_labels.contains(&c.label.canonical_form()))
                 .map(|c| c.label.canonical_form())
                 .collect();
-            let out = exec_phase::run_build_actions(
-                &configured_targets,
-                &parsed,
-                &execroot,
-                &self.dirs.workspace_dir,
-                &self.fs,
-                action_cache,
-                reporter,
-                &top_level_set,
-                stderr,
-                &self.client_env(),
-            );
+            let streamed = match (stream_session.as_mut(), stream_prep.take()) {
+                (Some(session), Some((prep, prep_stderr))) => {
+                    session.finish().map(|sched| (prep, prep_stderr, sched))
+                }
+                _ => None,
+            };
+            let out = match streamed {
+                Some((prep, prep_stderr, sched)) => {
+                    stderr.extend_from_slice(&prep_stderr);
+                    // An action lost an input: only the batch scheduler rewinds. The actions that
+                    // already ran are cache hits, and their events are reported a second time.
+                    let lost_inputs = sched.actions.iter().any(|a| {
+                        a.outcome
+                            .as_ref()
+                            .and_then(|o| o.failure.as_ref())
+                            .is_some_and(|f| !f.lost_inputs.is_empty())
+                    });
+                    let sched = if lost_inputs {
+                        exec_phase::execute_prepared(
+                            &prep,
+                            &configured_targets,
+                            &parsed,
+                            &execroot,
+                            action_cache,
+                            reporter,
+                        )
+                    } else {
+                        sched
+                    };
+                    exec_phase::finish_execution(
+                        prep,
+                        sched,
+                        &configured_targets,
+                        &parsed,
+                        &execroot,
+                        &top_level_set,
+                        stderr,
+                    )
+                }
+                None => exec_phase::run_build_actions(
+                    &configured_targets,
+                    &parsed,
+                    &execroot,
+                    &self.dirs.workspace_dir,
+                    &self.fs,
+                    action_cache,
+                    reporter,
+                    &top_level_set,
+                    stderr,
+                    &self.client_env(),
+                ),
+            };
             if use_action_cache {
                 let _ = action_cache.save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
             }
@@ -3573,10 +3763,10 @@ impl BlazeRuntime {
                 }
             }
             let out = {
-                let test_cache_guard = self.action_cache.lock().unwrap();
+                let test_cache_guard = &*self.action_cache;
                 let test_dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
                 let test_action_cache = if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
-                    &*test_cache_guard
+                    test_cache_guard
                 } else {
                     &test_dummy_cache
                 };

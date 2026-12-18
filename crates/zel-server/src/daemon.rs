@@ -981,7 +981,8 @@ pub fn serve_grpc(
             && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(10)
         {
             idle_tasks_done = true;
-            if let Ok(cache) = d.rt.action_cache.lock() {
+            {
+                let cache = &*d.rt.action_cache;
                 let _ = cache.save_to_disk(d.rt.fs.as_ref(), &d.rt.dirs.action_cache_file());
             }
         }
@@ -1153,7 +1154,8 @@ pub fn serve_grpc(
         && !d.rt.expunge_requested.load(Ordering::SeqCst)
         && !d.rt.skip_action_cache_save.load(Ordering::SeqCst)
     {
-        if let Ok(cache) = d.rt.action_cache.lock() {
+        {
+            let cache = &*d.rt.action_cache;
             let _ = cache.save_to_disk(d.rt.fs.as_ref(), &d.rt.dirs.action_cache_file());
         }
     }
