@@ -798,6 +798,8 @@ pub fn prepare_directories(
         let _ = writeln!(err, "FATAL: Output base directory '{}' could not be created. It exists but is not a directory.", output_base.display());
         return Err(fatal);
     }
+    // `ExcludePathFromBackup` (Time Machine; macOS only).
+    crate::platform_fs::exclude_path_from_backup(output_base, err);
     Ok(())
 }
 

@@ -18,6 +18,7 @@
 
 pub mod bazelisk;
 pub mod daemon_client;
+mod platform_fs;
 
 pub use bazelisk::{
     plan_invocation, BazeliskEnv, LauncherAction, ResolvedVersionSpec, VersionSource,
@@ -1015,6 +1016,11 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         Ok(v) => v,
         Err(code) => return code,
     };
+    // `WarnFilesystemType` runs once the locks are held, before the server is contacted.
+    platform_fs::warn_filesystem_type(
+        std::path::Path::new(output_base.path_string()),
+        stderr_writer,
+    );
     let wait_ms = install_wait_ms + output_wait_ms;
     let client_locks = daemon_client::ClientLocks {
         install_lock,
