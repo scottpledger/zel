@@ -70,11 +70,7 @@ static ASPECTS: Mutex<Vec<Option<Arc<AspectDef>>>> = Mutex::new(Vec::new());
 
 /// Registers a new aspect; the returned value is what `aspect()` evaluates to.
 pub fn register_aspect(mut def: AspectDef) -> Value {
-    static GC: std::sync::Once = std::sync::Once::new();
-    GC.call_once(|| {
-        zel_starlark::gc::register_host_registry(&AspectRegistry);
-        zel_starlark::gc::register_host_registry(&SubruleRegistry);
-    });
+    register_gc();
     let mut reg = ASPECTS.lock().unwrap();
     def.id = reg.len();
     let id = def.id;
@@ -119,6 +115,7 @@ pub struct SubruleDef {
 static SUBRULES: Mutex<Vec<Option<Arc<SubruleDef>>>> = Mutex::new(Vec::new());
 
 pub fn register_subrule(def: SubruleDef) -> Value {
+    register_gc();
     let mut reg = SUBRULES.lock().unwrap();
     reg.push(Some(Arc::new(def)));
     Value::Host("subrule".to_string(), (reg.len() - 1).to_string())
@@ -134,6 +131,14 @@ pub fn subrule_of(v: &Value) -> Option<Arc<SubruleDef>> {
             .flatten(),
         _ => None,
     }
+}
+
+fn register_gc() {
+    static GC: std::sync::Once = std::sync::Once::new();
+    GC.call_once(|| {
+        zel_starlark::gc::register_host_registry(&AspectRegistry);
+        zel_starlark::gc::register_host_registry(&SubruleRegistry);
+    });
 }
 
 fn host_index(v: &Value, want: &str) -> Option<usize> {

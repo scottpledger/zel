@@ -501,4 +501,31 @@ mod tests {
             "may be referenced from outside the graph"
         );
     }
+
+    #[test]
+    fn entry_loaded_into_a_live_module_survives_its_defining_module() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (weak_m, id, ctx_m) = eval_with_registry_entry();
+        // Another module that `load()`ed the handle: its globals now hold the id too.
+        let mut ctx_n = EvalContext::default();
+        ctx_n.globals.insert(
+            "handle".into(),
+            Value::Host("gc-test-mock".into(), id.to_string()),
+        );
+        ctx_n.eval_str("synced = 1").unwrap();
+        drop(ctx_m);
+        collect_unreachable_modules();
+        assert!(
+            MOCK.0.lock().unwrap()[id].is_some(),
+            "a live importer keeps the entry"
+        );
+        assert!(
+            weak_m.upgrade().is_some(),
+            "and, through it, the defining module"
+        );
+        drop(ctx_n);
+        collect_unreachable_modules();
+        assert!(MOCK.0.lock().unwrap()[id].is_none());
+        assert!(weak_m.upgrade().is_none());
+    }
 }
