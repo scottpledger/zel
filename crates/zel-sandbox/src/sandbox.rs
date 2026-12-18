@@ -3078,6 +3078,25 @@ fn sandbox_debug_output(sandbox_path: &Path, interactive: Option<&str>) -> Strin
     parts.join("\n")
 }
 
+/// Host-native lexical normalization (drops `.` and empty segments, folds `..`), like
+/// `FileSystem.getPath`; unlike `PathFragment`, applies no Windows rules on Unix hosts.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !out.has_root() {
+                    out.push("..");
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 /// `SandboxModule.computeSandboxBase`: `<output_base>/sandbox`, or
 /// `<resolved --sandbox_base>/<product>-sandbox.<sha256(output_base)>`.
 pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBuf {
@@ -3091,12 +3110,12 @@ pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBu
         // `getPath(options.sandboxBase).resolveSymbolicLinks()`, except on macOS where Bazel
         // leaves the path alone (https://github.com/bazelbuild/bazel/issues/13766).
         // `fileSystem.getPath` lexically normalizes `.`/`..`/`//` in either case.
-        let normalized = PathFragment::create(sandbox_base_opt);
-        let normalized = normalized.path_string();
+        let normalized = normalize_lexically(Path::new(sandbox_base_opt));
+        let normalized = normalized.as_path();
         let base = if cfg!(target_os = "macos") {
-            PathBuf::from(normalized)
+            normalized.to_path_buf()
         } else {
-            std::fs::canonicalize(normalized).unwrap_or_else(|_| PathBuf::from(normalized))
+            std::fs::canonicalize(normalized).unwrap_or_else(|_| normalized.to_path_buf())
         };
         base.join(dir)
     }
@@ -3198,6 +3217,11 @@ mod tests {
     fn sandbox_base_normalizes_dot_segments() {
         let p = compute_sandbox_base("/ob", "/nonexistent-zel/a/../b/./c");
         assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/b/c")));
+        #[cfg(unix)]
+        {
+            let p = compute_sandbox_base("/ob", "/nonexistent-zel/a\\b");
+            assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/a\\b")));
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
