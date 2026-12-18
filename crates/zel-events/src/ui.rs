@@ -2101,7 +2101,7 @@ impl UiEventHandler {
                     }
                     t.raw(&format!("... with {label}: "));
                     if bytes.len() <= self.s.opts.max_stdouterr_bytes {
-                        t.raw(&String::from_utf8_lossy(bytes));
+                        t.buf.extend_from_slice(bytes);
                     } else {
                         t.raw(&format!(
                             "{name} (<inline>) {} exceeds maximum size of --experimental_ui_max_stdouterr_bytes={} bytes; skipping\n",
@@ -2109,6 +2109,7 @@ impl UiEventHandler {
                             self.s.opts.max_stdouterr_bytes
                         ));
                     }
+                    // Bazel appends a newline unconditionally, even after a note ending in one.
                     t.raw("\n");
                 }
             }
@@ -2364,34 +2365,36 @@ impl UiEventHandler {
     }
 
     pub fn bep_transports_announced(&self, transports: Vec<(usize, String)>) {
+        let mut m = String::from("Transports announced:");
+        for (_, n) in &transports {
+            m.push(' ');
+            m.push_str(n);
+        }
+        // Track first, then log (as `UiEventHandler.buildEventTransportsAnnounced`), so the
+        // redrawn progress bar already reflects the new state.
+        self.with_state(|st| st.tracker.bep_transports_announced(transports));
         if self.s.opts.debug_all_events {
-            let mut m = String::from("Transports announced:");
-            for (_, n) in &transports {
-                m.push(' ');
-                m.push_str(n);
-            }
             self.handle(&Event::info(m));
         }
-        self.with_state(|st| st.tracker.bep_transports_announced(transports));
     }
 
     pub fn bep_transport_closed(&self, id: usize) {
-        if self.s.opts.debug_all_events {
-            let name = self
-                .s
-                .state
-                .lock()
-                .unwrap()
+        let name = {
+            let mut st = self.s.state.lock().unwrap();
+            let name = st
                 .tracker
                 .bep_transports
                 .iter()
                 .find(|(i, _)| *i == id)
                 .map(|(_, n)| n.clone());
+            st.tracker.bep_transport_closed(id);
+            name
+        };
+        if self.s.opts.debug_all_events {
             if let Some(name) = name {
                 self.handle(&Event::info(format!("Transport {name} closed")));
             }
         }
-        self.with_state(|st| st.tracker.bep_transport_closed(id));
     }
 
     /// `buildComplete`: emits the completion INFO/ERROR line and stops progress.
