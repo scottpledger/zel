@@ -1257,6 +1257,18 @@ impl Rt {
             );
             st.bzl_deps.insert(key.to_string(), (sha, children));
         }
+        // Provider symbols bound at module scope get their exported key (`<bzl label>%<name>`), also
+        // when assigned inside a top-level `if`/`for` (not recorded in `exported_assignments`), so
+        // instances created before the export resolve to the same key.
+        for (n, v) in &ctx.globals {
+            if let Value::Host(kind, id) = v {
+                if kind == "provider" {
+                    if let Ok(idx) = id.parse::<usize>() {
+                        let _ = zel_packages::provider::export_provider(idx, n, key);
+                    }
+                }
+            }
+        }
         for pass_private in [false, true] {
             for (n, v) in &ctx.exported_assignments {
                 if n.starts_with('_') != pass_private {
@@ -1274,11 +1286,6 @@ impl Rt {
                                     }
                                 }
                             }
-                        }
-                        "provider" => {
-                            // Assign the exported key (`<bzl label>%<name>`) so instances created
-                            // before the export resolve to the same provider key.
-                            let _ = zel_packages::provider::export_provider(idx, n, key);
                         }
                         "module_extension" if !pass_private => {
                             if let Some(d) = st.ext_defs.get_mut(idx) {
