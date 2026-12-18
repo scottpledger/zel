@@ -3245,11 +3245,10 @@ fn format_cquery(
                         lp(&g.label),
                         g.tname,
                     ));
-                    if popts.transitions == "full"
-                        && !g.to_cfgs.is_empty()
-                        && from_cfg_opt.is_some()
+                    if let Some(from_cfg) = from_cfg_opt
+                        .as_ref()
+                        .filter(|_| popts.transitions == "full" && !g.to_cfgs.is_empty())
                     {
-                        let from_cfg = from_cfg_opt.as_ref().unwrap();
                         if g.to_cfgs.len() == 1 {
                             if g.to_cfgs[0].checksum() != from_cfg.checksum() {
                                 for diff_line in options_diff(from_cfg, &g.to_cfgs[0]) {

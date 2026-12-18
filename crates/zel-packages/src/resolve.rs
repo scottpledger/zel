@@ -29,7 +29,7 @@ use zel_vfs::{DirentType, PathFragment};
 /// Edit-distance based target-name suggestions (`TargetSuggester`).
 fn suggest_targets(input: &str, words: &[String]) -> String {
     let lower = input.to_lowercase();
-    let max = std::cmp::min(5, (input.chars().count() + 1) / 2);
+    let max = std::cmp::min(5, input.chars().count().div_ceil(2));
     if max == 0 {
         return String::new();
     }

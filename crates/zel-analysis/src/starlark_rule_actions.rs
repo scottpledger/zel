@@ -635,10 +635,9 @@ fn ctx_method(
                     }
                     let files = target_files(&ct);
                     let exe = ct.default_info.executable.clone();
-                    let expansion = if prefers_exe && exe.is_some() && files.len() != 1 {
-                        vec![exe.unwrap()]
-                    } else {
-                        files
+                    let expansion = match exe {
+                        Some(exe) if prefers_exe && files.len() != 1 => vec![exe],
+                        _ => files,
                     };
                     map.insert(key_label, expansion);
                 }

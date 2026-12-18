@@ -300,10 +300,7 @@ fn parse_blocks(lines: &[String]) -> (Vec<Block>, Vec<bool>) {
             let mut items: Vec<Vec<Block>> = Vec::new();
             let mut item_loose = false;
             let mut between_blank = false;
-            loop {
-                let Some((o, d, _, offset, first)) = list_marker(&lines[i]) else {
-                    break;
-                };
+            while let Some((o, d, _, offset, first)) = list_marker(&lines[i]) {
                 if o != ordered || d != delim {
                     break;
                 }
@@ -618,7 +615,7 @@ fn parse_inline(text: &str, refs: &HashMap<String, (String, Option<String>)>) ->
                         i = end + n;
                     }
                     None => {
-                        buf.extend(std::iter::repeat('`').take(n));
+                        buf.extend(std::iter::repeat_n('`', n));
                         i += n;
                     }
                 }
@@ -769,7 +766,7 @@ fn source_of(nodes: &[Node]) -> String {
                 s.push('`');
             }
             Node::Soft => s.push('\n'),
-            Node::Delim { ch, orig, .. } => s.extend(std::iter::repeat(*ch).take(*orig)),
+            Node::Delim { ch, orig, .. } => s.extend(std::iter::repeat_n(*ch, *orig)),
             Node::Open(c) => s.push(*c),
             _ => {}
         }

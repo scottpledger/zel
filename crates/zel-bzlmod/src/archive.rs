@@ -1513,10 +1513,15 @@ fn pax_sparse_map(value: &str) -> Result<Vec<(usize, usize)>, String> {
         .split(',')
         .map(sparse_number)
         .collect::<Result<_, _>>()?;
-    if numbers.len() % 2 != 0 {
+    if !numbers.len().is_multiple_of(2) {
         return Err("Invalid GNU sparse map".into());
     }
-    Ok(numbers.chunks_exact(2).map(|p| (p[0], p[1])).collect())
+    Ok(numbers
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|p| (p[0], p[1]))
+        .collect())
 }
 
 fn pax_sparse_data_map(data: &[u8]) -> Result<(usize, Vec<(usize, usize)>), String> {

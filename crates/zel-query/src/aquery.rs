@@ -540,7 +540,7 @@ fn test_runner_key(
         total_runs: native("runs_per_test")
             .and_then(|v| {
                 v.split('@')
-                    .last()
+                    .next_back()
                     .and_then(|x| x.trim().parse::<i32>().ok())
             })
             .unwrap_or(1),

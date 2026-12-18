@@ -16,7 +16,7 @@ bazel_dep(name = "rules_cc", version = "0.2.25")
 rust_toolchains = use_extension("@rules_rs//rs/toolchains:module_extension.bzl", "toolchains")
 rust_toolchains.toolchain(
     edition = "2021",
-    version = "1.85.0",
+    version = "1.100.1",
 )
 use_repo(rust_toolchains, "default_rust_toolchains")
 register_toolchains("@default_rust_toolchains//...")

@@ -238,6 +238,9 @@ impl RuleInstance {
     }
 }
 
+// `Rule` dominates the size by design (Bazel's Rule is also the large common case); boxing it
+// would add an indirection on every target access for no real saving.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
     Rule(RuleInstance),

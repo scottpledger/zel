@@ -769,20 +769,14 @@ fn query_developer_dir(version: &str, client_env: &BTreeMap<String, String>) -> 
     }
     let mut cmd = std::process::Command::new("/usr/bin/xcode-select");
     cmd.arg("-p").env_clear().envs(client_env);
-    let out = cmd.output().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("Failed to locate Xcode '{version}': {e}"),
-        )
-    })?;
+    let out = cmd
+        .output()
+        .map_err(|e| io::Error::other(format!("Failed to locate Xcode '{version}': {e}")))?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "xcode-locator failed for Xcode version '{version}': {}",
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "xcode-locator failed for Xcode version '{version}': {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
     }
     let val = trim_ascii_le_space(&String::from_utf8_lossy(&out.stdout)).to_string();
     cache
@@ -807,21 +801,13 @@ fn query_sdk_root(developer_dir: &str, apple_sdk_platform: &str) -> io::Result<S
     let out = cmd
         .args(["--sdk", &plat, "--show-sdk-path"])
         .output()
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("xcrun failed for SDK '{plat}': {e}"),
-            )
-        })?;
+        .map_err(|e| io::Error::other(format!("xcrun failed for SDK '{plat}': {e}")))?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "xcrun failed for SDK '{plat}' (status {}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "xcrun failed for SDK '{plat}' (status {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
     }
     let val = trim_ascii_le_space(&String::from_utf8_lossy(&out.stdout)).to_string();
     cache.lock().unwrap().insert(key, val.clone());
@@ -2142,7 +2128,7 @@ impl SandboxRunner {
         hooks: &ExecHooks,
     ) -> io::Result<(SandboxLayout, BTreeMap<String, String>)> {
         if let Some(err) = &self.always_writable_error {
-            return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+            return Err(io::Error::other(err.clone()));
         }
         // Held for the whole setup (input mapping reads and runfiles staging) so a concurrent
         // tool runfiles rebuild cannot remove entries underneath it. Not re-entrant: do not

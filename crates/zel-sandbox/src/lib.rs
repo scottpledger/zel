@@ -479,7 +479,7 @@ impl RunfilesTreeUpdater {
                     done = s.cv.wait(done).unwrap();
                 }
                 if let Some(Err(msg)) = &*done {
-                    return Err(io::Error::new(io::ErrorKind::Other, msg.clone()));
+                    return Err(io::Error::other(msg.clone()));
                 }
             }
         }

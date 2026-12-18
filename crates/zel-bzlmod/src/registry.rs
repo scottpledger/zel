@@ -646,19 +646,18 @@ impl Registry {
 
     /// `fetch_url` with URL rewriter support and registry prefix restored to the configured URL.
     fn fetch_ex(&self, url: &str, cacheable: bool) -> Result<Option<Vec<u8>>, String> {
-        let candidates = if (url.starts_with("http://") || url.starts_with("https://"))
-            && self.rewriter.is_some()
-        {
-            let amended = self.rewriter.as_ref().unwrap().amend(&[url.to_string()]);
-            if amended.is_empty() {
-                return Err(format!(
-                    "Error accessing registry {}: URL {url} blocked by downloader config",
-                    self.orig_url
-                ));
+        let candidates = match &self.rewriter {
+            Some(rewriter) if url.starts_with("http://") || url.starts_with("https://") => {
+                let amended = rewriter.amend(&[url.to_string()]);
+                if amended.is_empty() {
+                    return Err(format!(
+                        "Error accessing registry {}: URL {url} blocked by downloader config",
+                        self.orig_url
+                    ));
+                }
+                amended
             }
-            amended
-        } else {
-            vec![url.to_string()]
+            _ => vec![url.to_string()],
         };
         let mut last_err = None;
         for cand in &candidates {

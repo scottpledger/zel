@@ -1403,11 +1403,11 @@ mod cc_native_tests {
         let tree_val = file_value(&tree);
 
         assert_eq!(
-            cc_is_tree_artifact(&[tree_val.clone()], &BTreeMap::new()).unwrap(),
+            cc_is_tree_artifact(std::slice::from_ref(&tree_val), &BTreeMap::new()).unwrap(),
             Value::Bool(true)
         );
         assert_eq!(
-            cc_is_tree_artifact(&[reg_val.clone()], &BTreeMap::new()).unwrap(),
+            cc_is_tree_artifact(std::slice::from_ref(&reg_val), &BTreeMap::new()).unwrap(),
             Value::Bool(false)
         );
 

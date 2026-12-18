@@ -955,7 +955,7 @@ impl Instance {
 
         while pc < code.len() {
             self.ticks = self.ticks.wrapping_add(1);
-            if self.ticks % 1024 == 0
+            if self.ticks.is_multiple_of(1024)
                 && self
                     .deadline
                     .is_some_and(|d| std::time::Instant::now() >= d)
