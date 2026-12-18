@@ -1,0 +1,35 @@
+name: Set up CI dependencies
+description: >-
+  Installs the JDK, Python, Go and a pinned Bazelisk explicitly so no job relies on
+  what a runner image (hosted, self-hosted Studio, or a fresh Tart VM) happens to ship.
+  Rust is installed separately by each job; C/C++ toolchains are tracked separately.
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-java@v4
+      with:
+        distribution: temurin
+        java-version: "17"
+
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.13"
+
+    - uses: actions/setup-go@v5
+      with:
+        go-version: "1.23"
+        cache: false
+
+    - name: Install pinned Bazelisk (as bazelisk and bazel)
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP}/ci-bin"
+        mkdir -p "$BIN"
+        GOBIN="$BIN" go install github.com/bazelbuild/bazelisk@v1.27.0
+        if [ -f "$BIN/bazelisk.exe" ]; then
+          cp "$BIN/bazelisk.exe" "$BIN/bazel.exe"
+        else
+          ln -sf "$BIN/bazelisk" "$BIN/bazel"
+        fi
+        echo "$BIN" >> "$GITHUB_PATH"

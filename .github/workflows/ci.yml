@@ -66,18 +66,8 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Python for Windows launcher integration tests
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install Java for Windows launcher integration tests
-        if: runner.os == 'Windows'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
+      - name: Install CI dependencies (JDK, Python, Bazelisk)
+        uses: ./.github/actions/setup-deps
 
       - name: Reduce Ubuntu Cargo artifact size
         if: runner.os == 'Linux'
@@ -265,7 +255,11 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
-          RUNNER_TMP="/tmp/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
+          # which strips setgid bits and breaks the archive/patch mode tests.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
           # Stop daemons left by a cancelled run of THIS runner.
           for sig in -TERM -KILL; do
             pkill "$sig" -f "$GITHUB_WORKSPACE" || true
@@ -303,12 +297,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      # Self-hosted macOS machines/VMs do not ship a JDK; the buildjar tests need javac.
-      - name: Install Java for buildjar tests
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
+      # Never rely on what the runner image ships: self-hosted machines and fresh
+      # Tart VMs have no JDK, Python or Bazelisk by default.
+      - name: Install CI dependencies (JDK, Python, Bazelisk)
+        uses: ./.github/actions/setup-deps
 
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
       - name: Speed up macOS Cargo builds
@@ -375,6 +367,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install CI dependencies (JDK, Python, Bazelisk)
+        uses: ./.github/actions/setup-deps
 
       - name: Cache Bazel disk & repository cache
         uses: actions/cache@v4
