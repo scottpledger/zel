@@ -231,6 +231,12 @@ struct BzlModule {
     warnings: Vec<PackageEvent>,
     /// Canonical labels of every module this module loads, directly or transitively.
     transitive_loads: Arc<std::collections::BTreeSet<String>>,
+    /// Keeps the module's environment (globals, private functions such as an aspect's
+    /// implementation) alive for as long as its exports can be used. The exports can hold host
+    /// ids (`aspect()`, `provider()`, ...) whose tables reference functions of this module that
+    /// are not exported themselves; without this the module collector could reclaim them under a
+    /// live loader.
+    _module_env: Option<Arc<zel_starlark::syntax::ast::ModuleEnv>>,
 }
 
 /// Failure to load a `.bzl` file.
@@ -1987,6 +1993,7 @@ impl PackageLoader {
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
                             transitive_loads: Default::default(),
+                            _module_env: None,
                         })
                     })
                     .map_err(|message| BzlError {
@@ -2900,6 +2907,7 @@ impl PackageLoader {
             }
         }
         let transitive_loads = Arc::new(loaded_modules.lock().unwrap().clone());
+        let module_env = Arc::clone(&ctx.module_env);
         Ok((
             Arc::new(BzlModule {
                 exports,
@@ -2912,6 +2920,7 @@ impl PackageLoader {
                     .cloned()
                     .collect(),
                 transitive_loads,
+                _module_env: Some(module_env),
             }),
             ctx.globals,
         ))
