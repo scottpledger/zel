@@ -3210,7 +3210,7 @@ impl BlazeRuntime {
                 &parsed,
                 &configured_targets,
                 &build_out.failed_aspects,
-                &build_out.validation_failed,
+                &build_out.validation_aspect_failures,
             ),
         );
         // `ExecutionTool.createConvenienceSymlinks`: with several distinct configurations among

@@ -970,9 +970,11 @@ pub(crate) struct BuildOutcome {
     /// Top-level aspects whose actions or requested artifacts failed, as `(target label, aspect
     /// name)` in root order: the `Aspect <name> of <label> failed to build` lines.
     pub failed_aspects: Vec<(String, String)>,
-    /// Targets whose validation aspect (`ValidateTarget`) failed: the build fails, but tests of a
-    /// target that otherwise built still run (validations don't block them).
+    /// Targets whose own actions succeeded but whose validation aspect (`ValidateTarget`) failed:
+    /// the build fails, but tests still run (validations don't block them).
     pub validation_failed: HashSet<String>,
+    /// Every target whose `ValidateTarget` aspect failed, also those that failed to build.
+    pub validation_aspect_failures: HashSet<String>,
     /// The result lines (targets and top-level aspects) were already printed by
     /// `result_printer`; the failure trailer must not print `Target ... failed to build` again.
     pub results_printed: bool,
@@ -1309,6 +1311,7 @@ pub(crate) fn prepare_execution(
             failed_printable: HashSet::new(),
             failed_aspects: Vec::new(),
             validation_failed: HashSet::new(),
+            validation_aspect_failures: HashSet::new(),
             results_printed: false,
             action_stdout: Vec::new(),
             schedule: ScheduleResult {
@@ -1660,6 +1663,7 @@ pub(crate) fn finish_execution(
     let mut failed_printable = HashSet::new();
     let mut failed_aspects = Vec::new();
     let mut validation_failed = HashSet::new();
+    let mut validation_aspect_failures = HashSet::new();
     let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
     for ct in targets
         .iter()
@@ -1752,15 +1756,15 @@ pub(crate) fn finish_execution(
                 }
             }
         }
-        // Every target whose validation aspect failed is recorded, also one that failed to
-        // build: its `ValidateTarget` completion event is unsuccessful either way.
+        // The `ValidateTarget` completion event is unsuccessful whether or not the target built.
         if validation_aspect_failed {
-            validation_failed.insert(ct.label.canonical_form());
+            validation_aspect_failures.insert(ct.label.canonical_form());
         }
         if !ok {
             failed_targets.insert(ct.label.canonical_form());
             failed_printable.insert(ct.label.canonical_form());
         } else if validation_aspect_failed {
+            validation_failed.insert(ct.label.canonical_form());
             failed_printable.insert(ct.label.canonical_form());
         }
     }
@@ -1792,6 +1796,7 @@ pub(crate) fn finish_execution(
         failed_printable,
         failed_aspects,
         validation_failed,
+        validation_aspect_failures,
         results_printed: false,
         action_stdout,
         schedule: sched,
@@ -2687,7 +2692,7 @@ pub(crate) struct TestPhaseInput<'a> {
     pub configured: &'a [ConfiguredTarget],
     pub pkg_targets: &'a HashMap<String, Target>,
     pub failed_targets: &'a HashSet<String>,
-    /// Targets whose validation aspect failed (`BuildOutcome::validation_failed`).
+    /// Targets that built but failed their validation aspect (`BuildOutcome::validation_failed`).
     pub validation_failed: &'a HashSet<String>,
     /// Implicit dependencies built for coverage (`--coverage_report_generator` ...): not requested
     /// targets, so they get no baseline coverage.

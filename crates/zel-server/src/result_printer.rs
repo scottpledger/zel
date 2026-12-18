@@ -307,10 +307,11 @@ pub(crate) fn bep_aspects(
             .iter()
             .map(|a| {
                 // A failed `ValidateTarget` is tracked with the target (`validation_failed`).
-                let success = !failed_aspects
+                let failed = failed_aspects
                     .iter()
                     .any(|(l, name)| *l == label && *name == a.name)
-                    && !(a.name == "ValidateTarget" && validation_failed.contains(&label));
+                    || (a.name == "ValidateTarget" && validation_failed.contains(&label));
+                let success = !failed;
                 let mut groups: Vec<(String, Vec<Artifact>)> = a
                     .output_groups
                     .iter()
