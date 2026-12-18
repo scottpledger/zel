@@ -45,6 +45,9 @@ pub struct SandboxOptions {
     /// (source, target) from `--sandbox_add_mount_pair`.
     pub mount_pairs: Vec<(String, String)>,
     pub default_allow_network: bool,
+    /// `SandboxHelpers.shouldAllowNetwork`: true when `--test_arg=--wrapper_script_flag=--debug`
+    /// is set; overrides the `block-network` execution tag for every spawn.
+    pub force_allow_network: bool,
     pub fake_hostname: bool,
     pub fake_username: bool,
     pub explicit_pseudoterminal: bool,
@@ -74,6 +77,7 @@ impl Default for SandboxOptions {
             mount_pairs: Vec::new(),
             // `--sandbox_default_allow_network` defaults to true.
             default_allow_network: true,
+            force_allow_network: false,
             fake_hostname: false,
             fake_username: false,
             explicit_pseudoterminal: false,
@@ -2403,6 +2407,12 @@ impl SandboxRunner {
     }
 
     /// Runs `spawn` in a fresh sandbox.
+    /// `shouldAllowNetwork(buildOptions) || Spawns.requiresNetwork(spawn, default)`.
+    fn allow_network(&self, spawn: &Spawn) -> bool {
+        self.options.force_allow_network
+            || requires_network(spawn, self.options.default_allow_network)
+    }
+
     pub fn exec(&self, spawn: &Spawn) -> io::Result<SpawnResult> {
         self.exec_with(spawn, &crate::ExecHooks::default())
     }
@@ -2503,7 +2513,7 @@ impl SandboxRunner {
             }
         } else if self.kind == SandboxKind::Darwin {
             let config = layout.sandbox_path.join("sandbox.sb");
-            let allow_net = requires_network(spawn, self.options.default_allow_network);
+            let allow_net = self.allow_network(spawn);
             let darwin_writable: BTreeSet<String> = layout
                 .writable_dirs
                 .iter()
@@ -2682,7 +2692,7 @@ impl SandboxRunner {
                 b.bind_mounts = bind_mounts;
                 b.use_fake_hostname = self.options.fake_hostname;
                 b.enable_pseudoterminal = self.options.explicit_pseudoterminal;
-                if !requires_network(spawn, self.options.default_allow_network) {
+                if !self.allow_network(spawn) {
                     b.create_network_namespace = crate::linux::NetworkNamespace::NetnsWithLoopback;
                 }
                 b.kill_delay = Some(spawn.kill_delay.unwrap_or(self.kill_delay));
@@ -2724,7 +2734,7 @@ impl SandboxRunner {
         if self.kind == SandboxKind::Windows {
             // The helper has no network isolation option, so refuse to run a spawn that needs it
             // instead of silently leaving the network enabled.
-            if !requires_network(spawn, self.options.default_allow_network) {
+            if !self.allow_network(spawn) {
                 if !self.options.debug {
                     let _ = delete_tree(&layout.sandbox_path);
                 }
@@ -2829,6 +2839,39 @@ impl SandboxRunner {
                 let mut r = mk(status, code, o.stdout, stderr);
                 r.wall_time_ms = o.wall.as_millis() as u64;
                 r.usage = o.usage;
+                r
+            }
+            Err(e)
+                if linux_sandbox_used
+                    || !matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    ) =>
+            {
+                // `AbstractSandboxSpawnRunner`: the wrapper subprocess failed to start.
+                let msg = e.to_string();
+                let msg = msg.split(" (os error").next().unwrap_or(&msg);
+                let mut text = format!("Action failed to execute: java.io.IOException: {msg}\n");
+                let dbg = sandbox_debug_output(&layout.sandbox_path, debug_output.as_deref());
+                if !dbg.is_empty() {
+                    text.push_str("Sandbox debug output:\n");
+                    text.push_str(&dbg);
+                    text.push('\n');
+                }
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    -1,
+                    Vec::new(),
+                    text.into_bytes(),
+                );
+                r.failure_message = Some(format!(
+                    "Sandbox execution failed: {msg}{}",
+                    if self.options.debug {
+                        ""
+                    } else {
+                        "\n\nUse --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging"
+                    }
+                ));
                 r
             }
             Err(e) => {
@@ -3022,17 +3065,34 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `AbstractSandboxSpawnRunner.getSandboxDebugOutput`: the non-empty contents of `debug.out`.
+fn sandbox_debug_output(sandbox_path: &Path, interactive: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Ok(c) = std::fs::read_to_string(sandbox_path.join("debug.out")) {
+        if !c.is_empty() {
+            parts.push(c);
+        }
+    }
+    if let Some(i) = interactive.filter(|i| !i.is_empty()) {
+        parts.push(i.replace('\0', " "));
+    }
+    parts.join("\n")
+}
+
 /// `SandboxModule.computeSandboxBase`: `<output_base>/sandbox`, or
-/// `<--sandbox_base>/<product>-sandbox.<md5(output_base)>`.
+/// `<resolved --sandbox_base>/<product>-sandbox.<sha256(output_base)>`.
 pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBuf {
     if sandbox_base_opt.is_empty() {
         PathBuf::from(output_base).join("sandbox")
     } else {
         let dir = format!(
             "bazel-sandbox.{}",
-            zel_util::md5::hex_digest(output_base.as_bytes())
+            zel_util::sha256::hex_digest(output_base.as_bytes())
         );
-        PathBuf::from(sandbox_base_opt).join(dir)
+        // `getPath(options.sandboxBase).resolveSymbolicLinks()`.
+        let base = std::fs::canonicalize(sandbox_base_opt)
+            .unwrap_or_else(|_| PathBuf::from(sandbox_base_opt));
+        base.join(dir)
     }
 }
 
@@ -3125,7 +3185,40 @@ mod tests {
         assert_eq!(p.parent(), Some(Path::new("/dev/shm")));
         let name = p.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("bazel-sandbox."), "{name}");
-        assert_eq!(name.len(), "bazel-sandbox.".len() + 32);
+        assert_eq!(name.len(), "bazel-sandbox.".len() + 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sandbox_base_resolves_symlinks_and_uses_sha256() {
+        let root = tmp("sbase");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = compute_sandbox_base("/ob", link.to_str().unwrap());
+        assert_eq!(p.parent(), Some(real.as_path()));
+        let want = format!("bazel-sandbox.{}", zel_util::sha256::hex_digest(b"/ob"));
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), want);
+    }
+
+    #[test]
+    fn force_allow_network_overrides_block_network() {
+        let mut s = spawn("true", &[], &[]);
+        s.execution_info.insert("block-network".into(), "".into());
+        assert!(!requires_network(&s, true));
+        let r = SandboxRunner::new(
+            SandboxKind::ProcessWrapper,
+            Path::new("/x"),
+            Path::new("/y"),
+            SandboxOptions {
+                force_allow_network: true,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            None,
+        );
+        assert!(r.allow_network(&s));
     }
 
     #[cfg(unix)]
