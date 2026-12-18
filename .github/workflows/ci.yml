@@ -82,7 +82,7 @@ jobs:
           linux='{"os":"ubuntu-latest","runner":"\"ubuntu-latest\""}'
           win='{"os":"windows-latest","runner":"\"windows-latest\""}'
           if [ "$STUDIO" = true ]; then
-            mac='{"os":"macos-latest","runner":"[\"self-hosted\",\"macOS\",\"macos-studio\"]"}'
+            mac='{"os":"macos-latest","runner":"[\"self-hosted\",\"macOS\",\"zel-macos\"]"}'
           else
             mac='{"os":"macos-latest","runner":"\"macos-latest\""}'
           fi
@@ -94,7 +94,8 @@ jobs:
           echo "tests=$(echo "[$all]" | jq -c '[.[] | . + {shard: 1}, . + {shard: 2}]')" >> "$GITHUB_OUTPUT"
           echo "macos=$RUN_MACOS" >> "$GITHUB_OUTPUT"
 
-  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
+  # macOS runs on self-hosted Macs (labels: self-hosted, macOS, zel-macos; the Mac Studio also
+  # carries macos-studio)
   # because GitHub-hosted macOS capacity is scarce (see `plan` and the gate jobs).
   #
   # Security: a self-hosted runner executes arbitrary PR code on a persistent
@@ -104,10 +105,10 @@ jobs:
   # repository settings: Settings > Actions > General > "Fork pull request
   # workflows" must be "Require approval for all external contributors" (and the
   # runner should live in a runner group limited to this repository). Never
-  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
+  # approve a fork PR's workflow run that touches .github/ or targets a self-hosted Mac. Setting the
   # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
   # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
-  # Studio is offline.
+  # self-hosted Macs are offline.
   # (Jobs below share the runner prologue/epilogue via YAML anchors.)
   compat:
     name: Packaging & Bazelisk compat (${{ matrix.os }})

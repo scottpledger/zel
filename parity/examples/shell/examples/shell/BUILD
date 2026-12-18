@@ -1,0 +1,6 @@
+load("@rules_shell//shell:sh_binary.bzl", "sh_binary")
+load("@rules_shell//shell:sh_library.bzl", "sh_library")
+load("@rules_shell//shell:sh_test.bzl", "sh_test")
+sh_library(name = "lib", srcs = ["lib.sh"], data = ["data/file.txt"], deps = ["@bazel_tools//tools/bash/runfiles"])
+sh_binary(name = "bin", srcs = ["bin.sh"], deps = [":lib"])
+sh_test(name = "test", srcs = ["test.sh"], data = ["data/test_file.txt"], deps = [":lib"])
