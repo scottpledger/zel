@@ -310,6 +310,25 @@ fn build_language_proto() -> Vec<u8> {
                     field_bytes(&mut a, 4, &info);
                 }
             }
+            if matches!(
+                attr.ty,
+                AttrType::StringList
+                    | AttrType::LabelList
+                    | AttrType::OutputList
+                    | AttrType::IntList
+                    | AttrType::StringDict
+                    | AttrType::StringListDict
+                    | AttrType::LabelKeyedStringDict
+                    | AttrType::StringKeyedLabelDict
+                    | AttrType::LabelListDict
+            ) {
+                varint(&mut a, 6 << 3);
+                varint(&mut a, (!attr.non_empty) as u64);
+            }
+            if attr.ty == AttrType::Label {
+                varint(&mut a, 7 << 3);
+                varint(&mut a, attr.allow_single_file as u64);
+            }
             if attr.computed_default.is_none() && attr.late_bound.is_none() {
                 if let Some(bytes) = attr
                     .default
