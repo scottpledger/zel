@@ -551,6 +551,58 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
     Ok(())
 }
 
+/// Worker state captured right before end-of-build cleanup, so `--worker_quit_after_build` does
+/// not hide the workers the build used from the metrics.
+pub(crate) struct WorkerSnapshot {
+    /// Each live worker with its resident memory (in KiB) read before it was stopped.
+    pub rows: Vec<(zel_sandbox::worker::WorkerMetricsRow, Option<i64>)>,
+    pub counters: HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
+}
+
+static WORKER_SNAPSHOTS: std::sync::LazyLock<Mutex<HashMap<String, WorkerSnapshot>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn snapshot_workers(output_base: &str) {
+    let rows = live_worker_rows(output_base)
+        .into_iter()
+        .map(|r| {
+            let kb = crate::sys::process_resident_bytes(r.pid).map(|b| (b / 1024) as i64);
+            (r, kb)
+        })
+        .collect();
+    let snap = WorkerSnapshot {
+        rows,
+        counters: zel_sandbox::worker::worker_pool_counters(),
+    };
+    WORKER_SNAPSHOTS
+        .lock()
+        .unwrap()
+        .insert(output_base.to_string(), snap);
+}
+
+/// Refreshes the pool counters once the workers are stopped, so their destruction counts for
+/// this command.
+fn refresh_snapshot_counters(output_base: &str) {
+    if let Some(s) = WORKER_SNAPSHOTS.lock().unwrap().get_mut(output_base) {
+        s.counters = zel_sandbox::worker::worker_pool_counters();
+    }
+}
+
+/// Takes the snapshot of the command that just finished, if cleanup ran.
+pub(crate) fn take_worker_snapshot(output_base: &str) -> Option<WorkerSnapshot> {
+    WORKER_SNAPSHOTS.lock().unwrap().remove(output_base)
+}
+
+/// Live persistent workers of `output_base` (`WorkerProcessMetricsCollector.collectMetrics`).
+pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::WorkerMetricsRow> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.live_worker_metrics())
+        .unwrap_or_default()
+}
+
 /// `WorkerMetricsInfoItem.get`: one line per live persistent worker of `output_base`, or the "none" message.
 pub fn worker_metrics_text(output_base: &str) -> String {
     let rows: Vec<_> = WORKER_POOLS
@@ -1490,6 +1542,14 @@ pub(crate) fn finish_execution(
         }
     }
     if let Some(rt) = &runtime {
+        if quit_workers {
+            if let Some(ob) = std::path::Path::new(execroot.path_string())
+                .parent()
+                .and_then(|p| p.parent())
+            {
+                snapshot_workers(&ob.to_string_lossy());
+            }
+        }
         rt.after_command(quit_workers);
         if quit_workers {
             if let Some(ob) = std::path::Path::new(execroot.path_string())
@@ -1497,6 +1557,7 @@ pub(crate) fn finish_execution(
                 .and_then(|p| p.parent())
             {
                 shutdown_worker_pools(&ob.to_string_lossy());
+                refresh_snapshot_counters(&ob.to_string_lossy());
             }
         }
     }
