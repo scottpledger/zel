@@ -2603,6 +2603,22 @@ impl SandboxRunner {
                     for w in &writable {
                         tmp_roots.push(PathBuf::from(w));
                     }
+                    // The execroot contains symlinks into the workspace and into local
+                    // external repositories; inputs of the sandbox symlink through them via
+                    // absolute paths. When those targets live under /tmp they must stay
+                    // visible despite the hermetic /tmp (otherwise `sh_test` fails with 127).
+                    for dir in [self.exec_root.clone(), self.exec_root.join("external")] {
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for ent in rd.flatten() {
+                                let is_link = ent.file_type().is_ok_and(|t| t.is_symlink());
+                                if is_link {
+                                    if let Ok(real) = std::fs::canonicalize(ent.path()) {
+                                        tmp_roots.push(real);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for p in &tmp_roots {
                         if let Ok(rel) = p.strip_prefix("/tmp") {
                             if let Some(first) = rel.components().next() {
