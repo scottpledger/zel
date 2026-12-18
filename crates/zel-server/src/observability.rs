@@ -1480,17 +1480,14 @@ impl BuildObserver {
                         .files
                         .iter()
                         .chain(ct.default_info.executable.iter())
-                        .filter(|a| !a.is_source)
                         .collect(),
                 )];
                 for (name, files) in &ct.output_groups.groups {
                     if name == "default" {
                         continue;
                     }
-                    all.push((
-                        name.clone(),
-                        files.iter().filter(|a| !a.is_source).collect(),
-                    ));
+                    // Source files are reported like any other output (`NamedArtifactGroup`).
+                    all.push((name.clone(), files.iter().collect()));
                 }
                 for (name, files) in all {
                     let mut seen = HashSet::new();
@@ -1505,8 +1502,19 @@ impl BuildObserver {
                         .iter()
                         .map(|a| {
                             let p = a.exec_path.path_string().to_string();
-                            let (prefix, rest) = split_exec_path(&p);
-                            let full_path = format!("{execroot}/{p}");
+                            let (prefix, rest) = if a.is_source {
+                                split_source_exec_path(&p)
+                            } else {
+                                split_exec_path(&p)
+                            };
+                            let mut full_path = format!("{execroot}/{p}");
+                            if a.is_source {
+                                // The URI of a source file is its real location, not the symlink
+                                // under the execroot.
+                                if let Ok(real) = std::fs::canonicalize(&full_path) {
+                                    full_path = real.to_string_lossy().into_owned();
+                                }
+                            }
                             if a.is_tree_artifact {
                                 let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
                                 if seen_dir.insert(p) {
@@ -2770,6 +2778,20 @@ fn config_id(cpu: &str, mode: &str) -> String {
 
 /// Splits `bazel-out/<cfg>/bin/x/y` into (`["bazel-out", "<cfg>", "bin"]`, `"x/y"`) like
 /// `Artifact.getRootRelativePath` / `File.path_prefix`; other paths have no prefix.
+/// `File.path_prefix` / `name` of a source artifact: the root is the package root, which for an
+/// external repository is `external/<repo>`.
+fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
+    let parts: Vec<&str> = p.split('/').collect();
+    if parts.len() > 2 && parts[0] == "external" {
+        (
+            parts[..2].iter().map(|s| s.to_string()).collect(),
+            parts[2..].join("/"),
+        )
+    } else {
+        (Vec::new(), p.to_string())
+    }
+}
+
 fn split_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 3 && parts[0] == "bazel-out" {
@@ -2943,6 +2965,34 @@ mod tests {
 
     /// `analyze-profile` on that profile.
     #[cfg(unix)]
+    #[test]
+    fn bep_reports_source_files_of_filegroups() {
+        let root = std::env::temp_dir().join(format!("zel-obs-src-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(ws.join("p/src.txt"), "hello").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "filegroup(name='fg', srcs=['src.txt'])\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let bep = root.join("bep.json").to_str().unwrap().to_string();
+        let (code, err, _) = run(
+            &rt,
+            &["build", &format!("--build_event_json_file={bep}"), "//p:fg"],
+        );
+        assert_eq!(code, 0, "{err}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        assert!(
+            json.contains("\"name\":\"p/src.txt\""),
+            "source file missing from the named set: {json}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn build_produces_ui_bep_profile_and_analysis() {
         let root = std::env::temp_dir().join(format!("zel-obs-{}", std::process::id()));
