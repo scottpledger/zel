@@ -75,6 +75,9 @@ pub struct LoaderConfig {
     pub sibling_repository_layout: bool,
     /// Whether deprecated Label APIs are available.
     pub incompatible_enable_deprecated_label_apis: bool,
+    /// `--incompatible_stop_exporting_language_modules`: `android_common` is then only
+    /// available to `.bzl` files in `@rules_android`.
+    pub incompatible_stop_exporting_language_modules: bool,
     /// `--experimental_enable_scl_dialect` (default `true` in Bazel 9).
     pub experimental_enable_scl_dialect: bool,
     /// Value exposed as `native.bazel_version` in `.bzl` files.
@@ -142,6 +145,7 @@ impl LoaderConfig {
             use_prelude: true,
             sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
+            incompatible_stop_exporting_language_modules: false,
             experimental_enable_scl_dialect: true,
             bazel_version: zel_util::default_bazel_version(),
             external_host: None,
@@ -410,6 +414,7 @@ const ANALYSIS_ONLY_GLOBALS: &[&str] = &[
     "analysis_test_transition",
     "cc_common",
     "java_common",
+    "android_common",
     "platform_common",
     "config_common",
     "apple_common",
@@ -2577,6 +2582,18 @@ impl PackageLoader {
                 let m = crate::builtins::builtins_module(&ctx.globals);
                 ctx.globals.insert("_builtins".to_string(), m);
             } else {
+                // `ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`.
+                let repo = label.package_identifier().repository().name().to_string();
+                let in_rules_android = repo == "rules_android"
+                    || repo.starts_with("rules_android+")
+                    || repo.starts_with("rules_android~");
+                if self.cfg.incompatible_stop_exporting_language_modules && !in_rules_android {
+                    ctx.globals.remove("android_common");
+                    ctx.guarded_globals.insert(
+                        "android_common".to_string(),
+                        "android_common may only be used from one of the following repositories or prefixes: @@rules_android//. It may be temporarily re-enabled for general use by setting --incompatible_stop_exporting_language_modules=false".to_string(),
+                    );
+                }
                 for &(sym, bzl_label) in crate::autoload::REMOVED_BZL_SYMBOLS {
                     ctx.guarded_globals.insert(
                         sym.to_string(),

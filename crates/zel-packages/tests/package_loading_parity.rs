@@ -1840,3 +1840,34 @@ fn same_rule_output_prefix_conflict_is_order_independent() {
         );
     }
 }
+
+#[test]
+fn android_common_is_guarded_by_stop_exporting_language_modules() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/foo.bzl", "y = type(android_common)\n");
+    let lbl = Label::parse_canonical("//pkg:foo.bzl").unwrap();
+
+    let new_loader = |stop: bool| {
+        let mut cfg = LoaderConfig::new(
+            Arc::clone(&fs) as Arc<dyn FileSystem>,
+            Arc::new(SimpleRepoResolver::new(root.clone())),
+        );
+        cfg.use_prelude = false;
+        cfg.incompatible_stop_exporting_language_modules = stop;
+        PackageLoader::new(cfg)
+    };
+    // Default (flag false): available everywhere.
+    assert!(new_loader(false).load_bzl_export(&lbl, "y").is_ok());
+    // Flag true: only `@rules_android` may use it.
+    let err = new_loader(true).load_bzl_export(&lbl, "y").unwrap_err();
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("android_common may only be used from one of the following repositories")
+            && msg.contains("--incompatible_stop_exporting_language_modules=false"),
+        "{msg}"
+    );
+}
