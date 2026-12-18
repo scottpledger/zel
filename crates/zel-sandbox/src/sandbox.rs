@@ -3090,8 +3090,8 @@ fn normalize_lexically(path: &Path) -> PathBuf {
                 Some(Component::Normal(_)) => {
                     stack.pop();
                 }
-                // `/..` is `/`.
-                Some(Component::RootDir | Component::Prefix(_)) => {}
+                // `/..` is `/` (a bare drive prefix like `C:` is drive-relative, so keep `..`).
+                Some(Component::RootDir) => {}
                 _ => stack.push(c),
             },
             other => stack.push(other),
