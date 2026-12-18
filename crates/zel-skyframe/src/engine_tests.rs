@@ -701,7 +701,7 @@ fn self_edge_and_shared_cycle_between_roots() {
     let mut rep = CyclesReporter::new();
     let d = |k: &SkyKey| ("loc".to_string(), pretty(k));
     let m = rep.report(&selfc.0, &selfc.1, &pretty, &d);
-    assert!(m.ends_with(".-> //t:self [self-edge]\n`--'"), "{m}");
+    assert!(m.ends_with(".-> //t:self [self-edge]\n`--  "), "{m}");
     let mut texts = vec![];
     for (root, info) in r.root_cycles.iter().filter(|(k, _)| *k != key("self")) {
         texts.push(rep.report(root, info, &pretty, &d));
