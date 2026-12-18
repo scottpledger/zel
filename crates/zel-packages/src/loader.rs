@@ -1881,7 +1881,10 @@ impl PackageLoader {
                 .map_or(0, |d| d.as_millis() as u64);
             let newest = st.last_modified_time_ms.max(st.last_change_time_ms);
             let mut memo = self.observed_digest_memo.lock().unwrap();
-            if newest.saturating_add(OBSERVED_DIGEST_RACY_WINDOW_MS) <= now_ms {
+            // A zero timestamp means the filesystem keeps no real times (e.g. in-memory).
+            if st.last_modified_time_ms > 0
+                && newest.saturating_add(OBSERVED_DIGEST_RACY_WINDOW_MS) <= now_ms
+            {
                 memo.insert(
                     p.clone(),
                     ObservedDigest {
