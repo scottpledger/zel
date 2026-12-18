@@ -3078,6 +3078,9 @@ mod analysis_cache_tests {
         };
         let mut work = Vec::new();
         push_action_inputs(&mut work, &action);
-        assert_eq!(work, vec!["bazel-out/k8-fastbuild/bin/pkg/libpkg.so".to_string()]);
+        assert_eq!(
+            work,
+            vec!["bazel-out/k8-fastbuild/bin/pkg/libpkg.so".to_string()]
+        );
     }
 }
