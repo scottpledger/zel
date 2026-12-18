@@ -82,7 +82,7 @@ Honored: `--sandbox_base`, `--sandbox_debug`, `--sandbox_default_allow_network`,
 `yes` fails when the binary is missing, `auto` falls back to `local`, `sandboxed` stays out of the default list).
 
 `--experimental_use_hermetic_linux_sandbox` (hardlinked inputs, `-h` hermetic root) and `--reuse_sandbox_directories`
-(per-mnemonic stash of finished symlink-tree sandboxes, refreshed with `cleanExisting`; not used with hermetic, debug or
+(on by default; per-mnemonic stash of finished symlink-tree sandboxes, refreshed with `cleanExisting`; not used with hermetic, debug or
 Windows sandboxes) are honored by `zel-sandbox`.
 
 Unhonored flags: none left in this group (`--experimental_inmemory_sandbox_stashes` is still not implemented).
