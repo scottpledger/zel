@@ -407,7 +407,7 @@ impl BlazeRuntime {
             "deps" | "rdeps" => {
                 for k in keys.iter().filter(|k| filter.find(&name(k))) {
                     let _ = writeln!(out, "{}", name(k));
-                    let mut deps: Vec<String> = if mode == "deps" {
+                    let mut deps: Vec<String> = if mode.eq_ignore_ascii_case("deps") {
                         ev.direct_deps(k)
                     } else {
                         ev.reverse_deps(k)

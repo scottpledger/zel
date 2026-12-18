@@ -1675,7 +1675,13 @@ fn fetch_targets(
     let loader = rt.package_loader();
     let resolver =
         zel_packages::resolve::PatternResolver::new(loader.clone(), working_dir_rel.clone());
-    let outcome = resolver.resolve_patterns(targets);
+    // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
+    let resolve_inputs: Vec<String> = targets
+        .iter()
+        .filter(|t| !t.starts_with("-@"))
+        .cloned()
+        .collect();
+    let outcome = resolver.resolve_patterns(&resolve_inputs);
     for event in &outcome.events {
         rt.info(format!("WARNING: {}", event.message));
     }
