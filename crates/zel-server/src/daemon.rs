@@ -868,6 +868,7 @@ pub fn serve_grpc(
     let mut disk_cache_gc_done_epoch: Option<u64> = None;
     let mut repo_cache_gc: Option<(Arc<AtomicBool>, std::thread::JoinHandle<bool>)> = None;
     let mut repo_cache_gc_done_epoch: Option<u64> = None;
+    let mut install_base_gc_done_epoch: Option<u64> = None;
     // A pass that found the cache busy is retried after this instant.
     let mut repo_cache_gc_retry_at: Option<Instant> = None;
     let mut pid_file_lost = false;
@@ -1039,6 +1040,33 @@ pub fn serve_grpc(
                             }
                         }
                     }
+                }
+            }
+        }
+        // `--idle_server_tasks` + `--experimental_install_base_gc_max_age`: once per idle period
+        // (after a minute of idleness) reclaim install bases unused for longer than the max age
+        // (`InstallBaseGarbageCollector`).
+        if d.cfg.idle_server_tasks
+            && no_running_cmd
+            && d.active_connections.load(Ordering::SeqCst) == 0
+            && d.last_activity.lock().unwrap().elapsed() >= Duration::from_secs(60)
+        {
+            let epoch = d.activity_epoch.load(Ordering::SeqCst);
+            if install_base_gc_done_epoch != Some(epoch) {
+                install_base_gc_done_epoch = Some(epoch);
+                if let Some(max_age) = crate::install_base_gc::max_age() {
+                    let install_base =
+                        std::path::PathBuf::from(d.rt.dirs.install_base.path_string());
+                    let _ = std::thread::Builder::new()
+                        .name("zel-install-base-gc".into())
+                        .spawn(move || {
+                            crate::install_base_gc::collect(
+                                &install_base,
+                                max_age,
+                                std::time::SystemTime::now(),
+                                &AtomicBool::new(false),
+                            );
+                        });
                 }
             }
         }

@@ -1001,6 +1001,11 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     } else {
         (None, 0)
     };
+    // Mark the install base as recently used so idle servers of other installs do not
+    // garbage-collect it (`InstallBaseGarbageCollector`). Best effort.
+    if let Ok(dir) = std::fs::File::open(install_base.path_string()) {
+        let _ = dir.set_modified(std::time::SystemTime::now());
+    }
     let (output_lock, output_wait_ms) = match daemon_client::acquire_output_base_lock(
         std::path::Path::new(output_base.path_string()),
         startup.batch,
