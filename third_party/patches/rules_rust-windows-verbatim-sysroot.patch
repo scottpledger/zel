@@ -5,8 +5,8 @@
      # from the underlying `sysroot_anchor` `File` via `map_each` so Bazel's
      # path mapping can rewrite it.
 -    if toolchain._toolchain_generated_sysroot:
-+    if toolchain._toolchain_generated_sysroot and toolchain.target_os == "windows":
-+        # rustc no longer canonicalizes a relative `--sysroot`, so it hands the MSVC linker
++    if toolchain._toolchain_generated_sysroot and tool_file.basename.endswith(".exe"):
++        # (Keyed on the rustc executable, i.e. the exec platform, not the target.) rustc no longer canonicalizes a relative `--sysroot`, so it hands the MSVC linker
 +        # execroot-relative std rlib paths that resolve to more than MAX_PATH (LNK1181). Pass an
 +        # absolute verbatim (`\\?\`) sysroot instead. `${pwd}` is substituted by the process
 +        # wrapper; the bootstrap wrapper only substitutes direct arguments (not response files),

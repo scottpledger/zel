@@ -42,7 +42,7 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ inputs.target || '//crates:zel_proto' }}
-          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags || '--@@rules_rs++rules_rust+rules_rust//rust/settings:extra_exec_rustc_flag=--print=link-args' }}
         run: |
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $flags = @()
@@ -65,7 +65,7 @@ jobs:
         shell: pwsh
         env:
           TARGET: ${{ inputs.target || '//crates:zel_proto' }}
-          EXTRA_FLAGS: ${{ inputs.extra_flags }}
+          EXTRA_FLAGS: ${{ inputs.extra_flags || '--@@rules_rs++rules_rust+rules_rust//rust/settings:extra_exec_rustc_flag=--print=link-args' }}
         run: |
           cargo build --locked --bin zel
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
