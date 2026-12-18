@@ -252,7 +252,7 @@ pub struct BlazeRuntime {
     pub command_seq: std::sync::atomic::AtomicU64,
     pub(crate) synced_command: Mutex<Option<(u64, String)>>,
     pub(crate) last_sync_option_parts: Mutex<Option<Vec<String>>>,
-    pub action_cache: Mutex<CompactPersistentActionCache>,
+    pub action_cache: Arc<CompactPersistentActionCache>,
     pub server_pid: u32,
     pub shutdown_requested: AtomicBool,
     /// Set by `clean` when a local deletion failed (`OUTPUT_BASE_DELETE_FAILURE`).
@@ -545,7 +545,7 @@ impl BlazeRuntime {
             command_seq: std::sync::atomic::AtomicU64::new(0),
             synced_command: Mutex::new(None),
             last_sync_option_parts: Mutex::new(None),
-            action_cache: Mutex::new(action_cache),
+            action_cache: Arc::new(action_cache),
             server_pid,
             shutdown_requested: AtomicBool::new(false),
             clean_delete_failed: AtomicBool::new(false),
@@ -3011,7 +3011,7 @@ impl BlazeRuntime {
         let workspace_name = workspace_name_owned.as_str();
         let use_action_cache = exec_phase::opt_bool(&parsed, "use_action_cache", true);
         let mut build_out = {
-            let cache_guard = self.action_cache.lock().unwrap();
+            let cache_guard = &*self.action_cache;
             let dummy_cache =
                 zel_exec::action_cache::CompactPersistentActionCache::new().without_statistics();
             let action_cache = if use_action_cache {
@@ -3527,7 +3527,7 @@ impl BlazeRuntime {
                 }
             }
             let out = {
-                let test_cache_guard = self.action_cache.lock().unwrap();
+                let test_cache_guard = &*self.action_cache;
                 let test_dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
                 let test_action_cache = if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
                     &*test_cache_guard

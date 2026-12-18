@@ -1676,7 +1676,7 @@ impl BlazeRuntime {
                                 early_cts.iter().map(|c| c.label.canonical_form()).collect();
                             let reporter = zel_events::Reporter::new();
                             let mut action_stderr = Vec::new();
-                            let cache_guard = self.action_cache.lock().unwrap();
+                            let cache_guard = &*self.action_cache;
                             let mut build_out = crate::exec_phase::run_build_actions(
                                 &early_cts,
                                 parsed,
@@ -1691,7 +1691,6 @@ impl BlazeRuntime {
                             );
                             let _ = cache_guard
                                 .save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
-                            drop(cache_guard);
                             stderr.extend_from_slice(&action_stderr);
                             let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
                             build_out.proc = crate::exec_phase::compute_build_proc(
