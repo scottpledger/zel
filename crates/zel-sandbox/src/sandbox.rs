@@ -2841,11 +2841,16 @@ impl SandboxRunner {
                 r.usage = o.usage;
                 r
             }
+            // Only a spawn-time failure of an external wrapper binary is a "failed start"; other
+            // errors (wait, stats, in-process wrapper exec of the action) keep the legacy shape.
             Err(e)
-                if linux_sandbox_used
-                    || !matches!(
+                if (linux_sandbox_used || external_pw_used)
+                    && matches!(
                         e.kind(),
-                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::PermissionDenied
+                            | io::ErrorKind::InvalidInput
+                            | io::ErrorKind::ArgumentListTooLong
                     ) =>
             {
                 // `AbstractSandboxSpawnRunner`: the wrapper subprocess failed to start.
