@@ -2841,19 +2841,13 @@ impl SandboxRunner {
                 r.usage = o.usage;
                 r
             }
-            // Only a spawn-time failure of an external wrapper binary is a "failed start"; other
-            // errors (wait, stats, in-process wrapper exec of the action) keep the legacy shape.
+            // `AbstractSandboxSpawnRunner`: the wrapper subprocess failed to start. Errors raised
+            // while it ran, and failures to exec the action itself through the in-process
+            // wrapper, keep the legacy shape below.
             Err(e)
-                if (linux_sandbox_used || external_pw_used)
-                    && matches!(
-                        e.kind(),
-                        io::ErrorKind::NotFound
-                            | io::ErrorKind::PermissionDenied
-                            | io::ErrorKind::InvalidInput
-                            | io::ErrorKind::ArgumentListTooLong
-                    ) =>
+                if process_wrapper::is_start_failure(&e)
+                    && (linux_sandbox_used || external_pw_used) =>
             {
-                // `AbstractSandboxSpawnRunner`: the wrapper subprocess failed to start.
                 let msg = e.to_string();
                 let msg = msg.split(" (os error").next().unwrap_or(&msg);
                 let mut text = format!("Action failed to execute: java.io.IOException: {msg}\n");
