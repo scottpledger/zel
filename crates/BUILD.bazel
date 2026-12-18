@@ -76,7 +76,10 @@ rust_library(
     srcs = glob(["zel-util/src/**/*.rs"]),
     crate_name = "zel_util",
     edition = "2021",
-    deps = [":zel_proto"],
+    deps = [
+        ":zel_proto",
+        "@crates//:sha2",
+    ],
 )
 
 rust_test(
