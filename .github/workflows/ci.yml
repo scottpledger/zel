@@ -304,6 +304,18 @@ jobs:
           key: windows-latest-debug0-v2-selfhost
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
+      # The cold Windows self-host build compiles the whole rules_rust crate graph (~10 min), so
+      # persist Bazel's repository and disk caches like the Unix self-host job.
+      - name: Cache self-host Bazel disk & repository cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ runner.temp }}\zel-selfhost-cache\repo
+            ${{ runner.temp }}\zel-selfhost-cache\disk
+          key: zel-selfhost-windows-latest-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
+          restore-keys: |
+            zel-selfhost-windows-latest-
+
       - name: Verify daemon and Bazelisk self-hosting (Windows)
         shell: pwsh
         run: |
@@ -319,6 +331,7 @@ jobs:
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $selfOb = Join-Path $short "o"
           $install = Join-Path $root "install"
+          $cacheRoot = Join-Path $env:RUNNER_TEMP "zel-selfhost-cache"
           $selfInstall = Join-Path $short "i"
           New-Item -ItemType Directory -Force -Path $ws | Out-Null
           Set-Content -Path (Join-Path $ws "WORKSPACE") -Value 'workspace(name = "smoke")'
@@ -389,10 +402,10 @@ jobs:
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $bazelisk = Join-Path (go env GOPATH) "bin\bazelisk.exe"
             $env:USE_BAZEL_VERSION = $zel
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --repository_cache=$cacheRoot\repo --disk_cache=$cacheRoot\disk --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             $selfPid = Get-Content (Join-Path $selfOb "server\server.pid.txt")
-            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
+            & $bazelisk --output_base=$selfOb --install_base=$selfInstall build --repository_cache=$cacheRoot\repo --disk_cache=$cacheRoot\disk --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc //crates:zel //crates:zel_proto
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
             if ((Get-Content (Join-Path $selfOb "server\server.pid.txt")) -ne $selfPid) {
               throw "Self-host daemon was not reused"
