@@ -1,3 +1,7 @@
+> **Historical log.** This file is a chronological record of per-round agent notes and is **not** a source of truth for
+> current behavior or open work. Use [zel_differences.md](zel_differences.md) (the living parity document) to pick work;
+> many items below were fixed or superseded after they were written.
+
 
 
 ## Round-4 Build / Test / Run / Coverage Parity Fixes (Round 4 Agent)

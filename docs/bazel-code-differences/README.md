@@ -1,4 +1,6 @@
-# Project library
+> **Dated snapshot.** The counts and verdicts below describe the commit named below, not `main`. For current gaps see
+> [zel_differences.md](../../zel_differences.md); the re-audit of this directory is tracked in
+> [#66](https://github.com/scottpledger/zel/issues/66).
 
 ## Bazel vs zel code differences
 

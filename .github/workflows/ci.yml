@@ -42,6 +42,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check parity docs
+        run: ./scripts/check_parity_docs.sh
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 

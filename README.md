@@ -4,29 +4,31 @@
 
 ## Architecture
 
-Zel is organized into a 19-crate Rust workspace under `crates/`:
+Zel is organized as a Rust workspace under `crates/` (one crate per row below). For how Zel differs from Bazel today, see [zel_differences.md](zel_differences.md).
 
 | Crate | Responsibility |
 | :--- | :--- |
-| `zel-proto` | Wire protocol codecs (`CommandServer`, `FailureDetails`, Build Event Protocol, REAPI v2, `ActionCache`) |
-| `zel-util` | Hashing (SHA-256, MD5), string interning (`Symbol`), exit codes, platform utilities |
-| `zel-vfs` | `PathFragment`, `RootedPath`, `FileSystem` trait, `LocalFileSystem`, `InMemoryFileSystem` |
-| `zel-events` | ANSI terminal progress reporter and Build Event Protocol (BEP) JSON/binary writer |
-| `zel-cmdline` | `RepositoryName`, `PackageIdentifier`, `Label`, and `TargetPattern` parser |
-| `zel-options` | `StartupOptions`, `ParsedCommandOptions`, `.zelrc`/`.bazelrc` parser (`import`, `try-import`, `--config`) |
-| `zel-starlark` | Starlark lexer, parser, AST evaluator, `depset` (`NestedSet`), `select`, `glob`, and `.bzl` loader |
-| `zel-packages` | `BUILD` evaluation, macro expansion, `Package`, and `Target` graph construction |
-| `zel-bzlmod` | `MODULE.bazel` parser, Minimal Version Selection (MVS) solver, overrides, and `MODULE.bazel.lock` |
-| `zel-query` | `zel query` / `cquery` / `aquery` engine (`deps`, `rdeps`, `somepath`, `allpaths`, `kind`, `filter`, `attr`) |
-| `zel-analysis` | `BuildConfigurationKey`, `ConfiguredTarget`, `RuleContext`, providers, and action conflict detection |
-| `zel-rules` | Built-in rules (`genrule`, `filegroup`, `alias`, `config_setting`, `sh_*`, `cc_*`, `rust_*`, `py_*`, `java_*`, `proto_library`) |
-| `zel-sandbox` | Sandboxed process execution (`darwin-sandbox`, `linux-sandbox`, `process-wrapper`) and persistent workers |
-| `zel-remote` | REAPI v2 Content-Addressable Storage (CAS), Action Cache, local disk cache, and JSON trace profiler |
-| `zel-exec` | `SkyframeActionExecutor`, symlink forest planting, incremental `CompactPersistentActionCache`, and test runner |
-| `zel-skyframe` | Incremental evaluation graph (`InMemoryMemoizingEvaluator`, `ParallelEvaluator`, dirty tracking, cycle detection) |
-| `zel-server` | Persistent background daemon (`zel-server`), `BlazeDirectories`, `BlazeRuntime`, and command dispatcher |
-| `zel-client` | `zel` CLI client, built-in Bazelisk version manager/launcher, workspace discovery, server lifecycle, and `--batch` execution |
-| `zel-ffi-bridge` | C-ABI / FFI shared library bridge |
+| `zel-proto` | Protobuf wire codecs (`CommandServer`, `FailureDetails`, BEP, REAPI v2, exec log) and gRPC framing |
+| `zel-util` | Hashing, exit codes, platform utilities, JSON, archive/jar/class-file helpers |
+| `zel-vfs` | `PathFragment`, `RootedPath`, `FileSystem` trait and implementations, digest utilities |
+| `zel-events` | `Reporter`/`EventBus`, terminal UI, Build Event Protocol, exec-log writers and profiler events |
+| `zel-cmdline` | `RepositoryName`, `PackageIdentifier`, `Label`, repository mapping and `TargetPattern` parsing |
+| `zel-options` | Startup and command option framework (flag tables generated from Bazel 9.3.2), `.bazelrc` processing, canonicalization, invocation policy |
+| `zel-starlark` | Starlark interpreter (resolver, bigint, floats, type checker, debugger, profiler) and the Bazel dialect |
+| `zel-builtins` | Native side of the language-rule builtins (`cc_common` internals and Java/Python/proto siblings) used by the vendored Starlark rules |
+| `zel-packages` | `BUILD` evaluation, macros, `Package`/`Target` graph, glob, attributes and providers |
+| `zel-bazel-tools` | The embedded `@bazel_tools` repository |
+| `zel-bzlmod` | `MODULE.bazel`, registries, version selection, lockfile, module extensions, repository rules, and `mod`/`fetch`/`vendor` |
+| `zel-query` | `query`, `cquery` and `aquery` engines and output formatters |
+| `zel-analysis` | Build configuration, configured targets, `RuleContext`, providers, actions and conflict detection |
+| `zel-rules` | Target analysis dispatch: Starlark rule implementations, native rules, toolchain and platform resolution |
+| `zel-sandbox` | Spawn runners, `darwin-sandbox`/`linux-sandbox`/`process-wrapper`, and persistent workers |
+| `zel-remote` | REAPI v2 client (own HTTP/2 + gRPC), HTTP and disk caches |
+| `zel-exec` | Action execution, action cache, symlink forest, input expansion, and test runner |
+| `zel-skyframe` | Incremental evaluation graph: evaluator, dirty tracking, cycle detection, file watching |
+| `zel-server` | Persistent daemon, command dispatcher and the non-build commands |
+| `zel-client` | The `zel` CLI client: workspace discovery, server lifecycle, built-in Bazelisk launcher |
+| `zel-ffi-bridge` | C-ABI/JNI bridge exposing selected Rust crates (`zel-vfs`, `zel-cmdline`, `zel-skyframe`, `zel-util`) to Java callers |
 
 ## Building & Testing
 
