@@ -107,7 +107,24 @@ pub fn plant_symlink_forest(
     fs.create_directory_and_parents(bazel_bin)?;
     fs.create_directory_and_parents(bazel_testlogs)?;
 
-    // Stage source artifacts into execroot if not already linked
+    stage_source_artifacts(
+        fs,
+        workspace_dir,
+        execroot,
+        source_artifacts,
+        package_roots,
+    )
+}
+
+/// Stages source artifacts into the execroot if the symlink forest did not already link them
+/// (single package root only). Safe to call repeatedly, e.g. once per analyzed top-level target.
+pub fn stage_source_artifacts(
+    fs: &dyn FileSystem,
+    workspace_dir: &PathFragment,
+    execroot: &PathFragment,
+    source_artifacts: &[Artifact],
+    package_roots: &[PathFragment],
+) -> io::Result<()> {
     for art in source_artifacts {
         if art.is_source {
             let ws_file = workspace_dir.get_relative(&art.root_relative_path);

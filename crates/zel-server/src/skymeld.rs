@@ -4,9 +4,17 @@
 //! incompatibility notes Bazel logs) and the `--experimental_skymeld_analysis_overlap_percentage`
 //! option of `BuildRequestOptions`.
 
-use crate::exec_phase::{opt_bool, opt_last};
+use crate::exec_phase::{opt_bool, opt_last, opt_list};
+use std::collections::HashSet;
+use std::sync::mpsc::{channel, Sender};
+use std::sync::Arc;
+use zel_analysis::{ActionAnalysisMetadata, Artifact, ConfiguredTarget};
+use zel_events::Reporter;
+use zel_exec::{CompactPersistentActionCache, ExecOptions, ScheduleResult};
 use zel_options::ParsedCommandOptions;
+use zel_rules::resolver::TargetResolver;
 use zel_util::resource_converter::{HostResources, IntegerSpec};
+use zel_vfs::{FileSystem, PathFragment};
 
 /// The inputs of the Skymeld decision, separated from option parsing so the decision is easy to
 /// test.
@@ -132,7 +140,6 @@ impl SkymeldInputs {
 
 /// `--experimental_skymeld_analysis_overlap_percentage`: the share of the analysis phase that may
 /// overlap with execution, `0..=100` (default 100).
-#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
 pub(crate) fn overlap_percentage(parsed: &ParsedCommandOptions) -> u32 {
     opt_last(parsed, "experimental_skymeld_analysis_overlap_percentage")
         .and_then(|v| v.parse::<i64>().ok())
@@ -142,7 +149,6 @@ pub(crate) fn overlap_percentage(parsed: &ParsedCommandOptions) -> u32 {
 
 /// What [`AnalysisOperationWatcher::concluded`] tells the caller to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
 pub(crate) struct WatcherSignal {
     /// Execution tasks queued so far may now launch (sent at most once).
     pub go_ahead: bool,
@@ -153,14 +159,12 @@ pub(crate) struct WatcherSignal {
 /// `AnalysisOperationWatcher`: tracks the top-level keys still being analyzed and lets
 /// execution go ahead once no more than `keys * overlap_percentage / 100` of them are left.
 #[derive(Debug)]
-#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
 pub(crate) struct AnalysisOperationWatcher {
     expected: std::collections::HashSet<String>,
     lower_threshold: f64,
     signalled_go_ahead: bool,
 }
 
-#[allow(dead_code)] // wired into the build pipeline in the follow-up PR
 impl AnalysisOperationWatcher {
     pub(crate) fn new(
         expected_keys: impl IntoIterator<Item = String>,
@@ -189,6 +193,306 @@ impl AnalysisOperationWatcher {
         }
         signal.finished = self.expected.is_empty();
         signal
+    }
+}
+
+/// Largest number of top-level targets analyzed with overlapped execution. Each analyzed target
+/// is checked and registered against the graph seen so far, so very wide builds fall back to the
+/// sequential path rather than pay that per target.
+pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
+
+/// Whether this build may overlap execution with analysis. Skymeld itself must be effective, and
+/// the build must not use a feature that needs the whole analysis result before any action runs:
+/// top-level aspects, extra actions, remote execution or caching, workspace status commands,
+/// `--check_up_to_date`, `--subcommands`, per-test/coverage post-processing, or several package
+/// roots. Everything else keeps the sequential path.
+pub(crate) fn can_overlap(
+    parsed: &ParsedCommandOptions,
+    command: &str,
+    skymeld_effective: bool,
+    package_roots: usize,
+) -> bool {
+    if !skymeld_effective || command != "build" || package_roots > 1 {
+        return false;
+    }
+    if !opt_bool(parsed, "build", true) || !opt_bool(parsed, "analyze", true) {
+        return false;
+    }
+    if !opt_bool(parsed, "use_action_cache", true) {
+        return false;
+    }
+    let set = |name: &str| opt_last(parsed, name).is_some_and(|v| !v.is_empty());
+    let any_list = |name: &str| !opt_list(parsed, name).is_empty();
+    !(parsed.subcommands
+        || any_list("aspects")
+        || any_list("exec_aspects")
+        || any_list("experimental_action_listener")
+        || any_list("target_environment")
+        || any_list("output_groups")
+        || set("remote_executor")
+        || set("remote_cache")
+        || set("remote_downloader")
+        || set("disk_cache")
+        || set("workspace_status_command")
+        || set("experimental_remote_analysis_cache_mode")
+        || set("experimental_remote_analysis_cache")
+        || set("run_under")
+        || opt_bool(parsed, "check_up_to_date", false)
+        || opt_bool(parsed, "check_tests_up_to_date", false)
+        || opt_bool(parsed, "collect_code_coverage", false)
+        || opt_bool(parsed, "compile_one_dependency", false)
+        || opt_bool(parsed, "experimental_ui_debug_all_events", false))
+}
+
+/// Called by the analysis phase for each top-level target.
+pub(crate) trait RootAnalysisHook {
+    /// The top-level labels about to be analyzed.
+    fn begin(&mut self, root_labels: &[String]);
+    /// `root` was analyzed successfully (`TopLevelEntityAnalysisConcludedEvent`).
+    fn root_analyzed(&mut self, resolver: &TargetResolver, root: &Arc<ConfiguredTarget>);
+}
+
+enum ExecutorMsg {
+    Submit(Vec<Arc<ActionAnalysisMetadata>>),
+    Release,
+}
+
+/// Runs the streaming scheduler on its own thread so actions execute while the calling thread
+/// keeps analyzing. Everything it needs is owned or reference counted.
+pub(crate) struct StreamingExecutor {
+    tx: Option<Sender<ExecutorMsg>>,
+    handle: Option<std::thread::JoinHandle<ScheduleResult>>,
+}
+
+impl StreamingExecutor {
+    pub(crate) fn start(
+        jobs: usize,
+        keep_going: bool,
+        execroot: PathFragment,
+        fs: Arc<dyn FileSystem>,
+        cache: Arc<CompactPersistentActionCache>,
+        reporter: Arc<Reporter>,
+        opts: ExecOptions,
+    ) -> std::io::Result<Self> {
+        let (tx, rx) = channel::<ExecutorMsg>();
+        let handle = std::thread::Builder::new()
+            .name("zel-skymeld-exec".into())
+            .spawn(move || {
+                let (sched, ()) = zel_exec::execute_actions_streaming(
+                    jobs,
+                    keep_going,
+                    &execroot,
+                    fs.as_ref(),
+                    &cache,
+                    &reporter,
+                    &opts,
+                    |submitter| {
+                        // Ends when the sender is dropped (`finish`, or an abandoned build).
+                        for msg in rx {
+                            match msg {
+                                ExecutorMsg::Submit(actions) => submitter.submit(actions),
+                                ExecutorMsg::Release => submitter.release(),
+                            }
+                        }
+                    },
+                );
+                sched
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            handle: Some(handle),
+        })
+    }
+
+    fn send(&self, msg: ExecutorMsg) {
+        if let Some(tx) = &self.tx {
+            // A closed receiver means the scheduler already stopped; nothing left to feed.
+            let _ = tx.send(msg);
+        }
+    }
+
+    pub(crate) fn submit(&self, actions: Vec<Arc<ActionAnalysisMetadata>>) {
+        self.send(ExecutorMsg::Submit(actions));
+    }
+
+    pub(crate) fn release(&self) {
+        self.send(ExecutorMsg::Release);
+    }
+
+    /// Lets everything held back run, waits for all submitted actions and returns the schedule.
+    pub(crate) fn finish(mut self) -> ScheduleResult {
+        self.tx = None;
+        self.handle
+            .take()
+            .expect("finish consumes the executor")
+            .join()
+            .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+}
+
+impl Drop for StreamingExecutor {
+    fn drop(&mut self) {
+        // An abandoned build (analysis failed): stop feeding and let running actions finish.
+        self.tx = None;
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Source files an analyzed target set needs in the execroot: action inputs and runfiles.
+pub(crate) fn collect_source_artifacts(targets: &[ConfiguredTarget]) -> Vec<Artifact> {
+    let mut sources = Vec::new();
+    for ct in targets {
+        for act in &ct.actions {
+            sources.extend(act.inputs().into_iter().filter(|i| i.is_source));
+        }
+        sources.extend(
+            ct.default_info
+                .default_runfiles
+                .iter()
+                .chain(ct.default_info.data_runfiles.iter())
+                .filter(|a| a.is_source)
+                .cloned(),
+        );
+        if let Some(rs) = &ct.runfiles_support {
+            sources.extend(rs.runfiles.artifacts.iter().filter(|a| a.is_source).cloned());
+        }
+    }
+    sources
+}
+
+/// Feeds each analyzed top-level target to a [`StreamingExecutor`]: the registration of its
+/// execution settings, the staging of its sources, the conflict check against everything
+/// submitted so far, and the overlap threshold.
+pub(crate) struct StreamingSession<'a> {
+    executor: Option<StreamingExecutor>,
+    parsed: &'a ParsedCommandOptions,
+    opts: ExecOptions,
+    fs: &'a dyn FileSystem,
+    workspace_dir: PathFragment,
+    execroot: PathFragment,
+    package_roots: Vec<PathFragment>,
+    conflicts: zel_analysis::conflict_index::ConflictIndex,
+    indexed: HashSet<usize>,
+    submitted: HashSet<String>,
+    watcher: Option<AnalysisOperationWatcher>,
+    overlap: u32,
+    /// A top-level target conflicted with what was already submitted; nothing more is submitted
+    /// and the regular post-analysis pass reports the conflict.
+    pub(crate) tainted: bool,
+    pub(crate) roots_submitted: usize,
+}
+
+impl<'a> StreamingSession<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        executor: StreamingExecutor,
+        parsed: &'a ParsedCommandOptions,
+        opts: ExecOptions,
+        fs: &'a dyn FileSystem,
+        workspace_dir: PathFragment,
+        execroot: PathFragment,
+        package_roots: Vec<PathFragment>,
+    ) -> Self {
+        Self {
+            executor: Some(executor),
+            parsed,
+            opts,
+            fs,
+            workspace_dir,
+            execroot,
+            package_roots,
+            conflicts: Default::default(),
+            indexed: HashSet::new(),
+            submitted: HashSet::new(),
+            watcher: None,
+            overlap: overlap_percentage(parsed),
+            tainted: false,
+            roots_submitted: 0,
+        }
+    }
+
+    /// Releases anything held back for the overlap threshold, waits for the actions and returns
+    /// their schedule.
+    pub(crate) fn finish(&mut self) -> Option<ScheduleResult> {
+        self.executor.take().map(StreamingExecutor::finish)
+    }
+}
+
+impl RootAnalysisHook for StreamingSession<'_> {
+    fn begin(&mut self, root_labels: &[String]) {
+        self.watcher = Some(AnalysisOperationWatcher::new(
+            root_labels.iter().cloned(),
+            self.overlap,
+        ));
+        if root_labels.len() > MAX_OVERLAPPED_ROOTS {
+            self.tainted = true;
+        }
+    }
+
+    fn root_analyzed(&mut self, resolver: &TargetResolver, root: &Arc<ConfiguredTarget>) {
+        let Some(executor) = &self.executor else {
+            return;
+        };
+        if !self.tainted {
+            let mut reachable = resolver.reachable_targets(std::slice::from_ref(root));
+            if !reachable.iter().any(|c| Arc::ptr_eq(c, root)) {
+                reachable.push(root.clone());
+            }
+            let mut conflicting = false;
+            for ct in &reachable {
+                if self.indexed.insert(Arc::as_ptr(ct) as usize)
+                    && !self.conflicts.add_target(ct.clone()).is_empty()
+                {
+                    conflicting = true;
+                }
+            }
+            if conflicting {
+                self.tainted = true;
+            } else {
+                let selected = crate::analysis_phase::select_actions(
+                    resolver,
+                    &reachable,
+                    &[Some(root.clone())],
+                    self.parsed,
+                    &HashSet::new(),
+                    &[],
+                );
+                crate::exec_phase::register_execution_targets(&self.opts, self.parsed, &selected);
+                let sources = collect_source_artifacts(&selected);
+                // Staging problems resurface in the regular forest pass after analysis.
+                let _ = zel_exec::stage_source_artifacts(
+                    self.fs,
+                    &self.workspace_dir,
+                    &self.execroot,
+                    &sources,
+                    &self.package_roots,
+                );
+                let mut fresh = Vec::new();
+                for ct in &selected {
+                    for action in &ct.actions {
+                        let key = action
+                            .outputs()
+                            .first()
+                            .map(|o| o.exec_path.path_string().to_string())
+                            .unwrap_or_else(|| action.action_key());
+                        if self.submitted.insert(key) {
+                            fresh.push(Arc::new(action.clone()));
+                        }
+                    }
+                }
+                if !fresh.is_empty() {
+                    executor.submit(fresh);
+                }
+                self.roots_submitted += 1;
+            }
+        }
+        if let Some(w) = &mut self.watcher {
+            if w.concluded(&root.label.canonical_form()).go_ahead {
+                executor.release();
+            }
+        }
     }
 }
 

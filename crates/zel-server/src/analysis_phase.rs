@@ -810,6 +810,20 @@ impl BlazeRuntime {
         key: &BuildConfigurationKey,
         stderr: &mut Vec<u8>,
     ) -> Result<AnalysisOutcome, ExitCode> {
+        self.analyze_roots_with_hook(parsed, loader, roots, key, stderr, None)
+    }
+
+    /// [`analyze_roots`](Self::analyze_roots) that tells `hook` about each top-level target as
+    /// soon as its analysis succeeded (Skymeld overlaps execution with the remaining analysis).
+    pub(crate) fn analyze_roots_with_hook(
+        &self,
+        parsed: &ParsedCommandOptions,
+        loader: &Arc<PackageLoader>,
+        roots: &[PkgTarget],
+        key: &BuildConfigurationKey,
+        stderr: &mut Vec<u8>,
+        mut hook: Option<&mut dyn crate::skymeld::RootAnalysisHook>,
+    ) -> Result<AnalysisOutcome, ExitCode> {
         let mut transformed_roots: Vec<zel_packages::Target> = Vec::new();
         if crate::exec_phase::opt_bool(parsed, "compile_one_dependency", false) {
             for r in roots {
@@ -1405,6 +1419,10 @@ impl BlazeRuntime {
                 }
             }
         }
+        if let Some(h) = hook.as_deref_mut() {
+            let labels: Vec<String> = root_labels.iter().map(|l| l.canonical_form()).collect();
+            h.begin(&labels);
+        }
         for label in &root_labels {
             if let Ok(pkg) = loader.load_package(label.package_identifier()) {
                 if pkg.contains_errors && parsed.keep_going {
@@ -1563,7 +1581,11 @@ impl BlazeRuntime {
                     {
                         ct_owned.is_test = false;
                     }
-                    out_roots.push(Some(Arc::new(ct_owned)));
+                    let root_ct = Arc::new(ct_owned);
+                    if let Some(h) = hook.as_deref_mut() {
+                        h.root_analyzed(&resolver, &root_ct);
+                    }
+                    out_roots.push(Some(root_ct));
                 }
                 Err(e) => {
                     let l = effective_label.canonical_form();
@@ -2604,7 +2626,7 @@ pub(crate) fn report_analysis_error(stderr: &mut Vec<u8>, e: &str) {
 /// Requested artifacts are the roots' default outputs, executables, runfiles and
 /// `_validation` outputs; every action that (transitively) produces an input of a needed action
 /// is needed too. Non-root test rules are not tests of this invocation (`is_test = false`).
-fn select_actions(
+pub(crate) fn select_actions(
     resolver: &TargetResolver,
     reachable: &[Arc<ConfiguredTarget>],
     roots: &[Option<Arc<ConfiguredTarget>>],

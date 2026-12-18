@@ -1654,6 +1654,99 @@ impl BlazeRuntime {
 
     /// Runs a build/test command inside a [`observability::BuildObserver`], so every exit path
     /// gets the terminal UI pipeline, the BEP stream (files / BES) and the JSON trace profile.
+    /// Prepares execution and starts the streaming executor for an overlapped (Skymeld) build.
+    /// Returns `None` when any preparation step fails: the sequential path then runs and reports
+    /// the problem as usual.
+    fn start_streaming_execution<'a>(
+        &'a self,
+        execroot: &PathFragment,
+        parsed: &'a ParsedCommandOptions,
+        config: &zel_analysis::BuildConfigurationKey,
+        package_roots: &[zel_vfs::PathFragment],
+        reporter: &Arc<zel_events::Reporter>,
+        implicit_labels: &std::collections::HashSet<String>,
+    ) -> Option<(
+        exec_phase::PreparedExecution,
+        Vec<u8>,
+        skymeld::StreamingSession<'a>,
+    )> {
+        let _ = implicit_labels;
+        let execroot = execroot.clone();
+        let cpu = config.cpu.as_str();
+        let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
+        let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
+        // The forest links the workspace's top-level entries; the sources each target needs are
+        // staged as it is analyzed.
+        plant_symlink_forest(
+            self.fs.as_ref(),
+            &self.dirs.workspace_dir,
+            &execroot,
+            &self.dirs.output_path(),
+            &bin_dir,
+            &testlogs_dir,
+            &[],
+            package_roots,
+            crate::commands::product_name(),
+        )
+        .ok()?;
+        self.write_workspace_status_files(parsed, &self.dirs.output_path())
+            .ok()?;
+        let bt_dir = std::path::PathBuf::from(
+            self.dirs
+                .output_base
+                .get_relative_str("external/bazel_tools")
+                .path_string(),
+        );
+        if !bt_dir.join("tools/genrule/genrule-setup.sh").exists() {
+            let _ = zel_bazel_tools::materialize(&bt_dir);
+        }
+        zel_exec::layout::plant_external_repo_links_with_layout(
+            &std::path::PathBuf::from(execroot.path_string()),
+            &std::path::PathBuf::from(self.dirs.output_base.path_string()),
+            parsed
+                .get_bool("experimental_sibling_repository_layout")
+                .unwrap_or(false),
+        )
+        .ok()?;
+        let mut prep_stderr = Vec::new();
+        let prep = exec_phase::prepare_execution(
+            &[],
+            parsed,
+            &execroot,
+            &self.dirs.workspace_dir,
+            &self.fs,
+            reporter,
+            &std::collections::HashSet::new(),
+            &mut prep_stderr,
+            &self.client_env(),
+        )
+        .ok()?;
+        if prep.runtime.as_ref().is_some_and(|rt| rt.remote.is_some()) {
+            return None;
+        }
+        reporter.defer_action_events();
+        let executor = skymeld::StreamingExecutor::start(
+            prep.jobs,
+            parsed.keep_going,
+            execroot.clone(),
+            prep.fs.clone(),
+            self.action_cache.clone(),
+            reporter.clone(),
+            prep.opts.clone(),
+        )
+        .ok()?;
+        let session = skymeld::StreamingSession::new(
+            executor,
+            parsed,
+            prep.opts.clone(),
+            self.fs.as_ref(),
+            self.dirs.workspace_dir.clone(),
+            execroot,
+            package_roots.to_vec(),
+        );
+        Some((prep, prep_stderr, session))
+    }
+
     fn cmd_build_or_test(
         &self,
         command: &str,
@@ -2478,11 +2571,38 @@ impl BlazeRuntime {
             return ExitCode::SUCCESS;
         }
         let pre_analysis_len = stderr.len();
+        // Skymeld: when the build allows it, execution starts while analysis is still running.
+        let package_roots = build_loader.config().lookup.package_roots.clone();
+        let stream_execroot = self.dirs.execroot();
+        let mut stream_prep: Option<(exec_phase::PreparedExecution, Vec<u8>)> = None;
+        let mut stream_session: Option<skymeld::StreamingSession<'_>> = None;
+        if skymeld::can_overlap(&parsed, command, skymeld.enabled, package_roots.len()) {
+            if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
+                &stream_execroot,
+                &parsed,
+                &config,
+                &package_roots,
+                reporter,
+                &implicit_labels,
+            ) {
+                stream_prep = Some((prep, prep_stderr));
+                stream_session = Some(session);
+            }
+        }
         let analysis = {
             let _prof = obs
                 .profiler
                 .profile(zel_events::profiler::ProfilerTask::INFO, "analyze_roots");
-            match self.analyze_roots(&parsed, &build_loader, &resolved_targets, &config, stderr) {
+            match self.analyze_roots_with_hook(
+                &parsed,
+                &build_loader,
+                &resolved_targets,
+                &config,
+                stderr,
+                stream_session
+                    .as_mut()
+                    .map(|s| s as &mut dyn skymeld::RootAnalysisHook),
+            ) {
                 Ok(a) => a,
                 Err(code) => {
                     // The workspace status action is a dependency of the whole build and fails
@@ -2794,6 +2914,8 @@ impl BlazeRuntime {
             self.dirs.execroot().path_string(),
             &bep_targets,
         );
+        // Action events of the overlapped execution were held until analysis was reported.
+        reporter.flush_deferred_action_events();
 
         let explain_present = parsed.get_str("explain").is_some();
         let mut printed_test_targets_count = false;
@@ -2830,7 +2952,11 @@ impl BlazeRuntime {
         }
 
         let cpu = config.cpu.as_str();
-        let execroot = self.dirs.execroot();
+        let execroot = if stream_session.is_some() {
+            stream_execroot.clone()
+        } else {
+            self.dirs.execroot()
+        };
         let bin_dir = self.dirs.bazel_bin(cpu, &parsed.compilation_mode);
         let testlogs_dir = self.dirs.bazel_testlogs(cpu, &parsed.compilation_mode);
 
@@ -2877,17 +3003,23 @@ impl BlazeRuntime {
                 zel_events::profiler::ProfilerTask::INFO,
                 format!("plant_symlink_forest(n={})", source_artifacts.len()),
             );
-            if let Err(e) = plant_symlink_forest(
-                self.fs.as_ref(),
-                &self.dirs.workspace_dir,
-                &execroot,
-                &self.dirs.output_path(),
-                &bin_dir,
-                &testlogs_dir,
-                &source_artifacts,
-                &build_loader.config().lookup.package_roots,
-                crate::commands::product_name(),
-            ) {
+            // An overlapped build planted the forest up front and staged sources incrementally;
+            // planting again would unlink entries that running actions read.
+            if let Err(e) = if stream_session.is_some() {
+                Ok(())
+            } else {
+                plant_symlink_forest(
+                    self.fs.as_ref(),
+                    &self.dirs.workspace_dir,
+                    &execroot,
+                    &self.dirs.output_path(),
+                    &bin_dir,
+                    &testlogs_dir,
+                    &source_artifacts,
+                    &build_loader.config().lookup.package_roots,
+                    crate::commands::product_name(),
+                )
+            } {
                 writeln_bytes(
                     stderr,
                     &format!("ERROR: Source forest creation failed: {e}"),
@@ -2974,13 +3106,17 @@ impl BlazeRuntime {
         if !bt_dir.join("tools/genrule/genrule-setup.sh").exists() {
             let _ = zel_bazel_tools::materialize(&bt_dir);
         }
-        if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
-            &std::path::PathBuf::from(execroot.path_string()),
-            &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-            parsed
-                .get_bool("experimental_sibling_repository_layout")
-                .unwrap_or(false),
-        ) {
+        if let Err(e) = if stream_session.is_some() {
+            Ok(Vec::new())
+        } else {
+            zel_exec::layout::plant_external_repo_links_with_layout(
+                &std::path::PathBuf::from(execroot.path_string()),
+                &std::path::PathBuf::from(self.dirs.output_base.path_string()),
+                parsed
+                    .get_bool("experimental_sibling_repository_layout")
+                    .unwrap_or(false),
+            )
+        } {
             writeln_bytes(
                 stderr,
                 &format!("ERROR: Source forest creation failed: {e}"),
@@ -3026,18 +3162,60 @@ impl BlazeRuntime {
                 .filter(|c| !implicit_labels.contains(&c.label.canonical_form()))
                 .map(|c| c.label.canonical_form())
                 .collect();
-            let out = exec_phase::run_build_actions(
-                &configured_targets,
-                &parsed,
-                &execroot,
-                &self.dirs.workspace_dir,
-                &self.fs,
-                action_cache,
-                reporter,
-                &top_level_set,
-                stderr,
-                &self.client_env(),
-            );
+            let streamed = match (stream_session.as_mut(), stream_prep.take()) {
+                (Some(session), Some((prep, prep_stderr))) => {
+                    let tainted = session.tainted;
+                    session.finish().map(|sched| (prep, prep_stderr, sched, tainted))
+                }
+                _ => None,
+            };
+            let out = match streamed {
+                Some((prep, prep_stderr, sched, tainted)) => {
+                    stderr.extend_from_slice(&prep_stderr);
+                    // Lost inputs need the rewinding batch scheduler, and a conflicting target
+                    // stopped the submissions: run the full action list (the action cache turns
+                    // what already ran into hits).
+                    let lost_inputs = sched.actions.iter().any(|a| {
+                        a.outcome
+                            .as_ref()
+                            .and_then(|o| o.failure.as_ref())
+                            .is_some_and(|f| !f.lost_inputs.is_empty())
+                    });
+                    let sched = if tainted || lost_inputs {
+                        exec_phase::execute_prepared(
+                            &prep,
+                            &configured_targets,
+                            &parsed,
+                            &execroot,
+                            action_cache,
+                            reporter,
+                        )
+                    } else {
+                        sched
+                    };
+                    exec_phase::finish_execution(
+                        prep,
+                        sched,
+                        &configured_targets,
+                        &parsed,
+                        &execroot,
+                        &top_level_set,
+                        stderr,
+                    )
+                }
+                None => exec_phase::run_build_actions(
+                    &configured_targets,
+                    &parsed,
+                    &execroot,
+                    &self.dirs.workspace_dir,
+                    &self.fs,
+                    action_cache,
+                    reporter,
+                    &top_level_set,
+                    stderr,
+                    &self.client_env(),
+                ),
+            };
             if use_action_cache {
                 let _ = action_cache.save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
             }
