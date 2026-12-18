@@ -1145,6 +1145,11 @@ impl BuildObserver {
         );
     }
 
+    /// Records the execroot before analysis completes (overlapped execution reports actions earlier).
+    pub(crate) fn set_execroot(&self, execroot: &str) {
+        *self.actions.execroot.lock().unwrap() = execroot.to_string();
+    }
+
     /// Posts `BuildStarted` with the standard announced children and the command line events.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_build(
