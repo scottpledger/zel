@@ -5879,6 +5879,15 @@ fn post_test_bep_events(
         result_ids,
     );
     reporter.post_bep_node(node);
+    if reporter.publish_target_summaries() {
+        reporter.post_bep_node(BepBuilder::target_summary(
+            label,
+            &cfg,
+            true,
+            true,
+            Some(overall),
+        ));
+    }
 }
 
 /// Collects BEP `test_action_output` `(name, uri)` entries for one test attempt, matching
