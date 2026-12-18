@@ -49,6 +49,7 @@ pub struct BzlmodConfig {
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
+    pub incompatible_enable_proto_toolchain_resolution: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// `--incompatible_require_repo_extension_metadata` (`false`, `all` or `root`).
@@ -647,6 +648,9 @@ impl BzlmodConfig {
             incompatible_enable_deprecated_label_apis: parsed
                 .get_bool("incompatible_enable_deprecated_label_apis")
                 .unwrap_or(true),
+            incompatible_enable_proto_toolchain_resolution: parsed
+                .get_bool("incompatible_enable_proto_toolchain_resolution")
+                .unwrap_or(true),
             incompatible_no_implicit_watch_label: parsed
                 .get_bool("incompatible_no_implicit_watch_label")
                 .unwrap_or(true),
@@ -703,6 +707,7 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis,
+            incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc,
             incompatible_require_repo_extension_metadata,
@@ -742,6 +747,8 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm: o_experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: o_experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis: o_incompatible_enable_deprecated_label_apis,
+            incompatible_enable_proto_toolchain_resolution:
+                o_incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label: o_incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc:
                 o_incompatible_use_cc_configure_from_rules_cc,
@@ -784,6 +791,8 @@ impl BzlmodConfig {
             && experimental_sibling_repository_layout == o_experimental_sibling_repository_layout
             && incompatible_enable_deprecated_label_apis
                 == o_incompatible_enable_deprecated_label_apis
+            && incompatible_enable_proto_toolchain_resolution
+                == o_incompatible_enable_proto_toolchain_resolution
             && incompatible_no_implicit_watch_label == o_incompatible_no_implicit_watch_label
             && incompatible_use_cc_configure_from_rules_cc
                 == o_incompatible_use_cc_configure_from_rules_cc
@@ -820,6 +829,8 @@ impl BzlmodConfig {
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis: self
                 .incompatible_enable_deprecated_label_apis,
+            incompatible_enable_proto_toolchain_resolution: self
+                .incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label: self.incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc: self
                 .incompatible_use_cc_configure_from_rules_cc,
