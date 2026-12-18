@@ -2037,6 +2037,15 @@ mod tests {
         batch_msgs.sort();
         assert_eq!(inc_msgs, batch_msgs);
         assert_eq!(inc_msgs.len(), 5, "{inc_msgs:?}");
+        // Entries repeating a message are merged; the affected actions then equal the batch's.
+        let affected = |cs: &[ConflictingActions]| {
+            let mut m = std::collections::BTreeMap::<String, usize>::new();
+            for c in cs {
+                *m.entry(c.conflict.message.clone()).or_default() += c.actions.len();
+            }
+            m
+        };
+        assert_eq!(affected(&incremental), affected(&batch));
     }
 
     #[test]

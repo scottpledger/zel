@@ -10,7 +10,7 @@ use crate::action::{
     debug_suffix, is_runfiles_artifact_pair, Action, ActionConflict, ConflictingActions,
 };
 use crate::ConfiguredTarget;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 /// `(target index, action index, output index)` into [`ConflictIndex::targets`].
@@ -20,7 +20,8 @@ type OutputRef = (usize, usize, usize);
 pub struct ConflictIndex {
     targets: Vec<Arc<ConfiguredTarget>>,
     outputs: BTreeMap<String, Vec<OutputRef>>,
-    seen_messages: HashSet<String>,
+    /// Conflict message -> the actions already reported for it.
+    seen_messages: HashMap<String, Vec<Action>>,
     seen_actions: HashSet<u64>,
 }
 
@@ -30,7 +31,9 @@ impl ConflictIndex {
     }
 
     /// Registers the actions of `target` (those already registered through another target are
-    /// skipped) and returns the conflicts they introduce.
+    /// skipped) and returns the conflicts they introduce. A conflict message that was reported
+    /// before comes back again, holding only the newly affected actions; callers merge entries
+    /// with equal messages (the batch check keeps one entry holding every affected action).
     pub fn add_target(&mut self, target: Arc<ConfiguredTarget>) -> Vec<ConflictingActions> {
         let t = self.targets.len();
         self.targets.push(target);
@@ -61,16 +64,7 @@ impl ConflictIndex {
         let path = out.exec_path.path_string().to_string();
         if out.is_source {
             let message = format!("Source in outputs: {}", out.exec_path);
-            if seen_messages.insert(message.clone()) {
-                conflicts.push(ConflictingActions {
-                    conflict: ActionConflict {
-                        artifact: path,
-                        is_prefix_conflict: false,
-                        message,
-                    },
-                    actions: vec![action.clone()],
-                });
-            }
+            report(seen_messages, conflicts, path, false, message, vec![action]);
             return;
         }
         let descendants = format!("{path}/");
@@ -123,21 +117,19 @@ impl ConflictIndex {
                     true,
                 )
             };
-            if seen_messages.insert(message.clone()) {
-                let affected: Vec<Action> = if is_prefix_conflict {
-                    vec![prev.clone(), action.clone()]
-                } else {
-                    vec![action.clone()]
-                };
-                conflicts.push(ConflictingActions {
-                    conflict: ActionConflict {
-                        artifact: path.clone(),
-                        is_prefix_conflict,
-                        message,
-                    },
-                    actions: affected,
-                });
-            }
+            let affected: Vec<&Action> = if is_prefix_conflict {
+                vec![prev, action]
+            } else {
+                vec![action]
+            };
+            report(
+                seen_messages,
+                conflicts,
+                path.clone(),
+                is_prefix_conflict,
+                message,
+                affected,
+            );
         }
         let same = outputs.get(&path).is_some_and(|e| {
             e.iter()
@@ -147,4 +139,33 @@ impl ConflictIndex {
             outputs.entry(path).or_default().push(this);
         }
     }
+}
+
+/// Records `affected` under `message`; emits an entry holding the actions not reported yet.
+fn report(
+    seen_messages: &mut HashMap<String, Vec<Action>>,
+    conflicts: &mut Vec<ConflictingActions>,
+    artifact: String,
+    is_prefix_conflict: bool,
+    message: String,
+    affected: Vec<&Action>,
+) {
+    let known = seen_messages.entry(message.clone()).or_default();
+    let fresh: Vec<Action> = affected
+        .into_iter()
+        .filter(|a| !known.iter().any(|old| old.same_instance(a)))
+        .map(|a| (*a).clone())
+        .collect();
+    if fresh.is_empty() {
+        return;
+    }
+    known.extend(fresh.iter().cloned());
+    conflicts.push(ConflictingActions {
+        conflict: ActionConflict {
+            artifact,
+            is_prefix_conflict,
+            message,
+        },
+        actions: fresh,
+    });
 }
