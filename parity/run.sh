@@ -58,7 +58,7 @@ for ws in "${SCRIPT_DIR}"/examples/*/; do
     if [[ -n "${FILTER}" && ! "${id}" =~ ${FILTER} ]]; then continue; fi
     if [[ "${LIST}" == 1 ]]; then echo "${id} (expect ${expect})"; continue; fi
     out="$(cd "${WORK}/${name}/ws" && "${ZEL}" --output_base="${WORK}/${name}/ob" \
-      "${cmd}" "${SPAWN_FLAG[@]}" "${target}" 2>&1)"
+      "${cmd}" ${SPAWN_FLAG[@]+"${SPAWN_FLAG[@]}"} "${target}" 2>&1)"
     rc=$?
     ok=1
     # xfail: a known divergence from Bazel. It must keep failing; an
