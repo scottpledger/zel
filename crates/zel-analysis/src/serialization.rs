@@ -156,6 +156,7 @@ zel_util::auto_codec!(BuildConfigurationKey {
     flag_transition_baseline,
     options,
     platforms,
+    exec_platform_suffix,
     exec_baseline,
     transition_changes,
     transition_baseline,
