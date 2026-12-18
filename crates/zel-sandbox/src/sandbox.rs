@@ -3090,11 +3090,13 @@ pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBu
         );
         // `getPath(options.sandboxBase).resolveSymbolicLinks()`, except on macOS where Bazel
         // leaves the path alone (https://github.com/bazelbuild/bazel/issues/13766).
+        // `fileSystem.getPath` lexically normalizes `.`/`..`/`//` in either case.
+        let normalized = PathFragment::create(sandbox_base_opt);
+        let normalized = normalized.path_string();
         let base = if cfg!(target_os = "macos") {
-            PathBuf::from(sandbox_base_opt)
+            PathBuf::from(normalized)
         } else {
-            std::fs::canonicalize(sandbox_base_opt)
-                .unwrap_or_else(|_| PathBuf::from(sandbox_base_opt))
+            std::fs::canonicalize(normalized).unwrap_or_else(|_| PathBuf::from(normalized))
         };
         base.join(dir)
     }
@@ -3190,6 +3192,12 @@ mod tests {
         let name = p.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("bazel-sandbox."), "{name}");
         assert_eq!(name.len(), "bazel-sandbox.".len() + 64);
+    }
+
+    #[test]
+    fn sandbox_base_normalizes_dot_segments() {
+        let p = compute_sandbox_base("/ob", "/nonexistent-zel/a/../b/./c");
+        assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/b/c")));
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]
