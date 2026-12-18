@@ -2153,6 +2153,28 @@ val_test = rule(implementation = _impl, test = True)
         "{}",
         res.err
     );
+
+    // A validation-only failure still counts as a failed top-level target for the partial-success
+    // message.
+    w.write(
+        "pkg/BUILD",
+        "load(\"//:val.bzl\", \"val_test\")\nval_test(name = \"t\")\nsh_test(name = \"ok\", srcs = [\"ok.sh\"])\n",
+    );
+    w.write("pkg/ok.sh", "#!/bin/sh\nexit 0\n");
+    let res = w.run(&[
+        "test",
+        "--keep_going",
+        "--experimental_use_validation_aspect",
+        "//pkg:t",
+        "//pkg:ok",
+    ]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 1 of 2 top-level targets"),
+        "{}",
+        res.err
+    );
 }
 
 #[test]

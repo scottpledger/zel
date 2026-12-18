@@ -3293,14 +3293,22 @@ impl BlazeRuntime {
             return fatal_exit;
         }
         let build_failed = !build_out.success || analysis_failed;
-        if parsed.keep_going && !build_out.failed_targets.is_empty() {
+        if parsed.keep_going
+            && (!build_out.failed_targets.is_empty() || !build_out.validation_failed.is_empty())
+        {
             let top: std::collections::HashSet<String> = valid_roots
                 .iter()
                 .map(|ct| ct.label.canonical_form())
                 .chain(analysis.failed.iter().cloned())
                 .filter(|label| !implicit_labels.contains(label))
                 .collect();
-            let failed = top.intersection(&build_out.failed_targets).count();
+            let failed = top
+                .iter()
+                .filter(|label| {
+                    build_out.failed_targets.contains(*label)
+                        || build_out.validation_failed.contains(*label)
+                })
+                .count();
             if failed > 0 && failed < top.len() {
                 let succeeded = top.len() - failed;
                 let total = top.len();
