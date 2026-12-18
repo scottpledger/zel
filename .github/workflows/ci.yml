@@ -260,10 +260,18 @@ jobs:
           TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
           TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
           RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
           # Stop daemons left by a cancelled run of THIS runner.
           for sig in -TERM -KILL; do
-            pkill "$sig" -f "$GITHUB_WORKSPACE" || true
-            pkill "$sig" -f "$RUNNER_TMP" || true
+            kill_under "$GITHUB_WORKSPACE" "$sig"
+            kill_under "$RUNNER_TMP" "$sig"
             sleep 1
           done
           if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
@@ -338,12 +346,28 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         shell: bash
         run: |
-          # Only this runner's workspace and private temp dir (see reset step).
-          pkill -f "$GITHUB_WORKSPACE" || true
-          pkill -f "$TMPDIR" || true
-          if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ] && [ ! -L "$TMPDIR" ]; then
-            find "$TMPDIR" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
-            rm -rf "$TMPDIR"/* "$TMPDIR"/.[!.]* 2>/dev/null || true
+          # Recompute the private temp dir instead of trusting $TMPDIR, which is the
+          # ambient (shared) temp dir if the reset step was cancelled before exporting it.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
+          kill_under "$GITHUB_WORKSPACE" -TERM
+          kill_under "$RUNNER_TMP" -TERM
+          case "$RUNNER_TMP" in
+            */zci-?*) ;;
+            *) echo "refusing to clean unexpected path: $RUNNER_TMP"; exit 0 ;;
+          esac
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            find "$RUNNER_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
           fi
 
   windows-arm64-launcher:
