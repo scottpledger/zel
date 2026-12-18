@@ -4232,7 +4232,7 @@ impl PackageLoader {
                 if !has_starlark_transition {
                     return Err(herr(
                         ctx,
-                        "Unused function-based split transition allowlist: rule()".to_string(),
+                        "Unused function-based split transition allowlist: rule()",
                     ));
                 }
             }
