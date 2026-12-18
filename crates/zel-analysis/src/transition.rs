@@ -898,6 +898,14 @@ fn set_setting_with_spec(
         cfg.flag_types.insert(resolved.clone(), spec.ty.clone());
     }
 
+    // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
+    if before_java.as_deref() != Some(new_rendered.as_str())
+        && cfg
+            .option_str("experimental_output_directory_naming_scheme")
+            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+    {
+        cfg.affected_by_starlark_transition.insert(resolved.clone());
+    }
     let baseline = cfg
         .transition_baseline
         .entry(resolved.clone())
