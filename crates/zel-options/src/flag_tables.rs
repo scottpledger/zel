@@ -25803,7 +25803,7 @@ pub static ALL_STARTUP_OPTIONS: &[OptionDefinition] = &[
         &["startup"],
         Some("Boolean"),
         &[],
-        false,
+        true,
         "",
         "com.google.devtools.build.lib.runtime.HostJvmStartupOptions",
     ),

@@ -719,7 +719,13 @@ mod tests {
 
     #[test]
     fn nohost_jvm_debug_is_accepted() {
-        split(&["--host_jvm_debug", "--nohost_jvm_debug", "build"]).unwrap();
+        let args: Vec<String> = ["--host_jvm_debug", "--nohost_jvm_debug", "build"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (startup, cmd, _) = split_command_line(&args).unwrap();
+        assert_eq!(cmd, "build");
+        assert!(startup.deferred_error.is_none());
     }
 
     #[test]

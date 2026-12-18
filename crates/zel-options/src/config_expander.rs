@@ -74,6 +74,7 @@ pub fn expand_command_args(
         &mut found_notes,
         &mut expanded,
         false,
+        base_args.len() - cli_args.len(),
     )?;
 
     // 4. Evaluate --enable_platform_specific_config from the expanded args (last value wins)
@@ -122,6 +123,7 @@ pub fn expand_command_args(
                 &mut found_notes,
                 &mut plat_expanded,
                 false,
+                usize::MAX,
             )?;
             let pos = insert_after_idx + 1;
             expanded.splice(pos..pos, plat_expanded);
@@ -177,6 +179,7 @@ pub fn expand_cli_configs_only(
         &mut found_notes,
         &mut expanded,
         false,
+        0,
     )?;
     Ok(expanded)
 }
@@ -218,6 +221,7 @@ pub fn expand_command_args_best_effort(
         &mut found_notes,
         &mut expanded,
         true,
+        base_args.len() - cli_args.len(),
     );
 
     let mut platform_enabled: Option<(bool, usize)> = None;
@@ -260,6 +264,7 @@ pub fn expand_command_args_best_effort(
                 &mut found_notes,
                 &mut plat_expanded,
                 true,
+                usize::MAX,
             );
             let pos = insert_after_idx + 1;
             expanded.splice(pos..pos, plat_expanded);
@@ -292,6 +297,7 @@ pub fn expand_cli_configs_only_best_effort(
         &mut found_notes,
         &mut expanded,
         true,
+        0,
     );
     expanded
 }
@@ -361,14 +367,15 @@ fn expand_configs_recursive(
     found_notes: &mut Vec<String>,
     out: &mut Vec<String>,
     lenient: bool,
+    cli_start: usize,
 ) -> Result<(), OptionsParsingError> {
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        // The residue separator ends expansion only for the command line itself; inside an rc
+        // The residue separator ends expansion only for the command line itself (`i >= cli_start`); inside an rc
         // config chunk (`ConfigExpander.getExpansion`) `--` is an ordinary token and later
         // `--config` references are still expanded.
-        if arg == "--" && config_ancestor_set.is_empty() {
+        if arg == "--" && i >= cli_start {
             // Residue separator; don't expand any options after --
             out.extend_from_slice(&args[i..]);
             break;
@@ -435,6 +442,7 @@ fn expand_configs_recursive(
                 found_notes,
                 out,
                 lenient,
+                usize::MAX,
             )?;
 
             config_ancestor_set.pop();
