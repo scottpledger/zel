@@ -228,7 +228,10 @@ mod tests {
     fn self_edge_text() {
         let info = CycleInfo::new(vec![], vec![k("a")]);
         let (m, _) = format_cycle_message(&info, &pretty);
-        assert_eq!(m, "cycle in dependency graph:\n.-> //x:a [self-edge]\n`--  ");
+        assert_eq!(
+            m,
+            "cycle in dependency graph:\n.-> //x:a [self-edge]\n`--  "
+        );
     }
 
     #[test]
