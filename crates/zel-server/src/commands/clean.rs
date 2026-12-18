@@ -186,13 +186,9 @@ fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
     {
         return Ok(());
     }
-    // The executable may be gone (unlinked or replaced while running): delete in-process.
-    std::thread::spawn(move || {
-        if let Err(e) = run_async_deletion(&target) {
-            eprintln!("Failed to delete {}: {e}", target.display());
-        }
-    });
-    Ok(())
+    // The executable may be gone (unlinked or replaced while running). A thread would die with
+    // this process, so delete synchronously instead.
+    run_async_deletion(&target)
 }
 
 #[cfg(unix)]
