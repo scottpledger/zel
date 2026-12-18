@@ -17,6 +17,11 @@ fn dispatch(
             Some(crate::build_options::ConfigValue::List(list)) if !list.is_empty()
         )));
     }
+    // `BuiltinsInternalModule.get_flag(name)`: the value of a command-line option in the
+    // active configuration.
+    if name == "builtins.get_flag" {
+        return zel_builtins::natives::get_flag(&pos, &kw, &|f| st.cfg.option_str(f));
+    }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
         return if enabled {

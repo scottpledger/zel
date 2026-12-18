@@ -843,8 +843,10 @@ impl ExecRuntime {
             let spawn = spawn.clone();
             let execroot = execroot.clone();
             let hooks = hooks_for(Branch::Remote);
+            // The detached thread outlives the borrowed `fs`; it gets an equivalent on-disk file
+            // system with the caller's digest function (not the default one).
+            let fs = zel_vfs::LocalFileSystem::new(fs.digest_hash_function());
             std::thread::spawn(move || {
-                let fs = zel_vfs::LocalFileSystem::default();
                 let r = match rt.run_strategy(remote, &spawn, &execroot, &fs, &hooks) {
                     Ok(r) => r,
                     Err(m) => Err(io::Error::other(m)),
@@ -1168,15 +1170,17 @@ pub fn resolve_spawn_env(
     windows_env::resolve_spawn_env_for_os(fixed, inherited, unset, client_env, cfg!(windows))
 }
 
+/// `ShellEscaper.escape`: safe characters are ASCII alphanumerics and `@%-_+:,./`; `~` is safe
+/// except as the first character. `=` is not safe.
 fn shell_quote(s: &str) -> String {
-    if !s.is_empty()
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "@%+=:,./-_".contains(c))
-    {
-        s.to_string()
-    } else {
-        format!("'{}'", s.replace('\'', "'\\''"))
+    let safe = |c: char| c.is_ascii_alphanumeric() || "@%-_+:,./".contains(c);
+    if s.is_empty() {
+        return "''".to_string();
     }
+    if s.chars().all(safe) || (!s.starts_with('~') && s.chars().all(|c| safe(c) || c == '~')) {
+        return s.to_string();
+    }
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Locates `name = "<target>"` in the package's BUILD file and returns Bazel's
@@ -1234,7 +1238,7 @@ fn describe_command_pretty(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", k, shell_quote(v)));
+        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
     }
     let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     for (i, a) in quoted.iter().enumerate() {
@@ -1254,20 +1258,41 @@ fn describe_command(
     execroot: &PathFragment,
     verbose: bool,
 ) -> String {
-    let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
-    if verbose {
-        let mut s = format!(
-            "(cd {} && \\\n  exec env - \\\n",
-            shell_quote(execroot.path_string())
-        );
-        for (k, v) in env {
-            s.push_str(&format!("    {}={} \\\n", k, shell_quote(v)));
+    if !verbose {
+        // `CommandFailureUtils.describeCommand` ABBREVIATED form: stop once the message would
+        // exceed ~200 characters.
+        const APPROXIMATE_MAXIMUM_MESSAGE_LENGTH: usize = 200;
+        let mut message = String::new();
+        let size = argv.len();
+        let mut remaining = size;
+        for a in argv {
+            // Java `String.length()` counts UTF-16 code units.
+            let utf16_len = |t: &str| t.encode_utf16().count();
+            if utf16_len(&message) + utf16_len(a) > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
+                message.push_str(&format!(
+                    " ... (remaining {remaining} argument{} skipped)",
+                    if remaining == 1 { "" } else { "s" }
+                ));
+                break;
+            }
+            if remaining < size {
+                message.push(' ');
+            }
+            message.push_str(&shell_quote(a));
+            remaining -= 1;
         }
-        s.push_str(&format!("  {})", quoted.join(" ")));
-        s
-    } else {
-        format!(" {}", quoted.join(" "))
+        return format!(" {message}");
     }
+    let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
+    let mut s = format!(
+        "(cd {} && \\\n  exec env - \\\n",
+        shell_quote(execroot.path_string())
+    );
+    for (k, v) in env {
+        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+    }
+    s.push_str(&format!("  {})", quoted.join(" ")));
+    s
 }
 
 #[allow(clippy::type_complexity)]
@@ -5215,6 +5240,25 @@ fn execute_builtin_ijar(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_quote_matches_shell_escaper() {
+        assert_eq!(super::shell_quote(""), "''");
+        assert_eq!(super::shell_quote("a/b-c_d.e"), "a/b-c_d.e");
+        assert_eq!(super::shell_quote("a=b"), "'a=b'");
+        assert_eq!(super::shell_quote("~foo"), "'~foo'");
+        assert_eq!(super::shell_quote("a~b"), "a~b");
+        assert_eq!(super::shell_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn describe_command_abbreviates_long_argv() {
+        let argv: Vec<String> = (0..50).map(|i| format!("argument-number-{i}")).collect();
+        let d =
+            super::describe_command(&argv, &BTreeMap::new(), &PathFragment::create("/x"), false);
+        assert!(d.contains(" ... (remaining "), "{d}");
+        assert!(d.ends_with(" arguments skipped)"), "{d}");
+    }
+
     use super::*;
     use zel_cmdline::Label;
     use zel_vfs::InMemoryFileSystem;
