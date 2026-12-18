@@ -188,6 +188,15 @@ thread_local! {
 
 struct CommandStartGuard(Option<std::time::Instant>);
 
+/// Reclaims unreachable Starlark module environments when a command finishes (#54).
+struct ModuleGcGuard;
+
+impl Drop for ModuleGcGuard {
+    fn drop(&mut self) {
+        zel_starlark::gc::collect_unreachable_modules();
+    }
+}
+
 impl CommandStartGuard {
     /// Starts a fresh command timer for the current thread and restores the previous value on drop.
     fn start() -> Self {
@@ -640,6 +649,9 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        // Declared first so it runs last: after the command's evaluation state is gone, reclaim
+        // the `.bzl` modules only kept alive by function <-> module reference cycles.
+        let _module_gc = ModuleGcGuard;
         let _scoped_our = zel_bzlmod::session::scoped_output_user_root(Some(std::path::Path::new(
             self.dirs.output_user_root.path_string(),
         )));

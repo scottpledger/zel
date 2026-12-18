@@ -19,6 +19,7 @@
 pub mod bigint;
 pub mod debug;
 pub mod eval;
+pub mod gc;
 pub mod profiler;
 pub mod semantics;
 mod serialization;
@@ -264,7 +265,11 @@ impl EvalContext {
             allow_type_syntax: false,
             skip_bazel_parser: false,
             canonical_loads: BTreeMap::new(),
-            module_env: Arc::new(ModuleEnv::default()),
+            module_env: {
+                let m = Arc::new(ModuleEnv::default());
+                crate::gc::register_module(&m);
+                m
+            },
             strict_names: false,
             static_names: false,
             main_repo_mapping: None,
