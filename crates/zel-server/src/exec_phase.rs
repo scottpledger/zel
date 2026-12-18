@@ -2633,6 +2633,27 @@ fn coverage_artifact(exec_path: &str, owner: &zel_cmdline::Label) -> Artifact {
     }
 }
 
+/// Exec path of a test's `InstrumentedFileManifestAction` output
+/// (`<bin>/<package>/<name>.instrumented_files`).
+fn coverage_manifest_exec_path(ct: &ConfiguredTarget, parsed: &ParsedCommandOptions) -> String {
+    Artifact::derived_with_layout(
+        &ct.configuration.mnemonic(),
+        PathFragment::create(&format!(
+            "{}.instrumented_files",
+            ct.label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(ct.label.name())
+                .path_string()
+        )),
+        ct.label.clone(),
+        opt_bool(parsed, "experimental_sibling_repository_layout", false),
+    )
+    .exec_path
+    .path_string()
+    .to_string()
+}
+
 /// Runs the registered coverage report actions through the action scheduler (action cache,
 /// spawn strategies, tool runfiles of the report generator).
 fn run_coverage_actions(
@@ -2896,34 +2917,80 @@ pub(crate) fn run_tests(
         None
     };
     if input.coverage {
+        // `BaselineCoverageAction` (per instrumented target) and `InstrumentedFileManifestAction`
+        // (per test) are registered actions: they run through the scheduler (action cache,
+        // incremental) ahead of the tests.
+        let exroot = PathBuf::from(input.execroot.path_string());
         let mut baseline_content = String::new();
+        let mut pre_actions: Vec<zel_analysis::ActionAnalysisMetadata> = Vec::new();
         for ct in input.configured {
+            let owner = &ct.label;
+            if ct.is_test {
+                let sources =
+                    instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
+                let mut body = sources.join("\n");
+                if !sources.is_empty() {
+                    body.push('\n');
+                }
+                pre_actions.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+                    owner: owner.clone(),
+                    output: coverage_artifact(&coverage_manifest_exec_path(ct, parsed), owner),
+                    content: body.into_bytes(),
+                    is_executable: false,
+                    inputs: Vec::new(),
+                    param_file_spec: None,
+                });
+            }
             if (ct.is_test && !opt_bool(parsed, "instrument_test_targets", false))
                 || input.implicit_labels.contains(&ct.label.canonical_form())
             {
                 continue;
             }
             let sources = instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
-            if !sources.is_empty() {
-                let target_rel = ct
-                    .label
-                    .package_identifier()
-                    .package_fragment()
-                    .get_relative_str(ct.label.name());
-                let log_dir =
-                    PathBuf::from(input.testlogs_dir.get_relative(&target_rel).path_string());
-                let _ = std::fs::create_dir_all(&log_dir);
-                let baseline_file = log_dir.join("baseline_coverage.dat");
-                let mut content = String::new();
-                for src in &sources {
-                    // `BaselineCoverageAction`: only `SF:` + `end_of_record` per instrumented file.
-                    content.push_str(&format!("SF:{src}\nend_of_record\n"));
-                    baseline_content.push_str(&format!("SF:{src}\nend_of_record\n"));
+            if sources.is_empty() {
+                continue;
+            }
+            let target_rel = ct
+                .label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(ct.label.name());
+            let baseline_file =
+                PathBuf::from(input.testlogs_dir.get_relative(&target_rel).path_string())
+                    .join("baseline_coverage.dat");
+            let mut content = String::new();
+            for src in &sources {
+                content.push_str(&format!("SF:{src}\nend_of_record\n"));
+            }
+            baseline_content.push_str(&content);
+            let rel = baseline_file
+                .strip_prefix(&exroot)
+                .unwrap_or(&baseline_file)
+                .to_string_lossy()
+                .into_owned();
+            pre_actions.push(zel_analysis::ActionAnalysisMetadata::FileWriteAction {
+                owner: owner.clone(),
+                output: coverage_artifact(&rel, owner),
+                content: content.into_bytes(),
+                is_executable: false,
+                inputs: Vec::new(),
+                param_file_spec: None,
+            });
+        }
+        if !pre_actions.is_empty() {
+            let sched = run_coverage_actions(input, &pre_actions, None, reporter);
+            for a in &sched.actions {
+                if let Some(e) = &a.io_error {
+                    live_out.extend_from_slice(format!("ERROR: {e}\n").as_bytes());
                 }
-                let _ = std::fs::write(&baseline_file, content);
+                if let Some(f) = a.outcome.as_ref().and_then(|o| o.failure.as_ref()) {
+                    for m in &f.messages {
+                        live_out.extend_from_slice(format!("{m}\n").as_bytes());
+                    }
+                }
             }
         }
-        let cov_dir = PathBuf::from(input.execroot.path_string()).join("bazel-out/_coverage");
+        let cov_dir = exroot.join("bazel-out/_coverage");
         let _ = std::fs::create_dir_all(&cov_dir);
         let _ = std::fs::write(cov_dir.join("_baseline_report.dat"), &baseline_content);
     }
@@ -3163,11 +3230,10 @@ pub(crate) fn run_tests(
         let shard_count = effective_shard_count(attrs.shard_count, sharding_strategy.as_deref())
             .unwrap_or(attrs.shard_count);
         let coverage_manifest = if input.coverage {
-            let sources = instrumented_sources(ct, parsed, input.workspace_name, input.pkg_targets);
-            let _ = std::fs::create_dir_all(&log_dir);
-            let p = log_dir.join("coverage_manifest.txt");
-            let _ = std::fs::write(&p, sources.join("\n"));
-            Some(p)
+            Some(
+                PathBuf::from(input.execroot.path_string())
+                    .join(coverage_manifest_exec_path(ct, parsed)),
+            )
         } else {
             None
         };
