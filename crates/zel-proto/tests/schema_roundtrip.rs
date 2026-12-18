@@ -148,6 +148,32 @@ fn every_message_roundtrips_binary() {
     eprintln!("roundtripped {n} message types");
 }
 
+/// zel follows Java's `TextFormat` (what Bazel prints), which writes `\a \b \v \f` for those
+/// control bytes, while protoc's C++ debug text uses octal escapes. Rewrite them to octal so the
+/// two can be compared; every other escape is identical.
+fn protoc_style_escapes(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('a') => out.push_str("\\007"),
+            Some('b') => out.push_str("\\010"),
+            Some('v') => out.push_str("\\013"),
+            Some('f') => out.push_str("\\014"),
+            Some(n) => {
+                out.push('\\');
+                out.push(n);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
+}
+
 fn protoc(args: &[&str], input: &[u8]) -> Option<Vec<u8>> {
     let mut c = Command::new("protoc")
         .args(args)
@@ -269,9 +295,14 @@ fn agrees_with_protoc_for_binary_and_text() {
             let Some(text) = protoc(&args, &bytes) else {
                 return;
             };
-            let text = String::from_utf8(text).unwrap();
+            // protoc writes text to stdout in text mode, so Windows output has CRLF.
+            let text = String::from_utf8(text).unwrap().replace("\r\n", "\n");
             // Our text format equals protoc's debug text (octal escapes included).
-            assert_eq!(m.to_text(), text, "{full}: text differs from protoc");
+            assert_eq!(
+                protoc_style_escapes(&m.to_text()),
+                text,
+                "{full}: text differs from protoc"
+            );
             // protoc can re-encode our text to the same bytes.
             let enc_arg = format!("--encode={full}");
             let args = [
