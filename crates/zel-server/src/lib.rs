@@ -25,6 +25,7 @@ mod introspection;
 pub mod live;
 mod loading;
 mod observability;
+mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;

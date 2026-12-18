@@ -23,6 +23,7 @@ pub mod builtins;
 pub mod glob;
 pub mod loader;
 pub mod lookup;
+pub mod metrics;
 pub mod pkg_spec;
 pub mod provider;
 pub mod resolve;

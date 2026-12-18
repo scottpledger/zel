@@ -3719,3 +3719,82 @@ mod utf8_enforcement {
         assert_eq!(Mode::parse("bogus"), None);
     }
 }
+
+/// The package load listener is process-wide: tests that install one run one at a time.
+static METRICS_LISTENER_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[test]
+fn package_load_metrics_report_targets_steps_and_transitive_loads() {
+    let _guard = METRICS_LISTENER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        ("c.bzl", "C = 1\n"),
+        ("b.bzl", "load(\"//:c.bzl\", \"C\")\nB = C\n"),
+        ("a.bzl", "load(\"//:b.bzl\", \"B\")\nA = B\n"),
+        (
+            "metrics_pkg/BUILD",
+            "load(\"//:a.bzl\", \"A\")\nfilegroup(name = \"one\")\nfilegroup(name = \"two\")\n",
+        ),
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    crate::metrics::set_listener(Some(Arc::new(move |m| {
+        if m.name == "//metrics_pkg" {
+            sink.lock().unwrap().push(m.clone());
+        }
+    })));
+    let pkg = ws.load("metrics_pkg");
+    crate::metrics::set_listener(None);
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let m = &seen[0];
+    // Three bzl files are loaded transitively (a -> b -> c).
+    assert_eq!(m.num_transitive_loads, 3);
+    assert!(m.num_targets >= 2, "{m:?}");
+    assert!(m.computation_steps > 0, "{m:?}");
+}
+
+#[test]
+fn package_load_metrics_skip_partial_lazy_pieces_but_report_full_loads() {
+    let _guard = METRICS_LISTENER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ws = Ws::new(&[
+        (
+            "lazy_metrics_pkg/BUILD",
+            r#"
+load(":m.bzl", "make")
+make(name = "wanted")
+make(name = "unused")
+filegroup(name = "root", srcs = [":wanted_child"])
+"#,
+        ),
+        (
+            "lazy_metrics_pkg/m.bzl",
+            "def _impl(name, visibility):\n    native.filegroup(name = name + \"_child\", visibility = visibility)\n\nmake = macro(implementation = _impl)\n",
+        ),
+        ("BUILD", ""),
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    crate::metrics::set_listener(Some(Arc::new(move |m| {
+        if m.name == "//lazy_metrics_pkg" {
+            sink.lock().unwrap().push(m.num_targets);
+        }
+    })));
+    let loader = ws.loader_with(|config| {
+        config.lazy_macro_expansion_packages = vec!["*".into()];
+    });
+    let piece = loader
+        .load_package_for_target(&pid("lazy_metrics_pkg"), "root")
+        .unwrap();
+    assert!(!piece.targets.contains_key("unused_child"));
+    assert!(seen.lock().unwrap().is_empty(), "partial piece reported");
+    let full = ws.loader().load_package(&pid("lazy_metrics_pkg")).unwrap();
+    crate::metrics::set_listener(None);
+    assert!(full.targets.contains_key("unused_child"));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+}
