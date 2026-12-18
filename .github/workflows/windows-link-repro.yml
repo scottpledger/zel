@@ -47,7 +47,8 @@ jobs:
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $flags = @()
           if ($env:EXTRA_FLAGS) { $flags = $env:EXTRA_FLAGS -split ' ' }
-          bazelisk --output_base=(Join-Path $short "o") build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
+          $ob = Join-Path $short "o"
+          bazelisk --output_base=$ob build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
           exit $LASTEXITCODE
 
   zel:
@@ -72,9 +73,11 @@ jobs:
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $flags = @()
           if ($env:EXTRA_FLAGS) { $flags = $env:EXTRA_FLAGS -split ' ' }
+          $ob = Join-Path $short "o"
+          $ib = Join-Path $short "i"
           try {
-            & $zel --output_base=(Join-Path $short "o") --install_base=(Join-Path $short "i") build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
+            & $zel --output_base=$ob --install_base=$ib build --platforms=//:windows_x86_64_msvc --host_platform=//:windows_x86_64_msvc @flags $env:TARGET
             exit $LASTEXITCODE
           } finally {
-            & $zel --output_base=(Join-Path $short "o") --install_base=(Join-Path $short "i") shutdown
+            & $zel --output_base=$ob --install_base=$ib shutdown
           }
