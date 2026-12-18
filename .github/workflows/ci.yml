@@ -280,7 +280,7 @@ jobs:
           # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
             # A cancelled run may have left git lock files; one job runs at a time here.
-            find "$GITHUB_WORKSPACE/.git" -maxdepth 3 -name '*.lock' -type f -delete 2>/dev/null || true
+            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -delete 2>/dev/null || true
             git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
             git -C "$GITHUB_WORKSPACE" reset --hard || true
           fi
