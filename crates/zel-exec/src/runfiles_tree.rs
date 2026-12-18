@@ -264,13 +264,35 @@ pub fn build_runfiles_tree(
     manifest_path.push(".runfiles_manifest");
     let input_manifest = PathBuf::from(&manifest_path);
 
-    let resolved_entries = resolve_manifest_entries(
+    let mut resolved_entries = resolve_manifest_entries(
         exec_root,
         entries,
         &opts.unresolved_symlink_paths,
         workspace_name,
         opts.legacy_external_runfiles,
     );
+    // Bazel lists `_repo_mapping` in the runfiles manifest (pointing at the generated
+    // `<exe>.repo_mapping` file), so manifest-only consumers such as `runfiles.bash` can
+    // resolve apparent repo names.
+    if !resolved_entries.contains_key("_repo_mapping") && !opts.repo_mapping.is_empty() {
+        let mut rm = String::new();
+        for (src, app, canon) in &opts.repo_mapping {
+            rm.push_str(&format!("{src},{app},{canon}\n"));
+        }
+        let mut rm_path = executable.as_os_str().to_owned();
+        rm_path.push(".repo_mapping");
+        let rm_path = PathBuf::from(rm_path);
+        if std::fs::read_to_string(&rm_path).ok().as_deref() != Some(rm.as_str()) {
+            if let Some(p) = rm_path.parent() {
+                std::fs::create_dir_all(p)?;
+            }
+            std::fs::write(&rm_path, rm)?;
+        }
+        resolved_entries.insert(
+            "_repo_mapping".to_string(),
+            zel_vfs::strip_windows_nt_prefix(&rm_path.to_string_lossy()).into_owned(),
+        );
+    }
     let manifest_bytes = encode_source_manifest_iso_8859_1(&resolved_entries);
     let manifest = String::from_utf8_lossy(&manifest_bytes).into_owned();
 
@@ -425,6 +447,32 @@ pub fn compute_runfiles_artifact_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manifest_lists_repo_mapping_entry() {
+        let root = std::env::temp_dir().join(format!("zel-rf-rm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/data.txt"), "d").unwrap();
+        let exe = root.join("bazel-out/bin/pkg/t");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let mut entries = BTreeMap::new();
+        entries.insert("_main/pkg/data.txt".to_string(), "pkg/data.txt".to_string());
+        let opts = RunfilesTreeOptions {
+            repo_mapping: vec![(String::new(), "io_bazel".into(), "_main".into())],
+            ..RunfilesTreeOptions::default()
+        };
+        let m = build_runfiles_tree(&root, &exe, "_main", &entries, &opts).unwrap();
+        let rm = format!("{}.repo_mapping", exe.display());
+        assert!(m.contains(&format!("_repo_mapping {rm}\n")), "{m}");
+        assert_eq!(std::fs::read_to_string(&rm).unwrap(), ",io_bazel,_main\n");
+        let rf = PathBuf::from(format!("{}.runfiles", exe.display()));
+        assert_eq!(
+            std::fs::read_to_string(rf.join("_repo_mapping")).unwrap(),
+            ",io_bazel,_main\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn builds_tree_prunes_stale_and_writes_manifest() {
