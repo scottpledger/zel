@@ -1416,27 +1416,6 @@ fn finish_target(
             label.clone(),
             st.inputs.sibling_repository_layout,
         );
-        let mut a = Action::new(
-            label.clone(),
-            "SourceSymlinkManifest",
-            ActionKind::FileWrite {
-                content: FileContent::Literal(default_runfiles.manifest_text(&st.inputs.workspace_name)),
-                is_executable: false,
-            },
-        );
-        a.source_manifest = Some(crate::SourceSymlinkManifestSpec {
-            entries: default_runfiles.manifest_entries(&st.inputs.workspace_name),
-            workspace_name: st.inputs.workspace_name.clone(),
-            legacy_external_runfiles: cfg.bool_option("legacy_external_runfiles", false),
-        });
-        a.progress_message = Some(format!("Creating source manifest for {}", label.canonical_form()));
-        let mut manifest_inputs = default_runfiles.artifacts.clone();
-        manifest_inputs.extend(default_runfiles.symlinks.values().cloned());
-        manifest_inputs.extend(default_runfiles.root_symlinks.values().cloned());
-        manifest_inputs.retain(|inp| inp.exec_path != manifest.exec_path);
-        a.inputs = dedup(manifest_inputs);
-        a.outputs.push(manifest.clone());
-        st.register(a).map_err(|e| e.0)?;
         // `RunfilesSupport.createRepoMappingManifestAction`: <executable>.repo_mapping in bin.
         let repo_mapping = st.repo_mapping_for(&default_runfiles);
         let rm_artifact = Artifact::derived_in_root_with_layout(
@@ -1457,6 +1436,34 @@ fn finish_target(
         rma.progress_message = Some(format!("Writing repo mapping manifest for {}", label.canonical_form()));
         rma.outputs.push(rm_artifact.clone());
         st.register(rma).map_err(|e| e.0)?;
+        // Bazel lists `_repo_mapping` (the generated `<exe>.repo_mapping`) in the manifest so
+        // manifest-only consumers such as `runfiles.bash` can resolve apparent repo names.
+        let mut manifest_entries = default_runfiles.manifest_entries(&st.inputs.workspace_name);
+        manifest_entries
+            .entry("_repo_mapping".to_string())
+            .or_insert_with(|| rm_artifact.exec_path.path_string().to_string());
+        let mut a = Action::new(
+            label.clone(),
+            "SourceSymlinkManifest",
+            ActionKind::FileWrite {
+                content: FileContent::Literal(default_runfiles.manifest_text(&st.inputs.workspace_name)),
+                is_executable: false,
+            },
+        );
+        a.source_manifest = Some(crate::SourceSymlinkManifestSpec {
+            entries: manifest_entries,
+            workspace_name: st.inputs.workspace_name.clone(),
+            legacy_external_runfiles: cfg.bool_option("legacy_external_runfiles", false),
+        });
+        a.progress_message = Some(format!("Creating source manifest for {}", label.canonical_form()));
+        let mut manifest_inputs = default_runfiles.artifacts.clone();
+        manifest_inputs.extend(default_runfiles.symlinks.values().cloned());
+        manifest_inputs.extend(default_runfiles.root_symlinks.values().cloned());
+        manifest_inputs.push(rm_artifact.clone());
+        manifest_inputs.retain(|inp| inp.exec_path != manifest.exec_path);
+        a.inputs = dedup(manifest_inputs);
+        a.outputs.push(manifest.clone());
+        st.register(a).map_err(|e| e.0)?;
         runfiles_support = Some(crate::RunfilesSupport {
             repo_mapping,
             repo_mapping_manifest: Some(rm_artifact),

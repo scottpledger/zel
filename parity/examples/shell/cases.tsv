@@ -1,0 +1,3 @@
+# expect<TAB>command<TAB>target<TAB>stdout-substring (optional)
+pass	run	//examples/shell:bin	Hello Bazel!
+pass	test	//examples/shell:test

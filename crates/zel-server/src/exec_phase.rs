@@ -97,6 +97,8 @@ pub(crate) struct ExecConfig {
     pub experimental_memory_load_scheduling: bool,
     /// `--allow_one_action_on_resource_unavailable`.
     pub allow_one_action_on_resource_unavailable: bool,
+    /// `--experimental_install_base_gc_max_age` (default 30d; zero disables the idle GC).
+    pub install_base_gc_max_age: std::time::Duration,
 }
 
 /// The parsed command options as a [`OptionSource`] for `RemoteOptions::from_source`.
@@ -459,7 +461,13 @@ pub(crate) fn exec_config_with_env(
         })?),
         None => std::time::Duration::from_secs(15),
     };
+    let install_base_gc_max_age = match opt_last(parsed, "experimental_install_base_gc_max_age") {
+        Some(v) => zel_options::converters::convert_duration(&v)
+            .map_err(|e| flag_err("experimental_install_base_gc_max_age", &v, e.to_string()))?,
+        None => std::time::Duration::from_secs(30 * 86400),
+    };
     Ok(ExecConfig {
+        install_base_gc_max_age,
         registry,
         jobs,
         local_test_jobs,
@@ -749,6 +757,7 @@ pub(crate) fn build_runtime(
         })
     });
     register_disk_cache_gc_config(&output_base.to_string_lossy(), gc_cfg);
+    crate::install_base_gc::register_max_age(cfg.install_base_gc_max_age);
     let sandbox_base =
         sandbox::compute_sandbox_base(&output_base.to_string_lossy(), &cfg.sandbox.base);
     sandbox::initialize_sandbox_base(&sandbox_base)
@@ -2213,6 +2222,11 @@ pub(crate) fn runfiles_entries(ct: &ConfiguredTarget, workspace: &str) -> BTreeM
         entries
             .entry(key)
             .or_insert_with(|| e.exec_path.path_string().to_string());
+        if let Some(rm) = &rs.repo_mapping_manifest {
+            entries
+                .entry("_repo_mapping".to_string())
+                .or_insert_with(|| rm.exec_path.path_string().to_string());
+        }
         return entries;
     }
     let mut arts: Vec<Artifact> = Vec::new();

@@ -1,0 +1,2 @@
+module(name = "io_bazel_parity_shell", repo_name = "io_bazel")
+bazel_dep(name = "rules_shell", version = "0.6.1")

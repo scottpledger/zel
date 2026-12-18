@@ -77,7 +77,7 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 
 | Area | Gap | Issue |
 |---|---|---|
-| Client / daemon | native client flags, daemon lifecycle, install-base GC, IPv6, `--isatty`, `--announce_rc`, cgroups | [#135](https://github.com/scottpledger/zel/issues/135) |
+| Client / daemon | remaining native client startup flag and daemon lifecycle edge cases | [#135](https://github.com/scottpledger/zel/issues/135) |
 | Client / daemon | digest function `gitsha1`, `LocalOutputService`, server log rotation, CPU-load scheduling | [#127](https://github.com/scottpledger/zel/issues/127) |
 | Windows | full native Windows parity | [#3](https://github.com/scottpledger/zel/issues/3) |
 | Commands | `mobile-install`, `print_action`, `dump`, `license`, `canonicalize-flags`, `config`, `version`, negative `fetch` patterns | [#134](https://github.com/scottpledger/zel/issues/134) |
