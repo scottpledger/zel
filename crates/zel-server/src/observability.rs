@@ -1006,7 +1006,7 @@ impl BuildObserver {
             ),
             worker_counters_at_start: {
                 // A snapshot left by an earlier command that built no metrics is stale.
-                let _ = crate::exec_phase::take_worker_snapshot(&output_base);
+                let _ = crate::exec_phase::take_worker_snapshot(output_base);
                 zel_sandbox::worker::worker_pool_counters()
             },
             progress_report_interval,
