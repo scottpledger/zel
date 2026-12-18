@@ -2,14 +2,15 @@
 # (see .github/actions/setup-deps); self-hosted runner images (e.g. Tart VMs) can run
 # `mise install` against the same file. mise.lock pins exact artifacts + checksums.
 #
-# Rust matches the Bazel toolchain in MODULE.bazel (1.85.0) so the Cargo build, the
-# lint job, the tests and Bazel all use one compiler. C/C++ toolchains intentionally
-# stay on the host / Bazel's own detection.
+# Rust is a pinned current stable for the Cargo build, tests and releases. (A debug `zel`
+# built with 1.85.0 -- the Bazel toolchain version in MODULE.bazel, still used by the lint
+# job via MISE_RUST_VERSION -- ran the self-host Bazel build ~3x slower.) C/C++ toolchains
+# intentionally stay on the host / Bazel's own detection.
 [settings]
 lockfile = true
 
 [tools]
-rust = { version = "1.85.0", profile = "minimal", components = "rustfmt,clippy", targets = "aarch64-unknown-linux-gnu" }
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy", targets = "aarch64-unknown-linux-gnu" }
 java = "temurin-17"
 python = "3.13"
 go = "1.23"

@@ -32,7 +32,12 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install pinned Rust toolchain (mise)
+      # Clippy is kept clean against the Bazel toolchain's Rust (1.85.0); the rest of CI uses
+      # the newer pinned compiler from mise.toml (a debug `zel` built with 1.85.0 ran the
+      # self-host Bazel build ~3x slower than one built with current stable).
+      - name: Install pinned Rust toolchain for lint (mise, 1.85.0)
+        env:
+          MISE_RUST_VERSION: "1.85.0"
         uses: ./.github/actions/setup-deps
         with:
           tools: rust
@@ -408,45 +413,3 @@ jobs:
             --repository_cache=~/.cache/bazel-repo \
             --disk_cache=~/.cache/bazel-disk \
             //crates/...
-
-  # TEMPORARY A/B (remove before merge): isolate what slowed the Ubuntu self-host build.
-  # Round 1: plain stable 745s, mise tools + stable 980s, mise + pinned 1.85 1207s.
-  selfhost-ab:
-    name: AB self-host (${{ matrix.variant }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 60
-    strategy:
-      fail-fast: false
-      matrix:
-        variant: [stable-plain, mise-rust-cleanenv, mise-stable-cleanenv, mise-stable-pathonly]
-    steps:
-      - uses: actions/checkout@v4
-      - name: Rust stable via dtolnay
-        if: startsWith(matrix.variant, 'stable') || startsWith(matrix.variant, 'mise-stable')
-        uses: dtolnay/rust-toolchain@stable
-      - name: mise tools without Rust
-        if: startsWith(matrix.variant, 'mise-stable')
-        uses: ./.github/actions/setup-deps
-        with:
-          tools: java python go bazelisk protoc
-      - name: mise everything incl. pinned Rust
-        if: startsWith(matrix.variant, 'mise-rust')
-        uses: ./.github/actions/setup-deps
-      - name: Build zel and time the self-host build
-        run: |
-          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0
-          rustc --version
-          cargo build --bin zel
-          nproc; uptime
-          OB="$(mktemp -d /tmp/zel-ab.XXXXXX)"
-          case "${{ matrix.variant }}" in
-            *cleanenv)
-              env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-                ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
-            *pathonly)
-              env -u JAVA_HOME -u GOROOT -u CARGO_HOME -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN \
-                ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
-            *)
-              ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
-          esac
-          uptime
