@@ -286,10 +286,15 @@ mod tests {
     }
     pub struct Keep(pub std::collections::BTreeMap<String, Value>);
 
+    /// The collector is process-wide: a collection in one test may legitimately reclaim another
+    /// test's already-unreferenced module, so these tests must not interleave.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
     const SRC: &str = "BIG = [i for i in range(1000)]\ndef f(x):\n    return g(x)\ndef g(x):\n    return x + len(BIG)\nh = lambda y: f(y)\n";
 
     #[test]
     fn unreferenced_module_cycle_is_reclaimed() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (weak, exports) = eval(SRC);
         drop(exports);
         assert!(weak.upgrade().is_some(), "cycle keeps the module alive");
@@ -299,6 +304,7 @@ mod tests {
 
     #[test]
     fn module_with_live_function_is_kept_and_still_works() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let (weak, exports) = eval(SRC);
         collect_unreachable_modules();
         let module = weak
