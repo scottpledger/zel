@@ -2191,6 +2191,11 @@ pub(crate) fn runfiles_entries(ct: &ConfiguredTarget, workspace: &str) -> BTreeM
         entries
             .entry(key)
             .or_insert_with(|| e.exec_path.path_string().to_string());
+        if let Some(rm) = &rs.repo_mapping_manifest {
+            entries
+                .entry("_repo_mapping".to_string())
+                .or_insert_with(|| rm.exec_path.path_string().to_string());
+        }
         return entries;
     }
     let mut arts: Vec<Artifact> = Vec::new();
