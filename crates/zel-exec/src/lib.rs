@@ -107,13 +107,7 @@ pub fn plant_symlink_forest(
     fs.create_directory_and_parents(bazel_bin)?;
     fs.create_directory_and_parents(bazel_testlogs)?;
 
-    stage_source_artifacts(
-        fs,
-        workspace_dir,
-        execroot,
-        source_artifacts,
-        package_roots,
-    )
+    stage_source_artifacts(fs, workspace_dir, execroot, source_artifacts, package_roots)
 }
 
 /// Stages source artifacts into the execroot if the symlink forest did not already link them

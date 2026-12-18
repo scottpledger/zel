@@ -3151,7 +3151,7 @@ impl BlazeRuntime {
             let dummy_cache =
                 zel_exec::action_cache::CompactPersistentActionCache::new().without_statistics();
             let action_cache = if use_action_cache {
-                &*cache_guard
+                cache_guard
             } else {
                 &dummy_cache
             };
@@ -3710,7 +3710,7 @@ impl BlazeRuntime {
                 let test_cache_guard = &*self.action_cache;
                 let test_dummy_cache = zel_exec::action_cache::CompactPersistentActionCache::new();
                 let test_action_cache = if exec_phase::opt_bool(&parsed, "use_action_cache", true) {
-                    &*test_cache_guard
+                    test_cache_guard
                 } else {
                     &test_dummy_cache
                 };
