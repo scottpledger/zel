@@ -78,6 +78,8 @@ rust_library(
     edition = "2021",
     deps = [
         ":zel_proto",
+        "@crates//:md-5",
+        "@crates//:sha1",
         "@crates//:sha2",
     ],
 )
