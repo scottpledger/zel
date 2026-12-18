@@ -1678,7 +1678,13 @@ fn fetch_targets(
     // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
     let resolve_inputs: Vec<String> = targets
         .iter()
-        .filter(|t| !t.starts_with("-@"))
+        .filter(|t| {
+            // Keep main-repo negatives (`-@//pkg:t`, `-@@//pkg:t`); drop named external repos.
+            match t.strip_prefix("-@") {
+                Some(r) => r.trim_start_matches('@').starts_with("//"),
+                None => true,
+            }
+        })
         .cloned()
         .collect();
     let outcome = resolver.resolve_patterns(&resolve_inputs);
