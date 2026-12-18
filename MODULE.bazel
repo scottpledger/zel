@@ -14,10 +14,11 @@ bazel_dep(name = "apple_support", version = "2.8.4")
 bazel_dep(name = "rules_cc", version = "0.2.25")
 
 # rustc >= 1.100 no longer canonicalizes a relative --sysroot, so on Windows the MSVC linker is given
-# std rlib paths that exceed MAX_PATH (LNK1181). Pass an absolute verbatim sysroot instead.
+# std rlib paths under the (long-named) generated sysroot that exceed MAX_PATH (LNK1181). The patch
+# gives the Windows sysroot a short directory name.
 rules_rust = use_extension("@rules_rs//rs:rules_rust.bzl", "rules_rust")
 rules_rust.patch(
-    patches = ["//third_party/patches:rules_rust-windows-verbatim-sysroot.patch"],
+    patches = ["//third_party/patches:rules_rust-windows-short-sysroot.patch"],
     strip = 1,
 )
 
