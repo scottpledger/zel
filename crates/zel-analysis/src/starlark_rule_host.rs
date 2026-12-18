@@ -4,6 +4,37 @@
 
 type HostResult = Result<Value, StarlarkError>;
 
+/// `BuiltinsInternalModule.get_flag(flag)`.
+fn builtins_get_flag(
+    opts: &crate::build_options::BuildOptions,
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+) -> HostResult {
+    let flag = match kw.get("flag").or_else(|| pos.first()) {
+        Some(Value::String(s)) => s.to_string(),
+        _ => return err("get_flag() expected a string argument: flag"),
+    };
+    let flag = flag.trim_start_matches("--");
+    match opts.get(flag) {
+        None | Some(crate::build_options::ConfigValue::Null) => {
+            err(format!("get_flag(): unknown flag '{flag}'"))
+        }
+        Some(crate::build_options::ConfigValue::Scalar(s)) => Ok(match s.as_str() {
+            "true" => Value::Bool(true),
+            "false" => Value::Bool(false),
+            _ => match s.parse::<i64>() {
+                Ok(i) => Value::Int(i.into()),
+                Err(_) => Value::String(s.clone()),
+            },
+        }),
+        Some(crate::build_options::ConfigValue::List(vs)) => Ok(Value::List(Arc::new(
+            Mutex::new(StarlarkList::new(
+                vs.iter().map(|v| Value::String(v.clone())).collect(),
+            )),
+        ))),
+    }
+}
+
 fn dispatch(
     st: &Arc<CtxState>,
     ctx: &mut EvalContext,
@@ -20,29 +51,7 @@ fn dispatch(
     // `BuiltinsInternalModule.get_flag(name)`: the value of a command-line option in the
     // active configuration.
     if name == "builtins.get_flag" {
-        let flag = match kw.get("flag").or_else(|| pos.first()) {
-            Some(Value::String(s)) => s.to_string(),
-            _ => return err("get_flag() expected a string argument: flag"),
-        };
-        let flag = flag.trim_start_matches("--");
-        return match st.cfg.build_options().get(flag) {
-            None | Some(crate::build_options::ConfigValue::Null) => {
-                err(format!("get_flag(): unknown flag '{flag}'"))
-            }
-            Some(crate::build_options::ConfigValue::Scalar(s)) => Ok(match s.as_str() {
-                "true" => Value::Bool(true),
-                "false" => Value::Bool(false),
-                _ => match s.parse::<i64>() {
-                    Ok(i) => Value::Int(i.into()),
-                    Err(_) => Value::String(s.clone()),
-                },
-            }),
-            Some(crate::build_options::ConfigValue::List(vs)) => Ok(Value::List(Arc::new(
-                Mutex::new(StarlarkList::new(
-                    vs.iter().map(|v| Value::String(v.clone())).collect(),
-                )),
-            ))),
-        };
+        return builtins_get_flag(&st.cfg.build_options(), &pos, &kw);
     }
     if name == "builtins.cc_common.check_experimental_cc_shared_library" {
         let enabled = crate::fragments::Opts::new(&st.cfg).b("experimental_cc_shared_library", false);
@@ -1909,5 +1918,25 @@ mod tests {
             ctx_build_file_path(&root, Some(r"C:\ws\BUILD:1:1")),
             "BUILD"
         );
+    }
+}
+
+#[cfg(test)]
+mod get_flag_tests {
+    use super::*;
+    use crate::build_options::{BuildOptions, ConfigValue};
+
+    #[test]
+    fn get_flag_values() {
+        let mut o = BuildOptions::defaults("k8");
+        assert!(o.set("compilation_mode", ConfigValue::Scalar("opt".into())));
+        let s = |x: &str| vec![Value::String(x.into())];
+        let none = BTreeMap::new();
+        assert!(matches!(
+            builtins_get_flag(&o, &s("--compilation_mode"), &none),
+            Ok(Value::String(v)) if v == "opt"
+        ));
+        assert!(builtins_get_flag(&o, &s("no_such_flag_xyz"), &none).is_err());
+        assert!(builtins_get_flag(&o, &[], &none).is_err());
     }
 }
