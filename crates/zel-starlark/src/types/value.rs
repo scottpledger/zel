@@ -207,6 +207,7 @@ impl Value {
                 Some("platform_common") => "platform_common",
                 Some("apple_platform") => "apple_platform",
                 Some("rule_attributes") => "rule_attributes",
+                Some("SymlinkEntry") => "SymlinkEntry",
                 _ => "builtin_object",
             },
             Self::Struct(_) => "struct",
@@ -309,7 +310,9 @@ impl Value {
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => {
-                s.builtin_type().is_none() && s.fields.values().all(|x| x.is_hashable())
+                // `SymlinkEntry` is immutable in Bazel (`isImmutable() == true`), hence hashable.
+                matches!(s.builtin_type(), None | Some("SymlinkEntry"))
+                    && s.fields.values().all(|x| x.is_hashable())
             }
             Self::ProviderInstance {
                 provider_name,
@@ -983,6 +986,15 @@ impl PartialEq for Value {
             (Self::Range(a), Self::Range(b)) => a == b,
             (Self::Depset(a), Self::Depset(b)) => a.id == b.id,
             (Self::Label(a), Self::Label(b)) => a == b,
+            // `SymlinkEntry` only equals another `SymlinkEntry` with the same path and target.
+            // (Bazel compares by identity, but entries are re-created from the runfiles map on
+            // each access here, so identity would make two reads of one entry unequal.)
+            (Self::Struct(a), Self::Struct(b))
+                if a.builtin_type() == Some("SymlinkEntry")
+                    || b.builtin_type() == Some("SymlinkEntry") =>
+            {
+                a.builtin_type() == b.builtin_type() && a.fields == b.fields
+            }
             (Self::Struct(a), Self::Struct(b)) => a.fields == b.fields,
             (Self::SelectorList(a), Self::SelectorList(b)) => a == b,
             (

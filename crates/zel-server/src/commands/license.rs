@@ -169,7 +169,8 @@ fn walk_license_files(dir: &std::path::Path, file_names: &[&str], stdout: &mut V
         sorted_entries.sort_by_key(|e| e.file_name());
         for entry in sorted_entries {
             let path = entry.path();
-            if path.is_dir() {
+            // Don't follow directory symlinks (cycle risk); `DirEntry::file_type` doesn't follow them.
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
                 walk_license_files(&path, file_names, stdout);
             } else if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if file_names.contains(&name) {

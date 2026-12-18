@@ -1358,13 +1358,17 @@ fn dispatch_inner(
             }
             let mname = a.opt_str("name", false, "")?;
             let version = a.opt_str("version", false, "")?;
-            let compat_level = a.opt_i32("compatibility_level", 0)? as i64;
+            let compat_level = a.opt_i32("compatibility_level", -1)? as i64;
             let repo_name = a.opt_str("repo_name", false, "")?;
             let bc = a.named("bazel_compatibility");
             let bazel_compat = a.str_list("bazel_compatibility", bc)?;
             a.finish()?;
-            if compat_level < 0 {
-                return tb_err(&loc, fname, "invalid compatibility_level: must be >= 0");
+            // Bazel 9: `compatibility_level` is a no-op (the module's level is always 0); only
+            // the root module is warned about it (`ModuleFileGlobals.module`).
+            if compat_level != -1 && s.opts_key.is_root() {
+                s.warnings.push(format!(
+                    "WARNING: {loc}: The attribute 'compatibility_level' in module() is a no-op and will be removed in a future Bazel release. Please remove it from your MODULE.bazel file."
+                ));
             }
             if s.had_non_module_call {
                 return tb_err(
@@ -1405,7 +1409,7 @@ fn dispatch_inner(
             s.version = Version::parse(&version)
                 .map_err(|_| tb(&loc, fname, "Invalid version in module()"))?;
             s.name = mname;
-            s.compatibility_level = compat_level;
+            s.compatibility_level = 0;
             s.repo_name = Some(rn);
             s.bazel_compat = bazel_compat;
             Ok(Value::None)
@@ -1421,12 +1425,11 @@ fn dispatch_inner(
             validate_module_name(&dname).map_err(|e| tb(&loc, fname, e.0))?;
             let parsed = Version::parse(&version)
                 .map_err(|_| tb(&loc, fname, "Invalid version in bazel_dep()"))?;
-            if max_compat < -1 {
-                return tb_err(
-                    &loc,
-                    fname,
-                    "invalid max_compatibility_level: must be >= -1",
-                );
+            // Bazel 9: `max_compatibility_level` is a no-op (the dep's max is always -1).
+            if max_compat != -1 && s.opts_key.is_root() {
+                s.warnings.push(format!(
+                    "WARNING: {loc}: The attribute 'max_compatibility_level' in bazel_dep() is a no-op and will be removed in a future Bazel release. Please remove it from your MODULE.bazel file."
+                ));
             }
             let repo_name: Option<String> = match repo_arg {
                 Some(Value::None) => None,
@@ -1451,11 +1454,11 @@ fn dispatch_inner(
                         } else {
                             s.deps.push((r.clone(), key));
                         }
-                        s.dep_max_compat.insert(r.clone(), max_compat);
+                        s.dep_max_compat.insert(r.clone(), -1);
                     }
                     None => {
                         s.nodeps.push(ModuleKey::new(dname.clone(), parsed));
-                        s.nodep_max_compat.push(max_compat);
+                        s.nodep_max_compat.push(-1);
                     }
                 }
             }
@@ -2616,7 +2619,12 @@ inject_repo(first, injected_one = "r")
 flag_alias(name = "my_flag", starlark_flag = ":f")
 "#;
         let r = eval_module_file(src, opts(true)).unwrap();
-        assert_eq!(r.module.compatibility_level, 2);
+        // Bazel 9: `compatibility_level` is a no-op, but the root module is warned about it.
+        assert_eq!(r.module.compatibility_level, 0);
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("'compatibility_level' in module() is a no-op")));
         assert_eq!(r.module.extension_usages[0].proxies[0].proxy_name, "");
         assert_eq!(r.module.extension_usages[1].proxies[0].proxy_name, "first");
         // Source-ordered kwargs in use_repo (`z` before `a_imp`).
@@ -2643,9 +2651,7 @@ flag_alias(name = "my_flag", starlark_flag = ":f")
         );
         assert!(e.contains("flag_alias for 'f' is already defined"), "{e}");
 
-        // Out-of-range i32 and negative compatibility_level / max_compatibility_level.
-        assert!(err_of("module(name = 'a', compatibility_level = -1)")
-            .contains("invalid compatibility_level: must be >= 0"));
+        // Out-of-range i32 compatibility_level (negative values are accepted: no-ops in Bazel 9).
         assert!(
             err_of("module(name = 'a', compatibility_level = 3000000000)")
                 .contains("signed 32-bit int range")
@@ -2653,10 +2659,6 @@ flag_alias(name = "my_flag", starlark_flag = ":f")
         assert!(
             err_of("module(name = 'a', compatibility_level = 999999999999999999999999)")
                 .contains("signed 32-bit int range")
-        );
-        assert!(
-            err_of("bazel_dep(name = 'a', version = '1.0', max_compatibility_level = -2)")
-                .contains("invalid max_compatibility_level: must be >= -1")
         );
 
         // Non-ASCII extension_name rejected.
