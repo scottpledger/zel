@@ -49,16 +49,238 @@ jobs:
       - name: Check Cargo compilation & Clippy (linux-arm64)
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
 
-  test:
-    # Windows only: Ubuntu is split into parallel jobs further below (ubuntu-*), with a
-    # `Test & Self-Host (ubuntu-latest)` gate job that keeps the original check name.
-    name: Test & Self-Host (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+  # Which OSes run, and on which runner. macOS only runs on pushes, manual runs, non-draft
+  # PRs, and PRs labeled `macos-compat`. Every OS runs the same independent phases in
+  # parallel (compat, self-host, nextest tests); per-OS gate jobs at the end keep the
+  # original `Test & Self-Host (<os>)` required-check names (a skipped macOS gate still
+  # satisfies a required "Test & Self-Host (macos-latest)" check).
+  plan:
+    name: Plan CI matrix
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      all: ${{ steps.m.outputs.all }}
+      unix: ${{ steps.m.outputs.unix }}
+      macos: ${{ steps.m.outputs.macos }}
+    env:
+      RUN_MACOS: >-
+        ${{ (github.event_name != 'pull_request' ||
+        github.event.pull_request.draft == false ||
+        contains(github.event.pull_request.labels.*.name, 'macos-compat')) && 'true' || 'false' }}
+      STUDIO: >-
+        ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && 'true' || 'false' }}
+    steps:
+      - id: m
+        shell: bash
+        run: |
+          linux='{"os":"ubuntu-latest","runner":"\"ubuntu-latest\""}'
+          win='{"os":"windows-latest","runner":"\"windows-latest\""}'
+          if [ "$STUDIO" = true ]; then
+            mac='{"os":"macos-latest","runner":"[\"self-hosted\",\"macOS\",\"macos-studio\"]"}'
+          else
+            mac='{"os":"macos-latest","runner":"\"macos-latest\""}'
+          fi
+          all="$linux,$win"; unix="$linux"
+          if [ "$RUN_MACOS" = true ]; then all="$all,$mac"; unix="$unix,$mac"; fi
+          echo "all=[$all]" >> "$GITHUB_OUTPUT"
+          echo "unix=[$unix]" >> "$GITHUB_OUTPUT"
+          echo "macos=$RUN_MACOS" >> "$GITHUB_OUTPUT"
+
+  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
+  # because GitHub-hosted macOS capacity is scarce (see `plan` and the gate jobs).
+  #
+  # Security: a self-hosted runner executes arbitrary PR code on a persistent
+  # machine. This expression only routes *this* workflow file for fork PRs to a
+  # hosted runner; it is NOT a security boundary, because a fork PR runs the
+  # workflow file from the fork and can change `runs-on`. The real protection is
+  # repository settings: Settings > Actions > General > "Fork pull request
+  # workflows" must be "Require approval for all external contributors" (and the
+  # runner should live in a runner group limited to this repository). Never
+  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
+  # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
+  # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
+  # Studio is offline.
+  # (Jobs below share the runner prologue/epilogue via YAML anchors.)
+  compat:
+    name: Packaging & Bazelisk compat (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest]
+        include: ${{ fromJSON(needs.plan.outputs.unix) }}
+    env:
+      # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
+      # the next commit tracks, stray daemons, temp trees) cannot break checkout.
+      # Several runner instances may share the Studio, each with its own workspace,
+      # so everything here is scoped to THIS runner: its workspace and a temp dir
+      # named after the runner. Nothing global (no `/tmp/zel-*`, no shared ~/.cargo
+      # deletion) is touched, so a concurrent job on another runner is unaffected.
+      - &runner_reset
+        name: Reset this runner's state (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
+          # which strips setgid bits and breaks the archive/patch mode tests.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
+          # Stop daemons left by a cancelled run of THIS runner.
+          for sig in -TERM -KILL; do
+            kill_under "$GITHUB_WORKSPACE" "$sig"
+            kill_under "$RUNNER_TMP" "$sig"
+            sleep 1
+          done
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            rm -rf "$RUNNER_TMP" || true
+          fi
+          rm -f "$RUNNER_TMP" 2>/dev/null || true
+          mkdir -p "$RUNNER_TMP"
+          # All later steps (mktemp, Rust temp_dir) use this runner-private dir.
+          echo "TMPDIR=$RUNNER_TMP" >> "$GITHUB_ENV"
+          # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
+          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
+            # A cancelled run may have left git lock files; this workspace is used by one job at a time.
+            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -delete 2>/dev/null || true
+            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
+            git -C "$GITHUB_WORKSPACE" reset --hard || true
+          fi
+          # Bound disk use on the persistent machine (per workspace).
+          if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
+            echo "target/ exceeds ~40GB; clearing"
+            rm -rf "$GITHUB_WORKSPACE/target"
+          fi
+
+
+      - &checkout
+        name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          # On the persistent Studio keep the untracked `target/` directory so Cargo builds
+          # stay warm; everything else was reset above.
+          clean: ${{ runner.environment != 'self-hosted' }}
+
+      # Never rely on what the runner image ships: self-hosted machines and fresh Tart VMs
+      # have no JDK, Python or Bazelisk by default.
+      - &tools
+        name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-debug0-v2-compat
+          # Only main writes the cache; PRs restore it. Avoids per-PR cache churn.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run packaging, wrapper & Bazelisk compatibility tests
+        run: ./scripts/zel_compat_test.sh
+
+      - &runner_cleanup
+        name: Clean up daemons and temp state (self-hosted)
+        if: always() && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Recompute the private temp dir instead of trusting $TMPDIR, which is the
+          # ambient (shared) temp dir if the reset step was cancelled before exporting it.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
+          kill_under "$GITHUB_WORKSPACE" -TERM
+          kill_under "$RUNNER_TMP" -TERM
+          case "$RUNNER_TMP" in
+            */zci-?*) ;;
+            *) echo "refusing to clean unexpected path: $RUNNER_TMP"; exit 0 ;;
+          esac
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            find "$RUNNER_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+          fi
+
+  selfhost-unix:
+    name: Self-host build (${{ matrix.os }})
+    needs: plan
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.unix) }}
+    env:
+      # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - *runner_reset
+
+      - *checkout
+      - *tools
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-debug0-v2-selfhost
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The cold self-host build compiles the whole rules_rust crate graph (~10 min), so
+      # persist Bazel's repository and disk caches like the rules_rs job does.
+      - name: Cache self-host Bazel disk & repository cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zel-selfhost-repo
+            ~/.cache/zel-selfhost-disk
+          key: zel-selfhost-${{ matrix.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
+          restore-keys: |
+            zel-selfhost-${{ matrix.os }}-
+
+      - name: Build zel with Cargo
+        run: cargo build --locked --bin zel
+
+      - name: Verify self-hosted build of //crates:zel
+        run: |
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          CACHE_FLAGS="--repository_cache=$HOME/.cache/zel-selfhost-repo --disk_cache=$HOME/.cache/zel-selfhost-disk"
+          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
+          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
+
+      - *runner_cleanup
+
+  selfhost-windows:
+    name: Self-host build (windows-latest)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -69,12 +291,8 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          # Only main writes the cache; PRs restore it. Avoids per-PR cache
-          # churn (many open PRs x 3 OSes) evicting the useful main cache.
+          key: windows-latest-debug0-v2-selfhost
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run Cargo workspace unit & integration tests
-        run: cargo test --workspace --locked
 
       - name: Verify daemon and Bazelisk self-hosting (Windows)
         shell: pwsh
@@ -177,109 +395,36 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
 
-  # ---- Ubuntu: three independent phases run in parallel (they share nothing but the
-  # checkout), and cargo tests run under nextest so test binaries and tests execute
-  # concurrently instead of one binary after another. `Test & Self-Host (ubuntu-latest)`
-  # below is the gate that keeps the original required-check name.
-  ubuntu-compat:
-    name: Ubuntu packaging & Bazelisk compat
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
-        uses: ./.github/actions/setup-deps
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ubuntu-debug0-v1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
-        run: ./scripts/zel_compat_test.sh
-
-  ubuntu-selfhost:
-    name: Ubuntu self-host build
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_INCREMENTAL: "0"
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
-        uses: ./.github/actions/setup-deps
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ubuntu-debug0-v1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The cold self-host build compiles the whole rules_rust crate graph (~10 min), so
-      # persist Bazel's repository and disk caches like the rules_rs job does.
-      - name: Cache self-host Bazel disk & repository cache
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cache/zel-selfhost-repo
-            ~/.cache/zel-selfhost-disk
-          key: zel-selfhost-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
-          restore-keys: |
-            zel-selfhost-${{ runner.os }}-
-
-      - name: Build zel with Cargo
-        run: cargo build --locked --bin zel
-
-      - name: Verify self-hosted build of //crates:zel (Unix)
-        run: |
-          # Unique per job so concurrent runners on one machine never share an output base.
-          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
-          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
-          CACHE_FLAGS="--repository_cache=$HOME/.cache/zel-selfhost-repo --disk_cache=$HOME/.cache/zel-selfhost-disk"
-          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
-          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
-          ./target/debug/zel --output_base="$OB" shutdown || true
-
-  ubuntu-tests:
-    name: Ubuntu cargo tests (${{ matrix.shard }}/2)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+  tests:
+    name: Cargo tests (${{ matrix.os }}, shard ${{ matrix.shard }}/2)
+    needs: plan
+    runs-on: ${{ fromJSON(matrix.runner) }}
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
+        include: ${{ fromJSON(needs.plan.outputs.all) }}
         shard: [1, 2]
     env:
+      # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - *runner_reset
 
-      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
-        uses: ./.github/actions/setup-deps
+      - *checkout
+      - *tools
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.os }}-debug0-v2-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: nextest@0.9.100
-
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: ubuntu-debug0-v1-tests
-          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # Hash partitioning spreads the tests of the slow e2e binaries evenly across shards.
       - name: Run Cargo workspace unit & integration tests (nextest)
@@ -290,167 +435,83 @@ jobs:
         if: matrix.shard == 1
         run: cargo test --workspace --locked --doc
 
-  ubuntu-gate:
+      - *runner_cleanup
+
+  # Gate jobs: one per OS, named like the original single job so required checks keep working.
+  gate-ubuntu:
     name: Test & Self-Host (ubuntu-latest)
     if: always()
-    needs: [ubuntu-compat, ubuntu-selfhost, ubuntu-tests]
+    needs: [plan, compat, selfhost-unix, selfhost-windows, tests]
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OS: ubuntu-latest
+      EXPECTED: 'true'
     steps:
-      - name: Require every Ubuntu job to pass
+      - name: Require every ubuntu-latest job to pass
         run: |
-          echo "compat=${{ needs.ubuntu-compat.result }} selfhost=${{ needs.ubuntu-selfhost.result }} tests=${{ needs.ubuntu-tests.result }}"
-          [ "${{ needs.ubuntu-compat.result }}" = success ] &&
-          [ "${{ needs.ubuntu-selfhost.result }}" = success ] &&
-          [ "${{ needs.ubuntu-tests.result }}" = success ]
+          # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
+          echo "$jobs"
+          if [ -z "$jobs" ]; then
+            [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
+            echo "$OS not planned for this run"; exit 0
+          fi
+          if echo "$jobs" | grep -qv '^success'; then exit 1; fi
 
-  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
-  # because GitHub-hosted macOS capacity is scarce. The job only runs on pushes,
-  # manual runs, non-draft PRs, and PRs labeled `macos-compat`. The job name is
-  # static so a skipped run still satisfies a required "Test & Self-Host
-  # (macos-latest)" check.
-  #
-  # Security: a self-hosted runner executes arbitrary PR code on a persistent
-  # machine. This expression only routes *this* workflow file for fork PRs to a
-  # hosted runner; it is NOT a security boundary, because a fork PR runs the
-  # workflow file from the fork and can change `runs-on`. The real protection is
-  # repository settings: Settings > Actions > General > "Fork pull request
-  # workflows" must be "Require approval for all external contributors" (and the
-  # runner should live in a runner group limited to this repository). Never
-  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
-  # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
-  # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
-  # Studio is offline.
-  test-macos:
+  gate-windows:
+    name: Test & Self-Host (windows-latest)
+    if: always()
+    needs: [plan, compat, selfhost-unix, selfhost-windows, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OS: windows-latest
+      EXPECTED: 'true'
+    steps:
+      - name: Require every windows-latest job to pass
+        run: |
+          # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
+          echo "$jobs"
+          if [ -z "$jobs" ]; then
+            [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
+            echo "$OS not planned for this run"; exit 0
+          fi
+          if echo "$jobs" | grep -qv '^success'; then exit 1; fi
+
+  gate-macos:
     name: Test & Self-Host (macos-latest)
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.pull_request.draft == false ||
-      contains(github.event.pull_request.labels.*.name, 'macos-compat')
-    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","macos-studio"]') || 'macos-latest' }}
-    timeout-minutes: 90
+    if: always()
+    needs: [plan, compat, selfhost-unix, selfhost-windows, tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      OS: macos-latest
+      EXPECTED: ${{ needs.plan.outputs.macos }}
     steps:
-      # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
-      # the next commit tracks, stray daemons, temp trees) cannot break checkout.
-      # Several runner instances may share the Studio, each with its own workspace,
-      # so everything here is scoped to THIS runner: its workspace and a temp dir
-      # named after the runner. Nothing global (no `/tmp/zel-*`, no shared ~/.cargo
-      # deletion) is touched, so a concurrent job on another runner is unaffected.
-      - name: Reset this runner's state (self-hosted)
-        if: runner.environment == 'self-hosted'
-        shell: bash
+      - name: Require every macos-latest job to pass
         run: |
-          # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
-          # which strips setgid bits and breaks the archive/patch mode tests.
-          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
-          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
-          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
-          # Kill only processes whose command line contains the given directory (anchored
-          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
-          kill_under() {
-            [ -n "$1" ] || return 0
-            local pat
-            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
-            pkill "$2" -f -- "$pat" || true
-          }
-          # Stop daemons left by a cancelled run of THIS runner.
-          for sig in -TERM -KILL; do
-            kill_under "$GITHUB_WORKSPACE" "$sig"
-            kill_under "$RUNNER_TMP" "$sig"
-            sleep 1
-          done
-          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
-            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
-            rm -rf "$RUNNER_TMP" || true
+          # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+            --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
+          echo "$jobs"
+          if [ -z "$jobs" ]; then
+            [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
+            echo "$OS not planned for this run"; exit 0
           fi
-          rm -f "$RUNNER_TMP" 2>/dev/null || true
-          mkdir -p "$RUNNER_TMP"
-          # All later steps (mktemp, Rust temp_dir) use this runner-private dir.
-          echo "TMPDIR=$RUNNER_TMP" >> "$GITHUB_ENV"
-          # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
-          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            # A cancelled run may have left git lock files; this workspace is used by one job at a time.
-            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -delete 2>/dev/null || true
-            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
-            git -C "$GITHUB_WORKSPACE" reset --hard || true
-          fi
-          # Bound disk use on the persistent machine (per workspace).
-          if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
-            echo "target/ exceeds ~40GB; clearing"
-            rm -rf "$GITHUB_WORKSPACE/target"
-          fi
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          # On the persistent Studio keep the untracked `target/` directory so
-          # Cargo builds stay warm; everything else was reset above.
-          clean: ${{ runner.environment != 'self-hosted' }}
-
-      # Never rely on what the runner image ships: self-hosted machines and fresh
-      # Tart VMs have no JDK, Python or Bazelisk by default.
-      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
-        uses: ./.github/actions/setup-deps
-
-      # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
-      - name: Speed up macOS Cargo builds
-        shell: bash
-        run: |
-          echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
-          echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
-          echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
-
-      # Studio jobs may run in fresh ephemeral VMs where nothing persists, so use
-      # the remote cache on every runner type (a persistent runner just also keeps
-      # its local target/).
-      - name: Cache Cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: macos-debug0-v1
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Run packaging, wrapper & Bazelisk compatibility tests
-        run: ./scripts/zel_compat_test.sh
-
-      - name: Verify self-hosted build of //crates:zel
-        run: |
-          # Unique per job so concurrent runners on one machine never share an output base.
-          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
-          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
-          ./target/debug/zel --output_base="$OB" build //crates:zel
-          ./target/debug/zel --output_base="$OB" build //crates:zel
-          ./target/debug/zel --output_base="$OB" shutdown || true
-
-      - name: Run Cargo workspace unit & integration tests
-        run: cargo test --workspace --locked
-
-      - name: Clean up daemons and temp state (self-hosted)
-        if: always() && runner.environment == 'self-hosted'
-        shell: bash
-        run: |
-          # Recompute the private temp dir instead of trusting $TMPDIR, which is the
-          # ambient (shared) temp dir if the reset step was cancelled before exporting it.
-          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
-          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
-          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
-          # Kill only processes whose command line contains the given directory (anchored
-          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
-          kill_under() {
-            [ -n "$1" ] || return 0
-            local pat
-            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
-            pkill "$2" -f -- "$pat" || true
-          }
-          kill_under "$GITHUB_WORKSPACE" -TERM
-          kill_under "$RUNNER_TMP" -TERM
-          case "$RUNNER_TMP" in
-            */zci-?*) ;;
-            *) echo "refusing to clean unexpected path: $RUNNER_TMP"; exit 0 ;;
-          esac
-          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
-            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
-            find "$RUNNER_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
-          fi
+          if echo "$jobs" | grep -qv '^success'; then exit 1; fi
 
   windows-arm64-launcher:
     name: Windows ARM64 launcher
