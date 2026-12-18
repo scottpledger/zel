@@ -9,7 +9,7 @@ on:
     inputs:
       target:
         description: Bazel target to build
-        default: "@rules_rust//util/process_wrapper:bootstrap_process_wrapper"
+        default: "@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper"
       extra_flags:
         description: Extra bazel flags
         default: ""
@@ -41,7 +41,7 @@ jobs:
       - name: Build target with real Bazel
         shell: pwsh
         env:
-          TARGET: ${{ inputs.target || '@rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          TARGET: ${{ inputs.target || '@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: |
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
@@ -64,7 +64,7 @@ jobs:
       - name: Build target with zel
         shell: pwsh
         env:
-          TARGET: ${{ inputs.target || '@rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          TARGET: ${{ inputs.target || '@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: |
           cargo build --locked --bin zel
