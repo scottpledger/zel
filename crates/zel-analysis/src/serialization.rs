@@ -157,6 +157,7 @@ zel_util::auto_codec!(BuildConfigurationKey {
     options,
     platforms,
     exec_platform_suffix,
+    affected_by_starlark_transition,
     exec_baseline,
     transition_changes,
     transition_baseline,

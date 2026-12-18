@@ -81,9 +81,11 @@ Honored: `--sandbox_base`, `--sandbox_debug`, `--sandbox_default_allow_network`,
 `--experimental_use_windows_sandbox` / `--experimental_windows_sandbox_path` (external `windows-sandbox` binary; Windows-only,
 `yes` fails when the binary is missing, `auto` falls back to `local`, `sandboxed` stays out of the default list).
 
-Unhonored flags:
-- `--experimental_use_hermetic_linux_sandbox`: Linux unshare / namespaces sandbox runner.
-- `--reuse_sandbox_directories`: Fast recycling of persistent sandbox directories.
+`--experimental_use_hermetic_linux_sandbox` (hardlinked inputs, `-h` hermetic root) and `--reuse_sandbox_directories`
+(on by default; per-mnemonic stash of finished symlink-tree sandboxes, refreshed with `cleanExisting`; not used with hermetic, debug or
+Windows sandboxes) are honored by `zel-sandbox`.
+
+Unhonored flags: none left in this group (`--experimental_inmemory_sandbox_stashes` is still not implemented).
 
 ---
 

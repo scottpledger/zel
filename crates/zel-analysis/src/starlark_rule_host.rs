@@ -110,7 +110,10 @@ fn dispatch(
         ));
     }
     if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
-        return Ok(Value::Bool(true));
+        return Ok(Value::Bool(
+            st.cfg
+                .bool_option("incompatible_enable_proto_toolchain_resolution", true),
+        ));
     }
     if name == "proto_common_do_not_use.external_proto_infos" {
         return Ok(Value::Tuple(zel_packages::provider::external_proto_infos()));
@@ -867,10 +870,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                         .ordered_symlinks()
                         .into_iter()
                         .map(|(k, v)| {
-                            mk_struct(vec![
-                                ("path", Value::String(k)),
-                                ("target_file", file_value(&v)),
-                            ])
+                            crate::starlark_rule::mk_builtin(
+                                "SymlinkEntry",
+                                vec![
+                                    ("path", Value::String(k)),
+                                    ("target_file", file_value(&v)),
+                                ],
+                            )
                         })
                         .collect();
                     Ok(Value::Depset(Arc::new(Depset::new(
@@ -884,10 +890,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                         .ordered_root_symlinks()
                         .into_iter()
                         .map(|(k, v)| {
-                            mk_struct(vec![
-                                ("path", Value::String(k)),
-                                ("target_file", file_value(&v)),
-                            ])
+                            crate::starlark_rule::mk_builtin(
+                                "SymlinkEntry",
+                                vec![
+                                    ("path", Value::String(k)),
+                                    ("target_file", file_value(&v)),
+                                ],
+                            )
                         })
                         .collect();
                     Ok(Value::Depset(Arc::new(Depset::new(
