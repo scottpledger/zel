@@ -387,6 +387,7 @@ pub(crate) fn exec_config_with_env(
             "experimental_use_hermetic_linux_sandbox",
             false,
         ),
+        reuse_sandbox_directories: opt_bool(parsed, "reuse_sandbox_directories", false),
         process_wrapper_graceful_sigterm: opt_bool(
             parsed,
             "experimental_process_wrapper_graceful_sigterm",
