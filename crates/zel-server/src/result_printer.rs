@@ -207,7 +207,7 @@ pub(crate) fn plan(input: &PlanInput) -> Option<ResultLines> {
 
 /// The artifacts `ct` itself contributes to `group`: those merged in from top-level aspects
 /// belong to the `Aspect ... of ...` lines.
-fn target_group_files<'a>(ct: &'a ConfiguredTarget, group: &str) -> Vec<&'a Artifact> {
+pub(crate) fn target_group_files<'a>(ct: &'a ConfiguredTarget, group: &str) -> Vec<&'a Artifact> {
     let from_aspects: HashSet<&Artifact> = ct
         .top_level_aspects
         .iter()
@@ -278,6 +278,55 @@ fn aspect_files(
         .filter(|a| !a.is_source && seen.insert(*a))
         .map(pretty)
         .collect()
+}
+
+/// A top-level aspect as `AspectCompleteEvent` reports it.
+pub(crate) struct BepAspect {
+    pub name: String,
+    pub success: bool,
+    /// The requested, non-hidden output groups (`TargetCompleteEvent.toOutputGroupProtos` skips
+    /// groups that are not important), in name order.
+    pub groups: Vec<(String, Vec<Artifact>)>,
+}
+
+/// The `AspectCompleteEvent`s of the top-level aspects of `roots`, by root label.
+pub(crate) fn bep_aspects(
+    parsed: &ParsedCommandOptions,
+    roots: &[ConfiguredTarget],
+    failed_aspects: &[(String, String)],
+) -> std::collections::HashMap<String, Vec<BepAspect>> {
+    let mut out = std::collections::HashMap::new();
+    for ct in roots {
+        if ct.top_level_aspects.is_empty() {
+            continue;
+        }
+        let label = ct.label.canonical_form();
+        let aspects = ct
+            .top_level_aspects
+            .iter()
+            .map(|a| {
+                let success = !failed_aspects
+                    .iter()
+                    .any(|(l, name)| *l == label && *name == a.name);
+                let mut groups: Vec<(String, Vec<Artifact>)> = a
+                    .output_groups
+                    .iter()
+                    .filter(|(g, _)| {
+                        !g.starts_with('_') && analysis_phase::requested_output_group(parsed, g)
+                    })
+                    .cloned()
+                    .collect();
+                groups.sort_by(|a, b| a.0.cmp(&b.0));
+                BepAspect {
+                    name: a.name.clone(),
+                    success,
+                    groups,
+                }
+            })
+            .collect();
+        out.insert(label, aspects);
+    }
+    out
 }
 
 #[cfg(test)]

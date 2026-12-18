@@ -3206,6 +3206,7 @@ impl BlazeRuntime {
                 .map(|n| if n < 0 { None } else { Some(n as usize) })
                 .unwrap_or(Some(5000)),
             &test_units,
+            &result_printer::bep_aspects(&parsed, &configured_targets, &build_out.failed_aspects),
         );
         // `ExecutionTool.createConvenienceSymlinks`: with several distinct configurations among
         // the requested top-level targets, only a match for the top-level configuration keeps

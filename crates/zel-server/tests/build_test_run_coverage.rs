@@ -1890,6 +1890,132 @@ fail_g_aspect = aspect(implementation = _fail_g)
 }
 
 #[test]
+fn top_level_aspect_bep_events() {
+    let w = make_ws("top-level-aspect-bep");
+    write_top_level_aspect_ws(&w);
+    let bep = w.ws.join("aspect-bep.json");
+    let bep_arg = format!("--build_event_json_file={}", bep.display());
+    let events = |filter: &str| -> Vec<String> {
+        std::fs::read_to_string(&bep)
+            .unwrap()
+            .lines()
+            .filter(|l| l.contains(filter))
+            .map(|l| l.to_string())
+            .collect()
+    };
+
+    // `AspectConfiguredEvent` / `AspectCompleteEvent`: the aspect's files are reported by its own
+    // completion event, the target's `TargetComplete` keeps only the target's output groups.
+    let res = w.run(&[
+        "build",
+        &bep_arg,
+        "--aspects=//:asp.bzl%out_aspect",
+        "--output_groups=default,asp_out",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let configured = events("\"configured\":");
+    assert_eq!(
+        configured
+            .iter()
+            .filter(|l| l.starts_with("{\"id\":{\"targetConfigured\":{\"label\":\"//:g\",\"aspect\":\"//:asp.bzl%out_aspect\"}}"))
+            .count(),
+        1,
+        "{configured:?}"
+    );
+    let completed = events("\"completed\":");
+    let target_done: Vec<_> = completed
+        .iter()
+        .filter(|l| {
+            l.starts_with("{\"id\":{\"targetCompleted\":{\"label\":\"//:g\",\"configuration\"")
+        })
+        .collect();
+    assert_eq!(target_done.len(), 1, "{completed:?}");
+    assert!(
+        target_done[0].contains("\"name\":\"default\""),
+        "{}",
+        target_done[0]
+    );
+    assert!(!target_done[0].contains("asp_out"), "{}", target_done[0]);
+    let aspect_done: Vec<_> = completed
+        .iter()
+        .filter(|l| l.starts_with("{\"id\":{\"targetCompleted\":{\"label\":\"//:g\",\"aspect\":\"//:asp.bzl%out_aspect\""))
+        .collect();
+    assert_eq!(aspect_done.len(), 1, "{completed:?}");
+    assert!(
+        aspect_done[0].contains("\"success\":true"),
+        "{}",
+        aspect_done[0]
+    );
+    assert!(
+        aspect_done[0].contains("\"name\":\"asp_out\""),
+        "{}",
+        aspect_done[0]
+    );
+    assert!(
+        !aspect_done[0].contains("\"name\":\"default\""),
+        "{}",
+        aspect_done[0]
+    );
+    assert!(
+        events("g.asp")
+            .iter()
+            .any(|l| l.contains("namedSetOfFiles")),
+        "the aspect's file set is reported"
+    );
+
+    // A failed aspect completes unsuccessfully without files; the target itself succeeded.
+    let res = w.run(&[
+        "build",
+        &bep_arg,
+        "--keep_going",
+        "--aspects=//:asp.bzl%fail_aspect",
+        "--output_groups=+fail_out",
+        "//:g",
+    ]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    let completed = events("\"completed\":");
+    let aspect_done: Vec<_> = completed
+        .iter()
+        .filter(|l| l.contains("\"aspect\":\"//:asp.bzl%fail_aspect\""))
+        .collect();
+    assert_eq!(aspect_done.len(), 1, "{completed:?}");
+    assert!(
+        !aspect_done[0].contains("\"success\":true"),
+        "{}",
+        aspect_done[0]
+    );
+    assert!(
+        !aspect_done[0].contains("outputGroup"),
+        "{}",
+        aspect_done[0]
+    );
+
+    // The validation aspect is an aspect like any other in BEP.
+    let res = w.run(&[
+        "build",
+        &bep_arg,
+        "--experimental_use_validation_aspect",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        events("\"completed\":")
+            .iter()
+            .any(|l| l.contains("\"aspect\":\"ValidateTarget\"") && l.contains("\"success\":true")),
+        "{}",
+        std::fs::read_to_string(&bep).unwrap()
+    );
+
+    // Without aspects there are no aspect events.
+    let res = w.run(&["build", &bep_arg, "//:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(!events("\"aspect\"")
+        .iter()
+        .any(|l| l.contains("targetConfigured")));
+}
+
+#[test]
 fn top_level_aspect_result_lines() {
     let w = make_ws("top-level-aspect-results");
     write_top_level_aspect_ws(&w);
