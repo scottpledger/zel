@@ -3539,6 +3539,7 @@ impl BlazeRuntime {
                         configured: &test_configured,
                         pkg_targets: &pkg_map,
                         failed_targets: &build_out.failed_targets,
+                        validation_failed: &build_out.validation_failed,
                         implicit_labels: &implicit_labels,
                         skipped_tests: &skipped_tests,
                         parsed: &parsed,
@@ -3698,7 +3699,8 @@ impl BlazeRuntime {
         } else if perform_execution && (valid_roots.len() as i64) <= show_result {
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
-                if build_out.failed_targets.contains(&l) {
+                if build_out.failed_targets.contains(&l) || build_out.validation_failed.contains(&l)
+                {
                     continue;
                 }
                 let files = result_printer::target_files(&parsed, ct, &|a| {
