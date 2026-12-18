@@ -1261,6 +1261,11 @@ impl Rt {
                                 }
                             }
                         }
+                        "provider" => {
+                            // Assign the exported key (`<bzl label>%<name>`) so instances created
+                            // before the export resolve to the same provider key.
+                            let _ = zel_packages::provider::export_provider(idx, n, key);
+                        }
                         "module_extension" if !pass_private => {
                             if let Some(d) = st.ext_defs.get_mut(idx) {
                                 if d.name.is_empty() {
@@ -1409,6 +1414,7 @@ impl Rt {
                     | "proto"
                     | "rule"
                     | "provider"
+                    | "platform_common"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine

@@ -769,6 +769,10 @@ fn find_in_range(
     reverse: bool,
 ) -> Result<Option<usize>, StarlarkError> {
     let (start_idx, e_idx) = get_offsets_utf16(s, start_val, end_val)?;
+    if sub.is_empty() {
+        // An empty needle matches at every UTF-16 offset (even inside a surrogate pair).
+        return Ok(Some(if reverse { e_idx } else { start_idx }));
+    }
     if s.is_ascii() {
         let slice = if start_idx >= e_idx {
             ""

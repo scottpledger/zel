@@ -367,6 +367,7 @@ r = [
     a.rfind("a"), a.rfind("a", 0, 3), a.rfind(""), a.index("b", 2), a.rindex("b", 0, 4),
     u.find("y"), u.find("y", 4), u.rfind("y"), u.rfind("y", 0, 4), u.find(e, 2), u.find("yz", -4),
     u.rfind(e), u.index("z", 6),
+    u.find("", 2), u.rfind("", 0, 2), u.find("", 9),
 ]
 # A scan over a large (non-ASCII) string must not re-encode the whole string per call.
 big = ("é" * 1000 + "\n") * 200
@@ -396,7 +397,7 @@ for _ in range(100000):
     };
     assert_eq!(
         ints("r"),
-        vec![2, 5, 5, -1, 6, 6, 3, 0, 6, 4, 1, 3, 7, 7, 3, 5, 7, 5, 8]
+        vec![2, 5, 5, -1, 6, 6, 3, 0, 6, 4, 1, 3, 7, 7, 3, 5, 7, 5, 8, 2, 2, 9]
     );
     assert_eq!(
         ctx.globals.get("count"),
