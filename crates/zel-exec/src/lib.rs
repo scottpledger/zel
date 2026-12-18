@@ -1253,7 +1253,9 @@ fn describe_command(
         let size = argv.len();
         let mut remaining = size;
         for a in argv {
-            if message.chars().count() + a.chars().count() > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
+            // Java `String.length()` counts UTF-16 code units.
+            let utf16_len = |t: &str| t.encode_utf16().count();
+            if utf16_len(&message) + utf16_len(a) > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
                 message.push_str(&format!(
                     " ... (remaining {remaining} argument{} skipped)",
                     if remaining == 1 { "" } else { "s" }
