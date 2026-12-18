@@ -3067,9 +3067,9 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
 /// `AbstractSandboxSpawnRunner.getSandboxDebugOutput`: the non-empty contents of `debug.out`.
 fn sandbox_debug_output(sandbox_path: &Path, interactive: Option<&str>) -> String {
     let mut parts = Vec::new();
-    if let Ok(c) = std::fs::read_to_string(sandbox_path.join("debug.out")) {
-        if !c.is_empty() {
-            parts.push(c);
+    if let Ok(bytes) = std::fs::read(sandbox_path.join("debug.out")) {
+        if !bytes.is_empty() {
+            parts.push(String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     if let Some(i) = interactive.filter(|i| !i.is_empty()) {
@@ -3088,9 +3088,14 @@ pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBu
             "bazel-sandbox.{}",
             zel_util::sha256::hex_digest(output_base.as_bytes())
         );
-        // `getPath(options.sandboxBase).resolveSymbolicLinks()`.
-        let base = std::fs::canonicalize(sandbox_base_opt)
-            .unwrap_or_else(|_| PathBuf::from(sandbox_base_opt));
+        // `getPath(options.sandboxBase).resolveSymbolicLinks()`, except on macOS where Bazel
+        // leaves the path alone (https://github.com/bazelbuild/bazel/issues/13766).
+        let base = if cfg!(target_os = "macos") {
+            PathBuf::from(sandbox_base_opt)
+        } else {
+            std::fs::canonicalize(sandbox_base_opt)
+                .unwrap_or_else(|_| PathBuf::from(sandbox_base_opt))
+        };
         base.join(dir)
     }
 }
@@ -3187,7 +3192,7 @@ mod tests {
         assert_eq!(name.len(), "bazel-sandbox.".len() + 64);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "macos")))]
     #[test]
     fn sandbox_base_resolves_symlinks_and_uses_sha256() {
         let root = tmp("sbase");
