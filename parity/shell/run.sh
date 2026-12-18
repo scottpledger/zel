@@ -49,6 +49,8 @@ if [[ "${LIST}" == 1 ]]; then
   grep -v '^#' "${HERE}/cases.tsv" | awk -F'\t' 'NF>=3{print $2" "$3" (expect "$1")"}'
   exit 0
 fi
+# The wrapper runs from temp directories, so the binary path must be absolute.
+[[ "${ZEL}" == /* ]] || ZEL="$(cd "$(dirname "${ZEL}")" 2>/dev/null && pwd)/$(basename "${ZEL}")"
 [[ -x "${ZEL}" ]] || { echo "zel binary not found: ${ZEL}" >&2; exit 2; }
 fetch_upstream
 
@@ -92,13 +94,19 @@ while IFS=$'\t' read -r expect path func; do
   if [[ "${expect}" == xfail ]]; then
     if [[ ${rc} -ne 0 ]]; then echo "XFAIL: ${id}"; xfail=$((xfail + 1))
     else echo "XPASS: ${id} (now passes; change expect to pass)"; failed=$((failed + 1)); fi
-  elif [[ ${rc} -eq 0 ]]; then
+  elif [[ "${expect}" == fail && ${rc} -ne 0 ]]; then
+    echo "PASS: ${id} (failed as expected)"; pass=$((pass + 1))
+  elif [[ "${expect}" == pass && ${rc} -eq 0 ]]; then
     echo "PASS: ${id}"; pass=$((pass + 1))
   else
     echo "FAIL: ${id} (rc=${rc})"; echo "${out}" | tail -25 | sed 's/^/    /'
     failed=$((failed + 1))
   fi
-  "${ZEL}" --output_base="$(ls -d "${tdir}"/tmp/* 2>/dev/null | head -1)" shutdown >/dev/null 2>&1 || true
+  # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
+  if [[ -d "${tdir}/tmp/workspace" ]]; then
+    (cd "${tdir}/tmp/workspace" && "${ZEL}" --nohome_rc --nosystem_rc \
+      --bazelrc="${tdir}/tmp/bazelrc" shutdown >/dev/null 2>&1) || true
+  fi
 done < "${HERE}/cases.tsv"
 echo "upstream shell parity: ${pass} passed, ${xfail} xfail, ${failed} failed"
 [[ ${failed} -eq 0 ]]
