@@ -110,3 +110,27 @@ mod tests {
         );
     }
 }
+
+/// The default of a `StarlarkSemantics` flag, as `BuiltinsInternalModule.get_flag` sees it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SemanticsFlagDefault {
+    Bool(bool),
+    Str(&'static str),
+}
+
+/// Looks `name` up (by semantics key, without its `+`/`-` prefix, or by flag name) among the
+/// `BuildLanguageOptions.setFlags` entries and returns `(flag name, default)`.
+pub fn semantics_flag_default(name: &str) -> Option<(&'static str, SemanticsFlagDefault)> {
+    let name = name.trim_start_matches("--");
+    for (key, flag, default) in SEMANTICS_BOOL_KEYS {
+        if key.trim_start_matches(['+', '-']) == name || *flag == name {
+            return Some((flag, SemanticsFlagDefault::Bool(*default)));
+        }
+    }
+    for (key, flag, default, _) in SEMANTICS_OTHER_KEYS {
+        if *key == name || *flag == name {
+            return Some((flag, SemanticsFlagDefault::Str(default)));
+        }
+    }
+    None
+}

@@ -351,18 +351,15 @@ pub fn set_setting(
         cfg.flag_list_values.remove(key);
         cfg.flag_values.insert(key.to_string(), s.clone());
     }
-    if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
-        // The legacy naming scheme hashes `affected by Starlark transition`, which includes
-        // options explicit in the directory name; remember the touch.
-        if cfg
+    // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
+    if before_java.as_deref() != Some(new_java.as_str())
+        && cfg
             .option_str("experimental_output_directory_naming_scheme")
             .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
-            && before_java.as_deref() != Some(new_java.as_str())
-        {
-            cfg.transition_baseline
-                .entry(key.to_string())
-                .or_insert(before_java);
-        }
+    {
+        cfg.affected_by_starlark_transition.insert(key.to_string());
+    }
+    if EXPLICIT_IN_OUTPUT_PATH.contains(&key) {
         return Ok(());
     }
     let baseline = cfg
@@ -901,6 +898,16 @@ fn set_setting_with_spec(
         cfg.flag_types.insert(resolved.clone(), spec.ty.clone());
     }
 
+    // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
+    // An unset flag reads as its default, so writing the default is not a change.
+    if before_java.as_deref() != Some(new_rendered.as_str())
+        && !(before_java.is_none() && is_default)
+        && cfg
+            .option_str("experimental_output_directory_naming_scheme")
+            .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
+    {
+        cfg.affected_by_starlark_transition.insert(resolved.clone());
+    }
     let baseline = cfg
         .transition_baseline
         .entry(resolved.clone())

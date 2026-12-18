@@ -140,6 +140,10 @@ pub(crate) fn builtins_module(predeclared: &BTreeMap<String, Value>) -> Value {
     let native = predeclared.get("native").cloned().unwrap_or(Value::None);
     mk_struct(vec![
         ("internal", internal),
+        (
+            "get_flag",
+            Value::BuiltinFunction("host:builtins.get_flag".into()),
+        ),
         ("toplevel", toplevel),
         ("native", native),
     ])
