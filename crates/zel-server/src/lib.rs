@@ -325,6 +325,37 @@ pub struct BlazeRuntime {
 
 /// `clean` does not write a command log (otherwise it could not delete the output base), and
 /// `--nowrite_command_log` disables it.
+static BZLMOD_COMMAND_LOCK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+enum BzlmodGuard {
+    Shared(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>),
+    Exclusive(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>),
+}
+
+fn bzlmod_command_guard(req: &RunRequest) -> BzlmodGuard {
+    let disables = req.arg.iter().any(|a| {
+        let a = String::from_utf8_lossy(a);
+        a == "--noenable_bzlmod"
+            || matches!(
+                &*a,
+                "--enable_bzlmod=false" | "--enable_bzlmod=0" | "--enable_bzlmod=no"
+            )
+    });
+    if disables {
+        BzlmodGuard::Exclusive(
+            BZLMOD_COMMAND_LOCK
+                .write()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    } else {
+        BzlmodGuard::Shared(
+            BZLMOD_COMMAND_LOCK
+                .read()
+                .unwrap_or_else(|e| e.into_inner()),
+        )
+    }
+}
+
 fn command_log_enabled(startup: &[String], command: &str) -> bool {
     !startup.iter().any(|o| {
         o == "--nowrite_command_log"
@@ -708,6 +739,11 @@ impl BlazeRuntime {
         let _scoped_ib = zel_bzlmod::session::scoped_install_base(Some(std::path::Path::new(
             self.dirs.install_base.path_string(),
         )));
+        // `--enable_bzlmod` is process-global (`zel_exec::layout::set_bzlmod_enabled`) and decides
+        // the execroot's directory name. A command that turns it off must not overlap with any
+        // other command (the Bazel server runs one command at a time; in-process callers such as
+        // tests dispatch concurrently): it takes the lock exclusively, all others share it.
+        let _bzlmod_guard = bzlmod_command_guard(req);
         self.command_seq.fetch_add(1, Ordering::SeqCst);
         let _ = failure::take_pending();
         // Idle repo contents cache GC settings are (re)registered by commands that open a module
