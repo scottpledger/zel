@@ -1191,6 +1191,7 @@ impl ParsedCommandOptions {
             if let Some(existing) = self.parsed_options.get_mut(def.name) {
                 if def.allow_multiple {
                     existing.raw_values.push(raw_value.clone());
+                    existing.value_priorities.push(priority.clone());
                     append_instance(&mut existing.value, converted.clone());
                     should_update_legacy = true;
                 } else if priority >= existing.priority {
@@ -1230,6 +1231,7 @@ impl ParsedCommandOptions {
                         }
                     }
                     existing.raw_values = vec![raw_value.clone()];
+                    existing.value_priorities = vec![priority.clone()];
                     existing.value = converted.clone();
                     existing.priority = priority.clone();
                     existing.source = source.to_string();
@@ -1609,9 +1611,11 @@ impl ParsedCommandOptions {
                             if let Some(existing) = self.parsed_options.get_mut(def.name) {
                                 if def.allow_multiple {
                                     existing.raw_values.push(val_str.clone());
+                                    existing.value_priorities.push(priority.clone());
                                     append_instance(&mut existing.value, converted);
                                 } else {
                                     existing.raw_values = vec![val_str.clone()];
+                                    existing.value_priorities = vec![priority.clone()];
                                     existing.value = converted;
                                     existing.priority = priority.clone();
                                     existing.source = "invocation policy".to_string();

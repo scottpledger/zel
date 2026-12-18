@@ -299,6 +299,9 @@ impl BlazeRuntime {
         cfg.incompatible_enable_deprecated_label_apis = parsed
             .get_bool("incompatible_enable_deprecated_label_apis")
             .unwrap_or(true);
+        cfg.incompatible_stop_exporting_language_modules = parsed
+            .get_bool("incompatible_stop_exporting_language_modules")
+            .unwrap_or(false);
         cfg.incompatible_enable_proto_toolchain_resolution = parsed
             .get_bool("incompatible_enable_proto_toolchain_resolution")
             .unwrap_or(true);
@@ -366,6 +369,10 @@ impl BlazeRuntime {
                 cfg.incompatible_enable_deprecated_label_apis
             ),
             format!("dormant_deps={}", cfg.experimental_dormant_deps),
+            format!(
+                "stop_exporting_language_modules={}",
+                cfg.incompatible_stop_exporting_language_modules
+            ),
             format!(
                 "proto_toolchain_resolution={}",
                 cfg.incompatible_enable_proto_toolchain_resolution

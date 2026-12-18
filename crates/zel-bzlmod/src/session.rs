@@ -49,6 +49,7 @@ pub struct BzlmodConfig {
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
+    pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_enable_proto_toolchain_resolution: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
@@ -648,6 +649,9 @@ impl BzlmodConfig {
             incompatible_enable_deprecated_label_apis: parsed
                 .get_bool("incompatible_enable_deprecated_label_apis")
                 .unwrap_or(true),
+            incompatible_stop_exporting_language_modules: parsed
+                .get_bool("incompatible_stop_exporting_language_modules")
+                .unwrap_or(false),
             incompatible_enable_proto_toolchain_resolution: parsed
                 .get_bool("incompatible_enable_proto_toolchain_resolution")
                 .unwrap_or(true),
@@ -707,6 +711,7 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis,
+            incompatible_stop_exporting_language_modules,
             incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label,
             incompatible_use_cc_configure_from_rules_cc,
@@ -747,6 +752,8 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm: o_experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: o_experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis: o_incompatible_enable_deprecated_label_apis,
+            incompatible_stop_exporting_language_modules:
+                o_incompatible_stop_exporting_language_modules,
             incompatible_enable_proto_toolchain_resolution:
                 o_incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label: o_incompatible_no_implicit_watch_label,
@@ -791,6 +798,8 @@ impl BzlmodConfig {
             && experimental_sibling_repository_layout == o_experimental_sibling_repository_layout
             && incompatible_enable_deprecated_label_apis
                 == o_incompatible_enable_deprecated_label_apis
+            && incompatible_stop_exporting_language_modules
+                == o_incompatible_stop_exporting_language_modules
             && incompatible_enable_proto_toolchain_resolution
                 == o_incompatible_enable_proto_toolchain_resolution
             && incompatible_no_implicit_watch_label == o_incompatible_no_implicit_watch_label
@@ -829,6 +838,8 @@ impl BzlmodConfig {
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
             incompatible_enable_deprecated_label_apis: self
                 .incompatible_enable_deprecated_label_apis,
+            incompatible_stop_exporting_language_modules: self
+                .incompatible_stop_exporting_language_modules,
             incompatible_enable_proto_toolchain_resolution: self
                 .incompatible_enable_proto_toolchain_resolution,
             incompatible_no_implicit_watch_label: self.incompatible_no_implicit_watch_label,
@@ -1641,7 +1652,10 @@ fn fetch_targets(
 
     // 1. Initial repo discovery from target patterns (e.g. @@repo//pkg:target or @repo//pkg:target)
     for t in targets {
-        let t = t.trim_start_matches('-');
+        // Negative patterns don't cause their repositories to be fetched.
+        if t.starts_with('-') {
+            continue;
+        }
         if let Some(r) = t.strip_prefix("@@") {
             let (repo, _) = r.split_once("//").unwrap_or((r, ""));
             if !repo.is_empty() {
@@ -1683,7 +1697,19 @@ fn fetch_targets(
     let loader = rt.package_loader();
     let resolver =
         zel_packages::resolve::PatternResolver::new(loader.clone(), working_dir_rel.clone());
-    let outcome = resolver.resolve_patterns(targets);
+    // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
+    let resolve_inputs: Vec<String> = targets
+        .iter()
+        .filter(|t| {
+            // Keep main-repo negatives (`-@//pkg:t`, `-@@//pkg:t`); drop named external repos.
+            match t.strip_prefix("-@") {
+                Some(r) => r.trim_start_matches('@').starts_with("//"),
+                None => true,
+            }
+        })
+        .cloned()
+        .collect();
+    let outcome = resolver.resolve_patterns(&resolve_inputs);
     for event in &outcome.events {
         rt.info(format!("WARNING: {}", event.message));
     }

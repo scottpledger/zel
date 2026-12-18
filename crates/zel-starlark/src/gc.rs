@@ -22,6 +22,37 @@ use std::sync::{Arc, Mutex, Weak};
 
 static MODULES: Mutex<Vec<Weak<ModuleEnv>>> = Mutex::new(Vec::new());
 
+/// A process-wide, append-only table of host objects (providers, aspects, attribute descriptors,
+/// ...) that Starlark refers to by position (`Value::Host(kind, id)`). Its entries hold
+/// `Value`s, which would pin the `.bzl` modules that defined them forever. Registering the table
+/// here lets the collector treat each entry as owned by whatever references its id: an entry
+/// reachable only from unreachable modules is cleared together with them.
+///
+/// Ids stay stable: a cleared entry becomes a tombstone and is never reused.
+pub trait HostRegistry: Send + Sync {
+    /// Unique name of the table (registration is idempotent per name).
+    fn name(&self) -> &'static str;
+    /// The entry `v` refers to (e.g. `Host("aspect", "7")` -> 7), if it belongs to this table.
+    fn resolve(&self, v: &Value) -> Option<usize>;
+    /// Number of slots (including tombstones).
+    fn slots(&self) -> usize;
+    /// Pushes the values held by entry `id` (nothing for a tombstone). Values that are not
+    /// listed merely look externally referenced, which keeps their modules alive.
+    fn children(&self, id: usize, out: &mut Vec<Value>);
+    /// Turns the entries into tombstones.
+    fn clear(&self, ids: &[usize]);
+}
+
+static REGISTRIES: Mutex<Vec<&'static dyn HostRegistry>> = Mutex::new(Vec::new());
+
+/// Makes a host table known to the collector (idempotent).
+pub fn register_host_registry(r: &'static dyn HostRegistry) {
+    let mut reg = REGISTRIES.lock().unwrap_or_else(|e| e.into_inner());
+    if !reg.iter().any(|x| x.name() == r.name()) {
+        reg.push(r);
+    }
+}
+
 /// Makes `module` known to the collector.
 pub(crate) fn register_module(module: &Arc<ModuleEnv>) {
     let mut reg = MODULES.lock().unwrap_or_else(|e| e.into_inner());
@@ -39,6 +70,8 @@ enum Hold {
     Dict(Arc<Mutex<StarlarkDict>>),
     Struct(Arc<StructValue>),
     Scope(Scope),
+    /// Entry `.1` of host table `.0` (not reference counted: it has no outside references).
+    Entry(usize, usize),
 }
 
 impl Hold {
@@ -51,6 +84,7 @@ impl Hold {
             Hold::Dict(a) => Arc::strong_count(a),
             Hold::Struct(a) => Arc::strong_count(a),
             Hold::Scope(a) => Arc::strong_count(a),
+            Hold::Entry(..) => 1,
         };
         n - 1
     }
@@ -59,6 +93,8 @@ impl Hold {
 #[derive(Default)]
 struct Graph {
     index: HashMap<usize, usize>,
+    entries: HashMap<(usize, usize), usize>,
+    regs: Vec<&'static dyn HostRegistry>,
     holds: Vec<Hold>,
     edges: Vec<Vec<usize>>,
     internal: Vec<usize>,
@@ -83,12 +119,32 @@ impl Graph {
         i
     }
 
+    fn entry_node(&mut self, reg: usize, id: usize) -> usize {
+        if let Some(&i) = self.entries.get(&(reg, id)) {
+            return i;
+        }
+        let i = self.holds.len();
+        self.entries.insert((reg, id), i);
+        self.holds.push(Hold::Entry(reg, id));
+        self.edges.push(Vec::new());
+        self.internal.push(0);
+        self.opaque.push(false);
+        self.queue.push(i);
+        i
+    }
+
     fn edge(&mut self, from: usize, to: usize) {
         self.edges[from].push(to);
         self.internal[to] += 1;
     }
 
     fn value(&mut self, from: usize, v: &Value) {
+        for r in 0..self.regs.len() {
+            if let Some(id) = self.regs[r].resolve(v) {
+                let to = self.entry_node(r, id);
+                self.edge(from, to);
+            }
+        }
         match v {
             Value::UserFunction(f) => {
                 let to = self.node(Arc::as_ptr(f) as usize, || Hold::Func(f.clone()));
@@ -134,6 +190,7 @@ impl Graph {
             Dict(Arc<Mutex<StarlarkDict>>),
             Struct(Arc<StructValue>),
             Scope(Scope),
+            Entry(usize, usize),
         }
         let h = match &self.holds[i] {
             Hold::Module(a) => H::Module(a.clone()),
@@ -142,6 +199,7 @@ impl Graph {
             Hold::Dict(a) => H::Dict(a.clone()),
             Hold::Struct(a) => H::Struct(a.clone()),
             Hold::Scope(a) => H::Scope(a.clone()),
+            Hold::Entry(r, id) => H::Entry(*r, *id),
         };
         // The temporary clones above are accounted for in `external_candidates` only through the
         // hold, so release them before counts are read (they are dropped at the end of this fn,
@@ -193,6 +251,13 @@ impl Graph {
                     self.value(i, v);
                 }
             }
+            H::Entry(r, id) => {
+                let mut kids = Vec::new();
+                self.regs[r].children(id, &mut kids);
+                for k in &kids {
+                    self.value(i, k);
+                }
+            }
             H::Scope(s) => match s.try_lock() {
                 Ok(s) => {
                     for v in s.values() {
@@ -219,7 +284,15 @@ pub fn collect_unreachable_modules() -> usize {
     if mods.is_empty() {
         return 0;
     }
-    let mut g = Graph::default();
+    let mut g = Graph {
+        regs: REGISTRIES.lock().unwrap_or_else(|e| e.into_inner()).clone(),
+        ..Graph::default()
+    };
+    for r in 0..g.regs.len() {
+        for id in 0..g.regs[r].slots() {
+            g.entry_node(r, id);
+        }
+    }
     for m in &mods {
         g.node(Arc::as_ptr(m) as usize, || Hold::Module(m.clone()));
     }
@@ -232,7 +305,10 @@ pub fn collect_unreachable_modules() -> usize {
     let mut live = vec![false; n];
     let mut stack = Vec::new();
     for (i, is_live) in live.iter_mut().enumerate() {
-        if g.opaque[i] || g.holds[i].external_candidates() > g.internal[i] {
+        // An entry nothing in the module graph refers to may be referenced from anywhere else
+        // (cached analysis results, ...): treat it as a root.
+        let orphan_entry = matches!(g.holds[i], Hold::Entry(..)) && g.internal[i] == 0;
+        if orphan_entry || g.opaque[i] || g.holds[i].external_candidates() > g.internal[i] {
             *is_live = true;
             stack.push(i);
         }
@@ -245,12 +321,44 @@ pub fn collect_unreachable_modules() -> usize {
             }
         }
     }
+    // Only entries that (transitively) hold a module are worth clearing: pure data pins nothing,
+    // and leaving it alone avoids invalidating ids that something outside the graph may hold.
+    let mut pins_module = vec![false; n];
+    {
+        let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (from, targets) in g.edges.iter().enumerate() {
+            for &t in targets {
+                reverse[t].push(from);
+            }
+        }
+        let mut stack: Vec<usize> = (0..n)
+            .filter(|&i| matches!(g.holds[i], Hold::Module(_)))
+            .collect();
+        for &i in &stack {
+            pins_module[i] = true;
+        }
+        while let Some(i) = stack.pop() {
+            for &f in &reverse[i] {
+                if !pins_module[f] {
+                    pins_module[f] = true;
+                    stack.push(f);
+                }
+            }
+        }
+    }
     // Break the cycles of everything unreachable: clear module globals and closure scopes, taking
     // the maps out first so the (possibly large) values drop after the locks are released.
     let mut taken_globals = Vec::new();
     let mut taken_scopes = Vec::new();
     let mut reclaimed = 0;
-    for (hold, _) in g.holds.iter().zip(&live).filter(|(_, l)| !**l) {
+    let mut cleared: Vec<Vec<usize>> = vec![Vec::new(); g.regs.len()];
+    for (i, (hold, _)) in g
+        .holds
+        .iter()
+        .zip(&live)
+        .enumerate()
+        .filter(|(_, (_, l))| !**l)
+    {
         match hold {
             Hold::Module(m) => {
                 if let Ok(mut globals) = m.globals.try_lock() {
@@ -263,7 +371,14 @@ pub fn collect_unreachable_modules() -> usize {
                     taken_scopes.push(std::mem::take(&mut *scope));
                 }
             }
+            Hold::Entry(r, id) if pins_module[i] => cleared[*r].push(*id),
             _ => {}
+        }
+    }
+    for (r, ids) in cleared.iter().enumerate() {
+        if !ids.is_empty() {
+            g.regs[r].clear(ids);
+            reclaimed += ids.len();
         }
     }
     drop(g);
@@ -321,5 +436,153 @@ mod tests {
         drop(exports);
         collect_unreachable_modules();
         assert!(weak.upgrade().is_none());
+    }
+
+    struct MockRegistry(Mutex<Vec<Option<Value>>>);
+
+    static MOCK: MockRegistry = MockRegistry(Mutex::new(Vec::new()));
+
+    impl HostRegistry for MockRegistry {
+        fn name(&self) -> &'static str {
+            "gc-test-mock"
+        }
+        fn resolve(&self, v: &Value) -> Option<usize> {
+            match v {
+                Value::Host(k, id) if k == "gc-test-mock" => id.parse().ok(),
+                _ => None,
+            }
+        }
+        fn slots(&self) -> usize {
+            self.0.lock().unwrap().len()
+        }
+        fn children(&self, id: usize, out: &mut Vec<Value>) {
+            if let Some(Some(v)) = self.0.lock().unwrap().get(id) {
+                out.push(v.clone());
+            }
+        }
+        fn clear(&self, ids: &[usize]) {
+            let taken: Vec<_> = {
+                let mut reg = self.0.lock().unwrap();
+                ids.iter()
+                    .filter_map(|&i| reg.get_mut(i).and_then(Option::take))
+                    .collect()
+            };
+            drop(taken);
+        }
+    }
+
+    /// Evaluates `SRC`, stores its function `f` in the mock table and binds the table id in the
+    /// module's globals (the way `provider()`/`aspect()` values are bound).
+    fn eval_with_registry_entry() -> (Weak<ModuleEnv>, usize, EvalContext) {
+        register_host_registry(&MOCK);
+        let mut ctx = EvalContext::default();
+        ctx.eval_str(SRC).unwrap();
+        let f = ctx.globals.get("f").unwrap().clone();
+        let id = {
+            let mut reg = MOCK.0.lock().unwrap();
+            reg.push(Some(f));
+            reg.len() - 1
+        };
+        ctx.globals.insert(
+            "handle".into(),
+            Value::Host("gc-test-mock".into(), id.to_string()),
+        );
+        ctx.eval_str("synced = 1").unwrap();
+        let weak = Arc::downgrade(&ctx.module_env);
+        (weak, id, ctx)
+    }
+
+    #[test]
+    fn registry_entry_owned_by_unreachable_module_is_cleared_with_it() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (weak, id, ctx) = eval_with_registry_entry();
+        drop(ctx);
+        collect_unreachable_modules();
+        assert!(
+            weak.upgrade().is_none(),
+            "the registry must not pin the module"
+        );
+        assert!(MOCK.0.lock().unwrap()[id].is_none(), "entry is a tombstone");
+    }
+
+    #[test]
+    fn registry_entry_of_live_module_is_kept() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (weak, id, ctx) = eval_with_registry_entry();
+        collect_unreachable_modules();
+        assert!(weak.upgrade().is_some());
+        assert!(MOCK.0.lock().unwrap()[id].is_some());
+        drop(ctx);
+        collect_unreachable_modules();
+        assert!(MOCK.0.lock().unwrap()[id].is_none());
+    }
+
+    #[test]
+    fn registry_entry_without_references_is_never_cleared() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        register_host_registry(&MOCK);
+        let id = {
+            let mut reg = MOCK.0.lock().unwrap();
+            reg.push(Some(Value::Int(1.into())));
+            reg.len() - 1
+        };
+        collect_unreachable_modules();
+        assert!(
+            MOCK.0.lock().unwrap()[id].is_some(),
+            "may be referenced from outside the graph"
+        );
+    }
+
+    #[test]
+    fn entry_loaded_into_a_live_module_survives_its_defining_module() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        let (weak_m, id, ctx_m) = eval_with_registry_entry();
+        // Another module that `load()`ed the handle: its globals now hold the id too.
+        let mut ctx_n = EvalContext::default();
+        ctx_n.globals.insert(
+            "handle".into(),
+            Value::Host("gc-test-mock".into(), id.to_string()),
+        );
+        ctx_n.eval_str("synced = 1").unwrap();
+        drop(ctx_m);
+        collect_unreachable_modules();
+        assert!(
+            MOCK.0.lock().unwrap()[id].is_some(),
+            "a live importer keeps the entry"
+        );
+        assert!(
+            weak_m.upgrade().is_some(),
+            "and, through it, the defining module"
+        );
+        drop(ctx_n);
+        collect_unreachable_modules();
+        assert!(MOCK.0.lock().unwrap()[id].is_none());
+        assert!(weak_m.upgrade().is_none());
+    }
+
+    #[test]
+    fn pure_data_entry_of_an_unreachable_module_is_left_alone() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        register_host_registry(&MOCK);
+        let id = {
+            let mut reg = MOCK.0.lock().unwrap();
+            reg.push(Some(Value::Int(7.into())));
+            reg.len() - 1
+        };
+        let mut ctx = EvalContext::default();
+        ctx.eval_str(SRC).unwrap();
+        ctx.globals.insert(
+            "handle".into(),
+            Value::Host("gc-test-mock".into(), id.to_string()),
+        );
+        ctx.eval_str("synced = 1").unwrap();
+        let weak = Arc::downgrade(&ctx.module_env);
+        drop(ctx);
+        collect_unreachable_modules();
+        assert!(weak.upgrade().is_none(), "the module itself is reclaimed");
+        assert!(
+            MOCK.0.lock().unwrap()[id].is_some(),
+            "an entry that holds no module pins nothing and may be referenced from outside"
+        );
     }
 }
