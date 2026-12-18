@@ -82,6 +82,9 @@ jobs:
       - name: Run parity harness
         run: ./parity/run.sh --zel="$PWD/target/debug/zel"
 
+      - name: Run upstream shell parity tests
+        run: ./parity/shell/run.sh --zel="$PWD/target/debug/zel"
+
   test:
     name: Test & Self-Host (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
