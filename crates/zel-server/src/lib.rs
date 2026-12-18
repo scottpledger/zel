@@ -209,8 +209,17 @@ impl ModuleGcGuard {
 impl Drop for ModuleGcGuard {
     fn drop(&mut self) {
         drop(self.0.take());
-        if let Ok(_exclusive) = MODULE_GC_GATE.try_write() {
-            zel_starlark::gc::collect_unreachable_modules();
+        // A command that panicked while holding the shared lock leaves it fine, but be robust to
+        // poisoning anyway: collection must not silently stop for the life of the daemon.
+        match MODULE_GC_GATE.try_write() {
+            Ok(_exclusive) => {
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            Err(std::sync::TryLockError::Poisoned(exclusive)) => {
+                let _exclusive = exclusive.into_inner();
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            Err(std::sync::TryLockError::WouldBlock) => {}
         }
     }
 }

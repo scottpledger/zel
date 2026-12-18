@@ -321,13 +321,44 @@ pub fn collect_unreachable_modules() -> usize {
             }
         }
     }
+    // Only entries that (transitively) hold a module are worth clearing: pure data pins nothing,
+    // and leaving it alone avoids invalidating ids that something outside the graph may hold.
+    let mut pins_module = vec![false; n];
+    {
+        let mut reverse: Vec<Vec<usize>> = vec![Vec::new(); n];
+        for (from, targets) in g.edges.iter().enumerate() {
+            for &t in targets {
+                reverse[t].push(from);
+            }
+        }
+        let mut stack: Vec<usize> = (0..n)
+            .filter(|&i| matches!(g.holds[i], Hold::Module(_)))
+            .collect();
+        for &i in &stack {
+            pins_module[i] = true;
+        }
+        while let Some(i) = stack.pop() {
+            for &f in &reverse[i] {
+                if !pins_module[f] {
+                    pins_module[f] = true;
+                    stack.push(f);
+                }
+            }
+        }
+    }
     // Break the cycles of everything unreachable: clear module globals and closure scopes, taking
     // the maps out first so the (possibly large) values drop after the locks are released.
     let mut taken_globals = Vec::new();
     let mut taken_scopes = Vec::new();
     let mut reclaimed = 0;
     let mut cleared: Vec<Vec<usize>> = vec![Vec::new(); g.regs.len()];
-    for (hold, _) in g.holds.iter().zip(&live).filter(|(_, l)| !**l) {
+    for (i, (hold, _)) in g
+        .holds
+        .iter()
+        .zip(&live)
+        .enumerate()
+        .filter(|(_, (_, l))| !**l)
+    {
         match hold {
             Hold::Module(m) => {
                 if let Ok(mut globals) = m.globals.try_lock() {
@@ -340,7 +371,7 @@ pub fn collect_unreachable_modules() -> usize {
                     taken_scopes.push(std::mem::take(&mut *scope));
                 }
             }
-            Hold::Entry(r, id) => cleared[*r].push(*id),
+            Hold::Entry(r, id) if pins_module[i] => cleared[*r].push(*id),
             _ => {}
         }
     }
@@ -527,5 +558,31 @@ mod tests {
         collect_unreachable_modules();
         assert!(MOCK.0.lock().unwrap()[id].is_none());
         assert!(weak_m.upgrade().is_none());
+    }
+
+    #[test]
+    fn pure_data_entry_of_an_unreachable_module_is_left_alone() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        register_host_registry(&MOCK);
+        let id = {
+            let mut reg = MOCK.0.lock().unwrap();
+            reg.push(Some(Value::Int(7.into())));
+            reg.len() - 1
+        };
+        let mut ctx = EvalContext::default();
+        ctx.eval_str(SRC).unwrap();
+        ctx.globals.insert(
+            "handle".into(),
+            Value::Host("gc-test-mock".into(), id.to_string()),
+        );
+        ctx.eval_str("synced = 1").unwrap();
+        let weak = Arc::downgrade(&ctx.module_env);
+        drop(ctx);
+        collect_unreachable_modules();
+        assert!(weak.upgrade().is_none(), "the module itself is reclaimed");
+        assert!(
+            MOCK.0.lock().unwrap()[id].is_some(),
+            "an entry that holds no module pins nothing and may be referenced from outside"
+        );
     }
 }
