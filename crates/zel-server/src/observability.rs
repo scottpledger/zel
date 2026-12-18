@@ -1004,7 +1004,11 @@ impl BuildObserver {
                     .then(crate::network_metrics::NetworkUsage::start)
                     .flatten(),
             ),
-            worker_counters_at_start: zel_sandbox::worker::worker_pool_counters(),
+            worker_counters_at_start: {
+                // A snapshot left by an earlier command that built no metrics is stale.
+                let _ = crate::exec_phase::take_worker_snapshot(&output_base);
+                zel_sandbox::worker::worker_pool_counters()
+            },
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
@@ -2502,12 +2506,19 @@ impl BuildObserver {
             let (rows, all_counters) = match snapshot {
                 Some(s) => (s.rows, s.counters),
                 None => (
-                    crate::exec_phase::live_worker_rows(&self.output_base),
+                    crate::exec_phase::live_worker_rows(&self.output_base)
+                        .into_iter()
+                        .map(|r| {
+                            let kb = crate::sys::process_resident_bytes(r.pid)
+                                .map(|b| (b / 1024) as i64);
+                            (r, kb)
+                        })
+                        .collect(),
                     zel_sandbox::worker::worker_pool_counters(),
                 ),
             };
             let now_ms = zel_events::now_millis();
-            for r in &rows {
+            for (r, memory_kb) in &rows {
                 let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
                 wm.set_uint("worker_ids", r.worker_id);
                 wm.set_uint("process_id", r.pid as u64);
@@ -2520,8 +2531,8 @@ impl BuildObserver {
                 wm.set_int("actions_executed", r.actions_executed as i64);
                 let mut ws = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics.WorkerStats");
                 ws.set_int("collect_time_in_ms", now_ms);
-                if let Some(bytes) = crate::sys::process_resident_bytes(r.pid) {
-                    ws.set_int("worker_memory_in_kb", (bytes / 1024) as i64);
+                if let Some(kb) = memory_kb {
+                    ws.set_int("worker_memory_in_kb", *kb);
                 }
                 wm.set_msg("worker_stats", ws);
                 m.set_msg("worker_metrics", wm);
@@ -2535,7 +2546,7 @@ impl BuildObserver {
                 let destroyed = now
                     .destroyed
                     .saturating_sub(before.map_or(0, |b| b.destroyed));
-                let alive = rows.iter().filter(|r| r.key_hash == hash).count() as i64;
+                let alive = rows.iter().filter(|(r, _)| r.key_hash == hash).count() as i64;
                 if created == 0 && destroyed == 0 && alive == 0 {
                     continue;
                 }

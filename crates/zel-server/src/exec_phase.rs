@@ -554,7 +554,8 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
 /// Worker state captured right before end-of-build cleanup, so `--worker_quit_after_build` does
 /// not hide the workers the build used from the metrics.
 pub(crate) struct WorkerSnapshot {
-    pub rows: Vec<zel_sandbox::worker::WorkerMetricsRow>,
+    /// Each live worker with its resident memory (in KiB) read before it was stopped.
+    pub rows: Vec<(zel_sandbox::worker::WorkerMetricsRow, Option<i64>)>,
     pub counters: HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
 }
 
@@ -562,14 +563,29 @@ static WORKER_SNAPSHOTS: std::sync::LazyLock<Mutex<HashMap<String, WorkerSnapsho
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn snapshot_workers(output_base: &str) {
+    let rows = live_worker_rows(output_base)
+        .into_iter()
+        .map(|r| {
+            let kb = crate::sys::process_resident_bytes(r.pid).map(|b| (b / 1024) as i64);
+            (r, kb)
+        })
+        .collect();
     let snap = WorkerSnapshot {
-        rows: live_worker_rows(output_base),
+        rows,
         counters: zel_sandbox::worker::worker_pool_counters(),
     };
     WORKER_SNAPSHOTS
         .lock()
         .unwrap()
         .insert(output_base.to_string(), snap);
+}
+
+/// Refreshes the pool counters once the workers are stopped, so their destruction counts for
+/// this command.
+fn refresh_snapshot_counters(output_base: &str) {
+    if let Some(s) = WORKER_SNAPSHOTS.lock().unwrap().get_mut(output_base) {
+        s.counters = zel_sandbox::worker::worker_pool_counters();
+    }
 }
 
 /// Takes the snapshot of the command that just finished, if cleanup ran.
@@ -1490,6 +1506,7 @@ pub(crate) fn finish_execution(
                 .and_then(|p| p.parent())
             {
                 shutdown_worker_pools(&ob.to_string_lossy());
+                refresh_snapshot_counters(&ob.to_string_lossy());
             }
         }
     }
