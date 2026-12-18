@@ -45,6 +45,9 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
 
+      - name: Check parity docs
+        run: ./scripts/check_parity_docs.sh
+
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
 
@@ -53,6 +56,31 @@ jobs:
 
       - name: Check Cargo compilation & Clippy (linux-arm64)
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
+
+  parity:
+    name: Upstream parity harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: parity-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build zel
+        run: cargo build --locked --bin zel
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+
+      - name: Run parity harness
+        run: ./parity/run.sh --zel="$PWD/target/debug/zel"
 
   # Which OSes run, and on which runner. macOS only runs on pushes, manual runs, non-draft
   # PRs, and PRs labeled `macos-compat`. Every OS runs the same independent phases in
@@ -472,12 +500,15 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      PLAN_RESULT: ${{ needs.plan.result }}
       OS: ubuntu-latest
       EXPECTED: 'true'
       EXPECTED_JOBS: 4
     steps:
       - name: Require every ubuntu-latest job to pass
         run: |
+          # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
+          if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
@@ -500,12 +531,15 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      PLAN_RESULT: ${{ needs.plan.result }}
       OS: windows-latest
       EXPECTED: 'true'
       EXPECTED_JOBS: 3
     steps:
       - name: Require every windows-latest job to pass
         run: |
+          # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
+          if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
@@ -528,12 +562,15 @@ jobs:
       actions: read
     env:
       GH_TOKEN: ${{ github.token }}
+      PLAN_RESULT: ${{ needs.plan.result }}
       OS: macos-latest
       EXPECTED: ${{ needs.plan.outputs.macos }}
       EXPECTED_JOBS: 4
     steps:
       - name: Require every macos-latest job to pass
         run: |
+          # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
+          if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
           jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
