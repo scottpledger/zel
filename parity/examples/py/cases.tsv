@@ -1,0 +1,5 @@
+# expect<TAB>command<TAB>target<TAB>stdout-substring (optional)
+pass	run	//examples/py:bin	Fib(5)=8
+pass	run	//examples/py_native:bin	The number is 42
+pass	test	//examples/py_native:test
+fail	test	//examples/py_native:fail	FAILED in
