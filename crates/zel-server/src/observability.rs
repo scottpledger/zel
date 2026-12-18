@@ -1044,6 +1044,8 @@ impl BuildObserver {
     }
 
     pub(crate) fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        // Each command reports only its own evaluation counts.
+        executor.evaluator.reset_run_stats();
         if self.profile_path.is_some() {
             executor.set_profiler(Some(self.profiler.clone()));
             if let Some(sampler) = &self.sampler {
@@ -2978,7 +2980,10 @@ impl BuildObserver {
                 let gs = executor.evaluator.graph_stats();
                 bgm.set_int("post_invocation_skyframe_node_count", gs.node_count as i64);
                 for (field, map) in [
+                    ("dirtied_values", &gs.dirtied),
                     ("changed_values", &gs.changed),
+                    ("built_values", &gs.built),
+                    ("cleaned_values", &gs.cleaned),
                     ("evaluated_values", &gs.evaluated),
                 ] {
                     for (name, count) in map {
