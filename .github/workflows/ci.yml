@@ -50,13 +50,15 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
 
   test:
+    # Windows only: Ubuntu is split into parallel jobs further below (ubuntu-*), with a
+    # `Test & Self-Host (ubuntu-latest)` gate job that keeps the original check name.
     name: Test & Self-Host (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: ${{ matrix.os != 'ubuntu-latest' && 90 || 45 }}
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [windows-latest]
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -64,56 +66,17 @@ jobs:
       - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
 
-      - name: Reduce Ubuntu Cargo artifact size
-        if: runner.os == 'Linux'
-        shell: bash
-        run: |
-          echo 'CARGO_PROFILE_DEV_DEBUG=0' >> "$GITHUB_ENV"
-          echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
-          echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
-          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: ${{ matrix.os == 'ubuntu-latest' && 'ubuntu-debug0-v1' || '' }}
           # Only main writes the cache; PRs restore it. Avoids per-PR cache
           # churn (many open PRs x 3 OSes) evicting the useful main cache.
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
-        if: runner.os != 'Windows'
-        run: ./scripts/zel_compat_test.sh
-
-      - name: Report Ubuntu disk usage after packaging
-        if: always() && runner.os == 'Linux'
-        shell: bash
-        run: |
-          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-          if [ -d target ]; then du -sh target; fi
-
-      - name: Verify self-hosted build of //crates:zel (Unix)
-        if: runner.os != 'Windows'
-        run: |
-          # Unique per job so concurrent runners on one machine never share an output base.
-          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
-          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
-          ./target/debug/zel --output_base="$OB" build //crates:zel
-          ./target/debug/zel --output_base="$OB" build //crates:zel
-          ./target/debug/zel --output_base="$OB" shutdown || true
-
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
 
-      - name: Report Ubuntu disk usage after tests
-        if: always() && runner.os == 'Linux'
-        shell: bash
-        run: |
-          df -h "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
-          if [ -d target ]; then du -sh target; fi
-
       - name: Verify daemon and Bazelisk self-hosting (Windows)
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -213,6 +176,133 @@ jobs:
             Remove-Item Env:USE_BAZEL_VERSION -ErrorAction SilentlyContinue
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
+
+  # ---- Ubuntu: three independent phases run in parallel (they share nothing but the
+  # checkout), and cargo tests run under nextest so test binaries and tests execute
+  # concurrently instead of one binary after another. `Test & Self-Host (ubuntu-latest)`
+  # below is the gate that keeps the original required-check name.
+  ubuntu-compat:
+    name: Ubuntu packaging & Bazelisk compat
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-debug0-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run packaging, wrapper & Bazelisk compatibility tests (Unix)
+        run: ./scripts/zel_compat_test.sh
+
+  ubuntu-selfhost:
+    name: Ubuntu self-host build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-debug0-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The cold self-host build compiles the whole rules_rust crate graph (~10 min), so
+      # persist Bazel's repository and disk caches like the rules_rs job does.
+      - name: Cache self-host Bazel disk & repository cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/zel-selfhost-repo
+            ~/.cache/zel-selfhost-disk
+          key: zel-selfhost-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
+          restore-keys: |
+            zel-selfhost-${{ runner.os }}-
+
+      - name: Build zel with Cargo
+        run: cargo build --locked --bin zel
+
+      - name: Verify self-hosted build of //crates:zel (Unix)
+        run: |
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          CACHE_FLAGS="--repository_cache=$HOME/.cache/zel-selfhost-repo --disk_cache=$HOME/.cache/zel-selfhost-disk"
+          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
+          ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
+
+  ubuntu-tests:
+    name: Ubuntu cargo tests (${{ matrix.shard }}/2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.100
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ubuntu-debug0-v1-tests
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # Hash partitioning spreads the tests of the slow e2e binaries evenly across shards.
+      - name: Run Cargo workspace unit & integration tests (nextest)
+        run: cargo nextest run --workspace --locked --no-fail-fast --partition hash:${{ matrix.shard }}/2
+
+      # nextest does not run doctests.
+      - name: Run Cargo doctests
+        if: matrix.shard == 1
+        run: cargo test --workspace --locked --doc
+
+  ubuntu-gate:
+    name: Test & Self-Host (ubuntu-latest)
+    if: always()
+    needs: [ubuntu-compat, ubuntu-selfhost, ubuntu-tests]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every Ubuntu job to pass
+        run: |
+          echo "compat=${{ needs.ubuntu-compat.result }} selfhost=${{ needs.ubuntu-selfhost.result }} tests=${{ needs.ubuntu-tests.result }}"
+          [ "${{ needs.ubuntu-compat.result }}" = success ] &&
+          [ "${{ needs.ubuntu-selfhost.result }}" = success ] &&
+          [ "${{ needs.ubuntu-tests.result }}" = success ]
 
   # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
   # because GitHub-hosted macOS capacity is scarce. The job only runs on pushes,
