@@ -1,51 +1,26 @@
 name: Set up CI dependencies
 description: >-
-  Installs the JDK, Python, Go and a pinned Bazelisk explicitly so no job relies on
-  what a runner image (hosted, self-hosted Studio, or a fresh Tart VM) happens to ship.
-  Rust is installed separately by each job; C/C++ toolchains are tracked separately.
+  Installs the JDK, Python, Go and a pinned Bazelisk explicitly with mise (versions
+  pinned in /mise.toml) so no job relies on what a runner image (hosted, self-hosted
+  Studio, or a fresh Tart VM) happens to ship. Rust is installed separately by each
+  job; C/C++ toolchains are intentionally left to the host / Bazel.
 runs:
   using: composite
   steps:
-    - uses: actions/setup-java@v4
+    - uses: jdx/mise-action@v2
       with:
-        distribution: temurin
-        java-version: "17"
+        install: true
+        cache: true
 
-    # actions/setup-python cannot run on self-hosted macOS: its installer hard-codes
-    # AGENT_TOOLSDIRECTORY=/Users/runner/hostedtoolcache, which doesn't exist or isn't
-    # writable there. Use uv to install the same Python version on macOS instead.
-    - uses: actions/setup-python@v5
-      if: runner.os != 'macOS'
-      with:
-        python-version: "3.13"
-
-    - uses: astral-sh/setup-uv@v5
-      if: runner.os == 'macOS'
-
-    - name: Install Python 3.13 with uv (macOS)
-      if: runner.os == 'macOS'
-      shell: bash
-      run: |
-        set -euo pipefail
-        uv python install 3.13
-        PY="$(uv python find 3.13)"
-        echo "$(dirname "$PY")" >> "$GITHUB_PATH"
-
-    - uses: actions/setup-go@v5
-      with:
-        go-version: "1.23"
-        cache: false
-
-    - name: Install pinned Bazelisk (as bazelisk and bazel)
+    - name: Expose Bazelisk as `bazel` too
       shell: bash
       run: |
         set -euo pipefail
         BIN="${RUNNER_TEMP}/ci-bin"
         mkdir -p "$BIN"
-        GOBIN="$BIN" go install github.com/bazelbuild/bazelisk@v1.27.0
-        if [ -f "$BIN/bazelisk.exe" ]; then
-          cp "$BIN/bazelisk.exe" "$BIN/bazel.exe"
-        else
-          ln -sf "$BIN/bazelisk" "$BIN/bazel"
-        fi
+        SRC="$(command -v bazelisk || command -v bazelisk.exe)"
+        case "$SRC" in
+          *.exe) cp "$SRC" "$BIN/bazel.exe" ;;
+          *) ln -sf "$SRC" "$BIN/bazel" ;;
+        esac
         echo "$BIN" >> "$GITHUB_PATH"

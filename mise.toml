@@ -1,0 +1,9 @@
+# Pinned CI/dev toolchain versions. Used by CI via jdx/mise-action (see
+# .github/actions/setup-deps) and intended to be reused for self-hosted runner images
+# (e.g. Tart VMs). Rust is installed per job via rustup/dtolnay (jobs pin different
+# toolchains); C/C++ toolchains intentionally stay on the host/Bazel's own detection.
+[tools]
+java = "temurin-17"
+python = "3.13"
+go = "1.23"
+bazelisk = "1.27.0"
