@@ -180,6 +180,21 @@ fn field_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// Values equal to the attribute type's default are not serialized (`AttributeFormatter`).
+fn is_type_default(v: &zel_packages::attr::AttrValue) -> bool {
+    use zel_packages::attr::AttrValue as V;
+    match v {
+        V::Int(0) | V::Tristate(-1) | V::Bool(false) => true,
+        V::Str(s) => s.is_empty(),
+        V::Label(None) | V::Output(None) => true,
+        V::StrList(l) => l.is_empty(),
+        V::IntList(l) => l.is_empty(),
+        V::LabelList(l) | V::OutputList(l) => l.is_empty(),
+        V::StrDict(d) => d.is_empty(),
+        _ => false,
+    }
+}
+
 /// `AttributeValue` (`build.proto`) for a simple (not computed / late-bound) default; `None` when
 /// the default is absent or not representable (`AttributeFormatter.getAttributeValue`).
 fn attribute_value_bytes(v: &zel_packages::attr::AttrValue) -> Option<Vec<u8>> {
@@ -275,45 +290,33 @@ fn build_language_proto() -> Vec<u8> {
             varint(&mut a, disc);
             varint(&mut a, 3 << 3);
             varint(&mut a, attr.mandatory as u64);
-            if matches!(attr.ty, AttrType::Label | AttrType::LabelList) {
-                // `AllowedRuleClassInfo`: ANY (1) or SPECIFIED (2) with the class names.
-                let mut info = Vec::new();
-                match &attr.allowed_rule_classes {
-                    Some(classes) => {
-                        varint(&mut info, 1 << 3);
-                        varint(&mut info, 2);
-                        for c in classes {
-                            field_bytes(&mut info, 2, c.as_bytes());
-                        }
-                    }
-                    None => {
-                        varint(&mut info, 1 << 3);
-                        varint(&mut info, 1);
-                    }
-                }
-                field_bytes(&mut a, 4, &info);
-            }
+            // `AllowedRuleClassInfo`: only emitted when the predicate is known (SPECIFIED, 2);
+            // Zel's native schemas do not record "any rule" vs. an unmodeled restriction.
             if matches!(
                 attr.ty,
-                AttrType::StringList
+                AttrType::Label
                     | AttrType::LabelList
-                    | AttrType::OutputList
-                    | AttrType::IntList
-                    | AttrType::StringDict
-                    | AttrType::StringListDict
                     | AttrType::LabelKeyedStringDict
                     | AttrType::StringKeyedLabelDict
                     | AttrType::LabelListDict
             ) {
-                varint(&mut a, 6 << 3);
-                varint(&mut a, (!attr.non_empty) as u64);
-            }
-            if attr.ty == AttrType::Label {
-                varint(&mut a, 7 << 3);
-                varint(&mut a, attr.allow_single_file as u64);
+                if let Some(classes) = &attr.allowed_rule_classes {
+                    let mut info = Vec::new();
+                    varint(&mut info, 1 << 3);
+                    varint(&mut info, 2);
+                    for c in classes {
+                        field_bytes(&mut info, 2, c.as_bytes());
+                    }
+                    field_bytes(&mut a, 4, &info);
+                }
             }
             if attr.computed_default.is_none() && attr.late_bound.is_none() {
-                if let Some(bytes) = attr.default.as_ref().and_then(attribute_value_bytes) {
+                if let Some(bytes) = attr
+                    .default
+                    .as_ref()
+                    .filter(|d| !is_type_default(d))
+                    .and_then(attribute_value_bytes)
+                {
                     field_bytes(&mut a, 9, &bytes);
                 }
             }
