@@ -269,7 +269,8 @@ fn agrees_with_protoc_for_binary_and_text() {
             let Some(text) = protoc(&args, &bytes) else {
                 return;
             };
-            let text = String::from_utf8(text).unwrap();
+            // protoc writes text to stdout in text mode, so Windows output has CRLF.
+            let text = String::from_utf8(text).unwrap().replace("\r\n", "\n");
             // Our text format equals protoc's debug text (octal escapes included).
             assert_eq!(m.to_text(), text, "{full}: text differs from protoc");
             // protoc can re-encode our text to the same bytes.
