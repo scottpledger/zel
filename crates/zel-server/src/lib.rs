@@ -1737,11 +1737,13 @@ impl BlazeRuntime {
         .ok()?;
         let session = skymeld::StreamingSession::new(
             executor,
+            reporter.clone(),
             parsed,
             prep.opts.clone(),
             self.fs.as_ref(),
             self.dirs.workspace_dir.clone(),
             execroot,
+            self.dirs.output_base.clone(),
             package_roots.to_vec(),
         );
         Some((prep, prep_stderr, session))
@@ -2576,7 +2578,17 @@ impl BlazeRuntime {
         let stream_execroot = self.dirs.execroot();
         let mut stream_prep: Option<(exec_phase::PreparedExecution, Vec<u8>)> = None;
         let mut stream_session: Option<skymeld::StreamingSession<'_>> = None;
-        if skymeld::can_overlap(&parsed, command, skymeld.enabled, package_roots.len()) {
+        let workspace_is_only_root = package_roots.len() <= 1
+            && package_roots
+                .first()
+                .is_none_or(|r| r == &self.dirs.workspace_dir);
+        if skymeld::can_overlap(
+            &parsed,
+            command,
+            skymeld.enabled,
+            workspace_is_only_root,
+            resolved_targets.len(),
+        ) {
             if let Some((prep, prep_stderr, session)) = self.start_streaming_execution(
                 &stream_execroot,
                 &parsed,
@@ -3037,7 +3049,12 @@ impl BlazeRuntime {
             }
         }
 
-        if let Err(e) = self.write_workspace_status_files(&parsed, &self.dirs.output_path()) {
+        // An overlapped build wrote the status files up front; stamp actions may be reading them.
+        if let Err(e) = if stream_session.is_some() {
+            Ok(())
+        } else {
+            self.write_workspace_status_files(&parsed, &self.dirs.output_path())
+        } {
             // Remove the `INFO: Analyzed target ...` line when workspace status command fails before execution completes.
             if let Some(pos) = String::from_utf8_lossy(stderr).rfind("INFO: Analyzed ") {
                 stderr.truncate(pos);
@@ -3106,17 +3123,13 @@ impl BlazeRuntime {
         if !bt_dir.join("tools/genrule/genrule-setup.sh").exists() {
             let _ = zel_bazel_tools::materialize(&bt_dir);
         }
-        if let Err(e) = if stream_session.is_some() {
-            Ok(Vec::new())
-        } else {
-            zel_exec::layout::plant_external_repo_links_with_layout(
-                &std::path::PathBuf::from(execroot.path_string()),
-                &std::path::PathBuf::from(self.dirs.output_base.path_string()),
-                parsed
-                    .get_bool("experimental_sibling_repository_layout")
-                    .unwrap_or(false),
-            )
-        } {
+        if let Err(e) = zel_exec::layout::plant_external_repo_links_with_layout(
+            &std::path::PathBuf::from(execroot.path_string()),
+            &std::path::PathBuf::from(self.dirs.output_base.path_string()),
+            parsed
+                .get_bool("experimental_sibling_repository_layout")
+                .unwrap_or(false),
+        ) {
             writeln_bytes(
                 stderr,
                 &format!("ERROR: Source forest creation failed: {e}"),
@@ -3164,37 +3177,13 @@ impl BlazeRuntime {
                 .collect();
             let streamed = match (stream_session.as_mut(), stream_prep.take()) {
                 (Some(session), Some((prep, prep_stderr))) => {
-                    let tainted = session.tainted;
-                    session
-                        .finish()
-                        .map(|sched| (prep, prep_stderr, sched, tainted))
+                    session.finish().map(|sched| (prep, prep_stderr, sched))
                 }
                 _ => None,
             };
             let out = match streamed {
-                Some((prep, prep_stderr, sched, tainted)) => {
+                Some((prep, prep_stderr, sched)) => {
                     stderr.extend_from_slice(&prep_stderr);
-                    // Lost inputs need the rewinding batch scheduler, and a conflicting target
-                    // stopped the submissions: run the full action list (the action cache turns
-                    // what already ran into hits).
-                    let lost_inputs = sched.actions.iter().any(|a| {
-                        a.outcome
-                            .as_ref()
-                            .and_then(|o| o.failure.as_ref())
-                            .is_some_and(|f| !f.lost_inputs.is_empty())
-                    });
-                    let sched = if tainted || lost_inputs {
-                        exec_phase::execute_prepared(
-                            &prep,
-                            &configured_targets,
-                            &parsed,
-                            &execroot,
-                            action_cache,
-                            reporter,
-                        )
-                    } else {
-                        sched
-                    };
                     exec_phase::finish_execution(
                         prep,
                         sched,

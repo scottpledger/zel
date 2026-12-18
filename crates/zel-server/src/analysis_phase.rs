@@ -1583,7 +1583,7 @@ impl BlazeRuntime {
                     }
                     let root_ct = Arc::new(ct_owned);
                     if let Some(h) = hook.as_deref_mut() {
-                        h.root_analyzed(&resolver, &root_ct);
+                        h.root_analyzed(&resolver, loader, &root_ct);
                     }
                     out_roots.push(Some(root_ct));
                 }
@@ -1619,6 +1619,11 @@ impl BlazeRuntime {
                         failed.push(l);
                         out_roots.push(None);
                     } else {
+                        // The build stops here; what was streamed so far is redone (or reported)
+                        // by the sequential flow.
+                        if let Some(h) = hook.as_deref_mut() {
+                            h.analysis_aborted();
+                        }
                         let timing_only = !crate::exec_phase::opt_bool(parsed, "build", true)
                             || crate::exec_phase::opt_last(parsed, "explain").is_some();
                         if !parsed.keep_going

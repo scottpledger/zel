@@ -205,14 +205,27 @@ pub(crate) const MAX_OVERLAPPED_ROOTS: usize = 256;
 /// the build must not use a feature that needs the whole analysis result before any action runs:
 /// top-level aspects, extra actions, remote execution or caching, workspace status commands,
 /// `--check_up_to_date`, `--subcommands`, per-test/coverage post-processing, or several package
-/// roots. Everything else keeps the sequential path.
+/// roots, or more than [`MAX_OVERLAPPED_ROOTS`] top-level targets. Everything else keeps the
+/// sequential path.
 pub(crate) fn can_overlap(
     parsed: &ParsedCommandOptions,
     command: &str,
     skymeld_effective: bool,
-    package_roots: usize,
+    workspace_is_only_package_root: bool,
+    root_count: usize,
 ) -> bool {
-    if !skymeld_effective || command != "build" || package_roots > 1 {
+    if !skymeld_effective
+        || command != "build"
+        || !workspace_is_only_package_root
+        || root_count > MAX_OVERLAPPED_ROOTS
+    {
+        return false;
+    }
+    // The derived output filter needs the requested labels; sibling layouts re-link on every run.
+    let derived_filter = opt_last(parsed, "output_filter").is_none()
+        && opt_last(parsed, "auto_output_filter")
+            .is_some_and(|v| matches!(v.to_ascii_lowercase().as_str(), "packages" | "subpackages"));
+    if derived_filter || opt_bool(parsed, "experimental_sibling_repository_layout", false) {
         return false;
     }
     if !opt_bool(parsed, "build", true) || !opt_bool(parsed, "analyze", true) {
@@ -249,7 +262,14 @@ pub(crate) trait RootAnalysisHook {
     /// The top-level labels about to be analyzed.
     fn begin(&mut self, root_labels: &[String]);
     /// `root` was analyzed successfully (`TopLevelEntityAnalysisConcludedEvent`).
-    fn root_analyzed(&mut self, resolver: &TargetResolver, root: &Arc<ConfiguredTarget>);
+    fn root_analyzed(
+        &mut self,
+        resolver: &TargetResolver,
+        loader: &Arc<zel_packages::PackageLoader>,
+        root: &Arc<ConfiguredTarget>,
+    );
+    /// Analysis failed without `--keep_going`: the build stops and nothing else is submitted.
+    fn analysis_aborted(&mut self);
 }
 
 enum ExecutorMsg {
@@ -373,20 +393,23 @@ pub(crate) fn collect_source_artifacts(targets: &[ConfiguredTarget]) -> Vec<Arti
 /// submitted so far, and the overlap threshold.
 pub(crate) struct StreamingSession<'a> {
     executor: Option<StreamingExecutor>,
+    reporter: Arc<Reporter>,
     parsed: &'a ParsedCommandOptions,
     opts: ExecOptions,
     fs: &'a dyn FileSystem,
     workspace_dir: PathFragment,
     execroot: PathFragment,
+    output_base: PathFragment,
     package_roots: Vec<PathFragment>,
     conflicts: zel_analysis::conflict_index::ConflictIndex,
     indexed: HashSet<usize>,
     submitted: HashSet<String>,
     watcher: Option<AnalysisOperationWatcher>,
     overlap: u32,
-    /// A top-level target conflicted with what was already submitted; nothing more is submitted
-    /// and the regular post-analysis pass reports the conflict.
-    pub(crate) tainted: bool,
+    /// The streamed run was abandoned (a conflict, a target that may be incompatible with the
+    /// platform, or an analysis failure): its results and events were dropped and the regular
+    /// sequential flow builds everything, with the action cache turning what already ran into hits.
+    pub(crate) abandoned: bool,
     pub(crate) roots_submitted: usize,
 }
 
@@ -394,36 +417,68 @@ impl<'a> StreamingSession<'a> {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         executor: StreamingExecutor,
+        reporter: Arc<Reporter>,
         parsed: &'a ParsedCommandOptions,
         opts: ExecOptions,
         fs: &'a dyn FileSystem,
         workspace_dir: PathFragment,
         execroot: PathFragment,
+        output_base: PathFragment,
         package_roots: Vec<PathFragment>,
     ) -> Self {
         Self {
             executor: Some(executor),
+            reporter,
             parsed,
             opts,
             fs,
             workspace_dir,
             execroot,
+            output_base,
             package_roots,
             conflicts: Default::default(),
             indexed: HashSet::new(),
             submitted: HashSet::new(),
             watcher: None,
             overlap: overlap_percentage(parsed),
-            tainted: false,
+            abandoned: false,
             roots_submitted: 0,
         }
     }
 
     /// Releases anything held back for the overlap threshold, waits for the actions and returns
-    /// their schedule.
+    /// their schedule. `None` once the run was abandoned.
     pub(crate) fn finish(&mut self) -> Option<ScheduleResult> {
         self.executor.take().map(StreamingExecutor::finish)
     }
+
+    /// Waits for the running actions, drops their results and events, and leaves the build to the
+    /// sequential flow.
+    pub(crate) fn abandon(&mut self) {
+        if let Some(executor) = self.executor.take() {
+            let _ = executor.finish();
+        }
+        self.reporter.discard_deferred_action_events();
+        self.abandoned = true;
+    }
+}
+
+/// Whether `ct` (or something it needs) declares `target_compatible_with`: the sequential flow
+/// skips incompatible targets after analysis, which streamed actions would not wait for.
+fn may_be_incompatible(loader: &Arc<zel_packages::PackageLoader>, ct: &ConfiguredTarget) -> bool {
+    use zel_packages::attr::AttrValue;
+    loader
+        .load_package(ct.label.package_identifier())
+        .ok()
+        .and_then(|pkg| pkg.targets.get(ct.label.name()).cloned())
+        .and_then(|t| match t {
+            zel_packages::Target::Rule(r) => r.attr_or_default("target_compatible_with"),
+            _ => None,
+        })
+        .is_some_and(|v| {
+            !matches!(v, AttrValue::LabelList(ref l) if l.is_empty())
+                && !matches!(v, AttrValue::StrList(ref l) if l.is_empty())
+        })
 }
 
 impl RootAnalysisHook for StreamingSession<'_> {
@@ -432,68 +487,86 @@ impl RootAnalysisHook for StreamingSession<'_> {
             root_labels.iter().cloned(),
             self.overlap,
         ));
-        if root_labels.len() > MAX_OVERLAPPED_ROOTS {
-            self.tainted = true;
-        }
     }
 
-    fn root_analyzed(&mut self, resolver: &TargetResolver, root: &Arc<ConfiguredTarget>) {
+    fn analysis_aborted(&mut self) {
+        self.abandon();
+    }
+
+    fn root_analyzed(
+        &mut self,
+        resolver: &TargetResolver,
+        loader: &Arc<zel_packages::PackageLoader>,
+        root: &Arc<ConfiguredTarget>,
+    ) {
+        if self.executor.is_none() {
+            return;
+        }
+        let mut reachable = resolver.reachable_targets(std::slice::from_ref(root));
+        if !reachable.iter().any(|c| Arc::ptr_eq(c, root)) {
+            reachable.push(root.clone());
+        }
+        // Repositories fetched while this root was analyzed must be visible to its actions
+        // (additive: existing links stay untouched).
+        let _ = zel_exec::layout::plant_external_repo_links_with_layout(
+            &std::path::PathBuf::from(self.execroot.path_string()),
+            &std::path::PathBuf::from(self.output_base.path_string()),
+            false,
+        );
+        let mut conflicting = false;
+        let mut incompatible = false;
+        for ct in &reachable {
+            if self.indexed.insert(Arc::as_ptr(ct) as usize) {
+                if !self.conflicts.add_target(ct.clone()).is_empty() {
+                    conflicting = true;
+                }
+                if may_be_incompatible(loader, ct) {
+                    incompatible = true;
+                }
+            }
+        }
+        if conflicting || incompatible {
+            self.abandon();
+            return;
+        }
+        let selected = crate::analysis_phase::select_actions(
+            resolver,
+            &reachable,
+            &[Some(root.clone())],
+            self.parsed,
+            &HashSet::new(),
+            &[],
+        );
+        crate::exec_phase::register_execution_targets(&self.opts, self.parsed, &selected);
+        let sources = collect_source_artifacts(&selected);
+        // Staging problems resurface when the sequential flow runs the action.
+        let _ = zel_exec::stage_source_artifacts(
+            self.fs,
+            &self.workspace_dir,
+            &self.execroot,
+            &sources,
+            &self.package_roots,
+        );
+        let mut fresh = Vec::new();
+        for ct in &selected {
+            for action in &ct.actions {
+                let key = action
+                    .outputs()
+                    .first()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .unwrap_or_else(|| action.action_key());
+                if self.submitted.insert(key) {
+                    fresh.push(Arc::new(action.clone()));
+                }
+            }
+        }
         let Some(executor) = &self.executor else {
             return;
         };
-        if !self.tainted {
-            let mut reachable = resolver.reachable_targets(std::slice::from_ref(root));
-            if !reachable.iter().any(|c| Arc::ptr_eq(c, root)) {
-                reachable.push(root.clone());
-            }
-            let mut conflicting = false;
-            for ct in &reachable {
-                if self.indexed.insert(Arc::as_ptr(ct) as usize)
-                    && !self.conflicts.add_target(ct.clone()).is_empty()
-                {
-                    conflicting = true;
-                }
-            }
-            if conflicting {
-                self.tainted = true;
-            } else {
-                let selected = crate::analysis_phase::select_actions(
-                    resolver,
-                    &reachable,
-                    &[Some(root.clone())],
-                    self.parsed,
-                    &HashSet::new(),
-                    &[],
-                );
-                crate::exec_phase::register_execution_targets(&self.opts, self.parsed, &selected);
-                let sources = collect_source_artifacts(&selected);
-                // Staging problems resurface in the regular forest pass after analysis.
-                let _ = zel_exec::stage_source_artifacts(
-                    self.fs,
-                    &self.workspace_dir,
-                    &self.execroot,
-                    &sources,
-                    &self.package_roots,
-                );
-                let mut fresh = Vec::new();
-                for ct in &selected {
-                    for action in &ct.actions {
-                        let key = action
-                            .outputs()
-                            .first()
-                            .map(|o| o.exec_path.path_string().to_string())
-                            .unwrap_or_else(|| action.action_key());
-                        if self.submitted.insert(key) {
-                            fresh.push(Arc::new(action.clone()));
-                        }
-                    }
-                }
-                if !fresh.is_empty() {
-                    executor.submit(fresh);
-                }
-                self.roots_submitted += 1;
-            }
+        if !fresh.is_empty() {
+            executor.submit(fresh);
         }
+        self.roots_submitted += 1;
         if let Some(w) = &mut self.watcher {
             if w.concluded(&root.label.canonical_form()).go_ahead {
                 executor.release();
@@ -506,31 +579,62 @@ impl RootAnalysisHook for StreamingSession<'_> {
 mod tests {
     use super::*;
 
-    fn overlap(command: &str, args: &[&str], roots: usize) -> bool {
+    fn overlap(command: &str, args: &[&str], workspace_root: bool) -> bool {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
         let parsed = ParsedCommandOptions::parse_for_command(command, &args).unwrap();
-        can_overlap(&parsed, command, true, roots)
+        can_overlap(&parsed, command, true, workspace_root, 1)
     }
 
     #[test]
     fn an_ineffective_skymeld_never_overlaps() {
         let parsed = ParsedCommandOptions::parse_for_command("build", &["//a:b".into()]).unwrap();
-        assert!(!can_overlap(&parsed, "build", false, 1));
+        assert!(!can_overlap(&parsed, "build", false, true, 1));
     }
 
     #[test]
     fn plain_builds_overlap() {
-        assert!(overlap("build", &["//a:b"], 1));
+        assert!(overlap("build", &["//a:b"], true));
     }
 
     #[test]
     fn features_needing_the_whole_analysis_do_not_overlap() {
-        assert!(!overlap("test", &["//a:b"], 1));
-        assert!(!overlap("build", &["//a:b"], 2));
-        assert!(!overlap("build", &["--nobuild", "//a:b"], 1));
-        assert!(!overlap("build", &["--subcommands", "//a:b"], 1));
-        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], 1));
-        assert!(!overlap("build", &["--remote_cache=grpc://x", "//a:b"], 1));
+        assert!(!overlap("test", &["//a:b"], true));
+        assert!(!overlap("build", &["//a:b"], false));
+        assert!(!overlap("build", &["--nobuild", "//a:b"], true));
+        assert!(!overlap("build", &["--subcommands", "//a:b"], true));
+        assert!(!overlap(
+            "build",
+            &["--auto_output_filter=packages", "//a:b"],
+            true
+        ));
+        assert!(overlap(
+            "build",
+            &["--auto_output_filter=none", "//a:b"],
+            true
+        ));
+        assert!(overlap(
+            "build",
+            &[
+                "--auto_output_filter=packages",
+                "--output_filter=x",
+                "//a:b"
+            ],
+            true
+        ));
+        let parsed = ParsedCommandOptions::parse_for_command("build", &["//a:b".into()]).unwrap();
+        assert!(!can_overlap(
+            &parsed,
+            "build",
+            true,
+            true,
+            MAX_OVERLAPPED_ROOTS + 1
+        ));
+        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], true));
+        assert!(!overlap(
+            "build",
+            &["--remote_cache=grpc://x", "//a:b"],
+            true
+        ));
     }
 
     fn base() -> SkymeldInputs {

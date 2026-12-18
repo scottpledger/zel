@@ -473,6 +473,12 @@ impl Reporter {
         }
     }
 
+    /// Stops deferring and drops the queued action events (the run that produced them is being
+    /// discarded and redone, so reporting them would duplicate its actions).
+    pub fn discard_deferred_action_events(&self) {
+        *self.deferred_action_events.lock().unwrap() = None;
+    }
+
     /// Stops deferring and delivers the queued action events, oldest first. Events that arrive
     /// while the queue is replayed are delivered after it, still in order.
     pub fn flush_deferred_action_events(&self) {
@@ -1028,6 +1034,19 @@ mod tests {
         reporter.flush_deferred_action_events();
         assert_eq!(rec.0.lock().unwrap().last().unwrap(), "started b");
         assert_eq!(rec.0.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn discarded_deferred_action_events_are_never_delivered() {
+        let reporter = Reporter::new();
+        let rec = Arc::new(Recorder::default());
+        reporter.add_action_listener(rec.clone());
+        reporter.defer_action_events();
+        reporter.action_started(&info("a"));
+        reporter.discard_deferred_action_events();
+        reporter.flush_deferred_action_events();
+        reporter.action_started(&info("b"));
+        assert_eq!(*rec.0.lock().unwrap(), ["started b"]);
     }
 
     #[test]
