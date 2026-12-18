@@ -391,7 +391,7 @@ impl PackageLoader {
         }
         // `--incompatible_enable_proto_toolchain_resolution` defaults to true in Bazel 9.
         if name == "proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution" {
-            return Ok(Value::Bool(true));
+            return Ok(Value::Bool(self.cfg.incompatible_enable_proto_toolchain_resolution));
         }
         if name == "proto_common_do_not_use.external_proto_infos" {
             return Ok(Value::Tuple(crate::provider::external_proto_infos()));

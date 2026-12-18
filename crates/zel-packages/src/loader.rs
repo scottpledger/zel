@@ -75,6 +75,9 @@ pub struct LoaderConfig {
     pub sibling_repository_layout: bool,
     /// Whether deprecated Label APIs are available.
     pub incompatible_enable_deprecated_label_apis: bool,
+    /// `--incompatible_enable_proto_toolchain_resolution` (default `true` in Bazel 9), exposed to
+    /// builtins as `proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution()`.
+    pub incompatible_enable_proto_toolchain_resolution: bool,
     /// `--experimental_enable_scl_dialect` (default `true` in Bazel 9).
     pub experimental_enable_scl_dialect: bool,
     /// Value exposed as `native.bazel_version` in `.bzl` files.
@@ -142,6 +145,7 @@ impl LoaderConfig {
             use_prelude: true,
             sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
+            incompatible_enable_proto_toolchain_resolution: true,
             experimental_enable_scl_dialect: true,
             bazel_version: zel_util::default_bazel_version(),
             external_host: None,
@@ -1495,7 +1499,7 @@ impl PackageLoader {
         );
         pcdnu.insert(
             "INCOMPATIBLE_ENABLE_PROTO_TOOLCHAIN_RESOLUTION".to_string(),
-            Value::Bool(true),
+            Value::Bool(self.cfg.incompatible_enable_proto_toolchain_resolution),
         );
         pcdnu.insert(
             "external_proto_infos".to_string(),
