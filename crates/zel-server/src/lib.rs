@@ -1685,6 +1685,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             args,
+            &observability::options_description(&parsed),
         );
         let code = inner(self, stdout, stderr);
         self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
@@ -2102,6 +2103,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             cmdline_args,
+            &observability::options_description(&parsed),
         );
         for e in obs.take_setup_errors() {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
@@ -2635,6 +2637,9 @@ impl BlazeRuntime {
                 reporter,
                 &implicit_labels,
             ) {
+                // Actions start finishing before analysis completes, and their `ActionExecuted`
+                // events resolve the primary output under the execroot.
+                obs.set_execroot(stream_execroot.path_string());
                 stream_prep = Some((prep, prep_stderr));
                 stream_session = Some(session);
             }

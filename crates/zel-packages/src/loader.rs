@@ -75,6 +75,9 @@ pub struct LoaderConfig {
     pub sibling_repository_layout: bool,
     /// Whether deprecated Label APIs are available.
     pub incompatible_enable_deprecated_label_apis: bool,
+    /// `--incompatible_stop_exporting_language_modules`: `android_common` is then only
+    /// available to `.bzl` files in `@rules_android`.
+    pub incompatible_stop_exporting_language_modules: bool,
     /// `--incompatible_enable_proto_toolchain_resolution` (default `true` in Bazel 9), exposed to
     /// builtins as `proto_common_do_not_use.incompatible_enable_proto_toolchain_resolution()`.
     pub incompatible_enable_proto_toolchain_resolution: bool,
@@ -145,6 +148,7 @@ impl LoaderConfig {
             use_prelude: true,
             sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
+            incompatible_stop_exporting_language_modules: false,
             incompatible_enable_proto_toolchain_resolution: true,
             experimental_enable_scl_dialect: true,
             bazel_version: zel_util::default_bazel_version(),
@@ -427,6 +431,20 @@ fn fmt_loc(l: &Location) -> String {
     format!("{}:{}:{}", l.file, l.line, l.column)
 }
 
+/// Guard message for `android_common` under `--incompatible_stop_exporting_language_modules`
+/// (`ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`).
+pub const ANDROID_COMMON_GUARD_ERROR: &str = "android_common may only be used from one of the following repositories or prefixes: @@rules_android//. It may be temporarily re-enabled for general use by setting --incompatible_stop_exporting_language_modules=false";
+
+/// `ContextGuardedValue.onlyInAllowedRepos` for the `rules_android` entry: Java
+/// `repo.matches(".*\\brules_android\\b.*")` with an empty package prefix.
+pub fn is_rules_android_repo(repo: &str) -> bool {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    repo.match_indices("rules_android").any(|(i, m)| {
+        !repo[..i].chars().next_back().is_some_and(word)
+            && !repo[i + m.len()..].chars().next().is_some_and(word)
+    })
+}
+
 /// Analysis-time API names that exist as predeclared symbols in `.bzl` files. They are bound to
 /// inert values so that `.bzl` files defining rule implementations resolve; they are not
 /// functional at load time.
@@ -441,6 +459,7 @@ const ANALYSIS_ONLY_GLOBALS: &[&str] = &[
     "analysis_test_transition",
     "cc_common",
     "java_common",
+    "android_common",
     "platform_common",
     "config_common",
     "apple_common",
@@ -2682,6 +2701,16 @@ impl PackageLoader {
                 let m = crate::builtins::builtins_module(&ctx.globals);
                 ctx.globals.insert("_builtins".to_string(), m);
             } else {
+                // `ContextAndFlagGuardedValue.onlyInAllowedReposOrWhenIncompatibleFlagIsFalse`.
+                let repo = label.package_identifier().repository().name().to_string();
+                let in_rules_android = is_rules_android_repo(&repo);
+                if self.cfg.incompatible_stop_exporting_language_modules && !in_rules_android {
+                    ctx.globals.remove("android_common");
+                    ctx.guarded_globals.insert(
+                        "android_common".to_string(),
+                        ANDROID_COMMON_GUARD_ERROR.to_string(),
+                    );
+                }
                 for &(sym, bzl_label) in crate::autoload::REMOVED_BZL_SYMBOLS {
                     ctx.guarded_globals.insert(
                         sym.to_string(),
