@@ -161,6 +161,15 @@ pub struct Event {
     pub message_bytes: Option<Vec<u8>>,
     pub tag: Option<String>,
     pub detailed_exit_code: Option<zel_util::DetailedExitCode>,
+    /// `Event.getProcessOutput()`: the stdout/stderr of the action that produced this event.
+    pub process_output: Option<ProcessOutput>,
+}
+
+/// `ProcessOutput`: captured stdout/stderr attached to an event (empty means none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 impl fmt::Display for Event {
@@ -179,6 +188,7 @@ impl Event {
             message_bytes: None,
             tag: None,
             detailed_exit_code: None,
+            process_output: None,
         }
     }
 
@@ -196,11 +206,25 @@ impl Event {
             message_bytes: Some(raw),
             tag: None,
             detailed_exit_code: None,
+            process_output: None,
         }
     }
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = Some(tag.into());
+        self
+    }
+
+    /// `Event.withProcessOutput`.
+    pub fn with_process_output(
+        mut self,
+        stdout: impl Into<Vec<u8>>,
+        stderr: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.process_output = Some(ProcessOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        });
         self
     }
 
@@ -1041,6 +1065,36 @@ mod tests {
         assert_eq!(out.err_string(), "INFO: first\nERROR: second\n");
         assert_eq!(r.events().len(), 2);
         assert!(r.has_errors());
+    }
+
+    #[test]
+    fn debug_all_events_prints_action_output_and_transport_events() {
+        let out = Arc::new(ui::BufferOutErr::default());
+        let ui = Arc::new(ui::UiEventHandler::new(
+            out.clone(),
+            ui::UiOptions {
+                color: ui::TriState::No,
+                curses: ui::TriState::No,
+                debug_all_events: true,
+                max_stdouterr_bytes: 8,
+                ..Default::default()
+            },
+        ));
+        let r = Reporter::new();
+        r.add_handler(ui.clone());
+        r.handle(Event::error(None, "boom").with_process_output("out", ""));
+        r.handle(Event::error(None, "big").with_process_output("", "0123456789"));
+        ui.bep_transports_announced(vec![(7, "T".into())]);
+        ui.bep_transport_closed(7);
+        let e = out.err_string();
+        assert!(e.contains("ERROR: boom\n... with STDOUT: out\n"), "{e}");
+        assert!(!e.contains("... with STDERR: \n"), "{e}");
+        assert!(
+            e.contains("... with STDERR: stderr (<inline>) 10 exceeds"),
+            "{e}"
+        );
+        assert!(e.contains("INFO: Transports announced: T\n"), "{e}");
+        assert!(e.contains("INFO: Transport T closed\n"), "{e}");
     }
 
     #[test]

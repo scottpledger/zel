@@ -2090,6 +2090,28 @@ impl UiEventHandler {
             let mut t = self.term();
             self.clear_bar(&mut st, &mut t);
             t.raw(&format!("{event}\n"));
+            if let Some(po) = &event.process_output {
+                for (name, label, bytes) in [
+                    ("stdout", "STDOUT", &po.stdout),
+                    ("stderr", "STDERR", &po.stderr),
+                ] {
+                    // `getContentIfSmallEnough`: empty is omitted, oversized is replaced by a note.
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    t.raw(&format!("... with {label}: "));
+                    if bytes.len() <= self.s.opts.max_stdouterr_bytes {
+                        t.raw(&String::from_utf8_lossy(bytes));
+                    } else {
+                        t.raw(&format!(
+                            "{name} (<inline>) {} exceeds maximum size of --experimental_ui_max_stdouterr_bytes={} bytes; skipping\n",
+                            bytes.len(),
+                            self.s.opts.max_stdouterr_bytes
+                        ));
+                    }
+                    t.raw("\n");
+                }
+            }
             self.add_bar(&mut st, &mut t);
             self.s.out.err(&t.buf);
             return;
@@ -2342,10 +2364,33 @@ impl UiEventHandler {
     }
 
     pub fn bep_transports_announced(&self, transports: Vec<(usize, String)>) {
+        if self.s.opts.debug_all_events {
+            let mut m = String::from("Transports announced:");
+            for (_, n) in &transports {
+                m.push(' ');
+                m.push_str(n);
+            }
+            self.handle(&Event::info(m));
+        }
         self.with_state(|st| st.tracker.bep_transports_announced(transports));
     }
 
     pub fn bep_transport_closed(&self, id: usize) {
+        if self.s.opts.debug_all_events {
+            let name = self
+                .s
+                .state
+                .lock()
+                .unwrap()
+                .tracker
+                .bep_transports
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, n)| n.clone());
+            if let Some(name) = name {
+                self.handle(&Event::info(format!("Transport {name} closed")));
+            }
+        }
         self.with_state(|st| st.tracker.bep_transport_closed(id));
     }
 
@@ -2541,6 +2586,7 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
                     message_bytes: None,
                     tag: None,
                     detailed_exit_code: None,
+                    process_output: None,
                 })
             }
             _ => out.push(Event::stderr(line)),
