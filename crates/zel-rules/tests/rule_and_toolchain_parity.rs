@@ -1941,8 +1941,10 @@ def _leaf_impl(ctx):
     f = ctx.actions.declare_file("sym.txt")
     ctx.actions.write(f, "x")
     e = ctx.runfiles(symlinks = {"p/q": f}).symlinks.to_list()[0]
+    e2 = ctx.runfiles(symlinks = {"p/q": f}).symlinks.to_list()[0]
+    hash_ok = type(hash(str(e))) == "int" and {e: 1}[e] == 1
     return [Info(
-        sym = str([type(e), e.path, e.target_file.basename]),
+        sym = str([type(e), e.path, e.target_file.basename, hash_ok, e == e, e == e2]),
         flag_val = ctx.attr._f[BSI].value,
         ff_val = ctx.attr.ff[config_common.FeatureFlagInfo].value,
         ffi = str([
@@ -2042,7 +2044,7 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
     assert_eq!(
         fields["sym"].as_str(),
-        Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\"]")
+        Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\", True, True, False]")
     );
     assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");

@@ -310,7 +310,9 @@ impl Value {
             | Self::RuleCallable { .. } => true,
             Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
             Self::Struct(s) => {
-                s.builtin_type().is_none() && s.fields.values().all(|x| x.is_hashable())
+                // `SymlinkEntry` is immutable in Bazel (`isImmutable() == true`), hence hashable.
+                matches!(s.builtin_type(), None | Some("SymlinkEntry"))
+                    && s.fields.values().all(|x| x.is_hashable())
             }
             Self::ProviderInstance {
                 provider_name,
@@ -984,6 +986,13 @@ impl PartialEq for Value {
             (Self::Range(a), Self::Range(b)) => a == b,
             (Self::Depset(a), Self::Depset(b)) => a.id == b.id,
             (Self::Label(a), Self::Label(b)) => a == b,
+            // Bazel's `SymlinkEntry` deliberately has no `equals()`: entries compare by identity.
+            (Self::Struct(a), Self::Struct(b))
+                if a.builtin_type() == Some("SymlinkEntry")
+                    || b.builtin_type() == Some("SymlinkEntry") =>
+            {
+                Arc::ptr_eq(a, b)
+            }
             (Self::Struct(a), Self::Struct(b)) => a.fields == b.fields,
             (Self::SelectorList(a), Self::SelectorList(b)) => a == b,
             (
