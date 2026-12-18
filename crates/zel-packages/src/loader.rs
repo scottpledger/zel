@@ -324,6 +324,11 @@ pub struct PackageLoader {
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
     /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
     observed_digest_memo: Mutex<HashMap<PathFragment, ObservedDigest>>,
+    /// Current validation epoch and the epoch in which each `bzl_cache` entry was last validated.
+    /// Like Bazel's Skyframe, a loaded module is trusted for the rest of an epoch (one command);
+    /// see [`PackageLoader::begin_validation_epoch`].
+    bzl_epoch: std::sync::atomic::AtomicU64,
+    bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
@@ -681,6 +686,8 @@ impl PackageLoader {
             registry: Mutex::new(Registry::default()),
             bzl_cache: Mutex::new(HashMap::new()),
             observed_digest_memo: Mutex::new(HashMap::new()),
+            bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+            bzl_validated: Mutex::new(HashMap::new()),
         })
     }
 
@@ -726,6 +733,16 @@ impl PackageLoader {
 
     pub fn invalidate_bzl_cache(&self) {
         self.bzl_cache.lock().unwrap().clear();
+        self.bzl_validated.lock().unwrap().clear();
+    }
+
+    /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
+    /// system on their next `load()`. Within an epoch a module is validated at most once
+    /// (Bazel assumes files do not change during a command). Call between commands, or after
+    /// mutating files under a long-lived loader.
+    pub fn begin_validation_epoch(&self) {
+        self.bzl_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Files observed while loading a cached Starlark module and its transitive loads.
@@ -1928,13 +1945,21 @@ impl PackageLoader {
                 observed_files: Vec::new(),
             });
         }
-        if let Some(r) = self.bzl_cache.lock().unwrap().get(&key).cloned() {
-            if self.bzl_entry_fresh(&r) {
+        let epoch = self.bzl_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let cached = self.bzl_cache.lock().unwrap().get(&key).cloned();
+        if let Some(r) = cached {
+            let validated = self.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
+            if validated || self.bzl_entry_fresh(&r) {
+                self.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
         }
         let result = self.load_bzl_uncached(label, chain);
-        self.bzl_cache.lock().unwrap().insert(key, result.clone());
+        self.bzl_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), result.clone());
+        self.bzl_validated.lock().unwrap().insert(key, epoch);
         result
     }
 
@@ -2064,6 +2089,8 @@ impl PackageLoader {
                 registry: Mutex::new(Registry::default()),
                 bzl_cache: Mutex::new(HashMap::new()),
                 observed_digest_memo: Mutex::new(HashMap::new()),
+                bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+                bzl_validated: Mutex::new(HashMap::new()),
             });
             let toplevels = template.eval_builtin_toplevels_uncached()?;
             let reg = template.registry.lock().unwrap();
