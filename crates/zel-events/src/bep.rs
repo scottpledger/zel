@@ -1979,6 +1979,19 @@ impl BepBuilder {
         (ids::named_set(group_key), nodes)
     }
 
+    /// `TargetCompleteEvent` with `--legacy_important_outputs`: adds the legacy
+    /// `important_output` files directly to the `TargetComplete`.
+    pub fn with_important_outputs(mut node: BuildEventNode, files: Vec<Msg>) -> BuildEventNode {
+        if let Some(c) = node.payload.get_msg("completed") {
+            let mut c = c.clone();
+            for f in files {
+                c.set_msg("important_output", f);
+            }
+            node.payload.set_msg("completed", c);
+        }
+        node
+    }
+
     pub fn target_completed(
         label: &str,
         config_id: &str,
@@ -2256,6 +2269,36 @@ impl BepBuilder {
         n
     }
 
+    /// `TargetSummaryEvent.asStreamProto`: posted after the target's `TargetComplete` (and
+    /// `TestSummary` when `expect_test_summary`). The overall test status is only reported when
+    /// the build of the target succeeded.
+    pub fn target_summary(
+        label: &str,
+        config_id: &str,
+        overall_build_success: bool,
+        expect_test_summary: bool,
+        overall_test_status: Option<&str>,
+    ) -> BuildEventNode {
+        let mut s = Msg::new("build_event_stream.TargetSummary");
+        s.set_bool("overall_build_success", overall_build_success);
+        if overall_build_success && expect_test_summary {
+            if let Some(st) = overall_test_status {
+                s.set_enum("overall_test_status", st);
+            }
+        }
+        let mut n = BuildEventNode::new(
+            ids::target_summary(label, config_id),
+            vec![],
+            "target_summary",
+            s,
+        )
+        .after(ids::target_completed(label, config_id));
+        if expect_test_summary {
+            n = n.after(ids::test_summary(label, config_id));
+        }
+        n
+    }
+
     pub fn fetch(url: &str, success: bool) -> BuildEventNode {
         let mut f = Msg::new("build_event_stream.Fetch");
         f.set_bool("success", success);
@@ -2501,6 +2544,10 @@ pub struct BepOptions {
     pub text_upload_mode: BepUploadMode,
     pub output_group_modes: Vec<(String, OutputGroupMode)>,
     pub publish_all_actions: bool,
+    /// `--legacy_important_outputs`: also report the default outputs directly on `TargetComplete`.
+    pub legacy_important_outputs: bool,
+    /// `--experimental_bep_target_summary`: publish `TargetSummary` events.
+    pub publish_target_summary: bool,
     /// `--build_event_max_named_set_of_file_entries`; `None` when negative (unlimited).
     pub max_named_set_entries: Option<usize>,
     pub bes_backend: Option<String>,
@@ -2680,6 +2727,8 @@ impl BepOptions {
             text_upload_mode: upload_mode("build_event_text_file_upload_mode"),
             output_group_modes,
             publish_all_actions: b("build_event_publish_all_actions", false),
+            legacy_important_outputs: b("legacy_important_outputs", false),
+            publish_target_summary: b("experimental_bep_target_summary", false),
             max_named_set_entries: if max < 0 { None } else { Some(max as usize) },
             bes_backend: nonempty(get("bes_backend")),
             bes_proxy: nonempty(get("bes_proxy")),
@@ -2807,6 +2856,33 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_important_outputs_are_added_to_target_complete() {
+        let node = BepBuilder::target_completed("//a:b", "c1", true, &[], &[], None);
+        let f = BepBuilder::file("out.txt", "/x/out.txt", &[], Some(3), None);
+        let node = BepBuilder::with_important_outputs(node, vec![f]);
+        let tc = node.payload.get_msg("completed").unwrap();
+        assert_eq!(tc.get_msgs("important_output").len(), 1);
+        assert!(tc.get_bool("success"));
+    }
+
+    #[test]
+    fn target_summary_posts_after_completion_and_test_summary() {
+        let n = BepBuilder::target_summary("//a:t", "c1", true, true, Some("FAILED"));
+        let body = n.payload.get_msg("target_summary").unwrap();
+        assert!(body.get_bool("overall_build_success"));
+        assert_eq!(body.get_enum_name("overall_test_status"), "FAILED");
+        assert_eq!(n.posted_after.len(), 2);
+        // A failed build never reports a test status.
+        let n = BepBuilder::target_summary("//a:t", "c1", false, true, Some("PASSED"));
+        let body = n.payload.get_msg("target_summary").unwrap();
+        assert!(!body.get_bool("overall_build_success"));
+        assert_eq!(body.get_enum_name("overall_test_status"), "NO_STATUS");
+        // Non-test targets only follow their `TargetComplete`.
+        let n = BepBuilder::target_summary("//a:b", "c1", true, false, None);
+        assert_eq!(n.posted_after.len(), 1);
+    }
 
     #[test]
     fn file_transport_closes_and_preserves_first_error() {

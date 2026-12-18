@@ -374,6 +374,7 @@ struct BepState {
     history: Arc<MemoryTransport>,
     transports: Vec<Arc<dyn BuildEventTransport>>,
     publish_all_actions: bool,
+    publish_target_summary: bool,
     outerr_chunk_size: usize,
     outerr_buffer_size: Option<usize>,
 }
@@ -416,6 +417,7 @@ impl Default for Reporter {
                 history: Arc::new(MemoryTransport::default()),
                 transports: Vec::new(),
                 publish_all_actions: false,
+                publish_target_summary: false,
                 outerr_chunk_size: 0,
                 outerr_buffer_size: None,
             }),
@@ -677,6 +679,11 @@ impl Reporter {
 
     // ------------------------------------------------------------------ BEP
 
+    /// `--experimental_bep_target_summary`.
+    pub fn publish_target_summaries(&self) -> bool {
+        self.bep.lock().unwrap().publish_target_summary
+    }
+
     /// Adds a BEP transport (must be called before the first BEP event).
     pub fn add_bep_transport(&self, t: Arc<dyn BuildEventTransport>) {
         self.bep.lock().unwrap().transports.push(t);
@@ -707,6 +714,7 @@ impl Reporter {
         let mut errors = Vec::new();
         let mut st = self.bep.lock().unwrap();
         st.publish_all_actions = opts.publish_all_actions;
+        st.publish_target_summary = opts.publish_target_summary;
         st.outerr_chunk_size = opts.bes_outerr_chunk_size;
         st.outerr_buffer_size = Some(opts.bes_outerr_buffer_size);
         for r in opts.open_file_transports() {

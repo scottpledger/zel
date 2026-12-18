@@ -1145,6 +1145,11 @@ impl BuildObserver {
         );
     }
 
+    /// Records the execroot before analysis completes (overlapped execution reports actions earlier).
+    pub(crate) fn set_execroot(&self, execroot: &str) {
+        *self.actions.execroot.lock().unwrap() = execroot.to_string();
+    }
+
     /// Posts `BuildStarted` with the standard announced children and the command line events.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_build(
@@ -1489,7 +1494,121 @@ impl BuildObserver {
                 self.perform_build,
             );
             self.reporter.post_bep_node(n);
+            // `AspectConfiguredEvent`: one per top-level aspect applied to the target, announcing
+            // the aspect's own completion event.
+            for aspect in &ct.top_level_aspects {
+                self.reporter.post_bep_node(BepBuilder::aspect_configured(
+                    &l,
+                    &aspect.name,
+                    &cfg_id,
+                    self.perform_build,
+                ));
+            }
         }
+    }
+
+    /// `TargetCompleteEvent.toOutputGroupProtos`: the output groups' files as named file sets
+    /// and/or inline files, depending on `--build_event_publish_all_actions`-style file modes.
+    fn bep_output_groups(
+        &self,
+        all: Vec<(String, Vec<&zel_analysis::Artifact>)>,
+        execroot: &str,
+        max_named_set_entries: Option<usize>,
+        directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
+        seen_dir: &mut HashSet<String>,
+        important: &mut (Vec<zel_proto::dynamic::Msg>, HashSet<String>),
+    ) -> Vec<bep::BepOutputGroup> {
+        let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
+        for (name, files) in all {
+            let mut seen = HashSet::new();
+            let dedup_files: Vec<_> = files
+                .into_iter()
+                .filter(|a| seen.insert(a.exec_path.path_string().to_string()))
+                .collect();
+            if dedup_files.is_empty() {
+                continue;
+            }
+            let msgs: Vec<_> = dedup_files
+                .iter()
+                .map(|a| {
+                    let p = a.exec_path.path_string().to_string();
+                    let (prefix, rest) = if a.is_source {
+                        split_source_exec_path(&p)
+                    } else {
+                        split_exec_path(&p)
+                    };
+                    let mut full_path = format!("{execroot}/{p}");
+                    if a.is_source {
+                        // The URI of a source file is its real location, not the symlink under
+                        // the execroot.
+                        full_path = resolve_execroot_link(execroot, &p);
+                    }
+                    if a.is_tree_artifact {
+                        let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
+                        if seen_dir.insert(p) {
+                            directory_outputs.push(dir_msg.clone());
+                        }
+                        dir_msg
+                    } else if a.is_unresolved_symlink {
+                        let target = std::fs::read_link(&full_path)
+                            .ok()
+                            .map(|t| t.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        BepBuilder::symlink_file(&rest, &prefix, &target)
+                    } else {
+                        let (len, dig) =
+                            match zel_util::sha256::hash_file(std::path::Path::new(&full_path)) {
+                                Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
+                                Err(_) => (None, None),
+                            };
+                        BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
+                    }
+                })
+                .collect();
+            // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
+            // minus sources; directories are reported through `directory_output` instead.
+            if !name.starts_with('_') {
+                // The same artifact in several groups is reported once.
+                for (a, m) in dedup_files.iter().zip(&msgs) {
+                    if !a.is_source
+                        && !a.is_tree_artifact
+                        && important.1.insert(a.exec_path.path_string().to_string())
+                    {
+                        important.0.push(m.clone());
+                    }
+                }
+            }
+            let group_mode = self.bep_opts.output_group_mode(&name);
+            let mut file_sets = Vec::new();
+            let mut inline_files = Vec::new();
+            if matches!(
+                group_mode,
+                bep::OutputGroupMode::NamedSetOfFilesOnly | bep::OutputGroupMode::Both
+            ) {
+                let (set_id, nodes) = self
+                    .namer
+                    .lock()
+                    .unwrap()
+                    .maybe_deposit(msgs.clone(), max_named_set_entries);
+                for n in nodes {
+                    self.reporter.post_bep_node(n);
+                }
+                file_sets.push(set_id);
+            }
+            if matches!(
+                group_mode,
+                bep::OutputGroupMode::InlineOnly | bep::OutputGroupMode::Both
+            ) {
+                inline_files = msgs;
+            }
+            groups.push(bep::BepOutputGroup {
+                name,
+                file_sets,
+                inline_files,
+                incomplete: false,
+            });
+        }
+        groups
     }
 
     /// Posts `TargetComplete` (with output groups and named file sets) for requested roots.
@@ -1504,6 +1623,7 @@ impl BuildObserver {
         mode: &str,
         max_named_set_entries: Option<usize>,
         test_units: &std::collections::HashMap<String, (i32, i32)>,
+        aspects: &std::collections::HashMap<String, Vec<crate::result_printer::BepAspect>>,
     ) {
         if !self.bep_enabled || !self.perform_build {
             return;
@@ -1517,6 +1637,8 @@ impl BuildObserver {
             let success = !failed.contains(&l);
             let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
             let mut directory_outputs: Vec<zel_proto::dynamic::Msg> = Vec::new();
+            let mut important: (Vec<zel_proto::dynamic::Msg>, HashSet<String>) =
+                (Vec::new(), HashSet::new());
             let mut seen_dir = HashSet::new();
             if success {
                 let mut all: Vec<(String, Vec<_>)> = vec![(
@@ -1527,90 +1649,25 @@ impl BuildObserver {
                         .chain(ct.default_info.executable.iter())
                         .collect(),
                 )];
-                for (name, files) in &ct.output_groups.groups {
+                // The artifacts top-level aspects merged into the target's output groups are
+                // reported by the aspects' own `TargetComplete` events.
+                for name in ct.output_groups.groups.keys() {
                     if name == "default" {
                         continue;
                     }
-                    // Source files are reported like any other output (`NamedArtifactGroup`).
-                    all.push((name.clone(), files.iter().collect()));
+                    all.push((
+                        name.clone(),
+                        crate::result_printer::target_group_files(ct, name),
+                    ));
                 }
-                for (name, files) in all {
-                    let mut seen = HashSet::new();
-                    let dedup_files: Vec<_> = files
-                        .into_iter()
-                        .filter(|a| seen.insert(a.exec_path.path_string().to_string()))
-                        .collect();
-                    if dedup_files.is_empty() {
-                        continue;
-                    }
-                    let msgs: Vec<_> = dedup_files
-                        .iter()
-                        .map(|a| {
-                            let p = a.exec_path.path_string().to_string();
-                            let (prefix, rest) = if a.is_source {
-                                split_source_exec_path(&p)
-                            } else {
-                                split_exec_path(&p)
-                            };
-                            let mut full_path = format!("{execroot}/{p}");
-                            if a.is_source {
-                                // The URI of a source file is its real location, not the symlink
-                                // under the execroot.
-                                full_path = resolve_execroot_link(execroot, &p);
-                            }
-                            if a.is_tree_artifact {
-                                let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
-                                if seen_dir.insert(p) {
-                                    directory_outputs.push(dir_msg.clone());
-                                }
-                                dir_msg
-                            } else if a.is_unresolved_symlink {
-                                let target = std::fs::read_link(&full_path)
-                                    .ok()
-                                    .map(|t| t.to_string_lossy().into_owned())
-                                    .unwrap_or_default();
-                                BepBuilder::symlink_file(&rest, &prefix, &target)
-                            } else {
-                                let (len, dig) = match zel_util::sha256::hash_file(
-                                    std::path::Path::new(&full_path),
-                                ) {
-                                    Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
-                                    Err(_) => (None, None),
-                                };
-                                BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
-                            }
-                        })
-                        .collect();
-                    let group_mode = self.bep_opts.output_group_mode(&name);
-                    let mut file_sets = Vec::new();
-                    let mut inline_files = Vec::new();
-                    if matches!(
-                        group_mode,
-                        bep::OutputGroupMode::NamedSetOfFilesOnly | bep::OutputGroupMode::Both
-                    ) {
-                        let (set_id, nodes) = self
-                            .namer
-                            .lock()
-                            .unwrap()
-                            .maybe_deposit(msgs.clone(), max_named_set_entries);
-                        for n in nodes {
-                            self.reporter.post_bep_node(n);
-                        }
-                        file_sets.push(set_id);
-                    }
-                    if matches!(
-                        group_mode,
-                        bep::OutputGroupMode::InlineOnly | bep::OutputGroupMode::Both
-                    ) {
-                        inline_files = msgs;
-                    }
-                    groups.push(bep::BepOutputGroup {
-                        name,
-                        file_sets,
-                        inline_files,
-                        incomplete: false,
-                    });
-                }
+                groups = self.bep_output_groups(
+                    all,
+                    execroot,
+                    max_named_set_entries,
+                    &mut directory_outputs,
+                    &mut seen_dir,
+                    &mut important,
+                );
             }
             let tags: Vec<String> = Vec::new();
             let mut node = BepBuilder::target_completed_with_groups(
@@ -1623,6 +1680,9 @@ impl BuildObserver {
                 &tags,
                 None,
             );
+            if self.bep_opts.legacy_important_outputs {
+                node = BepBuilder::with_important_outputs(node, important.0);
+            }
             // Named sets are chained in through progress events rather than announced here.
             node.children = Vec::new();
             if !success {
@@ -1653,6 +1713,51 @@ impl BuildObserver {
                 }
             }
             self.reporter.post_bep_node(node);
+            // `AspectCompleteEvent`: the top-level aspects' own completion, with only the output
+            // groups the aspects contributed. A failed aspect reports no files.
+            for aspect in aspects.get(&l).into_iter().flatten() {
+                let mut groups = Vec::new();
+                if aspect.success {
+                    let all: Vec<(String, Vec<&zel_analysis::Artifact>)> = aspect
+                        .groups
+                        .iter()
+                        .map(|(name, files)| (name.clone(), files.iter().collect()))
+                        .collect();
+                    groups = self.bep_output_groups(
+                        all,
+                        execroot,
+                        max_named_set_entries,
+                        &mut Vec::new(),
+                        &mut HashSet::new(),
+                        &mut (Vec::new(), HashSet::new()),
+                    );
+                }
+                self.reporter
+                    .post_bep_node(BepBuilder::target_completed_with_groups(
+                        &l,
+                        &cfg_id,
+                        Some(&aspect.name),
+                        aspect.success,
+                        &groups,
+                        &[],
+                        &[],
+                        None,
+                    ));
+            }
+            // `TargetSummaryPublisher`: tests publish theirs once the `TestSummary` is known; the
+            // overall build success also requires every top-level aspect to succeed.
+            if self.reporter.publish_target_summaries()
+                && (!success || !test_units.contains_key(&l))
+            {
+                let aspects_ok = aspects.get(&l).into_iter().flatten().all(|a| a.success);
+                self.reporter.post_bep_node(BepBuilder::target_summary(
+                    &l,
+                    &cfg_id,
+                    success && aspects_ok,
+                    false,
+                    None,
+                ));
+            }
         }
     }
 
