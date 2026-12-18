@@ -410,6 +410,7 @@ jobs:
             //crates/...
 
   # TEMPORARY A/B (remove before merge): isolate what slowed the Ubuntu self-host build.
+  # Round 1: plain stable 745s, mise tools + stable 980s, mise + pinned 1.85 1207s.
   selfhost-ab:
     name: AB self-host (${{ matrix.variant }})
     runs-on: ubuntu-latest
@@ -417,19 +418,19 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [stable-plain, mise-pinned-rust, mise-tools-stable-rust]
+        variant: [stable-plain, mise-rust-cleanenv, mise-stable-cleanenv, mise-stable-pathonly]
     steps:
       - uses: actions/checkout@v4
       - name: Rust stable via dtolnay
-        if: matrix.variant != 'mise-pinned-rust'
+        if: startsWith(matrix.variant, 'stable') || startsWith(matrix.variant, 'mise-stable')
         uses: dtolnay/rust-toolchain@stable
       - name: mise tools without Rust
-        if: matrix.variant == 'mise-tools-stable-rust'
+        if: startsWith(matrix.variant, 'mise-stable')
         uses: ./.github/actions/setup-deps
         with:
           tools: java python go bazelisk protoc
       - name: mise everything incl. pinned Rust
-        if: matrix.variant == 'mise-pinned-rust'
+        if: startsWith(matrix.variant, 'mise-rust')
         uses: ./.github/actions/setup-deps
       - name: Build zel and time the self-host build
         run: |
@@ -438,5 +439,14 @@ jobs:
           cargo build --bin zel
           nproc; uptime
           OB="$(mktemp -d /tmp/zel-ab.XXXXXX)"
-          ./target/debug/zel --output_base="$OB" build --profile="$RUNNER_TEMP/prof.gz" //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true
+          case "${{ matrix.variant }}" in
+            *cleanenv)
+              env -i HOME="$HOME" PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
+            *pathonly)
+              env -u JAVA_HOME -u GOROOT -u CARGO_HOME -u RUSTUP_HOME -u RUSTUP_TOOLCHAIN \
+                ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
+            *)
+              ./target/debug/zel --output_base="$OB" build //crates:zel 2>&1 | grep -E "Elapsed time|Critical" || true ;;
+          esac
           uptime
