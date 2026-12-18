@@ -420,6 +420,8 @@ pub(crate) struct BuildObserver {
     patterns: std::sync::Mutex<Vec<String>>,
     working_dir: std::sync::Mutex<Option<String>>,
     build_started: std::sync::atomic::AtomicBool,
+    /// Set once the `run` command posted its `ExecRequestEvent`, which `BuildFinished` announces.
+    exec_request_posted: std::sync::atomic::AtomicBool,
     initial_args: std::sync::Mutex<Vec<String>>,
     initial_workspace_dir: std::sync::Mutex<String>,
     initial_working_dir: std::sync::Mutex<String>,
@@ -994,6 +996,7 @@ impl BuildObserver {
             patterns: Default::default(),
             working_dir: Default::default(),
             build_started: Default::default(),
+            exec_request_posted: Default::default(),
             initial_args: Default::default(),
             initial_workspace_dir: Default::default(),
             initial_working_dir: Default::default(),
@@ -1019,6 +1022,17 @@ impl BuildObserver {
         if self.profile_path.is_some() || self.record_skyframe_metrics {
             *self.skyframe_executor.lock().unwrap() = Some(executor);
         }
+    }
+
+    /// `RunCommand` posts an `ExecRequestEvent` after the build; `BuildFinished` announces it
+    /// (unless `--script_path` is set), so it must be posted before `finish`.
+    pub(crate) fn post_exec_request(&self, node: zel_events::bep::BuildEventNode) {
+        if !self.bep_enabled {
+            return;
+        }
+        self.exec_request_posted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reporter.post_bep_node(node);
     }
 
     /// Registers a file to be published in the `BuildToolLogs` event.
@@ -2062,17 +2076,29 @@ impl BuildObserver {
             for (url, ok) in zel_bzlmod::registry::take_recorded_fetches() {
                 r.post_bep_node(BepBuilder::fetch(&url, ok));
             }
+            // `RunCommand`: when the exec request was posted, `BuildFinished` announces it too.
+            let exec_request_posted = self
+                .exec_request_posted
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let build_finished = || {
+                let mut children = vec![ids::build_tool_logs(), ids::build_metrics()];
+                if exec_request_posted {
+                    children.push(ids::exec_request());
+                }
+                BepBuilder::build_finished_with_children(
+                    name,
+                    num,
+                    zel_events::now_millis(),
+                    failure,
+                    children,
+                )
+            };
             if analysis_ran {
                 if self.convenience_symlinks_bep_event {
                     let links = self.convenience_symlinks.lock().unwrap().clone();
                     r.post_bep_node(BepBuilder::convenience_symlinks(&links));
                 }
-                r.post_bep_node(BepBuilder::build_finished(
-                    name,
-                    num,
-                    zel_events::now_millis(),
-                    failure,
-                ));
+                r.post_bep_node(build_finished());
             } else {
                 // Analysis never completed (e.g. a missing target): emit pattern expansion and
                 // all late events announced by `BuildStarted` (canonical command line, workspace
@@ -2083,12 +2109,7 @@ impl BuildObserver {
                 for n in rest {
                     r.post_bep_node(n);
                 }
-                r.post_bep_node(BepBuilder::build_finished(
-                    name,
-                    num,
-                    zel_events::now_millis(),
-                    failure,
-                ));
+                r.post_bep_node(build_finished());
             }
             // Local files published by other components (e.g. coverage reports) follow the
             // profile and execution log.
@@ -3838,6 +3859,21 @@ mod tests {
             build_id_env.as_deref(),
             Some(run_inv.as_str()),
             "run ExecRequest BUILD_ID must match canonical invocation_id"
+        );
+        // `RunCommand` posts an `ExecRequestEvent` that `BuildFinished` announces; the residue is
+        // redacted from its argv unless asked for.
+        let run_bep = std::fs::read_to_string(&bep6).unwrap();
+        assert!(
+            run_bep.contains("{\"id\":{\"execRequest\":{}}"),
+            "missing ExecRequest event: {run_bep}"
+        );
+        let finished = run_bep
+            .lines()
+            .find(|l| l.starts_with("{\"id\":{\"buildFinished\""))
+            .expect("BuildFinished event");
+        assert!(
+            finished.contains("{\"execRequest\":{}}"),
+            "BuildFinished must announce the exec request: {finished}"
         );
 
         let _ = std::fs::remove_dir_all(&root);

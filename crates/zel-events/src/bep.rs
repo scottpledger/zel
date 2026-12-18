@@ -2200,6 +2200,33 @@ impl BepBuilder {
         BuildEventNode::new(ids::fetch(url, "HTTP"), vec![], "fetch", f)
     }
 
+    /// `ExecRequestEvent.asStreamProto`: the working directory, environment and `should_exec` of
+    /// the constructed request, with the (possibly residue-redacted) `argv`.
+    pub fn exec_request_constructed(
+        argv: &[Vec<u8>],
+        cwd: &[u8],
+        env: &[(Vec<u8>, Vec<u8>)],
+        env_to_clear: &[Vec<u8>],
+        should_exec: bool,
+    ) -> BuildEventNode {
+        let mut e = Msg::new("build_event_stream.ExecRequestConstructed");
+        e.set_bytes("working_directory", cwd.to_vec());
+        for (name, value) in env {
+            let mut v = e.new_child("environment_variable");
+            v.set_bytes("name", name.clone());
+            v.set_bytes("value", value.clone());
+            e.set_msg("environment_variable", v);
+        }
+        for n in env_to_clear {
+            e.set_bytes("environment_variable_to_clear", n.clone());
+        }
+        e.set_bool("should_exec", should_exec);
+        for a in argv {
+            e.set_bytes("argv", a.clone());
+        }
+        BuildEventNode::new(ids::exec_request(), vec![], "exec_request", e)
+    }
+
     pub fn exec_request(argv: &[String], cwd: &str, should_exec: bool) -> BuildEventNode {
         let mut e = Msg::new("build_event_stream.ExecRequestConstructed");
         e.set_bytes("working_directory", cwd.as_bytes().to_vec());
