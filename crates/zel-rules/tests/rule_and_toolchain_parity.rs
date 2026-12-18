@@ -1937,9 +1937,15 @@ tr = transition(
 )
 
 PlatformInfo = provider(fields = ["label"])
-Info = provider(fields = ["flag_val", "ff_val", "ls_files", "ffi", "plat"])
+Info = provider(fields = ["flag_val", "ff_val", "ls_files", "ffi", "plat", "sym"])
 def _leaf_impl(ctx):
+    f = ctx.actions.declare_file("sym.txt")
+    ctx.actions.write(f, "x")
+    e = ctx.runfiles(symlinks = {"p/q": f}).symlinks.to_list()[0]
+    e2 = ctx.runfiles(symlinks = {"p/q": f}).symlinks.to_list()[0]
+    hash_ok = type(hash(str(e))) == "int" and {e: 1}[e] == 1
     return [Info(
+        sym = str([type(e), e.path, e.target_file.basename, hash_ok, e == e, e == e2, e == struct(path = "p/q", target_file = e.target_file)]),
         flag_val = ctx.attr._f[BSI].value,
         ff_val = ctx.attr.ff[config_common.FeatureFlagInfo].value,
         ffi = str([
@@ -2044,6 +2050,10 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         Some("transitioned default_foo")
     );
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
+    assert_eq!(
+        fields["sym"].as_str(),
+        Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\", True, True, True, False]")
+    );
     assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(

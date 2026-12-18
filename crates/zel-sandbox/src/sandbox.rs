@@ -49,6 +49,9 @@ pub struct SandboxOptions {
     pub fake_username: bool,
     pub explicit_pseudoterminal: bool,
     pub use_hermetic_linux_sandbox: bool,
+    /// `--reuse_sandbox_directories`: stash finished sandboxes (per mnemonic) and incrementally
+    /// update them for the next spawn instead of deleting and rebuilding the tree.
+    pub reuse_sandbox_directories: bool,
     pub process_wrapper_graceful_sigterm: bool,
     /// Optional path to `process-wrapper` binary (`BinTools.getEmbeddedPath("process-wrapper")`).
     pub process_wrapper_path: Option<String>,
@@ -75,6 +78,7 @@ impl Default for SandboxOptions {
             fake_username: false,
             explicit_pseudoterminal: false,
             use_hermetic_linux_sandbox: false,
+            reuse_sandbox_directories: false,
             process_wrapper_graceful_sigterm: false,
             process_wrapper_path: None,
             linux_sandbox_path: None,
@@ -1888,6 +1892,9 @@ pub struct SandboxRunner {
     pub init_warning: Option<String>,
     #[allow(dead_code)]
     next_id: AtomicU64,
+    /// Stashed sandbox directories by mnemonic (`SandboxStash`), used with
+    /// `--reuse_sandbox_directories`.
+    stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
 }
 
 impl SandboxRunner {
@@ -1926,6 +1933,85 @@ impl SandboxRunner {
             inaccessible_helper_dir,
             init_warning,
             next_id: AtomicU64::new(1),
+            stashes: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Whether finished sandboxes are stashed for reuse. Bazel only stashes the symlink-tree
+    /// sandboxes; the hermetic (hardlink) and Windows sandboxes are always rebuilt.
+    fn reuse_enabled(&self) -> bool {
+        self.options.reuse_sandbox_directories
+            && !self.options.debug
+            && !self.options.use_hermetic_linux_sandbox
+            && self.kind != SandboxKind::Windows
+    }
+
+    fn stash_root(&self) -> PathBuf {
+        self.sandbox_base.join("sandbox_stash")
+    }
+
+    /// `SandboxStash.takeStashedSandbox`: moves a stashed sandbox for `mnemonic` to `dest`.
+    fn take_stashed_sandbox(&self, mnemonic: &str, dest: &Path) -> bool {
+        if !self.reuse_enabled() {
+            return false;
+        }
+        loop {
+            let Some(stash) = self
+                .stashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(mnemonic)
+                .and_then(|v| v.pop())
+            else {
+                return false;
+            };
+            if let Some(parent) = dest.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if std::fs::rename(&stash, dest).is_ok() {
+                return true;
+            }
+            let _ = delete_tree(&stash);
+        }
+    }
+
+    /// `SandboxStash.stashSandbox`: keeps only the execroot tree of the finished sandbox for
+    /// the next spawn with the same mnemonic; falls back to deleting it.
+    fn stash_or_delete_sandbox(&self, mnemonic: &str, sandbox_path: &Path) -> io::Result<()> {
+        if !self.reuse_enabled() {
+            return delete_tree(sandbox_path);
+        }
+        // Drop per-run files (debug output, statistics, ...), keeping the execroot tree.
+        if let Ok(rd) = std::fs::read_dir(sandbox_path) {
+            for e in rd.flatten() {
+                if e.file_name() != "execroot" {
+                    let _ = delete_tree(&e.path());
+                }
+            }
+        }
+        let safe: String = mnemonic
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        let stash = self
+            .stash_root()
+            .join(safe)
+            .join(STALE_TRASH_IDS.fetch_add(1, Ordering::SeqCst).to_string());
+        let moved = stash
+            .parent()
+            .map(|p| std::fs::create_dir_all(p).is_ok())
+            .unwrap_or(false)
+            && std::fs::rename(sandbox_path, &stash).is_ok();
+        if moved {
+            self.stashes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(mnemonic.to_string())
+                .or_default()
+                .push(stash);
+            Ok(())
+        } else {
+            delete_tree(sandbox_path)
         }
     }
 
@@ -2065,6 +2151,7 @@ impl SandboxRunner {
             .read()
             .unwrap_or_else(|e| e.into_inner());
         let sandbox_path = self.sandbox_base.join(self.name()).join(id.to_string());
+        let reused = self.take_stashed_sandbox(&spawn.mnemonic, &sandbox_path);
         io_context(
             std::fs::create_dir_all(&sandbox_path),
             "creating sandbox directory",
@@ -2127,6 +2214,24 @@ impl SandboxRunner {
         for d in empty_dirs {
             if !d.is_empty() {
                 dirs_to_create.insert(d);
+            }
+        }
+        if reused {
+            // `cleanExisting`: keep still-valid entries of the stashed tree, drop the rest.
+            if let Some(root) = sandbox_exec_root.parent() {
+                io_context(
+                    SandboxHelpers::clean_existing(
+                        root,
+                        &inputs,
+                        &mut inputs_to_create,
+                        &mut dirs_to_create,
+                        &sandbox_exec_root,
+                        None,
+                        hooks.cancel.as_ref(),
+                    ),
+                    "reusing stashed sandbox under",
+                    &sandbox_exec_root,
+                )?;
             }
         }
         io_context(
@@ -2808,7 +2913,7 @@ impl SandboxRunner {
         });
         if !self.options.debug {
             io_context(
-                delete_tree(&layout.sandbox_path),
+                self.stash_or_delete_sandbox(&spawn.mnemonic, &layout.sandbox_path),
                 "deleting sandbox directory",
                 &layout.sandbox_path,
             )?;
@@ -2826,6 +2931,11 @@ impl SandboxRunner {
             }
             let _ = std::fs::remove_dir(&root);
         }
+        self.stashes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let _ = delete_tree(&self.stash_root());
         chmod_inaccessible_helpers_writable(&self.sandbox_base);
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperDir"));
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperFile"));
@@ -3086,6 +3196,56 @@ mod tests {
         assert!(cwd.starts_with(base.to_str().unwrap()), "{cwd}");
         r.cleanup_sandbox_base().unwrap();
         assert!(!base.join("processwrapper-sandbox").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reuse_sandbox_directories_stashes_and_reuses_sandbox() {
+        let root = tmp("reuse");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(er.join("pkg")).unwrap();
+        std::fs::write(er.join("pkg/in.txt"), "data").unwrap();
+        let base = root.join("sandbox");
+        let opts = SandboxOptions {
+            reuse_sandbox_directories: true,
+            ..Default::default()
+        };
+        let r = SandboxRunner::new(
+            SandboxKind::ProcessWrapper,
+            &er,
+            &base,
+            opts,
+            BTreeMap::new(),
+            None,
+        );
+        let sp = spawn(
+            "echo hi > out/o.txt; echo stray > stray.txt",
+            &["pkg/in.txt"],
+            &["out/o.txt"],
+        );
+        assert!(r.exec(&sp).unwrap().is_ok());
+        let stashed: Vec<PathBuf> = r
+            .stashes
+            .lock()
+            .unwrap()
+            .values()
+            .flatten()
+            .cloned()
+            .collect();
+        assert_eq!(stashed.len(), 1, "finished sandbox should be stashed");
+        assert!(stashed[0].starts_with(base.join("sandbox_stash")));
+        assert!(stashed[0].join("execroot/ws/pkg/in.txt").exists());
+        // The second spawn consumes the stash; stray files from the first run are cleaned.
+        let sp2 = spawn(
+            "test ! -e stray.txt && echo hi > out/o.txt",
+            &["pkg/in.txt"],
+            &["out/o.txt"],
+        );
+        let res = r.exec(&sp2).unwrap();
+        assert!(res.is_ok(), "{:?}", String::from_utf8_lossy(&res.stderr));
+        assert!(!stashed[0].exists());
+        r.cleanup_sandbox_base().unwrap();
+        assert!(!base.join("sandbox_stash").exists());
     }
 
     #[test]
