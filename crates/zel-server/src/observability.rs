@@ -1146,6 +1146,7 @@ impl BuildObserver {
     }
 
     /// Posts `BuildStarted` with the standard announced children and the command line events.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn begin_build(
         &self,
         patterns: &[String],
