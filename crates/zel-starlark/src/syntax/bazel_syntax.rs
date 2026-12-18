@@ -1340,9 +1340,8 @@ fn int_literal_scan(lit: &str) -> Result<String, String> {
     if s.is_empty() || !s.chars().all(|c| c.is_digit(radix)) {
         return Err(format!("invalid base-{radix} integer literal: {lit}"));
     }
-    match u128::from_str_radix(s, radix) {
+    match crate::bigint::BigInt::from_str_radix(s, radix) {
         Ok(v) => Ok(v.to_string()),
-        // Larger than 128 bits: only reachable by absurd literals; show the raw digits.
         Err(_) => Ok(s.to_string()),
     }
 }

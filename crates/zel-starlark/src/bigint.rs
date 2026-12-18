@@ -162,6 +162,17 @@ impl BigInt {
         }
     }
 
+    /// Converts to `f64`, failing when the magnitude does not fit in a finite
+    /// double (Bazel: `int too large to convert to float`).
+    pub fn to_f64_checked(&self) -> Result<f64, String> {
+        let f = self.to_f64();
+        if f.is_finite() {
+            Ok(f)
+        } else {
+            Err("int too large to convert to float".to_string())
+        }
+    }
+
     pub fn cmp_mag(&self, other: &Self) -> Ordering {
         if self.limbs.len() != other.limbs.len() {
             return self.limbs.len().cmp(&other.limbs.len());

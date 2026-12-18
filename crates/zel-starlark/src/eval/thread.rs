@@ -118,6 +118,34 @@ impl StarlarkThread {
         Ok(())
     }
 
+    /// Pushes a frame for `function_id` without the recursion check; pair with
+    /// [`StarlarkThread::check_recursion`] once arguments are bound.
+    pub fn push_frame_unchecked(
+        &mut self,
+        function_name: impl Into<String>,
+        function_id: usize,
+        location: Location,
+    ) {
+        let mut frame = CallFrame::new(function_name.into(), location);
+        frame.function_id = function_id;
+        self.frames.push(frame);
+    }
+
+    /// Fails when the innermost frame's function already has an active outer frame.
+    pub fn check_recursion(&self, name: &str) -> Result<(), StarlarkError> {
+        if self.semantics.allow_recursion {
+            return Ok(());
+        }
+        if let Some((last, outer)) = self.frames.split_last() {
+            if outer.iter().any(|f| f.function_id == last.function_id) {
+                return Err(StarlarkError(format!(
+                    "function '{name}' called recursively"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     pub fn pop_frame(&mut self) -> Option<CallFrame> {
         self.frames.pop()
     }

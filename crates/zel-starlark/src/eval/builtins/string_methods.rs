@@ -79,10 +79,9 @@ pub fn eval_string_method_in(
                 .encode_utf16()
                 .map(|u| Value::String(String::from_utf16_lossy(&[u])))
                 .collect();
-            Ok(Value::List(Arc::new(Mutex::new(StarlarkList::new_in(
-                elems,
-                Arc::clone(mutability),
-            )))))
+            let mut list = StarlarkList::new_in(elems, Arc::clone(mutability));
+            list.freeze();
+            Ok(Value::List(Arc::new(Mutex::new(list))))
         }
         "endswith" => {
             let (start, end) = (pos_args.get(1), pos_args.get(2));
@@ -150,7 +149,7 @@ pub fn eval_string_method_in(
             Ok(Value::Bool(b))
         }
         "isalpha" => {
-            let b = !s.is_empty() && s.chars().all(|c| c.is_alphabetic());
+            let b = !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic());
             Ok(Value::Bool(b))
         }
         "isdigit" => {
@@ -158,25 +157,27 @@ pub fn eval_string_method_in(
             Ok(Value::Bool(b))
         }
         "islower" => {
-            let has_cased = s.chars().any(|c| c.is_alphabetic());
-            let all_lower = s.chars().all(|c| !c.is_alphabetic() || c.is_lowercase());
+            let has_cased = s.chars().any(|c| c.is_ascii_alphabetic());
+            let all_lower = s
+                .chars()
+                .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_lowercase());
             Ok(Value::Bool(has_cased && all_lower))
         }
         "isspace" => {
-            let b = !s.is_empty() && s.chars().all(|c| c.is_whitespace());
+            let b = !s.is_empty() && s.chars().all(java_is_whitespace);
             Ok(Value::Bool(b))
         }
         "istitle" => {
             let mut is_title = false;
             let mut prev_cased = false;
             for c in s.chars() {
-                if c.is_alphabetic() {
+                if c.is_ascii_alphabetic() {
                     if !prev_cased {
-                        if !c.is_uppercase() {
+                        if !c.is_ascii_uppercase() {
                             return Ok(Value::Bool(false));
                         }
                         is_title = true;
-                    } else if !c.is_lowercase() {
+                    } else if !c.is_ascii_lowercase() {
                         return Ok(Value::Bool(false));
                     }
                     prev_cased = true;
@@ -187,8 +188,10 @@ pub fn eval_string_method_in(
             Ok(Value::Bool(is_title))
         }
         "isupper" => {
-            let has_cased = s.chars().any(|c| c.is_alphabetic());
-            let all_upper = s.chars().all(|c| !c.is_alphabetic() || c.is_uppercase());
+            let has_cased = s.chars().any(|c| c.is_ascii_alphabetic());
+            let all_upper = s
+                .chars()
+                .all(|c| !c.is_ascii_alphabetic() || c.is_ascii_uppercase());
             Ok(Value::Bool(has_cased && all_upper))
         }
         "join" => {
@@ -218,12 +221,12 @@ pub fn eval_string_method_in(
             }
             Ok(Value::String(parts.join(s)))
         }
-        "lower" => Ok(Value::String(s.to_lowercase())),
+        "lower" => Ok(Value::String(s.to_ascii_lowercase())),
         "lstrip" => {
             let chars_to_strip = pos_args.first().and_then(|v| v.as_str());
             let res = match chars_to_strip {
                 Some(chars) => s.trim_start_matches(|c| chars.contains(c)).to_string(),
-                None => s.trim_start().to_string(),
+                None => s.trim_start_matches(java_is_whitespace).to_string(),
             };
             Ok(Value::String(res))
         }
@@ -520,7 +523,7 @@ pub fn eval_string_method_in(
             let chars_to_strip = pos_args.first().and_then(|v| v.as_str());
             let res = match chars_to_strip {
                 Some(chars) => s.trim_end_matches(|c| chars.contains(c)).to_string(),
-                None => s.trim_end().to_string(),
+                None => s.trim_end_matches(java_is_whitespace).to_string(),
             };
             Ok(Value::String(res))
         }
@@ -682,7 +685,7 @@ pub fn eval_string_method_in(
             let chars_to_strip = pos_args.first().and_then(|v| v.as_str());
             let res = match chars_to_strip {
                 Some(chars) => s.trim_matches(|c| chars.contains(c)).to_string(),
-                None => s.trim().to_string(),
+                None => s.trim_matches(java_is_whitespace).to_string(),
             };
             Ok(Value::String(res))
         }
@@ -704,11 +707,21 @@ pub fn eval_string_method_in(
             }
             Ok(Value::String(out))
         }
-        "upper" => Ok(Value::String(s.to_uppercase())),
+        "upper" => Ok(Value::String(s.to_ascii_uppercase())),
         _ => Err(StarlarkError(format!(
             "'string' value has no field or method '{method}'"
         ))),
     }
+}
+
+/// `Character.isWhitespace` (Java), which Bazel uses for `isspace()` and default `strip()`.
+fn java_is_whitespace(c: char) -> bool {
+    matches!(
+        c,
+        '\t' | '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{1C}'..='\u{1F}'
+            | ' ' | '\u{1680}' | '\u{2000}'..='\u{2006}' | '\u{2008}'..='\u{200A}'
+            | '\u{2028}' | '\u{2029}' | '\u{205F}' | '\u{3000}'
+    )
 }
 
 fn get_offsets_utf16(
