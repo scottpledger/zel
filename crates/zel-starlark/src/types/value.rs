@@ -986,12 +986,14 @@ impl PartialEq for Value {
             (Self::Range(a), Self::Range(b)) => a == b,
             (Self::Depset(a), Self::Depset(b)) => a.id == b.id,
             (Self::Label(a), Self::Label(b)) => a == b,
-            // Bazel's `SymlinkEntry` deliberately has no `equals()`: entries compare by identity.
+            // `SymlinkEntry` only equals another `SymlinkEntry` with the same path and target.
+            // (Bazel compares by identity, but entries are re-created from the runfiles map on
+            // each access here, so identity would make two reads of one entry unequal.)
             (Self::Struct(a), Self::Struct(b))
                 if a.builtin_type() == Some("SymlinkEntry")
                     || b.builtin_type() == Some("SymlinkEntry") =>
             {
-                Arc::ptr_eq(a, b)
+                a.builtin_type() == b.builtin_type() && a.fields == b.fields
             }
             (Self::Struct(a), Self::Struct(b)) => a.fields == b.fields,
             (Self::SelectorList(a), Self::SelectorList(b)) => a == b,
