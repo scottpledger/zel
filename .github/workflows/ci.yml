@@ -32,12 +32,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      - name: Install pinned Rust toolchain (mise)
+        uses: ./.github/actions/setup-deps
         with:
-          toolchain: "1.85.0"
-          components: rustfmt, clippy
-          targets: aarch64-unknown-linux-gnu
+          tools: rust
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -63,10 +61,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install CI dependencies (JDK, Python, Bazelisk)
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
 
       - name: Reduce Ubuntu Cargo artifact size
@@ -302,12 +297,9 @@ jobs:
           # Cargo builds stay warm; everything else was reset above.
           clean: ${{ runner.environment != 'self-hosted' }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
       # Never rely on what the runner image ships: self-hosted machines and fresh
       # Tart VMs have no JDK, Python or Bazelisk by default.
-      - name: Install CI dependencies (JDK, Python, Bazelisk)
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
 
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
@@ -378,8 +370,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (mise)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: rust
 
       - name: Test native ARM64 launcher selection and execution
         run: cargo test -p zel-bazel-tools --locked
@@ -392,8 +386,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install CI dependencies (JDK, Python, Bazelisk)
+      - name: Install pinned tools via mise (JDK, Python, Go, Bazelisk)
         uses: ./.github/actions/setup-deps
+        with:
+          tools: java python go bazelisk
 
       - name: Cache Bazel disk & repository cache
         uses: actions/cache@v4

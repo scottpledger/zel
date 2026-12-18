@@ -1,8 +1,15 @@
-# Pinned CI/dev toolchain versions. Used by CI via jdx/mise-action (see
-# .github/actions/setup-deps) and intended to be reused for self-hosted runner images
-# (e.g. Tart VMs). Rust is installed per job via rustup/dtolnay (jobs pin different
-# toolchains); C/C++ toolchains intentionally stay on the host/Bazel's own detection.
+# Pinned toolchain for CI and local dev. CI installs this with jdx/mise-action
+# (see .github/actions/setup-deps); self-hosted runner images (e.g. Tart VMs) can run
+# `mise install` against the same file. mise.lock pins exact artifacts + checksums.
+#
+# Rust matches the Bazel toolchain in MODULE.bazel (1.85.0) so the Cargo build, the
+# lint job, the tests and Bazel all use one compiler. C/C++ toolchains intentionally
+# stay on the host / Bazel's own detection.
+[settings]
+lockfile = true
+
 [tools]
+rust = { version = "1.85.0", profile = "minimal", components = "rustfmt,clippy", targets = "aarch64-unknown-linux-gnu" }
 java = "temurin-17"
 python = "3.13"
 go = "1.23"

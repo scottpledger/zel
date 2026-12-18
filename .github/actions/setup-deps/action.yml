@@ -1,18 +1,26 @@
 name: Set up CI dependencies
 description: >-
-  Installs the JDK, Python, Go and a pinned Bazelisk explicitly with mise (versions
+  Installs Rust, the JDK, Python, Go and a pinned Bazelisk explicitly with mise (versions
   pinned in /mise.toml) so no job relies on what a runner image (hosted, self-hosted
-  Studio, or a fresh Tart VM) happens to ship. Rust is installed separately by each
-  job; C/C++ toolchains are intentionally left to the host / Bazel.
+  Studio, or a fresh Tart VM) happens to ship. C/C++ toolchains are intentionally left to the host / Bazel.
+inputs:
+  tools:
+    description: >-
+      Space-separated tools from mise.toml to install (default: all). Rust is part of
+      mise.toml, so every job gets the same pinned compiler.
+    required: false
+    default: ""
 runs:
   using: composite
   steps:
     - uses: jdx/mise-action@v2
       with:
         install: true
+        install_args: ${{ inputs.tools }}
         cache: true
 
     - name: Expose Bazelisk as `bazel` too
+      if: inputs.tools == '' || contains(inputs.tools, 'bazelisk')
       shell: bash
       run: |
         set -euo pipefail
