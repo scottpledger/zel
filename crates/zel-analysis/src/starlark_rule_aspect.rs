@@ -502,6 +502,7 @@ fn apply_aspect_path(
             current_ct.aspect_path
         );
         if let Some(hit) = resolver.aspect_cache_get(&sig) {
+            record_aspect_step(inputs, &current_ct, &hit, &aspect_id);
             current_ct = hit;
             continue;
         }
@@ -898,6 +899,9 @@ fn apply_aspect_path(
             .bool_option("incompatible_stop_exporting_build_file_path", false);
         ectx.semantics.incompatible_stop_exporting_build_file_path = stop_build_file_path;
         ectx.thread.semantics.incompatible_stop_exporting_build_file_path = stop_build_file_path;
+        let platforms_api = st.cfg.bool_option("experimental_platforms_api", false);
+        ectx.semantics.experimental_platforms_api = platforms_api;
+        ectx.thread.semantics.experimental_platforms_api = platforms_api;
         ectx.file_name = rule.extra.location.clone().unwrap_or_else(|| "BUILD".to_string());
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
@@ -994,10 +998,45 @@ fn apply_aspect_path(
         }
         let next_ct = Arc::new(out);
         resolver.aspect_cache_put(sig, next_ct.clone());
+        record_aspect_step(inputs, &current_ct, &next_ct, &aspect_id);
         current_ct = next_ct;
     }
 
     Ok(current_ct)
+}
+
+/// Records what applying the aspect `name` changed between `prev` and `next` (the outputs of the
+/// actions it registered and the artifacts it added per output group) in `inputs.aspect_steps`.
+fn record_aspect_step(inputs: &AnalysisInputs, prev: &ConfiguredTarget, next: &ConfiguredTarget, name: &str) {
+    let action_outputs = next
+        .typed_actions
+        .iter()
+        .skip(prev.typed_actions.len())
+        .flat_map(|a| a.outputs.iter())
+        .map(|o| o.exec_path.path_string().to_string())
+        .collect();
+    let output_groups = next
+        .output_groups
+        .groups
+        .iter()
+        .filter_map(|(group, files)| {
+            let before = prev.output_groups.groups.get(group);
+            let added: Vec<Artifact> = files
+                .iter()
+                .filter(|f| !before.is_some_and(|b| b.contains(f)))
+                .cloned()
+                .collect();
+            (!added.is_empty()).then(|| (group.clone(), added))
+        })
+        .collect();
+    inputs.aspect_steps.lock().unwrap().push((
+        prev.label.clone(),
+        crate::TopLevelAspect {
+            name: name.to_string(),
+            action_outputs,
+            output_groups,
+        },
+    ));
 }
 
 /// Merges an aspect's `OutputGroupInfo` into `ct` (union of files per group).
@@ -1123,6 +1162,8 @@ pub fn apply_aspect_cli(
 ) -> Result<Arc<ConfiguredTarget>, String> {
     if matches!(aspect_v, Value::Host(kind, name) if kind == "native_aspect" && name == "ValidateTarget") {
         let Some(files) = ct.output_groups.groups.get("_validation").filter(|files| !files.is_empty()) else {
+            // `ConfiguredAspect.NonApplicableAspect`: the key exists but contributes nothing.
+            record_aspect_step(inputs, &ct, &ct, "ValidateTarget");
             return Ok(ct);
         };
         let provider = provider_instance(
@@ -1132,6 +1173,7 @@ pub fn apply_aspect_cli(
         let mut out = (*ct).clone();
         merge_output_groups(&mut out, &provider)?;
         out.aspect_name = Some("ValidateTarget".into());
+        record_aspect_step(inputs, &ct, &out, "ValidateTarget");
         return Ok(Arc::new(out));
     }
     let def = zel_packages::aspect::aspect_of(aspect_v)

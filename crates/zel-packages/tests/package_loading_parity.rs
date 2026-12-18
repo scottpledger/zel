@@ -276,10 +276,48 @@ fn bzl_cache_invalidates_when_file_changes() {
     );
 
     write(&fs, &root, "pkg/foo.bzl", "y = 2\n");
+    loader.begin_validation_epoch();
     assert_eq!(
         loader.load_bzl_export(&lbl, "y").unwrap(),
         Value::Int(zel_starlark::BigInt::from_i64(2))
     );
+}
+
+#[test]
+fn bzl_observed_digest_memo_still_detects_changes() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    fs.create_directory_and_parents(&root).unwrap();
+    write(&fs, &root, "BUILD", "");
+    write(&fs, &root, "pkg/BUILD", "");
+    write(&fs, &root, "pkg/foo.bzl", "y = 1\n");
+
+    let loader = PackageLoader::new(LoaderConfig::new(
+        Arc::clone(&fs) as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    ));
+    let lbl = Label::parse_canonical("//pkg:foo.bzl").unwrap();
+    let int = |n| Value::Int(zel_starlark::BigInt::from_i64(n));
+    assert_eq!(loader.load_bzl_export(&lbl, "y").unwrap(), int(1));
+    // New epochs force re-validation; hits within one epoch must not re-read the file.
+    for _ in 0..3 {
+        loader.begin_validation_epoch();
+        assert_eq!(loader.load_bzl_export(&lbl, "y").unwrap(), int(1));
+    }
+    write(&fs, &root, "pkg/foo.bzl", "y = 9\n");
+    assert_eq!(
+        loader.load_bzl_export(&lbl, "y").unwrap(),
+        int(1),
+        "same epoch trusts the cached module"
+    );
+    // Same-size rewrite after the memo exists must still be noticed.
+    write(&fs, &root, "pkg/foo.bzl", "y = 2\n");
+    loader.begin_validation_epoch();
+    assert_eq!(loader.load_bzl_export(&lbl, "y").unwrap(), int(2));
+    // Deletion must also invalidate.
+    fs.delete(&root.get_relative_str("pkg/foo.bzl")).unwrap();
+    loader.begin_validation_epoch();
+    assert!(loader.load_bzl_export(&lbl, "y").is_err());
 }
 
 #[test]

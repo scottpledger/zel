@@ -1658,6 +1658,28 @@ impl TargetResolver {
             ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)
                 .map_err(|e| e.to_string())?;
         }
+        // Keep what each aspect applied to this root (or to the rule generating it) contributed,
+        // for the `Aspect <name> of <label>` result lines. Steps on dependencies are not top-level.
+        let generating = <Self as DepResolver>::generating_rule(self, ct.actual_target_label())
+            .ok()
+            .flatten();
+        let steps: Vec<_> = inputs
+            .aspect_steps
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(label, _)| {
+                *label == ct.label
+                    || *label == *ct.actual_target_label()
+                    || generating.as_ref() == Some(label)
+            })
+            .map(|(_, step)| step.clone())
+            .collect();
+        if !steps.is_empty() {
+            let mut decorated = (*ct).clone();
+            decorated.top_level_aspects = steps;
+            ct = Arc::new(decorated);
+        }
         Ok(ct)
     }
 

@@ -27,6 +27,7 @@ pub mod args;
 pub mod build_options;
 mod build_options_table;
 pub mod command_helper;
+pub mod conflict_index;
 pub mod fragments;
 pub mod javac_options;
 pub mod location;
@@ -83,6 +84,9 @@ pub struct BuildConfigurationKey {
     pub options: BTreeMap<String, String>,
     /// `--platforms` (target platform labels).
     pub platforms: Vec<String>,
+    /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
+    /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
+    pub exec_platform_suffix: Option<String>,
     /// The top-level configuration an exec configuration was derived from; the baseline of
     /// `--experimental_output_directory_naming_scheme=diff_against_baseline` (`None` otherwise).
     pub exec_baseline: Option<Box<BuildConfigurationKey>>,
@@ -325,6 +329,7 @@ impl BuildConfigurationKey {
             flag_transition_baseline: BTreeMap::new(),
             options: BTreeMap::new(),
             platforms: Vec::new(),
+            exec_platform_suffix: None,
             exec_baseline: None,
             transition_changes: BTreeMap::new(),
             transition_baseline: BTreeMap::new(),
@@ -571,7 +576,7 @@ impl BuildConfigurationKey {
     /// top-level configuration.
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
         self.try_to_exec_for(exec_platform)
-            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform))
+            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).freeze_exec_suffix())
     }
 
     /// Like [`to_exec_for`](Self::to_exec_for) but reports a custom
@@ -588,6 +593,23 @@ impl BuildConfigurationKey {
         }
         let exec = self.to_exec_for_builtin(exec_platform);
         self.apply_custom_exec_config(exec)
+            .map(Self::freeze_exec_suffix)
+    }
+
+    /// Fixes `platform_suffix` for `--experimental_exec_configuration_distinguisher=full_hash`
+    /// once the whole exec transition (built-in rewrite plus any custom transition) has run.
+    fn freeze_exec_suffix(mut self) -> Self {
+        self.exec_platform_suffix = None;
+        if self
+            .option_str("experimental_exec_configuration_distinguisher")
+            .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
+        {
+            self.exec_platform_suffix = self
+                .untrimmed_build_options()
+                .get("platform_suffix")
+                .map(|v| v.display());
+        }
+        self
     }
 
     fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
@@ -1184,22 +1206,35 @@ impl BuildConfigurationKey {
         let mut base = format!("{}-{}", cpu_part, self.compilation_mode);
         if self.is_exec {
             base.push_str("-exec");
-            if self
-                .native
-                .get("experimental_exec_configuration_distinguisher")
-                .map(|n| n.value.display().to_ascii_uppercase())
-                == Some("LEGACY".to_string())
-            {
+            let distinguisher = self
+                .option_str("experimental_exec_configuration_distinguisher")
+                .map(|d| d.to_ascii_uppercase());
+            if distinguisher.as_deref() == Some("LEGACY") {
                 let plat = self
                     .platforms
                     .first()
                     .map(String::as_str)
                     .unwrap_or("@@platforms//host:host");
-                let mut h: i32 = 0;
-                for u in plat.encode_utf16() {
-                    h = h.wrapping_mul(31).wrapping_add(u as i32);
+                base.push_str(&format!(
+                    "-{:X}",
+                    build_options::java_string_hash(plat) as u32
+                ));
+            } else if distinguisher.as_deref() == Some("FULL_HASH") {
+                // `ExecutionTransitionFactory`: `platform_suffix = exec-<hash of the whole
+                // configuration>`; the suffix is already `exec-...` so drop the `-exec` pushed above.
+                let suffix = self
+                    .exec_platform_suffix
+                    .clone()
+                    .or_else(|| {
+                        self.untrimmed_build_options()
+                            .get("platform_suffix")
+                            .map(|v| v.display())
+                    })
+                    .unwrap_or_default();
+                if let Some(hash) = suffix.strip_prefix("exec-") {
+                    base.push('-');
+                    base.push_str(hash);
                 }
-                base.push_str(&format!("-{:08X}", h as u32));
             } else if !self.platform_in_output_dir() {
                 base.push_str("-ST-d57f47055a04");
             }
@@ -1465,6 +1500,9 @@ impl BuildConfigurationKey {
                 } else {
                     e.set(name, ConfigValue::Scalar(raw.clone()));
                 }
+            }
+            if let Some(sfx) = &self.exec_platform_suffix {
+                e.set("platform_suffix", ConfigValue::Scalar(sfx.clone()));
             }
             e.normalize();
             return e;
@@ -2750,6 +2788,20 @@ pub struct ConfiguredTarget {
         BTreeMap<String, BTreeMap<String, std::sync::Arc<ConfiguredTarget>>>,
     /// Toolchain Make variables (`TemplateVariableInfo`) of this target, exposed via `ctx.rule.var`.
     pub extra_make_variables: BTreeMap<String, String>,
+    /// Top-level aspects (`--aspects`) applied to this root target, in application order. Their
+    /// providers and actions are merged into this target; this records what each one contributed
+    /// so `BuildResultPrinter` can report `Aspect <name> of <label> ...` lines separately.
+    pub top_level_aspects: Vec<TopLevelAspect>,
+}
+
+/// What one top-level aspect (`AspectKey`) contributed to a root target: its `AspectClass` name
+/// (`//pkg:file.bzl%name`, or `ValidateTarget` for the native validation aspect), the outputs of
+/// the actions it registered, and the artifacts it added to each output group.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TopLevelAspect {
+    pub name: String,
+    pub action_outputs: Vec<String>,
+    pub output_groups: Vec<(String, Vec<Artifact>)>,
 }
 
 /// Reason a configured target is incompatible with its target platform (`IncompatiblePlatformProvider`).
@@ -2824,6 +2876,7 @@ impl ConfiguredTarget {
             exec_group_toolchains: BTreeMap::new(),
             exec_group_toolchain_targets: BTreeMap::new(),
             extra_make_variables: BTreeMap::new(),
+            top_level_aspects: Vec::new(),
         }
     }
 
@@ -3539,6 +3592,66 @@ mod tests {
         let mut dynamic = cfg.clone();
         with_naming_scheme(&mut dynamic, "diff_against_dynamic_baseline");
         assert_eq!(dynamic.to_exec().mnemonic(), format!("{host_cpu}-opt-exec"));
+    }
+
+    #[test]
+    fn exec_configuration_distinguisher_full_hash_names_exec_dir_after_options_hash() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "opt");
+        let set = |cfg: &mut BuildConfigurationKey, v: &str| {
+            cfg.native.insert(
+                "experimental_exec_configuration_distinguisher".into(),
+                NativeSetting {
+                    raw: v.into(),
+                    value: build_options::ConfigValue::Scalar(v.to_ascii_uppercase()),
+                },
+            );
+        };
+        set(&mut cfg, "full_hash");
+        let exec = cfg.to_exec();
+        let opts = exec.untrimmed_build_options();
+        let suffix = opts.get("platform_suffix").unwrap().display();
+        let hash = suffix.strip_prefix("exec-").expect("exec-<hash> suffix");
+        // `exec-%X` of `BuildOptions.hashCode()` taken with `platform_suffix = ""`.
+        let mut hashed = opts.clone();
+        hashed.set(
+            "platform_suffix",
+            build_options::ConfigValue::Scalar(String::new()),
+        );
+        assert_eq!(
+            hash,
+            format!("{:X}", build_options::options_hash_code(&hashed) as u32)
+        );
+        assert_eq!(exec.base_mnemonic(), format!("{host_cpu}-opt-exec-{hash}"));
+        // A later transition does not re-hash the exec directory.
+        let mut later = exec.clone();
+        later
+            .transition_changes
+            .insert("//command_line_option:host_copt".into(), "[-DLATER]".into());
+        later.options.insert("host_copt".into(), "-DLATER".into());
+        assert_eq!(later.base_mnemonic(), exec.base_mnemonic());
+        // A different option yields a different exec directory.
+        let mut other = cfg.clone();
+        other.native.insert(
+            "host_copt".into(),
+            NativeSetting {
+                raw: "-DX".into(),
+                value: build_options::ConfigValue::List(vec!["-DX".into()]),
+            },
+        );
+        assert_ne!(other.to_exec().base_mnemonic(), exec.base_mnemonic());
+        // `legacy` hashes the execution platform instead; `off` keeps a plain `exec`.
+        set(&mut cfg, "legacy");
+        let h = build_options::java_string_hash("@@platforms//host:host") as u32;
+        assert_eq!(
+            cfg.to_exec().base_mnemonic(),
+            format!("{host_cpu}-opt-exec-{h:X}")
+        );
+        set(&mut cfg, "off");
+        assert_eq!(
+            cfg.to_exec().base_mnemonic(),
+            format!("{host_cpu}-opt-exec")
+        );
     }
 
     #[test]

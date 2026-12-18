@@ -551,6 +551,58 @@ pub(crate) fn validate_exec_options(parsed: &ParsedCommandOptions) -> Result<(),
     Ok(())
 }
 
+/// Worker state captured right before end-of-build cleanup, so `--worker_quit_after_build` does
+/// not hide the workers the build used from the metrics.
+pub(crate) struct WorkerSnapshot {
+    /// Each live worker with its resident memory (in KiB) read before it was stopped.
+    pub rows: Vec<(zel_sandbox::worker::WorkerMetricsRow, Option<i64>)>,
+    pub counters: HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
+}
+
+static WORKER_SNAPSHOTS: std::sync::LazyLock<Mutex<HashMap<String, WorkerSnapshot>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn snapshot_workers(output_base: &str) {
+    let rows = live_worker_rows(output_base)
+        .into_iter()
+        .map(|r| {
+            let kb = crate::sys::process_resident_bytes(r.pid).map(|b| (b / 1024) as i64);
+            (r, kb)
+        })
+        .collect();
+    let snap = WorkerSnapshot {
+        rows,
+        counters: zel_sandbox::worker::worker_pool_counters(),
+    };
+    WORKER_SNAPSHOTS
+        .lock()
+        .unwrap()
+        .insert(output_base.to_string(), snap);
+}
+
+/// Refreshes the pool counters once the workers are stopped, so their destruction counts for
+/// this command.
+fn refresh_snapshot_counters(output_base: &str) {
+    if let Some(s) = WORKER_SNAPSHOTS.lock().unwrap().get_mut(output_base) {
+        s.counters = zel_sandbox::worker::worker_pool_counters();
+    }
+}
+
+/// Takes the snapshot of the command that just finished, if cleanup ran.
+pub(crate) fn take_worker_snapshot(output_base: &str) -> Option<WorkerSnapshot> {
+    WORKER_SNAPSHOTS.lock().unwrap().remove(output_base)
+}
+
+/// Live persistent workers of `output_base` (`WorkerProcessMetricsCollector.collectMetrics`).
+pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::WorkerMetricsRow> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.live_worker_metrics())
+        .unwrap_or_default()
+}
+
 /// `WorkerMetricsInfoItem.get`: one line per live persistent worker of `output_base`, or the "none" message.
 pub fn worker_metrics_text(output_base: &str) -> String {
     let rows: Vec<_> = WORKER_POOLS
@@ -915,6 +967,15 @@ pub(crate) struct BuildOutcome {
     pub failed_targets: HashSet<String>,
     /// Failed non-test top-level targets, the candidates of `Target X failed to build` lines.
     pub failed_printable: HashSet<String>,
+    /// Top-level aspects whose actions or requested artifacts failed, as `(target label, aspect
+    /// name)` in root order: the `Aspect <name> of <label> failed to build` lines.
+    pub failed_aspects: Vec<(String, String)>,
+    /// Targets whose own actions succeeded but whose validation aspect (`ValidateTarget`) failed:
+    /// the build fails, but tests still run (validations don't block them).
+    pub validation_failed: HashSet<String>,
+    /// The result lines (targets and top-level aspects) were already printed by
+    /// `result_printer`; the failure trailer must not print `Target ... failed to build` again.
+    pub results_printed: bool,
     /// Standard output of the actions (`FileOutErr` dump), printed to the command's stdout.
     /// One entry per action, so that `--color=no` stripping judges each action's text/binary
     /// output on its own.
@@ -1246,6 +1307,9 @@ pub(crate) fn prepare_execution(
             executed_actions: 0,
             failed_targets: HashSet::new(),
             failed_printable: HashSet::new(),
+            failed_aspects: Vec::new(),
+            validation_failed: HashSet::new(),
+            results_printed: false,
             action_stdout: Vec::new(),
             schedule: ScheduleResult {
                 actions: Vec::new(),
@@ -1482,6 +1546,14 @@ pub(crate) fn finish_execution(
         }
     }
     if let Some(rt) = &runtime {
+        if quit_workers {
+            if let Some(ob) = std::path::Path::new(execroot.path_string())
+                .parent()
+                .and_then(|p| p.parent())
+            {
+                snapshot_workers(&ob.to_string_lossy());
+            }
+        }
         rt.after_command(quit_workers);
         if quit_workers {
             if let Some(ob) = std::path::Path::new(execroot.path_string())
@@ -1489,6 +1561,7 @@ pub(crate) fn finish_execution(
                 .and_then(|p| p.parent())
             {
                 shutdown_worker_pools(&ob.to_string_lossy());
+                refresh_snapshot_counters(&ob.to_string_lossy());
             }
         }
     }
@@ -1585,14 +1658,57 @@ pub(crate) fn finish_execution(
     // dependency surfaces through the roots that needed it (including aliases and runfiles).
     let mut failed_targets = HashSet::new();
     let mut failed_printable = HashSet::new();
+    let mut failed_aspects = Vec::new();
+    let mut validation_failed = HashSet::new();
+    let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
     for ct in targets
         .iter()
         .filter(|ct| top_level.contains(&ct.label.canonical_form()))
     {
+        // Actions registered by top-level aspects belong to the aspect, not to the target: their
+        // failure is reported as `Aspect ... failed to build`.
+        let mut aspect_outputs: HashSet<&str> = ct
+            .top_level_aspects
+            .iter()
+            .flat_map(|a| a.action_outputs.iter().map(String::as_str))
+            .collect();
+        if validation_aspect {
+            // The validation actions are requested through the `ValidateTarget` aspect, not as
+            // part of the target's own completion.
+            aspect_outputs.extend(
+                ct.output_groups
+                    .groups
+                    .get("_validation")
+                    .into_iter()
+                    .flatten()
+                    .map(|a| a.exec_path.path_string()),
+            );
+        }
+        let mut validation_aspect_failed = false;
+        for aspect in &ct.top_level_aspects {
+            let artifact_ok = |path: &str| sched.output_ok(path).unwrap_or(true);
+            let requested_artifacts_ok = aspect
+                .output_groups
+                .iter()
+                .filter(|(group, _)| crate::analysis_phase::requested_output_group(parsed, group))
+                .flat_map(|(_, files)| files)
+                .all(|a| artifact_ok(a.exec_path.path_string()));
+            if !requested_artifacts_ok || !aspect.action_outputs.iter().all(|p| artifact_ok(p)) {
+                if validation_aspect && aspect.name == "ValidateTarget" {
+                    // `BuildResultPrinter`: a target only succeeded if its validation aspect did
+                    // too, so the failure (possibly of a dependency's validation) fails the build.
+                    // The target itself still built, so its tests are not blocked.
+                    validation_aspect_failed = true;
+                } else {
+                    failed_aspects.push((ct.label.canonical_form(), aspect.name.clone()));
+                }
+            }
+        }
         let mut ok = ct
             .actions
             .iter()
             .flat_map(|a| a.outputs())
+            .filter(|o| !aspect_outputs.contains(o.exec_path.path_string()))
             .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
             && ct
                 .default_info
@@ -1639,25 +1755,40 @@ pub(crate) fn finish_execution(
         if !ok {
             failed_targets.insert(ct.label.canonical_form());
             failed_printable.insert(ct.label.canonical_form());
+        } else if validation_aspect_failed {
+            validation_failed.insert(ct.label.canonical_form());
+            failed_printable.insert(ct.label.canonical_form());
         }
     }
     // Under `--nokeep_going` the build is interrupted at the first failure: the other top-level
     // targets did not complete either and count as failed for `BuildResultPrinter`.
-    if !parsed.keep_going && !failed_printable.is_empty() {
+    if !parsed.keep_going && (!failed_printable.is_empty() || !failed_aspects.is_empty()) {
         for ct in targets
             .iter()
             .filter(|ct| top_level.contains(&ct.label.canonical_form()) && !ct.is_test)
+            // The target whose aspect failed itself completed.
+            .filter(|ct| {
+                let label = ct.label.canonical_form();
+                !failed_aspects.iter().any(|(l, _)| *l == label)
+            })
         {
             failed_printable.insert(ct.label.canonical_form());
         }
     }
-    let success = failed_targets.is_empty() && sched.cycle.is_none() && fatal.is_none();
+    let success = failed_targets.is_empty()
+        && failed_aspects.is_empty()
+        && validation_failed.is_empty()
+        && sched.cycle.is_none()
+        && fatal.is_none();
     BuildOutcome {
         success,
         total_actions: sched.actions.len(),
         executed_actions: sched.executed(),
         failed_targets,
         failed_printable,
+        failed_aspects,
+        validation_failed,
+        results_printed: false,
         action_stdout,
         schedule: sched,
         elapsed: started.elapsed(),
@@ -1981,7 +2112,10 @@ pub(crate) fn print_build_failure_trailer(
     } else {
         out.failed_printable.len()
     };
-    if (!parsed.keep_going || out.failed_printable.len() == 1) && total_requested <= show_result {
+    if !out.results_printed
+        && (!parsed.keep_going || out.failed_printable.len() == 1)
+        && total_requested <= show_result
+    {
         let mut labels: Vec<&String> = out.failed_printable.iter().collect();
         labels.sort();
         for l in labels {
@@ -2549,6 +2683,8 @@ pub(crate) struct TestPhaseInput<'a> {
     pub configured: &'a [ConfiguredTarget],
     pub pkg_targets: &'a HashMap<String, Target>,
     pub failed_targets: &'a HashSet<String>,
+    /// Targets that built but failed their validation aspect (`BuildOutcome::validation_failed`).
+    pub validation_failed: &'a HashSet<String>,
     /// Implicit dependencies built for coverage (`--coverage_report_generator` ...): not requested
     /// targets, so they get no baseline coverage.
     pub implicit_labels: &'a HashSet<String>,
@@ -4649,6 +4785,26 @@ pub(crate) fn run_tests(
         }
     }
 
+    // `AggregatingTestListener.differentialAnalyzeAndReport`: with the validation aspect, tests
+    // run regardless of validations, but a test whose target failed validation is reported as
+    // FAILED TO BUILD (NO STATUS without `--keep_going`) in the console summary only; the BEP
+    // events keep the real status.
+    let bep_results = results.clone();
+    for (label, status, result) in results.iter_mut() {
+        if input.validation_failed.contains(label) && *status != TestStatus::NoStatus {
+            *status = if !parsed.keep_going {
+                TestStatus::NoStatus
+            } else if (*status as i32) < TestStatus::FailedToBuild as i32 {
+                TestStatus::FailedToBuild
+            } else {
+                *status
+            };
+            if let Some(r) = result {
+                r.status = *status;
+            }
+        }
+    }
+
     // Summary lines.
     let summary_start = summary_out.len();
     let fmt = opt_last(parsed, "test_summary").unwrap_or_else(|| "short".into());
@@ -4926,7 +5082,7 @@ pub(crate) fn run_tests(
         }
         writeln(summary_out, &ansi.render(&message));
     }
-    for (label, status, r) in &results {
+    for (label, status, r) in &bep_results {
         let bep_status = {
             let n = status.name().replace(' ', "_");
             if [

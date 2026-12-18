@@ -437,6 +437,9 @@ pub fn eval_universal_function_with_semantics(
             if matches!(x, Value::Label(_)) {
                 attrs.retain(|name| label_attr_enabled(name, semantics));
             }
+            if let Value::ProviderInstance { provider_name, .. } = x {
+                attrs.retain(|name| !crate::platforms_api_guarded(provider_name, name, semantics));
+            }
             Ok(Some(Value::List(Arc::new(Mutex::new(
                 StarlarkList::new_in(
                     attrs.into_iter().map(Value::String).collect(),
@@ -619,7 +622,13 @@ pub fn eval_universal_function_with_semantics(
                         }
                     }
                 },
-                Value::ProviderInstance { fields, .. } => match fields.get(name) {
+                Value::ProviderInstance {
+                    fields,
+                    provider_name,
+                } => match fields
+                    .get(name)
+                    .filter(|_| !crate::platforms_api_guarded(provider_name, name, semantics))
+                {
                     Some(v) => Ok(Some(v.clone())),
                     None => match default {
                         Some(d) => Ok(Some(d)),
@@ -719,7 +728,13 @@ pub fn eval_universal_function_with_semantics(
             let res = match x {
                 Value::Struct(s) => s.visible_fields().any(|(k, _)| k == name),
                 Value::Dict(_) => DICT_METHODS.contains(&name),
-                Value::ProviderInstance { fields, .. } => fields.contains_key(name),
+                Value::ProviderInstance {
+                    fields,
+                    provider_name,
+                } => {
+                    fields.contains_key(name)
+                        && !crate::platforms_api_guarded(provider_name, name, semantics)
+                }
                 Value::Depset(_) => name == "to_list",
                 Value::Label(_) => {
                     label_attr_enabled(name, semantics)

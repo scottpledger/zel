@@ -1852,6 +1852,331 @@ fn print_relative_test_log_paths_uses_client_cwd_prefix_and_convenience_links() 
     }
 }
 
+fn write_top_level_aspect_ws(w: &Ws) {
+    w.write(
+        "BUILD",
+        "exports_files([\"asp.bzl\"])\ngenrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo hi > $@\")\n",
+    );
+    w.write(
+        "asp.bzl",
+        r#"
+def _impl(target, ctx):
+    out = ctx.actions.declare_file(target.label.name + ".asp")
+    ctx.actions.write(out, "aspect of " + str(target.label))
+    return [OutputGroupInfo(asp_out = depset([out]))]
+
+out_aspect = aspect(implementation = _impl)
+
+def _noop(target, ctx):
+    return []
+
+noop_aspect = aspect(implementation = _noop)
+
+def _fail(target, ctx):
+    out = ctx.actions.declare_file(target.label.name + ".fail")
+    ctx.actions.run_shell(outputs = [out], command = "echo boom >&2; exit 1")
+    return [OutputGroupInfo(fail_out = depset([out]))]
+
+fail_aspect = aspect(implementation = _fail)
+
+def _fail_g(target, ctx):
+    if target.label.name != "g":
+        return []
+    return _fail(target, ctx)
+
+fail_g_aspect = aspect(implementation = _fail_g)
+"#,
+    );
+}
+
+#[test]
+fn top_level_aspect_result_lines() {
+    let w = make_ws("top-level-aspect-results");
+    write_top_level_aspect_ws(&w);
+
+    // Default `--show_result=1`: the target and the aspect are over budget, so the aspect's
+    // `(nothing to build)` line is dropped.
+    let res = w.run(&["build", "--aspects=//:asp.bzl%noop_aspect", "//:g"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Target //:g up-to-date:\n  bazel-bin/g.txt\n"),
+        "{}",
+        res.err
+    );
+    assert!(!res.err.contains("Aspect "), "{}", res.err);
+
+    // A larger budget shows it, after the target lines.
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%noop_aspect",
+        "//:g",
+    ]);
+    assert!(
+        res.err.contains(
+            "Target //:g up-to-date:\n  bazel-bin/g.txt\nAspect //:asp.bzl%noop_aspect of //:g up-to-date (nothing to build)\n"
+        ),
+        "{}",
+        res.err
+    );
+
+    // `--hide_aspect_results` filters by aspect name.
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%noop_aspect",
+        "--hide_aspect_results=//:asp.bzl%noop_aspect",
+        "//:g",
+    ]);
+    assert!(!res.err.contains("Aspect "), "{}", res.err);
+
+    // The aspect's own output group artifacts are listed under the aspect, not the target.
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%out_aspect",
+        "--output_groups=asp_out",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err.contains(
+            "Target //:g up-to-date (nothing to build)\nAspect //:asp.bzl%out_aspect of //:g up-to-date:\n  bazel-bin/g.asp\n"
+        ),
+        "{}",
+        res.err
+    );
+
+    // Over the `--show_result` budget with non-empty results nothing is printed.
+    let res = w.run(&[
+        "build",
+        "--aspects=//:asp.bzl%out_aspect",
+        "--output_groups=+asp_out",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(!res.err.contains("up-to-date"), "{}", res.err);
+}
+
+#[test]
+fn top_level_aspect_failure_does_not_fail_the_target() {
+    let w = make_ws("top-level-aspect-failure");
+    write_top_level_aspect_ws(&w);
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%fail_aspect",
+        "--output_groups=+fail_out",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    let target = res.err.find("Target //:g up-to-date:").expect(&res.err);
+    let aspect = res
+        .err
+        .find("Aspect //:asp.bzl%fail_aspect of //:g failed to build")
+        .expect(&res.err);
+    assert!(target < aspect, "{}", res.err);
+    assert!(
+        !res.err.contains("Target //:g failed to build"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err
+            .contains("ERROR: Build did NOT complete successfully"),
+        "{}",
+        res.err
+    );
+
+    // Without `--keep_going` the failed aspect interrupts the build: other requested targets did
+    // not complete and are not reported as up to date.
+    w.write(
+        "BUILD",
+        "exports_files([\"asp.bzl\"])\ngenrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo hi > $@\")\ngenrule(name = \"g2\", outs = [\"g2.txt\"], cmd = \"echo hi > $@\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--nokeep_going",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%fail_g_aspect",
+        "--output_groups=+fail_out",
+        "//:g",
+        "//:g2",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Aspect //:asp.bzl%fail_g_aspect of //:g failed to build"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err.contains("Target //:g2 failed to build"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
+fn validation_aspect_is_not_printed() {
+    let w = make_ws("validation-aspect-results");
+    write_top_level_aspect_ws(&w);
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--aspects=ValidateTarget",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Aspect ValidateTarget of //:g up-to-date (nothing to build)"),
+        "{}",
+        res.err
+    );
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--experimental_use_validation_aspect",
+        "//:g",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.err.contains("Target //:g up-to-date:"), "{}", res.err);
+    assert!(!res.err.contains("ValidateTarget"), "{}", res.err);
+
+    // A failing validation fails the target through the validation aspect, which is never printed.
+    w.write(
+        "val.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.write(out, "x")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    ctx.actions.run_shell(outputs = [v], command = "echo validating >&2; exit 1")
+    return [DefaultInfo(files = depset([out])), OutputGroupInfo(_validation = depset([v]))]
+
+val_rule = rule(implementation = _impl)
+
+def _wrap(ctx):
+    return [DefaultInfo(files = ctx.attr.dep[DefaultInfo].files)]
+
+wrap_rule = rule(implementation = _wrap, attrs = {"dep": attr.label()})
+"#,
+    );
+    w.write(
+        "v/BUILD",
+        "load(\"//:val.bzl\", \"val_rule\")\nval_rule(name = \"v\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--experimental_use_validation_aspect",
+        "//v:v",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err.contains("Target //v:v failed to build"),
+        "{}",
+        res.err
+    );
+    assert!(!res.err.contains("Aspect ValidateTarget"), "{}", res.err);
+    // The validation of a dependency fails the root too.
+    w.write(
+        "w/BUILD",
+        "load(\"//:val.bzl\", \"wrap_rule\")\nwrap_rule(name = \"w\", dep = \"//v:v\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--experimental_use_validation_aspect",
+        "//w:w",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(!res.err.contains("//w:w up-to-date"), "{}", res.err);
+    let res = w.run(&[
+        "build",
+        "--experimental_use_validation_aspect",
+        "--norun_validations",
+        "//v:v",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+}
+
+#[test]
+fn validation_aspect_failures_do_not_block_tests() {
+    let w = make_ws("validation-aspect-tests");
+    w.write(
+        "val.bzl",
+        r##"
+def _impl(ctx):
+    exe = ctx.actions.declare_file(ctx.label.name + ".sh")
+    ctx.actions.write(exe, "#!/bin/sh\nexit 0\n", is_executable = True)
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    ctx.actions.run_shell(outputs = [v], command = "echo validating >&2; exit 1")
+    return [DefaultInfo(executable = exe), OutputGroupInfo(_validation = depset([v]))]
+
+val_test = rule(implementation = _impl, test = True)
+"##,
+    );
+    w.write(
+        "pkg/BUILD",
+        "load(\"//:val.bzl\", \"val_test\")\nval_test(name = \"t\")\n",
+    );
+    w.write("BUILD", "");
+    let log = w.ws.join("bazel-testlogs/pkg/t/test.log");
+
+    // Validation as an output group: the failed validation blocks the test.
+    let res = w.run(&["test", "--keep_going", "//pkg:t"]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    assert!(res.out.contains("FAILED TO BUILD"), "{}", res.out);
+    assert!(!log.exists(), "test must not have run");
+
+    // Validation as an aspect: the test still runs, the console reports it as FAILED TO BUILD
+    // with `--keep_going` (NO STATUS otherwise) and the build fails.
+    let res = w.run(&[
+        "test",
+        "--keep_going",
+        "--experimental_use_validation_aspect",
+        "//pkg:t",
+    ]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    assert!(log.exists(), "test must have run: {}", res.err);
+    assert!(res.out.contains("FAILED TO BUILD"), "{}", res.out);
+    assert!(
+        !res.err.contains("Target //pkg:t up-to-date"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err.contains("Target //pkg:t failed to build"),
+        "{}",
+        res.err
+    );
+
+    // A validation-only failure still counts as a failed top-level target for the partial-success
+    // message.
+    w.write(
+        "pkg/BUILD",
+        "load(\"//:val.bzl\", \"val_test\")\nval_test(name = \"t\")\nsh_test(name = \"ok\", srcs = [\"ok.sh\"])\n",
+    );
+    w.write("pkg/ok.sh", "#!/bin/sh\nexit 0\n");
+    let res = w.run(&[
+        "test",
+        "--keep_going",
+        "--experimental_use_validation_aspect",
+        "//pkg:t",
+        "//pkg:ok",
+    ]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Build succeeded for only 1 of 2 top-level targets"),
+        "{}",
+        res.err
+    );
+}
+
 #[test]
 fn test_nobuild_semantics_parity() {
     let w = make_ws("nobuild-parity");

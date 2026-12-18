@@ -156,6 +156,7 @@ zel_util::auto_codec!(BuildConfigurationKey {
     flag_transition_baseline,
     options,
     platforms,
+    exec_platform_suffix,
     exec_baseline,
     transition_changes,
     transition_baseline,
@@ -452,7 +453,18 @@ impl Encode for ConfiguredTarget {
             group.encode(w)?;
             encode_shared_map(targets, w)?;
         }
-        self.extra_make_variables.encode(w)
+        self.extra_make_variables.encode(w)?;
+        w.write_usize(self.top_level_aspects.len());
+        for aspect in &self.top_level_aspects {
+            aspect.name.encode(w)?;
+            aspect.action_outputs.encode(w)?;
+            w.write_usize(aspect.output_groups.len());
+            for (group, files) in &aspect.output_groups {
+                group.encode(w)?;
+                files.encode(w)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -553,6 +565,25 @@ impl Decode for ConfiguredTarget {
                 map
             },
             extra_make_variables: Decode::decode(r)?,
+            top_level_aspects: {
+                let len = r.read_len()?;
+                let mut aspects = Vec::new();
+                for _ in 0..len {
+                    let name = String::decode(r)?;
+                    let action_outputs = Decode::decode(r)?;
+                    let groups = r.read_len()?;
+                    let mut output_groups = Vec::new();
+                    for _ in 0..groups {
+                        output_groups.push((String::decode(r)?, Decode::decode(r)?));
+                    }
+                    aspects.push(crate::TopLevelAspect {
+                        name,
+                        action_outputs,
+                        output_groups,
+                    });
+                }
+                aspects
+            },
         })
     }
 }
@@ -717,6 +748,11 @@ mod tests {
         });
         ct.instrumented_files = Some(InstrumentedFiles::default());
         ct.aspect_name = Some("//a:b.bzl%asp".into());
+        ct.top_level_aspects = vec![crate::TopLevelAspect {
+            name: "//a:b.bzl%asp".into(),
+            action_outputs: vec!["bazel-out/k8-fastbuild/bin/a/o.asp".into()],
+            output_groups: vec![("asp_out".into(), vec![src.clone()])],
+        }];
         ct.alias_chain = vec![label("//pkg:alias")];
         ct.actual_label = Some(label("//pkg:real"));
         ct.actual_rule_class = Some("cc_library".into());

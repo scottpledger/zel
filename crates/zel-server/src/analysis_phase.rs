@@ -1019,7 +1019,7 @@ impl BlazeRuntime {
         };
         let can_reuse_resolver = self.skyframe.is_tracking_incremental_state()
             && !parsed.get_bool("discard_analysis_cache").unwrap_or(false)
-            && opt_list(parsed, "aspects").is_empty()
+            && top_level_aspect_specs(parsed).is_empty()
             && opt_list(parsed, "exec_aspects").is_empty()
             && self.last_resolver_gen.load(Ordering::SeqCst)
                 == self.state_generation.load(Ordering::SeqCst);
@@ -1057,7 +1057,7 @@ impl BlazeRuntime {
         match &cache_session {
             Some(session) => session.attach(
                 &resolver,
-                !opt_list(parsed, "aspects").is_empty()
+                !top_level_aspect_specs(parsed).is_empty()
                     || !opt_list(parsed, "exec_aspects").is_empty(),
             ),
             // Resolvers are reused across commands on a warm server.
@@ -1113,7 +1113,8 @@ impl BlazeRuntime {
         // `--aspects=//pkg:file.bzl%name,...` (top-level aspects) with `--aspects_parameters`.
         let rel = self.command_relative_dir(parsed);
         let mut aspects = Vec::new();
-        for spec in opt_list(parsed, "aspects") {
+        let aspect_specs = top_level_aspect_specs(parsed);
+        for spec in aspect_specs.iter().cloned() {
             if spec == "ValidateTarget" {
                 aspects.push(zel_starlark::Value::Host("native_aspect".into(), spec));
                 continue;
@@ -1151,7 +1152,7 @@ impl BlazeRuntime {
                 }
                 Err(e) if e.contains("no such target") => {
                     let file = spec.rsplit_once('%').map(|(f, _)| f).unwrap_or(&spec);
-                    let all = opt_list(parsed, "aspects").join(", ");
+                    let all = aspect_specs.join(", ");
                     let on = roots
                         .first()
                         .map(|r| r.label().canonical_form())
@@ -2704,9 +2705,8 @@ fn select_actions(
                 }
             }
         }
-        let run_validations = crate::exec_phase::opt_bool(parsed, "run_validations", true);
         for (g, files) in &ct.output_groups.groups {
-            if (g == "_validation" && run_validations) || selected_group(parsed, g) {
+            if requested_output_group(parsed, g) {
                 for a in files {
                     push_art(&mut work, a.exec_path.path_string());
                 }
@@ -2789,6 +2789,35 @@ fn select_actions(
         out.push(c);
     }
     out
+}
+
+/// `BuildRequest.useValidationAspect`: validations run and are collected by the native
+/// `ValidateTarget` aspect instead of the `_validation` output group.
+pub(crate) fn use_validation_aspect(parsed: &ParsedCommandOptions) -> bool {
+    crate::exec_phase::opt_bool(parsed, "run_validations", true)
+        && crate::exec_phase::opt_bool(parsed, "experimental_use_validation_aspect", false)
+}
+
+/// `BuildRequest.getAspects`: `--aspects`, plus `ValidateTarget` when [`use_validation_aspect`].
+pub(crate) fn top_level_aspect_specs(parsed: &ParsedCommandOptions) -> Vec<String> {
+    let mut specs = opt_list(parsed, "aspects");
+    if use_validation_aspect(parsed) && !specs.iter().any(|s| s == "ValidateTarget") {
+        specs.push("ValidateTarget".to_string());
+    }
+    specs
+}
+
+/// Whether artifacts of `group` are requested for top-level targets and aspects
+/// (`TopLevelArtifactContext.outputGroups`): the `--output_groups` selection plus the validation
+/// group, which is requested regardless of that selection.
+pub(crate) fn requested_output_group(parsed: &ParsedCommandOptions, group: &str) -> bool {
+    let validation_group = if use_validation_aspect(parsed) {
+        "_validation_top_level_INTERNAL_"
+    } else {
+        "_validation"
+    };
+    (group == validation_group && crate::exec_phase::opt_bool(parsed, "run_validations", true))
+        || selected_group(parsed, group)
 }
 
 /// `--output_groups` selection (`BuildRequestOptions.outputGroups`): values without a `+`/`-`
