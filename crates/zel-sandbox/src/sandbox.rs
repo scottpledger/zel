@@ -3834,9 +3834,8 @@ mod windows_sandbox_tests {
 
 /// Collects the targets (both as named and canonicalized) of symlinks found in the execroot, so
 /// that those living under `/tmp` can be kept visible inside the hermetic `/tmp`. The walk does
-/// not follow symlinks, is depth-bounded and skips `bazel-out` (outputs hold no workspace links).
+/// not follow symlinks (so it cannot loop), has no depth bound and skips `bazel-out` (outputs hold no workspace links).
 fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    const MAX_DEPTH: usize = 4;
     let Ok(rd) = std::fs::read_dir(dir) else {
         return;
     };
@@ -3855,10 +3854,7 @@ fn collect_execroot_symlink_targets(dir: &Path, depth: usize, out: &mut Vec<Path
             if let Ok(real) = std::fs::canonicalize(&path) {
                 out.push(real);
             }
-        } else if ft.is_dir()
-            && depth < MAX_DEPTH
-            && !(depth == 0 && ent.file_name() == "bazel-out")
-        {
+        } else if ft.is_dir() && !(depth == 0 && ent.file_name() == "bazel-out") {
             collect_execroot_symlink_targets(&path, depth + 1, out);
         }
     }
