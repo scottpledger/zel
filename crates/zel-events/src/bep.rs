@@ -766,10 +766,15 @@ impl BuildEventTransport for MemoryTransport {
 /// `--bes_outerr_chunk_size` default (2^20).
 pub const DEFAULT_OUTERR_CHUNK_SIZE: usize = 1 << 20;
 
+/// `--bes_outerr_buffer_size` default.
+pub const DEFAULT_OUTERR_BUFFER_SIZE: usize = 10240;
+
 #[derive(Default)]
 struct State {
     /// `--bes_outerr_chunk_size`; `0` means the default.
     outerr_chunk_size: usize,
+    /// `--bes_outerr_buffer_size`; `0` means the default.
+    outerr_buffer_size: usize,
     frontier: Option<HashSet<Vec<u8>>>,
     posted: HashSet<Vec<u8>>,
     progress_count: i32,
@@ -858,20 +863,63 @@ impl BuildEventStreamer {
 
     /// Records build stdout to be carried by the next progress event.
     pub fn report_stdout(&self, s: &str) {
-        let mut st = self.state.lock().unwrap();
-        if st.final_events_to_come.is_some() || s.is_empty() {
-            return;
-        }
-        st.out_chunks.push(s.to_string());
+        self.buffer_outerr(s, false);
     }
 
     /// Records build stderr to be carried by the next progress event.
     pub fn report_stderr(&self, s: &str) {
-        let mut st = self.state.lock().unwrap();
-        if st.final_events_to_come.is_some() || s.is_empty() {
+        self.buffer_outerr(s, true);
+    }
+
+    /// `SynchronizedOutputStream.write`: a write is buffered when it keeps the stream below
+    /// `--bes_outerr_buffer_size` (or the stream is empty, so a single write is never split);
+    /// otherwise the buffered output is flushed as a progress event first. Reaching the size after
+    /// a write flushes too.
+    fn buffer_outerr(&self, s: &str, is_stderr: bool) {
+        if s.is_empty() {
             return;
         }
-        st.err_chunks.push(s.to_string());
+        loop {
+            let mut should_flush = false;
+            let mut wrote = false;
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.final_events_to_come.is_some() {
+                    return;
+                }
+                let max = if st.outerr_buffer_size == 0 {
+                    DEFAULT_OUTERR_BUFFER_SIZE
+                } else {
+                    st.outerr_buffer_size
+                };
+                let chunks = if is_stderr {
+                    &mut st.err_chunks
+                } else {
+                    &mut st.out_chunks
+                };
+                let count: usize = chunks.iter().map(String::len).sum();
+                if count + s.len() < max || count == 0 {
+                    chunks.push(s.to_string());
+                    wrote = true;
+                    if count + s.len() >= max {
+                        should_flush = true;
+                    }
+                } else {
+                    should_flush = true;
+                }
+            }
+            if should_flush {
+                self.flush();
+            }
+            if wrote {
+                return;
+            }
+        }
+    }
+
+    /// Sets `--bes_outerr_buffer_size`.
+    pub fn set_outerr_buffer_size(&self, size: usize) {
+        self.state.lock().unwrap().outerr_buffer_size = size;
     }
 
     fn send_all(&self, ev: &Msg) {
@@ -906,14 +954,25 @@ impl BuildEventStreamer {
         out
     }
 
-    fn take_out_err(st: &mut State) -> Vec<(String, String)> {
-        // The UI's buffered output reaches the streamer as one chunk per stream, which is then
-        // split to at most `--bes_outerr_chunk_size` bytes per progress event.
-        let max = if st.outerr_chunk_size == 0 {
+    /// `SynchronizedOutputStream`: pieces are at most `max(chunk size, buffer size)` bytes.
+    fn max_chunk(st: &State) -> usize {
+        let chunk = if st.outerr_chunk_size == 0 {
             DEFAULT_OUTERR_CHUNK_SIZE
         } else {
             st.outerr_chunk_size
         };
+        let buffer = if st.outerr_buffer_size == 0 {
+            DEFAULT_OUTERR_BUFFER_SIZE
+        } else {
+            st.outerr_buffer_size
+        };
+        chunk.max(buffer)
+    }
+
+    fn take_out_err(st: &mut State) -> Vec<(String, String)> {
+        // The UI's buffered output reaches the streamer as one chunk per stream, which is then
+        // split to at most `--bes_outerr_chunk_size` bytes per progress event.
+        let max = Self::max_chunk(st);
         let join = |v: Vec<String>| {
             if v.len() > 1 {
                 Self::split_chunks(v.concat(), max)
@@ -1029,11 +1088,7 @@ impl BuildEventStreamer {
                     // The UI writes its buffered output as one chunk per stream, so everything
                     // pending is carried by a single progress event.
                     // `--bes_outerr_chunk_size` still bounds each piece.
-                    let max = if st.outerr_chunk_size == 0 {
-                        DEFAULT_OUTERR_CHUNK_SIZE
-                    } else {
-                        st.outerr_chunk_size
-                    };
+                    let max = Self::max_chunk(st);
                     let o: String = chain.iter().map(|p| p.0.as_str()).collect();
                     let e: String = chain.iter().map(|p| p.1.as_str()).collect();
                     let o = if o.is_empty() {
@@ -2471,6 +2526,9 @@ pub struct BepOptions {
     pub bes_check_preceding_lifecycle_events: bool,
     /// `--bes_outerr_chunk_size`: maximal size of stdout or stderr in a single progress event.
     pub bes_outerr_chunk_size: usize,
+    /// `--bes_outerr_buffer_size`: maximal size of stdout or stderr buffered before it is
+    /// reported as a progress event.
+    pub bes_outerr_buffer_size: usize,
     pub project_id: Option<String>,
     /// Remote ByteStream URI prefix (`<authority>[/<instance>]`) used when
     /// `--build_event_*_file_path_conversion` is enabled (`ByteStreamBuildEventArtifactUploader`).
@@ -2644,6 +2702,10 @@ impl BepOptions {
             bes_system_keywords: split_comma_keywords(get_all("bes_system_keywords")),
             bes_lifecycle_events: b("bes_lifecycle_events", true),
             bes_check_preceding_lifecycle_events: b("bes_check_preceding_lifecycle_events", false),
+            bes_outerr_buffer_size: get("bes_outerr_buffer_size")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|n| *n > 0)
+                .map_or(DEFAULT_OUTERR_BUFFER_SIZE, |n| n as usize),
             bes_outerr_chunk_size: get("bes_outerr_chunk_size")
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .filter(|n| *n > 0)
@@ -2829,6 +2891,7 @@ mod tests {
     fn outerr_is_split_into_chunk_size_pieces_on_char_boundaries() {
         let mut st = State {
             outerr_chunk_size: 4,
+            outerr_buffer_size: 1,
             ..State::default()
         };
         st.out_chunks.push("abcdefghij".to_string());
@@ -2872,6 +2935,7 @@ mod tests {
     fn progress_events_respect_outerr_chunk_size() {
         let (s, mem) = streamer();
         s.set_outerr_chunk_size(4);
+        s.set_outerr_buffer_size(1);
         s.post(BepBuilder::build_started(
             "u",
             1_700_000_000_123,
@@ -2906,9 +2970,56 @@ mod tests {
     }
 
     #[test]
+    fn outerr_is_flushed_once_the_buffer_size_is_reached() {
+        let (s, mem) = streamer();
+        s.set_outerr_buffer_size(8);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        let stderr_pieces = || -> Vec<String> {
+            mem.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| {
+                    e.get_msg("progress")
+                        .map(|p| p.get_str("stderr").to_string())
+                })
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        s.report_stderr("abc");
+        assert!(stderr_pieces().is_empty(), "below the buffer size");
+        // 3 + 6 >= 8: the buffered output is flushed first; the write is then buffered alone.
+        s.report_stderr("defghi");
+        assert_eq!(stderr_pieces(), vec!["abc".to_string()]);
+        // A buffered write that reaches the size flushes right away.
+        s.report_stderr("jklmnopq");
+        assert_eq!(
+            stderr_pieces(),
+            vec![
+                "abc".to_string(),
+                "defghi".to_string(),
+                "jklmnopq".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn unannounced_event_is_chained_only_after_the_last_output_chunk() {
         let (s, mem) = streamer();
         s.set_outerr_chunk_size(4);
+        s.set_outerr_buffer_size(1);
         s.post(BepBuilder::build_started(
             "u",
             1_700_000_000_123,

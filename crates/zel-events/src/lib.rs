@@ -375,6 +375,7 @@ struct BepState {
     transports: Vec<Arc<dyn BuildEventTransport>>,
     publish_all_actions: bool,
     outerr_chunk_size: usize,
+    outerr_buffer_size: usize,
 }
 
 /// Collects events, dispatches them to handlers while the build progresses, and owns the
@@ -416,6 +417,7 @@ impl Default for Reporter {
                 transports: Vec::new(),
                 publish_all_actions: false,
                 outerr_chunk_size: 0,
+                outerr_buffer_size: 0,
             }),
             invocation_id: Mutex::new("cmd-0".to_string()),
             build_request_id: Mutex::new(None),
@@ -706,6 +708,7 @@ impl Reporter {
         let mut st = self.bep.lock().unwrap();
         st.publish_all_actions = opts.publish_all_actions;
         st.outerr_chunk_size = opts.bes_outerr_chunk_size;
+        st.outerr_buffer_size = opts.bes_outerr_buffer_size;
         for r in opts.open_file_transports() {
             match r {
                 Ok(t) => st.transports.push(t),
@@ -728,6 +731,7 @@ impl Reporter {
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
         s.set_outerr_chunk_size(st.outerr_chunk_size);
+        s.set_outerr_buffer_size(st.outerr_buffer_size);
         let handlers = self.handlers.clone();
         s.set_transport_closed_listener(Arc::new(move |id| {
             for h in handlers.lock().unwrap().clone() {
