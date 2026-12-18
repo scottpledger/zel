@@ -2012,10 +2012,23 @@ ext = module_extension(implementation = _ext_impl)
             append_fetch = starlark_append_line_exec("rctx", &fetch_log, "fetch"),
         ),
     );
+    // No shell action: the test must also run on Windows runners without `cat`.
+    w.write(
+        "defs.bzl",
+        r#"
+def _emit_impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".out")
+    ctx.actions.expand_template(template = ctx.file.src, output = out, substitutions = {})
+    return [DefaultInfo(files = depset([out]))]
+
+emit = rule(implementation = _emit_impl, attrs = {"src": attr.label(allow_single_file = True)})
+"#,
+    );
     w.write(
         "BUILD",
         r#"
-genrule(name = "app", srcs = ["@scan//:names.txt"], outs = ["app.out"], cmd = "cat $< > $@")
+load("//:defs.bzl", "emit")
+emit(name = "app", src = "@scan//:names.txt")
 "#,
     );
 
