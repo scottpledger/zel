@@ -218,7 +218,7 @@ impl Node {
     }
 }
 
-/// Result of `InMemoryMemoizingEvaluator::graph_stats`.
+/// Result of `InMemoryMemoizingEvaluator::graph_stats`: counts per SkyFunction since the previous call.
 #[derive(Debug, Default, Clone)]
 pub struct GraphStats {
     pub node_count: usize,
@@ -235,8 +235,9 @@ pub struct GraphStats {
 #[derive(Default)]
 struct Graph {
     nodes: HashMap<SkyKey, Node>,
-    /// Per-function count of nodes dirtied since the last `graph_stats`.
-    dirtied: std::collections::BTreeMap<&'static str, i64>,
+    /// Per-function counts accumulated over every evaluation since the last `graph_stats`
+    /// (a command evaluates several times, and a cached evaluation still advances the version).
+    tally: GraphStats,
 }
 
 impl Graph {
@@ -260,11 +261,14 @@ impl Graph {
             if already && node.value.is_some() {
                 continue;
             }
+            if node.dirty == Dirty::Clean {
+                // Only a clean node is newly dirtied; an upgrade to NeedsRebuild is not recounted.
+                *self.tally.dirtied.entry(k.function_name().0).or_insert(0) += 1;
+            }
             if node.dirty == Dirty::Clean || target == Dirty::NeedsRebuild {
                 node.dirty = target;
             }
             n += 1;
-            *self.dirtied.entry(k.function_name().0).or_insert(0) += 1;
             for r in node.rdeps.iter() {
                 stack.push((r.clone(), false));
             }
@@ -639,27 +643,9 @@ impl InMemoryMemoizingEvaluator {
     /// Per-function counts of the nodes (re)evaluated and changed by the last completed
     /// evaluation (`EvaluationStats.evaluated()` / `changed()`), plus the graph size.
     pub fn graph_stats(&self) -> GraphStats {
-        let version = self.version();
         let mut core = self.core.lock().unwrap();
-        let mut stats = GraphStats {
-            node_count: core.graph.nodes.len(),
-            dirtied: std::mem::take(&mut core.graph.dirtied),
-            ..Default::default()
-        };
-        for (key, node) in &core.graph.nodes {
-            let name = key.function_name().0;
-            if node.last_evaluated == version {
-                *stats.evaluated.entry(name).or_insert(0) += 1;
-                if node.last_changed == version {
-                    *stats.built.entry(name).or_insert(0) += 1;
-                } else {
-                    *stats.cleaned.entry(name).or_insert(0) += 1;
-                }
-            }
-            if node.last_changed == version {
-                *stats.changed.entry(name).or_insert(0) += 1;
-            }
-        }
+        let mut stats = std::mem::take(&mut core.graph.tally);
+        stats.node_count = core.graph.nodes.len();
         stats
     }
 
@@ -724,6 +710,13 @@ impl InMemoryMemoizingEvaluator {
             node.last_evaluated = next;
             node.dirty = Dirty::Clean;
             let rdeps: Vec<SkyKey> = node.rdeps.iter().cloned().collect();
+            // A changed injected value is a changed value, but nothing was built or evaluated.
+            *core
+                .graph
+                .tally
+                .changed
+                .entry(key.function_name().0)
+                .or_insert(0) += 1;
             core.graph.mark_dirty(&rdeps, false);
         } else {
             node.dirty = Dirty::Clean;
@@ -1111,6 +1104,22 @@ impl InMemoryMemoizingEvaluator {
         core.change_log
             .pruned
             .extend(run.stats.pruned.iter().cloned());
+        {
+            let t = &mut core.graph.tally;
+            let bump = |m: &mut std::collections::BTreeMap<&'static str, i64>, k: &SkyKey| {
+                *m.entry(k.function_name().0).or_insert(0) += 1;
+            };
+            for k in &run.stats.evaluated {
+                bump(&mut t.evaluated, k);
+            }
+            for c in &run.stats.changed {
+                bump(&mut t.changed, &c.key);
+                bump(&mut t.built, &c.key);
+            }
+            for k in run.stats.cleaned.iter().chain(&run.stats.pruned) {
+                bump(&mut t.cleaned, k);
+            }
+        }
         let mut result = EvaluationResult {
             values: HashMap::new(),
             errors: HashMap::new(),
