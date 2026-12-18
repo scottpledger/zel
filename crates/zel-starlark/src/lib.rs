@@ -4621,6 +4621,42 @@ impl EvalContext {
                 fields,
                 provider_name,
             } => {
+                // `FeatureFlagInfo.is_valid_value(value)`: a method of the builtin provider.
+                if provider_name == "FeatureFlagInfo"
+                    && method == "is_valid_value"
+                    && !fields.contains_key(method)
+                {
+                    if !kw_args.is_empty() || pos_args.len() != 1 {
+                        return Err(StarlarkError(format!(
+                            "{loc}: is_valid_value() accepts exactly 1 positional argument"
+                        )));
+                    }
+                    let Value::String(s) = &pos_args[0] else {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to is_valid_value(), parameter 'value' got value of type '{}', want 'string'",
+                            pos_args[0].type_name()
+                        )));
+                    };
+                    // Starlark-constructed instances accept every value; the native
+                    // `config_feature_flag` provider restricts to its `valid_values`.
+                    return Ok(Value::Bool(match fields.get("valid_values") {
+                        Some(valid @ (Value::List(_) | Value::Tuple(_) | Value::Set(_))) => {
+                            match valid {
+                                Value::Set(set) => set
+                                    .lock()
+                                    .unwrap()
+                                    .elements
+                                    .iter()
+                                    .any(|x| x.as_str() == Some(s.as_str())),
+                                _ => crate::eval::builtins::value_to_sequence(valid)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|x| x.as_str() == Some(s.as_str())),
+                            }
+                        }
+                        _ => true,
+                    }));
+                }
                 // Callable field of a provider instance (`info.execution_info()`).
                 match fields.get(method) {
                     Some(
@@ -5451,13 +5487,21 @@ fn construct_native_provider(
             Ok(out)
         }
         "FeatureFlagInfo" => {
-            if !eval_pos.is_empty() {
+            if eval_pos.len() > 1 {
                 return Err(StarlarkError(
-                    "FeatureFlagInfo() accepts no positional arguments".to_string(),
+                    "FeatureFlagInfo() accepts at most 1 positional argument".to_string(),
                 ));
             }
+            if let Some(v) = eval_pos.first() {
+                if eval_kw.contains_key("value") {
+                    return Err(StarlarkError(
+                        "FeatureFlagInfo() got multiple values for parameter 'value'".to_string(),
+                    ));
+                }
+                eval_kw.insert("value".to_string(), v.clone());
+            }
             for k in eval_kw.keys() {
-                if k != "value" && k != "error" && k != "valid_values" {
+                if k != "value" && k != "error" {
                     return Err(StarlarkError(format!(
                         "FeatureFlagInfo() got unexpected keyword argument '{k}'"
                     )));
