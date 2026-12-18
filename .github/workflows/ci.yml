@@ -61,6 +61,7 @@ jobs:
     outputs:
       all: ${{ steps.m.outputs.all }}
       unix: ${{ steps.m.outputs.unix }}
+      tests: ${{ steps.m.outputs.tests }}
       macos: ${{ steps.m.outputs.macos }}
     env:
       RUN_MACOS: >-
@@ -84,6 +85,8 @@ jobs:
           if [ "$RUN_MACOS" = true ]; then all="$all,$mac"; unix="$unix,$mac"; fi
           echo "all=[$all]" >> "$GITHUB_OUTPUT"
           echo "unix=[$unix]" >> "$GITHUB_OUTPUT"
+          # One entry per (os, shard): `include` + a `shard` axis would merge entries across OSes.
+          echo "tests=$(echo "[$all]" | jq -c '[.[] | . + {shard: 1}, . + {shard: 2}]')" >> "$GITHUB_OUTPUT"
           echo "macos=$RUN_MACOS" >> "$GITHUB_OUTPUT"
 
   # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
@@ -252,8 +255,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: |
-            ~/.cache/zel-selfhost-repo
-            ~/.cache/zel-selfhost-disk
+            ${{ runner.temp }}/zel-selfhost-cache/repo
+            ${{ runner.temp }}/zel-selfhost-cache/disk
           key: zel-selfhost-${{ matrix.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
           restore-keys: |
             zel-selfhost-${{ matrix.os }}-
@@ -266,7 +269,8 @@ jobs:
           # Unique per job so concurrent runners on one machine never share an output base.
           OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
           trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
-          CACHE_FLAGS="--repository_cache=$HOME/.cache/zel-selfhost-repo --disk_cache=$HOME/.cache/zel-selfhost-disk"
+          # runner.temp is private to this runner instance, so concurrent runners on the Studio never share these.
+          CACHE_FLAGS="--repository_cache=$RUNNER_TEMP/zel-selfhost-cache/repo --disk_cache=$RUNNER_TEMP/zel-selfhost-cache/disk"
           ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
           ./target/debug/zel --output_base="$OB" build $CACHE_FLAGS //crates:zel
           ./target/debug/zel --output_base="$OB" shutdown || true
@@ -403,8 +407,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(needs.plan.outputs.all) }}
-        shard: [1, 2]
+        include: ${{ fromJSON(needs.plan.outputs.tests) }}
     env:
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -450,6 +453,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       OS: ubuntu-latest
       EXPECTED: 'true'
+      EXPECTED_JOBS: 4
     steps:
       - name: Require every ubuntu-latest job to pass
         run: |
@@ -461,6 +465,8 @@ jobs:
             [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
             echo "$OS not planned for this run"; exit 0
           fi
+          n=$(echo "$jobs" | wc -l)
+          if [ "$n" != "$EXPECTED_JOBS" ]; then echo "expected $EXPECTED_JOBS $OS jobs, found $n" >&2; exit 1; fi
           if echo "$jobs" | grep -qv '^success'; then exit 1; fi
 
   gate-windows:
@@ -475,6 +481,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       OS: windows-latest
       EXPECTED: 'true'
+      EXPECTED_JOBS: 3
     steps:
       - name: Require every windows-latest job to pass
         run: |
@@ -486,6 +493,8 @@ jobs:
             [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
             echo "$OS not planned for this run"; exit 0
           fi
+          n=$(echo "$jobs" | wc -l)
+          if [ "$n" != "$EXPECTED_JOBS" ]; then echo "expected $EXPECTED_JOBS $OS jobs, found $n" >&2; exit 1; fi
           if echo "$jobs" | grep -qv '^success'; then exit 1; fi
 
   gate-macos:
@@ -500,6 +509,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       OS: macos-latest
       EXPECTED: ${{ needs.plan.outputs.macos }}
+      EXPECTED_JOBS: 4
     steps:
       - name: Require every macos-latest job to pass
         run: |
@@ -511,6 +521,8 @@ jobs:
             [ "$EXPECTED" = true ] && { echo "no $OS jobs found" >&2; exit 1; }
             echo "$OS not planned for this run"; exit 0
           fi
+          n=$(echo "$jobs" | wc -l)
+          if [ "$n" != "$EXPECTED_JOBS" ]; then echo "expected $EXPECTED_JOBS $OS jobs, found $n" >&2; exit 1; fi
           if echo "$jobs" | grep -qv '^success'; then exit 1; fi
 
   windows-arm64-launcher:
