@@ -773,8 +773,9 @@ pub const DEFAULT_OUTERR_BUFFER_SIZE: usize = 10240;
 struct State {
     /// `--bes_outerr_chunk_size`; `0` means the default.
     outerr_chunk_size: usize,
-    /// `--bes_outerr_buffer_size`; `0` means the default.
-    outerr_buffer_size: usize,
+    /// `--bes_outerr_buffer_size`; `None` means the default (`0` is a valid explicit size that
+    /// flushes every write).
+    outerr_buffer_size: Option<usize>,
     frontier: Option<HashSet<Vec<u8>>>,
     posted: HashSet<Vec<u8>>,
     progress_count: i32,
@@ -887,11 +888,7 @@ impl BuildEventStreamer {
                 if st.final_events_to_come.is_some() {
                     return;
                 }
-                let max = if st.outerr_buffer_size == 0 {
-                    DEFAULT_OUTERR_BUFFER_SIZE
-                } else {
-                    st.outerr_buffer_size
-                };
+                let max = st.outerr_buffer_size.unwrap_or(DEFAULT_OUTERR_BUFFER_SIZE);
                 let chunks = if is_stderr {
                     &mut st.err_chunks
                 } else {
@@ -919,7 +916,7 @@ impl BuildEventStreamer {
 
     /// Sets `--bes_outerr_buffer_size`.
     pub fn set_outerr_buffer_size(&self, size: usize) {
-        self.state.lock().unwrap().outerr_buffer_size = size;
+        self.state.lock().unwrap().outerr_buffer_size = Some(size);
     }
 
     fn send_all(&self, ev: &Msg) {
@@ -961,12 +958,7 @@ impl BuildEventStreamer {
         } else {
             st.outerr_chunk_size
         };
-        let buffer = if st.outerr_buffer_size == 0 {
-            DEFAULT_OUTERR_BUFFER_SIZE
-        } else {
-            st.outerr_buffer_size
-        };
-        chunk.max(buffer)
+        chunk.max(st.outerr_buffer_size.unwrap_or(DEFAULT_OUTERR_BUFFER_SIZE))
     }
 
     fn take_out_err(st: &mut State) -> Vec<(String, String)> {
@@ -2704,8 +2696,7 @@ impl BepOptions {
             bes_check_preceding_lifecycle_events: b("bes_check_preceding_lifecycle_events", false),
             bes_outerr_buffer_size: get("bes_outerr_buffer_size")
                 .and_then(|v| v.trim().parse::<i64>().ok())
-                .filter(|n| *n > 0)
-                .map_or(DEFAULT_OUTERR_BUFFER_SIZE, |n| n as usize),
+                .map_or(DEFAULT_OUTERR_BUFFER_SIZE, |n| n.max(0) as usize),
             bes_outerr_chunk_size: get("bes_outerr_chunk_size")
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .filter(|n| *n > 0)
@@ -2891,7 +2882,7 @@ mod tests {
     fn outerr_is_split_into_chunk_size_pieces_on_char_boundaries() {
         let mut st = State {
             outerr_chunk_size: 4,
-            outerr_buffer_size: 1,
+            outerr_buffer_size: Some(1),
             ..State::default()
         };
         st.out_chunks.push("abcdefghij".to_string());
@@ -3013,6 +3004,37 @@ mod tests {
                 "jklmnopq".to_string()
             ]
         );
+    }
+
+    #[test]
+    fn zero_buffer_size_flushes_every_write() {
+        let (s, mem) = streamer();
+        s.set_outerr_buffer_size(0);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        s.report_stderr("abc");
+        let n = mem
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.get_msg("progress")
+                    .is_some_and(|p| p.get_str("stderr") == "abc")
+            })
+            .count();
+        assert_eq!(n, 1);
     }
 
     #[test]
