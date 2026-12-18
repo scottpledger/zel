@@ -1653,6 +1653,14 @@ impl BuildObserver {
                 }
             }
             self.reporter.post_bep_node(node);
+            // `TargetSummaryPublisher`: tests publish theirs once the `TestSummary` is known.
+            if self.reporter.publish_target_summaries()
+                && (!success || !test_units.contains_key(&l))
+            {
+                self.reporter.post_bep_node(BepBuilder::target_summary(
+                    &l, &cfg_id, success, false, None,
+                ));
+            }
         }
     }
 
