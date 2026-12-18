@@ -1,0 +1,20 @@
+# Pinned toolchain for CI and local dev. CI installs this with jdx/mise-action
+# (see .github/actions/setup-deps); self-hosted runner images (e.g. Tart VMs) can run
+# `mise install` against the same file. mise.lock pins exact artifacts + checksums.
+#
+# Rust is a pinned current stable for the Cargo build, tests and releases. (A debug `zel`
+# built with 1.85.0 -- the Bazel toolchain version in MODULE.bazel, still used by the lint
+# job via MISE_RUST_VERSION -- ran the self-host Bazel build ~3x slower.) C/C++ toolchains
+# intentionally stay on the host / Bazel's own detection.
+[settings]
+lockfile = true
+
+[tools]
+rust = { version = "1.100.1", profile = "minimal", components = "rustfmt,clippy", targets = "aarch64-unknown-linux-gnu" }
+java = "temurin-17"
+python = "3.13"
+go = "1.23"
+bazelisk = "1.27.0"
+# Matches third_party/bcr/protobuf/33.4. zel-proto's schema_roundtrip test silently
+# skips its protoc cross-check when protoc is missing, so it must be pinned.
+protoc = "33.4"
