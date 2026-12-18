@@ -2007,6 +2007,40 @@ fn top_level_aspect_bep_events() {
         std::fs::read_to_string(&bep).unwrap()
     );
 
+    // A failing validation completes the `ValidateTarget` aspect unsuccessfully.
+    w.write(
+        "val.bzl",
+        r##"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(out, "x")
+    v = ctx.actions.declare_file(ctx.label.name + ".validation")
+    ctx.actions.run_shell(outputs = [v], command = "exit 1")
+    return [DefaultInfo(files = depset([out])), OutputGroupInfo(_validation = depset([v]))]
+
+val_rule = rule(implementation = _impl)
+"##,
+    );
+    w.write(
+        "pkg/BUILD",
+        "load(\"//:val.bzl\", \"val_rule\")\nval_rule(name = \"v\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        &bep_arg,
+        "--keep_going",
+        "--experimental_use_validation_aspect",
+        "//pkg:v",
+    ]);
+    assert_ne!(res.code, 0, "{}", res.err);
+    assert!(
+        events("\"completed\":").iter().any(|l| {
+            l.contains("\"aspect\":\"ValidateTarget\"") && !l.contains("\"success\":true")
+        }),
+        "{}",
+        std::fs::read_to_string(&bep).unwrap()
+    );
+
     // Without aspects there are no aspect events.
     let res = w.run(&["build", &bep_arg, "//:g"]);
     assert_eq!(res.code, 0, "{}", res.err);

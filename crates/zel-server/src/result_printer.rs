@@ -294,6 +294,7 @@ pub(crate) fn bep_aspects(
     parsed: &ParsedCommandOptions,
     roots: &[ConfiguredTarget],
     failed_aspects: &[(String, String)],
+    validation_failed: &HashSet<String>,
 ) -> std::collections::HashMap<String, Vec<BepAspect>> {
     let mut out = std::collections::HashMap::new();
     for ct in roots {
@@ -305,9 +306,11 @@ pub(crate) fn bep_aspects(
             .top_level_aspects
             .iter()
             .map(|a| {
+                // A failed `ValidateTarget` is tracked with the target (`validation_failed`).
                 let success = !failed_aspects
                     .iter()
-                    .any(|(l, name)| *l == label && *name == a.name);
+                    .any(|(l, name)| *l == label && *name == a.name)
+                    && !(a.name == "ValidateTarget" && validation_failed.contains(&label));
                 let mut groups: Vec<(String, Vec<Artifact>)> = a
                     .output_groups
                     .iter()
