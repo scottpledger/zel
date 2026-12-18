@@ -797,7 +797,11 @@ pub struct BuildEventStreamer {
     state: Mutex<State>,
     publish_all_actions: bool,
     close_errors: Mutex<Vec<String>>,
+    on_transport_closed: Mutex<Option<TransportClosedListener>>,
 }
+
+/// Called with a transport's identity once it has closed.
+pub type TransportClosedListener = Arc<dyn Fn(usize) + Send + Sync>;
 
 fn pairs(out: &[String], err: &[String]) -> Vec<(String, String)> {
     // `consumeAsPairs`: stdout chunks paired with stderr, stderr first-class on the last left.
@@ -830,7 +834,14 @@ impl BuildEventStreamer {
             state: Mutex::new(State::default()),
             publish_all_actions,
             close_errors: Mutex::new(Vec::new()),
+            on_transport_closed: Mutex::new(None),
         }
+    }
+
+    /// Registers the `BuildEventTransportClosedEvent` listener, fired for every close path
+    /// (explicit, or automatic after the last event).
+    pub fn set_transport_closed_listener(&self, l: TransportClosedListener) {
+        *self.on_transport_closed.lock().unwrap() = Some(l);
     }
 
     pub fn publish_all_actions(&self) -> bool {
@@ -1372,6 +1383,10 @@ impl BuildEventStreamer {
                     .lock()
                     .unwrap()
                     .push(format!("{}: {e}", t.name()));
+            }
+            let l = self.on_transport_closed.lock().unwrap().clone();
+            if let Some(l) = l {
+                l(crate::transport_id(t));
             }
         }
     }

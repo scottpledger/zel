@@ -334,6 +334,15 @@ pub trait EventHandler: Send + Sync {
     fn handle(&self, event: &Event);
     /// Flushes any buffered output (partial lines, progress bar).
     fn flush(&self) {}
+    /// `AnnounceBuildEventTransportsEvent`: the transports as `(identity, name)`.
+    fn bep_transports_announced(&self, _transports: &[(usize, String)]) {}
+    /// `BuildEventTransportClosedEvent`: matched by transport identity.
+    fn bep_transport_closed(&self, _id: usize) {}
+}
+
+/// Identity of a transport (its allocation address), as Bazel matches closed transports.
+pub(crate) fn transport_id(t: &Arc<dyn BuildEventTransport>) -> usize {
+    Arc::as_ptr(t) as *const () as usize
 }
 
 struct BepState {
@@ -349,7 +358,7 @@ struct BepState {
 pub struct Reporter {
     events: Mutex<Vec<Event>>,
     error_sensing: Mutex<(bool, Option<zel_util::DetailedExitCode>)>,
-    handlers: Mutex<Vec<Arc<dyn EventHandler>>>,
+    handlers: Arc<Mutex<Vec<Arc<dyn EventHandler>>>>,
     output_filter: Mutex<OutputFilter>,
     bep: Mutex<BepState>,
     invocation_id: Mutex<String>,
@@ -365,7 +374,7 @@ impl Default for Reporter {
         Self {
             events: Mutex::new(Vec::new()),
             error_sensing: Mutex::new((false, None)),
-            handlers: Mutex::new(Vec::new()),
+            handlers: Arc::new(Mutex::new(Vec::new())),
             output_filter: Mutex::new(OutputFilter::OutputEverything),
             bep: Mutex::new(BepState {
                 streamer: None,
@@ -564,6 +573,25 @@ impl Reporter {
     /// Adds a BEP transport (must be called before the first BEP event).
     pub fn add_bep_transport(&self, t: Arc<dyn BuildEventTransport>) {
         self.bep.lock().unwrap().transports.push(t);
+        self.announce_bep_transports();
+    }
+
+    /// `AnnounceBuildEventTransportsEvent`: tells the handlers which transports are open.
+    fn announce_bep_transports(&self) {
+        let announced: Vec<(usize, String)> = self
+            .bep
+            .lock()
+            .unwrap()
+            .transports
+            .iter()
+            .map(|t| (transport_id(t), t.name()))
+            .collect();
+        if announced.is_empty() {
+            return;
+        }
+        for h in self.handlers.lock().unwrap().clone() {
+            h.bep_transports_announced(&announced);
+        }
     }
 
     /// Opens `--build_event_{json,binary,text}_file` transports; returns error messages for the
@@ -579,6 +607,8 @@ impl Reporter {
                 Err(e) => errors.push(e),
             }
         }
+        drop(st);
+        self.announce_bep_transports();
         errors
     }
 
@@ -593,6 +623,12 @@ impl Reporter {
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
         s.set_outerr_chunk_size(st.outerr_chunk_size);
+        let handlers = self.handlers.clone();
+        s.set_transport_closed_listener(Arc::new(move |id| {
+            for h in handlers.lock().unwrap().clone() {
+                h.bep_transport_closed(id);
+            }
+        }));
         st.streamer = Some(s.clone());
         s
     }
@@ -717,9 +753,22 @@ impl Reporter {
 
     /// Closes the BEP stream (aborting unposted announced events) and its transports.
     pub fn finish_bep(&self) {
-        let s = self.bep.lock().unwrap().streamer.clone();
-        if let Some(s) = s {
-            s.close();
+        let (s, transports) = {
+            let st = self.bep.lock().unwrap();
+            (st.streamer.clone(), st.transports.clone())
+        };
+        match s {
+            Some(s) => s.close(),
+            // No event ever created the streamer: close the transports directly.
+            None => {
+                let handlers = self.handlers.lock().unwrap().clone();
+                for t in &transports {
+                    let _ = t.close();
+                    for h in &handlers {
+                        h.bep_transport_closed(transport_id(t));
+                    }
+                }
+            }
         }
     }
 
