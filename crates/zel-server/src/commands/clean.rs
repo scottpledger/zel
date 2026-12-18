@@ -176,11 +176,23 @@ pub fn leftover_marker_name(token: &str) -> String {
 /// re-executes itself detached (own process group on Unix) with `--internal_async_clean`, so no
 /// host `sh`/`find`/`chmod`/`rm` is needed.
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
-    spawn_helper(
+    let target = parent.join(name);
+    if spawn_helper(
         "--internal_async_clean",
-        &[parent.join(name).as_os_str()],
+        &[target.as_os_str()],
         &parent.join("async-clean.log"),
     )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    // The executable may be gone (unlinked or replaced while running): delete in-process.
+    std::thread::spawn(move || {
+        if let Err(e) = run_async_deletion(&target) {
+            eprintln!("Failed to delete {}: {e}", target.display());
+        }
+    });
+    Ok(())
 }
 
 #[cfg(unix)]

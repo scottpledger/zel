@@ -1914,7 +1914,46 @@ fn format_log_time(secs: i64, utc: bool) -> String {
             )
         })
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    let fields = {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            millis: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FileTimeToLocalFileTime(a: *const u64, b: *mut u64) -> i32;
+            fn FileTimeToSystemTime(a: *const u64, b: *mut SystemTime) -> i32;
+        }
+        // FILETIME: 100ns ticks since 1601-01-01; the struct is two u32s, laid out as one u64.
+        let ft = ((secs + 11_644_473_600).max(0) as u64) * 10_000_000;
+        let mut local = ft;
+        let mut st = SystemTime::default();
+        // SAFETY: all pointers are valid for the calls.
+        let ok = unsafe {
+            (utc || FileTimeToLocalFileTime(&ft, &mut local) != 0)
+                && FileTimeToSystemTime(&local, &mut st) != 0
+        };
+        ok.then(|| {
+            (
+                i64::from(st.year),
+                i64::from(st.month),
+                i64::from(st.day),
+                i64::from(st.hour),
+                i64::from(st.minute),
+                i64::from(st.second),
+            )
+        })
+    };
+    #[cfg(not(any(unix, windows)))]
     let fields = {
         let _ = utc;
         let days = secs.div_euclid(86_400);
