@@ -110,10 +110,12 @@ jobs:
       - name: Verify self-hosted build of //crates:zel (Unix)
         if: runner.os != 'Windows'
         run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          chmod -R u+w /tmp/zel-ci-selfhost
-          rm -rf /tmp/zel-ci-selfhost
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
 
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
@@ -138,7 +140,7 @@ jobs:
           $ob = Join-Path $root "ob"
           # Keep the self-host output base short: MSVC tools cannot open paths over 260 characters
           # and the bazel-out paths below rules_rust are already about 200 characters long.
-          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\zs"
+          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $selfOb = Join-Path $short "o"
           $install = Join-Path $root "install"
           $selfInstall = Join-Path $short "i"
@@ -255,36 +257,37 @@ jobs:
     steps:
       # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
       # the next commit tracks, stray daemons, temp trees) cannot break checkout.
-      - name: Reset persistent Studio state (self-hosted)
+      # Several runner instances may share the Studio, each with its own workspace,
+      # so everything here is scoped to THIS runner: its workspace and a temp dir
+      # named after the runner. Nothing global (no `/tmp/zel-*`, no shared ~/.cargo
+      # deletion) is touched, so a concurrent job on another runner is unaffected.
+      - name: Reset this runner's state (self-hosted)
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
-          # Stop daemons left by cancelled runs (default idle timeout is 3h). Match
-          # anything running from the workspace or from the compat test's temp dir.
-          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
-            pkill -f "$pat" || true
+          RUNNER_TMP="/tmp/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Stop daemons left by a cancelled run of THIS runner.
+          for sig in -TERM -KILL; do
+            pkill "$sig" -f "$GITHUB_WORKSPACE" || true
+            pkill "$sig" -f "$RUNNER_TMP" || true
+            sleep 1
           done
-          sleep 1
-          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
-            pkill -9 -f "$pat" || true
-          done
-          # Remove temp trees left by cancelled runs. Only our own, non-symlink
-          # entries; `find` does not follow symlinks, and failures are tolerated.
-          for root in /tmp "${TMPDIR:-/tmp}"; do
-            find "$root" -maxdepth 1 -name 'zel-*' ! -type l -user "$(id -un)" -print0 2>/dev/null |
-              while IFS= read -r -d '' d; do
-                find "$d" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
-                rm -rf "$d" || true
-              done
-          done
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            rm -rf "$RUNNER_TMP" || true
+          fi
+          rm -f "$RUNNER_TMP" 2>/dev/null || true
+          mkdir -p "$RUNNER_TMP"
+          # All later steps (mktemp, Rust temp_dir) use this runner-private dir.
+          echo "TMPDIR=$RUNNER_TMP" >> "$GITHUB_ENV"
           # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            # A cancelled run may have left git lock files; one job runs at a time here.
+            # A cancelled run may have left git lock files; this workspace is used by one job at a time.
             find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -delete 2>/dev/null || true
             git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
             git -C "$GITHUB_WORKSPACE" reset --hard || true
           fi
-          # Bound disk use on the persistent machine.
+          # Bound disk use on the persistent machine (per workspace).
           if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
             echo "target/ exceeds ~40GB; clearing"
             rm -rf "$GITHUB_WORKSPACE/target"
@@ -300,6 +303,13 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      # Self-hosted macOS machines/VMs do not ship a JDK; the buildjar tests need javac.
+      - name: Install Java for buildjar tests
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
       - name: Speed up macOS Cargo builds
         shell: bash
@@ -308,10 +318,10 @@ jobs:
           echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
           echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
 
-      # The persistent Studio keeps ~/.cargo and target/ between runs, so the
-      # remote cache is only needed on GitHub-hosted runners.
+      # Studio jobs may run in fresh ephemeral VMs where nothing persists, so use
+      # the remote cache on every runner type (a persistent runner just also keeps
+      # its local target/).
       - name: Cache Cargo
-        if: runner.environment != 'self-hosted'
         uses: Swatinem/rust-cache@v2
         with:
           key: macos-debug0-v1
@@ -322,10 +332,12 @@ jobs:
 
       - name: Verify self-hosted build of //crates:zel
         run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          chmod -R u+w /tmp/zel-ci-selfhost
-          rm -rf /tmp/zel-ci-selfhost
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
 
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
@@ -334,19 +346,13 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         shell: bash
         run: |
-          # Stop daemons left by cancelled runs (default idle timeout is 3h). Match
-          # anything running from the workspace or from the compat test's temp dir.
-          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
-            pkill -f "$pat" || true
-          done
-          # (The next run's reset step kills any stragglers and clears temp trees.)
-          for root in /tmp "${TMPDIR:-/tmp}"; do
-            find "$root" -maxdepth 1 -name 'zel-*' ! -type l -user "$(id -un)" -print0 2>/dev/null |
-              while IFS= read -r -d '' d; do
-                find "$d" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
-                rm -rf "$d" || true
-              done
-          done
+          # Only this runner's workspace and private temp dir (see reset step).
+          pkill -f "$GITHUB_WORKSPACE" || true
+          pkill -f "$TMPDIR" || true
+          if [ -n "$TMPDIR" ] && [ -d "$TMPDIR" ] && [ ! -L "$TMPDIR" ]; then
+            find "$TMPDIR" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            rm -rf "$TMPDIR"/* "$TMPDIR"/.[!.]* 2>/dev/null || true
+          fi
 
   windows-arm64-launcher:
     name: Windows ARM64 launcher
