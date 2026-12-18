@@ -11,6 +11,13 @@ runs:
         distribution: temurin
         java-version: "17"
 
+    # setup-python's macOS installer writes to /Users/runner/hostedtoolcache unless
+    # AGENT_TOOLSDIRECTORY is set; self-hosted runners don't set it. Point it at the
+    # runner's own tool cache (identical to the default on GitHub-hosted runners).
+    - name: Point tool cache at the runner's tool directory
+      shell: bash
+      run: echo "AGENT_TOOLSDIRECTORY=${RUNNER_TOOL_CACHE}" >> "$GITHUB_ENV"
+
     - uses: actions/setup-python@v5
       with:
         python-version: "3.13"
