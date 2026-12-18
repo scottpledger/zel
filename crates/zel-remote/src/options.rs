@@ -807,7 +807,7 @@ impl RemoteOptions {
         o.accept_cached = b("remote_accept_cached", true)?;
         o.require_cached = b("experimental_remote_require_cached", false)?;
         if let Some(v) = src.last("remote_print_execution_messages") {
-            o.print_execution_messages = match v.as_str() {
+            o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
                 "failure" => ExecutionMessagePrintMode::Failure,
                 "success" => ExecutionMessagePrintMode::Success,
                 "all" => ExecutionMessagePrintMode::All,
@@ -1551,7 +1551,7 @@ mod tests {
         );
         let o = RemoteOptions::from_source(&options_from_args(&[
             "--experimental_remote_require_cached",
-            "--remote_print_execution_messages=all",
+            "--remote_print_execution_messages=ALL",
         ]))
         .unwrap();
         assert!(o.require_cached);
