@@ -2605,6 +2605,17 @@ pub(crate) fn report_analysis_error(stderr: &mut Vec<u8>, e: &str) {
 /// Requested artifacts are the roots' default outputs, executables, runfiles and
 /// `_validation` outputs; every action that (transitively) produces an input of a needed action
 /// is needed too. Non-root test rules are not tests of this invocation (`is_test = false`).
+/// Pushes the exec paths an action depends on. A `SymlinkAction` implicitly depends on the
+/// artifact it points to even though `inputs()` omits it (the scheduler adds that edge too).
+fn push_action_inputs(work: &mut Vec<String>, action: &ActionAnalysisMetadata) {
+    for i in action.inputs() {
+        work.push(i.exec_path.path_string().to_string());
+    }
+    if let ActionAnalysisMetadata::SymlinkAction { input_path, .. } = action {
+        work.push(input_path.path_string().to_string());
+    }
+}
+
 fn select_actions(
     resolver: &TargetResolver,
     reachable: &[Arc<ConfiguredTarget>],
@@ -2733,9 +2744,7 @@ fn select_actions(
     let mut seen: HashSet<String> = HashSet::new();
     // Seed from manifest actions' inputs too.
     for &(ti, ai) in needed.clone().iter() {
-        for i in all[ti].actions[ai].inputs() {
-            work.push(i.exec_path.path_string().to_string());
-        }
+        push_action_inputs(&mut work, &all[ti].actions[ai]);
     }
     while let Some(p) = work.pop() {
         if !seen.insert(p.clone()) {
@@ -2745,9 +2754,7 @@ fn select_actions(
             continue;
         };
         if needed.insert((ti, ai)) {
-            for i in all[ti].actions[ai].inputs() {
-                work.push(i.exec_path.path_string().to_string());
-            }
+            push_action_inputs(&mut work, &all[ti].actions[ai]);
             for ta in &all[ti].typed_actions {
                 if ta.outputs.iter().any(|o| o.exec_path.path_string() == p) {
                     for t in &ta.tools {
@@ -3051,5 +3058,26 @@ mod analysis_cache_tests {
             cache_invalidating_options(&a, &c),
             vec!["run_under".to_string()]
         );
+    }
+
+    #[test]
+    fn symlink_action_pulls_in_its_target_producer() {
+        let owner = Label::parse_canonical("//pkg:lib").unwrap();
+        let output = zel_analysis::Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("_solib_k8/libpkg.so"),
+            owner.clone(),
+        );
+        let action = ActionAnalysisMetadata::SymlinkAction {
+            owner,
+            input_path: PathFragment::create("bazel-out/k8-fastbuild/bin/pkg/libpkg.so"),
+            output,
+            is_executable: false,
+            progress_message: None,
+            target_type: zel_analysis::SymlinkTargetType::Unspecified,
+        };
+        let mut work = Vec::new();
+        push_action_inputs(&mut work, &action);
+        assert_eq!(work, vec!["bazel-out/k8-fastbuild/bin/pkg/libpkg.so".to_string()]);
     }
 }
