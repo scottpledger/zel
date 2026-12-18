@@ -259,20 +259,30 @@ jobs:
         if: runner.environment == 'self-hosted'
         shell: bash
         run: |
-          # Stop daemons left by cancelled runs (default idle timeout is 3h).
-          pkill -f "$GITHUB_WORKSPACE/target/" || true
+          # Stop daemons left by cancelled runs (default idle timeout is 3h). Match
+          # anything running from the workspace or from the compat test's temp dir.
+          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
+            pkill -f "$pat" || true
+          done
           sleep 1
-          pkill -9 -f "$GITHUB_WORKSPACE/target/" || true
-          # Remove temp trees from cancelled runs (trap handlers and destructors skipped).
-          for d in /tmp/zel-* "${TMPDIR:-/tmp}"/zel-*; do
-            [ -e "$d" ] || continue
-            chmod -R u+w "$d" 2>/dev/null || true
-            rm -rf "$d"
+          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
+            pkill -9 -f "$pat" || true
+          done
+          # Remove temp trees left by cancelled runs. Only our own, non-symlink
+          # entries; `find` does not follow symlinks, and failures are tolerated.
+          for root in /tmp "${TMPDIR:-/tmp}"; do
+            find "$root" -maxdepth 1 -name 'zel-*' ! -type l -user "$(id -un)" -print0 2>/dev/null |
+              while IFS= read -r -d '' d; do
+                find "$d" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+                rm -rf "$d" || true
+              done
           done
           # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
           if [ -d "$GITHUB_WORKSPACE/.git" ]; then
-            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target
-            git -C "$GITHUB_WORKSPACE" reset --hard
+            # A cancelled run may have left git lock files; one job runs at a time here.
+            find "$GITHUB_WORKSPACE/.git" -maxdepth 3 -name '*.lock' -type f -delete 2>/dev/null || true
+            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
+            git -C "$GITHUB_WORKSPACE" reset --hard || true
           fi
           # Bound disk use on the persistent machine.
           if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
@@ -324,11 +334,18 @@ jobs:
         if: always() && runner.environment == 'self-hosted'
         shell: bash
         run: |
-          pkill -f "$GITHUB_WORKSPACE/target/" || true
-          for d in /tmp/zel-* "${TMPDIR:-/tmp}"/zel-*; do
-            [ -e "$d" ] || continue
-            chmod -R u+w "$d" 2>/dev/null || true
-            rm -rf "$d"
+          # Stop daemons left by cancelled runs (default idle timeout is 3h). Match
+          # anything running from the workspace or from the compat test's temp dir.
+          for pat in "$GITHUB_WORKSPACE" "/zel-pkg-test\\."; do
+            pkill -f "$pat" || true
+          done
+          # (The next run's reset step kills any stragglers and clears temp trees.)
+          for root in /tmp "${TMPDIR:-/tmp}"; do
+            find "$root" -maxdepth 1 -name 'zel-*' ! -type l -user "$(id -un)" -print0 2>/dev/null |
+              while IFS= read -r -d '' d; do
+                find "$d" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+                rm -rf "$d" || true
+              done
           done
 
   windows-arm64-launcher:
