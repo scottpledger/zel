@@ -1630,7 +1630,10 @@ fn fetch_targets(
 
     // 1. Initial repo discovery from target patterns (e.g. @@repo//pkg:target or @repo//pkg:target)
     for t in targets {
-        let t = t.trim_start_matches('-');
+        // Negative patterns don't cause their repositories to be fetched.
+        if t.starts_with('-') {
+            continue;
+        }
         if let Some(r) = t.strip_prefix("@@") {
             let (repo, _) = r.split_once("//").unwrap_or((r, ""));
             if !repo.is_empty() {
