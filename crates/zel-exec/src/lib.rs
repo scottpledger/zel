@@ -832,8 +832,10 @@ impl ExecRuntime {
             let spawn = spawn.clone();
             let execroot = execroot.clone();
             let hooks = hooks_for(Branch::Remote);
+            // The detached thread outlives the borrowed `fs`; it gets an equivalent on-disk file
+            // system with the caller's digest function (not the default one).
+            let fs = zel_vfs::LocalFileSystem::new(fs.digest_hash_function());
             std::thread::spawn(move || {
-                let fs = zel_vfs::LocalFileSystem::default();
                 let r = match rt.run_strategy(remote, &spawn, &execroot, &fs, &hooks) {
                     Ok(r) => r,
                     Err(m) => Err(io::Error::other(m)),
