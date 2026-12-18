@@ -118,12 +118,8 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("find() requires sub string".to_string()))?;
-            let (start_idx, _) = get_offsets_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            let slice = get_slice_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            if let Some(pos) = find_sub_utf16(&slice, &sub.encode_utf16().collect::<Vec<_>>()) {
-                Ok(Value::Int(crate::bigint::BigInt::from_i64(
-                    (start_idx + pos) as i64,
-                )))
+            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), false)? {
+                Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(-1)))
             }
@@ -134,12 +130,8 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("index() requires sub string".to_string()))?;
-            let (start_idx, _) = get_offsets_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            let slice = get_slice_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            if let Some(pos) = find_sub_utf16(&slice, &sub.encode_utf16().collect::<Vec<_>>()) {
-                Ok(Value::Int(crate::bigint::BigInt::from_i64(
-                    (start_idx + pos) as i64,
-                )))
+            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), false)? {
+                Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Err(StarlarkError("substring not found".to_string()))
             }
@@ -390,12 +382,8 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("rfind() requires sub string".to_string()))?;
-            let (start_idx, _) = get_offsets_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            let slice = get_slice_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            if let Some(pos) = rfind_sub_utf16(&slice, &sub.encode_utf16().collect::<Vec<_>>()) {
-                Ok(Value::Int(crate::bigint::BigInt::from_i64(
-                    (start_idx + pos) as i64,
-                )))
+            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true)? {
+                Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Ok(Value::Int(crate::bigint::BigInt::from_i64(-1)))
             }
@@ -405,12 +393,8 @@ pub fn eval_string_method_in(
                 .first()
                 .and_then(|v| v.as_str())
                 .ok_or_else(|| StarlarkError("rindex() requires sub string".to_string()))?;
-            let (start_idx, _) = get_offsets_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            let slice = get_slice_utf16(s, pos_args.get(1), pos_args.get(2))?;
-            if let Some(pos) = rfind_sub_utf16(&slice, &sub.encode_utf16().collect::<Vec<_>>()) {
-                Ok(Value::Int(crate::bigint::BigInt::from_i64(
-                    (start_idx + pos) as i64,
-                )))
+            if let Some(pos) = find_in_range(s, sub, pos_args.get(1), pos_args.get(2), true)? {
+                Ok(Value::Int(crate::bigint::BigInt::from_i64(pos as i64)))
             } else {
                 Err(StarlarkError("substring not found".to_string()))
             }
@@ -729,7 +713,7 @@ fn get_offsets_utf16(
     start_val: Option<&Value>,
     end_val: Option<&Value>,
 ) -> Result<(usize, usize), StarlarkError> {
-    let len = s.encode_utf16().count() as i64;
+    let len = utf16_len(s) as i64;
     let s_idx = match start_val {
         None | Some(Value::None) => 0usize,
         Some(v) => {
@@ -761,32 +745,91 @@ fn get_slice_utf16(
     end_val: Option<&Value>,
 ) -> Result<Vec<u16>, StarlarkError> {
     let (s_idx, e_idx) = get_offsets_utf16(s, start_val, end_val)?;
-    let units: Vec<u16> = s.encode_utf16().collect();
     if s_idx >= e_idx {
-        Ok(Vec::new())
+        return Ok(Vec::new());
+    }
+    if s.is_ascii() {
+        return Ok(s.as_bytes()[s_idx..e_idx]
+            .iter()
+            .map(|&b| u16::from(b))
+            .collect());
+    }
+    let units: Vec<u16> = s.encode_utf16().collect();
+    Ok(units[s_idx..e_idx].to_vec())
+}
+
+/// `find`/`rfind` core. For ASCII receivers UTF-16 offsets equal byte offsets,
+/// so search the byte slice directly instead of re-encoding the whole string on
+/// every call (which made `while s.find(x, pos) >= 0` loops quadratic).
+fn find_in_range(
+    s: &str,
+    sub: &str,
+    start_val: Option<&Value>,
+    end_val: Option<&Value>,
+    reverse: bool,
+) -> Result<Option<usize>, StarlarkError> {
+    let (start_idx, e_idx) = get_offsets_utf16(s, start_val, end_val)?;
+    if s.is_ascii() {
+        let slice = if start_idx >= e_idx {
+            ""
+        } else {
+            &s[start_idx..e_idx]
+        };
+        let pos = if reverse {
+            slice.rfind(sub)
+        } else {
+            slice.find(sub)
+        };
+        return Ok(pos.map(|p| start_idx + p));
+    }
+    // Non-ASCII: convert UTF-16 offsets to byte offsets by scanning (no allocation), search the byte
+    // slice, and convert the hit back. A UTF-16 offset inside a surrogate pair cannot start or end a
+    // match, so the start rounds up and the end rounds down to a char boundary.
+    let (base, slice) = if start_idx >= e_idx {
+        (start_idx, "")
     } else {
-        Ok(units[s_idx..e_idx].to_vec())
+        let (b0, u0) = boundary_at_or_after(s, start_idx);
+        let (b1, _) = boundary_at_or_before(s, e_idx);
+        (u0, if b0 < b1 { &s[b0..b1] } else { "" })
+    };
+    let pos = if reverse {
+        slice.rfind(sub)
+    } else {
+        slice.find(sub)
+    };
+    Ok(pos.map(|p| base + utf16_len(&slice[..p])))
+}
+
+/// Length of `s` in UTF-16 code units, without allocating.
+fn utf16_len(s: &str) -> usize {
+    if s.is_ascii() {
+        s.len()
+    } else {
+        s.chars().map(char::len_utf16).sum()
     }
 }
 
-fn find_sub_utf16(hay: &[u16], needle: &[u16]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(0);
+/// `(byte offset, UTF-16 offset)` of the first char boundary at or after UTF-16 offset `idx`.
+fn boundary_at_or_after(s: &str, idx: usize) -> (usize, usize) {
+    let mut units = 0;
+    for (b, c) in s.char_indices() {
+        if units >= idx {
+            return (b, units);
+        }
+        units += c.len_utf16();
     }
-    if needle.len() > hay.len() {
-        return None;
-    }
-    (0..=hay.len() - needle.len()).find(|&i| hay[i..i + needle.len()] == *needle)
+    (s.len(), units)
 }
 
-fn rfind_sub_utf16(hay: &[u16], needle: &[u16]) -> Option<usize> {
-    if needle.is_empty() {
-        return Some(hay.len());
+/// `(byte offset, UTF-16 offset)` of the last char boundary at or before UTF-16 offset `idx`.
+fn boundary_at_or_before(s: &str, idx: usize) -> (usize, usize) {
+    let mut units = 0;
+    for (b, c) in s.char_indices() {
+        let next = units + c.len_utf16();
+        if next > idx {
+            return (b, units);
+        }
+        units = next;
     }
-    if needle.len() > hay.len() {
-        return None;
-    }
-    (0..=hay.len() - needle.len())
-        .rev()
-        .find(|&i| hay[i..i + needle.len()] == *needle)
+    (s.len(), units)
 }

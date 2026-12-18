@@ -491,8 +491,9 @@ fn mk_struct(fields: Vec<(&str, Value)>) -> Value {
 /// Starlark API modules that are plain data in this implementation: `platform_common`,
 /// `config_common`, `testing`, `config`, `transition`, `exec_group` (overriding the empty
 /// placeholders from `ANALYSIS_ONLY_GLOBALS`).
-fn install_analysis_modules(ctx: &mut EvalContext) {
-    let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
+/// `platform_common` (pure provider constructors). Also available to `.bzl` files loaded for module
+/// extensions and repository rules (e.g. `attr.label(providers = [platform_common.ToolchainInfo])`).
+pub fn install_platform_common(ctx: &mut EvalContext) {
     ctx.globals.insert(
         "platform_common".into(),
         mk_builtin(
@@ -506,6 +507,11 @@ fn install_analysis_modules(ctx: &mut EvalContext) {
             ],
         ),
     );
+}
+
+fn install_analysis_modules(ctx: &mut EvalContext) {
+    let host = |n: &str| Value::BuiltinFunction(format!("host:{n}"));
+    install_platform_common(ctx);
     // `apple_common.apple_toolchain()` is called while loading rules_cc (`objc_common.bzl`).
     ctx.globals.entry("apple_common".into()).and_modify(|v| {
         if let Value::Struct(st) = v {

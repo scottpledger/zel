@@ -497,6 +497,7 @@ fn host_globals() -> Vec<&'static str> {
         "exec_result",
         "watch_marker",
         "rule",
+        "provider",
         "__do_not_use_fail_with_incompatible_use_cc_configure_from_rules_cc",
     ]
 }
@@ -1098,6 +1099,7 @@ impl Rt {
             "native".into(),
             Value::Struct(Arc::new(StructValue::new_native(native_fields))),
         );
+        zel_packages::loader::install_platform_common(&mut ctx);
         for n in ["AnalysisFailureInfo", "AnalysisTestResultInfo"] {
             ctx.globals
                 .entry(n.to_string())
@@ -1406,6 +1408,7 @@ impl Rt {
                     | "json"
                     | "proto"
                     | "rule"
+                    | "provider"
             ) && matches!(v, Value::BuiltinFunction(_) | Value::Struct(_));
             if predeclared
                 && pristine
@@ -1460,6 +1463,25 @@ impl Rt {
         pos: Vec<Value>,
         kw: BTreeMap<String, Value>,
     ) -> Result<Value, StarlarkError> {
+        // `.bzl` files without extension/repo-rule machinery are loaded through the package loader,
+        // whose `native` binds the BUILD-file functions as bare `host:<fn>` names. Closures from such
+        // files may later run inside a module extension or repository rule (e.g. rules_ruby's
+        // `native.existing_rules()` guard), so route them to the `native.<fn>` handlers below.
+        let native_alias;
+        let name = if matches!(
+            name,
+            "existing_rule" | "existing_rules" | "package_name" | "glob"
+        ) {
+            native_alias = format!("native.{name}");
+            native_alias.as_str()
+        } else {
+            name
+        };
+        // Starlark-defined providers (`provider()`), e.g. rules_android's `AndroidRevisionInfo`
+        // constructed from an extension: the same registry the package loader uses.
+        if matches!(name, "provider" | "call:provider" | "call:provider_raw") {
+            return zel_packages::provider::host_dispatch(ctx, name, pos, kw);
+        }
         if let Some(kind) = name.strip_prefix("attr.") {
             return self.make_attr(kind, pos, kw);
         }
