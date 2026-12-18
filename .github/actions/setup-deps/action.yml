@@ -63,7 +63,7 @@ runs:
         # Let bash evaluate mise's own (properly quoted) shell exports, then write the raw
         # values; GITHUB_ENV would otherwise keep dotenv quotes literally (e.g. paths with spaces).
         eval "$(mise env -s bash)"
-        for v in RUSTUP_TOOLCHAIN RUSTUP_HOME CARGO_HOME JAVA_HOME GOROOT GOBIN; do
+        for v in RUSTUP_TOOLCHAIN RUSTUP_HOME CARGO_HOME JAVA_HOME GOROOT; do
           if [ -n "${!v:-}" ]; then echo "$v=${!v}" >> "$GITHUB_ENV"; fi
         done
 
