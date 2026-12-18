@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-static MAX_AGE: Mutex<Option<Duration>> = Mutex::new(None);
+/// `--experimental_install_base_gc_max_age` default (30 days) until a command registers its value.
+static MAX_AGE: Mutex<Option<Duration>> = Mutex::new(Some(Duration::from_secs(30 * 86400)));
 
 /// Records `--experimental_install_base_gc_max_age` of the latest command; zero disables the GC.
 pub(crate) fn register_max_age(max_age: Duration) {
@@ -30,20 +31,106 @@ fn is_install_base_name(name: &str) -> bool {
     name.len() == 32 && name.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Tries to take an exclusive non-blocking lock; the lock is released when the file is dropped.
+/// Tries to take an exclusive non-blocking lock the way the client's install base lock does
+/// (`fcntl` on Linux in addition to `flock`, `LockFileEx` at byte 4096 on Windows); the lock is
+/// released when the file is dropped.
 #[cfg(unix)]
 fn try_lock_exclusive(file: &File) -> bool {
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn flock(fd: i32, op: i32) -> i32;
+        #[cfg(not(target_os = "macos"))]
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
     }
     const LOCK_EX: i32 = 2;
     const LOCK_NB: i32 = 4;
+    let fd = file.as_raw_fd();
+    // Clients on Linux also take an fcntl lock, which does not conflict with flock.
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[repr(C)]
+        struct PosixFlock {
+            l_type: i16,
+            l_whence: i16,
+            l_start: i64,
+            l_len: i64,
+            l_pid: i32,
+        }
+        const F_SETLK: i32 = 6;
+        const F_WRLCK: i16 = 1;
+        let mut fl = PosixFlock {
+            l_type: F_WRLCK,
+            l_whence: 0,
+            l_start: 0,
+            l_len: 1,
+            l_pid: 0,
+        };
+        #[cfg(target_os = "linux")]
+        // SAFETY: `fl` is a valid `struct flock` for the lifetime of the call.
+        let mut rc = unsafe {
+            fcntl(fd, 37 /* F_OFD_SETLK */, &mut fl as *mut PosixFlock)
+        };
+        #[cfg(target_os = "linux")]
+        if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(22) {
+            // SAFETY: as above.
+            rc = unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) };
+        }
+        #[cfg(not(target_os = "linux"))]
+        // SAFETY: as above.
+        let rc = unsafe { fcntl(fd, F_SETLK, &mut fl as *mut PosixFlock) };
+        if rc != 0 {
+            return false;
+        }
+    }
     // SAFETY: plain libc call on a valid descriptor.
-    unsafe { flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) == 0 }
+    unsafe { flock(fd, LOCK_EX | LOCK_NB) == 0 }
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn try_lock_exclusive(file: &File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    struct Overlapped {
+        internal: usize,
+        internal_high: usize,
+        offset: u32,
+        offset_high: u32,
+        event: *mut core::ffi::c_void,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn LockFileEx(
+            h_file: *mut core::ffi::c_void,
+            dw_flags: u32,
+            dw_reserved: u32,
+            n_low: u32,
+            n_high: u32,
+            lp_overlapped: *mut Overlapped,
+        ) -> i32;
+    }
+    const LOCKFILE_FAIL_IMMEDIATELY: u32 = 1;
+    const LOCKFILE_EXCLUSIVE_LOCK: u32 = 2;
+    let mut ov = Overlapped {
+        internal: 0,
+        internal_high: 0,
+        offset: 4096,
+        offset_high: 0,
+        event: std::ptr::null_mut(),
+    };
+    // SAFETY: valid handle and overlapped structure for the duration of the call.
+    unsafe {
+        LockFileEx(
+            file.as_raw_handle(),
+            LOCKFILE_FAIL_IMMEDIATELY | LOCKFILE_EXCLUSIVE_LOCK,
+            0,
+            1,
+            0,
+            &mut ov,
+        ) != 0
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
 fn try_lock_exclusive(_file: &File) -> bool {
     false
 }
@@ -89,6 +176,8 @@ pub(crate) fn collect(
             continue;
         }
         let lock_path: PathBuf = parent.join(format!("{name_str}.lock"));
+        // A lock file created just now says nothing about when the install base was last used.
+        let lock_mtime = mtime(&lock_path);
         let Ok(lock) = OpenOptions::new()
             .read(true)
             .write(true)
@@ -101,10 +190,7 @@ pub(crate) fn collect(
         if !try_lock_exclusive(&lock) {
             continue; // in use by a client
         }
-        let last_use = [mtime(&path), mtime(&lock_path)]
-            .into_iter()
-            .flatten()
-            .max();
+        let last_use = [mtime(&path), lock_mtime].into_iter().flatten().max();
         let idle = last_use
             .and_then(|t| now.duration_since(t).ok())
             .unwrap_or(Duration::ZERO);
@@ -174,6 +260,7 @@ mod tests {
         );
         assert_eq!(n, 0);
         assert!(root.join(OLD).exists());
+        assert!(max_age().is_some(), "enabled by default");
         let _ = fs::remove_dir_all(&root);
     }
 }
