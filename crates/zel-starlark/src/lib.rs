@@ -74,6 +74,27 @@ use std::sync::{Arc, Mutex};
 use zel_cmdline::Label;
 use zel_vfs::{evaluate_glob, FileSystem, PathFragment};
 
+/// Members of the platform providers that Bazel enables only with
+/// `--experimental_platforms_api` (`enableOnlyWithFlag` on `PlatformInfoApi`,
+/// `ConstraintValueInfoApi` and `ConstraintSettingInfoApi`).
+pub(crate) fn platforms_api_guarded(
+    provider_name: &str,
+    attr: &str,
+    semantics: &StarlarkSemantics,
+) -> bool {
+    if semantics.experimental_platforms_api {
+        return false;
+    }
+    // Builtin providers have bare names; user-defined ones resolve to `//pkg:file.bzl%Name`.
+    let name = resolve_provider_instance_key(provider_name);
+    match name.as_str() {
+        "PlatformInfo" => matches!(attr, "label" | "constraints"),
+        "ConstraintValueInfo" => matches!(attr, "constraint" | "label"),
+        "ConstraintSettingInfo" => matches!(attr, "label" | "default_constraint_value"),
+        _ => false,
+    }
+}
+
 /// Whether `--experimental_starlark_type_checking` is on (the flag is a string internally:
 /// anything other than `off`/`false`/`0`/empty enables the static checker).
 pub fn type_checking_enabled(semantics: &StarlarkSemantics) -> bool {
@@ -2084,14 +2105,22 @@ impl EvalContext {
             Value::ProviderInstance {
                 provider_name,
                 fields,
-            } => fields.get(attr).cloned().ok_or_else(|| {
+            } => fields
+                .get(attr)
+                .filter(|_| !platforms_api_guarded(&provider_name, attr, &self.semantics))
+                .cloned()
+                .ok_or_else(|| {
                 let resolved = resolve_provider_instance_key(&provider_name);
                 let printable = if resolved.starts_with("%anonymous#") {
                     "<no name>"
                 } else {
                     resolved.rsplit('%').next().unwrap_or(&resolved)
                 };
-                let avail: Vec<&str> = fields.keys().map(|k| k.as_str()).collect();
+                let avail: Vec<&str> = fields
+                    .keys()
+                    .map(|k| k.as_str())
+                    .filter(|k| !platforms_api_guarded(&provider_name, k, &self.semantics))
+                    .collect();
                 StarlarkError(format!(
                     "{loc}: '{printable}' value has no field or method '{attr}'\nAvailable attributes: {}",
                     avail.join(", ")
@@ -2225,8 +2254,8 @@ impl EvalContext {
             BinaryOpKind::Sub => match (l, r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.sub(b))),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a - b)),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a.to_f64() - b)),
-                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - b.to_f64())),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(int_to_f64(a, loc)? - b)),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a - int_to_f64(b, loc)?)),
                 (Value::Set(a), Value::Set(b)) => {
                     let s1 = a.lock().unwrap();
                     let s2 = b.lock().unwrap();
@@ -2243,8 +2272,8 @@ impl EvalContext {
             BinaryOpKind::Mul => match (l, r) {
                 (Value::Int(a), Value::Int(b)) => Ok(Value::Int(a.mul(b))),
                 (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a * b)),
-                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(a.to_f64() * b)),
-                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * b.to_f64())),
+                (Value::Int(a), Value::Float(b)) => Ok(Value::Float(int_to_f64(a, loc)? * b)),
+                (Value::Float(a), Value::Int(b)) => Ok(Value::Float(a * int_to_f64(b, loc)?)),
                 (Value::String(s), n_val @ Value::Int(_))
                 | (n_val @ Value::Int(_), Value::String(s)) => {
                     let count_i32 =
@@ -2320,13 +2349,13 @@ impl EvalContext {
             },
             BinaryOpKind::Div => match (l, r) {
                 (Value::Int(a), Value::Int(b)) => {
-                    let bf = b.to_f64();
+                    let bf = int_to_f64(b, loc)?;
                     if b.is_zero() || bf == 0.0 {
                         return Err(StarlarkError(format!(
                             "{loc}: floating-point division by zero"
                         )));
                     }
-                    Ok(Value::Float(a.to_f64() / bf))
+                    Ok(Value::Float(int_to_f64(a, loc)? / bf))
                 }
                 (Value::Float(a), Value::Float(b)) => {
                     if *b == 0.0 {
@@ -2342,10 +2371,10 @@ impl EvalContext {
                             "{loc}: floating-point division by zero"
                         )));
                     }
-                    Ok(Value::Float(a.to_f64() / b))
+                    Ok(Value::Float(int_to_f64(a, loc)? / b))
                 }
                 (Value::Float(a), Value::Int(b)) => {
-                    let bf = b.to_f64();
+                    let bf = int_to_f64(b, loc)?;
                     if b.is_zero() || bf == 0.0 {
                         return Err(StarlarkError(format!(
                             "{loc}: floating-point division by zero"
@@ -2380,15 +2409,15 @@ impl EvalContext {
                             "{loc}: floating-point division by zero"
                         )));
                     }
-                    Ok(Value::Float((a.to_f64() / b).floor()))
+                    Ok(Value::Float((int_to_f64(a, loc)? / b).floor()))
                 }
                 (Value::Float(a), Value::Int(b)) => {
-                    if b.is_zero() || b.to_f64() == 0.0 {
+                    if b.is_zero() || int_to_f64(b, loc)? == 0.0 {
                         return Err(StarlarkError(format!(
                             "{loc}: floating-point division by zero"
                         )));
                     }
-                    Ok(Value::Float((a / b.to_f64()).floor()))
+                    Ok(Value::Float((a / int_to_f64(b, loc)?).floor()))
                 }
                 _ => Err(StarlarkError(format!(
                     "{loc}: unsupported binary operation: {} // {}",
@@ -2417,10 +2446,10 @@ impl EvalContext {
                             "{loc}: floating-point modulo by zero"
                         )));
                     }
-                    Ok(Value::Float(floored_float_mod(a.to_f64(), *b)))
+                    Ok(Value::Float(floored_float_mod(int_to_f64(a, loc)?, *b)))
                 }
                 (Value::Float(a), Value::Int(b)) => {
-                    let bf = b.to_f64();
+                    let bf = int_to_f64(b, loc)?;
                     if b.is_zero() || bf == 0.0 {
                         return Err(StarlarkError(format!(
                             "{loc}: floating-point modulo by zero"
@@ -3161,12 +3190,36 @@ impl EvalContext {
                 return Ok(Ok(Value::None));
             }
             "fail" => {
-                let sep = eval_kw.get("sep").and_then(|v| v.as_str()).unwrap_or(" ");
-                let attr_prefix = eval_kw
-                    .get("attr")
-                    .and_then(|v| v.as_str())
-                    .map(|a| format!("attribute {a}: "))
-                    .unwrap_or_default();
+                let sep = match eval_kw.get("sep") {
+                    None => " ",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to fail(), parameter 'sep' got value of type '{}', want 'string'",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let attr_prefix = match eval_kw.get("attr") {
+                    None | Some(Value::None) => String::new(),
+                    Some(Value::String(a)) => format!("attribute {a}:{sep}"),
+                    Some(other) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to fail(), parameter 'attr' got value of type '{}', want 'string or NoneType'",
+                            other.type_name()
+                        )));
+                    }
+                };
+                let want_trace = match eval_kw.get("stack_trace") {
+                    None => true,
+                    Some(Value::Bool(b)) => *b,
+                    Some(other) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to fail(), parameter 'stack_trace' got value of type '{}', want 'bool'",
+                            other.type_name()
+                        )));
+                    }
+                } || self.semantics.force_starlark_stack_trace;
 
                 let mut parts = Vec::new();
                 if let Some(msg_val) = eval_kw.get("msg") {
@@ -3178,13 +3231,26 @@ impl EvalContext {
                     parts.push(arg.to_string());
                 }
                 let msg = parts.join(sep);
-                let trace = self.thread.format_stack_trace_at(loc);
+                let trace = if want_trace {
+                    self.thread.format_stack_trace_at(loc)
+                } else {
+                    String::new()
+                };
                 return Err(StarlarkError(format!(
                     "{trace}Error in fail: {attr_prefix}{msg}"
                 )));
             }
             "print" => {
-                let sep = eval_kw.get("sep").and_then(|v| v.as_str()).unwrap_or(" ");
+                let sep = match eval_kw.get("sep") {
+                    None => " ",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(other) => {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to print(), parameter 'sep' got value of type '{}', want 'string'",
+                            other.type_name()
+                        )));
+                    }
+                };
                 let parts: Vec<String> = eval_pos
                     .iter()
                     .map(|v| match v {
@@ -3502,17 +3568,22 @@ impl EvalContext {
                 // Bazel locates a function (for binding errors, recursion) at its name, after `def `.
                 let mut def_loc = func.location.clone();
                 def_loc.column += 4;
-                if let Err(e) = self.thread.push_frame_for(
-                    &func.name,
-                    Arc::as_ptr(&func) as *const u8 as usize,
-                    loc.clone(),
-                ) {
-                    // The recursive frame is entered before the error is reported.
-                    let _ = self
-                        .thread
-                        .push_frame_for(&func.name, usize::MAX, loc.clone());
-                    return Err(StarlarkError(format!("{def_loc}: {}", e.0)));
-                }
+                // Recursion is keyed by the compiled function (its definition site), so
+                // distinct closures created from the same `def`/`lambda` are detected.
+                let func_id = if func.repr_override.is_some()
+                    || (func.location.file.is_empty() && func.location.line == 0)
+                {
+                    Arc::as_ptr(&func) as *const u8 as usize
+                } else {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    func.location.file.hash(&mut h);
+                    func.location.line.hash(&mut h);
+                    func.location.column.hash(&mut h);
+                    h.finish() as usize
+                };
+                self.thread
+                    .push_frame_unchecked(&func.name, func_id, loc.clone());
                 self.cur_call_loc = def_loc.clone();
                 let bind_err = |m: String| StarlarkError(format!("{def_loc}: {m}"));
                 if let Some(d) = &pending_dup {
@@ -3645,6 +3716,12 @@ impl EvalContext {
                         Arc::new(collect_function_local_names(&func.params, &func.body));
                     frame.parents = func.closure.scopes.clone();
                     frame.parent_local_names = func.closure.local_names.clone();
+                }
+
+                // The recursion check happens after argument binding succeeded.
+                if let Err(e) = self.thread.check_recursion(&func.name) {
+                    // The recursive frame is already entered (pushed above).
+                    return Err(StarlarkError(format!("{def_loc}: {}", e.0)));
                 }
 
                 // Bind parameters into frame (capture kw_order before recursion can overwrite it)
@@ -4573,6 +4650,42 @@ impl EvalContext {
                 fields,
                 provider_name,
             } => {
+                // `FeatureFlagInfo.is_valid_value(value)`: a method of the builtin provider.
+                if provider_name == "FeatureFlagInfo"
+                    && method == "is_valid_value"
+                    && !fields.contains_key(method)
+                {
+                    if !kw_args.is_empty() || pos_args.len() != 1 {
+                        return Err(StarlarkError(format!(
+                            "{loc}: is_valid_value() accepts exactly 1 positional argument"
+                        )));
+                    }
+                    let Value::String(s) = &pos_args[0] else {
+                        return Err(StarlarkError(format!(
+                            "{loc}: in call to is_valid_value(), parameter 'value' got value of type '{}', want 'string'",
+                            pos_args[0].type_name()
+                        )));
+                    };
+                    // Starlark-constructed instances accept every value; the native
+                    // `config_feature_flag` provider restricts to its `valid_values`.
+                    return Ok(Value::Bool(match fields.get("valid_values") {
+                        Some(valid @ (Value::List(_) | Value::Tuple(_) | Value::Set(_))) => {
+                            match valid {
+                                Value::Set(set) => set
+                                    .lock()
+                                    .unwrap()
+                                    .elements
+                                    .iter()
+                                    .any(|x| x.as_str() == Some(s.as_str())),
+                                _ => crate::eval::builtins::value_to_sequence(valid)
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .any(|x| x.as_str() == Some(s.as_str())),
+                            }
+                        }
+                        _ => true,
+                    }));
+                }
                 // Callable field of a provider instance (`info.execution_info()`).
                 match fields.get(method) {
                     Some(
@@ -5157,6 +5270,11 @@ same = (l1 == l2)
 
 /// Whether `msg` already starts with a `path:line:col: ` position.
 /// Prefixes `e` with `loc` unless it already starts with a location.
+fn int_to_f64(i: &BigInt, loc: &Location) -> Result<f64, StarlarkError> {
+    i.to_f64_checked()
+        .map_err(|e| with_loc(StarlarkError(e), loc))
+}
+
 fn with_loc(e: StarlarkError, loc: &Location) -> StarlarkError {
     if has_location_prefix(&e.0) || (loc.file.is_empty() && loc.line == 0) {
         e
@@ -5398,13 +5516,21 @@ fn construct_native_provider(
             Ok(out)
         }
         "FeatureFlagInfo" => {
-            if !eval_pos.is_empty() {
+            if eval_pos.len() > 1 {
                 return Err(StarlarkError(
-                    "FeatureFlagInfo() accepts no positional arguments".to_string(),
+                    "FeatureFlagInfo() accepts at most 1 positional argument".to_string(),
                 ));
             }
+            if let Some(v) = eval_pos.first() {
+                if eval_kw.contains_key("value") {
+                    return Err(StarlarkError(
+                        "FeatureFlagInfo() got multiple values for parameter 'value'".to_string(),
+                    ));
+                }
+                eval_kw.insert("value".to_string(), v.clone());
+            }
             for k in eval_kw.keys() {
-                if k != "value" && k != "error" && k != "valid_values" {
+                if k != "value" && k != "error" {
                     return Err(StarlarkError(format!(
                         "FeatureFlagInfo() got unexpected keyword argument '{k}'"
                     )));

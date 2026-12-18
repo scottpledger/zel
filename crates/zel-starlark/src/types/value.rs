@@ -471,8 +471,12 @@ impl Value {
         match (self, other) {
             (Self::Int(a), Self::Int(b)) => Ok(Self::Int(a.add(b))),
             (Self::Float(a), Self::Float(b)) => Ok(Self::Float(a + b)),
-            (Self::Int(a), Self::Float(b)) => Ok(Self::Float(a.to_f64() + b)),
-            (Self::Float(a), Self::Int(b)) => Ok(Self::Float(a + b.to_f64())),
+            (Self::Int(a), Self::Float(b)) => {
+                Ok(Self::Float(a.to_f64_checked().map_err(StarlarkError)? + b))
+            }
+            (Self::Float(a), Self::Int(b)) => {
+                Ok(Self::Float(a + b.to_f64_checked().map_err(StarlarkError)?))
+            }
             (Self::String(a), Self::String(b)) => Ok(Self::String(format!("{a}{b}"))),
             (Self::List(a), Self::List(b)) => {
                 let mut v = a.lock().unwrap().elements.clone();

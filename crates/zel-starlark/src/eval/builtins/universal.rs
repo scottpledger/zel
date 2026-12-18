@@ -437,6 +437,9 @@ pub fn eval_universal_function_with_semantics(
             if matches!(x, Value::Label(_)) {
                 attrs.retain(|name| label_attr_enabled(name, semantics));
             }
+            if let Value::ProviderInstance { provider_name, .. } = x {
+                attrs.retain(|name| !crate::platforms_api_guarded(provider_name, name, semantics));
+            }
             Ok(Some(Value::List(Arc::new(Mutex::new(
                 StarlarkList::new_in(
                     attrs.into_iter().map(Value::String).collect(),
@@ -498,7 +501,7 @@ pub fn eval_universal_function_with_semantics(
             };
             let val = match x {
                 Value::Float(f) => *f,
-                Value::Int(i) => i.to_f64(),
+                Value::Int(i) => i.to_f64_checked().map_err(StarlarkError)?,
                 Value::Bool(b) => {
                     if *b {
                         1.0
@@ -506,14 +509,44 @@ pub fn eval_universal_function_with_semantics(
                         0.0
                     }
                 }
-                Value::String(s) => match s.trim() {
-                    "NaN" | "nan" => f64::NAN,
-                    "+Inf" | "+inf" | "Inf" | "inf" => f64::INFINITY,
-                    "-Inf" | "-inf" => f64::NEG_INFINITY,
-                    other => other.parse::<f64>().map_err(|e| {
-                        StarlarkError(format!("could not convert string to float: {other:?}: {e}"))
-                    })?,
-                },
+                Value::String(s) => {
+                    // Mirrors MethodLibrary.floatForStarlark.
+                    let eq = |t: &str| s.eq_ignore_ascii_case(t);
+                    if s.is_empty() {
+                        return Err(StarlarkError("empty string".to_string()));
+                    }
+                    let last = s.chars().last().map(|c| c.to_ascii_lowercase());
+                    if matches!(last, Some('n' | 'f' | 'y')) {
+                        if eq("nan") || eq("+nan") || eq("-nan") {
+                            f64::NAN
+                        } else if eq("inf") || eq("+inf") || eq("+infinity") {
+                            f64::INFINITY
+                        } else if eq("-inf") || eq("-infinity") {
+                            f64::NEG_INFINITY
+                        } else {
+                            return Err(StarlarkError(format!("invalid float literal: {s}")));
+                        }
+                    } else {
+                        // Java's Double.parseDouble trims whitespace (chars <= ' ') and
+                        // accepts a trailing d/D/f/F type suffix; hex floats are not supported.
+                        let t = s.trim_matches(|c: char| c <= ' ');
+                        let t = t.strip_suffix(['d', 'D', 'f', 'F']).unwrap_or(t);
+                        let ok = !t.is_empty()
+                            && t.bytes().all(|c| {
+                                c.is_ascii_digit() || matches!(c, b'+' | b'-' | b'.' | b'e' | b'E')
+                            });
+                        let f = if ok { t.parse::<f64>().ok() } else { None };
+                        let Some(f) = f else {
+                            return Err(StarlarkError(format!("invalid float literal: {s}")));
+                        };
+                        if !f.is_finite() {
+                            return Err(StarlarkError(
+                                "floating-point number too large".to_string(),
+                            ));
+                        }
+                        f
+                    }
+                }
                 other => {
                     return Err(StarlarkError(format!(
                         "cannot convert {} to float",
@@ -589,7 +622,13 @@ pub fn eval_universal_function_with_semantics(
                         }
                     }
                 },
-                Value::ProviderInstance { fields, .. } => match fields.get(name) {
+                Value::ProviderInstance {
+                    fields,
+                    provider_name,
+                } => match fields
+                    .get(name)
+                    .filter(|_| !crate::platforms_api_guarded(provider_name, name, semantics))
+                {
                     Some(v) => Ok(Some(v.clone())),
                     None => match default {
                         Some(d) => Ok(Some(d)),
@@ -689,7 +728,13 @@ pub fn eval_universal_function_with_semantics(
             let res = match x {
                 Value::Struct(s) => s.visible_fields().any(|(k, _)| k == name),
                 Value::Dict(_) => DICT_METHODS.contains(&name),
-                Value::ProviderInstance { fields, .. } => fields.contains_key(name),
+                Value::ProviderInstance {
+                    fields,
+                    provider_name,
+                } => {
+                    fields.contains_key(name)
+                        && !crate::platforms_api_guarded(provider_name, name, semantics)
+                }
                 Value::Depset(_) => name == "to_list",
                 Value::Label(_) => {
                     label_attr_enabled(name, semantics)
@@ -936,6 +981,11 @@ pub fn eval_universal_function_with_semantics(
             )))))
         }
         "set" => {
+            if !semantics.experimental_enable_starlark_set {
+                return Err(StarlarkError(
+                    "Use of set() requires --experimental_enable_starlark_set".to_string(),
+                ));
+            }
             let x = bind_1pos("set", "elements", pos_args, kw_args, true)?;
             let Some(v) = x else {
                 return Ok(Some(Value::Set(Arc::new(Mutex::new(StarlarkSet::new_in(

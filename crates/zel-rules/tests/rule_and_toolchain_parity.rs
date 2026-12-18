@@ -1936,11 +1936,24 @@ tr = transition(
     outputs = ["//command_line_option:aliased_opt", "//:ff", "//:ls"],
 )
 
-Info = provider(fields = ["flag_val", "ff_val", "ls_files"])
+PlatformInfo = provider(fields = ["label"])
+Info = provider(fields = ["flag_val", "ff_val", "ls_files", "ffi", "plat"])
 def _leaf_impl(ctx):
     return [Info(
         flag_val = ctx.attr._f[BSI].value,
         ff_val = ctx.attr.ff[config_common.FeatureFlagInfo].value,
+        ffi = str([
+            config_common.FeatureFlagInfo("x").value,
+            config_common.FeatureFlagInfo(value = "x").is_valid_value("anything"),
+            ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("configured"),
+            ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("nope"),
+        ]),
+        plat = str([
+            hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label"),
+            getattr(ctx.attr._plat[platform_common.PlatformInfo], "label", None),
+            "label" in dir(ctx.attr._plat[platform_common.PlatformInfo]),
+            PlatformInfo(label = "mine").label,
+        ]),
         ls_files = [f.short_path for f in ctx.attr._ls[DefaultInfo].files.to_list()],
     )]
 leaf = rule(
@@ -1949,6 +1962,7 @@ leaf = rule(
         "_f": attr.label(default = "//:foo_starlark"),
         "ff": attr.label(),
         "_ls": attr.label(default = "//:ls"),
+        "_plat": attr.label(default = "//:p_parent"),
     },
 )
 
@@ -2030,6 +2044,30 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         Some("transitioned default_foo")
     );
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
+    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
+    // PlatformInfo.label needs --experimental_platforms_api.
+    assert_eq!(
+        fields["plat"].as_str(),
+        Some("[False, None, False, \"mine\"]")
+    );
+    let mut cfg_api = cfg.clone();
+    cfg_api
+        .options
+        .insert("experimental_platforms_api".into(), "true".into());
+    let ct_api = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg_api)
+        .unwrap();
+    let Value::ProviderInstance {
+        fields: api_fields, ..
+    } = &ct_api.providers["//:defs.bzl%Info"]
+    else {
+        panic!("expected Info");
+    };
+    assert!(
+        api_fields["plat"].as_str().unwrap().starts_with("[True, "),
+        "{:?}",
+        api_fields["plat"]
+    );
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");
 
     let ff_def = r

@@ -586,15 +586,72 @@ pub fn recorded_inputs_outdated(
     recorded_inputs_outdated_with_lookup(inputs, env, workspace, external, None)
 }
 
+/// Sorted entry names of `dir` as hashed for `DIRENTS:` recorded inputs.
+///
+/// For the workspace root, convenience symlinks (`bazel-bin`, `bazel-out`, ...: symlinks that point
+/// into the output base) are skipped. The build command creates them only *after* the first
+/// evaluation recorded its directory listing, so counting them would make the very next command see
+/// "directory entries changed" and needlessly re-run every repository rule that listed the root.
+pub fn dirent_names(
+    dir: &std::path::Path,
+    workspace: &std::path::Path,
+    output_base: &std::path::Path,
+) -> Vec<String> {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let is_root = dir == workspace || real(dir) == real(workspace);
+    let ob_real = real(output_base);
+    // A convenience link: a symlink (or Windows junction, whose raw target may be NT-prefixed, so
+    // the resolved path is compared too) that points into the output base.
+    let into_output_base = |p: &std::path::Path| match std::fs::read_link(p) {
+        Ok(t) => {
+            t.starts_with(output_base) || t.starts_with(&ob_real) || real(p).starts_with(&ob_real)
+        }
+        Err(_) => false,
+    };
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .filter(|e| {
+                    if !is_root {
+                        return true;
+                    }
+                    let path = e.path();
+                    if into_output_base(&path) {
+                        return false;
+                    }
+                    // A `--symlink_prefix` with a directory part (`out/`) makes the build create a
+                    // real directory holding only convenience links.
+                    if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                        if let Ok(rd) = std::fs::read_dir(&path) {
+                            let children: Vec<_> = rd.filter_map(|c| c.ok()).collect();
+                            if !children.is_empty()
+                                && children.iter().all(|c| into_output_base(&c.path()))
+                            {
+                                return false;
+                            }
+                        }
+                    }
+                    true
+                })
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Resolves a repo name to its repo mapping.
+pub type RepoMappingLookup<'a> = &'a dyn Fn(&str) -> Option<BTreeMap<String, String>>;
+
 /// Like [`recorded_inputs_outdated`], additionally validating `REPO_MAPPING:` entries against
 /// `repo_mapping_lookup(source_repo)` (`None` if `source_repo` no longer exists).
-#[allow(clippy::type_complexity)]
 pub fn recorded_inputs_outdated_with_lookup(
     inputs: &[String],
     env: &BTreeMap<String, String>,
     workspace: &std::path::Path,
     external: &std::path::Path,
-    repo_mapping_lookup: Option<&dyn Fn(&str) -> Option<BTreeMap<String, String>>>,
+    repo_mapping_lookup: Option<RepoMappingLookup<'_>>,
 ) -> Option<String> {
     let resolve = |p: &str| -> Option<std::path::PathBuf> {
         if let Some(rest) = p.strip_prefix("@@").or_else(|| p.strip_prefix('@')) {
@@ -662,14 +719,8 @@ pub fn recorded_inputs_outdated_with_lookup(
             if !path.is_dir() {
                 return Some(format!("directory entries of {p} changed"));
             }
-            let mut names: Vec<String> = std::fs::read_dir(&path)
-                .map(|rd| {
-                    rd.filter_map(|e| e.ok())
-                        .map(|e| e.file_name().to_string_lossy().into_owned())
-                        .collect()
-                })
-                .unwrap_or_default();
-            names.sort();
+            let output_base = external.parent().unwrap_or(external);
+            let names = dirent_names(&path, workspace, output_base);
             if Some(
                 crate::hash::Fingerprint::new()
                     .add_strings(&names)
@@ -724,6 +775,22 @@ pub fn recorded_inputs_outdated_with_lookup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn dirent_names_skip_convenience_links_including_nested_prefix() {
+        let d = std::env::temp_dir().join(format!("zel-dirents-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (ws, ob) = (d.join("ws"), d.join("ob"));
+        std::fs::create_dir_all(ws.join("out")).unwrap();
+        std::fs::create_dir_all(ws.join("pkg")).unwrap();
+        std::fs::create_dir_all(&ob).unwrap();
+        std::os::unix::fs::symlink(&ob, ws.join("bazel-bin")).unwrap();
+        std::os::unix::fs::symlink(&ob, ws.join("out/bazel-out")).unwrap();
+        std::fs::write(ws.join("BUILD"), "").unwrap();
+        assert_eq!(dirent_names(&ws, &ws, &ob), vec!["BUILD", "pkg"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn roundtrip_lockfile() {

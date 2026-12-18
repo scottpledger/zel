@@ -5093,6 +5093,7 @@ impl PackageLoader {
             let mut state = st.lock().unwrap();
             state.macro_queue = pending;
             if !expanded {
+                state.lazy_skipped_macros |= !state.macro_queue.is_empty();
                 state.macro_queue.clear();
                 return all_ok;
             }

@@ -248,6 +248,9 @@ pub struct AnalysisInputs {
     /// `--experimental_sibling_repository_layout` (default false).
     pub sibling_repository_layout: bool,
     pub nested_set_depth_limit: i32,
+    /// Collects what each aspect step contributed (`base target label`, contribution) while
+    /// aspects are applied, so the caller can attach the top-level ones to the root target.
+    pub aspect_steps: Arc<Mutex<Vec<(Label, crate::TopLevelAspect)>>>,
 }
 
 impl AnalysisInputs {
@@ -270,6 +273,7 @@ impl AnalysisInputs {
             allow_tags_propagation: true,
             sibling_repository_layout: false,
             nested_set_depth_limit: 3500,
+            aspect_steps: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }

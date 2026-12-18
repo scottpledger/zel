@@ -229,6 +229,8 @@ struct BzlModule {
     /// Warning events of this module and its transitive loads (e.g. invalid UTF-8), replayed to
     /// every importer, also when the module is served from the cache.
     warnings: Vec<PackageEvent>,
+    /// Canonical labels of every module this module loads, directly or transitively.
+    transitive_loads: Arc<std::collections::BTreeSet<String>>,
 }
 
 /// Failure to load a `.bzl` file.
@@ -275,6 +277,20 @@ struct MacroDef {
     def_location: String,
 }
 
+/// A memoized file digest plus the stat identity it was computed under.
+#[derive(Clone, Copy)]
+struct ObservedDigest {
+    size: u64,
+    mtime_ms: u64,
+    ctime_ms: u64,
+    node_id: u64,
+    digest: [u8; 32],
+}
+
+/// A file modified within this window of being hashed could still change without altering its
+/// stat identity (coarse timestamps), so its digest is never memoized.
+const OBSERVED_DIGEST_RACY_WINDOW_MS: u64 = 2_000;
+
 #[derive(Clone)]
 struct CachedBuiltins {
     toplevels: BTreeMap<String, Value>,
@@ -306,6 +322,13 @@ pub struct PackageLoader {
     rule_classes: BTreeMap<String, Arc<RuleClass>>,
     registry: Mutex<Registry>,
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
+    /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
+    observed_digest_memo: Mutex<HashMap<PathFragment, ObservedDigest>>,
+    /// Current validation epoch and the epoch in which each `bzl_cache` entry was last validated.
+    /// Like Bazel's Skyframe, a loaded module is trusted for the rest of an epoch (one command);
+    /// see [`PackageLoader::begin_validation_epoch`].
+    bzl_epoch: std::sync::atomic::AtomicU64,
+    bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
@@ -362,6 +385,8 @@ struct PackageState {
     events: Vec<PackageEvent>,
     contains_errors: bool,
     lazy_target: Option<String>,
+    /// Set when a target-scoped load dropped macro calls it did not need (a partial package).
+    lazy_skipped_macros: bool,
     glob_io_error: Option<String>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
@@ -660,6 +685,9 @@ impl PackageLoader {
             rule_classes: native_rule_classes(),
             registry: Mutex::new(Registry::default()),
             bzl_cache: Mutex::new(HashMap::new()),
+            observed_digest_memo: Mutex::new(HashMap::new()),
+            bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+            bzl_validated: Mutex::new(HashMap::new()),
         })
     }
 
@@ -705,6 +733,16 @@ impl PackageLoader {
 
     pub fn invalidate_bzl_cache(&self) {
         self.bzl_cache.lock().unwrap().clear();
+        self.bzl_validated.lock().unwrap().clear();
+    }
+
+    /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
+    /// system on their next `load()`. Within an epoch a module is validated at most once
+    /// (Bazel assumes files do not change during a command). Call between commands, or after
+    /// mutating files under a long-lived loader.
+    pub fn begin_validation_epoch(&self) {
+        self.bzl_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Files observed while loading a cached Starlark module and its transitive loads.
@@ -946,6 +984,7 @@ impl PackageLoader {
         raw_bytes: Option<&[u8]>,
         lazy_target: Option<&str>,
     ) -> (Package, Option<String>) {
+        let load_started = std::time::Instant::now();
         let repo_root = self
             .cfg
             .lookup
@@ -976,6 +1015,7 @@ impl PackageLoader {
             events: Vec::new(),
             contains_errors: false,
             lazy_target: lazy_target.map(str::to_string),
+            lazy_skipped_macros: false,
             glob_io_error: None,
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
@@ -1118,6 +1158,7 @@ impl PackageLoader {
         self.install_host(&mut ctx, Some(Arc::clone(&state)), None, id.clone());
         let sink: Arc<Mutex<Vec<PackageEvent>>> = Arc::new(Mutex::new(Vec::new()));
         let load_fatal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>> = Default::default();
         self.install_load_hook(
             &mut ctx,
             id.repository().clone(),
@@ -1128,6 +1169,7 @@ impl PackageLoader {
             Vec::new(),
             Arc::new(Mutex::new(Vec::new())),
             None,
+            Arc::clone(&loaded_modules),
         );
         let build_label_display = Label::create(id.clone(), bf_name)
             .map(|l| l.canonical_form())
@@ -1151,7 +1193,8 @@ impl PackageLoader {
                 .unwrap_or(false)
             {
                 match self.load_prelude(id.repository(), &prelude) {
-                    Ok(exports) => {
+                    Ok((exports, loaded)) => {
+                        loaded_modules.lock().unwrap().extend(loaded);
                         for (k, v) in exports {
                             ctx.globals.insert(k, v);
                         }
@@ -1294,6 +1337,26 @@ impl PackageLoader {
             events: std::mem::take(&mut s.events),
             contains_errors: s.contains_errors,
         };
+        // A target-scoped load that left macro calls unexpanded is only part of the package.
+        let partial_piece =
+            lazy_target.is_some() && (s.lazy_skipped_macros || !s.macro_queue.is_empty());
+        if fatal.is_none() && !partial_piece && crate::metrics::has_listener() {
+            crate::metrics::notify(&crate::metrics::PackageLoadMetrics {
+                name: if id.repository().is_main() {
+                    format!("//{}", id.package_fragment())
+                } else {
+                    format!(
+                        "{}//{}",
+                        id.repository().canonical_form(),
+                        id.package_fragment()
+                    )
+                },
+                load_duration: load_started.elapsed(),
+                num_targets: package.targets.len() as u64,
+                computation_steps: ctx.thread.steps,
+                num_transitive_loads: loaded_modules.lock().unwrap().len() as u64,
+            });
+        }
         (package, fatal)
     }
 
@@ -1606,6 +1669,7 @@ impl PackageLoader {
         chain: Vec<String>,
         child_digests: Arc<Mutex<Vec<([u8; 32], Vec<(PathFragment, [u8; 32])>)>>>,
         bzl_vis_failed: Option<Arc<Mutex<bool>>>,
+        loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>>,
     ) {
         let this = Arc::clone(self);
         ctx.load_hook = Some(Arc::new(move |module_label: &str| {
@@ -1633,6 +1697,11 @@ impl PackageLoader {
                         }
                     }
                     sink.lock().unwrap().extend(m.warnings.iter().cloned());
+                    {
+                        let mut loaded = loaded_modules.lock().unwrap();
+                        loaded.insert(label.canonical_form());
+                        loaded.extend(m.transitive_loads.iter().cloned());
+                    }
                     child_digests
                         .lock()
                         .unwrap()
@@ -1784,7 +1853,7 @@ impl PackageLoader {
         self: &Arc<Self>,
         repo: &RepositoryName,
         path: &PathFragment,
-    ) -> Result<BTreeMap<String, Value>, BzlError> {
+    ) -> Result<(BTreeMap<String, Value>, Vec<String>), BzlError> {
         let pkg =
             PackageIdentifier::create(repo.clone(), PathFragment::create("tools/build_rules"))
                 .map_err(|e| BzlError {
@@ -1799,29 +1868,68 @@ impl PackageLoader {
         })?;
         self.eval_bzl_module(&label, path, &[], true)
             .map(|(m, all_globals)| {
-                let _ = m;
-                all_globals
+                // The prelude and everything it loads count as loaded by the package.
+                let mut loaded = vec![label.canonical_form()];
+                loaded.extend(m.transitive_loads.iter().cloned());
+                (all_globals, loaded)
             })
+    }
+
+    /// SHA-256 of `p`'s current contents, or `None` if unreadable. Re-hashing every transitive
+    /// `.bzl` file on each `load()` cache hit dominated CPU, so digests are memoized while the
+    /// file's stat identity is unchanged (and it is not too recently modified to trust).
+    fn observed_file_digest(&self, p: &PathFragment) -> Option<[u8; 32]> {
+        let st = self.fs().stat(p, true).ok().filter(|st| st.is_file);
+        if let Some(st) = &st {
+            if let Some(m) = self.observed_digest_memo.lock().unwrap().get(p) {
+                if m.size == st.size
+                    && m.mtime_ms == st.last_modified_time_ms
+                    && m.ctime_ms == st.last_change_time_ms
+                    && m.node_id == st.node_id
+                {
+                    return Some(m.digest);
+                }
+            }
+        }
+        let digest = zel_util::sha256::digest(&self.fs().read_file(p).ok()?);
+        if let Some(st) = st {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let newest = st.last_modified_time_ms.max(st.last_change_time_ms);
+            let mut memo = self.observed_digest_memo.lock().unwrap();
+            // A zero timestamp means the filesystem keeps no real times (e.g. in-memory).
+            if st.last_modified_time_ms > 0
+                && newest.saturating_add(OBSERVED_DIGEST_RACY_WINDOW_MS) <= now_ms
+            {
+                memo.insert(
+                    p.clone(),
+                    ObservedDigest {
+                        size: st.size,
+                        mtime_ms: st.last_modified_time_ms,
+                        ctime_ms: st.last_change_time_ms,
+                        node_id: st.node_id,
+                        digest,
+                    },
+                );
+            } else {
+                memo.remove(p);
+            }
+        }
+        Some(digest)
     }
 
     fn bzl_entry_fresh(&self, entry: &BzlResult) -> bool {
         match entry {
-            Ok(m) => m.observed_files.iter().all(|(p, h)| {
-                self.fs()
-                    .read_file(p)
-                    .map(|b| zel_util::sha256::digest(&b) == *h)
-                    .unwrap_or(false)
-            }),
+            Ok(m) => m
+                .observed_files
+                .iter()
+                .all(|(p, h)| self.observed_file_digest(p).is_some_and(|d| d == *h)),
             Err(e) => {
                 !e.observed_files.is_empty()
-                    && e.observed_files.iter().all(|(p, h)| {
-                        let cur = self
-                            .fs()
-                            .read_file(p)
-                            .ok()
-                            .map(|b| zel_util::sha256::digest(&b));
-                        cur == *h
-                    })
+                    && e.observed_files
+                        .iter()
+                        .all(|(p, h)| self.observed_file_digest(p) == *h)
             }
         }
     }
@@ -1837,13 +1945,33 @@ impl PackageLoader {
                 observed_files: Vec::new(),
             });
         }
-        if let Some(r) = self.bzl_cache.lock().unwrap().get(&key).cloned() {
+        let epoch = self.bzl_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let cached = self.bzl_cache.lock().unwrap().get(&key).cloned();
+        if let Some(r) = cached {
+            let validated = self.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
+            if validated {
+                // Skip the content check but still touch each observed file: a recording file
+                // system turns these stats into dependencies of whatever is being loaded now.
+                let paths: Vec<&PathFragment> = match &r {
+                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+                };
+                for p in paths {
+                    let _ = self.fs().stat(p, true);
+                }
+                return r;
+            }
             if self.bzl_entry_fresh(&r) {
+                self.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
         }
         let result = self.load_bzl_uncached(label, chain);
-        self.bzl_cache.lock().unwrap().insert(key, result.clone());
+        self.bzl_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), result.clone());
+        self.bzl_validated.lock().unwrap().insert(key, epoch);
         result
     }
 
@@ -1858,6 +1986,7 @@ impl PackageLoader {
                             digest: [0u8; 32],
                             observed_files: Vec::new(),
                             warnings: Vec::new(),
+                            transitive_loads: Default::default(),
                         })
                     })
                     .map_err(|message| BzlError {
@@ -1971,6 +2100,9 @@ impl PackageLoader {
                 rule_classes: native_rule_classes(),
                 registry: Mutex::new(Registry::default()),
                 bzl_cache: Mutex::new(HashMap::new()),
+                observed_digest_memo: Mutex::new(HashMap::new()),
+                bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+                bzl_validated: Mutex::new(HashMap::new()),
             });
             let toplevels = template.eval_builtin_toplevels_uncached()?;
             let reg = template.registry.lock().unwrap();
@@ -2604,6 +2736,7 @@ impl PackageLoader {
         #[allow(clippy::type_complexity)]
         let child_digests: Arc<Mutex<Vec<([u8; 32], Vec<(PathFragment, [u8; 32])>)>>> =
             Arc::new(Mutex::new(Vec::new()));
+        let loaded_modules: Arc<Mutex<std::collections::BTreeSet<String>>> = Default::default();
         let bzl_vis_failed = (!is_builtins && !is_prelude).then(|| Arc::new(Mutex::new(false)));
         let load_locs: Arc<Mutex<BTreeMap<String, (usize, usize)>>> =
             Arc::new(Mutex::new(BTreeMap::new()));
@@ -2628,6 +2761,7 @@ impl PackageLoader {
             chain2,
             Arc::clone(&child_digests),
             bzl_vis_failed,
+            Arc::clone(&loaded_modules),
         );
         let res = ctx.eval_bytes_checked(&bytes, None);
         bzl_init.lock().unwrap().initializing = false;
@@ -2765,6 +2899,7 @@ impl PackageLoader {
                 exports.insert(k.clone(), v.clone());
             }
         }
+        let transitive_loads = Arc::new(loaded_modules.lock().unwrap().clone());
         Ok((
             Arc::new(BzlModule {
                 exports,
@@ -2776,6 +2911,7 @@ impl PackageLoader {
                     .filter(|e| e.kind == EventKind::Warning)
                     .cloned()
                     .collect(),
+                transitive_loads,
             }),
             ctx.globals,
         ))

@@ -1220,6 +1220,38 @@ pub struct WorkerProcess {
     dead: Arc<AtomicBool>,
     /// Number of `WorkRequest`s this process has served (`WorkerMetrics.actions_executed`).
     actions_executed: AtomicU64,
+    /// Whether `destroy` already counted this process in the pool statistics.
+    destroy_counted: AtomicBool,
+}
+
+/// `WorkerPoolStats` counters of one worker key (`WorkerProcessMetricsCollector`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WorkerPoolCounters {
+    pub mnemonic: String,
+    pub created: u64,
+    pub destroyed: u64,
+}
+
+static POOL_COUNTERS: OnceLock<Mutex<HashMap<u64, WorkerPoolCounters>>> = OnceLock::new();
+
+fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCounters>> {
+    POOL_COUNTERS
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Hash identifying a worker key (distinguishes pools with the same mnemonic).
+pub fn worker_key_hash(key: &WorkerKey) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    key.hash(&mut h);
+    h.finish()
+}
+
+/// Cumulative created/destroyed worker counts by key hash since the server started.
+pub fn worker_pool_counters() -> HashMap<u64, WorkerPoolCounters> {
+    pool_counters().clone()
 }
 
 impl WorkerProcess {
@@ -1335,6 +1367,7 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            destroy_counted: AtomicBool::new(false),
         });
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
         if key.multiplex {
@@ -1411,6 +1444,12 @@ impl WorkerProcess {
                 }
             });
         }
+        {
+            let mut c = pool_counters();
+            let e = c.entry(worker_key_hash(&w.key)).or_default();
+            e.mnemonic = w.key.mnemonic.clone();
+            e.created += 1;
+        }
         Ok(w)
     }
 
@@ -1419,8 +1458,13 @@ impl WorkerProcess {
     }
 
     pub fn is_alive(&self) -> bool {
-        !self.dead.load(Ordering::SeqCst)
-            && matches!(self.child.lock().unwrap().try_wait(), Ok(None))
+        let alive = !self.dead.load(Ordering::SeqCst)
+            && matches!(self.child.lock().unwrap().try_wait(), Ok(None));
+        if !alive {
+            // A worker that exited on its own is dropped without `destroy`.
+            self.count_destroyed();
+        }
+        alive
     }
 
     /// Ensures a sandboxed multiplex worker initializes `work_dir` once with only `worker_files`
@@ -1621,7 +1665,18 @@ impl WorkerProcess {
         }
     }
 
+    /// Counts this worker as destroyed once, however it went away.
+    fn count_destroyed(&self) {
+        if !self.destroy_counted.swap(true, Ordering::SeqCst) {
+            let mut c = pool_counters();
+            let e = c.entry(worker_key_hash(&self.key)).or_default();
+            e.mnemonic = self.key.mnemonic.clone();
+            e.destroyed += 1;
+        }
+    }
+
     pub fn destroy(&self) {
+        self.count_destroyed();
         self.dead.store(true, Ordering::SeqCst);
         *self.multiplex_tx.lock().unwrap() = None;
         *self.io.lock().unwrap() = None;
@@ -2010,7 +2065,6 @@ impl WorkerPool {
 
     /// Live worker processes as `WorkerMetrics` rows (`WorkerProcessMetricsCollector.getLiveWorkerMetrics`).
     pub fn live_worker_metrics(&self) -> Vec<WorkerMetricsRow> {
-        use std::hash::{Hash, Hasher};
         let st = self.state.lock().unwrap();
         let mut rows = Vec::new();
         let mut seen = BTreeSet::new();
@@ -2024,12 +2078,10 @@ impl WorkerPool {
                 if !w.is_alive() || !seen.insert(w.id) {
                     continue;
                 }
-                let mut h = std::collections::hash_map::DefaultHasher::new();
-                key.hash(&mut h);
                 rows.push(WorkerMetricsRow {
                     pid: w.pid(),
                     mnemonic: key.mnemonic.clone(),
-                    key_hash: h.finish(),
+                    key_hash: worker_key_hash(key),
                     worker_id: w.id,
                     actions_executed: w.actions_executed.load(Ordering::Relaxed),
                     sandboxed: key.sandboxed,

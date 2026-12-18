@@ -24,10 +24,13 @@ mod failure;
 mod introspection;
 pub mod live;
 mod loading;
+mod network_metrics;
 mod observability;
+mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod result_printer;
 mod skymeld;
 pub mod sys;
 pub mod system_monitors;
@@ -414,6 +417,89 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
     #[cfg(not(target_os = "macos"))]
     {
         Err("--experimental_prevent_sleep is only supported on macOS".to_string())
+    }
+}
+
+/// Prints the planned `BuildResultPrinter` lines: only the successful results when nothing
+/// failed, everything (failed targets and aspects included) otherwise.
+fn emit_aspect_result_lines(
+    build_out: &exec_phase::BuildOutcome,
+    lines: &result_printer::ResultLines,
+    stderr: &mut Vec<u8>,
+) {
+    if lines.suppressed {
+        return;
+    }
+    let failed = !build_out.failed_targets.is_empty()
+        || !build_out.failed_printable.is_empty()
+        || !build_out.failed_aspects.is_empty();
+    let printed: Vec<&String> = if failed {
+        lines.all_lines().collect()
+    } else {
+        lines.success_lines().collect()
+    };
+    for line in printed {
+        writeln_bytes(stderr, line);
+    }
+}
+
+impl BlazeRuntime {
+    /// `PathPrettyPrinter` input: the convenience links in precedence order as
+    /// `(link as seen from the client's working directory, target)`. Each link is prefixed with
+    /// `../` per segment of `--client_cwd` below the workspace root. Empty when no links exist
+    /// (`--symlink_prefix=/`, `--experimental_convenience_symlinks=ignore|clean`), in which case
+    /// paths are printed unchanged.
+    pub(crate) fn pretty_path_links(
+        &self,
+        parsed: &ParsedCommandOptions,
+        execroot: &PathFragment,
+        bin_dir: &PathFragment,
+        testlogs_dir: &PathFragment,
+        ambiguous_config: bool,
+    ) -> Vec<(String, String)> {
+        let symlink_prefix =
+            exec_phase::opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
+        // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
+        // (in any accepted spelling) or for prefixes that create none.
+        let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
+            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .unwrap_or_default();
+        if matches!(
+            mode,
+            zel_exec::symlinks::ConvenienceSymlinksMode::Ignore
+                | zel_exec::symlinks::ConvenienceSymlinksMode::Clean
+        ) || !zel_exec::symlinks::prefix_creates_links(&symlink_prefix)
+        {
+            return Vec::new();
+        }
+        let up = "../".repeat(self.command_relative_dir(parsed).segment_count());
+        let out_dir = execroot.get_relative_str("bazel-out");
+        // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
+        let config_links: Vec<(&str, String)> = if ambiguous_config {
+            Vec::new()
+        } else {
+            vec![
+                ("bin", bin_dir.path_string().to_string()),
+                ("testlogs", testlogs_dir.path_string().to_string()),
+            ]
+        };
+        let workspace_name = self
+            .dirs
+            .workspace_dir
+            .path_string()
+            .rsplit('/')
+            .next()
+            .unwrap_or("workspace")
+            .to_string();
+        config_links
+            .into_iter()
+            .chain(std::iter::once(("out", out_dir.path_string().to_string())))
+            .chain(std::iter::once((
+                workspace_name.as_str(),
+                execroot.path_string().to_string(),
+            )))
+            .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
+            .collect()
     }
 }
 
@@ -3169,9 +3255,21 @@ impl BlazeRuntime {
                 writeln_bytes(stderr, &m);
             }
         }
+        // `BuildResultPrinter` / `TestCommand.makeTestLogPathFormatter`: a `PathPrettyPrinter` over the
+        // convenience symlinks that were (or would have been) created for this command.
+        let pretty_links = self.pretty_path_links(
+            &parsed,
+            &execroot,
+            &bin_dir,
+            &testlogs_dir,
+            ambiguous_config,
+        );
 
         // Invalid remote / execution configuration discovered while setting up the runtime.
-        stdout.extend_from_slice(&build_out.action_stdout);
+        // Action stdout bypasses the UI event stream: apply `--color=no` stripping here.
+        for chunk in &build_out.action_stdout {
+            stdout.extend_from_slice(&obs.ui().strip_ansi_if_no_color(chunk));
+        }
         if let Some(code) = build_out.fatal {
             if code != 34 {
                 writeln_bytes(
@@ -3230,6 +3328,20 @@ impl BlazeRuntime {
                 );
             }
         }
+        // `BuildResultPrinter` with top-level aspects (`Aspect <name> of <label> ...` lines).
+        let aspect_result_lines = if exec_phase::opt_bool(&parsed, "build", true) {
+            result_printer::plan(&result_printer::PlanInput {
+                parsed: &parsed,
+                roots: &valid_roots,
+                execroot: &execroot,
+                pretty_links: &pretty_links,
+                failed_targets: &build_out.failed_targets,
+                failed_printable: &build_out.failed_printable,
+                failed_aspects: &build_out.failed_aspects,
+            })
+        } else {
+            None
+        };
         let check_tests_up_to_date = exec_phase::opt_bool(&parsed, "check_tests_up_to_date", false);
         if build_failed
             && command != "test"
@@ -3241,6 +3353,10 @@ impl BlazeRuntime {
                     || parsed.targets == vec!["..."]))
             && !check_tests_up_to_date
         {
+            if let Some(lines) = &aspect_result_lines {
+                emit_aspect_result_lines(&build_out, lines, stderr);
+                build_out.results_printed = true;
+            }
             analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             // A remote-execution capabilities failure fails the build with `REMOTE_ERROR`.
             let final_code = if String::from_utf8_lossy(stderr)
@@ -3289,7 +3405,6 @@ impl BlazeRuntime {
 
         let fail_on_unknown_output_groups =
             exec_phase::opt_bool(&parsed, "incompatible_fail_on_unknown_output_groups", false);
-        let hide_output_groups = loading::opt_list(&parsed, "hide_output_group_results");
         let requested_output_groups = loading::opt_list(&parsed, "output_groups");
         for g in &requested_output_groups {
             let bare = g
@@ -3430,6 +3545,7 @@ impl BlazeRuntime {
                         parsed: &parsed,
                         execroot: &execroot,
                         testlogs_dir: &testlogs_dir,
+                        pretty_links: &pretty_links,
                         output_base: &self.dirs.output_base,
                         workspace_dir: &self.dirs.workspace_dir,
                         workspace_name,
@@ -3439,6 +3555,11 @@ impl BlazeRuntime {
                         runtime: build_out.runtime.as_ref(),
                         client_env: &self.client_env(),
                         skipped_incompatible: &analysis.skipped_incompatible,
+                        main_mapping: &build_loader
+                            .config()
+                            .lookup
+                            .resolver
+                            .mapping(&zel_cmdline::RepositoryName::main()),
                         action_cache: test_action_cache,
                         fs: &self.fs,
                     },
@@ -3568,83 +3689,23 @@ impl BlazeRuntime {
         let show_result = exec_phase::opt_last(&parsed, "show_result")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
-        if perform_execution && (valid_roots.len() as i64) <= show_result {
-            let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
-                .unwrap_or_else(|| "bazel-".to_string());
-            let conv_symlinks = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks");
-            let ignore_symlinks = conv_symlinks.as_deref() == Some("ignore")
-                || conv_symlinks.as_deref() == Some("false")
-                || conv_symlinks.as_deref() == Some("0")
-                || conv_symlinks.as_deref() == Some("clean")
-                || symlink_prefix == "/";
-
-            // `PathPrettyPrinter`: convenience links in precedence order, relative to the client's
-            // working directory (`../` per segment of `--client_cwd` below the workspace root).
-            let up = "../".repeat(self.command_relative_dir(&parsed).segment_count());
-            let out_dir = execroot.get_relative_str("bazel-out");
-            // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
-            let config_links: Vec<(&str, String)> = if ambiguous_config {
-                Vec::new()
-            } else {
-                vec![
-                    ("bin", bin_dir.path_string().to_string()),
-                    ("testlogs", testlogs_dir.path_string().to_string()),
-                ]
-            };
-            let pretty_links: Vec<(String, String)> = config_links
-                .into_iter()
-                .chain(std::iter::once(("out", out_dir.path_string().to_string())))
-                .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
-                .chain(std::iter::once((
-                    format!(
-                        "{up}{symlink_prefix}{}",
-                        self.dirs
-                            .workspace_dir
-                            .path_string()
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("workspace")
-                    ),
-                    execroot.path_string().to_string(),
-                )))
-                .collect();
+        if let Some(lines) = &aspect_result_lines {
+            // Top-level aspects change the budget accounting: the planned lines (already printed
+            // on the build-failure path) replace the target-only printing below.
+            if perform_execution && !build_out.results_printed {
+                emit_aspect_result_lines(&build_out, lines, stderr);
+                build_out.results_printed = true;
+            }
+        } else if perform_execution && (valid_roots.len() as i64) <= show_result {
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
                 if build_out.failed_targets.contains(&l) {
                     continue;
                 }
-                let mut artifacts: Vec<&zel_analysis::Artifact> = Vec::new();
-                if requested_output_groups.is_empty() {
-                    artifacts.extend(ct.default_info.files.iter());
-                } else {
-                    let mut seen = std::collections::HashSet::new();
-                    for s in &requested_output_groups {
-                        let bare = s.trim_start_matches(['+', '-']);
-                        if bare != "default"
-                            && seen.insert(bare)
-                            && analysis_phase::selected_group(&parsed, bare)
-                            && !hide_output_groups.iter().any(|h| h == bare)
-                        {
-                            if let Some(arts) = ct.output_groups.groups.get(bare) {
-                                artifacts.extend(arts);
-                            }
-                        }
-                    }
-                    if analysis_phase::selected_group(&parsed, "default") {
-                        artifacts.extend(ct.default_info.files.iter());
-                    }
-                }
-                let files: Vec<String> = artifacts
-                    .iter()
-                    .filter(|a| !a.is_source)
-                    .map(|a| {
-                        let full = execroot.get_relative(&a.exec_path);
-                        if ignore_symlinks {
-                            return full.path_string().to_string();
-                        }
-                        exec_phase::pretty_path(full.path_string(), &pretty_links)
-                    })
-                    .collect();
+                let files = result_printer::target_files(&parsed, ct, &|a| {
+                    let full = execroot.get_relative(&a.exec_path);
+                    exec_phase::pretty_path(full.path_string(), &pretty_links)
+                });
                 if ct.rule_class == "source file" {
                     // (announced right after analysis)
                 } else if !files.is_empty() {
@@ -4180,9 +4241,15 @@ impl BlazeRuntime {
         let run_build_id = obs.invocation_id().to_string();
         let build_exit =
             self.cmd_build_or_test_inner("run", &build_args, Some(args), stdout, stderr, &obs);
-        let build_exit =
-            self.finish_build_observer(&obs, debug_all_events, "run", build_exit, stdout, stderr);
         if build_exit != ExitCode::SUCCESS {
+            let build_exit = self.finish_build_observer(
+                &obs,
+                debug_all_events,
+                "run",
+                build_exit,
+                stdout,
+                stderr,
+            );
             // `RunCommand`: a failed build never runs the target.
             if !String::from_utf8_lossy(stderr)
                 .trim_end()
@@ -4193,26 +4260,32 @@ impl BlazeRuntime {
             return build_exit;
         }
 
-        if resolved_targets.is_empty() {
-            writeln_bytes(stderr, "ERROR: No targets found to run");
-            return ExitCode::COMMAND_LINE_ERROR;
-        }
-        if resolved_targets.len() > 1 {
-            let target_names: Vec<String> = resolved_targets
-                .iter()
-                .map(|t| t.label().canonical_form())
-                .collect();
-            let limit = 5;
-            let truncated = target_names.len() > limit;
-            let mut names_to_show: Vec<String> = if truncated {
-                target_names[..limit].to_vec()
-            } else {
-                target_names
-            };
-            names_to_show.sort();
-            names_to_show.dedup();
-            let suffix = if truncated { "[TRUNCATED]" } else { "" };
-            writeln_bytes(
+        // The rest of `RunCommand` runs before the observer finishes so the `ExecRequestEvent` can
+        // be part of the BEP (`BuildFinished` announces it). Its output is kept apart and appended
+        // after the build summary the observer prints.
+        let build_stderr = std::mem::take(stderr);
+        let build_stdout = std::mem::take(stdout);
+        let post_exit = (|| -> ExitCode {
+            if resolved_targets.is_empty() {
+                writeln_bytes(stderr, "ERROR: No targets found to run");
+                return ExitCode::COMMAND_LINE_ERROR;
+            }
+            if resolved_targets.len() > 1 {
+                let target_names: Vec<String> = resolved_targets
+                    .iter()
+                    .map(|t| t.label().canonical_form())
+                    .collect();
+                let limit = 5;
+                let truncated = target_names.len() > limit;
+                let mut names_to_show: Vec<String> = if truncated {
+                    target_names[..limit].to_vec()
+                } else {
+                    target_names
+                };
+                names_to_show.sort();
+                names_to_show.dedup();
+                let suffix = if truncated { "[TRUNCATED]" } else { "" };
+                writeln_bytes(
                 stderr,
                 &format!(
                     "ERROR: Only a single target can be run. Your target pattern {} expanded to the targets {}{}",
@@ -4221,107 +4294,125 @@ impl BlazeRuntime {
                     suffix
                 ),
             );
-            return ExitCode::COMMAND_LINE_ERROR;
-        }
-
-        let target = resolved_targets.first().unwrap().clone();
-        let label = target.label().clone();
-        if !is_run_executable_target(&target) {
-            writeln_bytes(
-                stderr,
-                &format!("ERROR: Cannot run target {label}: Not executable"),
-            );
-            return ExitCode::COMMAND_LINE_ERROR;
-        }
-
-        if !exec_phase::opt_bool(&parsed, "build_runfile_manifests", true) {
-            writeln_bytes(
-                stderr,
-                "ERROR: --nobuild_runfile_manifests is incompatible with the \"run\" command",
-            );
-            return ExitCode::COMMAND_LINE_ERROR;
-        }
-
-        let run_loader = Arc::clone(resolver.loader());
-        let config = match self.build_config_key(&parsed, &run_loader) {
-            Ok(c) => c,
-            Err(e) => {
-                writeln_bytes(stderr, &format!("ERROR: {e}"));
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-        };
-        let mut roots_to_analyze = vec![target.clone()];
-        if let Some(ref rul) = run_under_label {
-            let ru_outcome = resolver.resolve_patterns(std::slice::from_ref(rul));
-            if let Some(ru_t) = ru_outcome.targets.first() {
-                roots_to_analyze.push(ru_t.clone());
-            }
-        }
-        let analysis =
-            match self.analyze_roots(&parsed, &run_loader, &roots_to_analyze, &config, stderr) {
-                Ok(a) => a,
-                Err(code) => return code,
-            };
-        if analysis.dump_frontier_manifest_only {
-            for line in &analysis.frontier_manifest {
-                writeln_bytes(stdout, line);
-            }
-            return ExitCode::SUCCESS;
-        }
-        let Some(Some(ct)) = analysis.roots.first().cloned() else {
-            return ExitCode::BUILD_FAILURE;
-        };
-        let ct: zel_analysis::ConfiguredTarget = (*ct).clone();
-        if ct.is_test {
-            let runs_per_test = exec_phase::opt_last(&parsed, "runs_per_test")
-                .and_then(|v| v.parse::<usize>().ok())
-                .unwrap_or(1);
-            let sharding_strat = exec_phase::opt_last(&parsed, "test_sharding_strategy");
-            let t_attrs = exec_phase::test_attrs(Some(&target), &parsed);
-            let effective_shards =
-                exec_phase::effective_shard_count(t_attrs.shard_count, sharding_strat.as_deref())
-                    .unwrap_or(t_attrs.shard_count);
-            if runs_per_test > 1 || effective_shards > 1 {
+
+            let target = resolved_targets.first().unwrap().clone();
+            let label = target.label().clone();
+            if !is_run_executable_target(&target) {
                 writeln_bytes(
                     stderr,
-                    "ERROR: 'run' only works with tests with one shard ('--test_sharding_strategy=disabled' is okay) and without --runs_per_test",
+                    &format!("ERROR: Cannot run target {label}: Not executable"),
                 );
                 return ExitCode::COMMAND_LINE_ERROR;
             }
-        }
-        // `FilesToRunProvider.fromSingleExecutableArtifact`: a source file is its own executable.
-        let exe_opt = ct.default_info.executable.clone().or_else(|| {
-            if ct.rule_class == "source file" && ct.default_info.files.len() == 1 {
-                Some(ct.default_info.files[0].clone())
-            } else {
-                None
+
+            if !exec_phase::opt_bool(&parsed, "build_runfile_manifests", true) {
+                writeln_bytes(
+                    stderr,
+                    "ERROR: --nobuild_runfile_manifests is incompatible with the \"run\" command",
+                );
+                return ExitCode::COMMAND_LINE_ERROR;
             }
-        });
-        let Some(exe_art) = exe_opt else {
-            writeln_bytes(
+
+            let run_loader = Arc::clone(resolver.loader());
+            let config = match self.build_config_key(&parsed, &run_loader) {
+                Ok(c) => c,
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+            };
+            let mut roots_to_analyze = vec![target.clone()];
+            if let Some(ref rul) = run_under_label {
+                let ru_outcome = resolver.resolve_patterns(std::slice::from_ref(rul));
+                if let Some(ru_t) = ru_outcome.targets.first() {
+                    roots_to_analyze.push(ru_t.clone());
+                }
+            }
+            let analysis = match self.analyze_roots(
+                &parsed,
+                &run_loader,
+                &roots_to_analyze,
+                &config,
                 stderr,
-                &format!("ERROR: Cannot run target {label}: Not executable"),
-            );
-            return ExitCode::COMMAND_LINE_ERROR;
-        };
-        let execroot = self.dirs.execroot();
-        let exe_abs = execroot.get_relative(&exe_art.exec_path);
-        let perform_build = exec_phase::opt_bool(&parsed, "build", true);
-        if !perform_build && !std::path::Path::new(exe_abs.path_string()).exists() {
-            writeln_bytes(stderr, "ERROR: No targets found to run");
-            return ExitCode::COMMAND_LINE_ERROR;
-        }
-        if perform_build {
-            match std::fs::metadata(exe_abs.path_string()) {
-                Ok(m) => {
-                    #[cfg(unix)]
-                    let non_exec = {
-                        use std::os::unix::fs::PermissionsExt;
-                        !m.is_file() || (m.permissions().mode() & 0o111 == 0)
-                    };
-                    #[cfg(not(unix))]
-                    let non_exec = !m.is_file();
-                    if non_exec {
+            ) {
+                Ok(a) => a,
+                Err(code) => return code,
+            };
+            if analysis.dump_frontier_manifest_only {
+                for line in &analysis.frontier_manifest {
+                    writeln_bytes(stdout, line);
+                }
+                return ExitCode::SUCCESS;
+            }
+            let Some(Some(ct)) = analysis.roots.first().cloned() else {
+                return ExitCode::BUILD_FAILURE;
+            };
+            let ct: zel_analysis::ConfiguredTarget = (*ct).clone();
+            if ct.is_test {
+                let runs_per_test = exec_phase::opt_last(&parsed, "runs_per_test")
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let sharding_strat = exec_phase::opt_last(&parsed, "test_sharding_strategy");
+                let t_attrs = exec_phase::test_attrs(Some(&target), &parsed);
+                let effective_shards = exec_phase::effective_shard_count(
+                    t_attrs.shard_count,
+                    sharding_strat.as_deref(),
+                )
+                .unwrap_or(t_attrs.shard_count);
+                if runs_per_test > 1 || effective_shards > 1 {
+                    writeln_bytes(
+                    stderr,
+                    "ERROR: 'run' only works with tests with one shard ('--test_sharding_strategy=disabled' is okay) and without --runs_per_test",
+                );
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+            }
+            // `FilesToRunProvider.fromSingleExecutableArtifact`: a source file is its own executable.
+            let exe_opt = ct.default_info.executable.clone().or_else(|| {
+                if ct.rule_class == "source file" && ct.default_info.files.len() == 1 {
+                    Some(ct.default_info.files[0].clone())
+                } else {
+                    None
+                }
+            });
+            let Some(exe_art) = exe_opt else {
+                writeln_bytes(
+                    stderr,
+                    &format!("ERROR: Cannot run target {label}: Not executable"),
+                );
+                return ExitCode::COMMAND_LINE_ERROR;
+            };
+            let execroot = self.dirs.execroot();
+            let exe_abs = execroot.get_relative(&exe_art.exec_path);
+            let perform_build = exec_phase::opt_bool(&parsed, "build", true);
+            if !perform_build && !std::path::Path::new(exe_abs.path_string()).exists() {
+                writeln_bytes(stderr, "ERROR: No targets found to run");
+                return ExitCode::COMMAND_LINE_ERROR;
+            }
+            if perform_build {
+                match std::fs::metadata(exe_abs.path_string()) {
+                    Ok(m) => {
+                        #[cfg(unix)]
+                        let non_exec = {
+                            use std::os::unix::fs::PermissionsExt;
+                            !m.is_file() || (m.permissions().mode() & 0o111 == 0)
+                        };
+                        #[cfg(not(unix))]
+                        let non_exec = !m.is_file();
+                        if non_exec {
+                            writeln_bytes(
+                                stderr,
+                                &format!(
+                                    "ERROR: Non-existent or non-executable {}",
+                                    exe_abs.path_string()
+                                ),
+                            );
+                            return ExitCode::BUILD_FAILURE;
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         writeln_bytes(
                             stderr,
                             &format!(
@@ -4331,558 +4422,548 @@ impl BlazeRuntime {
                         );
                         return ExitCode::BUILD_FAILURE;
                     }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    writeln_bytes(
-                        stderr,
-                        &format!(
-                            "ERROR: Non-existent or non-executable {}",
-                            exe_abs.path_string()
-                        ),
-                    );
-                    return ExitCode::BUILD_FAILURE;
-                }
-                Err(e) => {
-                    writeln_bytes(
-                        stderr,
-                        &format!("ERROR: Error checking {}: {e}", exe_abs.path_string()),
-                    );
-                    return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
+                    Err(e) => {
+                        writeln_bytes(
+                            stderr,
+                            &format!("ERROR: Error checking {}: {e}", exe_abs.path_string()),
+                        );
+                        return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
+                    }
                 }
             }
-        }
 
-        let runfiles_dir = match exec_phase::build_target_runfiles(
-            &ct,
-            std::path::Path::new(execroot.path_string()),
-            &self.dirs.execroot_workspace_name(),
-            &parsed,
-        ) {
-            Ok(d) => d,
-            Err(e) => {
-                writeln_bytes(stderr, &format!("ERROR: Error creating runfiles: {e}"));
-                return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
-            }
-        };
-        for ru_ct in analysis.roots.iter().skip(1).flatten() {
-            if let Err(e) = exec_phase::build_target_runfiles(
-                ru_ct,
+            let runfiles_dir = match exec_phase::build_target_runfiles(
+                &ct,
                 std::path::Path::new(execroot.path_string()),
                 &self.dirs.execroot_workspace_name(),
                 &parsed,
             ) {
-                writeln_bytes(stderr, &format!("ERROR: Error creating runfiles: {e}"));
-                return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
+                Ok(d) => d,
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: Error creating runfiles: {e}"));
+                    return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
+                }
+            };
+            for ru_ct in analysis.roots.iter().skip(1).flatten() {
+                if let Err(e) = exec_phase::build_target_runfiles(
+                    ru_ct,
+                    std::path::Path::new(execroot.path_string()),
+                    &self.dirs.execroot_workspace_name(),
+                    &parsed,
+                ) {
+                    writeln_bytes(stderr, &format!("ERROR: Error creating runfiles: {e}"));
+                    return ExitCode::LOCAL_ENVIRONMENTAL_ERROR;
+                }
             }
-        }
-        let client_cwd = self.command_cwd(&parsed).to_string_lossy().into_owned();
-        let run_in_cwd = exec_phase::opt_bool(&parsed, "run_in_cwd", false);
-        let cwd = if run_in_cwd {
-            client_cwd.clone()
-        } else if ct.is_test {
-            execroot.path_string().to_string()
-        } else {
-            runfiles_dir
-                .as_ref()
-                .map(|d| d.join(self.dirs.execroot_workspace_name()))
-                .filter(|d| d.is_dir())
-                .map(|d| d.to_string_lossy().into_owned())
-                .unwrap_or_else(|| client_cwd.clone())
-        };
-        let effective_target = if matches!(&target, zel_packages::Target::Rule(r) if r.rule_class == "alias")
-        {
-            ct.alias_targets
-                .last()
-                .and_then(|al| {
-                    run_loader
-                        .load_package(al.package_identifier())
-                        .ok()
-                        .and_then(|pkg| pkg.get_target(al.name(), &*self.fs).ok().cloned())
-                })
-                .unwrap_or_else(|| target.clone())
-        } else {
-            target.clone()
-        };
-        let mut expanded_rule_args: Vec<String> = Vec::new();
-        {
-            let raw_args = exec_phase::test_attrs(Some(&effective_target), &parsed).args;
-            if !raw_args.is_empty() {
-                let mut lmap: std::collections::BTreeMap<
-                    zel_cmdline::Label,
-                    Vec<zel_analysis::Artifact>,
-                > = std::collections::BTreeMap::new();
-                let mut add_dep_arts = |dep_ct: &zel_analysis::ConfiguredTarget| {
-                    let files = dep_ct.default_info.files.clone();
-                    lmap.entry(dep_ct.label.clone())
-                        .or_default()
-                        .extend(files.iter().cloned());
-                    for al in &dep_ct.alias_targets {
-                        lmap.entry(al.clone())
+            let client_cwd = self.command_cwd(&parsed).to_string_lossy().into_owned();
+            let run_in_cwd = exec_phase::opt_bool(&parsed, "run_in_cwd", false);
+            let cwd = if run_in_cwd {
+                client_cwd.clone()
+            } else if ct.is_test {
+                execroot.path_string().to_string()
+            } else {
+                runfiles_dir
+                    .as_ref()
+                    .map(|d| d.join(self.dirs.execroot_workspace_name()))
+                    .filter(|d| d.is_dir())
+                    .map(|d| d.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| client_cwd.clone())
+            };
+            let effective_target = if matches!(&target, zel_packages::Target::Rule(r) if r.rule_class == "alias")
+            {
+                ct.alias_targets
+                    .last()
+                    .and_then(|al| {
+                        run_loader
+                            .load_package(al.package_identifier())
+                            .ok()
+                            .and_then(|pkg| pkg.get_target(al.name(), &*self.fs).ok().cloned())
+                    })
+                    .unwrap_or_else(|| target.clone())
+            } else {
+                target.clone()
+            };
+            let mut expanded_rule_args: Vec<String> = Vec::new();
+            {
+                let raw_args = exec_phase::test_attrs(Some(&effective_target), &parsed).args;
+                if !raw_args.is_empty() {
+                    let mut lmap: std::collections::BTreeMap<
+                        zel_cmdline::Label,
+                        Vec<zel_analysis::Artifact>,
+                    > = std::collections::BTreeMap::new();
+                    let mut add_dep_arts = |dep_ct: &zel_analysis::ConfiguredTarget| {
+                        let files = dep_ct.default_info.files.clone();
+                        lmap.entry(dep_ct.label.clone())
                             .or_default()
                             .extend(files.iter().cloned());
+                        for al in &dep_ct.alias_targets {
+                            lmap.entry(al.clone())
+                                .or_default()
+                                .extend(files.iter().cloned());
+                        }
+                    };
+                    let mut current = Some(&ct);
+                    while let Some(target) = current {
+                        for (dl, dc) in analysis
+                            .resolver
+                            .direct_deps(&target.label, &target.configuration)
+                        {
+                            if let Ok(dct) = analysis.resolver.analyze(&dl, &dc) {
+                                add_dep_arts(&dct);
+                            }
+                        }
+                        current = target.actual.as_deref();
                     }
-                };
-                let mut current = Some(&ct);
-                while let Some(target) = current {
-                    for (dl, dc) in analysis
+                    let eff_lbl = effective_target.label();
+                    let mapping = run_loader
+                        .config()
+                        .lookup
                         .resolver
-                        .direct_deps(&target.label, &target.configuration)
-                    {
-                        if let Ok(dct) = analysis.resolver.analyze(&dl, &dc) {
-                            add_dep_arts(&dct);
+                        .mapping(eff_lbl.repository());
+                    let ws_name = self.dirs.execroot_workspace_name();
+                    for a in raw_args {
+                        let exp = zel_analysis::location::expand_locations_with_mapping(
+                            &a,
+                            &lmap,
+                            eff_lbl,
+                            zel_analysis::location::LocationMode::Runfiles,
+                            &ws_name,
+                            Some(&mapping),
+                        )
+                        .unwrap_or(a);
+                        if let Ok(toks) = zel_analysis::location::shell_tokenize(&exp) {
+                            expanded_rule_args.extend(toks);
+                        } else {
+                            expanded_rule_args.push(exp);
                         }
                     }
-                    current = target.actual.as_deref();
                 }
-                let eff_lbl = effective_target.label();
-                let mapping = run_loader
-                    .config()
-                    .lookup
-                    .resolver
-                    .mapping(eff_lbl.repository());
-                let ws_name = self.dirs.execroot_workspace_name();
-                for a in raw_args {
-                    let exp = zel_analysis::location::expand_locations_with_mapping(
-                        &a,
-                        &lmap,
-                        eff_lbl,
-                        zel_analysis::location::LocationMode::Runfiles,
-                        &ws_name,
-                        Some(&mapping),
-                    )
-                    .unwrap_or(a);
-                    if let Ok(toks) = zel_analysis::location::shell_tokenize(&exp) {
-                        expanded_rule_args.extend(toks);
-                    } else {
-                        expanded_rule_args.push(exp);
+            }
+            let mut argv_s: Vec<String> = Vec::new();
+            let display: String;
+            let test_binary_rel =
+                zel_analysis::location::callable_path(exe_art.root_relative_path.path_string());
+            if ct.is_test {
+                let setup = self
+                    .dirs
+                    .output_base
+                    .get_relative_str("install/embedded_tools/tools/test/test-setup.sh");
+                let _ = zel_exec::test_runner::install_test_setup(&std::path::PathBuf::from(
+                    setup.path_string(),
+                ));
+                argv_s.push(setup.path_string().to_string());
+                if let Some(ref _rul) = run_under_label {
+                    if let Some(Some(ru_ct)) = analysis.roots.get(1).cloned() {
+                        if let Some(ru_exe) = ru_ct.default_info.executable.clone() {
+                            let ru_abs = execroot.get_relative(&ru_exe.exec_path);
+                            argv_s.push(ru_abs.path_string().to_string());
+                            argv_s.extend(run_under_opts.iter().cloned());
+                        }
                     }
+                } else if let Some(ru) = &run_under_str {
+                    let toks = zel_analysis::location::shell_tokenize(ru)
+                        .unwrap_or_else(|_| ru.split_whitespace().map(str::to_string).collect());
+                    argv_s.extend(toks);
                 }
-            }
-        }
-        let mut argv_s: Vec<String> = Vec::new();
-        let display: String;
-        let test_binary_rel =
-            zel_analysis::location::callable_path(exe_art.root_relative_path.path_string());
-        if ct.is_test {
-            let setup = self
-                .dirs
-                .output_base
-                .get_relative_str("install/embedded_tools/tools/test/test-setup.sh");
-            let _ = zel_exec::test_runner::install_test_setup(&std::path::PathBuf::from(
-                setup.path_string(),
-            ));
-            argv_s.push(setup.path_string().to_string());
-            if let Some(ref _rul) = run_under_label {
-                if let Some(Some(ru_ct)) = analysis.roots.get(1).cloned() {
-                    if let Some(ru_exe) = ru_ct.default_info.executable.clone() {
-                        let ru_abs = execroot.get_relative(&ru_exe.exec_path);
-                        argv_s.push(ru_abs.path_string().to_string());
-                        argv_s.extend(run_under_opts.iter().cloned());
-                    }
+                argv_s.push(test_binary_rel.clone());
+                // `RunfilesSupport.getArgs()` (the rule's `args`) come first, then `--test_arg`s.
+                let mut test_args = expanded_rule_args.clone();
+                test_args.extend(exec_phase::opt_all(&parsed, "test_arg"));
+                let mut test_args_str = String::new();
+                for ta in &test_args {
+                    argv_s.push(ta.clone());
+                    test_args_str.push_str(&format!(" {ta}"));
                 }
-            } else if let Some(ru) = &run_under_str {
-                let toks = zel_analysis::location::shell_tokenize(ru)
-                    .unwrap_or_else(|_| ru.split_whitespace().map(str::to_string).collect());
-                argv_s.extend(toks);
-            }
-            argv_s.push(test_binary_rel.clone());
-            // `RunfilesSupport.getArgs()` (the rule's `args`) come first, then `--test_arg`s.
-            let mut test_args = expanded_rule_args.clone();
-            test_args.extend(exec_phase::opt_all(&parsed, "test_arg"));
-            let mut test_args_str = String::new();
-            for ta in &test_args {
-                argv_s.push(ta.clone());
-                test_args_str.push_str(&format!(" {ta}"));
-            }
-            argv_s.extend(run_args.iter().cloned());
-            display = format!(
+                argv_s.extend(run_args.iter().cloned());
+                display = format!(
                 "external/bazel_tools/tools/test/test-setup.sh {test_binary_rel}{test_args_str}"
             );
-        } else {
-            let mut ru_prefix = String::new();
-            let mut shell_run_under: Option<String> = None;
-            if run_under_label.is_some() {
-                if let Some(Some(ru_ct)) = analysis.roots.last().cloned() {
-                    if let Some(ru_exe) = ru_ct.default_info.executable.clone() {
-                        let ru_abs = execroot.get_relative(&ru_exe.exec_path);
-                        argv_s.push(ru_abs.path_string().to_string());
-                        argv_s.extend(run_under_opts.iter().cloned());
-                        let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
-                            .unwrap_or_else(|| "bazel-".to_string());
-                        let target_ru_bin = format!(
-                            "{}bin/{}",
-                            symlink_prefix,
-                            ru_exe
-                                .exec_path
-                                .path_string()
-                                .rsplit_once('/')
-                                .map(|x| x.1)
-                                .unwrap_or(ru_exe.exec_path.path_string())
-                        );
-                        ru_prefix = format!("{target_ru_bin} ");
+            } else {
+                let mut ru_prefix = String::new();
+                let mut shell_run_under: Option<String> = None;
+                if run_under_label.is_some() {
+                    if let Some(Some(ru_ct)) = analysis.roots.last().cloned() {
+                        if let Some(ru_exe) = ru_ct.default_info.executable.clone() {
+                            let ru_abs = execroot.get_relative(&ru_exe.exec_path);
+                            argv_s.push(ru_abs.path_string().to_string());
+                            argv_s.extend(run_under_opts.iter().cloned());
+                            let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
+                                .unwrap_or_else(|| "bazel-".to_string());
+                            let target_ru_bin = format!(
+                                "{}bin/{}",
+                                symlink_prefix,
+                                ru_exe
+                                    .exec_path
+                                    .path_string()
+                                    .rsplit_once('/')
+                                    .map(|x| x.1)
+                                    .unwrap_or(ru_exe.exec_path.path_string())
+                            );
+                            ru_prefix = format!("{target_ru_bin} ");
+                        }
                     }
+                } else if let Some(ru) = &run_under_str {
+                    // `RunCommand`: a command run_under goes through `<shell> -c "<run_under> <exe> <args>"`.
+                    shell_run_under = Some(ru.clone());
+                    ru_prefix = format!("{ru} ");
                 }
-            } else if let Some(ru) = &run_under_str {
-                // `RunCommand`: a command run_under goes through `<shell> -c "<run_under> <exe> <args>"`.
-                shell_run_under = Some(ru.clone());
-                ru_prefix = format!("{ru} ");
-            }
-            argv_s.push(exe_abs.path_string().to_string());
-            // The rule's `args` attribute precedes the command-line residue.
-            argv_s.extend(expanded_rule_args.iter().cloned());
-            argv_s.extend(run_args.iter().cloned());
-            if let Some(ru) = shell_run_under {
-                let q = |s: &str| shell_escape_word(s);
-                let cmd = format!(
-                    "{ru} {}",
-                    argv_s.iter().map(|a| q(a)).collect::<Vec<_>>().join(" ")
+                argv_s.push(exe_abs.path_string().to_string());
+                // The rule's `args` attribute precedes the command-line residue.
+                argv_s.extend(expanded_rule_args.iter().cloned());
+                argv_s.extend(run_args.iter().cloned());
+                if let Some(ru) = shell_run_under {
+                    let q = |s: &str| shell_escape_word(s);
+                    let cmd = format!(
+                        "{ru} {}",
+                        argv_s.iter().map(|a| q(a)).collect::<Vec<_>>().join(" ")
+                    );
+                    argv_s = vec!["/bin/bash".to_string(), "-c".to_string(), cmd];
+                }
+                let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
+                    .unwrap_or_else(|| "bazel-".to_string());
+                // `ignore` / `clean`: no convenience symlinks, so the absolute path is announced.
+                let conv_symlinks = !matches!(
+                    exec_phase::opt_last(&parsed, "experimental_convenience_symlinks").as_deref(),
+                    Some("ignore") | Some("clean") | Some("false") | Some("0")
                 );
-                argv_s = vec!["/bin/bash".to_string(), "-c".to_string(), cmd];
-            }
-            let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
-                .unwrap_or_else(|| "bazel-".to_string());
-            // `ignore` / `clean`: no convenience symlinks, so the absolute path is announced.
-            let conv_symlinks = !matches!(
-                exec_phase::opt_last(&parsed, "experimental_convenience_symlinks").as_deref(),
-                Some("ignore") | Some("clean") | Some("false") | Some("0")
-            );
-            let target_bin = if !conv_symlinks {
-                exe_abs.path_string().to_string()
-            } else {
-                format!(
-                    "{}bin/{}",
-                    symlink_prefix,
-                    exe_art
-                        .exec_path
-                        .path_string()
-                        .rsplit_once("/bin/")
-                        .map(|x| x.1)
-                        .unwrap_or(exe_art.exec_path.path_string())
-                )
-            };
-            display = if expanded_rule_args.is_empty() {
-                format!("{ru_prefix}{target_bin}")
-            } else {
-                format!("{ru_prefix}{target_bin} {}", expanded_rule_args.join(" "))
-            };
-        }
-
-        let script_path = exec_phase::opt_last(&parsed, "script_path");
-        let emit_script_in_exec_req =
-            exec_phase::opt_bool(&parsed, "emit_script_path_in_exec_request", false);
-        let needs_shell = script_path.is_some()
-            || (!ct.is_test && run_under_label.is_none() && run_under_str.is_some());
-        let sh_executable = match exec_phase::opt_last(&parsed, "shell_executable") {
-            Some(s) if s.is_empty() && needs_shell => {
-                let reason = if script_path.is_some() {
-                    "\"--script_path\""
+                let target_bin = if !conv_symlinks {
+                    exe_abs.path_string().to_string()
                 } else {
-                    "\"--run_under\""
+                    format!(
+                        "{}bin/{}",
+                        symlink_prefix,
+                        exe_art
+                            .exec_path
+                            .path_string()
+                            .rsplit_once("/bin/")
+                            .map(|x| x.1)
+                            .unwrap_or(exe_art.exec_path.path_string())
+                    )
                 };
-                writeln_bytes(
+                display = if expanded_rule_args.is_empty() {
+                    format!("{ru_prefix}{target_bin}")
+                } else {
+                    format!("{ru_prefix}{target_bin} {}", expanded_rule_args.join(" "))
+                };
+            }
+
+            let script_path = exec_phase::opt_last(&parsed, "script_path");
+            let emit_script_in_exec_req =
+                exec_phase::opt_bool(&parsed, "emit_script_path_in_exec_request", false);
+            let needs_shell = script_path.is_some()
+                || (!ct.is_test && run_under_label.is_none() && run_under_str.is_some());
+            let sh_executable = match exec_phase::opt_last(&parsed, "shell_executable") {
+                Some(s) if s.is_empty() && needs_shell => {
+                    let reason = if script_path.is_some() {
+                        "\"--script_path\""
+                    } else {
+                        "\"--run_under\""
+                    };
+                    writeln_bytes(
                     stderr,
                     &format!("ERROR: the \"run\" command needs a shell with {reason}; use the --shell_executable=<path> flag to specify the shell's path, e.g. --shell_executable=/bin/bash"),
                 );
-                return ExitCode::COMMAND_LINE_ERROR;
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+                Some(s) if !s.is_empty() => s,
+                _ => "/bin/bash".to_string(),
+            };
+            if !ct.is_test && run_under_label.is_none() && run_under_str.is_some() {
+                if let Some(first) = argv_s.first_mut() {
+                    *first = sh_executable.clone();
+                }
             }
-            Some(s) if !s.is_empty() => s,
-            _ => "/bin/bash".to_string(),
-        };
-        if !ct.is_test && run_under_label.is_none() && run_under_str.is_some() {
-            if let Some(first) = argv_s.first_mut() {
-                *first = sh_executable.clone();
+            if let Some(ref sp) = script_path {
+                if sp.trim().is_empty() {
+                    writeln_bytes(
+                        stderr,
+                        &format!("ERROR: Error writing run script: {client_cwd} (Is a directory)"),
+                    );
+                    return ExitCode::RUN_FAILURE;
+                }
             }
-        }
-        if let Some(ref sp) = script_path {
-            if sp.trim().is_empty() {
-                writeln_bytes(
-                    stderr,
-                    &format!("ERROR: Error writing run script: {client_cwd} (Is a directory)"),
-                );
-                return ExitCode::RUN_FAILURE;
-            }
-        }
-        let run_built_target = exec_phase::opt_bool(&parsed, "run", true);
-        let prefix = if run_built_target {
-            "Running"
-        } else {
-            "Runnable"
-        };
-        let omit_run_args = exec_phase::opt_bool(&parsed, "omit_run_args", true);
-        let display_cmd = if !run_args.is_empty() {
-            if omit_run_args {
-                format!("{display} <args omitted>")
+            let run_built_target = exec_phase::opt_bool(&parsed, "run", true);
+            let prefix = if run_built_target {
+                "Running"
             } else {
-                format!("{display} {}", run_args.join(" "))
+                "Runnable"
+            };
+            let omit_run_args = exec_phase::opt_bool(&parsed, "omit_run_args", true);
+            let display_cmd = if !run_args.is_empty() {
+                if omit_run_args {
+                    format!("{display} <args omitted>")
+                } else {
+                    format!("{display} {}", run_args.join(" "))
+                }
+            } else {
+                display
+            };
+            if script_path.is_none() {
+                if parsed.subcommands {
+                    writeln_bytes(stderr, "INFO: Running command line:");
+                    let mut cmd_lines = format!("(cd {} && \\\n  exec env - \\\n", cwd);
+                    for u in &[
+                        "JAVA_RUNFILES",
+                        "RUNFILES_DIR",
+                        "RUNFILES_MANIFEST_FILE",
+                        "RUNFILES_MANIFEST_ONLY",
+                        "TEST_SRCDIR",
+                    ] {
+                        cmd_lines.push_str(&format!("    -u {} \\\n", u));
+                    }
+                    cmd_lines.push_str(&format!(
+                        "    BUILD_EXECROOT={} \\\n",
+                        self.dirs.execroot().path_string()
+                    ));
+                    cmd_lines.push_str(&format!("    BUILD_ID={} \\\n", run_build_id));
+                    cmd_lines.push_str(&format!("    BUILD_WORKING_DIRECTORY={} \\\n", client_cwd));
+                    cmd_lines.push_str(&format!(
+                        "    BUILD_WORKSPACE_DIRECTORY={} \\\n",
+                        self.dirs.workspace_dir.path_string()
+                    ));
+                    // `ShellEscaper`: the command string (executable plus run args) is quoted when it
+                    // contains anything beyond safe characters.
+                    let mut full = exe_abs.path_string().to_string();
+                    for a in &run_args {
+                        full.push(' ');
+                        full.push_str(a);
+                    }
+                    let shown = shell_escape_word(&full);
+                    cmd_lines.push_str(&format!("  /bin/bash -c {shown})"));
+                    writeln_bytes(stderr, &cmd_lines);
+                } else {
+                    let filters: Vec<String> = loading::opt_list(&parsed, "ui_event_filters");
+                    let suppress_info = filters
+                        .iter()
+                        .any(|f| f.split(',').any(|tok| tok == "-info"));
+                    if !suppress_info {
+                        let ts = if exec_phase::opt_bool(&parsed, "show_timestamps", false) {
+                            timestamp_prefix()
+                        } else {
+                            String::new()
+                        };
+                        writeln_bytes(
+                            stderr,
+                            &format!("{ts}INFO: {prefix} command line: {display_cmd}"),
+                        );
+                    }
+                }
             }
-        } else {
-            display
-        };
-        if script_path.is_none() {
-            if parsed.subcommands {
-                writeln_bytes(stderr, "INFO: Running command line:");
-                let mut cmd_lines = format!("(cd {} && \\\n  exec env - \\\n", cwd);
-                for u in &[
+            // `RunCommand.makeMutableRunEnvironment` + `--run_env` + the target's own environment
+            // (`RunEnvironmentInfo`, or `env`/`env_inherit` of native rules); `--action_env` does not
+            // apply to `bazel run`.
+            let client_env = self.client_env();
+            let mut run_base: BTreeMap<String, String> = BTreeMap::new();
+            run_base.insert(
+                "BUILD_WORKSPACE_DIRECTORY".into(),
+                self.dirs.workspace_dir.path_string().to_string(),
+            );
+            run_base.insert("BUILD_WORKING_DIRECTORY".into(), client_cwd.clone());
+            run_base.insert("BUILD_EXECROOT".into(), execroot.path_string().to_string());
+            run_base.insert("BUILD_ID".into(), run_build_id);
+            if ct.is_test {
+                run_base.insert("TEST_TARGET".into(), label.canonical_form());
+                run_base.insert("TEST_WORKSPACE".into(), self.dirs.execroot_workspace_name());
+                let test_binary_rel =
+                    zel_analysis::location::callable_path(exe_art.root_relative_path.path_string());
+                run_base.insert("TEST_BINARY".into(), test_binary_rel);
+                let t_attrs = exec_phase::test_attrs(Some(&effective_target), &parsed);
+                run_base.insert("TEST_SIZE".into(), t_attrs.size);
+                run_base.insert("TEST_TIMEOUT".into(), t_attrs.timeout.to_string());
+
+                let is_sp = script_path.is_some();
+                if is_sp {
+                    let rf_rel = format!(
+                        "bazel-out/{}-{}/bin/{}.runfiles",
+                        config.cpu,
+                        parsed.compilation_mode,
+                        label.name()
+                    );
+                    run_base.insert("JAVA_RUNFILES".into(), rf_rel.clone());
+                    run_base.insert("PYTHON_RUNFILES".into(), rf_rel.clone());
+                    run_base.insert("RUNFILES_DIR".into(), rf_rel.clone());
+                    run_base.insert("TEST_SRCDIR".into(), rf_rel);
+                    run_base.insert("PATH".into(), "/bin:/usr/bin:/usr/local/bin".into());
+                    run_base.insert("TZ".into(), "UTC".into());
+                    run_base.insert("RUN_UNDER_RUNFILES".into(), "1".into());
+                } else {
+                    let runfiles_abs = format!("{}.runfiles", exe_abs.path_string());
+                    run_base.insert("TEST_SRCDIR".into(), runfiles_abs.clone());
+                    run_base.insert("RUNFILES_DIR".into(), runfiles_abs.clone());
+                    run_base.insert("PYTHON_RUNFILES".into(), runfiles_abs.clone());
+                    run_base.insert("JAVA_RUNFILES".into(), runfiles_abs);
+                    // `test-setup.sh` exports these before exec'ing the test (`bazel run` of a test).
+                    run_base.insert("TZ".into(), "UTC".into());
+                    run_base.insert("RUN_UNDER_RUNFILES".into(), "1".into());
+                }
+
+                let hash = zel_exec::test_runner::test_tmpdir_hash(
+                    &std::path::PathBuf::from(exe_art.exec_path.path_string()),
+                    0,
+                    0,
+                );
+                if is_sp {
+                    run_base.insert("TEST_TMPDIR".into(), format!("_tmp/{hash}"));
+                } else {
+                    let tmp_root = match exec_phase::opt_last(&parsed, "test_tmpdir") {
+                        Some(raw) => {
+                            let p = std::path::PathBuf::from(raw);
+                            let abs = if p.is_absolute() {
+                                p
+                            } else {
+                                std::path::PathBuf::from(&client_cwd).join(p)
+                            };
+                            abs.join("_tmp")
+                        }
+                        None => std::path::PathBuf::from(execroot.path_string()).join("_tmp"),
+                    };
+                    let test_tmp = tmp_root.join(&hash);
+                    let _ = std::fs::create_dir_all(&test_tmp);
+                    run_base.insert("TEST_TMPDIR".into(), test_tmp.display().to_string());
+                }
+
+                let target_rel = label
+                    .package_identifier()
+                    .package_fragment()
+                    .get_relative_str(label.name());
+                let log_dir_abs = std::path::PathBuf::from(
+                    self.dirs
+                        .bazel_testlogs(config.cpu.as_str(), &parsed.compilation_mode)
+                        .get_relative(&target_rel)
+                        .path_string(),
+                );
+                let _ = std::fs::create_dir_all(&log_dir_abs);
+                let _ = std::fs::create_dir_all(log_dir_abs.join("test.outputs"));
+                let _ = std::fs::create_dir_all(log_dir_abs.join("test.outputs_manifest"));
+                let _ = std::fs::create_dir_all(log_dir_abs.join("test.raw_splitlogs"));
+
+                let log_prefix = if is_sp {
+                    format!(
+                        "bazel-out/{}-{}/testlogs/{}",
+                        config.cpu, parsed.compilation_mode, target_rel
+                    )
+                } else {
+                    log_dir_abs.display().to_string()
+                };
+
+                run_base.insert("XML_OUTPUT_FILE".into(), format!("{log_prefix}/test.xml"));
+                run_base.insert(
+                    "TEST_WARNINGS_OUTPUT_FILE".into(),
+                    format!("{log_prefix}/test.warnings"),
+                );
+                run_base.insert(
+                    "TEST_UNUSED_RUNFILES_LOG_FILE".into(),
+                    format!("{log_prefix}/test.unused_runfiles_log"),
+                );
+                run_base.insert(
+                    "TEST_LOGSPLITTER_OUTPUT_FILE".into(),
+                    format!("{log_prefix}/test.raw_splitlogs/test.splitlogs"),
+                );
+                run_base.insert(
+                    "TEST_UNDECLARED_OUTPUTS_DIR".into(),
+                    format!("{log_prefix}/test.outputs"),
+                );
+                run_base.insert(
+                    "TEST_UNDECLARED_OUTPUTS_MANIFEST".into(),
+                    format!("{log_prefix}/test.outputs_manifest/MANIFEST"),
+                );
+                if !is_sp {
+                    run_base.insert(
+                        "TEST_UNDECLARED_OUTPUTS_ZIP".into(),
+                        format!("{log_prefix}/test.outputs/outputs.zip"),
+                    );
+                }
+                run_base.insert(
+                    "TEST_UNDECLARED_OUTPUTS_ANNOTATIONS".into(),
+                    format!("{log_prefix}/test.outputs_manifest/ANNOTATIONS"),
+                );
+                run_base.insert(
+                    "TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR".into(),
+                    format!("{log_prefix}/test.outputs_manifest"),
+                );
+                run_base.insert(
+                    "TEST_PREMATURE_EXIT_FILE".into(),
+                    format!("{log_prefix}/test.exited_prematurely"),
+                );
+                run_base.insert(
+                    "TEST_INFRASTRUCTURE_FAILURE_FILE".into(),
+                    format!("{log_prefix}/test.infrastructure_failure"),
+                );
+            }
+            if ct.is_test {
+                if let Some(tf) = exec_phase::opt_last(&parsed, "test_filter") {
+                    run_base.insert("TESTBRIDGE_TEST_ONLY".into(), tf);
+                }
+                if exec_phase::opt_bool(&parsed, "test_runner_fail_fast", false) {
+                    run_base.insert("TESTBRIDGE_TEST_RUNNER_FAIL_FAST".into(), "1".into());
+                }
+                // `--test_env=K=V` / `--test_env=K` (inherit from the client environment).
+                for ev in
+                    zel_util::action_env::parse_env_vars(exec_phase::opt_all(&parsed, "test_env"))
+                {
+                    match ev {
+                        zel_util::action_env::EnvVar::Set(n, v) => {
+                            run_base.insert(n, v);
+                        }
+                        zel_util::action_env::EnvVar::Inherit(n) => {
+                            if let Some(v) = client_env.get(&n) {
+                                run_base.insert(n, v.clone());
+                            }
+                        }
+                        zel_util::action_env::EnvVar::Unset(n) => {
+                            run_base.remove(&n);
+                        }
+                    }
+                }
+            }
+            let target_env = match &ct.run_environment {
+                Some(re) => zel_util::action_env::ActionEnvironment::create(
+                    re.environment.clone(),
+                    re.inherited_environment.iter().cloned().collect(),
+                    Default::default(),
+                ),
+                None => exec_phase::native_run_environment(&target),
+            };
+            let run_env_vars =
+                zel_util::action_env::parse_env_vars(exec_phase::opt_all(&parsed, "run_env"));
+            let (run_env, mut to_clear) = zel_util::action_env::run_environment(
+                run_base,
+                &run_env_vars,
+                &target_env,
+                &client_env,
+            );
+            if !ct.is_test {
+                for v in &[
                     "JAVA_RUNFILES",
                     "RUNFILES_DIR",
                     "RUNFILES_MANIFEST_FILE",
                     "RUNFILES_MANIFEST_ONLY",
-                    "TEST_SRCDIR",
                 ] {
-                    cmd_lines.push_str(&format!("    -u {} \\\n", u));
-                }
-                cmd_lines.push_str(&format!(
-                    "    BUILD_EXECROOT={} \\\n",
-                    self.dirs.execroot().path_string()
-                ));
-                cmd_lines.push_str(&format!("    BUILD_ID={} \\\n", run_build_id));
-                cmd_lines.push_str(&format!("    BUILD_WORKING_DIRECTORY={} \\\n", client_cwd));
-                cmd_lines.push_str(&format!(
-                    "    BUILD_WORKSPACE_DIRECTORY={} \\\n",
-                    self.dirs.workspace_dir.path_string()
-                ));
-                // `ShellEscaper`: the command string (executable plus run args) is quoted when it
-                // contains anything beyond safe characters.
-                let mut full = exe_abs.path_string().to_string();
-                for a in &run_args {
-                    full.push(' ');
-                    full.push_str(a);
-                }
-                let shown = shell_escape_word(&full);
-                cmd_lines.push_str(&format!("  /bin/bash -c {shown})"));
-                writeln_bytes(stderr, &cmd_lines);
-            } else {
-                let filters: Vec<String> = loading::opt_list(&parsed, "ui_event_filters");
-                let suppress_info = filters
-                    .iter()
-                    .any(|f| f.split(',').any(|tok| tok == "-info"));
-                if !suppress_info {
-                    let ts = if exec_phase::opt_bool(&parsed, "show_timestamps", false) {
-                        timestamp_prefix()
-                    } else {
-                        String::new()
-                    };
-                    writeln_bytes(
-                        stderr,
-                        &format!("{ts}INFO: {prefix} command line: {display_cmd}"),
-                    );
+                    to_clear.insert(v.to_string());
                 }
             }
-        }
-        // `RunCommand.makeMutableRunEnvironment` + `--run_env` + the target's own environment
-        // (`RunEnvironmentInfo`, or `env`/`env_inherit` of native rules); `--action_env` does not
-        // apply to `bazel run`.
-        let client_env = self.client_env();
-        let mut run_base: BTreeMap<String, String> = BTreeMap::new();
-        run_base.insert(
-            "BUILD_WORKSPACE_DIRECTORY".into(),
-            self.dirs.workspace_dir.path_string().to_string(),
-        );
-        run_base.insert("BUILD_WORKING_DIRECTORY".into(), client_cwd.clone());
-        run_base.insert("BUILD_EXECROOT".into(), execroot.path_string().to_string());
-        run_base.insert("BUILD_ID".into(), run_build_id);
-        if ct.is_test {
-            run_base.insert("TEST_TARGET".into(), label.canonical_form());
-            run_base.insert("TEST_WORKSPACE".into(), self.dirs.execroot_workspace_name());
-            let test_binary_rel =
-                zel_analysis::location::callable_path(exe_art.root_relative_path.path_string());
-            run_base.insert("TEST_BINARY".into(), test_binary_rel);
-            let t_attrs = exec_phase::test_attrs(Some(&effective_target), &parsed);
-            run_base.insert("TEST_SIZE".into(), t_attrs.size);
-            run_base.insert("TEST_TIMEOUT".into(), t_attrs.timeout.to_string());
-
-            let is_sp = script_path.is_some();
-            if is_sp {
-                let rf_rel = format!(
-                    "bazel-out/{}-{}/bin/{}.runfiles",
-                    config.cpu,
-                    parsed.compilation_mode,
-                    label.name()
-                );
-                run_base.insert("JAVA_RUNFILES".into(), rf_rel.clone());
-                run_base.insert("PYTHON_RUNFILES".into(), rf_rel.clone());
-                run_base.insert("RUNFILES_DIR".into(), rf_rel.clone());
-                run_base.insert("TEST_SRCDIR".into(), rf_rel);
-                run_base.insert("PATH".into(), "/bin:/usr/bin:/usr/local/bin".into());
-                run_base.insert("TZ".into(), "UTC".into());
-                run_base.insert("RUN_UNDER_RUNFILES".into(), "1".into());
+            let env: Vec<(String, String)> = run_env.into_iter().collect();
+            let portable_paths = exec_phase::opt_bool(&parsed, "portable_paths", false);
+            let paths_to_replace = if portable_paths {
+                vec![
+                    PathToReplace {
+                        r#type: PathToReplaceType::OutputBase,
+                        value: self.dirs.output_base.path_string().as_bytes().to_vec(),
+                    },
+                    PathToReplace {
+                        r#type: PathToReplaceType::BuildWorkingDirectory,
+                        value: client_cwd.as_bytes().to_vec(),
+                    },
+                    PathToReplace {
+                        r#type: PathToReplaceType::BuildWorkspaceDirectory,
+                        value: self.dirs.workspace_dir.path_string().as_bytes().to_vec(),
+                    },
+                ]
             } else {
-                let runfiles_abs = format!("{}.runfiles", exe_abs.path_string());
-                run_base.insert("TEST_SRCDIR".into(), runfiles_abs.clone());
-                run_base.insert("RUNFILES_DIR".into(), runfiles_abs.clone());
-                run_base.insert("PYTHON_RUNFILES".into(), runfiles_abs.clone());
-                run_base.insert("JAVA_RUNFILES".into(), runfiles_abs);
-                // `test-setup.sh` exports these before exec'ing the test (`bazel run` of a test).
-                run_base.insert("TZ".into(), "UTC".into());
-                run_base.insert("RUN_UNDER_RUNFILES".into(), "1".into());
-            }
-
-            let hash = zel_exec::test_runner::test_tmpdir_hash(
-                &std::path::PathBuf::from(exe_art.exec_path.path_string()),
-                0,
-                0,
-            );
-            if is_sp {
-                run_base.insert("TEST_TMPDIR".into(), format!("_tmp/{hash}"));
-            } else {
-                let tmp_root = match exec_phase::opt_last(&parsed, "test_tmpdir") {
-                    Some(raw) => {
-                        let p = std::path::PathBuf::from(raw);
-                        let abs = if p.is_absolute() {
-                            p
-                        } else {
-                            std::path::PathBuf::from(&client_cwd).join(p)
-                        };
-                        abs.join("_tmp")
-                    }
-                    None => std::path::PathBuf::from(execroot.path_string()).join("_tmp"),
-                };
-                let test_tmp = tmp_root.join(&hash);
-                let _ = std::fs::create_dir_all(&test_tmp);
-                run_base.insert("TEST_TMPDIR".into(), test_tmp.display().to_string());
-            }
-
-            let target_rel = label
-                .package_identifier()
-                .package_fragment()
-                .get_relative_str(label.name());
-            let log_dir_abs = std::path::PathBuf::from(
-                self.dirs
-                    .bazel_testlogs(config.cpu.as_str(), &parsed.compilation_mode)
-                    .get_relative(&target_rel)
-                    .path_string(),
-            );
-            let _ = std::fs::create_dir_all(&log_dir_abs);
-            let _ = std::fs::create_dir_all(log_dir_abs.join("test.outputs"));
-            let _ = std::fs::create_dir_all(log_dir_abs.join("test.outputs_manifest"));
-            let _ = std::fs::create_dir_all(log_dir_abs.join("test.raw_splitlogs"));
-
-            let log_prefix = if is_sp {
-                format!(
-                    "bazel-out/{}-{}/testlogs/{}",
-                    config.cpu, parsed.compilation_mode, target_rel
-                )
-            } else {
-                log_dir_abs.display().to_string()
+                Vec::new()
             };
-
-            run_base.insert("XML_OUTPUT_FILE".into(), format!("{log_prefix}/test.xml"));
-            run_base.insert(
-                "TEST_WARNINGS_OUTPUT_FILE".into(),
-                format!("{log_prefix}/test.warnings"),
-            );
-            run_base.insert(
-                "TEST_UNUSED_RUNFILES_LOG_FILE".into(),
-                format!("{log_prefix}/test.unused_runfiles_log"),
-            );
-            run_base.insert(
-                "TEST_LOGSPLITTER_OUTPUT_FILE".into(),
-                format!("{log_prefix}/test.raw_splitlogs/test.splitlogs"),
-            );
-            run_base.insert(
-                "TEST_UNDECLARED_OUTPUTS_DIR".into(),
-                format!("{log_prefix}/test.outputs"),
-            );
-            run_base.insert(
-                "TEST_UNDECLARED_OUTPUTS_MANIFEST".into(),
-                format!("{log_prefix}/test.outputs_manifest/MANIFEST"),
-            );
-            if !is_sp {
-                run_base.insert(
-                    "TEST_UNDECLARED_OUTPUTS_ZIP".into(),
-                    format!("{log_prefix}/test.outputs/outputs.zip"),
-                );
-            }
-            run_base.insert(
-                "TEST_UNDECLARED_OUTPUTS_ANNOTATIONS".into(),
-                format!("{log_prefix}/test.outputs_manifest/ANNOTATIONS"),
-            );
-            run_base.insert(
-                "TEST_UNDECLARED_OUTPUTS_ANNOTATIONS_DIR".into(),
-                format!("{log_prefix}/test.outputs_manifest"),
-            );
-            run_base.insert(
-                "TEST_PREMATURE_EXIT_FILE".into(),
-                format!("{log_prefix}/test.exited_prematurely"),
-            );
-            run_base.insert(
-                "TEST_INFRASTRUCTURE_FAILURE_FILE".into(),
-                format!("{log_prefix}/test.infrastructure_failure"),
-            );
-        }
-        if ct.is_test {
-            if let Some(tf) = exec_phase::opt_last(&parsed, "test_filter") {
-                run_base.insert("TESTBRIDGE_TEST_ONLY".into(), tf);
-            }
-            if exec_phase::opt_bool(&parsed, "test_runner_fail_fast", false) {
-                run_base.insert("TESTBRIDGE_TEST_RUNNER_FAIL_FAST".into(), "1".into());
-            }
-            // `--test_env=K=V` / `--test_env=K` (inherit from the client environment).
-            for ev in zel_util::action_env::parse_env_vars(exec_phase::opt_all(&parsed, "test_env"))
-            {
-                match ev {
-                    zel_util::action_env::EnvVar::Set(n, v) => {
-                        run_base.insert(n, v);
-                    }
-                    zel_util::action_env::EnvVar::Inherit(n) => {
-                        if let Some(v) = client_env.get(&n) {
-                            run_base.insert(n, v.clone());
-                        }
-                    }
-                    zel_util::action_env::EnvVar::Unset(n) => {
-                        run_base.remove(&n);
-                    }
-                }
-            }
-        }
-        let target_env = match &ct.run_environment {
-            Some(re) => zel_util::action_env::ActionEnvironment::create(
-                re.environment.clone(),
-                re.inherited_environment.iter().cloned().collect(),
-                Default::default(),
-            ),
-            None => exec_phase::native_run_environment(&target),
-        };
-        let run_env_vars =
-            zel_util::action_env::parse_env_vars(exec_phase::opt_all(&parsed, "run_env"));
-        let (run_env, mut to_clear) = zel_util::action_env::run_environment(
-            run_base,
-            &run_env_vars,
-            &target_env,
-            &client_env,
-        );
-        if !ct.is_test {
-            for v in &[
-                "JAVA_RUNFILES",
-                "RUNFILES_DIR",
-                "RUNFILES_MANIFEST_FILE",
-                "RUNFILES_MANIFEST_ONLY",
-            ] {
-                to_clear.insert(v.to_string());
-            }
-        }
-        let env: Vec<(String, String)> = run_env.into_iter().collect();
-        let portable_paths = exec_phase::opt_bool(&parsed, "portable_paths", false);
-        let paths_to_replace = if portable_paths {
-            vec![
-                PathToReplace {
-                    r#type: PathToReplaceType::OutputBase,
-                    value: self.dirs.output_base.path_string().as_bytes().to_vec(),
-                },
-                PathToReplace {
-                    r#type: PathToReplaceType::BuildWorkingDirectory,
-                    value: client_cwd.as_bytes().to_vec(),
-                },
-                PathToReplace {
-                    r#type: PathToReplaceType::BuildWorkspaceDirectory,
-                    value: self.dirs.workspace_dir.path_string().as_bytes().to_vec(),
-                },
-            ]
-        } else {
-            Vec::new()
-        };
-        let mut write_failure: Option<String> = None;
-        let script = script_path.map(|sp| {
+            let mut write_failure: Option<String> = None;
+            let script = script_path.map(|sp| {
             let q = |s: &str| shell_escape_word(s);
             let to_iso_8859_1 = |s: &str| -> Vec<u8> {
                 s.chars()
@@ -4983,52 +5064,105 @@ impl BlazeRuntime {
                 script_contents: iso_bytes,
             }
         });
-        if let Some(m) = write_failure {
-            writeln_bytes(stderr, &m);
-            *exec_request = None;
-            return ExitCode::RUN_FAILURE;
-        }
-        if let Some(sp_msg) = script {
-            if emit_script_in_exec_req {
-                *exec_request = Some(ExecRequest {
-                    working_directory: cwd.into_bytes(),
-                    argv: argv_s.iter().map(|a| a.as_bytes().to_vec()).collect(),
-                    environment_variable: env
-                        .iter()
-                        .map(|(k, v)| zel_proto::command_server::EnvironmentVariable {
-                            name: k.as_bytes().to_vec(),
-                            value: v.as_bytes().to_vec(),
-                        })
-                        .collect(),
-                    environment_variable_to_clear: to_clear
-                        .iter()
-                        .map(|n| n.as_bytes().to_vec())
-                        .collect(),
-                    should_exec: false,
-                    script_path: Some(sp_msg),
-                    path_to_replace: paths_to_replace,
-                });
-            } else {
+            if let Some(m) = write_failure {
+                writeln_bytes(stderr, &m);
                 *exec_request = None;
+                return ExitCode::RUN_FAILURE;
             }
-            return ExitCode::SUCCESS;
-        }
-        *exec_request = Some(ExecRequest {
-            working_directory: cwd.into_bytes(),
-            argv: argv_s.iter().map(|a| a.as_bytes().to_vec()).collect(),
-            environment_variable: env
+            if let Some(sp_msg) = script {
+                if emit_script_in_exec_req {
+                    *exec_request = Some(ExecRequest {
+                        working_directory: cwd.into_bytes(),
+                        argv: argv_s.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                        environment_variable: env
+                            .iter()
+                            .map(|(k, v)| zel_proto::command_server::EnvironmentVariable {
+                                name: k.as_bytes().to_vec(),
+                                value: v.as_bytes().to_vec(),
+                            })
+                            .collect(),
+                        environment_variable_to_clear: to_clear
+                            .iter()
+                            .map(|n| n.as_bytes().to_vec())
+                            .collect(),
+                        should_exec: false,
+                        script_path: Some(sp_msg),
+                        path_to_replace: paths_to_replace,
+                    });
+                } else {
+                    *exec_request = None;
+                }
+                return ExitCode::SUCCESS;
+            }
+            *exec_request = Some(ExecRequest {
+                working_directory: cwd.into_bytes(),
+                argv: argv_s.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                environment_variable: env
+                    .iter()
+                    .map(|(k, v)| zel_proto::command_server::EnvironmentVariable {
+                        name: k.as_bytes().to_vec(),
+                        value: v.as_bytes().to_vec(),
+                    })
+                    .collect(),
+                environment_variable_to_clear: to_clear
+                    .iter()
+                    .map(|n| n.as_bytes().to_vec())
+                    .collect(),
+                should_exec: run_built_target,
+                script_path: None,
+                path_to_replace: paths_to_replace,
+            });
+            ExitCode::SUCCESS
+        })();
+        let post_stderr = std::mem::take(stderr);
+        let post_stdout = std::mem::take(stdout);
+        *stderr = build_stderr;
+        *stdout = build_stdout;
+        // `RunCommand` posts the `ExecRequestEvent` unless `--script_path` is in effect.
+        if let Some(req) = exec_request.as_ref().filter(|r| r.script_path.is_none()) {
+            let include_residue = parsed
+                .get_bool("experimental_run_bep_event_include_residue")
+                .unwrap_or(false);
+            let argv = if include_residue {
+                req.argv.clone()
+            } else {
+                redact_run_residue(&req.argv, &run_args)
+            };
+            let env: Vec<(Vec<u8>, Vec<u8>)> = req
+                .environment_variable
                 .iter()
-                .map(|(k, v)| zel_proto::command_server::EnvironmentVariable {
-                    name: k.as_bytes().to_vec(),
-                    value: v.as_bytes().to_vec(),
-                })
-                .collect(),
-            environment_variable_to_clear: to_clear.iter().map(|n| n.as_bytes().to_vec()).collect(),
-            should_exec: run_built_target,
-            script_path: None,
-            path_to_replace: paths_to_replace,
-        });
-        ExitCode::SUCCESS
+                .map(|e| (e.name.clone(), e.value.clone()))
+                .collect();
+            obs.post_exec_request(zel_events::bep::BepBuilder::exec_request_constructed(
+                &argv,
+                &req.working_directory,
+                &env,
+                &req.environment_variable_to_clear,
+                req.should_exec,
+            ));
+        }
+        let finished = self.finish_build_observer(
+            &obs,
+            debug_all_events,
+            "run",
+            ExitCode::SUCCESS,
+            stdout,
+            stderr,
+        );
+        if finished != ExitCode::SUCCESS {
+            // E.g. a failed BEP upload: the target is not run.
+            *exec_request = None;
+            if !String::from_utf8_lossy(stderr)
+                .trim_end()
+                .ends_with("ERROR: Build failed. Not running target")
+            {
+                writeln_bytes(stderr, "ERROR: Build failed. Not running target");
+            }
+            return finished;
+        }
+        stderr.extend(post_stderr);
+        stdout.extend(post_stdout);
+        post_exit
     }
 
     fn write_workspace_status_files(
@@ -5971,6 +6105,31 @@ fn default_instrumentation_filter(targets: &[zel_packages::Target]) -> Option<St
         f = "^//".to_string();
     }
     Some(f)
+}
+
+/// `RunCommandLine.getArgsWithoutResidue`: drops the command-line residue from a run argv, also
+/// when it was folded into a `bash -c "<run_under> <exe> <args>"` string.
+fn redact_run_residue(argv: &[Vec<u8>], residue: &[String]) -> Vec<Vec<u8>> {
+    if residue.is_empty() {
+        return argv.to_vec();
+    }
+    let tail: Vec<Vec<u8>> = residue.iter().map(|a| a.as_bytes().to_vec()).collect();
+    if argv.len() >= tail.len() && argv[argv.len() - tail.len()..] == tail[..] {
+        return argv[..argv.len() - tail.len()].to_vec();
+    }
+    if argv.len() == 3 && argv[1] == b"-c" {
+        let mut suffix = String::new();
+        for a in residue {
+            suffix.push(' ');
+            suffix.push_str(&shell_escape_word(a));
+        }
+        if let Some(cmd) = argv[2].strip_suffix(suffix.as_bytes()) {
+            let mut out = argv.to_vec();
+            out[2] = cmd.to_vec();
+            return out;
+        }
+    }
+    argv.to_vec()
 }
 
 /// Bazel `ShellEscaper.escapeString`: quotes empty strings, strings containing `=` (so leading

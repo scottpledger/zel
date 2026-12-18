@@ -246,6 +246,30 @@ fn jf(v: &Value, k: &str) -> Option<Value> {
     field(v, k).filter(|x| !matches!(x, Value::None))
 }
 
+const JAVA_PACKAGE_DATA_KW: &str = "__package_configuration_data";
+
+/// Data files of the toolchain's `JavaPackageConfigurationInfo`s whose `matches(package_specs, label)`
+/// accepts this target (`JavaCompilationHelper.computePerPackageData`).
+fn java_per_package_data(
+    st: &Arc<CtxState>,
+    ctx: &mut EvalContext,
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+) -> Result<Vec<Value>, StarlarkError> {
+    let Some(toolchain) = kw.get("java_toolchain").or_else(|| pos.get(1)).filter(|v| !matches!(v, Value::None)) else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for cfg in jf(toolchain, "_package_configuration").map(|v| items(&v)).unwrap_or_default() {
+        let (Some(matches), Some(specs)) = (jf(&cfg, "matches"), jf(&cfg, "package_specs")) else { continue };
+        let hit = ctx.call_value(matches, vec![specs, Value::Label(st.label.clone())], BTreeMap::new())?;
+        if hit.is_truthy() {
+            out.extend(cc_artifacts(jf(&cfg, "data").as_ref()).iter().map(file_value));
+        }
+    }
+    Ok(out)
+}
+
 fn jstrs(v: Option<&Value>) -> Vec<String> {
     v.map(|v| items(v).iter().filter_map(|x| x.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
@@ -341,12 +365,26 @@ fn java_tool_command(tool: &Value, toolchain: &Value) -> Result<(Vec<String>, Ve
     Ok((cmd, inputs))
 }
 
-fn java_label_arg(l: &Label) -> String {
-    if l.package_identifier().repository().name().is_empty() {
-        format!("//{}:{}", l.package_identifier().package_fragment().path_string(), l.name())
-    } else {
-        // `@`-prefixed strings are expanded as param files by the tools; escape with a second `@`.
-        format!("@{}", l.canonical_form())
+/// `--target_label` value (`CustomCommandLine.addPrefixedLabel("@", label, mainRepoMapping)`):
+/// main-repo labels are `//pkg:name`; others use the display form relative to the main
+/// repository's repo mapping (`@apparent//pkg:name`, or `@@canonical//...` when unmapped), with an
+/// extra `@` so the tools don't treat it as a param file.
+fn java_label_arg(st: &CtxState, l: &Label) -> String {
+    let repo = l.package_identifier().repository().name().to_string();
+    let pkg = l.package_identifier().package_fragment().path_string().to_string();
+    if repo.is_empty() {
+        return format!("//{pkg}:{}", l.name());
+    }
+    let apparent = st
+        .inputs
+        .resolver
+        .repo_mapping_entries("")
+        .into_iter()
+        .find(|(_, canonical)| *canonical == repo)
+        .map(|(a, _)| a);
+    match apparent {
+        Some(a) => format!("@@{a}//{pkg}:{}", l.name()),
+        None => format!("@@@{repo}//{pkg}:{}", l.name()),
     }
 }
 
@@ -654,7 +692,7 @@ fn java_create_header_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
     }
     if let Some(l) = &target_label {
         c.0.push("--target_label".into());
-        c.0.push(java_label_arg(l));
+        c.0.push(java_label_arg(st, l));
     }
 
     let mut inputs: Vec<Artifact> = Vec::new();
@@ -1223,7 +1261,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
     }
     if let Some(l) = &target_label {
         c.0.push("--target_label".into());
-        c.0.push(java_label_arg(l));
+        c.0.push(java_label_arg(st, l));
     }
     c.opt("--injecting_rule_kind", injecting.as_deref());
     if !strict_off {
@@ -1237,6 +1275,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
     let mut inputs: Vec<Artifact> = Vec::new();
     inputs.extend(proc_jars);
     inputs.extend(proc_data);
+    inputs.extend(cc_artifacts(kw.get(JAVA_PACKAGE_DATA_KW)));
     inputs.extend(source_jars.iter().cloned());
     inputs.extend(sources.iter().cloned());
     if let Some(rt) = jf(toolchain, "java_runtime") {
@@ -1958,6 +1997,16 @@ mod java_compile_lowering_tests {
 mod java_target_kind_tests {
     use super::*;
     use super::java_compile_lowering_tests::test_ctx_state;
+
+    #[test]
+    fn target_label_arg_uses_main_repo_display_form() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = test_ctx_state(&label);
+        assert_eq!(java_label_arg(&st, &label), "//pkg:rule");
+        let ext = Label::parse_canonical("@@ext//lib:foo").unwrap();
+        // No main-repo mapping entry for `ext`: `@` + `@@ext//lib:foo`.
+        assert_eq!(java_label_arg(&st, &ext), "@@@ext//lib:foo");
+    }
 
     #[test]
     fn target_kind_follows_aliases_and_blanks_file_targets() {

@@ -46,6 +46,22 @@ struct ActionSpan {
     outputs: Vec<String>,
 }
 
+/// Removes `, Critical Path: <n>s` from every `INFO: Elapsed time: ...` line of `text`.
+fn strip_critical_path_item(text: &str) -> String {
+    text.split_inclusive('\n')
+        .map(|line| {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            match body.strip_prefix("INFO: Elapsed time: ") {
+                Some(rest) => match rest.find(", Critical Path: ") {
+                    Some(i) => format!("INFO: Elapsed time: {}{}", &rest[..i], &line[body.len()..]),
+                    None => line.to_string(),
+                },
+                None => line.to_string(),
+            }
+        })
+        .collect()
+}
+
 /// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
 /// action completed for `--progress_report_interval` seconds (10, 30, then 60 by default).
 struct InactivityWatchdog {
@@ -390,6 +406,8 @@ pub(crate) struct BuildObserver {
     cpu_at_start: f64,
     command: String,
     perform_build: bool,
+    /// `--execution_log_compact_file`: published to `BuildToolLogs` as `execution_log.binpb.zst`.
+    exec_log_compact_file: Option<String>,
     /// `--embed_label`: `BUILD_EMBED_LABEL` of the `WorkspaceStatus` event.
     embed_label: String,
     /// `--tool_tag` reported by `OptionsParsed`.
@@ -399,6 +417,13 @@ pub(crate) struct BuildObserver {
     record_all_mnemonics: bool,
     /// `--experimental_record_skyframe_metrics`.
     record_skyframe_metrics: bool,
+    /// `PackageMetricsModule` recorder, when `--experimental_publish_package_metrics_in_bep`.
+    package_metrics: Option<crate::package_metrics::SharedRecorder>,
+    /// `NetworkMetricsCollector` for this command (where the platform has counters).
+    network: std::sync::Mutex<Option<crate::network_metrics::NetworkUsage>>,
+    /// Worker pool counters at command start (`WorkerPoolStats` are per invocation).
+    worker_counters_at_start:
+        std::collections::HashMap<u64, zel_sandbox::worker::WorkerPoolCounters>,
     /// `--progress_report_interval` (seconds, 0 = default back-off).
     progress_report_interval: i32,
     watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
@@ -416,6 +441,8 @@ pub(crate) struct BuildObserver {
     patterns: std::sync::Mutex<Vec<String>>,
     working_dir: std::sync::Mutex<Option<String>>,
     build_started: std::sync::atomic::AtomicBool,
+    /// Set once the `run` command posted its `ExecRequestEvent`, which `BuildFinished` announces.
+    exec_request_posted: std::sync::atomic::AtomicBool,
     initial_args: std::sync::Mutex<Vec<String>>,
     initial_workspace_dir: std::sync::Mutex<String>,
     initial_working_dir: std::sync::Mutex<String>,
@@ -672,9 +699,12 @@ impl BuildObserver {
                     // Single-valued: only the effective (last) occurrence counts.
                     if let Some(p) = get("package_path") {
                         o.relative_path_roots.extend(
-                            p.split(':')
-                                .filter(|r| r.starts_with('/'))
-                                .map(String::from),
+                            crate::loading::package_path_roots(
+                                Some(&p),
+                                &PathFragment::create(workspace_dir),
+                            )
+                            .iter()
+                            .map(|r| r.path_string().to_string()),
                         );
                     }
                 }
@@ -866,6 +896,7 @@ impl BuildObserver {
 
         // Execution logs.
         let exec_opts = ExecLogOptions::from_flags(&get);
+        let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
                 Ok(w) => Some(w),
@@ -920,6 +951,20 @@ impl BuildObserver {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
             .clamp(0, 3600);
+        let package_metrics = parse_bool("experimental_publish_package_metrics_in_bep", false)
+            .then(|| {
+                let top_n = get("log_top_n_packages")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+                    .unwrap_or(10);
+                let recorder = Arc::new(std::sync::Mutex::new(
+                    crate::package_metrics::PackageMetricsRecorder::new(
+                        parse_bool("record_metrics_for_all_packages", false),
+                        top_n,
+                    ),
+                ));
+                crate::package_metrics::install_listener(&recorder);
+                recorder
+            });
         let record_skyframe_metrics = parse_bool("experimental_record_skyframe_metrics", false);
         let memory_profile = get("memory_profile").is_some_and(|s| !s.is_empty());
         // `ActionCache.resetStatistics`: counters only describe this command.
@@ -949,6 +994,7 @@ impl BuildObserver {
             cpu_at_start,
             command: command.to_string(),
             perform_build,
+            exec_log_compact_file,
             embed_label: get("embed_label").unwrap_or_default(),
             tool_tag: get("tool_tag").unwrap_or_default(),
             // `BazelWorkspaceStatusModule.getCurrentTimeMillis`: an unparsable value falls back to
@@ -958,6 +1004,17 @@ impl BuildObserver {
                 .and_then(|v| v.trim().parse::<i64>().ok()),
             record_all_mnemonics,
             record_skyframe_metrics,
+            package_metrics,
+            network: std::sync::Mutex::new(
+                bep_enabled
+                    .then(crate::network_metrics::NetworkUsage::start)
+                    .flatten(),
+            ),
+            worker_counters_at_start: {
+                // A snapshot left by an earlier command that built no metrics is stale.
+                let _ = crate::exec_phase::take_worker_snapshot(output_base);
+                zel_sandbox::worker::worker_pool_counters()
+            },
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
@@ -970,6 +1027,7 @@ impl BuildObserver {
             patterns: Default::default(),
             working_dir: Default::default(),
             build_started: Default::default(),
+            exec_request_posted: Default::default(),
             initial_args: Default::default(),
             initial_workspace_dir: Default::default(),
             initial_working_dir: Default::default(),
@@ -995,6 +1053,17 @@ impl BuildObserver {
         if self.profile_path.is_some() || self.record_skyframe_metrics {
             *self.skyframe_executor.lock().unwrap() = Some(executor);
         }
+    }
+
+    /// `RunCommand` posts an `ExecRequestEvent` after the build; `BuildFinished` announces it
+    /// (unless `--script_path` is set), so it must be posted before `finish`.
+    pub(crate) fn post_exec_request(&self, node: zel_events::bep::BuildEventNode) {
+        if !self.bep_enabled {
+            return;
+        }
+        self.exec_request_posted
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.reporter.post_bep_node(node);
     }
 
     /// Registers a file to be published in the `BuildToolLogs` event.
@@ -1571,6 +1640,15 @@ impl BuildObserver {
         self.profiler.mark_phase(phase);
     }
 
+    /// `BuildSummaryStatsModule`: without critical path profiling the `Elapsed time` line has no
+    /// `Critical Path` item.
+    fn without_critical_path(&self, text: &str) -> String {
+        if self.critical_path_profiling {
+            return text.to_string();
+        }
+        strip_critical_path_item(text)
+    }
+
     /// Converts the complete console lines written to `stderr` since the last call into events
     /// right away, so that the UI output reaches the client *while the command runs* (the daemon
     /// drains the UI buffer, see `live.rs`). `finish` handles whatever remains.
@@ -1580,7 +1658,7 @@ impl BuildObserver {
         };
         // The lines are consumed: `finish` only sees what is written afterwards.
         let chunk: Vec<u8> = stderr.drain(..=last_nl).collect();
-        let text = String::from_utf8_lossy(&chunk).into_owned();
+        let text = self.without_critical_path(&String::from_utf8_lossy(&chunk));
         for e in ui::events_from_console_text(&text) {
             self.reporter.handle(e);
         }
@@ -1664,12 +1742,16 @@ impl BuildObserver {
                     continue;
                 }
             }
-            for e in ui::events_from_console_text(line) {
+            for e in ui::events_from_console_text(&self.without_critical_path(line)) {
                 self.reporter.handle(e);
             }
         }
         if let Some(w) = self.watchdog.lock().unwrap().take() {
             w.stop();
+        }
+        if self.package_metrics.is_some() {
+            // Stop collecting once loading is over; the recorder is read for the BEP below.
+            crate::package_metrics::remove_listener();
         }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
@@ -2002,6 +2084,10 @@ impl BuildObserver {
             }
         }
 
+        // The profiler is stopped and written before the BEP closes so the profile can be listed in
+        // `BuildToolLogs` (`BuildSummaryStatsModule.buildComplete`).
+        let profile_file = self.write_profile(fs);
+
         // BEP completion. A deferred `Finished` recorded by the command wins over `code` for the
         // exit name/number (the command knows e.g. PARSING_FAILURE vs BUILD_FAILURE).
         let deferred = self.reporter.take_deferred_exit();
@@ -2030,17 +2116,29 @@ impl BuildObserver {
             for (url, ok) in zel_bzlmod::registry::take_recorded_fetches() {
                 r.post_bep_node(BepBuilder::fetch(&url, ok));
             }
+            // `RunCommand`: when the exec request was posted, `BuildFinished` announces it too.
+            let exec_request_posted = self
+                .exec_request_posted
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let build_finished = || {
+                let mut children = vec![ids::build_tool_logs(), ids::build_metrics()];
+                if exec_request_posted {
+                    children.push(ids::exec_request());
+                }
+                BepBuilder::build_finished_with_children(
+                    name,
+                    num,
+                    zel_events::now_millis(),
+                    failure,
+                    children,
+                )
+            };
             if analysis_ran {
                 if self.convenience_symlinks_bep_event {
                     let links = self.convenience_symlinks.lock().unwrap().clone();
                     r.post_bep_node(BepBuilder::convenience_symlinks(&links));
                 }
-                r.post_bep_node(BepBuilder::build_finished(
-                    name,
-                    num,
-                    zel_events::now_millis(),
-                    failure,
-                ));
+                r.post_bep_node(build_finished());
             } else {
                 // Analysis never completed (e.g. a missing target): emit pattern expansion and
                 // all late events announced by `BuildStarted` (canonical command line, workspace
@@ -2051,15 +2149,23 @@ impl BuildObserver {
                 for n in rest {
                     r.post_bep_node(n);
                 }
-                r.post_bep_node(BepBuilder::build_finished(
-                    name,
-                    num,
-                    zel_events::now_millis(),
-                    failure,
-                ));
+                r.post_bep_node(build_finished());
             }
-            let tool_logs = self.tool_logs.lock().unwrap().clone();
-            r.post_bep_node(BepBuilder::build_tool_logs(&tool_logs));
+            // Local files published by other components (e.g. coverage reports) follow the
+            // profile and execution log.
+            let mut entries = self.build_tool_log_entries(
+                &text,
+                profile_file.as_ref(),
+                critical_path_ns,
+                analysis_ran,
+            );
+            for (name, path) in self.tool_logs.lock().unwrap().iter() {
+                entries.push(bep::BepLogFile::LocalPath {
+                    name: name.clone(),
+                    path: path.clone(),
+                });
+            }
+            r.post_bep_node(BepBuilder::build_tool_logs_entries(&entries));
             r.post_bep_node(BepBuilder::build_metrics(
                 self.build_metrics_msg(critical_path_ns),
             ));
@@ -2162,48 +2268,6 @@ impl BuildObserver {
                 ));
             }
         }
-        // Profile.
-        if let Some((path, _)) = &self.profile_path {
-            if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
-                executor.set_profiler(None);
-            }
-            self.profiler.stop();
-            let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
-            if self.default_profile && path == &default_cmd_profile {
-                let per_inv = format!(
-                    "{}/command-{}.profile.gz",
-                    self.output_base, self.invocation_id
-                );
-                let per_inv_pf = PathFragment::create(&per_inv);
-                if let Err(e) = self.profiler.write_to(fs, &per_inv_pf) {
-                    self.reporter.handle(Event::error(
-                        None,
-                        format!("Error while writing profile file: {e}"),
-                    ));
-                } else {
-                    let link_path = std::path::Path::new(&default_cmd_profile);
-                    let _ = std::fs::remove_file(link_path);
-                    #[cfg(unix)]
-                    let linked = {
-                        let target_name = format!("command-{}.profile.gz", self.invocation_id);
-                        std::os::unix::fs::symlink(&target_name, link_path).is_ok()
-                    };
-                    #[cfg(not(unix))]
-                    let linked = false;
-                    if !linked {
-                        let _ = std::fs::copy(&per_inv, link_path);
-                    }
-                }
-            } else {
-                let p = PathFragment::create(path);
-                if let Err(e) = self.profiler.write_to(fs, &p) {
-                    self.reporter.handle(Event::error(
-                        None,
-                        format!("Error while writing profile file: {e}"),
-                    ));
-                }
-            }
-        }
         self.ui.after_command();
         stderr.extend(self.out.take_err());
         let _ = (&self.started, DetailedExitCode::success());
@@ -2251,6 +2315,129 @@ impl BuildObserver {
             .iter()
             .map(|s| s.description.clone())
             .collect()
+    }
+
+    /// `BuildToolLogCollection`: direct values (elapsed time, critical path, process stats) come
+    /// first, then local files (profile, compact execution log), as `BuildToolLogs.asStreamProto`.
+    fn build_tool_log_entries(
+        &self,
+        stderr_text: &str,
+        profile_file: Option<&(String, String)>,
+        critical_path_ns: i64,
+        analysis_ran: bool,
+    ) -> Vec<bep::BepLogFile> {
+        let mut logs = vec![bep::BepLogFile::Contents {
+            name: "elapsed time".to_string(),
+            contents: format!("{:.6}", self.started.elapsed().as_secs_f64()).into_bytes(),
+        }];
+        if self.critical_path_profiling {
+            let ns = critical_path_ns;
+            logs.push(bep::BepLogFile::Contents {
+                name: "critical path".to_string(),
+                contents: format!("Critical Path: {:.2}s", ns as f64 / 1e9).into_bytes(),
+            });
+        }
+        // `SpawnStats.convertSummaryToString`, as printed in the `INFO: N processes...` line.
+        let process_stats = stderr_text
+            .lines()
+            .rev()
+            .filter_map(|l| l.strip_prefix("INFO: "))
+            .find(|l| {
+                l.split_once(' ').is_some_and(|(n, rest)| {
+                    n.parse::<u64>().is_ok() && (rest.starts_with("process"))
+                })
+            })
+            .unwrap_or("0 processes.");
+        logs.push(bep::BepLogFile::Contents {
+            name: "process stats".to_string(),
+            contents: process_stats.as_bytes().to_vec(),
+        });
+        if let Some((name, path)) = profile_file {
+            logs.push(bep::BepLogFile::LocalPath {
+                name: name.clone(),
+                path: path.clone(),
+            });
+        }
+        // Only a log that was opened, not discarded (analysis never completed) and exists on disk.
+        if let (Some(raw), true, true) = (
+            &self.exec_log_compact_file,
+            analysis_ran,
+            self.actions.exec_log.is_some(),
+        ) {
+            // `ExecutionLogWriter` writes the path as given, relative to the server's directory.
+            let path = std::path::absolute(raw)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| raw.clone());
+            if std::path::Path::new(&path).exists() {
+                logs.push(bep::BepLogFile::LocalPath {
+                    name: "execution_log.binpb.zst".to_string(),
+                    path,
+                });
+            }
+        }
+        logs
+    }
+
+    /// Stops the profiler and writes the profile (`BuildSummaryStatsModule.buildComplete` does this
+    /// before the BEP is closed). Returns the local file that holds the profile, if any.
+    fn write_profile(&self, fs: &dyn FileSystem) -> Option<(String, String)> {
+        let mut published = None;
+        if let Some((path, gz)) = &self.profile_path {
+            if let Some(executor) = self.skyframe_executor.lock().unwrap().take() {
+                executor.set_profiler(None);
+            }
+            self.profiler.stop();
+            let default_cmd_profile = format!("{}/command.profile.gz", self.output_base);
+            if self.default_profile && path == &default_cmd_profile {
+                let per_inv = format!(
+                    "{}/command-{}.profile.gz",
+                    self.output_base, self.invocation_id
+                );
+                let per_inv_pf = PathFragment::create(&per_inv);
+                if let Err(e) = self.profiler.write_to(fs, &per_inv_pf) {
+                    self.reporter.handle(Event::error(
+                        None,
+                        format!("Error while writing profile file: {e}"),
+                    ));
+                } else {
+                    published = Some(("command.profile.gz".to_string(), per_inv.clone()));
+                    let link_path = std::path::Path::new(&default_cmd_profile);
+                    let _ = std::fs::remove_file(link_path);
+                    #[cfg(unix)]
+                    let linked = {
+                        let target_name = format!("command-{}.profile.gz", self.invocation_id);
+                        std::os::unix::fs::symlink(&target_name, link_path).is_ok()
+                    };
+                    #[cfg(not(unix))]
+                    let linked = false;
+                    if !linked {
+                        let _ = std::fs::copy(&per_inv, link_path);
+                    }
+                }
+            } else {
+                // The profile is written where the path points from the server's directory; list
+                // that same absolute location in `BuildToolLogs`.
+                let resolved = std::path::absolute(path)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| path.clone());
+                let p = PathFragment::create(path);
+                if let Err(e) = self.profiler.write_to(fs, &p) {
+                    self.reporter.handle(Event::error(
+                        None,
+                        format!("Error while writing profile file: {e}"),
+                    ));
+                } else {
+                    // `BlazeRuntime.initProfiler`: the name follows the compression.
+                    let name = if *gz {
+                        "command.profile.gz"
+                    } else {
+                        "command.profile.json"
+                    };
+                    published = Some((name.to_string(), resolved));
+                }
+            }
+        }
+        published
     }
 
     fn build_metrics_msg(&self, critical_path_ns: i64) -> zel_proto::dynamic::Msg {
@@ -2413,6 +2600,93 @@ impl BuildObserver {
             m.set_msg("remote_analysis_cache_statistics", ra);
         }
 
+        // NetworkMetrics
+        if let Some(stats) = self
+            .network
+            .lock()
+            .unwrap()
+            .take()
+            .and_then(|usage| usage.finish())
+        {
+            let mut sys =
+                Msg::new("build_event_stream.BuildMetrics.NetworkMetrics.SystemNetworkStats");
+            sys.set_uint("bytes_sent", stats.bytes_sent);
+            sys.set_uint("bytes_recv", stats.bytes_recv);
+            sys.set_uint("packets_sent", stats.packets_sent);
+            sys.set_uint("packets_recv", stats.packets_recv);
+            sys.set_uint("peak_bytes_sent_per_sec", stats.peak_bytes_sent_per_sec);
+            sys.set_uint("peak_bytes_recv_per_sec", stats.peak_bytes_recv_per_sec);
+            sys.set_uint("peak_packets_sent_per_sec", stats.peak_packets_sent_per_sec);
+            sys.set_uint("peak_packets_recv_per_sec", stats.peak_packets_recv_per_sec);
+            let mut nm = Msg::new("build_event_stream.BuildMetrics.NetworkMetrics");
+            nm.set_msg("system_network_stats", sys);
+            m.set_msg("network_metrics", nm);
+        }
+
+        // WorkerMetrics / WorkerPoolMetrics
+        {
+            let snapshot = crate::exec_phase::take_worker_snapshot(&self.output_base);
+            let (rows, all_counters) = match snapshot {
+                Some(s) => (s.rows, s.counters),
+                None => (
+                    crate::exec_phase::live_worker_rows(&self.output_base)
+                        .into_iter()
+                        .map(|r| {
+                            let kb = crate::sys::process_resident_bytes(r.pid)
+                                .map(|b| (b / 1024) as i64);
+                            (r, kb)
+                        })
+                        .collect(),
+                    zel_sandbox::worker::worker_pool_counters(),
+                ),
+            };
+            let now_ms = zel_events::now_millis();
+            for (r, memory_kb) in &rows {
+                let mut wm = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics");
+                wm.set_uint("worker_ids", r.worker_id);
+                wm.set_uint("process_id", r.pid as u64);
+                wm.set_str("mnemonic", r.mnemonic.clone());
+                wm.set_bool("is_multiplex", r.multiplex);
+                wm.set_bool("is_sandbox", r.sandboxed);
+                wm.set_bool("is_measurable", true);
+                wm.set_int("worker_key_hash", r.key_hash as i32 as i64);
+                wm.set_enum("worker_status", "ALIVE");
+                wm.set_int("actions_executed", r.actions_executed as i64);
+                let mut ws = Msg::new("build_event_stream.BuildMetrics.WorkerMetrics.WorkerStats");
+                ws.set_int("collect_time_in_ms", now_ms);
+                if let Some(kb) = memory_kb {
+                    ws.set_int("worker_memory_in_kb", *kb);
+                }
+                wm.set_msg("worker_stats", ws);
+                m.set_msg("worker_metrics", wm);
+            }
+            let mut pools = Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics");
+            let mut counters: Vec<_> = all_counters.into_iter().collect();
+            counters.sort_by_key(|(hash, _)| *hash);
+            for (hash, now) in counters {
+                let before = self.worker_counters_at_start.get(&hash);
+                let created = now.created.saturating_sub(before.map_or(0, |b| b.created));
+                let destroyed = now
+                    .destroyed
+                    .saturating_sub(before.map_or(0, |b| b.destroyed));
+                let alive = rows.iter().filter(|(r, _)| r.key_hash == hash).count() as i64;
+                if created == 0 && destroyed == 0 && alive == 0 {
+                    continue;
+                }
+                let mut ps =
+                    Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics.WorkerPoolStats");
+                ps.set_int("hash", hash as i32 as i64);
+                ps.set_str("mnemonic", now.mnemonic.clone());
+                ps.set_int("created_count", created as i64);
+                // The reason a worker was destroyed is not tracked.
+                ps.set_int("destroyed_count", destroyed as i64);
+                ps.set_int("unknown_destroyed_count", destroyed as i64);
+                ps.set_int("alive_count", alive);
+                pools.set_msg("worker_pool_stats", ps);
+            }
+            m.set_msg("worker_pool_metrics", pools);
+        }
+
         // MemoryMetrics
         let mut mem = Msg::new("build_event_stream.BuildMetrics.MemoryMetrics");
         if self.memory_profile {
@@ -2435,6 +2709,11 @@ impl BuildObserver {
         // PackageMetrics
         let mut pm = Msg::new("build_event_stream.BuildMetrics.PackageMetrics");
         pm.set_int("packages_loaded", st.packages_loaded);
+        if let Some(recorder) = &self.package_metrics {
+            for m in recorder.lock().unwrap().package_load_metrics() {
+                pm.set_msg("package_load_metrics", crate::package_metrics::to_msg(&m));
+            }
+        }
         m.set_msg("package_metrics", pm);
 
         // TimingMetrics
@@ -2678,6 +2957,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn critical_path_item_is_stripped_from_elapsed_time_lines() {
+        assert_eq!(
+            strip_critical_path_item(
+                "INFO: Found 1 target...\nINFO: Elapsed time: 1.234s, Critical Path: 0.50s\nINFO: 3 processes.\n"
+            ),
+            "INFO: Found 1 target...\nINFO: Elapsed time: 1.234s\nINFO: 3 processes.\n"
+        );
+        assert_eq!(
+            strip_critical_path_item("INFO: Elapsed time: 2.000s, Critical Path: 0.00s"),
+            "INFO: Elapsed time: 2.000s"
+        );
+        assert_eq!(strip_critical_path_item("other\n"), "other\n");
+    }
+
+    #[test]
     fn watchdog_wait_times_back_off_unless_interval_is_set() {
         assert_eq!(watchdog_wait_time(0, 0), 10);
         assert_eq!(watchdog_wait_time(0, 10), 30);
@@ -2848,6 +3142,11 @@ mod tests {
             "\"expanded\":{}",
             "\"configuration\":{\"mnemonic\":\"",
             "\"buildMetrics\":{\"actionSummary\":{",
+            "\"name\":\"elapsed time\"",
+            "\"name\":\"critical path\"",
+            "\"name\":\"process stats\"",
+            "\"name\":\"command.profile.gz\"",
+            "\"name\":\"execution_log.binpb.zst\"",
         ] {
             assert!(json.contains(needle), "missing {needle} in {json}");
         }
@@ -3702,6 +4001,21 @@ mod tests {
             build_id_env.as_deref(),
             Some(run_inv.as_str()),
             "run ExecRequest BUILD_ID must match canonical invocation_id"
+        );
+        // `RunCommand` posts an `ExecRequestEvent` that `BuildFinished` announces; the residue is
+        // redacted from its argv unless asked for.
+        let run_bep = std::fs::read_to_string(&bep6).unwrap();
+        assert!(
+            run_bep.contains("{\"id\":{\"execRequest\":{}}"),
+            "missing ExecRequest event: {run_bep}"
+        );
+        let finished = run_bep
+            .lines()
+            .find(|l| l.starts_with("{\"id\":{\"buildFinished\""))
+            .expect("BuildFinished event");
+        assert!(
+            finished.contains("{\"execRequest\":{}}"),
+            "BuildFinished must announce the exec request: {finished}"
         );
 
         let _ = std::fs::remove_dir_all(&root);
