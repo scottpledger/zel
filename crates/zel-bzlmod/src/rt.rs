@@ -1259,14 +1259,40 @@ impl Rt {
         }
         // Provider symbols bound at module scope get their exported key (`<bzl label>%<name>`), also
         // when assigned inside a top-level `if`/`for` (not recorded in `exported_assignments`), so
-        // instances created before the export resolve to the same key.
-        for (n, v) in &ctx.globals {
-            if let Value::Host(kind, id) = v {
-                if kind == "provider" {
-                    if let Ok(idx) = id.parse::<usize>() {
-                        let _ = zel_packages::provider::export_provider(idx, n, key);
+        // instances created before the export resolve to the same key. Names are visited in
+        // assignment order so an aliased provider keeps its first name, and the label matches the
+        // package loader's `Label::canonical_form()` (e.g. `//pkg:f.bzl` in the main repo).
+        {
+            let bzl_label = zel_cmdline::Label::parse_canonical(key)
+                .map(|l| l.canonical_form())
+                .unwrap_or_else(|_| key.to_string());
+            let mut names: Vec<String> = ctx
+                .exported_assignments
+                .iter()
+                .map(|(n, _)| n.clone())
+                .collect();
+            names.extend(ctx.globals.keys().cloned());
+            let mut seen = std::collections::HashSet::new();
+            let mut replacements = Vec::new();
+            for n in names {
+                if !seen.insert(n.clone()) {
+                    continue;
+                }
+                if let Some(Value::Host(kind, id)) = ctx.globals.get(&n) {
+                    if kind == "provider" {
+                        if let Ok(idx) = id.parse::<usize>() {
+                            if let Some(shared) =
+                                zel_packages::provider::export_provider(idx, &n, &bzl_label)
+                            {
+                                replacements.push((n.clone(), shared));
+                            }
+                        }
                     }
                 }
+            }
+            // Reuse the pre-registered shared provider symbol so identity matches.
+            for (n, v) in replacements {
+                ctx.globals.insert(n, v);
             }
         }
         for pass_private in [false, true] {
