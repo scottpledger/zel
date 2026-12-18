@@ -899,7 +899,9 @@ fn set_setting_with_spec(
     }
 
     // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
+    // An unset flag reads as its default, so writing the default is not a change.
     if before_java.as_deref() != Some(new_rendered.as_str())
+        && !(before_java.is_none() && is_default)
         && cfg
             .option_str("experimental_output_directory_naming_scheme")
             .is_some_and(|v| v.eq_ignore_ascii_case("legacy"))
