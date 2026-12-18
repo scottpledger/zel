@@ -49,8 +49,9 @@ jobs:
         shell: pwsh
         run: |
           $m = Get-Content MODULE.bazel -Raw
-          $m = [regex]::Replace($m, 'rules_rust\.patch\(.*?\n\)\n', '', 'Singleline')
+          $m = [regex]::Replace($m, 'rules_rust\.patch\(.*?\r?\n\)\r?\n', '', 'Singleline')
           Set-Content MODULE.bazel $m -NoNewline
+          if (Select-String -Path MODULE.bazel -Pattern 'rules_rust.patch' -Quiet) { throw 'patch still present' }
       - name: Build target with real Bazel
         shell: pwsh
         env:
