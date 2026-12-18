@@ -2639,7 +2639,7 @@ impl BlazeRuntime {
             ) {
                 // Actions start finishing before analysis completes, and their `ActionExecuted`
                 // events resolve the primary output under the execroot.
-                obs.set_execroot(&stream_execroot.path_string());
+                obs.set_execroot(stream_execroot.path_string());
                 stream_prep = Some((prep, prep_stderr));
                 stream_session = Some(session);
             }
