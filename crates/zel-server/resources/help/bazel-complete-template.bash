@@ -808,3 +808,4 @@ _bazel__complete_target_stdout() {
 # default completion for bazel
 complete -F _bazel__complete -o nospace "${BAZEL}"
 complete -F _bazel__complete -o nospace "${IBAZEL}"
+complete -F _bazel__complete -o nospace "zel"
