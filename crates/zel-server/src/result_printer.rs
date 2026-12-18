@@ -148,7 +148,7 @@ pub(crate) fn plan(input: &PlanInput) -> Option<ResultLines> {
     let hidden = loading::opt_list(parsed, "hide_aspect_results");
     let validation_aspect = analysis_phase::use_validation_aspect(parsed);
     let printable = |name: &str| {
-        !hidden.iter().any(|h| h == name) && !(validation_aspect && name == "ValidateTarget")
+        !hidden.iter().any(|h| h == name) && (!validation_aspect || name != "ValidateTarget")
     };
     let aspects: Vec<(&ConfiguredTarget, &TopLevelAspect)> = input
         .roots

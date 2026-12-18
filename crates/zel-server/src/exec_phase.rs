@@ -915,6 +915,12 @@ pub(crate) struct BuildOutcome {
     pub failed_targets: HashSet<String>,
     /// Failed non-test top-level targets, the candidates of `Target X failed to build` lines.
     pub failed_printable: HashSet<String>,
+    /// Top-level aspects whose actions or requested artifacts failed, as `(target label, aspect
+    /// name)` in root order: the `Aspect <name> of <label> failed to build` lines.
+    pub failed_aspects: Vec<(String, String)>,
+    /// The result lines (targets and top-level aspects) were already printed by
+    /// `result_printer`; the failure trailer must not print `Target ... failed to build` again.
+    pub results_printed: bool,
     /// Standard output of the actions (`FileOutErr` dump), printed to the command's stdout.
     /// One entry per action, so that `--color=no` stripping judges each action's text/binary
     /// output on its own.
@@ -1246,6 +1252,8 @@ pub(crate) fn prepare_execution(
             executed_actions: 0,
             failed_targets: HashSet::new(),
             failed_printable: HashSet::new(),
+            failed_aspects: Vec::new(),
+            results_printed: false,
             action_stdout: Vec::new(),
             schedule: ScheduleResult {
                 actions: Vec::new(),
@@ -1585,15 +1593,45 @@ pub(crate) fn finish_execution(
     // dependency surfaces through the roots that needed it (including aliases and runfiles).
     let mut failed_targets = HashSet::new();
     let mut failed_printable = HashSet::new();
+    let mut failed_aspects = Vec::new();
+    let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
     for ct in targets
         .iter()
         .filter(|ct| top_level.contains(&ct.label.canonical_form()))
     {
-        let mut ok = ct
-            .actions
+        // Actions registered by top-level aspects belong to the aspect, not to the target: their
+        // failure is reported as `Aspect ... failed to build`.
+        let aspect_outputs: HashSet<&str> = ct
+            .top_level_aspects
             .iter()
-            .flat_map(|a| a.outputs())
-            .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
+            .flat_map(|a| a.action_outputs.iter().map(String::as_str))
+            .collect();
+        let mut validation_failed = false;
+        for aspect in &ct.top_level_aspects {
+            let artifact_ok = |path: &str| sched.output_ok(path).unwrap_or(true);
+            let requested_artifacts_ok = aspect
+                .output_groups
+                .iter()
+                .filter(|(group, _)| crate::analysis_phase::requested_output_group(parsed, group))
+                .flat_map(|(_, files)| files)
+                .all(|a| artifact_ok(a.exec_path.path_string()));
+            if !requested_artifacts_ok || !aspect.action_outputs.iter().all(|p| artifact_ok(p)) {
+                if validation_aspect && aspect.name == "ValidateTarget" {
+                    // `BuildResultPrinter`: a target only succeeded if its validation aspect did
+                    // too, so the failure (possibly of a dependency's validation) fails the target.
+                    validation_failed = true;
+                } else {
+                    failed_aspects.push((ct.label.canonical_form(), aspect.name.clone()));
+                }
+            }
+        }
+        let mut ok = !validation_failed
+            && ct
+                .actions
+                .iter()
+                .flat_map(|a| a.outputs())
+                .filter(|o| !aspect_outputs.contains(o.exec_path.path_string()))
+                .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
             && ct
                 .default_info
                 .files
@@ -1643,21 +1681,31 @@ pub(crate) fn finish_execution(
     }
     // Under `--nokeep_going` the build is interrupted at the first failure: the other top-level
     // targets did not complete either and count as failed for `BuildResultPrinter`.
-    if !parsed.keep_going && !failed_printable.is_empty() {
+    if !parsed.keep_going && (!failed_printable.is_empty() || !failed_aspects.is_empty()) {
         for ct in targets
             .iter()
             .filter(|ct| top_level.contains(&ct.label.canonical_form()) && !ct.is_test)
+            // The target whose aspect failed itself completed.
+            .filter(|ct| {
+                let label = ct.label.canonical_form();
+                !failed_aspects.iter().any(|(l, _)| *l == label)
+            })
         {
             failed_printable.insert(ct.label.canonical_form());
         }
     }
-    let success = failed_targets.is_empty() && sched.cycle.is_none() && fatal.is_none();
+    let success = failed_targets.is_empty()
+        && failed_aspects.is_empty()
+        && sched.cycle.is_none()
+        && fatal.is_none();
     BuildOutcome {
         success,
         total_actions: sched.actions.len(),
         executed_actions: sched.executed(),
         failed_targets,
         failed_printable,
+        failed_aspects,
+        results_printed: false,
         action_stdout,
         schedule: sched,
         elapsed: started.elapsed(),
@@ -1981,7 +2029,10 @@ pub(crate) fn print_build_failure_trailer(
     } else {
         out.failed_printable.len()
     };
-    if (!parsed.keep_going || out.failed_printable.len() == 1) && total_requested <= show_result {
+    if !out.results_printed
+        && (!parsed.keep_going || out.failed_printable.len() == 1)
+        && total_requested <= show_result
+    {
         let mut labels: Vec<&String> = out.failed_printable.iter().collect();
         labels.sort();
         for l in labels {
