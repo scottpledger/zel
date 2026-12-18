@@ -59,6 +59,8 @@ rustls-rustcrypto = "0.0.2-alpha"
 rsa = { version = "0.9", features = ["getrandom"] }
 ruzstd = "=0.8.1"
 sha2 = { version = "0.10", features = ["oid", "compress"] }
+md-5 = "0.10"
+sha1 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
 libc = "0.2"
@@ -88,3 +90,41 @@ opt-level = 2
 
 [profile.dev.package.zel-exec]
 opt-level = 2
+
+# TLS record decryption (rustls-rustcrypto: AES-GCM/GHASH), hashing and zstd/gzip decoding run on
+# every repository download, and are orders of magnitude slower unoptimized. Server tests and
+# self-hosted builds that fetch toolchains (JDKs, rustc) spent minutes in debug-mode AES-GCM.
+[profile.dev.package.aes]
+opt-level = 3
+[profile.dev.package.aes-gcm]
+opt-level = 3
+[profile.dev.package.aead]
+opt-level = 3
+[profile.dev.package.cipher]
+opt-level = 3
+[profile.dev.package.ctr]
+opt-level = 3
+[profile.dev.package.ghash]
+opt-level = 3
+[profile.dev.package.polyval]
+opt-level = 3
+[profile.dev.package.universal-hash]
+opt-level = 3
+[profile.dev.package.inout]
+opt-level = 3
+[profile.dev.package.generic-array]
+opt-level = 3
+[profile.dev.package.rustls-rustcrypto]
+opt-level = 3
+[profile.dev.package.rustls]
+opt-level = 3
+[profile.dev.package.sha2]
+opt-level = 3
+[profile.dev.package.sha1]
+opt-level = 3
+[profile.dev.package.digest]
+opt-level = 3
+[profile.dev.package.block-buffer]
+opt-level = 3
+[profile.dev.package.ruzstd]
+opt-level = 3

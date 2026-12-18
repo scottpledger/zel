@@ -193,6 +193,8 @@ pub struct DeferredArgs {
     args: Vec<String>,
     groups: Vec<(usize, usize)>,
     operations: Vec<DeferredVector>,
+    /// Memoized [`fingerprint`](Self::fingerprint); the fields above never change after construction.
+    fingerprint_cache: std::sync::OnceLock<String>,
 }
 
 type ExpandedArgs = (Vec<String>, Vec<(usize, usize)>);
@@ -214,6 +216,12 @@ impl Eq for DeferredArgs {}
 
 impl DeferredArgs {
     pub fn fingerprint(&self) -> String {
+        self.fingerprint_cache
+            .get_or_init(|| self.compute_fingerprint())
+            .clone()
+    }
+
+    fn compute_fingerprint(&self) -> String {
         let mut fp = zel_util::Fingerprint::new();
         fp.add_strings(self.args.iter());
         for &(start, end) in &self.groups {
@@ -315,6 +323,7 @@ impl ArgsBuilder {
             args: self.args.clone(),
             groups: self.groups.clone(),
             operations: self.deferred.clone(),
+            fingerprint_cache: std::sync::OnceLock::new(),
         })
     }
 
@@ -1227,5 +1236,29 @@ mod tests {
             .finish();
         assert!(finished2.args.is_empty());
         assert!(finished2.param_file.is_none());
+    }
+
+    #[test]
+    fn deferred_args_fingerprint_is_computed_once() {
+        let mut deferred = DeferredArgs {
+            args: vec!["--flag".into()],
+            groups: vec![(0, 1)],
+            operations: Vec::new(),
+            fingerprint_cache: std::sync::OnceLock::new(),
+        };
+        let first = deferred.fingerprint();
+        // `Action::key` (and so action-conflict detection on every warm build) asks for this
+        // fingerprint again and again; it must be memoized rather than re-hashing every argument.
+        // The fields are immutable once built, so poking one here only proves the cache is used.
+        deferred.args.push("--other".into());
+        assert_eq!(deferred.fingerprint(), first);
+        assert_eq!(deferred.clone().fingerprint(), first);
+        let fresh = DeferredArgs {
+            args: deferred.args.clone(),
+            groups: deferred.groups.clone(),
+            operations: Vec::new(),
+            fingerprint_cache: std::sync::OnceLock::new(),
+        };
+        assert_ne!(fresh.fingerprint(), first);
     }
 }

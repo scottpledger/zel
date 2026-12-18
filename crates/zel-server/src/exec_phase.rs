@@ -387,6 +387,7 @@ pub(crate) fn exec_config_with_env(
             "experimental_use_hermetic_linux_sandbox",
             false,
         ),
+        reuse_sandbox_directories: opt_bool(parsed, "reuse_sandbox_directories", true),
         process_wrapper_graceful_sigterm: opt_bool(
             parsed,
             "experimental_process_wrapper_graceful_sigterm",
@@ -973,6 +974,8 @@ pub(crate) struct BuildOutcome {
     /// Targets whose own actions succeeded but whose validation aspect (`ValidateTarget`) failed:
     /// the build fails, but tests still run (validations don't block them).
     pub validation_failed: HashSet<String>,
+    /// Every target whose `ValidateTarget` aspect failed, also those that failed to build.
+    pub validation_aspect_failures: HashSet<String>,
     /// The result lines (targets and top-level aspects) were already printed by
     /// `result_printer`; the failure trailer must not print `Target ... failed to build` again.
     pub results_printed: bool,
@@ -1159,12 +1162,12 @@ pub(crate) fn register_execution_targets(
 /// the action options and the filesystem actions see.
 pub(crate) struct PreparedExecution {
     started: std::time::Instant,
-    runtime: Option<Arc<ExecRuntime>>,
+    pub(crate) runtime: Option<Arc<ExecRuntime>>,
     quit_workers: bool,
-    jobs: usize,
+    pub(crate) jobs: usize,
     fatal: Option<i32>,
-    opts: ExecOptions,
-    fs: Arc<dyn FileSystem>,
+    pub(crate) opts: ExecOptions,
+    pub(crate) fs: Arc<dyn FileSystem>,
     requested_remote_outputs: Vec<String>,
 }
 
@@ -1309,6 +1312,7 @@ pub(crate) fn prepare_execution(
             failed_printable: HashSet::new(),
             failed_aspects: Vec::new(),
             validation_failed: HashSet::new(),
+            validation_aspect_failures: HashSet::new(),
             results_printed: false,
             action_stdout: Vec::new(),
             schedule: ScheduleResult {
@@ -1493,9 +1497,22 @@ pub(crate) fn run_build_actions(
         Ok(prep) => prep,
         Err(outcome) => return *outcome,
     };
+    let sched = execute_prepared(&prep, targets, parsed, execroot, cache, reporter);
+    finish_execution(prep, sched, targets, parsed, execroot, top_level, stderr)
+}
+
+/// Schedules every action of `targets` as one batch, rewinding lost inputs.
+pub(crate) fn execute_prepared(
+    prep: &PreparedExecution,
+    targets: &[ConfiguredTarget],
+    parsed: &ParsedCommandOptions,
+    execroot: &PathFragment,
+    cache: &CompactPersistentActionCache,
+    reporter: &Reporter,
+) -> ScheduleResult {
     let actions: Vec<&zel_analysis::ActionAnalysisMetadata> =
         targets.iter().flat_map(|ct| ct.actions.iter()).collect();
-    let sched = execute_actions_with_materialization(
+    execute_actions_with_materialization(
         &actions,
         prep.jobs,
         parsed.keep_going,
@@ -1505,8 +1522,7 @@ pub(crate) fn run_build_actions(
         reporter,
         &prep.opts,
         &prep.requested_remote_outputs,
-    );
-    finish_execution(prep, sched, targets, parsed, execroot, top_level, stderr)
+    )
 }
 
 /// Reports what the scheduled actions did: output, failures, failed top-level targets.
@@ -1660,6 +1676,7 @@ pub(crate) fn finish_execution(
     let mut failed_printable = HashSet::new();
     let mut failed_aspects = Vec::new();
     let mut validation_failed = HashSet::new();
+    let mut validation_aspect_failures = HashSet::new();
     let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
     for ct in targets
         .iter()
@@ -1752,6 +1769,10 @@ pub(crate) fn finish_execution(
                 }
             }
         }
+        // The `ValidateTarget` completion event is unsuccessful whether or not the target built.
+        if validation_aspect_failed {
+            validation_aspect_failures.insert(ct.label.canonical_form());
+        }
         if !ok {
             failed_targets.insert(ct.label.canonical_form());
             failed_printable.insert(ct.label.canonical_form());
@@ -1788,6 +1809,7 @@ pub(crate) fn finish_execution(
         failed_printable,
         failed_aspects,
         validation_failed,
+        validation_aspect_failures,
         results_printed: false,
         action_stdout,
         schedule: sched,
@@ -5862,6 +5884,15 @@ fn post_test_bep_events(
         result_ids,
     );
     reporter.post_bep_node(node);
+    if reporter.publish_target_summaries() {
+        reporter.post_bep_node(BepBuilder::target_summary(
+            label,
+            &cfg,
+            true,
+            true,
+            Some(overall),
+        ));
+    }
 }
 
 /// Collects BEP `test_action_output` `(name, uri)` entries for one test attempt, matching

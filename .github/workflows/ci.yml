@@ -32,12 +32,15 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+      # Clippy is kept clean against the Bazel toolchain's Rust (1.85.0); the rest of CI uses
+      # the newer pinned compiler from mise.toml (a debug `zel` built with 1.85.0 ran the
+      # self-host Bazel build ~3x slower than one built with current stable).
+      - name: Install pinned Rust toolchain for lint (mise, 1.85.0)
+        env:
+          MISE_RUST_VERSION: "1.85.0"
+        uses: ./.github/actions/setup-deps
         with:
-          toolchain: "1.85.0"
-          components: rustfmt, clippy
-          targets: aarch64-unknown-linux-gnu
+          tools: rust
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -88,21 +91,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Install Python for Windows launcher integration tests
-        if: runner.os == 'Windows'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.13"
-
-      - name: Install Java for Windows launcher integration tests
-        if: runner.os == 'Windows'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
 
       - name: Reduce Ubuntu Cargo artifact size
         if: runner.os == 'Linux'
@@ -135,10 +125,12 @@ jobs:
       - name: Verify self-hosted build of //crates:zel (Unix)
         if: runner.os != 'Windows'
         run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          chmod -R u+w /tmp/zel-ci-selfhost
-          rm -rf /tmp/zel-ci-selfhost
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
 
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
@@ -163,7 +155,7 @@ jobs:
           $ob = Join-Path $root "ob"
           # Keep the self-host output base short: MSVC tools cannot open paths over 260 characters
           # and the bazel-out paths below rules_rust are already about 200 characters long.
-          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) "\zs"
+          $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
           $selfOb = Join-Path $short "o"
           $install = Join-Path $root "install"
           $selfInstall = Join-Path $short "i"
@@ -252,23 +244,93 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
 
-  # macOS runners are scarce, so this job only runs on pushes, manual runs,
-  # non-draft PRs, and PRs labeled `macos-compat`. The job name is static so a
-  # skipped run still satisfies a required "Test & Self-Host (macos-latest)" check.
+  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
+  # because GitHub-hosted macOS capacity is scarce. The job only runs on pushes,
+  # manual runs, non-draft PRs, and PRs labeled `macos-compat`. The job name is
+  # static so a skipped run still satisfies a required "Test & Self-Host
+  # (macos-latest)" check.
+  #
+  # Security: a self-hosted runner executes arbitrary PR code on a persistent
+  # machine. This expression only routes *this* workflow file for fork PRs to a
+  # hosted runner; it is NOT a security boundary, because a fork PR runs the
+  # workflow file from the fork and can change `runs-on`. The real protection is
+  # repository settings: Settings > Actions > General > "Fork pull request
+  # workflows" must be "Require approval for all external contributors" (and the
+  # runner should live in a runner group limited to this repository). Never
+  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
+  # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
+  # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
+  # Studio is offline.
   test-macos:
     name: Test & Self-Host (macos-latest)
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'macos-compat')
-    runs-on: macos-latest
+    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","macos-studio"]') || 'macos-latest' }}
     timeout-minutes: 90
     steps:
+      # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
+      # the next commit tracks, stray daemons, temp trees) cannot break checkout.
+      # Several runner instances may share the Studio, each with its own workspace,
+      # so everything here is scoped to THIS runner: its workspace and a temp dir
+      # named after the runner. Nothing global (no `/tmp/zel-*`, no shared ~/.cargo
+      # deletion) is touched, so a concurrent job on another runner is unaffected.
+      - name: Reset this runner's state (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Use the per-user temp root (not /tmp): on macOS /tmp files inherit group `wheel`,
+          # which strips setgid bits and breaks the archive/patch mode tests.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
+          # Stop daemons left by a cancelled run of THIS runner.
+          for sig in -TERM -KILL; do
+            kill_under "$GITHUB_WORKSPACE" "$sig"
+            kill_under "$RUNNER_TMP" "$sig"
+            sleep 1
+          done
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            rm -rf "$RUNNER_TMP" || true
+          fi
+          rm -f "$RUNNER_TMP" 2>/dev/null || true
+          mkdir -p "$RUNNER_TMP"
+          # All later steps (mktemp, Rust temp_dir) use this runner-private dir.
+          echo "TMPDIR=$RUNNER_TMP" >> "$GITHUB_ENV"
+          # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
+          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
+            # A cancelled run may have left git lock files; this workspace is used by one job at a time.
+            find "$GITHUB_WORKSPACE/.git" -name '*.lock' -type f -delete 2>/dev/null || true
+            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target || true
+            git -C "$GITHUB_WORKSPACE" reset --hard || true
+          fi
+          # Bound disk use on the persistent machine (per workspace).
+          if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
+            echo "target/ exceeds ~40GB; clearing"
+            rm -rf "$GITHUB_WORKSPACE/target"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          # On the persistent Studio keep the untracked `target/` directory so
+          # Cargo builds stay warm; everything else was reset above.
+          clean: ${{ runner.environment != 'self-hosted' }}
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      # Never rely on what the runner image ships: self-hosted machines and fresh
+      # Tart VMs have no JDK, Python or Bazelisk by default.
+      - name: Install pinned toolchain via mise (Rust, JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
 
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
       - name: Speed up macOS Cargo builds
@@ -278,6 +340,9 @@ jobs:
           echo 'CARGO_PROFILE_TEST_DEBUG=0' >> "$GITHUB_ENV"
           echo 'CARGO_INCREMENTAL=0' >> "$GITHUB_ENV"
 
+      # Studio jobs may run in fresh ephemeral VMs where nothing persists, so use
+      # the remote cache on every runner type (a persistent runner just also keeps
+      # its local target/).
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
         with:
@@ -289,13 +354,43 @@ jobs:
 
       - name: Verify self-hosted build of //crates:zel
         run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost build //crates:zel
-          chmod -R u+w /tmp/zel-ci-selfhost
-          rm -rf /tmp/zel-ci-selfhost
+          # Unique per job so concurrent runners on one machine never share an output base.
+          OB="$(mktemp -d "${TMPDIR:-/tmp}/zel-ci-selfhost.XXXXXX")"
+          trap 'chmod -R u+w "$OB" 2>/dev/null || true; rm -rf "$OB"' EXIT
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" build //crates:zel
+          ./target/debug/zel --output_base="$OB" shutdown || true
 
       - name: Run Cargo workspace unit & integration tests
         run: cargo test --workspace --locked
+
+      - name: Clean up daemons and temp state (self-hosted)
+        if: always() && runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Recompute the private temp dir instead of trusting $TMPDIR, which is the
+          # ambient (shared) temp dir if the reset step was cancelled before exporting it.
+          TMP_BASE="$(getconf DARWIN_USER_TEMP_DIR 2>/dev/null || true)"
+          TMP_BASE="${TMP_BASE:-${TMPDIR:-$HOME}}"
+          RUNNER_TMP="${TMP_BASE%/}/zci-${RUNNER_NAME//[^A-Za-z0-9_.-]/_}"
+          # Kill only processes whose command line contains the given directory (anchored
+          # with a trailing slash so `runner` never matches `runner-2`; regex metachars escaped).
+          kill_under() {
+            [ -n "$1" ] || return 0
+            local pat
+            pat="$(printf '%s/' "${1%/}" | sed 's/[][\.*^$(){}+?|/]/\\&/g')"
+            pkill "$2" -f -- "$pat" || true
+          }
+          kill_under "$GITHUB_WORKSPACE" -TERM
+          kill_under "$RUNNER_TMP" -TERM
+          case "$RUNNER_TMP" in
+            */zci-?*) ;;
+            *) echo "refusing to clean unexpected path: $RUNNER_TMP"; exit 0 ;;
+          esac
+          if [ -d "$RUNNER_TMP" ] && [ ! -L "$RUNNER_TMP" ]; then
+            find "$RUNNER_TMP" ! -type l -type d -exec chmod u+w {} + 2>/dev/null || true
+            find "$RUNNER_TMP" -mindepth 1 -maxdepth 1 -exec rm -rf {} + 2>/dev/null || true
+          fi
 
   windows-arm64-launcher:
     name: Windows ARM64 launcher
@@ -305,8 +400,10 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install pinned Rust toolchain (mise)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: rust
 
       - name: Test native ARM64 launcher selection and execution
         run: cargo test -p zel-bazel-tools --locked
@@ -318,6 +415,11 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Install pinned tools via mise (JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: java python go bazelisk
 
       - name: Cache Bazel disk & repository cache
         uses: actions/cache@v4

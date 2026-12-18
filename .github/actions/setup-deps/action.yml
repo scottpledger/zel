@@ -1,0 +1,82 @@
+name: Set up CI dependencies
+description: >-
+  Installs Rust, the JDK, Python, Go and a pinned Bazelisk explicitly with mise (versions
+  pinned in /mise.toml) so no job relies on what a runner image (hosted, self-hosted
+  Studio, or a fresh Tart VM) happens to ship. C/C++ toolchains are intentionally left to the host / Bazel.
+inputs:
+  tools:
+    description: >-
+      Space-separated tools from mise.toml to install (default: all). Rust is part of
+      mise.toml, so every job gets the same pinned compiler.
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    # jdx/mise-action needs `unzip` on Windows, which GitHub's Windows images lack, so
+    # Windows installs the pinned mise release directly below.
+    - uses: jdx/mise-action@v2
+      if: runner.os != 'Windows'
+      with:
+        version: 2026.12.10
+        install: true
+        install_args: ${{ inputs.tools }}
+        cache: true
+
+    - name: Install pinned mise and tools (Windows)
+      if: runner.os == 'Windows'
+      shell: pwsh
+      env:
+        MISE_VERSION: "2026.12.10"
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $arch = if ($env:RUNNER_ARCH -eq 'ARM64') { 'arm64' } else { 'x64' }
+        $zip = Join-Path $env:RUNNER_TEMP 'mise.zip'
+        $dir = Join-Path $env:RUNNER_TEMP 'mise-dist'
+        curl.exe -fsSL "https://github.com/jdx/mise/releases/download/v$($env:MISE_VERSION)/mise-v$($env:MISE_VERSION)-windows-$arch.zip" --output $zip
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        Expand-Archive -Path $zip -DestinationPath $dir -Force
+        $exe = Get-ChildItem -Path $dir -Recurse -Filter mise.exe | Select-Object -First 1
+        Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
+        $env:Path = "$($exe.DirectoryName);$env:Path"
+        mise trust "$env:GITHUB_WORKSPACE\mise.toml"
+        if ($env:TOOLS) { mise install --locked $env:TOOLS.Split(' ') } else { mise install --locked }
+        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+    # Put the real tool directories (not mise shims) on PATH. Shims only resolve inside
+    # a directory that has mise.toml, but the compat tests run `bazelisk` from temp dirs.
+    - name: Put pinned tool directories on PATH
+      shell: bash
+      env:
+        TOOLS: ${{ inputs.tools }}
+      run: |
+        set -euo pipefail
+        mise trust "$GITHUB_WORKSPACE/mise.toml" >/dev/null 2>&1 || true
+        # shellcheck disable=SC2086
+        mise bin-paths $TOOLS | while IFS= read -r d; do
+          [ -n "$d" ] && echo "$d" >> "$GITHUB_PATH"
+        done
+        # Export mise's environment (RUSTUP_TOOLCHAIN, RUSTUP_HOME, CARGO_HOME, JAVA_HOME,
+        # GOROOT, ...) so rustup's cargo/rustc proxies pick the pinned toolchain instead of
+        # the runner's default one. PATH is handled above via bin-paths.
+        # Let bash evaluate mise's own (properly quoted) shell exports, then write the raw
+        # values; GITHUB_ENV would otherwise keep dotenv quotes literally (e.g. paths with spaces).
+        eval "$(mise env -s bash)"
+        for v in RUSTUP_TOOLCHAIN RUSTUP_HOME CARGO_HOME JAVA_HOME GOROOT; do
+          if [ -n "${!v:-}" ]; then echo "$v=${!v}" >> "$GITHUB_ENV"; fi
+        done
+
+    - name: Expose Bazelisk as `bazel` too
+      if: inputs.tools == '' || contains(inputs.tools, 'bazelisk')
+      shell: bash
+      run: |
+        set -euo pipefail
+        BIN="${RUNNER_TEMP}/ci-bin"
+        mkdir -p "$BIN"
+        SRC="$(mise which bazelisk)"
+        case "$SRC" in
+          *.exe) cp "$SRC" "$BIN/bazel.exe" ;;
+          *) ln -sf "$SRC" "$BIN/bazel" ;;
+        esac
+        echo "$BIN" >> "$GITHUB_PATH"
