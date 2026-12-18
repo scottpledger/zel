@@ -1044,6 +1044,8 @@ impl BuildObserver {
     }
 
     pub(crate) fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        // Each command reports only its own evaluation counts.
+        executor.evaluator.reset_run_stats();
         if self.profile_path.is_some() {
             executor.set_profiler(Some(self.profiler.clone()));
             if let Some(sampler) = &self.sampler {

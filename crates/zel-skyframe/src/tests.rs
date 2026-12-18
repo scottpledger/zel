@@ -233,6 +233,13 @@ fn graph_stats_split_dirtied_built_and_cleaned_nodes() {
     );
     // The dirtied counts are consumed by the call.
     assert!(evaluator.graph_stats().dirtied.is_empty());
+    // A new command starts from zero evaluation counts.
+    evaluator.invalidate(&[SkyKey::FileState(rooted(&ws, "p/BUILD"))]);
+    evaluator.evaluate(std::slice::from_ref(&k));
+    evaluator.reset_run_stats();
+    let third = evaluator.graph_stats();
+    assert!(third.evaluated.is_empty() && third.cleaned.is_empty());
+    assert!(!third.dirtied.is_empty());
 }
 
 #[test]

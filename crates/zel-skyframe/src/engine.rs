@@ -649,6 +649,17 @@ impl InMemoryMemoizingEvaluator {
         stats
     }
 
+    /// Starts a new command's evaluation/change counts. Dirtied counts are kept: the dirtying
+    /// that precedes a command's evaluation belongs to that command.
+    pub fn reset_run_stats(&self) {
+        let mut core = self.core.lock().unwrap();
+        let dirtied = std::mem::take(&mut core.graph.tally.dirtied);
+        core.graph.tally = GraphStats {
+            dirtied,
+            ..Default::default()
+        };
+    }
+
     /// Returns total and completed node counts by SkyFunction in one graph traversal.
     pub fn function_counts(
         &self,
@@ -1109,7 +1120,8 @@ impl InMemoryMemoizingEvaluator {
             let bump = |m: &mut std::collections::BTreeMap<&'static str, i64>, k: &SkyKey| {
                 *m.entry(k.function_name().0).or_insert(0) += 1;
             };
-            for k in &run.stats.evaluated {
+            // Verified-clean nodes count as evaluated too (`EvaluationStats.evaluated()`).
+            for k in run.stats.evaluated.iter().chain(&run.stats.cleaned) {
                 bump(&mut t.evaluated, k);
             }
             for c in &run.stats.changed {
