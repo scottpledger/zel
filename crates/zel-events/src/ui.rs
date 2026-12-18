@@ -742,7 +742,8 @@ pub struct UiStateTracker {
     failed_tests: u64,
     test_actions: BTreeMap<String, HashSet<String>>,
     downloads: BTreeMap<String, DownloadData>,
-    bep_transports: Vec<String>,
+    /// Announced BEP transports as `(identity, name)`; closing matches by identity.
+    bep_transports: Vec<(usize, String)>,
     build_complete: bool,
     build_complete_at_nanos: Option<u64>,
     target_width: usize,
@@ -1178,11 +1179,11 @@ impl UiStateTracker {
     pub fn download_finished(&mut self, url: &str) {
         self.downloads.remove(url);
     }
-    pub fn bep_transports_announced(&mut self, names: Vec<String>) {
-        self.bep_transports = names;
+    pub fn bep_transports_announced(&mut self, transports: Vec<(usize, String)>) {
+        self.bep_transports = transports;
     }
-    pub fn bep_transport_closed(&mut self, name: &str) {
-        self.bep_transports.retain(|n| n != name);
+    pub fn bep_transport_closed(&mut self, id: usize) {
+        self.bep_transports.retain(|(i, _)| *i != id);
     }
 
     pub fn has_activities(&self) -> bool {
@@ -1575,7 +1576,7 @@ impl UiStateTracker {
             return;
         }
         let max_width = self.target_width;
-        let name = &self.bep_transports[0];
+        let name = &self.bep_transports[0].1;
         let line = format!("Waiting for build events upload: {name} {wait}s");
         if self.bep_transports.len() == 1 && (max_width == 0 || line.chars().count() <= max_width) {
             doc.newline().append(&line);
@@ -1590,7 +1591,7 @@ impl UiStateTracker {
         } else {
             doc.newline()
                 .append(&format!("Waiting for build events upload: {wait}s"));
-            for t in &self.bep_transports {
+            for (_, t) in &self.bep_transports {
                 doc.newline()
                     .append(&Self::shortened(&format!("  {t}"), max_width));
             }
@@ -2089,6 +2090,29 @@ impl UiEventHandler {
             let mut t = self.term();
             self.clear_bar(&mut st, &mut t);
             t.raw(&format!("{event}\n"));
+            if let Some(po) = &event.process_output {
+                for (name, label, bytes) in [
+                    ("stdout", "STDOUT", &po.stdout),
+                    ("stderr", "STDERR", &po.stderr),
+                ] {
+                    // `getContentIfSmallEnough`: empty is omitted, oversized is replaced by a note.
+                    if bytes.is_empty() {
+                        continue;
+                    }
+                    t.raw(&format!("... with {label}: "));
+                    if bytes.len() <= self.s.opts.max_stdouterr_bytes {
+                        t.buf.extend_from_slice(bytes);
+                    } else {
+                        t.raw(&format!(
+                            "{name} (<inline>) {} exceeds maximum size of --experimental_ui_max_stdouterr_bytes={} bytes; skipping\n",
+                            bytes.len(),
+                            self.s.opts.max_stdouterr_bytes
+                        ));
+                    }
+                    // Bazel appends a newline unconditionally, even after a note ending in one.
+                    t.raw("\n");
+                }
+            }
             self.add_bar(&mut st, &mut t);
             self.s.out.err(&t.buf);
             return;
@@ -2340,18 +2364,37 @@ impl UiEventHandler {
         self.refresh_soon();
     }
 
-    pub fn bep_transports_announced(&self, names: Vec<String>) {
-        let msg = if names.is_empty() {
-            None
-        } else {
-            Some(format!("Streaming build results to: {}", ""))
-        };
-        let _ = msg;
-        self.with_state(|st| st.tracker.bep_transports_announced(names));
+    pub fn bep_transports_announced(&self, transports: Vec<(usize, String)>) {
+        let mut m = String::from("Transports announced:");
+        for (_, n) in &transports {
+            m.push(' ');
+            m.push_str(n);
+        }
+        // Track first, then log (as `UiEventHandler.buildEventTransportsAnnounced`), so the
+        // redrawn progress bar already reflects the new state.
+        self.with_state(|st| st.tracker.bep_transports_announced(transports));
+        if self.s.opts.debug_all_events {
+            self.handle(&Event::info(m));
+        }
     }
 
-    pub fn bep_transport_closed(&self, name: &str) {
-        self.with_state(|st| st.tracker.bep_transport_closed(name));
+    pub fn bep_transport_closed(&self, id: usize) {
+        let name = {
+            let mut st = self.s.state.lock().unwrap();
+            let name = st
+                .tracker
+                .bep_transports
+                .iter()
+                .find(|(i, _)| *i == id)
+                .map(|(_, n)| n.clone());
+            st.tracker.bep_transport_closed(id);
+            name
+        };
+        if self.s.opts.debug_all_events {
+            if let Some(name) = name {
+                self.handle(&Event::info(format!("Transport {name} closed")));
+            }
+        }
     }
 
     /// `buildComplete`: emits the completion INFO/ERROR line and stops progress.
@@ -2475,6 +2518,12 @@ impl UiEventHandler {
 }
 
 impl EventHandler for UiEventHandler {
+    fn bep_transports_announced(&self, transports: &[(usize, String)]) {
+        UiEventHandler::bep_transports_announced(self, transports.to_vec());
+    }
+    fn bep_transport_closed(&self, id: usize) {
+        UiEventHandler::bep_transport_closed(self, id);
+    }
     fn handle(&self, event: &Event) {
         if !self.s.opts.debug_all_events
             && !self.s.opts.show_timestamps
@@ -2540,6 +2589,7 @@ pub fn events_from_console_text(text: &str) -> Vec<Event> {
                     message_bytes: None,
                     tag: None,
                     detailed_exit_code: None,
+                    process_output: None,
                 })
             }
             _ => out.push(Event::stderr(line)),
@@ -2632,6 +2682,16 @@ mod tests {
             terminal_columns: 80,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn transport_close_matches_identity_not_name() {
+        let mut t = UiStateTracker::new(80);
+        t.bep_transports_announced(vec![(1, "A".into()), (2, "A".into())]);
+        t.bep_transport_closed(1);
+        assert_eq!(t.bep_transports, vec![(2, "A".to_string())]);
+        t.bep_transport_closed(2);
+        assert!(t.bep_transports.is_empty());
     }
 
     #[test]

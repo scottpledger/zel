@@ -368,7 +368,8 @@ impl BlazeRuntime {
         let mut keys: Vec<SkyKey> = ev.keys_by_function(SKY_FUNCTIONS);
         keys.sort_by_key(|k| k.to_string());
         let name = |k: &SkyKey| k.to_string();
-        match mode {
+        // The enum converter is case-insensitive, so dispatch on the lowercased mode.
+        match mode.to_ascii_lowercase().as_str() {
             "summary" => {
                 let edges: usize = keys.iter().map(|k| ev.direct_deps(k).len()).sum();
                 let _ = writeln!(out, "Node count: {}", ev.node_count());
@@ -406,7 +407,7 @@ impl BlazeRuntime {
             "deps" | "rdeps" => {
                 for k in keys.iter().filter(|k| filter.find(&name(k))) {
                     let _ = writeln!(out, "{}", name(k));
-                    let mut deps: Vec<String> = if mode == "deps" {
+                    let mut deps: Vec<String> = if mode.eq_ignore_ascii_case("deps") {
                         ev.direct_deps(k)
                     } else {
                         ev.reverse_deps(k)
@@ -452,7 +453,7 @@ impl BlazeRuntime {
                 }
                 let _ = writeln!(out, "}}");
             }
-            other => return Err(skyframe_enum_error(other)),
+            _ => return Err(skyframe_enum_error(mode)),
         }
         Ok(())
     }
@@ -530,7 +531,8 @@ impl BlazeRuntime {
             stdout.push(b'\n');
         }
         if flag("action_cache") {
-            if let Ok(cache) = self.action_cache.lock() {
+            {
+                let cache = &*self.action_cache;
                 cache.dump(stdout);
             }
             stdout.push(b'\n');
