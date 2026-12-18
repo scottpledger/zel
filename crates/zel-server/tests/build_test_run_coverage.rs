@@ -1866,6 +1866,13 @@ def _fail(target, ctx):
     return [OutputGroupInfo(fail_out = depset([out]))]
 
 fail_aspect = aspect(implementation = _fail)
+
+def _fail_g(target, ctx):
+    if target.label.name != "g":
+        return []
+    return _fail(target, ctx)
+
+fail_g_aspect = aspect(implementation = _fail_g)
 "#,
     );
 }
@@ -1969,6 +1976,34 @@ fn top_level_aspect_failure_does_not_fail_the_target() {
         "{}",
         res.err
     );
+
+    // Without `--keep_going` the failed aspect interrupts the build: other requested targets did
+    // not complete and are not reported as up to date.
+    w.write(
+        "BUILD",
+        "exports_files([\"asp.bzl\"])\ngenrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo hi > $@\")\ngenrule(name = \"g2\", outs = [\"g2.txt\"], cmd = \"echo hi > $@\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--nokeep_going",
+        "--show_result=10",
+        "--aspects=//:asp.bzl%fail_g_aspect",
+        "--output_groups=+fail_out",
+        "//:g",
+        "//:g2",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err
+            .contains("Aspect //:asp.bzl%fail_g_aspect of //:g failed to build"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err.contains("Target //:g2 failed to build"),
+        "{}",
+        res.err
+    );
 }
 
 #[test]
@@ -2010,6 +2045,11 @@ def _impl(ctx):
     return [DefaultInfo(files = depset([out])), OutputGroupInfo(_validation = depset([v]))]
 
 val_rule = rule(implementation = _impl)
+
+def _wrap(ctx):
+    return [DefaultInfo(files = ctx.attr.dep[DefaultInfo].files)]
+
+wrap_rule = rule(implementation = _wrap, attrs = {"dep": attr.label()})
 "#,
     );
     w.write(
@@ -2029,6 +2069,19 @@ val_rule = rule(implementation = _impl)
         res.err
     );
     assert!(!res.err.contains("Aspect ValidateTarget"), "{}", res.err);
+    // The validation of a dependency fails the root too.
+    w.write(
+        "w/BUILD",
+        "load(\"//:val.bzl\", \"wrap_rule\")\nwrap_rule(name = \"w\", dep = \"//v:v\")\n",
+    );
+    let res = w.run(&[
+        "build",
+        "--show_result=10",
+        "--experimental_use_validation_aspect",
+        "//w:w",
+    ]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(!res.err.contains("//w:w up-to-date"), "{}", res.err);
     let res = w.run(&[
         "build",
         "--experimental_use_validation_aspect",
