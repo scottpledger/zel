@@ -1130,7 +1130,19 @@ impl BuildObserver {
         let server_pid = self
             .initial_server_pid
             .load(std::sync::atomic::Ordering::SeqCst);
-        self.begin_build(&[], &args, &workspace, &working_dir, server_pid, &args);
+        let desc =
+            zel_options::parser::ParsedCommandOptions::parse_for_command(&self.command, &args)
+                .map(|p| options_description(&p.canonical_flags))
+                .unwrap_or_default();
+        self.begin_build(
+            &[],
+            &args,
+            &workspace,
+            &working_dir,
+            server_pid,
+            &args,
+            &desc,
+        );
     }
 
     /// Posts `BuildStarted` with the standard announced children and the command line events.
@@ -1142,6 +1154,7 @@ impl BuildObserver {
         working_dir: &str,
         server_pid: u32,
         explicit_options: &[String],
+        options_description: &str,
     ) {
         *self.workspace_dir.lock().unwrap() = workspace.to_string();
         if !self.bep_enabled {
@@ -1170,7 +1183,7 @@ impl BuildObserver {
             &r.invocation_id(),
             self.start_time_millis,
             zel_events::BUILD_TOOL_VERSION,
-            "",
+            options_description,
             &self.command,
             working_dir,
             workspace,
@@ -2929,6 +2942,44 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
     format!("{execroot}/{p}")
 }
 
+/// `OptionsUtils.asShellEscapedString` over the parsed options: the canonical, shell-escaped form of every
+/// non-hidden option (`--flag` / `--noflag` for booleans, `--name=value` otherwise), in parse order.
+pub(crate) fn options_description(canonical_flags: &[String]) -> String {
+    let defs = zel_options::flag_tables::get_command_options_map();
+    let mut out: Vec<String> = Vec::new();
+    for flag in canonical_flags {
+        let Some(body) = flag.strip_prefix("--") else {
+            continue;
+        };
+        let (name, value) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (body, None),
+        };
+        let Some(def) = defs.get(name) else {
+            // Starlark flags and unknown names have no metadata: they are never hidden.
+            out.push(match value {
+                Some(v) => format!("--{name}={}", crate::shell_escape_word(v)),
+                None => format!("--{name}"),
+            });
+            continue;
+        };
+        use zel_options::tags::OptionMetadataTag as Tag;
+        if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
+            continue;
+        }
+        if def.option_type == zel_options::types::OptionType::Boolean {
+            let on = !matches!(value, Some("0" | "false" | "no" | "f" | "n"));
+            out.push(format!("--{}{}", if on { "" } else { "no" }, def.name));
+        } else {
+            out.push(match value {
+                Some(v) => format!("--{}={}", def.name, crate::shell_escape_word(v)),
+                None => format!("--{}", def.name),
+            });
+        }
+    }
+    out.join(" ")
+}
+
 fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
     if parts.len() > 2 && (parts[0] == "external" || parts[0] == "..") {
@@ -3154,6 +3205,42 @@ mod tests {
             json.contains("\"name\":\"p/src.txt\""),
             "source file missing from the named set: {json}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_started_reports_options_description() {
+        let root = std::env::temp_dir().join(format!("zel-obs-od-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(ws.join("p/BUILD"), "filegroup(name='fg')\n").unwrap();
+        let rt = runtime(&root, &ws);
+        let bep = root.join("bep.json").to_str().unwrap().to_string();
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                &format!("--build_event_json_file={bep}"),
+                "--keep_going",
+                "--nocheck_visibility",
+                "--platform_suffix=a b",
+                "//p:fg",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        for want in [
+            "--keep_going",
+            "--nocheck_visibility",
+            "--platform_suffix\\u003d\\u0027a b\\u0027",
+        ] {
+            assert!(
+                json.lines().next().unwrap().contains(want),
+                "BuildStarted.optionsDescription lacks {want}: {json}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
