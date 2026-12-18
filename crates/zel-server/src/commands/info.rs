@@ -313,16 +313,16 @@ impl BlazeRuntime {
         let client_env = self.client_env();
         let mut client_env_text = String::new();
         // `env.getAllowlistedActionEnv()` / `getAllowlistedTestEnv()`: last-op-wins allowlist of
-        // variables named without a value (`NAME` adds; `NAME=val` or `-NAME` removes), sorted.
+        // variables named without a value (`NAME` adds; `NAME=val`, `-NAME` or `=NAME` removes), sorted.
         for (flag, label) in [("action_env", "action_env"), ("test_env", "test_env")] {
             if let Some(d) = parsed.parsed_options.get(flag) {
                 let mut inherited = std::collections::BTreeSet::new();
                 for raw in &d.raw_values {
-                    if let Some(unset) = raw.strip_prefix('-') {
-                        // `-NAME` unsets a previously inherited variable.
+                    if let Some(unset) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('=')) {
+                        // `-NAME` / `=NAME` unset a previously inherited variable.
                         inherited.remove(unset);
                     } else if let Some((k, _)) = raw.split_once('=') {
-                        // `NAME=value` pins a value; `=...` has an empty name: ignored.
+                        // `NAME=value` pins a value;
                         inherited.remove(k);
                     } else if !raw.is_empty() {
                         inherited.insert(raw.clone());
@@ -349,7 +349,7 @@ impl BlazeRuntime {
         let embedded_jdk = dirs.install_base.get_relative_str("embedded_tools/jdk");
         let java_home = logical_path(&embedded_jdk);
         let main_execroot = dirs.execroot_base().get_relative_str("_main");
-        let main_output_path = main_execroot.get_relative_str(&format!("{}-out", product_name()));
+        let main_output_path = main_execroot.get_relative_str("bazel-out");
         let cfg_out_dir = main_output_path.get_relative_str(&cfg_mnemonic);
         let bin_dir = cfg_out_dir.get_relative_str("bin");
         let genfiles_dir = cfg_out_dir.get_relative_str(
