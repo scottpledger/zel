@@ -60,6 +60,38 @@ struct Table {
     files: HashMap<(String, u8), usize>,
     targets: HashMap<usize, usize>,
     tree_rel: HashMap<String, String>,
+    /// Content-hash -> slots of interned `Runfiles` (see [`runfiles_value`]).
+    runfiles: HashMap<u64, Vec<usize>>,
+    /// Stable identity of a configured target -> its slot (see [`target_value`]).
+    target_ids: HashMap<TargetIdentity, usize>,
+}
+
+/// What makes two `ConfiguredTarget`s "the same target" for handle purposes: re-analysing a
+/// target (new `Arc`) reuses its slot instead of growing the table on every analysis.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct TargetIdentity {
+    label: String,
+    configuration: crate::BuildConfigurationKey,
+    aspect_name: Option<String>,
+    /// Aspect ids with their parameters (parameterized applications are distinct targets).
+    aspect_path: Vec<(usize, String)>,
+    rule_class: String,
+}
+
+impl TargetIdentity {
+    fn of(ct: &ConfiguredTarget) -> Self {
+        TargetIdentity {
+            label: ct.label.canonical_form(),
+            configuration: ct.configuration.clone(),
+            aspect_name: ct.aspect_name.clone(),
+            aspect_path: ct
+                .aspect_path
+                .iter()
+                .map(|(i, params)| (*i, format!("{params:?}")))
+                .collect(),
+            rule_class: ct.rule_class.clone(),
+        }
+    }
 }
 
 fn table() -> &'static Mutex<Table> {
@@ -213,10 +245,25 @@ pub(crate) fn file_root_value(path: String, root: crate::ArtifactRoot) -> Value 
     ]))))
 }
 
+/// Interns a `Runfiles` by content: re-analysis produces equal runfiles, which must not grow the
+/// process-wide table (the daemon would otherwise leak every analysis's runfiles).
 pub fn runfiles_value(r: Runfiles) -> Value {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    format!("{r:?}").hash(&mut h);
+    let key = h.finish();
     let mut t = table().lock().unwrap();
+    if let Some(slots) = t.runfiles.get(&key) {
+        for &i in slots {
+            if matches!(&t.items[i], Obj::Runfiles(existing) if **existing == r) {
+                return Value::Host("runfiles".into(), i.to_string());
+            }
+        }
+    }
+    let i = t.items.len();
     t.items.push(Obj::Runfiles(Arc::new(r)));
-    Value::Host("runfiles".into(), (t.items.len() - 1).to_string())
+    t.runfiles.entry(key).or_default().push(i);
+    Value::Host("runfiles".into(), i.to_string())
 }
 
 pub fn runfiles_of(v: &Value) -> Option<Arc<Runfiles>> {
@@ -238,9 +285,22 @@ pub fn target_value(ct: Arc<ConfiguredTarget>) -> Value {
     if let Some(&i) = t.targets.get(&key) {
         return Value::Host("target".into(), i.to_string());
     }
+    // A re-analysed target (equal identity, new `Arc`) takes over the slot of its predecessor, so
+    // the table (and the old analysis result it kept alive) stays bounded across invocations.
+    let ident = TargetIdentity::of(&ct);
+    if let Some(&i) = t.target_ids.get(&ident) {
+        if let Obj::Target(old) = &t.items[i] {
+            let old_key = Arc::as_ptr(old) as usize;
+            t.targets.remove(&old_key);
+        }
+        t.items[i] = Obj::Target(ct);
+        t.targets.insert(key, i);
+        return Value::Host("target".into(), i.to_string());
+    }
     let i = t.items.len();
     t.items.push(Obj::Target(ct));
     t.targets.insert(key, i);
+    t.target_ids.insert(ident, i);
     Value::Host("target".into(), i.to_string())
 }
 
@@ -409,7 +469,12 @@ mod tests {
         ));
         let first = target_value(ct.clone());
         let second = target_value(ct.clone());
-        let distinct = target_value(Arc::new((*ct).clone()));
+        let other = Arc::new(ConfiguredTarget::new(
+            Label::parse_canonical("//:other").unwrap(),
+            BuildConfigurationKey::target("k8", "fastbuild"),
+            "rule".into(),
+        ));
+        let distinct = target_value(other);
         assert_eq!(first, second);
         assert_ne!(first, distinct);
         let hash = |v: &Value| {
@@ -419,5 +484,42 @@ mod tests {
         };
         assert_eq!(hash(&first), hash(&second));
         assert!(Arc::ptr_eq(&target_of(&first).unwrap(), &ct));
+    }
+
+    #[test]
+    fn repeated_analysis_does_not_grow_the_table() {
+        let len = || {
+            table()
+                .lock()
+                .unwrap()
+                .items
+                .iter()
+                .filter(|o| match o {
+                    Obj::Target(t) => t.label.canonical_form().ends_with("leak_probe"),
+                    Obj::Runfiles(r) => r.empty_filenames == ["__init__.py"],
+                    _ => false,
+                })
+                .count()
+        };
+        let mk = |n: &str| {
+            Arc::new(ConfiguredTarget::new(
+                Label::parse_canonical(n).unwrap(),
+                BuildConfigurationKey::target("k8", "fastbuild"),
+                "rule".into(),
+            ))
+        };
+        let r = || Runfiles {
+            empty_filenames: vec!["__init__.py".into()],
+            ..Default::default()
+        };
+        let first_t = target_value(mk("//:leak_probe"));
+        let first_r = runfiles_value(r());
+        let before = len();
+        for _ in 0..100 {
+            // A fresh analysis result for the same target and equal runfiles.
+            assert_eq!(target_value(mk("//:leak_probe")), first_t);
+            assert_eq!(runfiles_value(r()), first_r);
+        }
+        assert_eq!(len(), before);
     }
 }
