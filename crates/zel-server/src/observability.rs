@@ -1516,6 +1516,7 @@ impl BuildObserver {
         max_named_set_entries: Option<usize>,
         directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
         seen_dir: &mut HashSet<String>,
+        important: &mut Vec<zel_proto::dynamic::Msg>,
     ) -> Vec<bep::BepOutputGroup> {
         let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
         for (name, files) in all {
@@ -1564,6 +1565,19 @@ impl BuildObserver {
                     }
                 })
                 .collect();
+            // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
+            // minus sources; directories are reported through `directory_output` instead.
+            if !name.starts_with('_') {
+                let mut seen_imp = HashSet::new();
+                for (a, m) in dedup_files.iter().zip(&msgs) {
+                    if !a.is_source
+                        && !a.is_tree_artifact
+                        && seen_imp.insert(a.exec_path.path_string().to_string())
+                    {
+                        important.push(m.clone());
+                    }
+                }
+            }
             let group_mode = self.bep_opts.output_group_mode(&name);
             let mut file_sets = Vec::new();
             let mut inline_files = Vec::new();
@@ -1623,6 +1637,7 @@ impl BuildObserver {
             let success = !failed.contains(&l);
             let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
             let mut directory_outputs: Vec<zel_proto::dynamic::Msg> = Vec::new();
+            let mut important: Vec<zel_proto::dynamic::Msg> = Vec::new();
             let mut seen_dir = HashSet::new();
             if success {
                 let mut all: Vec<(String, Vec<_>)> = vec![(
@@ -1650,6 +1665,7 @@ impl BuildObserver {
                     max_named_set_entries,
                     &mut directory_outputs,
                     &mut seen_dir,
+                    &mut important,
                 );
             }
             let tags: Vec<String> = Vec::new();
@@ -1663,6 +1679,9 @@ impl BuildObserver {
                 &tags,
                 None,
             );
+            if self.bep_opts.legacy_important_outputs {
+                node = BepBuilder::with_important_outputs(node, important);
+            }
             // Named sets are chained in through progress events rather than announced here.
             node.children = Vec::new();
             if !success {
@@ -1709,6 +1728,7 @@ impl BuildObserver {
                         max_named_set_entries,
                         &mut Vec::new(),
                         &mut HashSet::new(),
+                        &mut Vec::new(),
                     );
                 }
                 self.reporter
