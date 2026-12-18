@@ -974,6 +974,8 @@ pub(crate) struct BuildOutcome {
     /// Targets whose own actions succeeded but whose validation aspect (`ValidateTarget`) failed:
     /// the build fails, but tests still run (validations don't block them).
     pub validation_failed: HashSet<String>,
+    /// Every target whose `ValidateTarget` aspect failed, also those that failed to build.
+    pub validation_aspect_failures: HashSet<String>,
     /// The result lines (targets and top-level aspects) were already printed by
     /// `result_printer`; the failure trailer must not print `Target ... failed to build` again.
     pub results_printed: bool,
@@ -1310,6 +1312,7 @@ pub(crate) fn prepare_execution(
             failed_printable: HashSet::new(),
             failed_aspects: Vec::new(),
             validation_failed: HashSet::new(),
+            validation_aspect_failures: HashSet::new(),
             results_printed: false,
             action_stdout: Vec::new(),
             schedule: ScheduleResult {
@@ -1673,6 +1676,7 @@ pub(crate) fn finish_execution(
     let mut failed_printable = HashSet::new();
     let mut failed_aspects = Vec::new();
     let mut validation_failed = HashSet::new();
+    let mut validation_aspect_failures = HashSet::new();
     let validation_aspect = crate::analysis_phase::use_validation_aspect(parsed);
     for ct in targets
         .iter()
@@ -1765,6 +1769,10 @@ pub(crate) fn finish_execution(
                 }
             }
         }
+        // The `ValidateTarget` completion event is unsuccessful whether or not the target built.
+        if validation_aspect_failed {
+            validation_aspect_failures.insert(ct.label.canonical_form());
+        }
         if !ok {
             failed_targets.insert(ct.label.canonical_form());
             failed_printable.insert(ct.label.canonical_form());
@@ -1801,6 +1809,7 @@ pub(crate) fn finish_execution(
         failed_printable,
         failed_aspects,
         validation_failed,
+        validation_aspect_failures,
         results_printed: false,
         action_stdout,
         schedule: sched,
@@ -5870,6 +5879,15 @@ fn post_test_bep_events(
         result_ids,
     );
     reporter.post_bep_node(node);
+    if reporter.publish_target_summaries() {
+        reporter.post_bep_node(BepBuilder::target_summary(
+            label,
+            &cfg,
+            true,
+            true,
+            Some(overall),
+        ));
+    }
 }
 
 /// Collects BEP `test_action_output` `(name, uri)` entries for one test attempt, matching
