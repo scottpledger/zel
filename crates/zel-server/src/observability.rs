@@ -1511,9 +1511,7 @@ impl BuildObserver {
                             if a.is_source {
                                 // The URI of a source file is its real location, not the symlink
                                 // under the execroot.
-                                if let Ok(real) = std::fs::canonicalize(&full_path) {
-                                    full_path = real.to_string_lossy().into_owned();
-                                }
+                                full_path = resolve_execroot_link(execroot, &p);
                             }
                             if a.is_tree_artifact {
                                 let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
@@ -2780,9 +2778,33 @@ fn config_id(cpu: &str, mode: &str) -> String {
 /// `Artifact.getRootRelativePath` / `File.path_prefix`; other paths have no prefix.
 /// `File.path_prefix` / `name` of a source artifact: the root is the package root, which for an
 /// external repository is `external/<repo>`.
+/// Maps an execroot-relative source path to its real location by following only the first
+/// symlink (the execroot's link into the source tree); links inside the source tree are kept.
+fn resolve_execroot_link(execroot: &str, p: &str) -> String {
+    let mut cur = std::path::PathBuf::from(execroot);
+    let mut parts = p.split('/');
+    while let Some(part) = parts.next() {
+        cur.push(part);
+        if let Ok(target) = std::fs::read_link(&cur) {
+            let mut resolved = if target.is_absolute() {
+                target
+            } else {
+                cur.parent()
+                    .unwrap_or(std::path::Path::new(""))
+                    .join(target)
+            };
+            for rest in parts {
+                resolved.push(rest);
+            }
+            return resolved.to_string_lossy().into_owned();
+        }
+    }
+    format!("{execroot}/{p}")
+}
+
 fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
     let parts: Vec<&str> = p.split('/').collect();
-    if parts.len() > 2 && parts[0] == "external" {
+    if parts.len() > 2 && (parts[0] == "external" || parts[0] == "..") {
         (
             parts[..2].iter().map(|s| s.to_string()).collect(),
             parts[2..].join("/"),
