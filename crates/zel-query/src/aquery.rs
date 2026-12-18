@@ -280,6 +280,7 @@ fn executable_actions(
     st.inputs.push(rs.manifest.clone());
     st.outputs.push(manifest_in_tree.clone());
     st.use_default_shell_env = true;
+    st.exec_platform = ct.exec_platform.clone();
     st.apply_configuration_env(cfg);
     if matches_filters(&st, filters) {
         local.push(mk(st, Synth::SymlinkTree));
@@ -307,6 +308,7 @@ fn executable_actions(
     }
     rt.inputs.push(manifest_in_tree);
     rt.outputs.push(tree_dir.clone());
+    rt.exec_platform = ct.exec_platform.clone();
     if matches_filters(&rt, filters) {
         local.push(mk(rt, Synth::RunfilesTree));
     }
