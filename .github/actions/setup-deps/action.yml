@@ -41,7 +41,7 @@ runs:
         Add-Content -Path $env:GITHUB_PATH -Value $exe.DirectoryName
         $env:Path = "$($exe.DirectoryName);$env:Path"
         mise trust "$env:GITHUB_WORKSPACE\mise.toml"
-        if ($env:TOOLS) { mise install $env:TOOLS.Split(' ') } else { mise install }
+        if ($env:TOOLS) { mise install --locked $env:TOOLS.Split(' ') } else { mise install --locked }
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
     # Put the real tool directories (not mise shims) on PATH. Shims only resolve inside
@@ -57,9 +57,10 @@ runs:
         mise bin-paths $TOOLS | while IFS= read -r d; do
           [ -n "$d" ] && echo "$d" >> "$GITHUB_PATH"
         done
-        if [ -z "$TOOLS" ] || [[ " $TOOLS " == *" java "* ]]; then
-          echo "JAVA_HOME=$(mise where java)" >> "$GITHUB_ENV"
-        fi
+        # Export mise's environment (RUSTUP_TOOLCHAIN, RUSTUP_HOME, CARGO_HOME, JAVA_HOME,
+        # GOROOT, ...) so rustup's cargo/rustc proxies pick the pinned toolchain instead of
+        # the runner's default one. PATH is handled above via bin-paths.
+        mise env --dotenv >> "$GITHUB_ENV"
 
     - name: Expose Bazelisk as `bazel` too
       if: inputs.tools == '' || contains(inputs.tools, 'bazelisk')
