@@ -1949,7 +1949,19 @@ impl PackageLoader {
         let cached = self.bzl_cache.lock().unwrap().get(&key).cloned();
         if let Some(r) = cached {
             let validated = self.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
-            if validated || self.bzl_entry_fresh(&r) {
+            if validated {
+                // Skip the content check but still touch each observed file: a recording file
+                // system turns these stats into dependencies of whatever is being loaded now.
+                let paths: Vec<&PathFragment> = match &r {
+                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+                };
+                for p in paths {
+                    let _ = self.fs().stat(p, true);
+                }
+                return r;
+            }
+            if self.bzl_entry_fresh(&r) {
                 self.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
