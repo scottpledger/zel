@@ -15,8 +15,8 @@ use zel_exec::strategy::{
     WindowsSandboxMode,
 };
 use zel_exec::test_runner::{
-    default_timeout_for_size, format_stats, format_summary_line, install_test_setup,
-    read_cache_status, run_test, CancelConcurrentTests, TestResult, TestSpec, TestStatus,
+    default_timeout_for_size, install_test_setup, read_cache_status, run_test,
+    CancelConcurrentTests, TestResult, TestSpec, TestStatus,
 };
 use zel_exec::{
     execute_actions_with_materialization, CompactPersistentActionCache, DynamicOptions,
@@ -2524,9 +2524,61 @@ pub(crate) struct TestPhaseInput<'a> {
     pub client_env: &'a BTreeMap<String, String>,
     /// Test labels skipped due to `target_compatible_with` incompatibility.
     pub skipped_incompatible: &'a [String],
+    /// The main repository's mapping (`Label.getDisplayForm(mainRepoMapping)`).
+    pub main_mapping: &'a zel_cmdline::RepositoryMapping,
     /// The action cache and filesystem used to run the coverage report actions.
     pub action_cache: &'a CompactPersistentActionCache,
     pub fs: &'a Arc<dyn FileSystem>,
+}
+
+/// `TestSummary.getStatusMode` (without the skipped case).
+fn status_mode(status: TestStatus) -> &'static str {
+    match status {
+        TestStatus::Passed => zel_exec::test_runner::MODE_INFO,
+        TestStatus::Flaky => zel_exec::test_runner::MODE_WARNING,
+        _ => zel_exec::test_runner::MODE_ERROR,
+    }
+}
+
+/// Whether the command's terminal output is colored (`UiOptions.useColor`).
+fn ui_use_color(parsed: &ParsedCommandOptions) -> bool {
+    let get = |n: &str| {
+        let d = parsed.parsed_options.get(n)?;
+        if !d.definition.allow_multiple {
+            match &d.value {
+                zel_options::OptionValue::Void => return None,
+                zel_options::OptionValue::String(s) => return Some(s.clone()),
+                _ => {}
+            }
+        }
+        d.raw_values.last().cloned()
+    };
+    let get_all = |n: &str| opt_all(parsed, n);
+    zel_events::ui::UiOptions::from_flags(&get, &get_all)
+        .map(|o| o.use_color())
+        .unwrap_or(false)
+}
+
+/// `Label.getDisplayForm(mainRepositoryMapping)` of a canonical label string: main-repo labels
+/// lose their repository, other repositories use the apparent name the main repository has for
+/// them (else the canonical `@@name`).
+fn display_label(label: &str, mapping: &zel_cmdline::RepositoryMapping) -> String {
+    let Some(rest) = label.strip_prefix("@@") else {
+        return label.to_string();
+    };
+    let Some((repo, tail)) = rest.split_once("//") else {
+        return label.to_string();
+    };
+    if repo.is_empty() {
+        return format!("//{tail}");
+    }
+    match mapping
+        .entries()
+        .find(|(_, canonical)| canonical.name() == repo)
+    {
+        Some((apparent, _)) => format!("@{apparent}//{tail}"),
+        None => label.to_string(),
+    }
 }
 
 /// A derived artifact at an arbitrary exec path (the `_coverage` tree is not under a configuration
@@ -3353,13 +3405,17 @@ pub(crate) fn run_tests(
                 match r {
                     Some(r) => writeln(
                         summary_out,
-                        &summary_line(label, r, opt_bool(parsed, "verbose_test_summary", true)),
+                        &zel_exec::test_runner::strip_ansi_modes(&summary_line(
+                            &display_label(label, input.main_mapping),
+                            r,
+                            opt_bool(parsed, "verbose_test_summary", true),
+                        )),
                     ),
                     None => writeln(
                         summary_out,
                         &format!(
                             "{:<width$} {}",
-                            label,
+                            display_label(label, input.main_mapping),
                             status.name(),
                             width = 78 - status.name().len()
                         ),
@@ -4372,97 +4428,111 @@ pub(crate) fn run_tests(
     let max_test_output_bytes: i64 = opt_last(parsed, "max_test_output_bytes")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(-1);
+    let mut ansi = zel_exec::test_runner::AnsiPrinter::new(ui_use_color(parsed));
+    let print_relative_logs = opt_bool(parsed, "print_relative_test_log_paths", false);
+    let relative_prefix =
+        opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
+    // `TestLogPathFormatter.getPathStringToPrint`.
+    let fmt_log_path = |p: &str| -> String {
+        if print_relative_logs {
+            p.replace(
+                &format!("{}/", input.testlogs_dir.path_string()),
+                &format!("{relative_prefix}testlogs/"),
+            )
+        } else {
+            p.to_string()
+        }
+    };
     if mode == "all" || mode == "errors" {
-        for (label, _, r) in &results {
-            if let Some(r) = r {
-                if r.cached {
-                    if mode == "errors" && (!r.status.is_passed() || r.status == TestStatus::Flaky)
-                    {
-                        let fallback_log;
-                        let logs: &[String] = if !r.failed_logs.is_empty() {
-                            &r.failed_logs
-                        } else {
-                            fallback_log = [r.log_path.to_string_lossy().into_owned()];
-                            &fallback_log
-                        };
-                        for flog in logs {
-                            if let Ok(b) = std::fs::read(flog) {
-                                let stripped = strip_test_setup_header(&b);
-                                writeln(
-                                    summary_out,
-                                    &format!("==================== Test output for {label}:"),
-                                );
-                                if max_test_output_bytes >= 0
-                                    && (stripped.len() as i64) > max_test_output_bytes
-                                {
-                                    writeln(
-                                        summary_out,
-                                        &format!(
-                                            "Test log too large ({} > {}), skipping...",
-                                            stripped.len(),
-                                            max_test_output_bytes
-                                        ),
-                                    );
-                                } else {
-                                    summary_out.extend_from_slice(stripped);
-                                    if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                        summary_out.push(b'\n');
-                                    }
-                                }
-                                writeln(summary_out, &"=".repeat(80));
-                            }
-                        }
-                    } else if mode == "all" {
-                        for flog in &r.failed_logs {
-                            if Path::new(flog) == r.log_path {
-                                continue;
-                            }
-                            if let Ok(b) = std::fs::read(flog) {
-                                let stripped = strip_test_setup_header(&b);
-                                writeln(
-                                    summary_out,
-                                    &format!("==================== Test output for {label}:"),
-                                );
-                                summary_out.extend_from_slice(stripped);
-                                if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                    summary_out.push(b'\n');
-                                }
-                                writeln(summary_out, &"=".repeat(80));
-                            }
-                        }
-                        if r.status.is_passed() {
-                            writeln(
-                                summary_out,
-                                &format!("PASSED: {label} (see {})", r.log_path.display()),
-                            );
-                        }
-                        writeln(summary_out, &format!("INFO: From Testing {label}"));
-                        writeln(
-                            summary_out,
-                            &format!("==================== Test output for {label}:"),
-                        );
-                        if let Ok(b) = std::fs::read(&r.log_path) {
-                            let stripped = strip_test_setup_header(&b);
-                            if max_test_output_bytes >= 0
-                                && (stripped.len() as i64) > max_test_output_bytes
-                            {
-                                writeln(
-                                    summary_out,
-                                    &format!(
-                                        "Test log too large ({} > {}), skipping...",
-                                        stripped.len(),
-                                        max_test_output_bytes
-                                    ),
-                                );
-                            } else {
-                                summary_out.extend_from_slice(stripped);
-                                if !stripped.is_empty() && !stripped.ends_with(b"\n") {
-                                    summary_out.push(b'\n');
-                                }
-                            }
-                        }
-                        writeln(summary_out, &"=".repeat(80));
+        // `TerminalTestResultNotifier.notify`: locally cached results print their logs again
+        // (`TestSummaryPrinter.printCachedOutput`) when `TestLogHelper.shouldOutputTestLog`.
+        let should_output = |passed: bool| mode == "all" || (!passed && mode == "errors");
+        for (label, status, r) in &results {
+            let Some(r) = r else { continue };
+            // Zel also replays the failed attempts of a cached `FLAKY` test under
+            // `--test_output=errors` (Bazel's `shouldOutputTestLog` treats `FLAKY` as passed).
+            if !r.cached
+                || !(should_output(status.is_passed())
+                    || (mode == "errors" && *status == TestStatus::Flaky))
+            {
+                continue;
+            }
+            // The failed logs (attempts first, the final `test.log` last) and the passed log.
+            let mut failed_logs: Vec<String> = r
+                .failed_logs
+                .iter()
+                .filter(|l| Path::new(l.as_str()) != r.log_path)
+                .cloned()
+                .collect();
+            if (r.failed_logs.is_empty() && !status.is_passed())
+                || r.failed_logs.iter().any(|l| Path::new(l) == r.log_path)
+            {
+                failed_logs.push(r.log_path.to_string_lossy().into_owned());
+            }
+            let passed_logs: Vec<String> = if status.is_passed() {
+                vec![r.log_path.to_string_lossy().into_owned()]
+            } else {
+                Vec::new()
+            };
+            let all_logs: Vec<String> = failed_logs
+                .iter()
+                .chain(passed_logs.iter())
+                .map(|l| fmt_log_path(l))
+                .collect();
+            let header = format!(
+                "{}{}: {}{label} (see {})",
+                status_mode(*status),
+                status.name().replace(' ', "_"),
+                zel_exec::test_runner::MODE_DEFAULT,
+                all_logs.join(" ")
+            );
+            writeln(summary_out, &ansi.render(&header));
+            writeln(
+                summary_out,
+                &ansi.render(&format!(
+                    "{}INFO: {}From Testing {label}",
+                    zel_exec::test_runner::MODE_INFO,
+                    zel_exec::test_runner::MODE_DEFAULT
+                )),
+            );
+            let mut write_log = |flog: &str| {
+                let Ok(b) = std::fs::read(flog) else {
+                    writeln(
+                        summary_out,
+                        &format!("==================== Could not read test output for {label}"),
+                    );
+                    return;
+                };
+                let stripped = strip_test_setup_header(&b);
+                writeln(
+                    summary_out,
+                    &format!("==================== Test output for {label}:"),
+                );
+                if max_test_output_bytes >= 0 && (b.len() as i64) > max_test_output_bytes {
+                    writeln(
+                        summary_out,
+                        &format!(
+                            "Test log too large ({} > {}), skipping...",
+                            b.len(),
+                            max_test_output_bytes
+                        ),
+                    );
+                } else {
+                    summary_out.extend_from_slice(stripped);
+                    if !stripped.is_empty() && !stripped.ends_with(b"\n") {
+                        summary_out.push(b'\n');
                     }
+                }
+                writeln(summary_out, &"=".repeat(80));
+            };
+            if should_output(false) {
+                for flog in &failed_logs {
+                    write_log(flog);
+                }
+            }
+            if should_output(true) {
+                for plog in &passed_logs {
+                    write_log(plog);
                 }
             }
         }
@@ -4476,7 +4546,7 @@ pub(crate) fn run_tests(
     let is_none = fmt == "none";
     let is_terse = fmt == "terse";
     let show_cached = fmt == "detailed" || fmt == "short";
-    let _show_no_status = is_detailed;
+    let show_no_status = is_detailed;
 
     let mut has_wrong_size = false;
     let verbose_timeout_warnings = opt_bool(parsed, "test_verbose_timeout_warnings", false);
@@ -4514,35 +4584,91 @@ pub(crate) fn run_tests(
     }
 
     if !is_none && !is_testcase {
-        for (label, status, r) in &results {
+        // `TerminalTestResultNotifier.duplicateLabels`: disambiguate by configuration mnemonic.
+        let with_config = {
+            let mut seen = HashSet::new();
+            results.iter().any(|(l, _, _)| !seen.insert(l.as_str()))
+        };
+        // The n-th result of a repeated label belongs to the n-th configured target of that label.
+        let mut seen_counts: HashMap<&str, usize> = HashMap::new();
+        let mnemonic_of = |label: &str, nth: usize| -> String {
+            input
+                .configured
+                .iter()
+                .filter(|c| c.label.canonical_form() == label)
+                .nth(nth)
+                .or_else(|| {
+                    input
+                        .configured
+                        .iter()
+                        .find(|c| c.label.canonical_form() == label)
+                })
+                .map(|c| c.configuration.mnemonic())
+                .unwrap_or_default()
+        };
+        let mut num_failed_to_build_reported = 0usize;
+        for (canonical_label, status, r) in &results {
+            let nth = {
+                let c = seen_counts.entry(canonical_label.as_str()).or_insert(0);
+                *c += 1;
+                *c - 1
+            };
+            // `printSummary`: the terse format hides passed tests and tests without status.
             if is_terse
                 && (*status == TestStatus::Passed
-                    || matches!(
-                        status,
-                        TestStatus::NoStatus | TestStatus::BlazeHaltedBeforeTesting
-                    ))
+                    || (!show_no_status && *status == TestStatus::NoStatus))
             {
                 continue;
             }
+            if *status == TestStatus::FailedToBuild {
+                if num_failed_to_build_reported == 5 {
+                    writeln(summary_out, "(Skipping other failed to build tests)");
+                }
+                num_failed_to_build_reported += 1;
+                if num_failed_to_build_reported > 5 {
+                    continue;
+                }
+            }
+            // `--test_summary=short_uncached`/`detailed_uncached` drop cached `PASSED` tests only.
+            if !show_cached
+                && *status == TestStatus::Passed
+                && r.as_ref().is_some_and(|r| r.cached || r.remotely_cached)
+            {
+                continue;
+            }
+            // `TestSummaryPrinter.print`: tests halted before testing, and (without
+            // `--verbose_test_summary`) tests that failed to build, print nothing.
+            if *status == TestStatus::BlazeHaltedBeforeTesting
+                || (!opt_bool(parsed, "verbose_test_summary", true)
+                    && *status == TestStatus::FailedToBuild)
+            {
+                continue;
+            }
+            let mut shown_label = display_label(canonical_label, input.main_mapping);
+            if with_config {
+                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
+            }
+            let label: &String = canonical_label;
             match r {
                 Some(r) => {
-                    if !show_cached && r.cached && status.is_passed() {
-                        continue;
-                    }
                     writeln(
                         summary_out,
-                        &summary_line(label, r, opt_bool(parsed, "verbose_test_summary", true)),
+                        &ansi.render(&summary_line(
+                            &shown_label,
+                            r,
+                            opt_bool(parsed, "verbose_test_summary", true),
+                        )),
                     );
                     if r.status == TestStatus::Passed && !r.cached {
                         let target_attr = target_timeout_of(label);
                         if let Some((t_name, sugg)) = check_test_size(r.duration_ms, &target_attr) {
                             if verbose_timeout_warnings {
                                 let dur_s = r.duration_ms as f64 / 1000.0;
-                                writeln(summary_out, &format!("  WARNING: {label}: Test execution time ({dur_s:.1}s excluding execution overhead) outside of range for {t_name} tests. Consider setting {sugg}."));
+                                writeln(summary_out, &ansi.render(&format!("  {}WARNING: {}{label}: Test execution time ({dur_s:.1}s excluding execution overhead) outside of range for {t_name} tests. Consider setting {sugg}.", zel_exec::test_runner::MODE_WARNING, zel_exec::test_runner::MODE_DEFAULT)));
                             }
                         }
                     }
-                    if is_detailed && !r.cached {
+                    if is_detailed {
                         // `TestSummaryPrinter.print` with `showAllTestCases`: passed, skipped, failed.
                         let units = unit_cases_of(r);
                         let (mut passed, mut skipped, mut failed) =
@@ -4551,19 +4677,23 @@ pub(crate) fn run_tests(
                             collect_cases(tc, &mut passed, &mut skipped, &mut failed);
                         }
                         for tc in passed.iter().chain(skipped.iter()) {
-                            print_test_case(tc, summary_out);
+                            print_test_case(tc, summary_out, &mut ansi);
                         }
                         if !status.is_passed() && *status == TestStatus::Failed {
                             if units.last().is_none_or(|u| u.is_none()) {
                                 writeln(
                                     summary_out,
-                                    "    (individual test case information not available) ",
+                                    &ansi.render(&format!(
+                                        "{}    (individual test case information not available) {}",
+                                        zel_exec::test_runner::MODE_WARNING,
+                                        zel_exec::test_runner::MODE_DEFAULT
+                                    )),
                                 );
                             } else {
                                 for tc in failed.iter().filter(|c| {
                                     c.status != Some(zel_exec::test_status::CaseStatus::Passed)
                                 }) {
-                                    print_test_case(tc, summary_out);
+                                    print_test_case(tc, summary_out, &mut ansi);
                                 }
                             }
                         }
@@ -4624,92 +4754,66 @@ pub(crate) fn run_tests(
                     }
                 }
                 None => {
-                    if *status == TestStatus::FailedToBuild {
-                        writeln(
-                            summary_out,
-                            &format!(
-                                "{:<width$} FAILED TO BUILD",
-                                label,
-                                width = 78 - "FAILED TO BUILD".len()
-                            ),
-                        );
-                    } else if *status == TestStatus::NoStatus
+                    // `TestSummaryPrinter.print`: skipped tests say `SKIPPED` in warning color.
+                    let (mode, text) = if *status == TestStatus::NoStatus
                         && input.skipped_incompatible.contains(label)
                     {
-                        writeln(
-                            summary_out,
-                            &format!("{:<width$} SKIPPED", label, width = 78 - "SKIPPED".len()),
-                        );
+                        (zel_exec::test_runner::MODE_WARNING, "SKIPPED".to_string())
                     } else {
-                        writeln(
-                            summary_out,
-                            &format!(
-                                "{:<width$} {}",
-                                label,
-                                status.name(),
-                                width = 78 - status.name().len()
-                            ),
-                        );
-                    }
+                        (status_mode(*status), status.name().to_string())
+                    };
+                    writeln(
+                        summary_out,
+                        &ansi.render(&format!(
+                            "{:<width$} {mode}{text}{}",
+                            shown_label,
+                            zel_exec::test_runner::MODE_DEFAULT,
+                            width = 78usize.saturating_sub(text.len())
+                        )),
+                    );
                 }
             }
         }
     }
     if is_detailed || is_testcase {
-        let mut total_cases = 0;
-        let mut pass_cases = 0;
-        let mut skip_cases = 0;
-        let mut fail_cases = 0;
-        let mut unknown_targets = 0;
-        for (_, status, r) in &results {
-            if let Some(r) = r {
-                if r.cached {
-                    total_cases += 1;
-                    unknown_targets += 1;
-                    continue;
-                }
-                for u in unit_cases_of(r) {
-                    match u {
-                        Some(tc) => {
-                            total_cases += count_test_cases(
-                                tc,
-                                &mut pass_cases,
-                                &mut skip_cases,
-                                &mut fail_cases,
-                            );
-                        }
-                        None => {
-                            total_cases += 1;
-                            unknown_targets += 1;
-                            if status.is_passed() {
-                                pass_cases += 1;
-                            } else {
-                                fail_cases += 1;
-                            }
-                        }
+        // `TestSummary.Builder.collectTestCases`: a test without test case information counts as
+        // one case of unknown status (neither passing, skipped nor failing).
+        let mut total_cases = 0usize;
+        let mut pass_cases = 0usize;
+        let mut skip_cases = 0usize;
+        let mut fail_cases = 0usize;
+        let mut unknown_cases = 0usize;
+        for (_, _, r) in &results {
+            let Some(r) = r else { continue };
+            for u in unit_cases_of(r) {
+                match u {
+                    Some(tc) => {
+                        total_cases +=
+                            count_test_cases(tc, &mut pass_cases, &mut skip_cases, &mut fail_cases);
+                    }
+                    None => {
+                        total_cases += 1;
+                        unknown_cases += 1;
                     }
                 }
-            } else {
-                total_cases += 1;
-                if status.is_passed() {
-                    pass_cases += 1;
-                } else {
-                    fail_cases += 1;
-                }
-                unknown_targets += 1;
             }
         }
-        let disclaimer = if unknown_targets > 0 {
-            " (some targets did not have test case information)"
-        } else {
-            ""
-        };
-        writeln(
-            summary_out,
-            &format!(
-                "Test cases: finished with {pass_cases} passing, {skip_cases} skipped and {fail_cases} failing out of {total_cases} test cases{disclaimer}"
-            ),
+        let _ = pass_cases;
+        let pass_count = total_cases
+            .saturating_sub(fail_cases)
+            .saturating_sub(unknown_cases)
+            .saturating_sub(skip_cases);
+        use zel_exec::test_runner::{MODE_DEFAULT, MODE_ERROR, MODE_INFO, MODE_WARNING};
+        let mut message = format!(
+            "Test cases: finished with {}{pass_count} passing{MODE_DEFAULT}, {}{skip_cases} skipped{MODE_DEFAULT} and {}{fail_cases} failing{MODE_DEFAULT} out of {total_cases} test cases",
+            if pass_count > 0 { MODE_INFO } else { "" },
+            if skip_cases > 0 { MODE_WARNING } else { "" },
+            if fail_cases > 0 { MODE_ERROR } else { "" },
         );
+        if unknown_cases != 0 {
+            message.push_str(" (some targets did not have test case information)");
+        }
+        writeln(summary_out, &ansi.render(&message));
     }
     for (label, status, r) in &results {
         let bep_status = {
@@ -4751,11 +4855,19 @@ pub(crate) fn run_tests(
     let simple: Vec<(String, TestStatus)> =
         results.iter().map(|(l, s, _)| (l.clone(), *s)).collect();
     if check_tests_up_to_date {
-        summary_out.extend_from_slice(
-            zel_exec::test_runner::format_check_up_to_date_stats(&simple).as_bytes(),
-        );
-    } else {
-        summary_out.extend_from_slice(format_stats(executed, &simple).as_bytes());
+        let t = zel_exec::test_runner::format_check_up_to_date_stats_marked(&simple);
+        summary_out.extend_from_slice(ansi.render(&t).as_bytes());
+    } else if !simple.is_empty() {
+        // Without any test target Bazel reports `No test targets were found` instead of stats.
+        let remote_labels: HashSet<&str> = results
+            .iter()
+            .filter(|(_, _, r)| r.as_ref().is_some_and(|r| r.is_remote_strategy))
+            .map(|(l, _, _)| l.as_str())
+            .collect();
+        let t = zel_exec::test_runner::format_stats_marked(executed, &simple, &|l| {
+            remote_labels.contains(l)
+        });
+        summary_out.extend_from_slice(ansi.render(&t).as_bytes());
     }
     if has_wrong_size {
         writeln(summary_out, "There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.");
@@ -5102,15 +5214,20 @@ fn collect_cases<'a>(
 }
 
 /// `TestSummaryPrinter.printTestCase`.
-fn print_test_case(tc: &zel_exec::test_status::TestCase, out: &mut Vec<u8>) {
-    let status_str = match tc
+fn print_test_case(
+    tc: &zel_exec::test_status::TestCase,
+    out: &mut Vec<u8>,
+    ansi: &mut zel_exec::test_runner::AnsiPrinter,
+) {
+    use zel_exec::test_runner::{MODE_DEFAULT, MODE_ERROR, MODE_INFO, MODE_WARNING};
+    let status = tc
         .status
-        .unwrap_or(zel_exec::test_status::CaseStatus::Passed)
-    {
-        zel_exec::test_status::CaseStatus::Passed => "PASSED",
-        zel_exec::test_status::CaseStatus::Skipped => "SKIPPED",
-        zel_exec::test_status::CaseStatus::Failed => "FAILED",
-        zel_exec::test_status::CaseStatus::Error => "ERROR",
+        .unwrap_or(zel_exec::test_status::CaseStatus::Passed);
+    let (mode, status_str) = match status {
+        zel_exec::test_status::CaseStatus::Passed => (MODE_INFO, "PASSED"),
+        zel_exec::test_status::CaseStatus::Skipped => (MODE_WARNING, "SKIPPED"),
+        zel_exec::test_status::CaseStatus::Failed => (MODE_ERROR, "FAILED"),
+        zel_exec::test_status::CaseStatus::Error => (MODE_ERROR, "ERROR"),
     };
     let dur = tc
         .run_duration_millis
@@ -5118,13 +5235,13 @@ fn print_test_case(tc: &zel_exec::test_status::TestCase, out: &mut Vec<u8>) {
         .unwrap_or_default();
     writeln(
         out,
-        &format!(
-            "    {:<8}{}.{}{}",
+        &ansi.render(&format!(
+            "    {mode}{:<8}{MODE_DEFAULT}{}.{}{}",
             status_str,
             tc.class_name.as_deref().unwrap_or(""),
             tc.name.as_deref().unwrap_or(""),
             dur
-        ),
+        )),
     );
 }
 
@@ -5295,24 +5412,9 @@ fn flaky_attempts_for(specs: &[String], label: &str, attr_flaky: bool) -> u32 {
 }
 
 /// `TestSummaryPrinter.print`: without `--verbose_test_summary` the attempt and time summaries
-/// are left off.
+/// are left off. The status carries the printer's mode keywords.
 fn summary_line(label: &str, r: &TestResult, verbose: bool) -> String {
-    let line = format_summary_line(label, r);
-    if verbose {
-        return line;
-    }
-    let cache_msg = if r.cached
-        && !matches!(
-            r.status,
-            TestStatus::NoStatus | TestStatus::Incomplete | TestStatus::FailedToBuild
-        ) {
-        "(cached) "
-    } else {
-        ""
-    };
-    let message = format!("{}{}", cache_msg, r.status.name());
-    let pad = 78usize.saturating_sub(message.len());
-    format!("{label:<pad$} {message}")
+    zel_exec::test_runner::format_summary_line_marked(label, r, verbose)
 }
 
 const SPLIT_COVERAGE_PREREQ: &str = "coverageDirectoryTreeArtifact is null: --experimental_split_coverage_postprocessing depends on --experimental_fetch_all_coverage_outputs being enabled";
