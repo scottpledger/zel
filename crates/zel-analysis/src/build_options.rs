@@ -936,6 +936,12 @@ impl BuildOptions {
     /// `builtin_exec_platforms.bzl`) followed by `ExecutionTransitionFactory.ExecTransitionFinalizer`
     /// (test trimming happens afterwards, honouring `--trim_test_configuration`). `exec_platform` is the canonical execution platform label.
     pub fn exec(&self, exec_platform: &str) -> BuildOptions {
+        self.exec_trimmed(exec_platform, false)
+    }
+
+    /// [`exec`](Self::exec) for a source configuration that was test-trimmed when `source_trimmed`
+    /// is set (the exec options Bazel hashes for `full_hash` then lack `TestOptions`).
+    pub fn exec_trimmed(&self, exec_platform: &str, source_trimmed: bool) -> BuildOptions {
         // `FunctionTransitionUtil.maybeGetExecDefaults`: options the transition does not set take
         // their defaults; propagated ones (and defines, test options, Starlark flags) copy over.
         let src = self;
@@ -1069,7 +1075,11 @@ impl BuildOptions {
                 // `result.hashCode()` of the options with `platform_suffix = ""`.
                 o.set("platform_suffix", ConfigValue::Scalar(String::new()));
                 // Hash the normalized options (`BuildOptions.Builder.build` normalizes them).
-                let mut hashed = o.clone();
+                let mut hashed = if source_trimmed {
+                    o.trim_test_configuration()
+                } else {
+                    o.clone()
+                };
                 hashed.normalize();
                 format!("exec-{:X}", options_hash_code(&hashed) as u32)
             }

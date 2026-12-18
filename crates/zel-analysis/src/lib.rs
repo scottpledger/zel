@@ -548,6 +548,8 @@ impl BuildConfigurationKey {
         let base = self.to_exec_on_host_platform();
         let mut untrimmed = base.clone();
         untrimmed.keep_test_exec = true;
+        // The untrimmed variant's exec transition ran on an untrimmed source (full_hash covers it).
+        untrimmed.refreeze_exec_suffix(false);
         let mut java = base;
         java.options.insert(
             "java_runtime_version".to_string(),
@@ -633,17 +635,37 @@ impl BuildConfigurationKey {
     /// once the whole exec transition (built-in rewrite plus any custom transition) has run.
     fn finish_exec(mut self, source: &Self) -> Self {
         self.record_affected_via_diff(source);
+        self.refreeze_exec_suffix(source.trims_tests());
+        self
+    }
+
+    /// Whether this configuration's options are test-trimmed (`TestTrimmingTransition`), as
+    /// [`build_options`](Self::build_options) decides.
+    fn trims_tests(&self) -> bool {
+        if self.core_only {
+            return false;
+        }
+        let trim = self
+            .untrimmed_build_options()
+            .get("trim_test_configuration")
+            .map(|v| v.display())
+            != Some("false".to_string());
+        trim && !((self.keep_test && !self.is_exec) || self.keep_test_exec)
+    }
+
+    /// Recomputes the frozen `full_hash` suffix for a source configuration that was (not)
+    /// test-trimmed.
+    fn refreeze_exec_suffix(&mut self, source_trimmed: bool) {
         self.exec_platform_suffix = None;
         if self
             .option_str("experimental_exec_configuration_distinguisher")
             .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
         {
             self.exec_platform_suffix = self
-                .untrimmed_build_options()
+                .untrimmed_options_for(Some(source_trimmed))
                 .get("platform_suffix")
                 .map(|v| v.display());
         }
-        self
     }
 
     fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
@@ -1334,6 +1356,12 @@ impl BuildConfigurationKey {
     /// test-capable target configuration (all fragments incl. `TestOptions`); for exec
     /// configurations the result of the exec transition (already test-trimmed).
     pub fn untrimmed_build_options(&self) -> build_options::BuildOptions {
+        self.untrimmed_options_for(None)
+    }
+
+    /// [`untrimmed_build_options`](Self::untrimmed_build_options); `source_trimmed` overrides whether
+    /// an exec configuration's source was test-trimmed (default: it was unless `keep_test_exec`).
+    fn untrimmed_options_for(&self, source_trimmed: Option<bool>) -> build_options::BuildOptions {
         use build_options::{find_option, BuildOptions, ConfigValue};
         let host_cpu = build_options::auto_host_cpu();
         let mut o = BuildOptions::defaults(host_cpu);
@@ -1502,7 +1530,14 @@ impl BuildConfigurationKey {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "@@platforms//host:host".to_string());
-            let mut e = o.exec(&platform);
+            // The source configuration is test-trimmed unless the exec transition applies directly
+            // to a test target's attribute (`TestTrimmingTransition` runs after the exec transition
+            // on the exec result, so `full_hash` covers the source's trimming state).
+            let source_trimmed = source_trimmed.unwrap_or_else(|| {
+                !self.keep_test_exec
+                    && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into())
+            });
+            let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
                 if let Some((_, opt)) = find_option(name) {
                     let is_list = build_options::is_list_option(opt);
@@ -3684,6 +3719,75 @@ mod tests {
     }
 
     #[test]
+    fn full_hash_covers_test_options_only_for_untrimmed_sources() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        cfg.native.insert(
+            "experimental_exec_configuration_distinguisher".into(),
+            NativeSetting {
+                raw: "full_hash".into(),
+                value: build_options::ConfigValue::Scalar("FULL_HASH".into()),
+            },
+        );
+        let trimmed = cfg.to_exec().base_mnemonic();
+        // A test rule keeps `TestOptions`: its exec transition hashes the untrimmed options.
+        let mut test_cfg = cfg.clone();
+        test_cfg.keep_test = true;
+        let untrimmed = test_cfg.to_exec().base_mnemonic();
+        assert_ne!(trimmed, untrimmed);
+        // The coverage tools' untrimmed exec variant follows the same rule.
+        let tools = cfg.coverage_tool_configs();
+        assert_eq!(tools[0].base_mnemonic(), untrimmed);
+        assert_eq!(tools[1].base_mnemonic(), trimmed);
+    }
+
+    #[test]
+    fn full_hash_suffix_matches_bazel_9_3_2() {
+        // Observed with Bazel 9.3.2 (`bazel build --copt=-DX
+        // --experimental_exec_configuration_distinguisher=full_hash` of an exec-attribute rule on
+        // linux x86_64): the exec directory is `k8-opt-exec-D7482F64`, hashed over the test-trimmed
+        // exec options with `platform_suffix = ""`.
+        let host_cpu = build_options::auto_host_cpu();
+        if host_cpu != "k8" {
+            return;
+        }
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        let native = |cfg: &mut BuildConfigurationKey, n: &str, raw: &str, v| {
+            cfg.native.insert(
+                n.into(),
+                NativeSetting {
+                    raw: raw.into(),
+                    value: v,
+                },
+            );
+        };
+        native(
+            &mut cfg,
+            "experimental_exec_configuration_distinguisher",
+            "full_hash",
+            build_options::ConfigValue::Scalar("FULL_HASH".into()),
+        );
+        native(
+            &mut cfg,
+            "copt",
+            "-DX",
+            build_options::ConfigValue::List(vec!["-DX".into()]),
+        );
+        native(
+            &mut cfg,
+            "flag_alias",
+            "aliases",
+            build_options::ConfigValue::List(vec![
+                "build_python_zip=@@rules_python+//python/config_settings:build_python_zip".into(),
+                "experimental_python_import_all_repositories=@@rules_python+//python/config_settings:experimental_python_import_all_repositories".into(),
+                "incompatible_default_to_explicit_init_py=@@rules_python+//python/config_settings:incompatible_default_to_explicit_init_py".into(),
+                "python_path=@@rules_python+//python/config_settings:python_path".into()
+            ]),
+        );
+        assert_eq!(cfg.to_exec().base_mnemonic(), "k8-opt-exec-D7482F64");
+    }
+
+    #[test]
     fn exec_configuration_distinguisher_full_hash_names_exec_dir_after_options_hash() {
         let host_cpu = build_options::auto_host_cpu();
         let mut cfg = BuildConfigurationKey::target(host_cpu, "opt");
@@ -3702,7 +3806,7 @@ mod tests {
         let suffix = opts.get("platform_suffix").unwrap().display();
         let hash = suffix.strip_prefix("exec-").expect("exec-<hash> suffix");
         // `exec-%X` of `BuildOptions.hashCode()` taken with `platform_suffix = ""`.
-        let mut hashed = opts.clone();
+        let mut hashed = opts.trim_test_configuration();
         hashed.set(
             "platform_suffix",
             build_options::ConfigValue::Scalar(String::new()),
