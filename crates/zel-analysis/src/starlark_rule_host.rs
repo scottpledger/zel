@@ -870,10 +870,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                         .ordered_symlinks()
                         .into_iter()
                         .map(|(k, v)| {
-                            mk_struct(vec![
-                                ("path", Value::String(k)),
-                                ("target_file", file_value(&v)),
-                            ])
+                            crate::starlark_rule::mk_builtin(
+                                "SymlinkEntry",
+                                vec![
+                                    ("path", Value::String(k)),
+                                    ("target_file", file_value(&v)),
+                                ],
+                            )
                         })
                         .collect();
                     Ok(Value::Depset(Arc::new(Depset::new(
@@ -887,10 +890,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                         .ordered_root_symlinks()
                         .into_iter()
                         .map(|(k, v)| {
-                            mk_struct(vec![
-                                ("path", Value::String(k)),
-                                ("target_file", file_value(&v)),
-                            ])
+                            crate::starlark_rule::mk_builtin(
+                                "SymlinkEntry",
+                                vec![
+                                    ("path", Value::String(k)),
+                                    ("target_file", file_value(&v)),
+                                ],
+                            )
                         })
                         .collect();
                     Ok(Value::Depset(Arc::new(Depset::new(
