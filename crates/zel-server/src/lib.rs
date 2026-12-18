@@ -1685,6 +1685,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             args,
+            &observability::options_description(&parsed),
         );
         let code = inner(self, stdout, stderr);
         self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
@@ -2102,6 +2103,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             cmdline_args,
+            &observability::options_description(&parsed),
         );
         for e in obs.take_setup_errors() {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
@@ -2635,6 +2637,9 @@ impl BlazeRuntime {
                 reporter,
                 &implicit_labels,
             ) {
+                // Actions start finishing before analysis completes, and their `ActionExecuted`
+                // events resolve the primary output under the execroot.
+                obs.set_execroot(stream_execroot.path_string());
                 stream_prep = Some((prep, prep_stderr));
                 stream_session = Some(session);
             }
@@ -2955,13 +2960,21 @@ impl BlazeRuntime {
                 }
             }
         }
+        let analysis_execroot = if stream_session.is_some() {
+            stream_execroot.clone()
+        } else {
+            self.dirs.execroot()
+        };
         obs.analysis_done(
             &patterns,
             &analysis.configured,
             &root_labels,
             config.cpu.as_str(),
             &parsed.compilation_mode,
-            self.dirs.execroot().path_string(),
+            // The execroot the (overlapped) execution runs in: `--enable_bzlmod` is process-global,
+            // so a fresh `self.dirs.execroot()` can name a different directory than the one the
+            // streaming session was started with.
+            analysis_execroot.path_string(),
             &bep_targets,
         );
         // Action events of the overlapped execution were held until analysis was reported.
@@ -3433,6 +3446,12 @@ impl BlazeRuntime {
                 .map(|n| if n < 0 { None } else { Some(n as usize) })
                 .unwrap_or(Some(5000)),
             &test_units,
+            &result_printer::bep_aspects(
+                &parsed,
+                &configured_targets,
+                &build_out.failed_aspects,
+                &build_out.validation_aspect_failures,
+            ),
         );
         // `ExecutionTool.createConvenienceSymlinks`: with several distinct configurations among
         // the requested top-level targets, only a match for the top-level configuration keeps
