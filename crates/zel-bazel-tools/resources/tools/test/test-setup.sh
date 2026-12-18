@@ -115,7 +115,7 @@ export GTEST_TMP_DIR="${TEST_TMPDIR}"
 
 # TODO(ulfjack): Update Gunit to accept XML_OUTPUT_FILE and drop this env
 # variable.
-GUNIT_OUTPUT="xml:${XML_OUTPUT_FILE}"
+export GUNIT_OUTPUT="xml:${XML_OUTPUT_FILE}"
 
 RUNFILES_MANIFEST_FILE="${TEST_SRCDIR}/MANIFEST"
 

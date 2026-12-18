@@ -23,14 +23,18 @@
 #
 # Flags: --coverage_dir=DIR (recursively merges *.dat), --reports_file=FILE (a file listing the
 # tracefiles to merge, one per line; takes precedence over --coverage_dir), --output_file=FILE,
-# --filter_sources=REGEX (repeatable), --source_file_manifest=FILE, --sources_to_replace_file=FILE.
+# --filter_sources=REGEX (repeatable), --source_file_manifest=FILE, --sources_to_replace_file=FILE
+# (`key:value` lines; a duplicate key is fatal), --legacy_branches / --nolegacy_branches (print
+# `BA:<line>,<taken>` instead of `BRDA:`; BA records are always parsed).
 
+legacy=0
 coverage_dir=""
 reports_file=""
 output_file=""
 manifest=""
 replace_file=""
 tmp="${TMPDIR:-/tmp}/lcov_merger.$$"
+TAB=$(printf '\t')
 mkdir -p "$tmp" || exit 1
 trap 'rm -rf "$tmp"' EXIT
 : > "$tmp/filters"
@@ -63,7 +67,9 @@ while [ $# -gt 0 ]; do
     --sources_to_replace_file)
       [ $# -gt 0 ] || { echo "lcov_merger: --sources_to_replace_file requires a value" >&2; exit 1; }
       replace_file="$1"; shift ;;
-    --parse_parallelism=*|--legacy_branches|--nolegacy_branches|--legacy_branches=*) ;;
+    --legacy_branches|--legacy_branches=[Tt][Rr][Uu][Ee]|--legacy_branches=1) legacy=1 ;;
+    --nolegacy_branches|--legacy_branches=[Ff][Aa][Ll][Ss][Ee]|--legacy_branches=0) legacy=0 ;;
+    --parse_parallelism=*) ;;
     --parse_parallelism)
       [ $# -gt 0 ] || { echo "lcov_merger: --parse_parallelism requires a value" >&2; exit 1; }
       shift ;;
@@ -88,12 +94,22 @@ fi
 
 if [ -n "$reports_file" ]; then
   while IFS= read -r f || [ -n "$f" ]; do
-    [ -n "$f" ] && [ -f "$f" ] && printf '%s\n' "$f" >> "$tmp/files"
+    f="${f%"$(printf '\r')"}"
+    [ -n "$f" ] && printf '%s\n' "$f" >> "$tmp/files"
   done < "$reports_file"
 elif [ -d "$coverage_dir" ]; then
   find "$coverage_dir" \( -type f -o -type l \) -name '*.dat' ! -path "$output_file" \
     | LC_ALL=C sort | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done > "$tmp/files"
 fi
+
+# An unreadable tracefile is fatal (the original exits 1 when a tracefile cannot be parsed).
+while IFS= read -r f || [ -n "$f" ]; do
+  [ -n "$f" ] || continue
+  if [ ! -f "$f" ] || [ ! -r "$f" ]; then
+    echo "lcov_merger: File $f could not be parsed due to: cannot read file" >&2
+    exit 1
+  fi
+done < "$tmp/files"
 
 if [ -d "$coverage_dir" ]; then
   find "$coverage_dir" \( -type f -o -type l \) -name '*.gcov' ! -path "$output_file" \
@@ -104,20 +120,38 @@ if [ -d "$coverage_dir" ]; then
     | LC_ALL=C sort | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done > "$tmp/profdata_files"
 fi
 
-if [ -n "$manifest" ] && [ -f "$manifest" ]; then
-  grep -v -e '\.gcno$' -e '\.em$' "$manifest" > "$tmp/manifest" || : > "$tmp/manifest"
+# A given --source_file_manifest always filters; an unreadable one is an empty allow-list.
+: > "$tmp/manifest"
+if [ -n "$manifest" ]; then
   have_manifest=1
+  if [ -f "$manifest" ]; then
+    tr -d '\r' < "$manifest" | grep -v -e '\.gcno$' -e '\.em$' > "$tmp/manifest" || : > "$tmp/manifest"
+  else
+    echo "lcov_merger: Error reading file $manifest: not readable" >&2
+  fi
 else
-  : > "$tmp/manifest"
   have_manifest=0
 fi
-if [ -n "$replace_file" ] && [ -f "$replace_file" ]; then
-  cp "$replace_file" "$tmp/replace"
-else
-  : > "$tmp/replace"
-fi
 
-TAB=$(printf '\t')
+# --sources_to_replace_file: `key:value` lines (String.split(":") drops trailing empty strings;
+# lines that do not yield exactly two parts are ignored; a duplicate key is fatal).
+: > "$tmp/replace"
+if [ -n "$replace_file" ]; then
+  if [ -f "$replace_file" ] && [ -r "$replace_file" ]; then
+    awk -v TAB="$TAB" '
+    { sub(/\r$/, ""); line = $0
+      while (substr(line, length(line), 1) == ":") line = substr(line, 1, length(line) - 1)
+      if (split(line, a, ":") == 2) {
+        if (a[1] in seen) { dup = a[1]; exit }
+        seen[a[1]] = 1
+        print a[1] TAB a[2]
+      } }
+    END { if (dup != "") { print "lcov_merger: duplicate key in sources_to_replace_file: " dup > "/dev/stderr"; exit 1 } }
+    ' "$replace_file" > "$tmp/replace" || exit 1
+  else
+    echo "lcov_merger: Error reading file $replace_file: not readable" >&2
+  fi
+fi
 
 # Convert gcov intermediate text (`*.gcov`) into LCOV records.
 emit_gcov() {
@@ -325,12 +359,12 @@ all_inputs() {
 all_inputs | awk -v T="$TAB" -v FILTERS="$tmp/filters" -v MANIFEST="$tmp/manifest" \
     -v HAVE_MANIFEST="$have_manifest" -v REPLACE="$tmp/replace" '
 BEGIN {
+  SEP = "\001"
   nf = 0
   while ((getline line < FILTERS) > 0) { if (line != "") filt[nf++] = line }
-  nm = 0
-  while ((getline line < MANIFEST) > 0) { man[line] = 1; nm++ }
+  while ((getline line < MANIFEST) > 0) { man[line] = 1 }
   while ((getline line < REPLACE) > 0) {
-    i = index(line, " ")
+    i = index(line, T)
     if (i > 0) rep[substr(line, 1, i - 1)] = substr(line, i + 1)
   }
 }
@@ -339,34 +373,63 @@ function keep(path,   i) {
   if (HAVE_MANIFEST == 1 && !(path in man)) return 0
   return 1
 }
-/^SF:/ { sf = substr($0, 4); if (sf in rep) sf = rep[sf]; seen[sf] = 1; next }
+function isint(x) { return x ~ /^[+-]?[0-9]+$/ }
+# The evaluated flag is sticky per source line (BranchCoverage.evaluatedData); counts are summed.
+function addbr(ln, block, branch, evaluated, cnt,   k) {
+  k = sprintf("%012d", ln + 0) SEP block SEP branch
+  if (evaluated) lineeval[sf, ln + 0] = 1
+  br[sf, k] += cnt; brseen[sf, k] = 1
+}
+{ sub(/\r$/, "") }
+/^SF:/ {
+  lastba = -1
+  sf = substr($0, 4)
+  if (sf == "") next
+  if (sf in rep) sf = rep[sf]
+  seen[sf] = 1; next
+}
+sf == "" { next }
 /^FN:/ {
-  rest = substr($0, 4); c = index(rest, ","); if (c == 0) next
-  ln = substr(rest, 1, c - 1); name = substr(rest, c + 1)
-  if (!((sf SUBSEP name) in fnline)) fnline[sf, name] = ln
-  fnseen[sf, name] = 1; next
+  n = split(substr($0, 4), a, ",")
+  if (n < 2 || n > 3 || (n == 3 && a[3] == "") || a[1] == "" || a[2] == "" || !isint(a[1])) next
+  fnline[sf, a[n]] = a[1] + 0; fnseen[sf, a[n]] = 1; next
 }
 /^FNDA:/ {
-  rest = substr($0, 6); c = index(rest, ","); if (c == 0) next
-  cnt = substr(rest, 1, c - 1) + 0; name = substr(rest, c + 1)
-  fnda[sf, name] += cnt; fnseen[sf, name] = 1; next
+  n = split(substr($0, 6), a, ",")
+  if (n != 2 || a[1] == "" || a[2] == "" || !isint(a[1])) next
+  fnda[sf, a[2]] += a[1]; fndaseen[sf, a[2]] = 1; fnseen[sf, a[2]] = 1; next
 }
 /^DA:/ {
-  n = split(substr($0, 4), a, ","); if (n < 2) next
+  n = split(substr($0, 4), a, ",")
+  if ((n != 2 && n != 3) || a[1] == "" || a[2] == "" || (n == 3 && a[3] == "")) next
+  if (!isint(a[1]) || !isint(a[2])) next
   da[sf, a[1] + 0] += a[2]; daseen[sf, a[1] + 0] = 1; next
 }
 /^BRDA:/ {
-  n = split(substr($0, 6), a, ","); if (n < 4) next
-  k = sprintf("%012d", a[1] + 0) "," a[2] "," a[3]
-  if (a[4] != "-") { brev[sf, k] = 1; br[sf, k] += a[4] } else if (!((sf SUBSEP k) in br)) { br[sf, k] += 0 }
-  brseen[sf, k] = 1; next
+  n = split(substr($0, 6), a, ",")
+  if (n != 4 || a[1] == "" || a[2] == "" || a[3] == "" || a[4] == "" || !isint(a[1])) next
+  if (a[4] == "-") addbr(a[1], a[2], a[3], 0, 0)
+  else if (isint(a[4])) addbr(a[1], a[2], a[3], 1, a[4] + 0)
+  next
+}
+/^BA:/ {
+  n = split(substr($0, 4), a, ",")
+  if (n != 2 || a[1] == "" || a[2] == "" || !isint(a[1]) || !isint(a[2])) next
+  v = a[2] + 0
+  if (v < 0 || v > 2) next
+  if (lastba == a[1] + 0) baidx++; else { baidx = 0; lastba = a[1] + 0 }
+  addbr(a[1], "0", baidx, v != 0, v == 2 ? 1 : 0)
+  next
 }
 END {
   for (key in fnseen) { split(key, p, SUBSEP); if (keep(p[1])) {
-    if ((key in fnline)) print p[1] T 1 T p[2] T fnline[key] ;
-    print p[1] T 2 T p[2] T (key in fnda ? fnda[key] : 0)
+    if (key in fnline) print p[1] T 1 T p[2] T fnline[key]
+    if (key in fndaseen) print p[1] T 2 T p[2] T fnda[key]
   } }
-  for (key in brseen) { split(key, p, SUBSEP); if (keep(p[1])) print p[1] T 3 T p[2] T ((key in brev) ? br[key] : "-") }
+  for (key in brseen) { split(key, p, SUBSEP); if (keep(p[1])) {
+    split(p[2], q, SEP)
+    print p[1] T 3 T p[2] T (((p[1] SUBSEP (q[1] + 0)) in lineeval) ? br[key] : "-")
+  } }
   for (key in daseen) { split(key, p, SUBSEP); if (keep(p[1])) print p[1] T 4 T sprintf("%012d", p[2]) T da[key] }
   for (s in seen) if (keep(s)) print s T 0 T "" T ""
 }' | LC_ALL=C sort -t "$TAB" -k1,1 -k2,2n -k3,3 > "$tmp/merged"
@@ -397,7 +460,7 @@ if [ ! -s "$tmp/merged" ]; then
 fi
 
 # Pass 2: render in LcovPrinter order.
-awk -F "$TAB" '
+awk -F "$TAB" -v LEGACY="$legacy" '
 function flush() {
   if (sf == "") return
   printf "SF:%s\n", sf
@@ -417,7 +480,10 @@ BEGIN { sf = ""; reset() }
   if ($2 == 1) { fn_out = fn_out "FN:" $4 "," $3 "\n" }
   else if ($2 == 2) { fnda_out = fnda_out "FNDA:" $4 "," $3 "\n"; fnf++; if ($4 + 0 > 0) fnh++ }
   else if ($2 == 3) {
-    split($3, b, ","); br_out = br_out "BRDA:" (b[1] + 0) "," b[2] "," b[3] "," $4 "\n"; brf++
+    split($3, b, "\001")
+    if (LEGACY == 1) br_out = br_out "BA:" (b[1] + 0) "," ($4 == "-" ? 0 : ($4 + 0 > 0 ? 2 : 1)) "\n"
+    else br_out = br_out "BRDA:" (b[1] + 0) "," b[2] "," b[3] "," $4 "\n"
+    brf++
     if ($4 != "-" && $4 + 0 > 0) brh++
   }
   else if ($2 == 4) { da_out = da_out "DA:" ($3 + 0) "," $4 "\n"; lf++; if ($4 + 0 > 0) lh++ }
