@@ -14,3 +14,6 @@ java = "temurin-17"
 python = "3.13"
 go = "1.23"
 bazelisk = "1.27.0"
+# Matches third_party/bcr/protobuf/33.4. zel-proto's schema_roundtrip test silently
+# skips its protoc cross-check when protoc is missing, so it must be pinned.
+protoc = "33.4"

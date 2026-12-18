@@ -15,6 +15,7 @@ runs:
   steps:
     - uses: jdx/mise-action@v2
       with:
+        version: 2026.12.10
         install: true
         install_args: ${{ inputs.tools }}
         cache: true
