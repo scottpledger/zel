@@ -365,7 +365,10 @@ fn expand_configs_recursive(
     let mut i = 0;
     while i < args.len() {
         let arg = &args[i];
-        if arg == "--" {
+        // The residue separator ends expansion only for the command line itself; inside an rc
+        // config chunk (`ConfigExpander.getExpansion`) `--` is an ordinary token and later
+        // `--config` references are still expanded.
+        if arg == "--" && config_ancestor_set.is_empty() {
             // Residue separator; don't expand any options after --
             out.extend_from_slice(&args[i..]);
             break;
@@ -512,6 +515,31 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("expanded more than once: [zeta, alpha]")),
             "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn double_dash_in_rc_config_chunk_does_not_stop_expansion() {
+        let mut config = BazelrcConfig::default();
+        config.sections.insert(
+            "build:a".to_string(),
+            vec![
+                ("--".to_string(), "rc".to_string()),
+                ("--config=b".to_string(), "rc".to_string()),
+            ],
+        );
+        config.sections.insert(
+            "build:b".to_string(),
+            vec![("--verbose_failures".to_string(), "rc".to_string())],
+        );
+        let args: Vec<String> = ["--config=a", "--", "--config=b"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (expanded, _) = expand_command_args(&config, "build", &args).unwrap();
+        assert_eq!(
+            expanded,
+            vec!["--", "--verbose_failures", "--", "--config=b"]
         );
     }
 
