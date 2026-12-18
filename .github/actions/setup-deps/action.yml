@@ -11,16 +11,25 @@ runs:
         distribution: temurin
         java-version: "17"
 
-    # setup-python's macOS installer writes to /Users/runner/hostedtoolcache unless
-    # AGENT_TOOLSDIRECTORY is set; self-hosted runners don't set it. Point it at the
-    # runner's own tool cache (identical to the default on GitHub-hosted runners).
-    - name: Point tool cache at the runner's tool directory
-      shell: bash
-      run: echo "AGENT_TOOLSDIRECTORY=${RUNNER_TOOL_CACHE}" >> "$GITHUB_ENV"
-
+    # actions/setup-python cannot run on self-hosted macOS: its installer hard-codes
+    # AGENT_TOOLSDIRECTORY=/Users/runner/hostedtoolcache, which doesn't exist or isn't
+    # writable there. Use uv to install the same Python version on macOS instead.
     - uses: actions/setup-python@v5
+      if: runner.os != 'macOS'
       with:
         python-version: "3.13"
+
+    - uses: astral-sh/setup-uv@v5
+      if: runner.os == 'macOS'
+
+    - name: Install Python 3.13 with uv (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: |
+        set -euo pipefail
+        uv python install 3.13
+        PY="$(uv python find 3.13)"
+        echo "$(dirname "$PY")" >> "$GITHUB_PATH"
 
     - uses: actions/setup-go@v5
       with:
