@@ -38,6 +38,8 @@ pub struct ExternalOptions {
     pub isolated_extension_usages: bool,
     pub experimental_sibling_repository_layout: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
+    pub incompatible_stop_exporting_language_modules: bool,
+    pub incompatible_enable_proto_toolchain_resolution: bool,
     pub incompatible_no_implicit_watch_label: bool,
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// `--incompatible_require_repo_extension_metadata`: `false`, `all` or `root`.
@@ -69,6 +71,8 @@ impl Default for ExternalOptions {
             isolated_extension_usages: false,
             experimental_sibling_repository_layout: false,
             incompatible_enable_deprecated_label_apis: true,
+            incompatible_stop_exporting_language_modules: false,
+            incompatible_enable_proto_toolchain_resolution: true,
             incompatible_no_implicit_watch_label: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             require_repo_extension_metadata: "false".to_string(),
@@ -1185,6 +1189,18 @@ impl Rt {
         );
         ctx.static_names = true;
         ctx.static_universe = BZL_BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+        // `--incompatible_stop_exporting_language_modules`: `android_common` is only available to
+        // `.bzl` files of `@rules_android` (same guard as the package loader).
+        if self.opts.incompatible_stop_exporting_language_modules
+            && !zel_packages::loader::is_rules_android_repo(repo)
+        {
+            ctx.static_universe.retain(|n| n != "android_common");
+            ctx.globals.remove("android_common");
+            ctx.guarded_globals.insert(
+                "android_common".to_string(),
+                zel_packages::loader::ANDROID_COMMON_GUARD_ERROR.to_string(),
+            );
+        }
         let eval_res = {
             let _phase = EvalPhaseGuard::enter(EvalPhase::BzlInit(Arc::clone(&ctx.module_env)));
             ctx.eval_file_checked(&src, None)
@@ -1304,6 +1320,10 @@ impl Rt {
         cfg.sibling_repository_layout = self.opts.experimental_sibling_repository_layout;
         cfg.incompatible_enable_deprecated_label_apis =
             self.opts.incompatible_enable_deprecated_label_apis;
+        cfg.incompatible_stop_exporting_language_modules =
+            self.opts.incompatible_stop_exporting_language_modules;
+        cfg.incompatible_enable_proto_toolchain_resolution =
+            self.opts.incompatible_enable_proto_toolchain_resolution;
         // Helper .bzl files evaluated by the loader call repository rules and `repository_ctx` /
         // `module_ctx` methods; those belong to this runtime.
         let rt_o = Arc::downgrade(self);

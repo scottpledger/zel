@@ -2684,7 +2684,8 @@ mod tests {
             r#"{"type":"local_path","path":"/nonexistent"}"#,
         );
 
-        // Compatibility conflict when root wants compat 1 and consumer wants compat 2 without max_compatibility_level.
+        // Bazel 9: `compatibility_level` and `max_compatibility_level` are no-ops, so root's
+        // lib@1.0 and consumer's lib@2.0 never conflict; the higher version is selected.
         let ws = tmpdir("ws_compat");
         write(
             &ws,
@@ -2693,14 +2694,11 @@ mod tests {
         );
         let mut o = opts(&ws, &url);
         o.check_direct_dependencies = CheckMode::Off;
-        let err = resolve(&o).unwrap_err();
-        assert!(
-            err.message.contains("compatibility level"),
-            "{}",
-            err.message
-        );
+        let res = resolve(&o).unwrap();
+        let lib_key = res.dep_graph.keys.iter().find(|k| k.name == "lib").unwrap();
+        assert_eq!(lib_key.version.to_string(), "2.0");
 
-        // Setting max_compatibility_level = 2 allows upgrading to lib@2.0 (compat 2).
+        // `max_compatibility_level` is accepted (root gets a warning) and changes nothing.
         write(
             &ws,
             "MODULE.bazel",
@@ -2709,6 +2707,10 @@ mod tests {
         let res = resolve(&o).unwrap();
         let lib_key = res.dep_graph.keys.iter().find(|k| k.name == "lib").unwrap();
         assert_eq!(lib_key.version.to_string(), "2.0");
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("'max_compatibility_level' in bazel_dep() is a no-op")));
 
         // Prerelease-aware bazel_version_satisfies and module_mirrors parsing.
         assert!(!bazel_version_satisfies("9.0.0-pre.1", ">=9.0.0"));

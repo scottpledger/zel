@@ -159,6 +159,8 @@ pub struct OptionValueDescription {
     pub raw_values: Vec<String>,
     pub value: OptionValue,
     pub priority: OptionPriority,
+    /// Priority of each entry of `raw_values` (they differ for repeated `allow_multiple` options).
+    pub value_priorities: Vec<OptionPriority>,
     pub source: String,
     pub expanded_from: Option<&'static str>,
     pub implicit_dependent: Option<&'static str>,
@@ -173,11 +175,13 @@ impl OptionValueDescription {
         priority: OptionPriority,
         source: String,
     ) -> Self {
+        let value_priorities = vec![priority.clone(); raw_values.len()];
         Self {
             definition,
             raw_values,
             value,
             priority,
+            value_priorities,
             source,
             expanded_from: None,
             implicit_dependent: None,

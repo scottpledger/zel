@@ -306,7 +306,8 @@ impl BlazeRuntime {
             }
             popts.aspect_params = aspect_params;
             if aquery && !popts.include_pruned_inputs {
-                if let Ok(cache) = self.action_cache.lock() {
+                {
+                    let cache = &*self.action_cache;
                     popts.cached_used_inputs = cache
                         .discovered_inputs_by_output()
                         .into_iter()

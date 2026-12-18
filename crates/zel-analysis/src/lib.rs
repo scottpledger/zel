@@ -84,6 +84,10 @@ pub struct BuildConfigurationKey {
     pub options: BTreeMap<String, String>,
     /// `--platforms` (target platform labels).
     pub platforms: Vec<String>,
+    /// `affected by Starlark transition` (`CoreOptions.affectedByStarlarkTransition`): the sorted
+    /// names of options Starlark transitions changed under the `legacy` naming scheme, plus the
+    /// exec transition's diff with `--experimental_exec_configuration_distinguisher=diff_to_affected`.
+    pub affected_by_starlark_transition: std::collections::BTreeSet<String>,
     /// `platform_suffix` the exec transition fixed for `--experimental_exec_configuration_distinguisher=full_hash`
     /// (`exec-<hash of the configuration at exec time>`); later transitions do not change it.
     pub exec_platform_suffix: Option<String>,
@@ -330,6 +334,7 @@ impl BuildConfigurationKey {
             options: BTreeMap::new(),
             platforms: Vec::new(),
             exec_platform_suffix: None,
+            affected_by_starlark_transition: std::collections::BTreeSet::new(),
             exec_baseline: None,
             transition_changes: BTreeMap::new(),
             transition_baseline: BTreeMap::new(),
@@ -543,6 +548,8 @@ impl BuildConfigurationKey {
         let base = self.to_exec_on_host_platform();
         let mut untrimmed = base.clone();
         untrimmed.keep_test_exec = true;
+        // The untrimmed variant's exec transition ran on an untrimmed source (full_hash covers it).
+        untrimmed.refreeze_exec_suffix(false);
         let mut java = base;
         java.options.insert(
             "java_runtime_version".to_string(),
@@ -576,7 +583,7 @@ impl BuildConfigurationKey {
     /// top-level configuration.
     pub fn to_exec_for(&self, exec_platform: &str) -> Self {
         self.try_to_exec_for(exec_platform)
-            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).freeze_exec_suffix())
+            .unwrap_or_else(|_| self.to_exec_for_builtin(exec_platform).finish_exec(self))
     }
 
     /// Like [`to_exec_for`](Self::to_exec_for) but reports a custom
@@ -593,23 +600,72 @@ impl BuildConfigurationKey {
         }
         let exec = self.to_exec_for_builtin(exec_platform);
         self.apply_custom_exec_config(exec)
-            .map(Self::freeze_exec_suffix)
+            .map(|e| e.finish_exec(self))
+    }
+
+    /// `--experimental_exec_configuration_distinguisher=diff_to_affected` (legacy naming only):
+    /// the exec transition adds every option that differs from the source configuration to
+    /// `affected by Starlark transition` (`FunctionTransitionUtil.getAffectedByStarlarkTransitionViaDiff`).
+    fn record_affected_via_diff(&mut self, source: &Self) {
+        let is = |k: &BuildConfigurationKey, name: &str, want: &str| {
+            k.option_str(name)
+                .is_some_and(|v| v.eq_ignore_ascii_case(want))
+        };
+        if !is(
+            self,
+            "experimental_exec_configuration_distinguisher",
+            "diff_to_affected",
+        ) {
+            return;
+        }
+        let to = self.untrimmed_build_options();
+        let mut base = source.untrimmed_build_options();
+        if !to.fragments.contains_key(build_options::TEST_OPTIONS) {
+            base = base.trim_test_configuration();
+        }
+        let (native, starlark) = to.diff_against(&base);
+        for name in native {
+            self.affected_by_starlark_transition
+                .insert(format!("//command_line_option:{name}"));
+        }
+        self.affected_by_starlark_transition.extend(starlark);
     }
 
     /// Fixes `platform_suffix` for `--experimental_exec_configuration_distinguisher=full_hash`
     /// once the whole exec transition (built-in rewrite plus any custom transition) has run.
-    fn freeze_exec_suffix(mut self) -> Self {
+    fn finish_exec(mut self, source: &Self) -> Self {
+        self.record_affected_via_diff(source);
+        self.refreeze_exec_suffix(source.trims_tests());
+        self
+    }
+
+    /// Whether this configuration's options are test-trimmed (`TestTrimmingTransition`), as
+    /// [`build_options`](Self::build_options) decides.
+    fn trims_tests(&self) -> bool {
+        if self.core_only {
+            return false;
+        }
+        let trim = self
+            .untrimmed_build_options()
+            .get("trim_test_configuration")
+            .map(|v| v.display())
+            != Some("false".to_string());
+        trim && !((self.keep_test && !self.is_exec) || self.keep_test_exec)
+    }
+
+    /// Recomputes the frozen `full_hash` suffix for a source configuration that was (not)
+    /// test-trimmed.
+    fn refreeze_exec_suffix(&mut self, source_trimmed: bool) {
         self.exec_platform_suffix = None;
         if self
             .option_str("experimental_exec_configuration_distinguisher")
             .is_some_and(|d| d.eq_ignore_ascii_case("full_hash"))
         {
             self.exec_platform_suffix = self
-                .untrimmed_build_options()
+                .untrimmed_options_for(Some(source_trimmed))
                 .get("platform_suffix")
                 .map(|v| v.display());
         }
-        self
     }
 
     fn to_exec_for_builtin(&self, exec_platform: &str) -> Self {
@@ -949,6 +1005,7 @@ impl BuildConfigurationKey {
         let mut b = self.clone();
         b.is_exec = false;
         b.exec_baseline = None;
+        b.affected_by_starlark_transition.clear();
         b.transition_changes.clear();
         b.transition_baseline.clear();
         b.post_exec.clear();
@@ -1014,11 +1071,7 @@ impl BuildConfigurationKey {
         if scheme == OutputDirectoryNamingScheme::Legacy {
             // `affected by Starlark transition`: every option a Starlark transition ever touched,
             // hashed with its current value (no explicit-in-output-path exclusions).
-            for k in self
-                .transition_baseline
-                .keys()
-                .chain(self.transition_changes.keys())
-            {
+            for k in &self.affected_by_starlark_transition {
                 match k.strip_prefix("//command_line_option:") {
                     Some(name) => chosen_native.push(name.to_string()),
                     None => chosen_starlark.push(k.clone()),
@@ -1303,6 +1356,12 @@ impl BuildConfigurationKey {
     /// test-capable target configuration (all fragments incl. `TestOptions`); for exec
     /// configurations the result of the exec transition (already test-trimmed).
     pub fn untrimmed_build_options(&self) -> build_options::BuildOptions {
+        self.untrimmed_options_for(None)
+    }
+
+    /// [`untrimmed_build_options`](Self::untrimmed_build_options); `source_trimmed` overrides whether
+    /// an exec configuration's source was test-trimmed (default: it was unless `keep_test_exec`).
+    fn untrimmed_options_for(&self, source_trimmed: Option<bool>) -> build_options::BuildOptions {
         use build_options::{find_option, BuildOptions, ConfigValue};
         let host_cpu = build_options::auto_host_cpu();
         let mut o = BuildOptions::defaults(host_cpu);
@@ -1453,6 +1512,17 @@ impl BuildConfigurationKey {
                 o.scopes.insert(label.to_string(), scope.clone());
             }
         }
+        if !self.is_exec && !self.affected_by_starlark_transition.is_empty() {
+            o.set(
+                "affected by starlark transition",
+                ConfigValue::List(
+                    self.affected_by_starlark_transition
+                        .iter()
+                        .cloned()
+                        .collect(),
+                ),
+            );
+        }
         o.normalize();
         if self.is_exec {
             let platform = self
@@ -1460,7 +1530,14 @@ impl BuildConfigurationKey {
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "@@platforms//host:host".to_string());
-            let mut e = o.exec(&platform);
+            // The source configuration is test-trimmed unless the exec transition applies directly
+            // to a test target's attribute (`TestTrimmingTransition` runs after the exec transition
+            // on the exec result, so `full_hash` covers the source's trimming state).
+            let source_trimmed = source_trimmed.unwrap_or_else(|| {
+                !self.keep_test_exec
+                    && o.get("trim_test_configuration").map(|v| v.display()) != Some("false".into())
+            });
+            let mut e = o.exec_trimmed(&platform, source_trimmed);
             for (name, raw) in &self.post_exec {
                 if let Some((_, opt)) = find_option(name) {
                     let is_list = build_options::is_list_option(opt);
@@ -1503,6 +1580,17 @@ impl BuildConfigurationKey {
             }
             if let Some(sfx) = &self.exec_platform_suffix {
                 e.set("platform_suffix", ConfigValue::Scalar(sfx.clone()));
+            }
+            if !self.affected_by_starlark_transition.is_empty() {
+                e.set(
+                    "affected by starlark transition",
+                    ConfigValue::List(
+                        self.affected_by_starlark_transition
+                            .iter()
+                            .cloned()
+                            .collect(),
+                    ),
+                );
             }
             e.normalize();
             return e;
@@ -3537,32 +3625,68 @@ mod tests {
     fn legacy_naming_scheme_hashes_affected_options_with_current_values() {
         let host_cpu = build_options::auto_host_cpu();
         let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
-        cfg.transition_baseline
-            .insert("//command_line_option:copt".into(), Some("[]".into()));
-        cfg.transition_changes
-            .insert("//command_line_option:copt".into(), "[-O2]".into());
-        // Default (dynamic baseline): the diff drives the hash.
-        let default_name = cfg.mnemonic();
         with_naming_scheme(&mut cfg, "legacy");
-        let expected = format!(
-            "{host_cpu}-fastbuild-{}",
-            transition_directory_name_fragment(["//command_line_option:copt=[-O2]"])
+        // No transition, no hash.
+        assert_eq!(cfg.mnemonic(), format!("{host_cpu}-fastbuild"));
+        // A touched option is hashed with its current value, even when it went back to the
+        // baseline (`affected by Starlark transition` never shrinks).
+        cfg.native.insert(
+            "copt".into(),
+            NativeSetting {
+                raw: "-O2".into(),
+                value: build_options::ConfigValue::List(vec!["-O2".into()]),
+            },
         );
-        assert_eq!(cfg.mnemonic(), expected);
-        assert_eq!(cfg.mnemonic(), default_name);
-        // A touched option whose value went back to the baseline is still part of the hash in
-        // legacy mode (`affected by Starlark transition` never shrinks).
-        cfg.transition_changes.clear();
+        cfg.affected_by_starlark_transition
+            .insert("//command_line_option:copt".into());
         assert_eq!(
             cfg.mnemonic(),
             format!(
                 "{host_cpu}-fastbuild-{}",
-                transition_directory_name_fragment(["//command_line_option:copt=[]"])
+                transition_directory_name_fragment(["//command_line_option:copt=[-O2]"])
             )
         );
-        // No transition, no hash.
-        cfg.transition_baseline.clear();
-        assert_eq!(cfg.mnemonic(), format!("{host_cpu}-fastbuild"));
+        // The option itself is part of the configuration (and its checksum).
+        let opts = cfg.build_options();
+        assert_eq!(
+            opts.get("affected by starlark transition")
+                .map(|v| v.display()),
+            Some("[//command_line_option:copt]".to_string())
+        );
+    }
+
+    #[test]
+    fn exec_distinguisher_diff_to_affected_records_exec_diff_and_option() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        cfg.native.insert(
+            "experimental_exec_configuration_distinguisher".into(),
+            NativeSetting {
+                raw: "diff_to_affected".into(),
+                value: build_options::ConfigValue::Scalar("DIFF_TO_AFFECTED".into()),
+            },
+        );
+        // Without the exec transition nothing is affected.
+        assert!(cfg.affected_by_starlark_transition.is_empty());
+        let exec = cfg.to_exec();
+        assert!(exec
+            .affected_by_starlark_transition
+            .contains("//command_line_option:is exec configuration"));
+        let opts = exec.untrimmed_build_options();
+        let listed = opts
+            .get("affected by starlark transition")
+            .unwrap()
+            .display();
+        assert!(
+            listed.contains("//command_line_option:is exec configuration"),
+            "{listed}"
+        );
+        // Legacy naming hashes the affected options (current values) into the exec directory.
+        with_naming_scheme(&mut cfg, "legacy");
+        assert!(cfg.to_exec().mnemonic().contains("-exec-ST-"));
+        // The default distinguisher leaves `affected by Starlark transition` alone.
+        let plain = BuildConfigurationKey::target(host_cpu, "fastbuild").to_exec();
+        assert!(plain.affected_by_starlark_transition.is_empty());
     }
 
     #[test]
@@ -3595,6 +3719,75 @@ mod tests {
     }
 
     #[test]
+    fn full_hash_covers_test_options_only_for_untrimmed_sources() {
+        let host_cpu = build_options::auto_host_cpu();
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        cfg.native.insert(
+            "experimental_exec_configuration_distinguisher".into(),
+            NativeSetting {
+                raw: "full_hash".into(),
+                value: build_options::ConfigValue::Scalar("FULL_HASH".into()),
+            },
+        );
+        let trimmed = cfg.to_exec().base_mnemonic();
+        // A test rule keeps `TestOptions`: its exec transition hashes the untrimmed options.
+        let mut test_cfg = cfg.clone();
+        test_cfg.keep_test = true;
+        let untrimmed = test_cfg.to_exec().base_mnemonic();
+        assert_ne!(trimmed, untrimmed);
+        // The coverage tools' untrimmed exec variant follows the same rule.
+        let tools = cfg.coverage_tool_configs();
+        assert_eq!(tools[0].base_mnemonic(), untrimmed);
+        assert_eq!(tools[1].base_mnemonic(), trimmed);
+    }
+
+    #[test]
+    fn full_hash_suffix_matches_bazel_9_3_2() {
+        // Observed with Bazel 9.3.2 (`bazel build --copt=-DX
+        // --experimental_exec_configuration_distinguisher=full_hash` of an exec-attribute rule on
+        // linux x86_64): the exec directory is `k8-opt-exec-D7482F64`, hashed over the test-trimmed
+        // exec options with `platform_suffix = ""`.
+        let host_cpu = build_options::auto_host_cpu();
+        if host_cpu != "k8" {
+            return;
+        }
+        let mut cfg = BuildConfigurationKey::target(host_cpu, "fastbuild");
+        let native = |cfg: &mut BuildConfigurationKey, n: &str, raw: &str, v| {
+            cfg.native.insert(
+                n.into(),
+                NativeSetting {
+                    raw: raw.into(),
+                    value: v,
+                },
+            );
+        };
+        native(
+            &mut cfg,
+            "experimental_exec_configuration_distinguisher",
+            "full_hash",
+            build_options::ConfigValue::Scalar("FULL_HASH".into()),
+        );
+        native(
+            &mut cfg,
+            "copt",
+            "-DX",
+            build_options::ConfigValue::List(vec!["-DX".into()]),
+        );
+        native(
+            &mut cfg,
+            "flag_alias",
+            "aliases",
+            build_options::ConfigValue::List(vec![
+                "build_python_zip=@@rules_python+//python/config_settings:build_python_zip".into(),
+                "experimental_python_import_all_repositories=@@rules_python+//python/config_settings:experimental_python_import_all_repositories".into(),
+                "incompatible_default_to_explicit_init_py=@@rules_python+//python/config_settings:incompatible_default_to_explicit_init_py".into(),
+                "python_path=@@rules_python+//python/config_settings:python_path".into()
+            ]),
+        );
+        assert_eq!(cfg.to_exec().base_mnemonic(), "k8-opt-exec-D7482F64");
+    }
+
+    #[test]
     fn exec_configuration_distinguisher_full_hash_names_exec_dir_after_options_hash() {
         let host_cpu = build_options::auto_host_cpu();
         let mut cfg = BuildConfigurationKey::target(host_cpu, "opt");
@@ -3613,7 +3806,7 @@ mod tests {
         let suffix = opts.get("platform_suffix").unwrap().display();
         let hash = suffix.strip_prefix("exec-").expect("exec-<hash> suffix");
         // `exec-%X` of `BuildOptions.hashCode()` taken with `platform_suffix = ""`.
-        let mut hashed = opts.clone();
+        let mut hashed = opts.trim_test_configuration();
         hashed.set(
             "platform_suffix",
             build_options::ConfigValue::Scalar(String::new()),
