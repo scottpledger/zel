@@ -616,6 +616,11 @@ impl Action {
 
     /// Whether `self` and `other` originate from the same `Action::new` registration
     /// (`previousAction == action` in `MapBasedActionGraph.registerAction`).
+    /// Identity of this action instance (equal for clones of one registered action).
+    pub fn instance_key(&self) -> u64 {
+        self.instance_id.0
+    }
+
     pub fn same_instance(&self, other: &Action) -> bool {
         self.instance_id.0 == other.instance_id.0
     }
@@ -1802,7 +1807,7 @@ fn diff_artifact_lists(sb: &mut String, label: &str, a: &[Artifact], b: &[Artifa
 }
 
 /// `ActionConflictException.debugSuffix` (matching Bazel's conflict diagnostics).
-fn debug_suffix(a: &Action, b: &Action) -> String {
+pub(crate) fn debug_suffix(a: &Action, b: &Action) -> String {
     let mut sb = String::new();
     detail(
         &mut sb,
@@ -1991,6 +1996,75 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    fn target_with(label: &str, actions: Vec<Action>) -> std::sync::Arc<crate::ConfiguredTarget> {
+        let mut ct = crate::ConfiguredTarget::new(
+            Label::parse_canonical(label).unwrap(),
+            crate::BuildConfigurationKey::default(),
+            "genrule".into(),
+        );
+        ct.typed_actions = actions;
+        std::sync::Arc::new(ct)
+    }
+
+    #[test]
+    fn conflict_index_matches_batch_detection_across_targets() {
+        let a = write("//a:b", "a/x", "1");
+        let same = write("//a:c", "a/x", "1");
+        let differing = write("//a:d", "a/x", "2");
+        let prefix = write("//a:e", "a/x/y", "1");
+        let fine = write("//a:f", "a/z", "1");
+        let targets = [
+            target_with("//a:b", vec![a.clone()]),
+            target_with("//a:c", vec![same.clone()]),
+            target_with("//a:d", vec![differing.clone()]),
+            target_with("//a:e", vec![prefix.clone()]),
+            target_with("//a:f", vec![fine.clone()]),
+        ];
+        let mut index = crate::conflict_index::ConflictIndex::new();
+        let mut incremental = Vec::new();
+        for t in &targets {
+            incremental.extend(index.add_target(t.clone()));
+        }
+        let batch = collect_action_conflicts([&a, &same, &differing, &prefix, &fine]);
+        let mut inc_msgs: Vec<_> = incremental
+            .iter()
+            .map(|c| c.conflict.message.clone())
+            .collect();
+        let mut batch_msgs: Vec<_> = batch.iter().map(|c| c.conflict.message.clone()).collect();
+        inc_msgs.sort();
+        batch_msgs.sort();
+        assert_eq!(inc_msgs, batch_msgs);
+        assert_eq!(inc_msgs.len(), 5, "{inc_msgs:?}");
+        // Entries repeating a message are merged; the affected actions then equal the batch's.
+        let affected = |cs: &[ConflictingActions]| {
+            let mut m = std::collections::BTreeMap::<String, usize>::new();
+            for c in cs {
+                *m.entry(c.conflict.message.clone()).or_default() += c.actions.len();
+            }
+            m
+        };
+        assert_eq!(affected(&incremental), affected(&batch));
+    }
+
+    #[test]
+    fn conflict_index_reports_conflicts_only_for_the_target_that_introduces_them() {
+        let mut index = crate::conflict_index::ConflictIndex::new();
+        assert!(index
+            .add_target(target_with("//a:b", vec![write("//a:b", "a/x", "1")]))
+            .is_empty());
+        // The same action instance reached through another target is not a conflict.
+        let shared = write("//a:s", "a/shared", "1");
+        assert!(index
+            .add_target(target_with("//a:s", vec![shared.clone()]))
+            .is_empty());
+        assert!(index
+            .add_target(target_with("//a:t", vec![shared]))
+            .is_empty());
+        let c = index.add_target(target_with("//a:c", vec![write("//a:c", "a/x", "2")]));
+        assert_eq!(c.len(), 1);
+        assert!(!c[0].conflict.is_prefix_conflict);
     }
 
     #[test]
