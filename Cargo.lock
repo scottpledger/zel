@@ -1189,6 +1189,7 @@ version = "0.0.1"
 name = "zel-builtins"
 version = "0.0.1"
 dependencies = [
+ "zel-options",
  "zel-starlark",
  "zel-util",
 ]

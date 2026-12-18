@@ -129,10 +129,6 @@ pub(crate) fn builtins_module(predeclared: &BTreeMap<String, Value>) -> Value {
         ),
         ("py_builtins", stubs("py_builtins", PY_BUILTINS_NATIVES)),
         (
-            "get_flag",
-            Value::BuiltinFunction("host:builtins.get_flag".into()),
-        ),
-        (
             "java_common_internal_do_not_use",
             stubs(
                 "java_common_internal_do_not_use",
@@ -144,6 +140,10 @@ pub(crate) fn builtins_module(predeclared: &BTreeMap<String, Value>) -> Value {
     let native = predeclared.get("native").cloned().unwrap_or(Value::None);
     mk_struct(vec![
         ("internal", internal),
+        (
+            "get_flag",
+            Value::BuiltinFunction("host:builtins.get_flag".into()),
+        ),
         ("toplevel", toplevel),
         ("native", native),
     ])

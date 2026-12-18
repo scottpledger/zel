@@ -69,7 +69,40 @@ fn frozen_str_list(items: Vec<String>) -> Value {
 }
 
 /// `host:builtins.<ns>.<fn>`.
+/// `BuiltinsInternalModule.get_flag(name, default = unbound)`: the value of a Starlark semantics
+/// flag. `overridden(flag)` supplies the effective value when it was set; otherwise the flag's
+/// default is used. An unknown flag yields `default` (an error when none was given).
+pub fn get_flag(
+    pos: &[Value],
+    kw: &Kwargs,
+    overridden: &dyn Fn(&str) -> Option<String>,
+) -> Result<Value, StarlarkError> {
+    use zel_options::semantics_info::{semantics_flag_default, SemanticsFlagDefault};
+    let name = match kw.get("name").or_else(|| pos.first()) {
+        Some(Value::String(s)) => s.clone(),
+        _ => return Err(StarlarkError("get_flag() expected a string argument: name".into())),
+    };
+    let default = kw.get("default").or_else(|| pos.get(1));
+    let Some((flag, d)) = semantics_flag_default(&name) else {
+        return default
+            .cloned()
+            .ok_or_else(|| StarlarkError(format!("get_flag(): unknown flag '{name}'")));
+    };
+    let set = overridden(flag);
+    Ok(match d {
+        SemanticsFlagDefault::Bool(b) => Value::Bool(match set.as_deref() {
+            Some("true") => true,
+            Some("false") => false,
+            _ => b,
+        }),
+        SemanticsFlagDefault::Str(s) => Value::String(set.unwrap_or_else(|| s.to_string())),
+    })
+}
+
 pub fn call(rest: &str, pos: Vec<Value>, _kw: Kwargs) -> Result<Value, StarlarkError> {
+    if rest == "get_flag" {
+        return get_flag(&pos, &_kw, &|_| None);
+    }
     if let Some(v) = flag_native(rest) {
         return Ok(v);
     }
@@ -265,5 +298,37 @@ mod tests {
             BTreeMap::new()
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod get_flag_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn s(x: &str) -> Value {
+        Value::String(x.into())
+    }
+
+    #[test]
+    fn get_flag_semantics() {
+        let none = BTreeMap::new();
+        let unset = |_: &str| None;
+        assert!(matches!(
+            get_flag(&[s("experimental_builtins_dummy")], &none, &unset),
+            Ok(Value::Bool(false))
+        ));
+        let set = |f: &str| (f == "experimental_builtins_dummy").then(|| "true".to_string());
+        assert!(matches!(
+            get_flag(&[s("experimental_builtins_dummy")], &none, &set),
+            Ok(Value::Bool(true))
+        ));
+        // Unknown flags fall back to the default argument, else error.
+        assert!(matches!(
+            get_flag(&[s("no_such_flag_xyz"), Value::Bool(true)], &none, &unset),
+            Ok(Value::Bool(true))
+        ));
+        assert!(get_flag(&[s("no_such_flag_xyz")], &none, &unset).is_err());
+        assert!(get_flag(&[], &none, &unset).is_err());
     }
 }
