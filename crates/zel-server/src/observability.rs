@@ -572,11 +572,11 @@ impl ActionListener for ActionObserver {
                     .unwrap_or(a.id.as_str());
                 if !er.is_empty() && !rel.is_empty() {
                     let candidate = format!("{er}/{rel}");
-                    std::fs::metadata(&candidate)
-                        .ok()
-                        .filter(|m| m.is_file())
-                        .map(|_| candidate)
+                    let md = std::fs::metadata(&candidate);
+                    eprintln!("ZELDBG candidate={candidate} md={md:?} outputs={:?} id={}", a.outputs, a.id);
+                    md.ok().filter(|m| m.is_file()).map(|_| candidate)
                 } else {
+                    eprintln!("ZELDBG er={er:?} rel={rel:?}");
                     None
                 }
             } else {
