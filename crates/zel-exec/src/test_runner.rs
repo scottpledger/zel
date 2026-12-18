@@ -838,6 +838,8 @@ pub struct TestExec<'a> {
     /// Whether `--cache_test_results` allows caching this test (`StandaloneTestStrategy` injects
     /// `no-cache` into execution info when false).
     pub cache_results: bool,
+    /// An `exclusive` test needs the machine to itself, so its shards run one at a time.
+    pub exclusive: bool,
     /// Live output sink when `--test_output=streamed` is active.
     pub streamed_out: Option<zel_sandbox::StreamOutHook>,
 }
@@ -1608,7 +1610,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
             .filter(|s| !cancelled_shards.contains(s))
             .collect();
         let outcomes: Box<dyn Iterator<Item = (u32, std::io::Result<UnitOutcome>)> + '_> =
-            if exec.is_some() && shard_list.len() > 1 {
+            if exec.is_some_and(|e| !e.exclusive) && shard_list.len() > 1 {
                 let results: Vec<(u32, std::io::Result<UnitOutcome>)> = std::thread::scope(|sc| {
                     let handles: Vec<_> = shard_list
                         .iter()
