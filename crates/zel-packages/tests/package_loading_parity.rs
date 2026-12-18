@@ -1909,3 +1909,95 @@ fn android_common_is_guarded_by_stop_exporting_language_modules() {
         "{msg}"
     );
 }
+
+#[test]
+fn function_transition_allowlist_attribute_validation() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(
+        &fs,
+        &root,
+        "pkg/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+
+def _t(settings, attr):
+    return {"//command_line_option:cpu": "k8"}
+
+t = transition(implementation = _t, inputs = [], outputs = ["//command_line_option:cpu"])
+
+ALLOW = "//tools/allowlists/function_transition_allowlist"
+
+ok_attr = rule(implementation = _impl, attrs = {
+    "dep": attr.label(cfg = t),
+    "_allowlist_function_transition": attr.label(default = ALLOW),
+})
+ok_rule = rule(implementation = _impl, cfg = t, attrs = {
+    "_allowlist_function_transition": attr.label(default = ALLOW),
+})
+no_allowlist = rule(implementation = _impl, attrs = {"dep": attr.label(cfg = t)})
+exec_only = rule(implementation = _impl, attrs = {"dep": attr.label(cfg = "exec")})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "pkg/BUILD",
+        "load(':defs.bzl', 'ok_attr', 'ok_rule', 'no_allowlist', 'exec_only')\nok_attr(name = 'a')\nok_rule(name = 'b')\nno_allowlist(name = 'c')\nexec_only(name = 'd')\n",
+    );
+    let load = |bzl: &str| {
+        write(&fs, &root, "bad/defs.bzl", bzl);
+        write(
+            &fs,
+            &root,
+            "bad/BUILD",
+            "load(':defs.bzl', 'r')\nr(name = 'x')\n",
+        );
+        let resolver = SimpleRepoResolver::new(root.clone());
+        let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+        cfg.use_prelude = false;
+        let loader = PackageLoader::new(cfg);
+        match loader.load_package(&PackageIdentifier::create_in_main_repo("bad").unwrap()) {
+            Ok(pkg) => format!("{:?}", pkg.events),
+            Err(e) => format!("{e:?}"),
+        }
+    };
+    let resolver = SimpleRepoResolver::new(root.clone());
+    let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+    cfg.use_prelude = false;
+    let loader = PackageLoader::new(cfg);
+    let pkg = loader
+        .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())
+        .unwrap();
+    assert!(!pkg.contains_errors, "{:?}", pkg.events);
+
+    let unused = load(
+        "def _impl(ctx):\n    return [DefaultInfo()]\nr = rule(implementation = _impl, attrs = {'_allowlist_function_transition': attr.label(default = '//tools/allowlists/function_transition_allowlist')})\n",
+    );
+    assert!(
+        unused.contains("Unused function-based split transition allowlist"),
+        "{unused}"
+    );
+    let wrong = load(
+        "def _impl(ctx):\n    return [DefaultInfo()]\ndef _t(settings, attr):\n    return {}\nt = transition(implementation = _t, inputs = [], outputs = [])\nr = rule(implementation = _impl, cfg = t, attrs = {'_allowlist_function_transition': attr.label(default = '//:allow')})\n",
+    );
+    assert!(
+        wrong.contains("does not have the expected value"),
+        "{wrong}"
+    );
+    let not_label = load(
+        "def _impl(ctx):\n    return [DefaultInfo()]\ndef _t(settings, attr):\n    return {}\nt = transition(implementation = _t, inputs = [], outputs = [])\nr = rule(implementation = _impl, cfg = t, attrs = {'_allowlist_function_transition': attr.string()})\n",
+    );
+    assert!(
+        not_label.contains("attribute must be a label type"),
+        "{not_label}"
+    );
+    let no_default = load(
+        "def _impl(ctx):\n    return [DefaultInfo()]\ndef _t(settings, attr):\n    return {}\nt = transition(implementation = _t, inputs = [], outputs = [])\nr = rule(implementation = _impl, cfg = t, attrs = {'_allowlist_function_transition': attr.label()})\n",
+    );
+    assert!(
+        no_default.contains("attribute must have a default value"),
+        "{no_default}"
+    );
+}
