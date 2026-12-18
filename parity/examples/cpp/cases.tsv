@@ -1,6 +1,5 @@
 # expect<TAB>command<TAB>target<TAB>stdout-substring (optional)
 pass	run	//examples/cpp:hello-world	Hello world
-# Dynamic test link (cc_test linkstatic=0) builds the _solib .so now.
 pass	test	//examples/cpp:hello-success_test
-# Same build failure (expected: test runs and fails with exit 1).
-xfail	test	//examples/cpp:hello-fail_test
+# Builds, then the test runs and fails with exit 1 as in Bazel.
+fail	test	//examples/cpp:hello-fail_test

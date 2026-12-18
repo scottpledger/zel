@@ -16,6 +16,7 @@
 //! `BUILD` / `.bzl` evaluator.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/packages`.
 
+pub mod allowlist;
 pub mod aspect;
 pub mod attr;
 pub mod autoload;
