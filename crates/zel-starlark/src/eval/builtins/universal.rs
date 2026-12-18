@@ -719,7 +719,13 @@ pub fn eval_universal_function_with_semantics(
             let res = match x {
                 Value::Struct(s) => s.visible_fields().any(|(k, _)| k == name),
                 Value::Dict(_) => DICT_METHODS.contains(&name),
-                Value::ProviderInstance { fields, .. } => fields.contains_key(name),
+                Value::ProviderInstance {
+                    fields,
+                    provider_name,
+                } => {
+                    fields.contains_key(name)
+                        && !crate::platforms_api_guarded(provider_name, name, semantics)
+                }
                 Value::Depset(_) => name == "to_list",
                 Value::Label(_) => {
                     label_attr_enabled(name, semantics)

@@ -1936,11 +1936,12 @@ tr = transition(
     outputs = ["//command_line_option:aliased_opt", "//:ff", "//:ls"],
 )
 
-Info = provider(fields = ["flag_val", "ff_val", "ls_files"])
+Info = provider(fields = ["flag_val", "ff_val", "ls_files", "plat"])
 def _leaf_impl(ctx):
     return [Info(
         flag_val = ctx.attr._f[BSI].value,
         ff_val = ctx.attr.ff[config_common.FeatureFlagInfo].value,
+        plat = str(hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label")),
         ls_files = [f.short_path for f in ctx.attr._ls[DefaultInfo].files.to_list()],
     )]
 leaf = rule(
@@ -1949,6 +1950,7 @@ leaf = rule(
         "_f": attr.label(default = "//:foo_starlark"),
         "ff": attr.label(),
         "_ls": attr.label(default = "//:ls"),
+        "_plat": attr.label(default = "//:p_parent"),
     },
 )
 
@@ -2030,6 +2032,8 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         Some("transitioned default_foo")
     );
     assert_eq!(fields["ff_val"].as_str(), Some("configured"));
+    // PlatformInfo.label needs --experimental_platforms_api.
+    assert_eq!(fields["plat"].as_str(), Some("False"));
     assert_eq!(fields["ls_files"].repr(), "[\"other.txt\"]");
 
     let ff_def = r
