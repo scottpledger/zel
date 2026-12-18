@@ -5122,6 +5122,16 @@ pub(crate) fn run_tests(
                 status: status.name().replace(' ', "_"),
                 duration_ms: r.as_ref().map(|r| r.duration_ms).unwrap_or(0),
             });
+            // No `TestSummary` follows, but the target still gets its `TargetSummary`.
+            if reporter.publish_target_summaries() {
+                reporter.post_bep_node(zel_events::bep::BepBuilder::target_summary(
+                    label,
+                    &reporter.default_config_id(),
+                    true,
+                    true,
+                    Some(&bep_status),
+                ));
+            }
             continue;
         };
         post_test_bep_events(
