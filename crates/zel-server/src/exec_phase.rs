@@ -1063,6 +1063,37 @@ pub(crate) fn auto_output_filter_for<'a>(
     ))
 }
 
+/// Registers the per-target execution settings actions look up while running: the configuration
+/// checksum of each output directory and the runfiles tree of each tool executable. Safe to
+/// call again as more targets are analyzed (the first registration of a key wins).
+pub(crate) fn register_execution_targets(
+    opts: &ExecOptions,
+    parsed: &ParsedCommandOptions,
+    targets: &[ConfiguredTarget],
+) {
+    let enable_rf = runfiles_enabled(parsed);
+    let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
+    for ct in targets {
+        // Later targets overwrite earlier ones, as the one-shot map construction did.
+        opts.config_checksums
+            .insert(ct.configuration.mnemonic(), ct.configuration.checksum());
+        if let Some(rs) = &ct.runfiles_support {
+            let entries = runfiles_entries(ct, &rs.workspace_name);
+            opts.tool_runfiles.insert(
+                rs.executable.exec_path.path_string().to_string(),
+                zel_exec::ToolRunfilesSpec {
+                    workspace_name: rs.workspace_name.clone(),
+                    entries,
+                    repo_mapping: rs.repo_mapping.clone(),
+                    enable_runfiles: enable_rf,
+                    legacy_external_runfiles: legacy_rf,
+                    unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
+                },
+            );
+        }
+    }
+}
+
 /// Everything `run_build_actions` sets up before the first action runs: the execution runtime,
 /// the action options and the filesystem actions see.
 pub(crate) struct PreparedExecution {
@@ -1238,10 +1269,7 @@ pub(crate) fn prepare_execution(
         .unwrap_or_default();
     let opts = ExecOptions {
         announce_subcommands: parsed.subcommands,
-        config_checksums: targets
-            .iter()
-            .map(|ct| (ct.configuration.mnemonic(), ct.configuration.checksum()))
-            .collect(),
+        config_checksums: Default::default(),
         verbose_failures: parsed.verbose_failures,
         workspace_dir: Some(workspace_dir.clone()),
         runtime: runtime.clone(),
@@ -1308,28 +1336,7 @@ pub(crate) fn prepare_execution(
             false,
         ),
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
-        tool_runfiles: {
-            let mut tr = BTreeMap::new();
-            let enable_rf = runfiles_enabled(parsed);
-            let legacy_rf = opt_bool(parsed, "legacy_external_runfiles", false);
-            for ct in targets {
-                if let Some(rs) = &ct.runfiles_support {
-                    let entries = runfiles_entries(ct, &rs.workspace_name);
-                    tr.insert(
-                        rs.executable.exec_path.path_string().to_string(),
-                        zel_exec::ToolRunfilesSpec {
-                            workspace_name: rs.workspace_name.clone(),
-                            entries,
-                            repo_mapping: rs.repo_mapping.clone(),
-                            enable_runfiles: enable_rf,
-                            legacy_external_runfiles: legacy_rf,
-                            unresolved_symlink_paths: runfiles_unresolved_symlinks(ct),
-                        },
-                    );
-                }
-            }
-            tr
-        },
+        tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
@@ -1346,6 +1353,7 @@ pub(crate) fn prepare_execution(
             ),
         )),
     };
+    register_execution_targets(&opts, parsed, targets);
     // With an output service the union of local and remote-only outputs is the filesystem that
     // execution sees: remote metadata answers stat/readdir and reads materialize lazily.
     if let Some(remote) = runtime
@@ -2695,7 +2703,7 @@ fn run_coverage_actions(
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
         experimental_max_repeated_lost_inputs: 20,
         cache_computed_file_digests: 50000,
-        tool_runfiles,
+        tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(

@@ -115,8 +115,8 @@ fn tool_runfiles_tree_materialized_and_invalidated_on_mapping_change() {
             ..Default::default()
         },
     );
-    let mut opts = ExecOptions {
-        tool_runfiles,
+    let opts = ExecOptions {
+        tool_runfiles: tool_runfiles.into(),
         ..Default::default()
     };
 
@@ -129,7 +129,8 @@ fn tool_runfiles_tree_materialized_and_invalidated_on_mapping_change() {
 
     let mut entries2 = BTreeMap::new();
     entries2.insert("_main/link_two".to_string(), "pkg/data.txt".to_string());
-    opts.tool_runfiles.get_mut(tool_rel).unwrap().entries = entries2;
+    opts.tool_runfiles
+        .update(tool_rel, |spec| spec.entries = entries2);
     let r2 = execute_action_with(&action, &execroot, &fs, &cache, &reporter, &opts).unwrap();
     assert!(r2.failure.is_none(), "{:?}", r2.failure);
     assert!(!r2.cache_hit);
@@ -431,7 +432,7 @@ fn tool_runfiles_unresolved_relative_symlink_executes_in_sandbox() {
     });
     let opts = ExecOptions {
         runtime: Some(runtime),
-        tool_runfiles,
+        tool_runfiles: tool_runfiles.into(),
         ..Default::default()
     };
 
