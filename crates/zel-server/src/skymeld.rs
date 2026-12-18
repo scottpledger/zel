@@ -356,7 +356,13 @@ pub(crate) fn collect_source_artifacts(targets: &[ConfiguredTarget]) -> Vec<Arti
                 .cloned(),
         );
         if let Some(rs) = &ct.runfiles_support {
-            sources.extend(rs.runfiles.artifacts.iter().filter(|a| a.is_source).cloned());
+            sources.extend(
+                rs.runfiles
+                    .artifacts
+                    .iter()
+                    .filter(|a| a.is_source)
+                    .cloned(),
+            );
         }
     }
     sources
@@ -499,6 +505,33 @@ impl RootAnalysisHook for StreamingSession<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn overlap(command: &str, args: &[&str], roots: usize) -> bool {
+        let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        let parsed = ParsedCommandOptions::parse_for_command(command, &args).unwrap();
+        can_overlap(&parsed, command, true, roots)
+    }
+
+    #[test]
+    fn an_ineffective_skymeld_never_overlaps() {
+        let parsed = ParsedCommandOptions::parse_for_command("build", &["//a:b".into()]).unwrap();
+        assert!(!can_overlap(&parsed, "build", false, 1));
+    }
+
+    #[test]
+    fn plain_builds_overlap() {
+        assert!(overlap("build", &["//a:b"], 1));
+    }
+
+    #[test]
+    fn features_needing_the_whole_analysis_do_not_overlap() {
+        assert!(!overlap("test", &["//a:b"], 1));
+        assert!(!overlap("build", &["//a:b"], 2));
+        assert!(!overlap("build", &["--nobuild", "//a:b"], 1));
+        assert!(!overlap("build", &["--subcommands", "//a:b"], 1));
+        assert!(!overlap("build", &["--aspects=//a:x.bzl%y", "//a:b"], 1));
+        assert!(!overlap("build", &["--remote_cache=grpc://x", "//a:b"], 1));
+    }
 
     fn base() -> SkymeldInputs {
         SkymeldInputs {

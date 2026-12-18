@@ -1705,7 +1705,7 @@ impl BlazeRuntime {
                                 &execroot,
                                 &self.dirs.workspace_dir,
                                 &self.fs,
-                                &cache_guard,
+                                cache_guard,
                                 &reporter,
                                 &top_level,
                                 &mut action_stderr,

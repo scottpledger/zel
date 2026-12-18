@@ -3165,7 +3165,9 @@ impl BlazeRuntime {
             let streamed = match (stream_session.as_mut(), stream_prep.take()) {
                 (Some(session), Some((prep, prep_stderr))) => {
                     let tainted = session.tainted;
-                    session.finish().map(|sched| (prep, prep_stderr, sched, tainted))
+                    session
+                        .finish()
+                        .map(|sched| (prep, prep_stderr, sched, tainted))
                 }
                 _ => None,
             };
