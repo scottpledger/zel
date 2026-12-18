@@ -2593,7 +2593,7 @@ fn run_coverage_actions(
         rewind_lost_inputs: opt_bool(parsed, "rewind_lost_inputs", true),
         experimental_max_repeated_lost_inputs: 20,
         cache_computed_file_digests: 50000,
-        tool_runfiles,
+        tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(

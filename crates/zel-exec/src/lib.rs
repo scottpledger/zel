@@ -1091,6 +1091,12 @@ impl<V> From<BTreeMap<String, V>> for SharedMap<V> {
     }
 }
 
+impl<V> FromIterator<(String, V)> for SharedMap<V> {
+    fn from_iter<I: IntoIterator<Item = (String, V)>>(iter: I) -> Self {
+        Self::from(iter.into_iter().collect::<BTreeMap<_, _>>())
+    }
+}
+
 impl<V: Clone> SharedMap<V> {
     pub fn get(&self, key: &str) -> Option<V> {
         self.0

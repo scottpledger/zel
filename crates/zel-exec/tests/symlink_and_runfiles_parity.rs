@@ -115,7 +115,7 @@ fn tool_runfiles_tree_materialized_and_invalidated_on_mapping_change() {
             ..Default::default()
         },
     );
-    let mut opts = ExecOptions {
+    let opts = ExecOptions {
         tool_runfiles: tool_runfiles.into(),
         ..Default::default()
     };
