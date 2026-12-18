@@ -3152,14 +3152,7 @@ fn maybe_watch_dirents(rt: &Rt, data: &CtxData, p: &Path, mode: &str) -> Result<
         return Ok(());
     };
     maybe_watch(rt, data, p, mode)?;
-    let mut names: Vec<String> = std::fs::read_dir(p)
-        .map(|rd| {
-            rd.filter_map(|e| e.ok())
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
+    let names = crate::lockfile::dirent_names(p, &rt.opts.workspace_root, &rt.opts.output_base);
     data.record(
         format!("DIRENTS:{}", escape_input(&rel)),
         Some(
