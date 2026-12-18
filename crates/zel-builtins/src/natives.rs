@@ -80,7 +80,11 @@ pub fn get_flag(
     use zel_options::semantics_info::{semantics_flag_default, SemanticsFlagDefault};
     let name = match kw.get("name").or_else(|| pos.first()) {
         Some(Value::String(s)) => s.clone(),
-        _ => return Err(StarlarkError("get_flag() expected a string argument: name".into())),
+        _ => {
+            return Err(StarlarkError(
+                "get_flag() expected a string argument: name".into(),
+            ))
+        }
     };
     let default = kw.get("default").or_else(|| pos.get(1));
     let Some((flag, d)) = semantics_flag_default(&name) else {
