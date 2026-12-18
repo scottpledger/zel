@@ -180,6 +180,66 @@ fn field_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
     out.extend_from_slice(data);
 }
 
+/// `AttributeValue` (`build.proto`) for a simple (not computed / late-bound) default; `None` when
+/// the default is absent or not representable (`AttributeFormatter.getAttributeValue`).
+fn attribute_value_bytes(v: &zel_packages::attr::AttrValue) -> Option<Vec<u8>> {
+    use zel_packages::attr::AttrValue as V;
+    fn string(out: &mut Vec<u8>, s: &str) {
+        field_bytes(out, 2, s.as_bytes());
+    }
+    let mut out = Vec::new();
+    match v {
+        V::Int(i) => {
+            varint(&mut out, 1 << 3);
+            varint(&mut out, *i as i32 as i64 as u64);
+        }
+        V::Tristate(i) => {
+            varint(&mut out, 1 << 3);
+            varint(&mut out, *i as i64 as u64);
+        }
+        V::Bool(b) => {
+            varint(&mut out, 3 << 3);
+            varint(&mut out, *b as u64);
+        }
+        V::Str(s) => string(&mut out, s),
+        V::Label(Some(l)) | V::Output(Some(l)) => string(&mut out, &l.to_string()),
+        V::StrList(l) => {
+            for s in l {
+                let mut e = Vec::new();
+                string(&mut e, s);
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::IntList(l) => {
+            for i in l {
+                let mut e = Vec::new();
+                varint(&mut e, 1 << 3);
+                varint(&mut e, *i as i32 as i64 as u64);
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::LabelList(l) | V::OutputList(l) => {
+            for x in l {
+                let mut e = Vec::new();
+                string(&mut e, &x.to_string());
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::StrDict(d) => {
+            for (k, val) in d {
+                let mut ve = Vec::new();
+                string(&mut ve, val);
+                let mut e = Vec::new();
+                field_bytes(&mut e, 1, k.as_bytes());
+                field_bytes(&mut e, 2, &ve);
+                field_bytes(&mut out, 5, &e);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
 /// `BuildLanguage` proto (`build.proto`): one `RuleDefinition` per native rule class, sorted by
 /// name, with `name`, `type` and `mandatory` for each attribute.
 fn build_language_proto() -> Vec<u8> {
@@ -215,6 +275,24 @@ fn build_language_proto() -> Vec<u8> {
             varint(&mut a, disc);
             varint(&mut a, 3 << 3);
             varint(&mut a, attr.mandatory as u64);
+            if matches!(attr.ty, AttrType::Label | AttrType::LabelList) {
+                // `AllowedRuleClassInfo`: ANY (1) or SPECIFIED (2) with the class names.
+                let mut info = Vec::new();
+                match &attr.allowed_rule_classes {
+                    Some(classes) => {
+                        varint(&mut info, 1 << 3);
+                        varint(&mut info, 2);
+                        for c in classes {
+                            field_bytes(&mut info, 2, c.as_bytes());
+                        }
+                    }
+                    None => {
+                        varint(&mut info, 1 << 3);
+                        varint(&mut info, 1);
+                    }
+                }
+                field_bytes(&mut a, 4, &info);
+            }
             if matches!(
                 attr.ty,
                 AttrType::StringList
@@ -233,6 +311,13 @@ fn build_language_proto() -> Vec<u8> {
             if attr.ty == AttrType::Label {
                 varint(&mut a, 7 << 3);
                 varint(&mut a, attr.allow_single_file as u64);
+            }
+            if attr.computed_default.is_none() && attr.late_bound.is_none() {
+                if let Some(bytes) = attr.default.as_ref().and_then(attribute_value_bytes) {
+                    field_bytes(&mut a, 9, &bytes);
+                }
+            }
+            if attr.ty == AttrType::Label {
                 varint(&mut a, 10 << 3);
                 varint(&mut a, attr.executable as u64);
             }
