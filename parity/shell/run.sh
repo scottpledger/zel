@@ -104,7 +104,7 @@ while IFS=$'\t' read -r expect path func; do
   fi
   # Stop the server the test started (workspace and startup flags come from the test's bazelrc).
   if [[ -d "${tdir}/tmp/workspace" ]]; then
-    (cd "${tdir}/tmp/workspace" && "${ZEL}" --nohome_rc --nosystem_rc \
+    (cd "${tdir}/tmp/workspace" && TEST_TMPDIR="${tdir}/tmp" "${ZEL}" --nohome_rc --nosystem_rc \
       --bazelrc="${tdir}/tmp/bazelrc" shutdown >/dev/null 2>&1) || true
   fi
 done < "${HERE}/cases.tsv"
