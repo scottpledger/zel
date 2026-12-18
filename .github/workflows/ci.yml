@@ -120,9 +120,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.unix) }}
     env:
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
-      # Windows keeps full debuginfo: backtrace symbol names (asserted by zel-analysis tests) need the PDBs.
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
+      # Windows needs symbol names in PDBs (zel-analysis tests assert on backtrace frames) but not full type info.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
+      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
       CARGO_INCREMENTAL: "0"
     steps:
       # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
@@ -241,9 +241,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.unix) }}
     env:
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
-      # Windows keeps full debuginfo: backtrace symbol names (asserted by zel-analysis tests) need the PDBs.
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
+      # Windows needs symbol names in PDBs (zel-analysis tests assert on backtrace frames) but not full type info.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
+      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
       CARGO_INCREMENTAL: "0"
     steps:
       - *runner_reset
@@ -413,9 +413,9 @@ jobs:
         include: ${{ fromJSON(needs.plan.outputs.tests) }}
     env:
       # Incremental artifacts and debuginfo are wasted work on throwaway CI runners.
-      # Windows keeps full debuginfo: backtrace symbol names (asserted by zel-analysis tests) need the PDBs.
-      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
-      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && '2' || '0' }}
+      # Windows needs symbol names in PDBs (zel-analysis tests assert on backtrace frames) but not full type info.
+      CARGO_PROFILE_DEV_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
+      CARGO_PROFILE_TEST_DEBUG: ${{ matrix.os == 'windows-latest' && 'line-tables-only' || '0' }}
       CARGO_INCREMENTAL: "0"
     steps:
       - *runner_reset
