@@ -234,8 +234,13 @@ jobs:
   # (macos-latest)" check.
   #
   # Security: a self-hosted runner executes arbitrary PR code on a persistent
-  # machine, so it is only used for pushes, manual runs, and PRs whose head is in
-  # this repository. Fork PRs fall back to a GitHub-hosted runner. Setting the
+  # machine. This expression only routes *this* workflow file for fork PRs to a
+  # hosted runner; it is NOT a security boundary, because a fork PR runs the
+  # workflow file from the fork and can change `runs-on`. The real protection is
+  # repository settings: Settings > Actions > General > "Fork pull request
+  # workflows" must be "Require approval for all external contributors" (and the
+  # runner should live in a runner group limited to this repository). Never
+  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
   # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
   # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
   # Studio is offline.
@@ -248,28 +253,39 @@ jobs:
     runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","macos-studio"]') || 'macos-latest' }}
     timeout-minutes: 90
     steps:
+      # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that
+      # the next commit tracks, stray daemons, temp trees) cannot break checkout.
+      - name: Reset persistent Studio state (self-hosted)
+        if: runner.environment == 'self-hosted'
+        shell: bash
+        run: |
+          # Stop daemons left by cancelled runs (default idle timeout is 3h).
+          pkill -f "$GITHUB_WORKSPACE/target/" || true
+          sleep 1
+          pkill -9 -f "$GITHUB_WORKSPACE/target/" || true
+          # Remove temp trees from cancelled runs (trap handlers and destructors skipped).
+          for d in /tmp/zel-* "${TMPDIR:-/tmp}"/zel-*; do
+            [ -e "$d" ] || continue
+            chmod -R u+w "$d" 2>/dev/null || true
+            rm -rf "$d"
+          done
+          # Keep the warm `target/` but drop every other untracked file (e.g. bazel-* symlinks).
+          if [ -d "$GITHUB_WORKSPACE/.git" ]; then
+            git -C "$GITHUB_WORKSPACE" clean -ffdx --exclude=/target
+            git -C "$GITHUB_WORKSPACE" reset --hard
+          fi
+          # Bound disk use on the persistent machine.
+          if [ -d "$GITHUB_WORKSPACE/target" ] && [ "$(du -sk "$GITHUB_WORKSPACE/target" | cut -f1)" -gt 40000000 ]; then
+            echo "target/ exceeds ~40GB; clearing"
+            rm -rf "$GITHUB_WORKSPACE/target"
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           # On the persistent Studio keep the untracked `target/` directory so
-          # Cargo builds stay warm; stale files are removed in the next step.
+          # Cargo builds stay warm; everything else was reset above.
           clean: ${{ runner.environment != 'self-hosted' }}
-
-      - name: Clean workspace but keep warm Cargo target (self-hosted)
-        if: runner.environment == 'self-hosted'
-        run: |
-          git clean -ffdx --exclude=/target
-          git reset --hard
-          # Bound disk use on the persistent machine.
-          if [ -d target ] && [ "$(du -sk target | cut -f1)" -gt 40000000 ]; then
-            echo "target/ exceeds ~40GB; clearing"
-            rm -rf target
-          fi
-          # Leftovers from an earlier cancelled run.
-          if [ -d /tmp/zel-ci-selfhost ]; then
-            chmod -R u+w /tmp/zel-ci-selfhost || true
-            rm -rf /tmp/zel-ci-selfhost
-          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -306,12 +322,14 @@ jobs:
 
       - name: Clean up daemons and temp state (self-hosted)
         if: always() && runner.environment == 'self-hosted'
+        shell: bash
         run: |
-          ./target/debug/zel --output_base=/tmp/zel-ci-selfhost shutdown || true
-          if [ -d /tmp/zel-ci-selfhost ]; then
-            chmod -R u+w /tmp/zel-ci-selfhost || true
-            rm -rf /tmp/zel-ci-selfhost
-          fi
+          pkill -f "$GITHUB_WORKSPACE/target/" || true
+          for d in /tmp/zel-* "${TMPDIR:-/tmp}"/zel-*; do
+            [ -e "$d" ] || continue
+            chmod -R u+w "$d" 2>/dev/null || true
+            rm -rf "$d"
+          done
 
   windows-arm64-launcher:
     name: Windows ARM64 launcher
