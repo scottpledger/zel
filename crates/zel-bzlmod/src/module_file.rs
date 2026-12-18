@@ -2621,7 +2621,10 @@ flag_alias(name = "my_flag", starlark_flag = ":f")
         let r = eval_module_file(src, opts(true)).unwrap();
         // Bazel 9: `compatibility_level` is a no-op, but the root module is warned about it.
         assert_eq!(r.module.compatibility_level, 0);
-        assert!(r.warnings.iter().any(|w| w.contains("'compatibility_level' in module() is a no-op")));
+        assert!(r
+            .warnings
+            .iter()
+            .any(|w| w.contains("'compatibility_level' in module() is a no-op")));
         assert_eq!(r.module.extension_usages[0].proxies[0].proxy_name, "");
         assert_eq!(r.module.extension_usages[1].proxies[0].proxy_name, "first");
         // Source-ordered kwargs in use_repo (`z` before `a_imp`).
