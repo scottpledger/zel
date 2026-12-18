@@ -539,7 +539,8 @@ impl BlazeRuntime {
             }
         }
         let _ = self.fs.delete(&self.dirs.action_cache_file());
-        if let Ok(cache) = self.action_cache.lock() {
+        {
+            let cache = &*self.action_cache;
             cache.clear();
         }
         self.repo_resolver.invalidate_cache();

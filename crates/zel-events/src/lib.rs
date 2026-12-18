@@ -161,6 +161,15 @@ pub struct Event {
     pub message_bytes: Option<Vec<u8>>,
     pub tag: Option<String>,
     pub detailed_exit_code: Option<zel_util::DetailedExitCode>,
+    /// `Event.getProcessOutput()`: the stdout/stderr of the action that produced this event.
+    pub process_output: Option<ProcessOutput>,
+}
+
+/// `ProcessOutput`: captured stdout/stderr attached to an event (empty means none).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProcessOutput {
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
 }
 
 impl fmt::Display for Event {
@@ -179,6 +188,7 @@ impl Event {
             message_bytes: None,
             tag: None,
             detailed_exit_code: None,
+            process_output: None,
         }
     }
 
@@ -196,11 +206,25 @@ impl Event {
             message_bytes: Some(raw),
             tag: None,
             detailed_exit_code: None,
+            process_output: None,
         }
     }
 
     pub fn with_tag(mut self, tag: impl Into<String>) -> Self {
         self.tag = Some(tag.into());
+        self
+    }
+
+    /// `Event.withProcessOutput`.
+    pub fn with_process_output(
+        mut self,
+        stdout: impl Into<Vec<u8>>,
+        stderr: impl Into<Vec<u8>>,
+    ) -> Self {
+        self.process_output = Some(ProcessOutput {
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        });
         self
     }
 
@@ -334,6 +358,15 @@ pub trait EventHandler: Send + Sync {
     fn handle(&self, event: &Event);
     /// Flushes any buffered output (partial lines, progress bar).
     fn flush(&self) {}
+    /// `AnnounceBuildEventTransportsEvent`: the transports as `(identity, name)`.
+    fn bep_transports_announced(&self, _transports: &[(usize, String)]) {}
+    /// `BuildEventTransportClosedEvent`: matched by transport identity.
+    fn bep_transport_closed(&self, _id: usize) {}
+}
+
+/// Identity of a transport (its allocation address), as Bazel matches closed transports.
+pub(crate) fn transport_id(t: &Arc<dyn BuildEventTransport>) -> usize {
+    Arc::as_ptr(t) as *const () as usize
 }
 
 struct BepState {
@@ -341,6 +374,7 @@ struct BepState {
     history: Arc<MemoryTransport>,
     transports: Vec<Arc<dyn BuildEventTransport>>,
     publish_all_actions: bool,
+    publish_target_summary: bool,
     outerr_chunk_size: usize,
 }
 
@@ -349,7 +383,7 @@ struct BepState {
 pub struct Reporter {
     events: Mutex<Vec<Event>>,
     error_sensing: Mutex<(bool, Option<zel_util::DetailedExitCode>)>,
-    handlers: Mutex<Vec<Arc<dyn EventHandler>>>,
+    handlers: Arc<Mutex<Vec<Arc<dyn EventHandler>>>>,
     output_filter: Mutex<OutputFilter>,
     bep: Mutex<BepState>,
     invocation_id: Mutex<String>,
@@ -358,6 +392,16 @@ pub struct Reporter {
     deferred_finish: std::sync::atomic::AtomicBool,
     deferred_exit: Mutex<Option<(String, i32)>>,
     action_listeners: Mutex<Vec<Arc<dyn ActionListener>>>,
+    /// While `Some`, action events are queued instead of delivered
+    /// ([`Reporter::defer_action_events`]).
+    deferred_action_events: Mutex<Option<Vec<DeferredActionEvent>>>,
+}
+
+#[derive(Debug)]
+enum DeferredActionEvent {
+    Started(ActionInfo),
+    Phase(String, SpawnPhase, String),
+    Finished(ActionInfo, ActionResultInfo),
 }
 
 impl Default for Reporter {
@@ -365,13 +409,14 @@ impl Default for Reporter {
         Self {
             events: Mutex::new(Vec::new()),
             error_sensing: Mutex::new((false, None)),
-            handlers: Mutex::new(Vec::new()),
+            handlers: Arc::new(Mutex::new(Vec::new())),
             output_filter: Mutex::new(OutputFilter::OutputEverything),
             bep: Mutex::new(BepState {
                 streamer: None,
                 history: Arc::new(MemoryTransport::default()),
                 transports: Vec::new(),
                 publish_all_actions: false,
+                publish_target_summary: false,
                 outerr_chunk_size: 0,
             }),
             invocation_id: Mutex::new("cmd-0".to_string()),
@@ -380,6 +425,7 @@ impl Default for Reporter {
             deferred_finish: std::sync::atomic::AtomicBool::new(false),
             deferred_exit: Mutex::new(None),
             action_listeners: Mutex::new(Vec::new()),
+            deferred_action_events: Mutex::new(None),
         }
     }
 }
@@ -408,6 +454,9 @@ impl Reporter {
     }
 
     pub fn action_started(&self, a: &ActionInfo) {
+        if self.defer(|| DeferredActionEvent::Started(a.clone())) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_started(a);
@@ -415,6 +464,11 @@ impl Reporter {
     }
 
     pub fn action_phase(&self, action_id: &str, phase: SpawnPhase, strategy: &str) {
+        if self.defer(|| {
+            DeferredActionEvent::Phase(action_id.to_string(), phase, strategy.to_string())
+        }) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_phase(action_id, phase, strategy);
@@ -422,9 +476,71 @@ impl Reporter {
     }
 
     pub fn action_finished(&self, a: &ActionInfo, r: &ActionResultInfo) {
+        if self.defer(|| DeferredActionEvent::Finished(a.clone(), r.clone())) {
+            return;
+        }
         let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
         for l in ls {
             l.action_finished(a, r);
+        }
+    }
+
+    /// Queues `event` if deferral is active; true when it was queued.
+    fn defer(&self, event: impl FnOnce() -> DeferredActionEvent) -> bool {
+        match self.deferred_action_events.lock().unwrap().as_mut() {
+            Some(queue) => {
+                queue.push(event());
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Starts queueing action events instead of delivering them. Under Skymeld actions can finish
+    /// before analysis is reported; the listeners (UI, BEP, profile) need the analysis results
+    /// first, so the events are replayed in order by [`flush_deferred_action_events`].
+    ///
+    /// [`flush_deferred_action_events`]: Reporter::flush_deferred_action_events
+    pub fn defer_action_events(&self) {
+        let mut queue = self.deferred_action_events.lock().unwrap();
+        if queue.is_none() {
+            *queue = Some(Vec::new());
+        }
+    }
+
+    /// Stops deferring and drops the queued action events (the run that produced them is being
+    /// discarded and redone, so reporting them would duplicate its actions).
+    pub fn discard_deferred_action_events(&self) {
+        *self.deferred_action_events.lock().unwrap() = None;
+    }
+
+    /// Stops deferring and delivers the queued action events, oldest first. Events that arrive
+    /// while the queue is replayed are delivered after it, still in order.
+    pub fn flush_deferred_action_events(&self) {
+        loop {
+            let batch = {
+                let mut queue = self.deferred_action_events.lock().unwrap();
+                match queue.as_mut() {
+                    None => return,
+                    Some(q) if q.is_empty() => {
+                        *queue = None;
+                        return;
+                    }
+                    Some(q) => std::mem::take(q),
+                }
+            };
+            let ls: Vec<_> = self.action_listeners.lock().unwrap().clone();
+            for event in batch {
+                for l in &ls {
+                    match &event {
+                        DeferredActionEvent::Started(a) => l.action_started(a),
+                        DeferredActionEvent::Phase(id, phase, strategy) => {
+                            l.action_phase(id, *phase, strategy)
+                        }
+                        DeferredActionEvent::Finished(a, r) => l.action_finished(a, r),
+                    }
+                }
+            }
         }
     }
 
@@ -561,9 +677,33 @@ impl Reporter {
 
     // ------------------------------------------------------------------ BEP
 
+    /// `--experimental_bep_target_summary`.
+    pub fn publish_target_summaries(&self) -> bool {
+        self.bep.lock().unwrap().publish_target_summary
+    }
+
     /// Adds a BEP transport (must be called before the first BEP event).
     pub fn add_bep_transport(&self, t: Arc<dyn BuildEventTransport>) {
         self.bep.lock().unwrap().transports.push(t);
+        self.announce_bep_transports();
+    }
+
+    /// `AnnounceBuildEventTransportsEvent`: tells the handlers which transports are open.
+    fn announce_bep_transports(&self) {
+        let announced: Vec<(usize, String)> = self
+            .bep
+            .lock()
+            .unwrap()
+            .transports
+            .iter()
+            .map(|t| (transport_id(t), t.name()))
+            .collect();
+        if announced.is_empty() {
+            return;
+        }
+        for h in self.handlers.lock().unwrap().clone() {
+            h.bep_transports_announced(&announced);
+        }
     }
 
     /// Opens `--build_event_{json,binary,text}_file` transports; returns error messages for the
@@ -572,6 +712,7 @@ impl Reporter {
         let mut errors = Vec::new();
         let mut st = self.bep.lock().unwrap();
         st.publish_all_actions = opts.publish_all_actions;
+        st.publish_target_summary = opts.publish_target_summary;
         st.outerr_chunk_size = opts.bes_outerr_chunk_size;
         for r in opts.open_file_transports() {
             match r {
@@ -579,6 +720,8 @@ impl Reporter {
                 Err(e) => errors.push(e),
             }
         }
+        drop(st);
+        self.announce_bep_transports();
         errors
     }
 
@@ -593,6 +736,12 @@ impl Reporter {
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
         s.set_outerr_chunk_size(st.outerr_chunk_size);
+        let handlers = self.handlers.clone();
+        s.set_transport_closed_listener(Arc::new(move |id| {
+            for h in handlers.lock().unwrap().clone() {
+                h.bep_transport_closed(id);
+            }
+        }));
         st.streamer = Some(s.clone());
         s
     }
@@ -717,9 +866,22 @@ impl Reporter {
 
     /// Closes the BEP stream (aborting unposted announced events) and its transports.
     pub fn finish_bep(&self) {
-        let s = self.bep.lock().unwrap().streamer.clone();
-        if let Some(s) = s {
-            s.close();
+        let (s, transports) = {
+            let st = self.bep.lock().unwrap();
+            (st.streamer.clone(), st.transports.clone())
+        };
+        match s {
+            Some(s) => s.close(),
+            // No event ever created the streamer: close the transports directly.
+            None => {
+                let handlers = self.handlers.lock().unwrap().clone();
+                for t in &transports {
+                    let _ = t.close();
+                    for h in &handlers {
+                        h.bep_transport_closed(transport_id(t));
+                    }
+                }
+            }
         }
     }
 
@@ -910,6 +1072,64 @@ mod tests {
     use super::*;
     use zel_vfs::InMemoryFileSystem;
 
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<String>>);
+
+    impl ActionListener for Recorder {
+        fn action_started(&self, a: &ActionInfo) {
+            self.0.lock().unwrap().push(format!("started {}", a.id));
+        }
+        fn action_phase(&self, id: &str, phase: SpawnPhase, _strategy: &str) {
+            self.0.lock().unwrap().push(format!("{phase:?} {id}"));
+        }
+        fn action_finished(&self, a: &ActionInfo, _r: &ActionResultInfo) {
+            self.0.lock().unwrap().push(format!("finished {}", a.id));
+        }
+    }
+
+    fn info(id: &str) -> ActionInfo {
+        ActionInfo {
+            id: id.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn deferred_action_events_replay_in_order_after_flush() {
+        let reporter = Reporter::new();
+        let rec = Arc::new(Recorder::default());
+        reporter.add_action_listener(rec.clone());
+        reporter.action_started(&info("live"));
+        reporter.defer_action_events();
+        reporter.action_started(&info("a"));
+        reporter.action_phase("a", SpawnPhase::Running, "local");
+        reporter.action_finished(&info("a"), &ActionResultInfo::default());
+        assert_eq!(*rec.0.lock().unwrap(), ["started live"]);
+        reporter.flush_deferred_action_events();
+        assert_eq!(
+            *rec.0.lock().unwrap(),
+            ["started live", "started a", "Running a", "finished a"]
+        );
+        // After the flush events are delivered directly again; a second flush is a no-op.
+        reporter.action_started(&info("b"));
+        reporter.flush_deferred_action_events();
+        assert_eq!(rec.0.lock().unwrap().last().unwrap(), "started b");
+        assert_eq!(rec.0.lock().unwrap().len(), 5);
+    }
+
+    #[test]
+    fn discarded_deferred_action_events_are_never_delivered() {
+        let reporter = Reporter::new();
+        let rec = Arc::new(Recorder::default());
+        reporter.add_action_listener(rec.clone());
+        reporter.defer_action_events();
+        reporter.action_started(&info("a"));
+        reporter.discard_deferred_action_events();
+        reporter.flush_deferred_action_events();
+        reporter.action_started(&info("b"));
+        assert_eq!(*rec.0.lock().unwrap(), ["started b"]);
+    }
+
     #[test]
     fn reporter_json_file_uses_unresolvable_any_fallback() {
         let reporter = Reporter::new();
@@ -992,6 +1212,36 @@ mod tests {
         assert_eq!(out.err_string(), "INFO: first\nERROR: second\n");
         assert_eq!(r.events().len(), 2);
         assert!(r.has_errors());
+    }
+
+    #[test]
+    fn debug_all_events_prints_action_output_and_transport_events() {
+        let out = Arc::new(ui::BufferOutErr::default());
+        let ui = Arc::new(ui::UiEventHandler::new(
+            out.clone(),
+            ui::UiOptions {
+                color: ui::TriState::No,
+                curses: ui::TriState::No,
+                debug_all_events: true,
+                max_stdouterr_bytes: 8,
+                ..Default::default()
+            },
+        ));
+        let r = Reporter::new();
+        r.add_handler(ui.clone());
+        r.handle(Event::error(None, "boom").with_process_output("out", ""));
+        r.handle(Event::error(None, "big").with_process_output("", "0123456789"));
+        ui.bep_transports_announced(vec![(7, "T".into())]);
+        ui.bep_transport_closed(7);
+        let e = out.err_string();
+        assert!(e.contains("ERROR: boom\n... with STDOUT: out\n"), "{e}");
+        assert!(!e.contains("... with STDERR: \n"), "{e}");
+        assert!(
+            e.contains("... with STDERR: stderr (<inline>) 10 exceeds"),
+            "{e}"
+        );
+        assert!(e.contains("INFO: Transports announced: T\n"), "{e}");
+        assert!(e.contains("INFO: Transport T closed\n"), "{e}");
     }
 
     #[test]

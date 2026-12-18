@@ -127,6 +127,7 @@ pub fn define_provider(
     };
     let _ = zel_starlark::HOST_IS_IMMUTABLE.set(host_is_immutable);
     let _ = zel_starlark::PROVIDER_KEY_RESOLVER.set(resolve_instance_key);
+    register_gc();
     let mut reg = REGISTRY.lock().unwrap();
     reg.push(ProviderDef {
         key: None,
@@ -395,6 +396,51 @@ pub fn host_dispatch(
         "call:provider_raw" => call_provider(ctx, true, pos, kw),
         "provider" => define_provider(ctx, pos, kw),
         other => Err(StarlarkError(format!("unknown host function '{other}'"))),
+    }
+}
+
+fn register_gc() {
+    static GC: std::sync::Once = std::sync::Once::new();
+    GC.call_once(|| zel_starlark::gc::register_host_registry(&ProviderRegistry));
+}
+
+/// Lets the Starlark collector drop provider `init` callbacks of unreachable modules (#54). The
+/// provider's key/schema stay (small, and instances are matched by key), only `init` is released.
+struct ProviderRegistry;
+
+impl zel_starlark::gc::HostRegistry for ProviderRegistry {
+    fn name(&self) -> &'static str {
+        "providers"
+    }
+    fn resolve(&self, v: &Value) -> Option<usize> {
+        match v {
+            Value::Host(kind, id) if kind == "provider" || kind == "provider_raw" => {
+                id.parse().ok()
+            }
+            _ => None,
+        }
+    }
+    fn slots(&self) -> usize {
+        REGISTRY.lock().unwrap().len()
+    }
+    fn children(&self, id: usize, out: &mut Vec<Value>) {
+        if let Some(init) = REGISTRY
+            .lock()
+            .unwrap()
+            .get(id)
+            .and_then(|d| d.init.clone())
+        {
+            out.push(init);
+        }
+    }
+    fn clear(&self, ids: &[usize]) {
+        let taken: Vec<_> = {
+            let mut reg = REGISTRY.lock().unwrap();
+            ids.iter()
+                .filter_map(|&i| reg.get_mut(i).and_then(|d| d.init.take()))
+                .collect()
+        };
+        drop(taken);
     }
 }
 
