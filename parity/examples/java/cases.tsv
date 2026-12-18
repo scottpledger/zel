@@ -1,0 +1,4 @@
+# expect<TAB>command<TAB>target<TAB>stdout-substring (optional)
+pass	run	//examples/java-native:hello	Hello world
+pass	test	//examples/java-native:check
+fail	test	//examples/java-native:fail	FAILED in
