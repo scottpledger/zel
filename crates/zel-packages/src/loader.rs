@@ -277,6 +277,20 @@ struct MacroDef {
     def_location: String,
 }
 
+/// A memoized file digest plus the stat identity it was computed under.
+#[derive(Clone, Copy)]
+struct ObservedDigest {
+    size: u64,
+    mtime_ms: u64,
+    ctime_ms: u64,
+    node_id: u64,
+    digest: [u8; 32],
+}
+
+/// A file modified within this window of being hashed could still change without altering its
+/// stat identity (coarse timestamps), so its digest is never memoized.
+const OBSERVED_DIGEST_RACY_WINDOW_MS: u64 = 2_000;
+
 #[derive(Clone)]
 struct CachedBuiltins {
     toplevels: BTreeMap<String, Value>,
@@ -308,6 +322,13 @@ pub struct PackageLoader {
     rule_classes: BTreeMap<String, Arc<RuleClass>>,
     registry: Mutex<Registry>,
     bzl_cache: Mutex<HashMap<String, BzlResult>>,
+    /// SHA-256 of files already hashed by `bzl_entry_fresh`, keyed by path and validated by stat.
+    observed_digest_memo: Mutex<HashMap<PathFragment, ObservedDigest>>,
+    /// Current validation epoch and the epoch in which each `bzl_cache` entry was last validated.
+    /// Like Bazel's Skyframe, a loaded module is trusted for the rest of an epoch (one command);
+    /// see [`PackageLoader::begin_validation_epoch`].
+    bzl_epoch: std::sync::atomic::AtomicU64,
+    bzl_validated: Mutex<HashMap<String, u64>>,
     /// `exported_toplevels` of `@_builtins//:exports.bzl` (computed on first use).
     builtin_toplevels: Mutex<BuiltinToplevels>,
     /// Parsed `--incompatible_autoload_externally` configuration (or validation error).
@@ -664,6 +685,9 @@ impl PackageLoader {
             rule_classes: native_rule_classes(),
             registry: Mutex::new(Registry::default()),
             bzl_cache: Mutex::new(HashMap::new()),
+            observed_digest_memo: Mutex::new(HashMap::new()),
+            bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+            bzl_validated: Mutex::new(HashMap::new()),
         })
     }
 
@@ -709,6 +733,16 @@ impl PackageLoader {
 
     pub fn invalidate_bzl_cache(&self) {
         self.bzl_cache.lock().unwrap().clear();
+        self.bzl_validated.lock().unwrap().clear();
+    }
+
+    /// Starts a new validation epoch: cached `.bzl` modules are re-checked against the file
+    /// system on their next `load()`. Within an epoch a module is validated at most once
+    /// (Bazel assumes files do not change during a command). Call between commands, or after
+    /// mutating files under a long-lived loader.
+    pub fn begin_validation_epoch(&self) {
+        self.bzl_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Files observed while loading a cached Starlark module and its transitive loads.
@@ -1841,24 +1875,61 @@ impl PackageLoader {
             })
     }
 
+    /// SHA-256 of `p`'s current contents, or `None` if unreadable. Re-hashing every transitive
+    /// `.bzl` file on each `load()` cache hit dominated CPU, so digests are memoized while the
+    /// file's stat identity is unchanged (and it is not too recently modified to trust).
+    fn observed_file_digest(&self, p: &PathFragment) -> Option<[u8; 32]> {
+        let st = self.fs().stat(p, true).ok().filter(|st| st.is_file);
+        if let Some(st) = &st {
+            if let Some(m) = self.observed_digest_memo.lock().unwrap().get(p) {
+                if m.size == st.size
+                    && m.mtime_ms == st.last_modified_time_ms
+                    && m.ctime_ms == st.last_change_time_ms
+                    && m.node_id == st.node_id
+                {
+                    return Some(m.digest);
+                }
+            }
+        }
+        let digest = zel_util::sha256::digest(&self.fs().read_file(p).ok()?);
+        if let Some(st) = st {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as u64);
+            let newest = st.last_modified_time_ms.max(st.last_change_time_ms);
+            let mut memo = self.observed_digest_memo.lock().unwrap();
+            // A zero timestamp means the filesystem keeps no real times (e.g. in-memory).
+            if st.last_modified_time_ms > 0
+                && newest.saturating_add(OBSERVED_DIGEST_RACY_WINDOW_MS) <= now_ms
+            {
+                memo.insert(
+                    p.clone(),
+                    ObservedDigest {
+                        size: st.size,
+                        mtime_ms: st.last_modified_time_ms,
+                        ctime_ms: st.last_change_time_ms,
+                        node_id: st.node_id,
+                        digest,
+                    },
+                );
+            } else {
+                memo.remove(p);
+            }
+        }
+        Some(digest)
+    }
+
     fn bzl_entry_fresh(&self, entry: &BzlResult) -> bool {
         match entry {
-            Ok(m) => m.observed_files.iter().all(|(p, h)| {
-                self.fs()
-                    .read_file(p)
-                    .map(|b| zel_util::sha256::digest(&b) == *h)
-                    .unwrap_or(false)
-            }),
+            Ok(m) => m
+                .observed_files
+                .iter()
+                .all(|(p, h)| self.observed_file_digest(p).is_some_and(|d| d == *h)),
             Err(e) => {
                 !e.observed_files.is_empty()
-                    && e.observed_files.iter().all(|(p, h)| {
-                        let cur = self
-                            .fs()
-                            .read_file(p)
-                            .ok()
-                            .map(|b| zel_util::sha256::digest(&b));
-                        cur == *h
-                    })
+                    && e.observed_files
+                        .iter()
+                        .all(|(p, h)| self.observed_file_digest(p) == *h)
             }
         }
     }
@@ -1874,13 +1945,33 @@ impl PackageLoader {
                 observed_files: Vec::new(),
             });
         }
-        if let Some(r) = self.bzl_cache.lock().unwrap().get(&key).cloned() {
+        let epoch = self.bzl_epoch.load(std::sync::atomic::Ordering::SeqCst);
+        let cached = self.bzl_cache.lock().unwrap().get(&key).cloned();
+        if let Some(r) = cached {
+            let validated = self.bzl_validated.lock().unwrap().get(&key) == Some(&epoch);
+            if validated {
+                // Skip the content check but still touch each observed file: a recording file
+                // system turns these stats into dependencies of whatever is being loaded now.
+                let paths: Vec<&PathFragment> = match &r {
+                    Ok(m) => m.observed_files.iter().map(|(p, _)| p).collect(),
+                    Err(e) => e.observed_files.iter().map(|(p, _)| p).collect(),
+                };
+                for p in paths {
+                    let _ = self.fs().stat(p, true);
+                }
+                return r;
+            }
             if self.bzl_entry_fresh(&r) {
+                self.bzl_validated.lock().unwrap().insert(key, epoch);
                 return r;
             }
         }
         let result = self.load_bzl_uncached(label, chain);
-        self.bzl_cache.lock().unwrap().insert(key, result.clone());
+        self.bzl_cache
+            .lock()
+            .unwrap()
+            .insert(key.clone(), result.clone());
+        self.bzl_validated.lock().unwrap().insert(key, epoch);
         result
     }
 
@@ -2009,6 +2100,9 @@ impl PackageLoader {
                 rule_classes: native_rule_classes(),
                 registry: Mutex::new(Registry::default()),
                 bzl_cache: Mutex::new(HashMap::new()),
+                observed_digest_memo: Mutex::new(HashMap::new()),
+                bzl_epoch: std::sync::atomic::AtomicU64::new(0),
+                bzl_validated: Mutex::new(HashMap::new()),
             });
             let toplevels = template.eval_builtin_toplevels_uncached()?;
             let reg = template.registry.lock().unwrap();

@@ -6,4 +6,5 @@ license.workspace = true
 
 [dependencies]
 zel-proto = { workspace = true }
+sha2 = { workspace = true }
 

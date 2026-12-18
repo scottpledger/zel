@@ -24,6 +24,7 @@ mod failure;
 mod introspection;
 pub mod live;
 mod loading;
+mod network_metrics;
 mod observability;
 mod package_metrics;
 mod post_analysis_query;

@@ -115,7 +115,7 @@ export GTEST_TMP_DIR="${TEST_TMPDIR}"
 
 # TODO(ulfjack): Update Gunit to accept XML_OUTPUT_FILE and drop this env
 # variable.
-GUNIT_OUTPUT="xml:${XML_OUTPUT_FILE}"
+export GUNIT_OUTPUT="xml:${XML_OUTPUT_FILE}"
 
 RUNFILES_MANIFEST_FILE="${TEST_SRCDIR}/MANIFEST"
 
@@ -218,10 +218,8 @@ function kill_group {
 }
 
 childPid=""
-signal_received=""
 function signal_children {
   local signal="${1-}"
-  signal_received="${signal}"
   if [ "${signal}" = "SIGTERM" ]; then
     echo "-- Test timed out at $(date +"%F %T %Z") --"
   fi
@@ -307,19 +305,6 @@ done
 wait $childPid
 exitCode=$?
 
-# If we received SIGTERM on timeout, wait for any child processes in the process
-# group to exit so that cleanup handlers have time to finish during the
-# supervisor's termination grace period before we send SIGKILL.
-# Cap the wait using $SECONDS so hung child processes do not loop indefinitely.
-if [ "${signal_received}" = "SIGTERM" ] && [ -n "${childPid}" ]; then
-  grace_deadline=$(( SECONDS + 15 ))
-  while kill -0 -$childPid 2>/dev/null && [ $SECONDS -lt $grace_deadline ]; do
-    # Try subsecond sleep for fast polling; fall back to 1s if
-    # fractional sleep is unsupported.
-    sleep 0.1 2>/dev/null || sleep 1
-  done
-fi
-
 # By this point, we have everything we're willing to wait for. Tidy up our own
 # processes and move on.
 kill_group SIGKILL $childPid
@@ -342,7 +327,7 @@ if [[ -n "$TEST_UNDECLARED_OUTPUTS_DIR" && -n "$TEST_UNDECLARED_OUTPUTS_MANIFEST
       rel_path="${undeclared_output#"$TEST_UNDECLARED_OUTPUTS_DIR/"}"
       # stat has different flags for different systems. -c is supported by GNU,
       # and -f by BSD (and thus OSX). Try both.
-      file_size="$(stat -L -f%z "$undeclared_output" 2>/dev/null || stat -L -c%s "$undeclared_output" 2>/dev/null || echo "Could not stat $undeclared_output")"
+      file_size="$(stat -f%z "$undeclared_output" 2>/dev/null || stat -c%s "$undeclared_output" 2>/dev/null || echo "Could not stat $undeclared_output")"
       if command -v file >/dev/null 2>&1; then
         file_type="$(file -L -b --mime-type "$undeclared_output" 2>/dev/null || echo "Could not establish file type for $undeclared_output")"
       else

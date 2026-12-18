@@ -124,7 +124,7 @@ fn lcov_merger_filters_manifest_replace_and_empty_cases() {
     let manifest = d.join("manifest");
     std::fs::write(&manifest, "pkg/keep.c\npkg/real.c\npkg/skip.gcno\n").unwrap();
     let replace = d.join("replace");
-    std::fs::write(&replace, "pkg/gen.c pkg/real.c\n").unwrap();
+    std::fs::write(&replace, "pkg/gen.c:pkg/real.c\n").unwrap();
     let out = d.join("o.dat");
     let (code, _, _) = run_merger(
         &m,
@@ -551,4 +551,97 @@ printf 'SF:pkg/lib.c\nDA:1,1\nend_of_record\n' > "$COVERAGE_DIR/c.dat"
         "unexpected undeclared outputs manifest:\n{manifest_text}"
     );
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn lcov_merger_parity_fn_ba_crlf_replace_manifest_and_errors() {
+    let d = tmp("parity");
+    let m = merger(&d.join("tools"));
+    let a = d.join("a.dat");
+    std::fs::write(
+        &a,
+        "SF:a.c\nFN:3,foo\nFN:4,9,bar\nFN:5,foo\nFNDA:2,bar\nBRDA:5,0,0,-\nBRDA:5,0,1,1\n\
+         BRDA:6,0,0,-\nDA:1,1\nend_of_record\n",
+    )
+    .unwrap();
+    let b = d.join("b.dat");
+    std::fs::write(
+        &b,
+        "SF:a.c\r\nBRDA:5,0,0,2\r\nDA:1,1\r\nend_of_record\r\nSF:old.c\nBA:7,2\nBA:7,1\nBA:8,0\n\
+         DA:1,1\nend_of_record\n",
+    )
+    .unwrap();
+    let rep = d.join("reports.txt");
+    std::fs::write(&rep, format!("{}\n{}\n", a.display(), b.display())).unwrap();
+    let out = d.join("o.dat");
+    let base = |extra: &[String]| {
+        let mut v = vec![
+            format!("--reports_file={}", rep.display()),
+            format!("--output_file={}", out.display()),
+        ];
+        v.extend_from_slice(extra);
+        v
+    };
+    let replace = d.join("replace");
+    std::fs::write(&replace, "old.c:new.c\n").unwrap();
+    let (code, _, _) = run_merger(
+        &m,
+        &base(&[format!("--sources_to_replace_file={}", replace.display())]),
+    );
+    assert_eq!(code, 0);
+    let got = std::fs::read_to_string(&out).unwrap();
+    // Last FN wins, the 3-field FN uses the name, and no FNDA:0 is invented for `foo`.
+    assert!(
+        got.contains("FN:4,bar\nFN:5,foo\nFNDA:2,bar\nFNF:1\nFNH:1\n"),
+        "{got}"
+    );
+    // `evaluated` is sticky per source line.
+    assert!(
+        got.contains("BRDA:5,0,0,2\nBRDA:5,0,1,1\nBRDA:6,0,0,-\n"),
+        "{got}"
+    );
+    assert!(got.contains("DA:1,2\n"), "{got}");
+    // BA records are parsed (branch number counts per line) and renamed.
+    assert!(
+        got.contains("SF:new.c\n") && got.contains("BRDA:7,0,0,1\nBRDA:7,0,1,0\nBRDA:8,0,0,-\n"),
+        "{got}"
+    );
+    // --legacy_branches prints BA records.
+    let (code, _, _) = run_merger(
+        &m,
+        &base(&[
+            "--legacy_branches".into(),
+            format!("--sources_to_replace_file={}", replace.display()),
+        ]),
+    );
+    assert_eq!(code, 0);
+    let got = std::fs::read_to_string(&out).unwrap();
+    assert!(
+        got.contains("BA:7,2\nBA:7,1\nBA:8,0\n") && !got.contains("BRDA:"),
+        "{got}"
+    );
+    // A missing --source_file_manifest is an empty allow-list.
+    let (code, _, err) = run_merger(
+        &m,
+        &base(&[format!(
+            "--source_file_manifest={}",
+            d.join("nope").display()
+        )]),
+    );
+    assert_eq!(code, 0);
+    assert!(err.contains("There was no coverage found."), "{err}");
+    // Duplicate replacement keys are fatal.
+    let dup = d.join("dup");
+    std::fs::write(&dup, "a:b\na:c\n").unwrap();
+    assert_eq!(
+        run_merger(
+            &m,
+            &base(&[format!("--sources_to_replace_file={}", dup.display())])
+        )
+        .0,
+        1
+    );
+    // An unreadable tracefile exits 1.
+    std::fs::write(&rep, format!("{}\n", d.join("missing.dat").display())).unwrap();
+    assert_eq!(run_merger(&m, &base(&[])).0, 1);
 }
