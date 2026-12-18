@@ -1,6 +1,6 @@
 # Fast loop for the Windows Bazel link failure (LNK1181, MSVC 260-char limit) seen when the
-# Rust toolchain in MODULE.bazel is 1.100.1. Builds only the rules_rust bootstrap
-# process_wrapper, so a try takes minutes instead of the ~30 minute full Windows job.
+# Rust toolchain in MODULE.bazel is 1.100.1. Builds only //crates:zel_proto (its tool-config bootstrap
+# process_wrapper is the failing link), so a try takes minutes instead of the ~30 minute full Windows job.
 # Runs on manual dispatch, and on pull requests that touch this file.
 name: Windows link repro
 
@@ -9,7 +9,7 @@ on:
     inputs:
       target:
         description: Bazel target to build
-        default: "@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper"
+        default: "//crates:zel_proto"
       extra_flags:
         description: Extra bazel flags
         default: ""
@@ -41,7 +41,7 @@ jobs:
       - name: Build target with real Bazel
         shell: pwsh
         env:
-          TARGET: ${{ inputs.target || '@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          TARGET: ${{ inputs.target || '//crates:zel_proto' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: |
           $short = Join-Path (Split-Path $env:RUNNER_TEMP -Qualifier) ("\zs" + [guid]::NewGuid().ToString("N").Substring(0, 6))
@@ -64,7 +64,7 @@ jobs:
       - name: Build target with zel
         shell: pwsh
         env:
-          TARGET: ${{ inputs.target || '@@rules_rs++rules_rust+rules_rust//util/process_wrapper:bootstrap_process_wrapper' }}
+          TARGET: ${{ inputs.target || '//crates:zel_proto' }}
           EXTRA_FLAGS: ${{ inputs.extra_flags }}
         run: |
           cargo build --locked --bin zel
