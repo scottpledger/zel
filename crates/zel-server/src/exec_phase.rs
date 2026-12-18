@@ -971,6 +971,41 @@ pub(crate) fn pretty_path(file: &str, links: &[(String, String)]) -> String {
     file.to_string()
 }
 
+/// Applies `pretty_path` to every absolute path in `text` that starts with a link target
+/// (`PathPrettyPrinter.getPrettyPath` on each printed path). The first link whose target is a
+/// path prefix wins; a target only matches on a path-segment boundary.
+pub(crate) fn pretty_paths_in_text(text: &str, links: &[(String, String)]) -> String {
+    if links.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    'outer: while i < text.len() {
+        let rest = &text[i..];
+        let at_boundary = i == 0
+            || !text[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-'));
+        if at_boundary && rest.starts_with('/') {
+            for (link, target) in links {
+                let target = target.trim_end_matches('/');
+                if let Some(after) = rest.strip_prefix(target) {
+                    if after.is_empty() || after.starts_with('/') {
+                        out.push_str(link);
+                        i += target.len();
+                        continue 'outer;
+                    }
+                }
+            }
+        }
+        let c = rest.chars().next().unwrap();
+        out.push(c);
+        i += c.len_utf8();
+    }
+    out
+}
+
 /// A pattern that matches no tag, used for `--auto_output_filter=all` (`OutputFilter.OUTPUT_NOTHING`).
 const MATCH_NOTHING_PATTERN: &str = "[^\\s\\S]";
 
@@ -2514,6 +2549,8 @@ pub(crate) struct TestPhaseInput<'a> {
     pub parsed: &'a ParsedCommandOptions,
     pub execroot: &'a PathFragment,
     pub testlogs_dir: &'a PathFragment,
+    /// `PathPrettyPrinter` links (`BlazeRuntime::pretty_path_links`): empty when paths are printed as-is.
+    pub pretty_links: &'a [(String, String)],
     pub output_base: &'a PathFragment,
     pub workspace_dir: &'a PathFragment,
     pub workspace_name: &'a str,
@@ -4873,11 +4910,11 @@ pub(crate) fn run_tests(
         writeln(summary_out, "There were tests whose specified size is too big. Use the --test_verbose_timeout_warnings command line option to see which ones these are.");
     }
     if opt_bool(parsed, "print_relative_test_log_paths", false) {
-        // `PathPrettyPrinter` with the `<prefix>testlogs` convenience symlink.
-        let prefix = opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
-        let tail = String::from_utf8_lossy(&summary_out[summary_start..]).replace(
-            &format!("{}/", input.testlogs_dir.path_string()),
-            &format!("{prefix}testlogs/"),
+        // `TestCommand.makeTestLogPathFormatter`: `PathPrettyPrinter` over the convenience links,
+        // relative to the client's working directory.
+        let tail = pretty_paths_in_text(
+            &String::from_utf8_lossy(&summary_out[summary_start..]),
+            input.pretty_links,
         );
         summary_out.truncate(summary_start);
         summary_out.extend_from_slice(tail.as_bytes());
@@ -5008,6 +5045,26 @@ mod tests {
             pretty_path("/ob/execroot/_mainx/a", &links),
             "/ob/execroot/_mainx/a"
         );
+    }
+
+    #[test]
+    fn pretty_paths_in_text_rewrites_only_segment_aligned_prefixes() {
+        let links = vec![
+            (
+                "../../bazel-testlogs".to_string(),
+                "/ob/execroot/_main/bazel-out/k8-fastbuild/testlogs".to_string(),
+            ),
+            (
+                "../../bazel-out".to_string(),
+                "/ob/execroot/_main/bazel-out".to_string(),
+            ),
+        ];
+        let text = "//p:t  PASSED in 0.1s\n  /ob/execroot/_main/bazel-out/k8-fastbuild/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-out/k8-opt/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-outx/a\n";
+        assert_eq!(
+            pretty_paths_in_text(text, &links),
+            "//p:t  PASSED in 0.1s\n  ../../bazel-testlogs/p/t/test.log\n  ../../bazel-out/k8-opt/testlogs/p/t/test.log\n  /ob/execroot/_main/bazel-outx/a\n"
+        );
+        assert_eq!(pretty_paths_in_text(text, &[]), text);
     }
 
     #[test]

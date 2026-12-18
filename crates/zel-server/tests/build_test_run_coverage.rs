@@ -1767,6 +1767,80 @@ sh_test(name = "t", srcs = ["t.sh"])
 }
 
 #[test]
+fn print_relative_test_log_paths_uses_client_cwd_prefix_and_convenience_links() {
+    let w = make_ws("relative-test-log-paths");
+    w.write(
+        "pkg/BUILD",
+        "sh_test(name = \"fails\", srcs = [\"fails.sh\"])\n",
+    );
+    w.write("pkg/fails.sh", "#!/bin/sh\nexit 1\n");
+    let cwd = w.ws.join("pkg");
+    let cwd_arg = format!("--client_cwd={}", cwd.display());
+
+    // `PathPrettyPrinter`: `../` per segment of the client's working directory below the workspace.
+    let res = w.run(&[
+        "test",
+        "--print_relative_test_log_paths",
+        &cwd_arg,
+        "//pkg:fails",
+    ]);
+    assert_eq!(res.code, 3, "{}", res.err);
+    assert!(
+        res.out.contains("  ../bazel-testlogs/pkg/fails/test.log"),
+        "{}",
+        res.err
+    );
+    assert!(!res.out.contains("/execroot/"), "{}", res.out);
+
+    // Without a client working directory below the root there is no `../` prefix.
+    let res = w.run(&["test", "--print_relative_test_log_paths", "//pkg:fails"]);
+    assert!(
+        res.out.contains("\n  bazel-testlogs/pkg/fails/test.log"),
+        "{}",
+        res.err
+    );
+
+    // `--symlink_prefix` is honoured and no convenience link means the full path is printed.
+    let res = w.run(&[
+        "test",
+        "--print_relative_test_log_paths",
+        "--symlink_prefix=foo-",
+        &cwd_arg,
+        "//pkg:fails",
+    ]);
+    assert!(
+        res.out.contains("  ../foo-testlogs/pkg/fails/test.log"),
+        "{}",
+        res.err
+    );
+    let res = w.run(&[
+        "test",
+        "--print_relative_test_log_paths",
+        "--experimental_convenience_symlinks=ignore",
+        &cwd_arg,
+        "//pkg:fails",
+    ]);
+    assert!(res.out.contains("/execroot/"), "{}", res.out);
+    assert!(!res.out.contains("bazel-testlogs"), "{}", res.out);
+    // Every accepted spelling of "no links", and prefixes that create none, print full paths.
+    for extra in [
+        "--experimental_convenience_symlinks=NO",
+        "--experimental_convenience_symlinks=f",
+        "--symlink_prefix=../out-",
+        "--symlink_prefix=/abs-",
+    ] {
+        let res = w.run(&[
+            "test",
+            "--print_relative_test_log_paths",
+            extra,
+            &cwd_arg,
+            "//pkg:fails",
+        ]);
+        assert!(res.out.contains("/execroot/"), "{extra}: {}", res.out);
+    }
+}
+
+#[test]
 fn test_nobuild_semantics_parity() {
     let w = make_ws("nobuild-parity");
     w.write(

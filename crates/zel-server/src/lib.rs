@@ -419,6 +419,66 @@ fn acquire_sleep_prevention(enabled: bool) -> Result<Option<SleepPreventionGuard
 }
 
 impl BlazeRuntime {
+    /// `PathPrettyPrinter` input: the convenience links in precedence order as
+    /// `(link as seen from the client's working directory, target)`. Each link is prefixed with
+    /// `../` per segment of `--client_cwd` below the workspace root. Empty when no links exist
+    /// (`--symlink_prefix=/`, `--experimental_convenience_symlinks=ignore|clean`), in which case
+    /// paths are printed unchanged.
+    pub(crate) fn pretty_path_links(
+        &self,
+        parsed: &ParsedCommandOptions,
+        execroot: &PathFragment,
+        bin_dir: &PathFragment,
+        testlogs_dir: &PathFragment,
+        ambiguous_config: bool,
+    ) -> Vec<(String, String)> {
+        let symlink_prefix =
+            exec_phase::opt_last(parsed, "symlink_prefix").unwrap_or_else(|| "bazel-".to_string());
+        // Same parsing as `create_convenience_symlinks`: no links exist for `ignore` / `clean`
+        // (in any accepted spelling) or for prefixes that create none.
+        let mode = exec_phase::opt_last(parsed, "experimental_convenience_symlinks")
+            .and_then(|v| zel_exec::symlinks::ConvenienceSymlinksMode::parse(&v))
+            .unwrap_or_default();
+        if matches!(
+            mode,
+            zel_exec::symlinks::ConvenienceSymlinksMode::Ignore
+                | zel_exec::symlinks::ConvenienceSymlinksMode::Clean
+        ) || !zel_exec::symlinks::prefix_creates_links(&symlink_prefix)
+        {
+            return Vec::new();
+        }
+        let up = "../".repeat(self.command_relative_dir(parsed).segment_count());
+        let out_dir = execroot.get_relative_str("bazel-out");
+        // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
+        let config_links: Vec<(&str, String)> = if ambiguous_config {
+            Vec::new()
+        } else {
+            vec![
+                ("bin", bin_dir.path_string().to_string()),
+                ("testlogs", testlogs_dir.path_string().to_string()),
+            ]
+        };
+        let workspace_name = self
+            .dirs
+            .workspace_dir
+            .path_string()
+            .rsplit('/')
+            .next()
+            .unwrap_or("workspace")
+            .to_string();
+        config_links
+            .into_iter()
+            .chain(std::iter::once(("out", out_dir.path_string().to_string())))
+            .chain(std::iter::once((
+                workspace_name.as_str(),
+                execroot.path_string().to_string(),
+            )))
+            .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
+            .collect()
+    }
+}
+
+impl BlazeRuntime {
     pub fn new(dirs: BlazeDirectories, fs: Arc<dyn FileSystem>, server_pid: u32) -> Self {
         crate::remote_analysis_cache::prime_binary_identity();
         // The `genquery` rule evaluates its query with the query engine.
@@ -3170,6 +3230,15 @@ impl BlazeRuntime {
                 writeln_bytes(stderr, &m);
             }
         }
+        // `BuildResultPrinter` / `TestCommand.makeTestLogPathFormatter`: a `PathPrettyPrinter` over the
+        // convenience symlinks that were (or would have been) created for this command.
+        let pretty_links = self.pretty_path_links(
+            &parsed,
+            &execroot,
+            &bin_dir,
+            &testlogs_dir,
+            ambiguous_config,
+        );
 
         // Invalid remote / execution configuration discovered while setting up the runtime.
         // Action stdout bypasses the UI event stream: apply `--color=no` stripping here.
@@ -3434,6 +3503,7 @@ impl BlazeRuntime {
                         parsed: &parsed,
                         execroot: &execroot,
                         testlogs_dir: &testlogs_dir,
+                        pretty_links: &pretty_links,
                         output_base: &self.dirs.output_base,
                         workspace_dir: &self.dirs.workspace_dir,
                         workspace_name,
@@ -3578,45 +3648,6 @@ impl BlazeRuntime {
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(1);
         if perform_execution && (valid_roots.len() as i64) <= show_result {
-            let symlink_prefix = exec_phase::opt_last(&parsed, "symlink_prefix")
-                .unwrap_or_else(|| "bazel-".to_string());
-            let conv_symlinks = exec_phase::opt_last(&parsed, "experimental_convenience_symlinks");
-            let ignore_symlinks = conv_symlinks.as_deref() == Some("ignore")
-                || conv_symlinks.as_deref() == Some("false")
-                || conv_symlinks.as_deref() == Some("0")
-                || conv_symlinks.as_deref() == Some("clean")
-                || symlink_prefix == "/";
-
-            // `PathPrettyPrinter`: convenience links in precedence order, relative to the client's
-            // working directory (`../` per segment of `--client_cwd` below the workspace root).
-            let up = "../".repeat(self.command_relative_dir(&parsed).segment_count());
-            let out_dir = execroot.get_relative_str("bazel-out");
-            // Ambiguous configurations delete the `bin`/`testlogs` links, so they can't be used.
-            let config_links: Vec<(&str, String)> = if ambiguous_config {
-                Vec::new()
-            } else {
-                vec![
-                    ("bin", bin_dir.path_string().to_string()),
-                    ("testlogs", testlogs_dir.path_string().to_string()),
-                ]
-            };
-            let pretty_links: Vec<(String, String)> = config_links
-                .into_iter()
-                .chain(std::iter::once(("out", out_dir.path_string().to_string())))
-                .map(|(n, t)| (format!("{up}{symlink_prefix}{n}"), t))
-                .chain(std::iter::once((
-                    format!(
-                        "{up}{symlink_prefix}{}",
-                        self.dirs
-                            .workspace_dir
-                            .path_string()
-                            .rsplit('/')
-                            .next()
-                            .unwrap_or("workspace")
-                    ),
-                    execroot.path_string().to_string(),
-                )))
-                .collect();
             for ct in &valid_roots {
                 let l = ct.label.canonical_form();
                 if build_out.failed_targets.contains(&l) {
@@ -3648,9 +3679,6 @@ impl BlazeRuntime {
                     .filter(|a| !a.is_source)
                     .map(|a| {
                         let full = execroot.get_relative(&a.exec_path);
-                        if ignore_symlinks {
-                            return full.path_string().to_string();
-                        }
                         exec_phase::pretty_path(full.path_string(), &pretty_links)
                     })
                     .collect();
