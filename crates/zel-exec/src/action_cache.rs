@@ -552,6 +552,11 @@ impl CompactPersistentActionCache {
             add("|action_execution_salt");
             add(&parts.action_execution_salt);
         }
+        if let Some(guid) = &parts.path_mapping_guid {
+            // `PathMappers.addToFingerprint`: path mapping changes the executed command line.
+            add("|path_mapping");
+            add(guid);
+        }
         if parts.remote_cache_enabled {
             add("|remote_cache_enabled");
         }
@@ -655,6 +660,8 @@ pub struct ActionKeyParts {
     pub remote_default_exec_properties: BTreeMap<String, String>,
     pub payload: Vec<u8>,
     pub action_execution_salt: String,
+    /// `StrippingPathMapper.GUID` when `--experimental_output_paths=strip` applies to the action.
+    pub path_mapping_guid: Option<String>,
 }
 
 #[cfg(test)]
@@ -693,6 +700,7 @@ mod tests {
             output_paths: vec!["a.o".into()],
             payload: vec![],
             action_execution_salt: String::new(),
+            path_mapping_guid: None,
         }
     }
 
@@ -720,6 +728,9 @@ mod tests {
             base,
             "remote_default_exec_properties"
         );
+        let mut p = parts();
+        p.path_mapping_guid = Some("guid".into());
+        assert_ne!(c.compute_action_key(&p), base, "path mapping");
         let mut p = parts();
         p.mnemonic = "X".into();
         assert_ne!(c.compute_action_key(&p), base);

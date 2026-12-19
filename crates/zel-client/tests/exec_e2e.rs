@@ -615,3 +615,50 @@ fn coverage_command_produces_combined_lcov_report() {
     let (code, out) = w.zel(&[], &["coverage", "//pkg:t", "--combined_report=html5"]);
     assert_eq!(code, 2, "{out}");
 }
+
+/// `--experimental_output_paths=strip`: an action that declares `supports-path-mapping` sees
+/// `bazel-out/cfg/...` instead of its configuration directory in its (sandboxed) arguments.
+#[test]
+fn output_paths_strip_maps_action_arguments() {
+    let w = ws("pathmap");
+    w.write(
+        "pkg/r.bzl",
+        r#"
+def _impl(ctx):
+    out = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.run_shell(
+        outputs = [out],
+        command = "echo \"$1\" > \"$2\"",
+        arguments = [out.path, out.path],
+        execution_requirements = {"supports-path-mapping": "1"},
+        mnemonic = "Mapped",
+    )
+    return [DefaultInfo(files = depset([out]))]
+
+r = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "pkg/BUILD",
+        "load(\":r.bzl\", \"r\")\nr(name = \"t\")\nr(name = \"u\")\n",
+    );
+    // Off by default: the real configuration directory is visible.
+    let (code, out) = w.build(&["//pkg:t"]);
+    assert_eq!(code, 0, "{out}");
+    let off = std::fs::read_to_string(w.bin("pkg/t.txt")).unwrap();
+    assert!(
+        off.trim().starts_with("bazel-out/") && !off.contains("/cfg/"),
+        "{off}"
+    );
+    // Stripped: the configuration segment is replaced by `cfg`.
+    let (code, out) = w.build(&[
+        "//pkg:u",
+        "--experimental_output_paths=strip",
+        "--spawn_strategy=sandboxed",
+    ]);
+    assert_eq!(code, 0, "{out}");
+    assert_eq!(
+        std::fs::read_to_string(w.bin("pkg/u.txt")).unwrap().trim(),
+        "bazel-out/cfg/bin/pkg/u.txt"
+    );
+}

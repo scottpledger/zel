@@ -31,6 +31,7 @@ pub mod input_expander;
 pub mod java_compile;
 pub mod junit_runner;
 pub mod layout;
+pub mod path_mapping;
 pub mod resources;
 pub mod runfiles_tree;
 pub mod scheduler;
@@ -1033,6 +1034,8 @@ pub struct ExecOptions {
     pub experimental_use_validation_aspect: bool,
     /// `--experimental_writable_outputs` (default `false`): output files/trees use `0755` when true, `0555` when false.
     pub writable_outputs: bool,
+    /// `--experimental_output_paths` (`CoreOptions.outputPathsMode`).
+    pub output_paths_mode: zel_sandbox::path_mappers::OutputPathsMode,
     /// Pre-configured tool runfiles trees, keyed by tool executable exec path.
     pub tool_runfiles: SharedMap<ToolRunfilesSpec>,
     /// Salt mixed into action cache keys (`ExecutorBuilder.setActionExecutionSalt`).
@@ -2721,6 +2724,14 @@ fn execute_action_with_rewind(
 
     let mut parts = action_key_parts(action);
     parts.action_execution_salt = opts.action_execution_salt.clone();
+    parts.path_mapping_guid = zel_sandbox::path_mappers::fingerprint_contribution(
+        zel_sandbox::path_mappers::effective_output_paths_mode(
+            opts.output_paths_mode,
+            &parts.mnemonic,
+            &parts.execution_info,
+        ),
+    )
+    .map(str::to_string);
     if let Some(rt) = &opts.runtime {
         if let Some(remote) = &rt.remote {
             parts.remote_cache_enabled = remote.has_cache();
@@ -3891,6 +3902,18 @@ fn execute_action_with_rewind(
                     ..Default::default()
                 };
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
+                // `PathMappers.create`: config-stripped execution paths.
+                let path_mapper = path_mapping::path_mapper_for_action(
+                    opts.output_paths_mode,
+                    mnemonic,
+                    execution_info,
+                    inputs,
+                    spawn_outputs,
+                    execroot,
+                    fs,
+                    opts.digest,
+                );
+                path_mapping::apply_path_mapper(&mut spawn, path_mapper, execroot, fs);
                 if let Err(err_msg) = spawn.parse_timeout() {
                     return Ok(fail(
                         vec![format!("ERROR: {loc}: {progress} failed: {err_msg}")],

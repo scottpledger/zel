@@ -1039,11 +1039,38 @@ impl RemoteSpawnRunner {
                 out.push(MerkleInput::empty_dir(&tree_out));
             }
         }
-        if missing.is_empty() {
-            Ok(out)
-        } else {
-            Err(ActionBuildError::MissingInputs(missing))
+        if !missing.is_empty() {
+            return Err(ActionBuildError::MissingInputs(missing));
         }
+        if !spawn.path_mapper.is_noop() {
+            // Config-stripped paths: virtual inputs (rewritten parameter files) are part of the
+            // input tree, and every input is staged at its mapped path. Colliding inputs were
+            // checked to be identical when the mapper was created, so duplicates are dropped.
+            for v in &spawn.virtual_inputs {
+                let data = v.bytes().map_err(ActionBuildError::Io)?;
+                let executable = matches!(
+                    v,
+                    zel_sandbox::VirtualInput::Bytes {
+                        executable: true,
+                        ..
+                    } | zel_sandbox::VirtualInput::Path {
+                        executable: true,
+                        ..
+                    }
+                );
+                out.push(MerkleInput::bytes(
+                    v.exec_path().path_string(),
+                    data,
+                    executable,
+                ));
+            }
+            let mut seen = HashSet::new();
+            out.retain_mut(|i| {
+                i.path = map_exec_path(&spawn.path_mapper, &i.path);
+                seen.insert(i.path.clone())
+            });
+        }
+        Ok(out)
     }
 
     fn build_action(
@@ -1069,12 +1096,13 @@ impl RemoteSpawnRunner {
         for o in &spawn.outputs {
             let p = o.path_string().to_string();
             if out_dir_set.contains(&p) {
-                dirs.push(p)
+                dirs.push(map_exec_path(&spawn.path_mapper, &p))
             } else {
-                files.push(p)
+                files.push(map_exec_path(&spawn.path_mapper, &p))
             }
         }
         for d in out_dir_set {
+            let d = map_exec_path(&spawn.path_mapper, &d);
             if !dirs.contains(&d) {
                 dirs.push(d);
             }
@@ -1974,6 +2002,8 @@ impl RemoteSpawnRunner {
                 }
             }
         }
+        // Config-stripped paths: the cached result names the mapped output paths.
+        let ar = rewrite_result_paths(ar, |p| map_exec_path(&spawn.path_mapper, p));
         if disk {
             let dc = self.disk.as_ref().unwrap();
             let mut disk_ok = true;
@@ -2196,6 +2226,7 @@ impl RemoteSpawnRunner {
                     CacheHit::Disk(r) => (r, false, "disk cache hit"),
                     CacheHit::Remote(r) => (r, true, "remote cache hit"),
                 };
+                let r = unmap_result_paths(r, spawn);
                 // Cached non-zero exit codes or missing mandatory outputs are silent cache misses!
                 if r.exit_code != 0 || Self::validate_mandatory_outputs(&r, spawn).is_err() {
                     force_skip_cache_lookup = true;
@@ -2208,7 +2239,10 @@ impl RemoteSpawnRunner {
                             if is_remote_hit && staged.all_downloaded && self.write_policy(spawn).1
                             {
                                 if let Some(dc) = &self.disk {
-                                    if let Err(e) = dc.put_action_result(&ra.action_digest, &r) {
+                                    if let Err(e) = dc.put_action_result(
+                                        &ra.action_digest,
+                                        &map_result_paths(&r, spawn),
+                                    ) {
                                         disk_sync_err = Some(RemoteError::Io(e));
                                     }
                                 }
@@ -2376,6 +2410,7 @@ impl RemoteSpawnRunner {
                                 REMOTE_ERROR_EXIT_CODE,
                             ));
                         };
+                        let r = unmap_result_paths(r, spawn);
                         let print_message = !resp.message.is_empty()
                             && self
                                 .opts
@@ -2447,7 +2482,10 @@ impl RemoteSpawnRunner {
                                 if r.exit_code == 0 && all_downloaded && self.write_policy(spawn).1
                                 {
                                     if let Some(dc) = &self.disk {
-                                        let _ = dc.put_action_result(&ra.action_digest, &r);
+                                        let _ = dc.put_action_result(
+                                            &ra.action_digest,
+                                            &map_result_paths(&r, spawn),
+                                        );
                                     }
                                 }
                                 return Ok(SpawnResult {
@@ -2813,5 +2851,101 @@ mod expand_dir_cycle_tests {
         crate::merkle::remove_existing_entry(&s1).unwrap();
         crate::merkle::remove_existing_entry(&s2).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Maps an exec-root relative path with `mapper` (identity for a no-op mapper).
+fn map_exec_path(mapper: &zel_sandbox::PathMapper, path: &str) -> String {
+    if mapper.is_noop() {
+        path.to_string()
+    } else {
+        mapper
+            .map(&zel_vfs::PathFragment::create(path))
+            .path_string()
+            .to_string()
+    }
+}
+
+/// `r` (with real output paths) as stored in the caches: with the mapped output paths.
+fn map_result_paths(r: &ActionResult, spawn: &Spawn) -> ActionResult {
+    if spawn.path_mapper.is_noop() {
+        return r.clone();
+    }
+    rewrite_result_paths(r.clone(), |p| map_exec_path(&spawn.path_mapper, p))
+}
+
+/// Applies `f` to every output path of `r`.
+fn rewrite_result_paths(mut r: ActionResult, f: impl Fn(&str) -> String) -> ActionResult {
+    for o in &mut r.output_files {
+        o.path = f(&o.path);
+    }
+    for d in &mut r.output_directories {
+        d.path = f(&d.path);
+    }
+    for s in r
+        .output_symlinks
+        .iter_mut()
+        .chain(r.output_file_symlinks.iter_mut())
+        .chain(r.output_directory_symlinks.iter_mut())
+    {
+        s.path = f(&s.path);
+    }
+    r
+}
+
+/// Inverse of the output mapping done when the action was built: results (cached or executed)
+/// name the mapped output paths, the rest of the runner works with the real ones.
+fn unmap_result_paths(r: ActionResult, spawn: &Spawn) -> ActionResult {
+    if spawn.path_mapper.is_noop() {
+        return r;
+    }
+    let reverse: HashMap<String, String> = spawn
+        .outputs
+        .iter()
+        .map(|o| o.path_string().to_string())
+        .chain(tree_outputs(spawn))
+        .map(|real| (map_exec_path(&spawn.path_mapper, &real), real))
+        .collect();
+    rewrite_result_paths(r, |p| {
+        reverse.get(p).cloned().unwrap_or_else(|| p.to_string())
+    })
+}
+
+#[cfg(test)]
+mod path_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_result_paths_is_identity_without_mapper() {
+        let mut r = ActionResult::default();
+        r.output_files.push(OutputFile {
+            path: "bazel-out/k8-opt/bin/p/o.txt".into(),
+            ..Default::default()
+        });
+        let got = map_result_paths(&r, &Spawn::default());
+        assert_eq!(got.output_files[0].path, "bazel-out/k8-opt/bin/p/o.txt");
+    }
+
+    #[test]
+    fn results_round_trip_through_the_output_mapping() {
+        let mapper = zel_sandbox::PathMapper::Stripping {
+            output_root: zel_vfs::PathFragment::create("bazel-out"),
+        };
+        let spawn = Spawn {
+            outputs: vec![zel_vfs::PathFragment::create(
+                "bazel-out/k8-opt/bin/p/o.txt",
+            )],
+            path_mapper: mapper.clone(),
+            ..Default::default()
+        };
+        let mut r = ActionResult::default();
+        r.output_files.push(OutputFile {
+            path: "bazel-out/cfg/bin/p/o.txt".into(),
+            ..Default::default()
+        });
+        let real = unmap_result_paths(r, &spawn);
+        assert_eq!(real.output_files[0].path, "bazel-out/k8-opt/bin/p/o.txt");
+        let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
+        assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
 }
