@@ -79,6 +79,66 @@ fn strip_critical_path_item(text: &str) -> String {
         .collect()
 }
 
+/// `CriticalPathComputer`: the spans' critical path as `(total ns, span indices from the last
+/// action back to the first)`; `None` without spans.
+fn critical_path(spans: &[ActionSpan]) -> Option<(i64, Vec<usize>)> {
+    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        for out in &s.outputs {
+            producer.entry(out.as_str()).or_insert(i);
+        }
+    }
+    let mut cum_ns = vec![0i64; spans.len()];
+    let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
+    for (i, s) in spans.iter().enumerate() {
+        let mut seen_p = HashSet::new();
+        let dur = (s.end_ns - s.start_ns).max(0);
+        // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
+        // action started, the overlapping run time is counted only once.
+        let mut best_p: Option<(usize, i64)> = None;
+        for inp in &s.inputs {
+            if let Some(&p) = producer.get(inp.as_str()) {
+                if p < i && seen_p.insert(p) {
+                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
+                    let pf = cum_ns[p] + dur - overlap;
+                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
+                        best_p = Some((p, pf));
+                    }
+                }
+            }
+        }
+        pred[i] = best_p.map(|(p, _)| p);
+        // A component never aggregates less than its own run time.
+        cum_ns[i] = best_p.map(|(_, b)| b.max(dur)).unwrap_or(dur);
+    }
+    let mut best_root: Option<(usize, i64)> = None;
+    for (i, &c) in cum_ns.iter().enumerate() {
+        if best_root.map(|(_, b)| c > b).unwrap_or(true) {
+            best_root = Some((i, c));
+        }
+    }
+    let (root_idx, total_ns) = best_root?;
+    let mut path = Vec::new();
+    let mut cur = Some(root_idx);
+    while let Some(ci) = cur {
+        path.push(ci);
+        cur = pred[ci];
+    }
+    Some((total_ns, path))
+}
+
+/// Whether `body` is `SpawnStats.convertSummaryToString`'s `INFO: N process(es)...` line.
+fn is_process_summary(body: &str) -> bool {
+    body.strip_prefix("INFO: ").is_some_and(|r| {
+        let (n, rest) = r.split_once(' ').unwrap_or(("", ""));
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (rest.starts_with("process:")
+                || rest.starts_with("processes")
+                || rest.starts_with("process."))
+    })
+}
+
 /// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
 /// action completed for `--progress_report_interval` seconds (10, 30, then 60 by default).
 struct InactivityWatchdog {
@@ -448,6 +508,10 @@ pub(crate) struct BuildObserver {
     watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
     /// `--experimental_enable_critical_path_profiling` (default true).
     critical_path_profiling: bool,
+    /// `--experimental_stats_summary`.
+    stats_summary: bool,
+    /// Elapsed seconds of a withheld `Elapsed time` line, awaiting the process summary.
+    pending_elapsed: std::sync::Mutex<Option<f64>>,
     memory_profile: bool,
     namer: std::sync::Mutex<bep::ArtifactGroupNamer>,
     workspace_dir: std::sync::Mutex<String>,
@@ -968,6 +1032,8 @@ impl BuildObserver {
             parse_bool("experimental_record_metrics_for_all_mnemonics", false);
         let critical_path_profiling =
             parse_bool("experimental_enable_critical_path_profiling", true);
+        let stats_summary = parse_bool("experimental_stats_summary", false);
+        ui.set_new_stats_summary(stats_summary);
         let progress_report_interval = get("progress_report_interval")
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
@@ -1042,6 +1108,8 @@ impl BuildObserver {
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
+            stats_summary,
+            pending_elapsed: Default::default(),
             memory_profile,
             namer: std::sync::Mutex::new(bep::ArtifactGroupNamer::new()),
             workspace_dir: std::sync::Mutex::new(workspace_dir.to_string()),
@@ -1796,10 +1864,99 @@ impl BuildObserver {
     /// `BuildSummaryStatsModule`: without critical path profiling the `Elapsed time` line has no
     /// `Critical Path` item.
     fn without_critical_path(&self, text: &str) -> String {
+        let text = if self.stats_summary {
+            self.stats_summary_text(text)
+        } else {
+            text.to_string()
+        };
         if self.critical_path_profiling {
-            return text.to_string();
+            return text;
         }
-        strip_critical_path_item(text)
+        strip_critical_path_item(&text)
+    }
+
+    /// `BuildSummaryStatsModule` with `--experimental_stats_summary`: the `Elapsed time` line
+    /// moves behind the process summary, which is followed by the total action wall time, the
+    /// execution critical path and the preparation/execution split; `Build completed` no longer
+    /// lists the action count.
+    fn stats_summary_text(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut pending = self.pending_elapsed.lock().unwrap();
+        let mut elapsed_secs: Option<f64> = pending.take();
+        for line in text.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            if let Some(rest) = body.strip_prefix("INFO: Elapsed time: ") {
+                elapsed_secs = rest.split(['s', ',']).next().and_then(|n| n.parse().ok());
+                continue;
+            }
+            if let Some(rest) = body.strip_prefix("INFO: Build completed") {
+                if let Some(i) = rest.rfind(", ") {
+                    let tail = &rest[i + 2..];
+                    if tail.ends_with(" total action") || tail.ends_with(" total actions") {
+                        out.push_str(&format!(
+                            "INFO: Build completed{}{}",
+                            &rest[..i],
+                            &line[body.len()..]
+                        ));
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            if is_process_summary(body) {
+                if let Some(secs) = elapsed_secs.take() {
+                    for l in self.stats_summary_lines(secs) {
+                        out.push_str(&l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        // Still waiting for the process summary (it may arrive in a later chunk).
+        *pending = elapsed_secs;
+        out
+    }
+
+    fn stats_summary_lines(&self, elapsed_secs: f64) -> Vec<String> {
+        let spans = self.actions.spans.lock().unwrap();
+        let wall_ns: i64 = spans
+            .iter()
+            .filter(|s| !s.cache_hit)
+            .map(|s| (s.end_ns - s.start_ns).max(0))
+            .sum();
+        let mut lines = vec![format!(
+            "INFO: Total action wall time {:.2}s",
+            (wall_ns / 1_000_000) as f64 / 1000.0
+        )];
+        if self.critical_path_profiling {
+            if let Some((total_ns, path)) = critical_path(&spans) {
+                let action_ns: i64 = path
+                    .iter()
+                    .map(|&i| (spans[i].end_ns - spans[i].start_ns).max(0))
+                    .sum();
+                let setup_ns = (total_ns - action_ns).max(0);
+                lines.push(format!(
+                    "INFO: Execution critical path {:.2}s (setup {:.2}s, action wall time {:.2}s)",
+                    (total_ns / 1_000_000) as f64 / 1000.0,
+                    (setup_ns / 1_000_000) as f64 / 1000.0,
+                    (action_ns / 1_000_000) as f64 / 1000.0
+                ));
+            }
+        }
+        let exec_secs = match (
+            spans.iter().map(|s| s.start_ns).min(),
+            spans.iter().map(|s| s.end_ns).max(),
+        ) {
+            (Some(a), Some(b)) => ((b - a).max(0) / 1_000_000) as f64 / 1000.0,
+            _ => 0.0,
+        };
+        lines.push(format!(
+            "INFO: Elapsed time {:.2}s (preparation {:.2}s, execution {:.2}s)",
+            elapsed_secs,
+            (elapsed_secs - exec_secs).max(0.0),
+            exec_secs
+        ));
+        lines
     }
 
     /// Converts the complete console lines written to `stderr` since the last call into events
@@ -1952,46 +2109,9 @@ impl BuildObserver {
                 }
                 // `--noexperimental_enable_critical_path_profiling`: no `CriticalPathComputer`.
                 if self.critical_path_profiling {
-                    let mut producer: std::collections::HashMap<&str, usize> =
-                        std::collections::HashMap::new();
-                    for (i, s) in spans.iter().enumerate() {
-                        for out in &s.outputs {
-                            producer.entry(out.as_str()).or_insert(i);
-                        }
-                    }
-                    let mut cum_ns = vec![0i64; spans.len()];
-                    let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
-                    for (i, s) in spans.iter().enumerate() {
-                        let mut seen_p = HashSet::new();
-                        let dur = (s.end_ns - s.start_ns).max(0);
-                        // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
-                        // action started, the overlapping run time is counted only once.
-                        let mut best_p: Option<(usize, i64)> = None;
-                        for inp in &s.inputs {
-                            if let Some(&p) = producer.get(inp.as_str()) {
-                                if p < i && seen_p.insert(p) {
-                                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
-                                    let pf = cum_ns[p] + dur - overlap;
-                                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
-                                        best_p = Some((p, pf));
-                                    }
-                                }
-                            }
-                        }
-                        pred[i] = best_p.map(|(p, _)| p);
-                        // A component never aggregates less than its own run time.
-                        cum_ns[i] = best_p.map(|(_, b)| b.max(dur)).unwrap_or(dur);
-                    }
-                    let mut best_root: Option<(usize, i64)> = None;
-                    for (i, &c) in cum_ns.iter().enumerate() {
-                        if best_root.map(|(_, b)| c > b).unwrap_or(true) {
-                            best_root = Some((i, c));
-                        }
-                    }
-                    if let Some((root_idx, total_ns)) = best_root {
+                    if let Some((total_ns, path)) = critical_path(&spans) {
                         critical_path_ns = total_ns;
-                        let mut cur = Some(root_idx);
-                        while let Some(ci) = cur {
+                        for ci in path {
                             let s = &spans[ci];
                             self.profiler.log_critical_path_component(
                                 s.start_ns,
@@ -2003,7 +2123,6 @@ impl BuildObserver {
                                 ((s.end_ns - s.start_ns).max(0) / 1_000_000) as f64 / 1000.0,
                                 s.description
                             ));
-                            cur = pred[ci];
                         }
                     }
                 }
@@ -3353,6 +3472,45 @@ mod tests {
             "INFO: Elapsed time: 2.000s"
         );
         assert_eq!(strip_critical_path_item("other\n"), "other\n");
+    }
+
+    #[test]
+    fn stats_summary_reorders_the_elapsed_time_and_drops_the_action_count() {
+        let env = Default::default();
+        let ob = std::env::temp_dir()
+            .join(format!("zel-obs-stats-unit-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_stats_summary".to_string()],
+        )
+        .unwrap();
+        let obs = BuildObserver::new_with_fallback_invocation_id(
+            Some(&parsed),
+            "build",
+            &ob,
+            "",
+            None,
+            &env,
+        );
+        // The elapsed time is withheld until the process summary (possibly in a later chunk).
+        let first = obs.without_critical_path(
+            "INFO: Found 1 target...\nINFO: Elapsed time: 2.500s, Critical Path: 0.10s\n",
+        );
+        assert_eq!(first, "INFO: Found 1 target...\n");
+        let second = obs.without_critical_path(
+            "INFO: 1 process: 1 internal.\nINFO: Build completed successfully, 1 total action\n",
+        );
+        assert_eq!(
+            second,
+            "INFO: 1 process: 1 internal.\n\
+             INFO: Total action wall time 0.00s\n\
+             INFO: Elapsed time 2.50s (preparation 2.50s, execution 0.00s)\n\
+             INFO: Build completed successfully\n"
+        );
+        assert!(is_process_summary("INFO: 0 processes."));
+        assert!(!is_process_summary("INFO: Found 1 target..."));
     }
 
     #[test]
