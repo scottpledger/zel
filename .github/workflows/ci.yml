@@ -43,7 +43,7 @@ jobs:
       - name: Check parity docs
         run: ./scripts/check_parity_docs.sh
       - name: No host CLI tools in production code
-        run: ./scripts/check_no_host_cli.sh
+        run: ./scripts/check_no_host_cli.py
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
