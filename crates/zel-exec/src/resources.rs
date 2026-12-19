@@ -394,6 +394,8 @@ pub struct ResourceManager {
     pub allow_one_when_unavailable: bool,
     pub cpu_load_scheduling: bool,
     pub memory_load_scheduling: bool,
+    /// Fixed host CPU usage in cores instead of sampling the machine (tests).
+    pub host_cpu_usage_override: Option<f64>,
     /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
     pub cpu_load_window: std::time::Duration,
     used: Mutex<Used>,
@@ -441,6 +443,7 @@ impl ResourceManager {
             allow_one_when_unavailable: true,
             cpu_load_scheduling: false,
             memory_load_scheduling: false,
+            host_cpu_usage_override: None,
             cpu_load_window: std::time::Duration::from_secs(5),
             used: Mutex::new(Used {
                 cpu: 0.0,
@@ -468,12 +471,13 @@ impl ResourceManager {
             // `MAX_ACTIONS_PER_CPU * cpu` actions run at once.
             let requested = rs.cpu * MIN_NECESSARY_CPU_RATIO;
             if requested != 0.0 {
-                if u.active as f64 >= MAX_ACTIONS_PER_CPU * self.available_cpu {
-                    return false;
-                }
-                let usage = machine_cpu_usage() + u.window_cpu;
-                let allow_one = self.allow_one_when_unavailable;
-                if !((allow_one && usage.abs() < 1e-9) || usage + requested <= self.available_cpu) {
+                let usage = self.host_cpu_usage() + u.window_cpu;
+                let ceiling = u.active as f64 >= MAX_ACTIONS_PER_CPU * self.available_cpu;
+                // With nothing of ours running, one action may always start (the
+                // `allow_one_action_on_resource_unavailable` rule): foreign host load must not
+                // block it forever, and a zero-CPU budget must not either.
+                let alone = self.allow_one_when_unavailable && u.active == 0;
+                if !alone && (ceiling || usage + requested > self.available_cpu) {
                     return false;
                 }
             }
@@ -627,6 +631,11 @@ impl ResourceManager {
 
     /// Starts a new window once the current one has lasted `cpu_load_window`
     /// (`ResourceManager.windowUpdate`).
+    fn host_cpu_usage(&self) -> f64 {
+        self.host_cpu_usage_override
+            .unwrap_or_else(machine_cpu_usage)
+    }
+
     fn roll_window(&self, u: &mut Used) {
         let now = std::time::Instant::now();
         match u.window_start {
@@ -696,6 +705,7 @@ mod tests {
     fn cpu_load_scheduling_caps_running_actions_at_three_per_cpu() {
         let mut m = ResourceManager::new(1.0, 4096.0, BTreeMap::new(), 0);
         m.cpu_load_scheduling = true;
+        m.host_cpu_usage_override = Some(0.0);
         m.cpu_load_window = std::time::Duration::from_secs(60);
         let rs = ResourceSet {
             cpu: 0.0001,
@@ -722,12 +732,19 @@ mod tests {
             ..Default::default()
         };
         assert!(!m.fits(&u(1, 5.0), &big));
+        // Idle manager: one action always runs, even with zero CPU or foreign host load.
+        m.host_cpu_usage_override = Some(8.0);
+        assert!(m.fits(&u(0, 0.0), &big));
+        m.available_cpu = 0.0;
+        assert!(m.fits(&u(0, 0.0), &big));
+        assert!(!m.fits(&u(1, 0.0), &big));
     }
 
     #[test]
     fn cpu_load_scheduling_window_tracks_and_releases() {
         let mut m = ResourceManager::new(64.0, 4096.0, BTreeMap::new(), 0);
         m.cpu_load_scheduling = true;
+        m.host_cpu_usage_override = Some(0.0);
         m.cpu_load_window = std::time::Duration::from_secs(60);
         let rs = ResourceSet {
             cpu: 2.0,
