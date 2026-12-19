@@ -1124,7 +1124,9 @@ impl BlazeRuntime {
             "dump" => self.cmd_dump(cmd_args, &mut stdout, &mut stderr),
             "config" => self.cmd_config(cmd_args, &mut stdout, &mut stderr),
             "print_action" => self.cmd_print_action(cmd_args, &mut stdout, &mut stderr),
-            "mobile-install" => self.cmd_mobile_install(cmd_args, &mut stdout, &mut stderr),
+            "mobile-install" => {
+                self.cmd_mobile_install(cmd_args, &mut stdout, &mut stderr, &mut exec_request)
+            }
             "clean" => {
                 *self.last_build_options.lock().unwrap() = None;
                 *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
@@ -1822,13 +1824,29 @@ impl BlazeRuntime {
         stdout: &mut Vec<u8>,
         stderr: &mut Vec<u8>,
     ) -> ExitCode {
+        self.cmd_build_or_test_with_id(command, args, bep_args, stdout, stderr)
+            .0
+    }
+
+    /// As `cmd_build_or_test_with_bep_args`, also returning the command's invocation id.
+    pub(crate) fn cmd_build_or_test_with_id(
+        &self,
+        command: &str,
+        args: &[String],
+        bep_args: Option<&[String]>,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+    ) -> (ExitCode, String) {
         let (obs, debug_all_events) = self.start_build_observer(command, args, bep_args, stderr);
         let code = self
             .check_early_repo_and_downloader(command, args, stderr)
             .unwrap_or_else(|| {
                 self.cmd_build_or_test_inner(command, args, bep_args, stdout, stderr, &obs)
             });
-        self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
+        let id = obs.invocation_id().to_string();
+        let code =
+            self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr);
+        (code, id)
     }
 
     fn cmd_build_or_test_inner(
