@@ -15,7 +15,7 @@ pass	src/test/shell/integration/loading_phase_test.sh	test_options_errors
 pass	src/test/shell/integration/loading_phase_test.sh	test_bazelrc_option
 pass	src/test/shell/integration/loading_phase_test.sh	test_all_help_topics_succeed
 # #439: cycle error message lacks the '<label> ... self-edge' detail
-xfail	src/test/shell/integration/loading_phase_test.sh	test_regress_cycle_during_analysis_phase
+pass	src/test/shell/integration/loading_phase_test.sh	test_regress_cycle_during_analysis_phase
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_with_subpackage
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_with_subpackage2
 pass	src/test/shell/integration/loading_phase_test.sh	test_incremental_deleting_package_roots
