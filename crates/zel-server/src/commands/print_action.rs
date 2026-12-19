@@ -101,11 +101,22 @@ impl BlazeRuntime {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
+                let packages: HashSet<String> = resolved_targets
+                    .iter()
+                    .map(|t| t.label().package_name().to_string())
+                    .collect();
                 writeln_bytes(
                     stderr,
                     &format!(
-                        "INFO: Analyzed target {} (2 packages loaded, 2 targets configured).",
-                        ct.label
+                        "INFO: Analyzed target {} ({} packages loaded, {} {} configured).",
+                        ct.label,
+                        packages.len(),
+                        analysis.configured.len(),
+                        if analysis.configured.len() == 1 {
+                            "target"
+                        } else {
+                            "targets"
+                        }
                     ),
                 );
                 writeln_bytes(stderr, "INFO: Found 1 target...");
@@ -135,7 +146,21 @@ impl BlazeRuntime {
         let mut printed_actions = 0;
         let mut action_id = 0;
         for ct in &analysis.configured {
-            for act in &ct.actions {
+            // `PrintActionVisitor`: the actions that generate the target's files-to-build and are
+            // owned by this configured target (its own label and configuration), each once.
+            let mut seen: HashSet<usize> = HashSet::new();
+            for file in &ct.default_info.files {
+                let Some((idx, act)) = ct
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.outputs().iter().any(|o| o.exec_path == file.exec_path))
+                else {
+                    continue;
+                };
+                if !seen.insert(idx) {
+                    continue;
+                }
                 let mnemonic = act.mnemonic();
                 if !mnemonics.is_empty() && !mnemonics.contains(mnemonic) {
                     continue;
@@ -147,8 +172,9 @@ impl BlazeRuntime {
                 writeln_bytes(stdout, &format!("    mnemonic: \"{mnemonic}\""));
                 writeln_bytes(stdout, &format!("    id: \"{action_id}\""));
                 action_id += 1;
-                writeln_bytes(stdout, "    [blaze.SpawnInfo.spawn_info] {");
+                // `SpawnInfo` extension only for spawn actions.
                 if let ActionAnalysisMetadata::SpawnAction { argv, env, .. } = act {
+                    writeln_bytes(stdout, "    [blaze.SpawnInfo.spawn_info] {");
                     for arg in argv {
                         let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
                         writeln_bytes(stdout, &format!("      argument: \"{escaped}\""));
@@ -161,24 +187,24 @@ impl BlazeRuntime {
                         writeln_bytes(stdout, &format!("        value: \"{ev}\""));
                         writeln_bytes(stdout, "      }");
                     }
+                    for inp in act.inputs() {
+                        let p = inp
+                            .exec_path
+                            .path_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        writeln_bytes(stdout, &format!("      input_file: \"{p}\""));
+                    }
+                    for outp in act.outputs() {
+                        let p = outp
+                            .exec_path
+                            .path_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        writeln_bytes(stdout, &format!("      output_file: \"{p}\""));
+                    }
+                    writeln_bytes(stdout, "    }");
                 }
-                for inp in act.inputs() {
-                    let p = inp
-                        .exec_path
-                        .path_string()
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    writeln_bytes(stdout, &format!("      input_file: \"{p}\""));
-                }
-                for outp in act.outputs() {
-                    let p = outp
-                        .exec_path
-                        .path_string()
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    writeln_bytes(stdout, &format!("      output_file: \"{p}\""));
-                }
-                writeln_bytes(stdout, "    }");
                 writeln_bytes(stdout, "  }");
                 writeln_bytes(stdout, "}");
             }
