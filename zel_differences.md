@@ -68,6 +68,12 @@ Bazel 9 has none: BUILD files must `load()` them.
 * **Spellcheck ties** (`--nobogus` suggestions) depend on JVM identity hash codes in Bazel and cannot be reproduced.
 * **HTTP downloader** retries and timeouts follow `HttpConnector` but run natively on `ureq` + `rustls`.
 * **`.zelrc`** is not read; only `.bazelrc` is, as in Bazel. `.zelversion`/`USE_ZEL_VERSION` are supported in addition to the Bazelisk names.
+* **`ArchivedTreeArtifact` / `--archived_tree_artifact_mnemonics_filter`** are accepted (default `-.*`) but no archive is
+  produced or tracked. In Bazel's open-source tree nothing generates the `:archived_tree_artifacts/**.zip` file: the flag
+  only gates `ActionOutputMetadataStore` / `ActionCacheChecker` bookkeeping for an archive that a custom action would have
+  to write, so a default build behaves identically.
+* **`--experimental_cpu_load_scheduling`** samples host CPU load from `/proc/stat` on Linux only; elsewhere the load term is
+  0 and only the per-window estimate and the `3 * cpu` running-action ceiling apply.
 * **9.3.2 vs. Bazel HEAD** skew (rules_java, rules_cc, platform fingerprints) is documented by evidence in
   `scripts/harness_common/PLATFORM_FACTS.md`, not by allowlists.
 
@@ -78,8 +84,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Area | Gap | Issue |
 |---|---|---|
 | Client / daemon | remaining native client startup flag and daemon lifecycle edge cases | [#135](https://github.com/scottpledger/zel/issues/135) |
-| Client / daemon | `ArchivedTreeArtifact` / `--archived_tree_artifact_mnemonics_filter` | [#127](https://github.com/scottpledger/zel/issues/127) |
-| Client / daemon | `--experimental_cpu_load_scheduling` samples host CPU load only on Linux (`/proc/stat`); other platforms use just the window estimate and the `3 * cpu` ceiling | [#127](https://github.com/scottpledger/zel/issues/127) |
 | Windows | full native Windows parity | [#3](https://github.com/scottpledger/zel/issues/3) |
 | Commands | `mobile-install`, `print_action`, `dump`, `license`, `canonicalize-flags`, `config`, `version`, negative `fetch` patterns | [#134](https://github.com/scottpledger/zel/issues/134) |
 | Commands | shell completion, `help`/`info` metadata (`info-keys`, `defaults-package`, `--info_output_type`, `worker_metrics`) | [#133](https://github.com/scottpledger/zel/issues/133) |
