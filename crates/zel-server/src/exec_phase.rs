@@ -381,6 +381,17 @@ pub(crate) fn exec_config_with_env(
         block_paths: opt_all(parsed, "sandbox_block_path"),
         tmpfs_paths,
         default_allow_network: opt_bool(parsed, "sandbox_default_allow_network", true),
+        async_tree_delete_idle_threads: match opt_last(
+            parsed,
+            "experimental_sandbox_async_tree_delete_idle_threads",
+        ) {
+            Some(v) => zel_util::resource_converter::IntegerSpec::THREADS_MIN0
+                .convert_detected(&v)
+                .map_err(|e| {
+                    flag_err("experimental_sandbox_async_tree_delete_idle_threads", &v, e)
+                })? as usize,
+            None => 4,
+        },
         force_allow_network: opt_all(parsed, "test_arg")
             .iter()
             .any(|a| a == "--wrapper_script_flag=--debug"),

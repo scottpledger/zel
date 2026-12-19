@@ -522,6 +522,8 @@ impl BlazeRuntime {
 
         // `clearCaches` + `WorkerModule.beforeCommand`: shut down persistent workers and clear caches.
         crate::exec_phase::shutdown_worker_pools(self.dirs.output_base.path_string());
+        // Don't race background sandbox deletions (`_moved_trash_dir`) while removing the base.
+        zel_sandbox::tree_deleter::wait_idle_shared();
         for cache_name in ["action_cache", "action_cache.bad", "action_cache.tmp"] {
             let p = output_base.join(cache_name);
             if let Ok(md) = std::fs::symlink_metadata(&p) {

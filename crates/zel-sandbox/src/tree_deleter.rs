@@ -161,41 +161,83 @@ impl AsyncTreeDeleter {
         Ok(())
     }
 
-    /// Blocks until every pending deletion has finished, then refuses further async work.
-    pub fn shutdown(&self) {
+    /// Blocks until every queued deletion has finished (without refusing further async work).
+    pub fn wait_idle(&self) {
         let (lock, cv) = &*self.state;
         let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-        st.shutdown = true;
-        // Make sure the backlog drains even if no worker is currently alive.
-        st.max_threads = st.max_threads.max(1);
         self.spawn_workers(&mut st);
-        while st.live > 0 || !st.queue.is_empty() {
+        loop {
+            if st.live == 0 {
+                // No worker alive (e.g. thread creation failed): drain the backlog right here.
+                match st.queue.pop_front() {
+                    Some(p) => {
+                        drop(st);
+                        if let Err(e) = crate::delete_tree(&p) {
+                            eprintln!(
+                                "WARNING: Failed to delete tree {} asynchronously: {e}",
+                                p.display()
+                            );
+                        }
+                        st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        continue;
+                    }
+                    None => return,
+                }
+            }
             st = cv.wait(st).unwrap_or_else(|e| e.into_inner());
         }
     }
+
+    /// Blocks until every pending deletion has finished, then refuses further async work.
+    pub fn shutdown(&self) {
+        {
+            let mut st = self.state.0.lock().unwrap_or_else(|e| e.into_inner());
+            st.shutdown = true;
+        }
+        self.wait_idle();
+    }
 }
 
-static SHARED: OnceLock<Mutex<Option<Arc<AsyncTreeDeleter>>>> = OnceLock::new();
+#[derive(Default)]
+struct Registry {
+    current: Option<Arc<AsyncTreeDeleter>>,
+    /// Deleters replaced by a command with another sandbox base; they keep draining their own
+    /// backlog and are waited for at shutdown.
+    retired: Vec<Arc<AsyncTreeDeleter>>,
+}
 
-fn shared_slot() -> &'static Mutex<Option<Arc<AsyncTreeDeleter>>> {
-    SHARED.get_or_init(|| Mutex::new(None))
+static SHARED: OnceLock<Mutex<Registry>> = OnceLock::new();
+
+fn registry() -> std::sync::MutexGuard<'static, Registry> {
+    SHARED
+        .get_or_init(|| Mutex::new(Registry::default()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
 }
 
 /// `SandboxModule.beforeCommand`: the server-wide deleter. Reused while the trash base is the
 /// same; otherwise the previous one is left alone to finish its backlog (its deletions cannot
-/// overlap the new directories) and a new one is created.
+/// overlap the new directories) and a new one is created. Returning to an earlier trash base
+/// reuses that base's deleter so two deleters never share a trash directory.
 pub fn shared_for(trash_base: &Path) -> Arc<AsyncTreeDeleter> {
-    let mut slot = shared_slot().lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(d) = slot.as_ref() {
+    let mut reg = registry();
+    if let Some(d) = reg.current.as_ref() {
         if d.trash_base() == trash_base {
             return Arc::clone(d);
         }
-        let old = Arc::clone(d);
-        std::thread::spawn(move || old.shutdown());
     }
-    let d = Arc::new(AsyncTreeDeleter::new(trash_base.to_path_buf()));
-    *slot = Some(Arc::clone(&d));
-    d
+    let next = match reg
+        .retired
+        .iter()
+        .position(|d| d.trash_base() == trash_base)
+    {
+        Some(i) => reg.retired.swap_remove(i),
+        None => Arc::new(AsyncTreeDeleter::new(trash_base.to_path_buf())),
+    };
+    if let Some(old) = reg.current.replace(Arc::clone(&next)) {
+        reg.retired.push(old);
+    }
+    next
 }
 
 /// `SandboxModule.afterCommand`: ramps the pool up to `threads` now that the build is over.
@@ -203,22 +245,37 @@ pub fn ramp_up_after_command(threads: usize) {
     if threads == 0 {
         return;
     }
-    if let Some(d) = shared_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-    {
+    if let Some(d) = registry().current.as_ref() {
         d.set_threads(threads);
+    }
+}
+
+fn all_deleters() -> Vec<Arc<AsyncTreeDeleter>> {
+    let reg = registry();
+    reg.current
+        .iter()
+        .chain(reg.retired.iter())
+        .cloned()
+        .collect()
+}
+
+/// Blocks until every background sandbox deletion has finished (e.g. before the output base is
+/// removed by `clean --expunge`).
+pub fn wait_idle_shared() {
+    for d in all_deleters() {
+        d.wait_idle();
     }
 }
 
 /// `SandboxModule.commonShutdown`: blocks on pending deletions.
 pub fn shutdown_shared() {
-    let d = shared_slot()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    if let Some(d) = d {
+    let ds = {
+        let mut reg = registry();
+        let mut v: Vec<_> = reg.current.take().into_iter().collect();
+        v.append(&mut reg.retired);
+        v
+    };
+    for d in ds {
         d.shutdown();
     }
 }
@@ -255,6 +312,27 @@ mod tests {
         d.delete_tree(&p).unwrap();
         assert!(!p.exists());
         assert!(std::fs::read_dir(&trash).unwrap().next().is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_registry_reuses_deleter_per_trash_base_and_drains_all() {
+        let root = tmp("shared");
+        let a = root.join("a").join(MOVED_TRASH_DIR);
+        let b = root.join("b").join(MOVED_TRASH_DIR);
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(b.parent().unwrap()).unwrap();
+        let da = shared_for(&a);
+        let db = shared_for(&b);
+        assert!(!Arc::ptr_eq(&da, &db));
+        // Returning to an earlier base reuses its deleter (no shared trash numbering).
+        assert!(Arc::ptr_eq(&da, &shared_for(&a)));
+        let p = root.join("a").join("tree");
+        std::fs::create_dir_all(p.join("x")).unwrap();
+        da.delete_tree(&p).unwrap();
+        wait_idle_shared();
+        assert!(std::fs::read_dir(&a).unwrap().next().is_none());
+        shutdown_shared();
         let _ = std::fs::remove_dir_all(&root);
     }
 

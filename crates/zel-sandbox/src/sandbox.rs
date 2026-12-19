@@ -1794,6 +1794,8 @@ pub fn initialize_sandbox_base_with(
             Ok(())
         };
         if wipe().is_err() {
+            // Let already-queued background deletions finish before wiping the base under them.
+            d.wait_idle();
             delete_tree(sandbox_base)?;
         }
     } else if first_time && sandbox_base.exists() {
