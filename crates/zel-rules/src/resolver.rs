@@ -2502,10 +2502,10 @@ impl TargetResolver {
                 Ok(c) => c,
                 // The implicit default lives in `@bazel_tools`; analyses without that repository
                 // (minimal test workspaces) have no allowlist to enforce.
-                Err(_) if !declared && is_function_transition => continue,
+                Err(_) if is_function_transition && !declared => continue,
                 // Without a bundled group (open-source `@bazel_tools` defines none for the rule
                 // extension allowlists) nothing is allowlisted.
-                Err(_) if !is_function_transition && !declared => {
+                Err(_) if !is_function_transition => {
                     zel_packages::pkg_spec::PackageGroupContents::default()
                 }
                 Err(e) => return Err(e),

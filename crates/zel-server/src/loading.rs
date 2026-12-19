@@ -372,6 +372,7 @@ impl BlazeRuntime {
                 cfg.incompatible_enable_deprecated_label_apis
             ),
             format!("dormant_deps={}", cfg.experimental_dormant_deps),
+            format!("rule_extension_api={}", cfg.experimental_rule_extension_api),
             format!(
                 "stop_exporting_language_modules={}",
                 cfg.incompatible_stop_exporting_language_modules
