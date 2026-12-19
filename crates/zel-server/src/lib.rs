@@ -825,6 +825,13 @@ impl BlazeRuntime {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
         }
+        zel_vfs::set_digest_hash_attribute_name(
+            startup
+                .iter()
+                .rev()
+                .find_map(|a| a.strip_prefix("--unix_digest_hash_attribute_name="))
+                .unwrap_or(""),
+        );
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
             Ok(f) => zel_exec::digest::set_server_digest_function(f),
             Err(e) => {

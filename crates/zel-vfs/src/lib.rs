@@ -1031,6 +1031,95 @@ pub trait FileSystem: Send + Sync {
     }
 }
 
+/// `--unix_digest_hash_attribute_name`: extended attribute that holds a file's hex digest
+/// (`UnixFileSystem.getFastDigest`). Empty disables the lookup.
+static DIGEST_HASH_ATTRIBUTE_NAME: RwLock<String> = RwLock::new(String::new());
+
+/// Sets the extended attribute consulted by [`LocalFileSystem::get_fast_digest`].
+pub fn set_digest_hash_attribute_name(name: &str) {
+    *DIGEST_HASH_ATTRIBUTE_NAME
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = name.to_string();
+}
+
+/// Reads extended attribute `name` of `path`; `Ok(None)` when it is absent or unsupported.
+#[cfg(unix)]
+fn local_getxattr(path: &str, name: &str, follow_symlinks: bool) -> io::Result<Option<Vec<u8>>> {
+    #[cfg(target_os = "macos")]
+    use std::ffi::c_int;
+    use std::ffi::{c_char, c_void, CString};
+    #[cfg(target_os = "macos")]
+    extern "C" {
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> isize;
+    }
+    #[cfg(not(target_os = "macos"))]
+    extern "C" {
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
+        fn lgetxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+        ) -> isize;
+    }
+    let (Ok(cpath), Ok(cname)) = (CString::new(path), CString::new(name)) else {
+        return Ok(None);
+    };
+    let mut buf = vec![0u8; 256];
+    loop {
+        // SAFETY: both strings are NUL-terminated and `buf` is valid for `buf.len()` bytes.
+        #[cfg(target_os = "macos")]
+        let n = unsafe {
+            let options = if follow_symlinks {
+                0
+            } else {
+                0x1 /* XATTR_NOFOLLOW */
+            };
+            getxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+                0,
+                options as c_int,
+            )
+        };
+        #[cfg(not(target_os = "macos"))]
+        let n = unsafe {
+            let f = if follow_symlinks { getxattr } else { lgetxattr };
+            f(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                buf.as_mut_ptr() as *mut c_void,
+                buf.len(),
+            )
+        };
+        if n >= 0 {
+            buf.truncate(n as usize);
+            return Ok(Some(buf));
+        }
+        let err = io::Error::last_os_error();
+        match err.raw_os_error() {
+            // ERANGE: the value does not fit; grow and retry.
+            Some(34) if buf.len() < (1 << 16) => buf.resize(buf.len() * 4, 0),
+            // ENODATA (Linux) / ENOATTR (macOS), ENOTSUP, ENOENT-like: treated as "no attribute".
+            _ => return Ok(None),
+        }
+    }
+}
+
 /// Host OS filesystem implementation.
 #[derive(Debug, Clone, Default)]
 pub struct LocalFileSystem {
@@ -1054,6 +1143,44 @@ impl FileSystem for LocalFileSystem {
 
     fn is_os_filesystem(&self) -> bool {
         true
+    }
+
+    #[cfg(unix)]
+    fn get_xattr(
+        &self,
+        path: &PathFragment,
+        name: &str,
+        follow_symlinks: bool,
+    ) -> io::Result<Option<Vec<u8>>> {
+        local_getxattr(path.path_string(), name, follow_symlinks)
+    }
+
+    /// `UnixFileSystem.getFastDigest`: the hex digest stored in the
+    /// `--unix_digest_hash_attribute_name` extended attribute, when it has the right length.
+    fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
+        let name = DIGEST_HASH_ATTRIBUTE_NAME
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if name.is_empty() {
+            return Ok(None);
+        }
+        let Some(hex) = self.get_xattr(path, &name, true)? else {
+            return Ok(None);
+        };
+        let want = self.hash_function.digest_length();
+        if hex.len() != want * 2 {
+            return Ok(None);
+        }
+        let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+        let mut out = Vec::with_capacity(want);
+        for pair in hex.chunks(2) {
+            match (digit(pair[0]), digit(pair[1])) {
+                (Some(h), Some(l)) => out.push(h << 4 | l),
+                _ => return Ok(None),
+            }
+        }
+        Ok(Some(out))
     }
 
     fn stat(&self, path: &PathFragment, follow_symlinks: bool) -> io::Result<FileStatus> {
@@ -3446,5 +3573,57 @@ mod serialization_tests {
                 original
             );
         }
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod digest_xattr_tests {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CString};
+
+    extern "C" {
+        fn setxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *const c_void,
+            size: usize,
+            flags: c_int,
+        ) -> c_int;
+    }
+
+    #[test]
+    fn fast_digest_reads_hex_from_the_configured_attribute() {
+        let dir = std::env::temp_dir().join(format!("zel-vfs-xattr-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("f");
+        fs::write(&file, b"hello").unwrap();
+        let cpath = CString::new(file.to_str().unwrap()).unwrap();
+        let cname = CString::new("user.zel_digest").unwrap();
+        let hex = "ab".repeat(32);
+        let rc = unsafe {
+            setxattr(
+                cpath.as_ptr(),
+                cname.as_ptr(),
+                hex.as_ptr() as *const c_void,
+                hex.len(),
+                0,
+            )
+        };
+        if rc != 0 {
+            // The temp filesystem does not support user xattrs.
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+        let lfs = LocalFileSystem::new(DigestHashFunction::Sha256);
+        let path = PathFragment::create(file.to_str().unwrap());
+        set_digest_hash_attribute_name("");
+        assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
+        set_digest_hash_attribute_name("user.zel_digest");
+        assert_eq!(lfs.get_fast_digest(&path).unwrap(), Some(vec![0xab; 32]));
+        set_digest_hash_attribute_name("user.missing");
+        assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
+        set_digest_hash_attribute_name("");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
