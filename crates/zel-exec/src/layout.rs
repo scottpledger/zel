@@ -143,6 +143,38 @@ fn copy_tree_fallback(src: &Path, dst: &Path) -> io::Result<()> {
 /// `eagerlyPlantSymlinkForestSinglePackagePath`: replaces the execroot's contents by one symlink
 /// per top-level entry of the source root. Returns the potentially case-conflicting base names
 /// (lowercase) that were *not* planted.
+/// `LocalOutputService.startBuild`: an `execroot/<ws>/bazel-out` that is a symlink or junction
+/// (e.g. left by a remote output service) is replaced by a real directory so outputs are written
+/// into the output base rather than through the link.
+pub fn remove_stale_out_symlink(execroot: &Path) {
+    let out = execroot.join("bazel-out");
+    if zel_vfs::is_junction_or_symlink(&out) {
+        let _ = zel_vfs::remove_junction_or_symlink(&out);
+        // Restore the previous local outputs kept under `<output_base>/bazel-out`, if any.
+        let local = execroot
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|ob| ob.join("bazel-out"));
+        let _ = std::fs::create_dir_all(&out);
+        if let Some(l) = local {
+            // A real directory only (a saved symlink would just recreate the problem). If
+            // renaming it whole fails, move its entries over one by one.
+            let real = std::fs::symlink_metadata(&l).is_ok_and(|m| m.is_dir());
+            if real {
+                let _ = std::fs::remove_dir(&out);
+                if std::fs::rename(&l, &out).is_err() {
+                    let _ = std::fs::create_dir_all(&out);
+                    if let Ok(rd) = std::fs::read_dir(&l) {
+                        for e in rd.filter_map(|e| e.ok()) {
+                            let _ = std::fs::rename(e.path(), out.join(e.file_name()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn plant_symlink_forest(
     execroot: &Path,
     source_root: &Path,
@@ -150,6 +182,7 @@ pub fn plant_symlink_forest(
     ignored: &IgnoredSubdirectories,
 ) -> io::Result<BTreeSet<String>> {
     std::fs::create_dir_all(execroot)?;
+    remove_stale_out_symlink(execroot);
     delete_trees_below_not_prefixed(execroot, prefix)?;
     let mut by_lower: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for e in std::fs::read_dir(source_root)? {
@@ -636,19 +669,95 @@ pub fn append_server_log(
     started_secs: u64,
     line: &str,
 ) -> io::Result<PathBuf> {
+    append_server_log_with_limits(
+        output_base,
+        pid,
+        started_secs,
+        line,
+        SERVER_LOG_ROTATE_LIMIT_BYTES,
+        SERVER_LOG_TOTAL_LIMIT_BYTES,
+    )
+}
+
+/// `SimpleLogHandler` `rotate_limit_bytes` from Bazel's `logging.properties`.
+pub const SERVER_LOG_ROTATE_LIMIT_BYTES: u64 = 1_048_576;
+/// `SimpleLogHandler` `total_limit_bytes` from Bazel's `logging.properties`.
+pub const SERVER_LOG_TOTAL_LIMIT_BYTES: u64 = 10_485_760;
+
+/// `SimpleLogHandler`: once the current log file reaches `rotate_limit` bytes a new file is
+/// started (its name carries the rotation time), and the oldest sibling logs are deleted so the
+/// total stays under `total_limit` (0 = unlimited). A failure to (re)point the `java.log`
+/// symlink is not fatal: the line is still written.
+pub fn append_server_log_with_limits(
+    output_base: &Path,
+    pid: u32,
+    started_secs: u64,
+    line: &str,
+    rotate_limit: u64,
+    total_limit: u64,
+) -> io::Result<PathBuf> {
     use std::io::Write;
+    // Appends from several threads must agree on the current file and never prune each
+    // other's live log.
+    static LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = LOG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let user = std::env::var("USER").unwrap_or_else(|_| "unknown".into());
-    let (y, mo, d, h, mi, s) = local_civil_from_unix(started_secs);
-    let name = format!(
-        "java.log.{}.{user}.log.java.{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}.{pid}",
-        hostname()
-    );
+    let prefix = format!("java.log.{}.{user}.log.java.", hostname());
+    let suffix = format!(".{pid}");
+    let name_at = |secs: u64| {
+        let (y, mo, d, h, mi, s) = local_civil_from_unix(secs);
+        format!("{prefix}{y:04}{mo:02}{d:02}-{h:02}{mi:02}{s:02}{suffix}")
+    };
+    // The current log is this process's newest file (names sort by time), found by scanning
+    // rather than through the `java.log` link, which may be a copy or fail to be created.
+    let mut ours: Vec<String> = std::fs::read_dir(output_base)
+        .map(|rd| {
+            rd.filter_map(|e| e.ok())
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                // Files older than this server's start belong to an earlier process that
+                // happened to have the same pid.
+                .filter(|n| {
+                    n.starts_with(&prefix)
+                        && n.ends_with(&suffix)
+                        && n.as_str() >= name_at(started_secs).as_str()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    ours.sort();
+    let first_write = ours.is_empty();
+    let mut rotated = false;
+    let name = match ours.last() {
+        None => name_at(started_secs),
+        Some(cur) => {
+            let size = std::fs::metadata(output_base.join(cur))
+                .map(|m| m.len())
+                .unwrap_or(0);
+            if rotate_limit > 0 && size >= rotate_limit {
+                let mut secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(started_secs)
+                    .max(started_secs);
+                // Never reuse an existing (or older) name: bump past the current file.
+                let mut candidate = name_at(secs);
+                while candidate.as_str() <= cur.as_str() || output_base.join(&candidate).exists() {
+                    secs += 1;
+                    candidate = name_at(secs);
+                }
+                rotated = true;
+                candidate
+            } else {
+                cur.clone()
+            }
+        }
+    };
     let file = output_base.join(&name);
     let link = output_base.join("java.log");
     if std::fs::read_link(&link).ok().as_deref() != Some(Path::new(&name)) {
         let _ = std::fs::remove_file(&link);
         #[cfg(unix)]
-        std::os::unix::fs::symlink(&name, &link)?;
+        let _ = std::os::unix::fs::symlink(&name, &link);
     }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
@@ -660,7 +769,50 @@ pub fn append_server_log(
         drop(f);
         let _ = std::fs::copy(&file, &link);
     }
+    // `SimpleLogHandler` scans when a handler opens (a new server process) and on rotation.
+    if total_limit > 0 && (rotated || first_write) {
+        prune_server_logs(output_base, &prefix, &name, total_limit);
+    }
     Ok(file)
+}
+
+/// Deletes the oldest server logs (by modification time) until the total size of all
+/// `prefix*` files is within `total_limit`; `keep` is never deleted.
+fn prune_server_logs(output_base: &Path, prefix: &str, keep: &str, total_limit: u64) {
+    let Ok(rd) = std::fs::read_dir(output_base) else {
+        return;
+    };
+    let mut logs: Vec<(std::time::SystemTime, u64, PathBuf)> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n.starts_with(prefix) && n != keep
+        })
+        .filter_map(|e| {
+            let m = e.metadata().ok()?;
+            m.is_file().then(|| {
+                (
+                    m.modified().unwrap_or(std::time::UNIX_EPOCH),
+                    m.len(),
+                    e.path(),
+                )
+            })
+        })
+        .collect();
+    let kept = std::fs::metadata(output_base.join(keep))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let mut total = kept + logs.iter().map(|l| l.1).sum::<u64>();
+    logs.sort();
+    for (_, len, path) in logs {
+        if total <= total_limit {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            total -= len;
+        }
+    }
 }
 
 /// UTC civil time from a unix timestamp (Howard Hinnant's algorithm).
@@ -761,6 +913,21 @@ mod tests {
         std::fs::create_dir_all(er.join("stale_dir")).unwrap();
         let c = plant_symlink_forest(&er, &ws, "bazel-", &ign(&["skipme"], &[])).unwrap();
         assert!(c.is_empty());
+        // A stale symlinked execroot bazel-out is replaced by a real directory.
+        #[cfg(unix)]
+        {
+            std::fs::remove_dir_all(er.join("bazel-out")).unwrap();
+            std::os::unix::fs::symlink("/nonexistent", er.join("bazel-out")).unwrap();
+            // Local outputs kept under the output base are restored in place.
+            std::fs::create_dir_all(root.join("ob/bazel-out/k8-fastbuild")).unwrap();
+            plant_symlink_forest(&er, &ws, "bazel-", &ign(&["skipme"], &[])).unwrap();
+            assert!(std::fs::symlink_metadata(er.join("bazel-out"))
+                .unwrap()
+                .is_dir());
+            assert!(er.join("bazel-out/k8-fastbuild").is_dir());
+            std::fs::create_dir_all(er.join("bazel-out/k8-fastbuild/bin")).unwrap();
+            std::fs::write(er.join("bazel-out/k8-fastbuild/bin/keep"), "k").unwrap();
+        }
         assert_eq!(std::fs::read_to_string(er.join("pkg/a.txt")).unwrap(), "a");
         assert!(zel_vfs::is_junction_or_symlink(&er.join("pkg")));
         assert!(er.join("MODULE.bazel").exists());
@@ -1056,5 +1223,66 @@ mod tests {
             "I command: build\nI command: test\n"
         );
         assert_eq!(civil_from_unix(0), (1970, 1, 1, 0, 0, 0));
+    }
+
+    #[test]
+    fn server_log_restart_prunes_and_rotation_never_reuses_names() {
+        let root = tmp("server-log-restart");
+        let ob = root.as_path();
+        let line = "x".repeat(99);
+        for _ in 0..30 {
+            append_server_log_with_limits(ob, 1, 1_700_000_000, &line, 200, 0).unwrap();
+        }
+        let before = std::fs::read_dir(ob).unwrap().count();
+        // Every rotation produced a distinct file; no line was lost to a reused name.
+        let total_lines: usize = std::fs::read_dir(ob)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".1"))
+            .map(|e| std::fs::read_to_string(e.path()).unwrap().lines().count())
+            .sum();
+        assert_eq!(total_lines, 30);
+        // A restarted server (new pid) prunes the old logs on its first write.
+        append_server_log_with_limits(ob, 2, 1_700_000_100, &line, 200, 500).unwrap();
+        let after = std::fs::read_dir(ob).unwrap().count();
+        assert!(after < before, "{after} < {before}");
+    }
+
+    #[test]
+    fn server_log_ignores_leftovers_from_an_earlier_process_with_same_pid() {
+        let root = tmp("server-log-pid-reuse");
+        let ob = root.as_path();
+        let old = append_server_log_with_limits(ob, 9, 1_700_000_000, "old", 0, 0).unwrap();
+        let new = append_server_log_with_limits(ob, 9, 1_700_005_000, "new", 0, 0).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new\n");
+    }
+
+    #[test]
+    fn server_log_rotates_and_prunes_oldest() {
+        let tmp_root = tmp("server-log-rotate");
+        let ob = tmp_root.as_path();
+        let line = "x".repeat(99);
+        let first = append_server_log_with_limits(ob, 7, 1_700_000_000, &line, 300, 1000).unwrap();
+        let mut last = first.clone();
+        for _ in 0..40 {
+            last = append_server_log_with_limits(ob, 7, 1_700_000_000, &line, 300, 1000).unwrap();
+        }
+        // Rotation moved on to a newer file and java.log follows it.
+        assert_ne!(first, last);
+        #[cfg(unix)]
+        assert_eq!(
+            std::fs::read_link(ob.join("java.log")).unwrap(),
+            Path::new(last.file_name().unwrap())
+        );
+        // The total stays bounded (the current file is always kept).
+        let total: u64 = std::fs::read_dir(ob)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("java.log."))
+            .map(|e| e.metadata().unwrap().len())
+            .sum();
+        assert!(total <= 1000 + 300, "total {total}");
     }
 }
