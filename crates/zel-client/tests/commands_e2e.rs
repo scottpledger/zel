@@ -414,6 +414,22 @@ fn info_keys_ordering_hidden_keys_and_errors() {
     assert_eq!(s(&pid.stdout).trim(), e.pid().unwrap().to_string());
 }
 
+/// Bazel issue 24671: `info --registry=<invalid URL>` fails with `Invalid registry URL`.
+#[test]
+fn info_rejects_invalid_registry_url() {
+    let e = Env::new("info-registry");
+    let bad = e.run(&[], &["info", "--registry=foobarbaz"]);
+    assert_eq!(bad.status.code(), Some(2), "{}", s(&bad.stderr));
+    let err = s(&bad.stderr);
+    assert!(err.contains("Invalid registry URL: foobarbaz"), "{err}");
+    assert!(!err.contains("crashed due to an internal error"), "{err}");
+    let ok = e.run(
+        &[],
+        &["info", "release", "--registry=https://bcr.bazel.build"],
+    );
+    assert_eq!(ok.status.code(), Some(0), "{}", s(&ok.stderr));
+}
+
 #[test]
 fn info_and_commands_outside_a_workspace() {
     let e = Env::new("nows");

@@ -6,8 +6,7 @@ pass	src/test/shell/integration/info_test.sh	test_used_heap_size_after_gc
 pass	src/test/shell/integration/info_test.sh	test_starlark_semantics
 xfail	src/test/shell/integration/info_test.sh	test_multiple_keys
 pass	src/test/shell/integration/info_test.sh	test_multiple_keys_wrong_keys
-# #425: `info --registry=foobarbaz` succeeds; Bazel fails with `Invalid registry URL: foobarbaz`.
-xfail	src/test/shell/integration/info_test.sh	test_invalid_flag_error
+pass	src/test/shell/integration/info_test.sh	test_invalid_flag_error
 pass	src/test/shell/integration/loading_phase_test.sh	test_query_buildfiles_with_load
 pass	src/test/shell/integration/loading_phase_test.sh	test_non_error_target_in_bad_pkg
 pass	src/test/shell/integration/loading_phase_test.sh	test_options_errors

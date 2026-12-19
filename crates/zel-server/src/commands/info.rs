@@ -729,6 +729,29 @@ impl BlazeRuntime {
         let in_ws = self.in_workspace();
         let mut items = self.collect_info_items(&parsed);
         let residue = &parsed.targets;
+        // `InfoCommand` builds the configuration (and syncs package loading, which constructs the
+        // registries) lazily: for `--show_make_env`, the configuration-dependent keys, or when
+        // every key is requested. Unknown keys never need one.
+        if in_ws {
+            let product = product_name();
+            let config_keys = [
+                format!("{product}-bin"),
+                format!("{product}-genfiles"),
+                format!("{product}-testlogs"),
+            ];
+            let needs_config = parsed.show_make_env
+                || residue.is_empty()
+                || residue.iter().any(|k| config_keys.contains(k));
+            if needs_config {
+                if let Err(e) = zel_bzlmod::session::validate_registry_flags(
+                    &parsed,
+                    std::path::Path::new(self.dirs.workspace_dir.path_string()),
+                ) {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+            }
+        }
         if parsed.show_make_env {
             if !in_ws {
                 let msg = "option '--show_make_env' is only supported from within a workspace (below a directory having a MODULE.bazel file).\nSee documentation at https://bazel.build/concepts/build-ref#workspace";

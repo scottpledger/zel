@@ -904,6 +904,23 @@ pub fn check_downloader_config_with_env(
     crate::download::UrlRewriter::from_config_paths(workspace, &downloader_configs).map(|_| ())
 }
 
+/// `info` builds a configuration and syncs package loading when it needs one, which constructs
+/// the registries and rejects an invalid `--registry` URL (Bazel issue 24671) instead of
+/// crashing or succeeding. Called by `info` once it knows that a configuration is needed.
+pub fn validate_registry_flags(
+    parsed: &ParsedCommandOptions,
+    workspace: &Path,
+) -> Result<(), String> {
+    for raw_url in raw(parsed, "registry") {
+        // `RegistryFunction` expands `%workspace%` before URI parsing and strips trailing slashes.
+        let expanded = crate::resolve::expand_registry_url(&raw_url, workspace);
+        let url = expanded.trim_end_matches('/');
+        crate::registry::validate_registry_url(url)
+            .map_err(|e| format!("Invalid registry URL: {url}: {e}"))?;
+    }
+    Ok(())
+}
+
 /// Option-parsing failures of `--override_repository`, `--override_module` and the `--inject_*` flags
 /// (`While parsing option --x=y: ...`), reported before any command runs.
 fn check_override_flags(
