@@ -256,7 +256,8 @@ fn attribute_value_bytes(v: &zel_packages::attr::AttrValue) -> Option<Vec<u8>> {
 }
 
 /// `BuildLanguage` proto (`build.proto`): one `RuleDefinition` per native rule class, sorted by
-/// name, with `name`, `type` and `mandatory` for each attribute.
+/// name, with the attributes (the hidden `$`/`:` implicit ones included) sorted by name
+/// (`BuildLanguageInfoItem.getBuildLanguageDefinition`).
 fn build_language_proto() -> Vec<u8> {
     use zel_packages::attr::AttrType;
     let mut out = Vec::new();
@@ -266,7 +267,9 @@ fn build_language_proto() -> Vec<u8> {
         }
         let mut rule = Vec::new();
         field_bytes(&mut rule, 1, name.as_bytes());
-        for (aname, attr) in &rc.attrs {
+        let mut sorted_attrs: Vec<_> = rc.attrs.iter().chain(rc.implicit.iter()).collect();
+        sorted_attrs.sort_by(|x, y| x.0.cmp(y.0));
+        for (aname, attr) in sorted_attrs {
             let mut a = Vec::new();
             field_bytes(&mut a, 1, aname.as_bytes());
             let disc: u64 = match attr.ty {
@@ -911,5 +914,68 @@ impl BlazeRuntime {
         }
         let _ = not_in_workspace_message;
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_language_proto;
+
+    fn varint(b: &[u8], i: &mut usize) -> u64 {
+        let (mut r, mut s) = (0u64, 0);
+        loop {
+            let c = b[*i];
+            *i += 1;
+            r |= u64::from(c & 0x7f) << s;
+            s += 7;
+            if c < 0x80 {
+                return r;
+            }
+        }
+    }
+
+    /// The length-delimited fields numbered `field` of a message.
+    fn bytes_fields(b: &[u8], field: u64) -> Vec<&[u8]> {
+        let (mut i, mut out) = (0, Vec::new());
+        while i < b.len() {
+            let key = varint(b, &mut i);
+            match key & 7 {
+                0 => {
+                    varint(b, &mut i);
+                }
+                2 => {
+                    let n = varint(b, &mut i) as usize;
+                    if key >> 3 == field {
+                        out.push(&b[i..i + n]);
+                    }
+                    i += n;
+                }
+                t => panic!("unexpected wire type {t}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn build_language_lists_sorted_attrs_including_implicit_ones() {
+        let proto = build_language_proto();
+        let rules = bytes_fields(&proto, 1);
+        let genrule = rules
+            .into_iter()
+            .find(|r| bytes_fields(r, 1)[0] == b"genrule")
+            .expect("genrule rule definition");
+        let names: Vec<String> = bytes_fields(genrule, 2)
+            .into_iter()
+            .map(|a| String::from_utf8(bytes_fields(a, 1)[0].to_vec()).unwrap())
+            .collect();
+        for implicit in ["$genrule_setup", ":action_listener", "$is_executable"] {
+            assert!(
+                names.iter().any(|n| n == implicit),
+                "{implicit} in {names:?}"
+            );
+        }
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(names, sorted);
     }
 }
