@@ -663,3 +663,78 @@ ext = module_extension(implementation = _ext_impl)
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn config_common_toolchain_type_is_available_to_bzl_loaded_by_module_extensions() {
+    // rules_rs 0.2.7's `rules_rust_bindgen` extension loads rules_cc `use_cc_toolchain.bzl`,
+    // which calls `config_common.toolchain_type(...)` at load time.
+    let root = std::env::temp_dir().join(format!("zel-bzlmod-tt-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let ws = root.join("ws");
+    let reg = root.join("reg");
+    std::fs::create_dir_all(&ws).unwrap();
+    let manifest_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let st = std::process::Command::new("python3")
+        .arg(manifest_root.join("scripts/make_vendored_registry.py"))
+        .arg(&reg)
+        .status()
+        .unwrap();
+    assert!(st.success());
+
+    std::fs::write(
+        ws.join("MODULE.bazel"),
+        "module(name = \"root\")\nbazel_dep(name = \"rules_cc\", version = \"0.2.17\")\next = use_extension(\"//:ext.bzl\", \"ext\")\nuse_repo(ext, \"generated\")\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("BUILD"), "").unwrap();
+    std::fs::write(
+        ws.join("ext.bzl"),
+        r#"
+load("@rules_cc//cc:find_cc_toolchain.bzl", "use_cc_toolchain")
+
+TT = use_cc_toolchain(mandatory = False)[0]
+DEFAULT = use_cc_toolchain()[0]
+
+def _repo_impl(rctx):
+    rctx.file("BUILD", "")
+    rctx.file("info.txt", rctx.attr.info)
+
+_repo = repository_rule(
+    implementation = _repo_impl,
+    attrs = {"info": attr.string()},
+)
+
+def _ext_impl(mctx):
+    info = "|".join([
+        str(TT.toolchain_type),
+        str(TT.mandatory),
+        str(DEFAULT.toolchain_type),
+        str(DEFAULT.mandatory),
+    ])
+    _repo(name = "generated", info = info)
+
+ext = module_extension(implementation = _ext_impl)
+"#,
+    )
+    .unwrap();
+
+    let mut ropts = ResolveOptions::new(ws.clone());
+    ropts.registries = vec![zel_bzlmod::file_url_for_path(&reg)];
+    ropts.check_direct_dependencies = CheckMode::Off;
+    ropts.bazel_compatibility_mode = CheckMode::Off;
+    let graph = Arc::new(resolve(&ropts).unwrap());
+    let rt = Rt::new(
+        ExternalOptions {
+            output_base: root.join("ob"),
+            workspace_root: ws.clone(),
+            ..Default::default()
+        },
+        Arc::clone(&graph),
+    );
+    let gen_dir = rt.fetch_repo("+ext+generated").unwrap();
+    assert_eq!(
+        std::fs::read_to_string(gen_dir.join("info.txt")).unwrap(),
+        "@@bazel_tools//tools/cpp:toolchain_type|False|@@bazel_tools//tools/cpp:toolchain_type|True"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

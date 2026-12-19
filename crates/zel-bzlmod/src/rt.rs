@@ -1515,6 +1515,68 @@ impl Rt {
             "native.existing_rules" => Err(StarlarkError(
                 "existing_rules() can only be used while evaluating a BUILD file, a legacy macro, or a rule finalizer".into(),
             )),
+            // `config_common.toolchain_type(name, mandatory = True)` (`ConfigStarlarkCommon`): called
+            // at load time by `use_cc_toolchain.bzl`, which module extensions load transitively.
+            "config_common.toolchain_type" => {
+                if pos.len() > 2 {
+                    return err(format!(
+                        "toolchain_type() accepts no more than 2 positional arguments but got {}",
+                        pos.len()
+                    ));
+                }
+                if let Some(k) = kw.keys().find(|k| !matches!(k.as_str(), "name" | "mandatory")) {
+                    return err(format!("toolchain_type() got unexpected keyword argument '{k}'"));
+                }
+                let raw_name = match (pos.first(), kw.get("name")) {
+                    (Some(_), Some(_)) => {
+                        return err("toolchain_type() got multiple values for parameter 'name'")
+                    }
+                    (Some(v), None) | (None, Some(v)) => v.clone(),
+                    (None, None) => {
+                        return err("toolchain_type() missing 1 required positional argument: name")
+                    }
+                };
+                let tc_lbl = match raw_name {
+                    Value::Label(l) => l,
+                    Value::String(s) => {
+                        let (pkg_id, mapping) = ctx.current_label_ctx().ok_or_else(|| {
+                            StarlarkError(
+                                "toolchain_type() requires a defining module or package context"
+                                    .into(),
+                            )
+                        })?;
+                        zel_cmdline::Label::parse_with_package_context(&s, &pkg_id, &mapping)
+                            .map_err(|e| {
+                                StarlarkError(format!(
+                                    "Unable to parse toolchain_type label '{s}': {e}"
+                                ))
+                            })?
+                    }
+                    other => {
+                        return err(format!(
+                            "in call to toolchain_type(), parameter 'name' got value of type '{}', want 'string or Label'",
+                            other.type_name()
+                        ))
+                    }
+                };
+                let mandatory = match (pos.get(1), kw.get("mandatory")) {
+                    (Some(_), Some(_)) => {
+                        return err("toolchain_type() got multiple values for parameter 'mandatory'")
+                    }
+                    (None, None) => true,
+                    (Some(Value::Bool(b)), None) | (None, Some(Value::Bool(b))) => *b,
+                    (Some(other), None) | (None, Some(other)) => {
+                        return err(format!(
+                            "in call to toolchain_type(), parameter 'mandatory' got value of type '{}', want 'bool'",
+                            other.type_name()
+                        ))
+                    }
+                };
+                let mut f: BTreeMap<String, Value> = BTreeMap::new();
+                f.insert("toolchain_type".into(), Value::Label(tc_lbl));
+                f.insert("mandatory".into(), Value::Bool(mandatory));
+                Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "toolchain_type"))))
+            }
             "repository_rule" => {
                 if self.current_bzl_init_label(ctx).is_none() {
                     return err(
