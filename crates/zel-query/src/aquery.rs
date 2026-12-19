@@ -64,6 +64,7 @@ fn aspect_stack(ct: &zel_analysis::ConfiguredTarget, aspect_name: &str) -> Vec<A
                     let v = match v {
                         zel_packages::AttrValue::Str(s) => s.clone(),
                         zel_packages::AttrValue::Int(i) => i.to_string(),
+                        zel_packages::AttrValue::BigInt(i) => i.to_string(),
                         zel_packages::AttrValue::Bool(b) => b.to_string(),
                         _ => return None,
                     };
