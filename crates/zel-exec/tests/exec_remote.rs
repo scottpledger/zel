@@ -693,6 +693,7 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         announce_subcommands: false,
         config_checksum: "deadbeef".into(),
         cache_results: false,
+        exclusive: false,
         streamed_out: None,
     };
 
