@@ -194,6 +194,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
     );
     let link = Artifact::derived("k8-fastbuild", PathFragment::create("link"), owner.clone());
     let producer = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "Gen".into(),
         progress_message: "Gen".into(),
@@ -272,6 +273,7 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         owner.clone(),
     );
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "Gen".into(),
         progress_message: "Gen".into(),
@@ -397,6 +399,7 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             owner.clone(),
         );
         let action = ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner,
             mnemonic: "Gen".into(),
             progress_message: "Gen".into(),
@@ -507,6 +510,7 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
     );
     let action = |mnemonic: &str, script: String, inputs: Vec<Artifact>, outputs: Vec<Artifact>| {
         ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: owner.clone(),
             mnemonic: mnemonic.into(),
             progress_message: mnemonic.into(),
@@ -1335,6 +1339,7 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         owner.clone(),
     );
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "Gen".into(),
         progress_message: "Doing Gen //t:t".into(),
@@ -1606,6 +1611,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
     let tree_disk = root.join("ob/execroot/_main").join(&tree_rel);
 
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenTree".into(),
         progress_message: "Doing GenTree //t:tree".into(),
@@ -1630,6 +1636,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         owner.clone(),
     );
     let consumer = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "ConsumeTree".into(),
         progress_message: "Doing ConsumeTree //t:tree".into(),
@@ -1988,6 +1995,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
     my_tree.is_tree_artifact = true;
 
     let act_ext_file = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenExtFile".into(),
         progress_message: "Doing GenExtFile //t:ext_sym".into(),
@@ -2005,6 +2013,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         unused_inputs_list: None,
     };
     let act_ext_tree = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenExtTree".into(),
         progress_message: "Doing GenExtTree //t:ext_sym".into(),
@@ -2022,6 +2031,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         unused_inputs_list: None,
     };
     let act_my_tree = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "GenMyTree".into(),
         progress_message: "Doing GenMyTree //t:ext_sym".into(),
