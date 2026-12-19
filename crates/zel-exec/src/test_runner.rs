@@ -909,12 +909,19 @@ fn run_xml_generator_spawn(
     argv.push(exit_code.to_string());
     let mut env = test_env.clone();
     env.insert("TEST_NAME".into(), spec.label.clone());
-    env.insert("TEST_SHARD_INDEX".into(), shard.to_string());
-    env.insert("TEST_TOTAL_SHARDS".into(), spec.shard_count.to_string());
-    let mut info = e.execution_info.clone();
-    if !e.cache_results {
-        info.insert("no-cache".to_string(), String::new());
+    // The test env only carries the shard variables for a sharded action; the generator
+    // defaults them to 0 otherwise (`createXmlGeneratingSpawn`), so it adds no `_shard_` suffix.
+    if spec.shard_count > 1 {
+        env.insert("TEST_SHARD_INDEX".into(), shard.to_string());
+        env.insert("TEST_TOTAL_SHARDS".into(), spec.shard_count.to_string());
+    } else {
+        env.insert("TEST_SHARD_INDEX".into(), "0".into());
+        env.insert("TEST_TOTAL_SHARDS".into(), "0".into());
     }
+    let mut info = e.execution_info.clone();
+    // The script is referenced by its host path rather than declared as an input, so a cached
+    // result would not notice a changed script: never cache this spawn.
+    info.insert("no-cache".to_string(), String::new());
     let xml_spawn = Spawn {
         mnemonic: "TestRunner".into(),
         owner_label: spec.label.clone(),
