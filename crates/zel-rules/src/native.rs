@@ -1481,6 +1481,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         wa.outputs.push(art.clone());
         wa.owner_kind = "genrule".to_string();
         wa.owner_config = n.cfg.short_hash();
+        wa.owner_is_tool = n.cfg.is_exec;
         wa.exec_platform = Some(selected_exec_platform.clone());
         extra_actions.push(wa);
         art
@@ -1639,6 +1640,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     action.exec_platform = Some(selected_exec_platform);
     action.use_default_shell_env = true;
     action.owner_config = n.cfg.short_hash();
+    action.owner_is_tool = n.cfg.is_exec;
     if let Some(ep) = resolved_exec_plat {
         action.exec_platform = Some(ep);
     }

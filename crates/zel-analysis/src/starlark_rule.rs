@@ -610,6 +610,7 @@ impl CtxState {
     fn register(&self, mut a: Action) -> Result<(), StarlarkError> {
         a.owner_kind = self.rule.rule_class.clone();
         a.owner_config = self.cfg.short_hash();
+        a.owner_is_tool = self.cfg.is_exec;
         if a.exec_platform.is_none() {
             a.exec_platform = a
                 .exec_group

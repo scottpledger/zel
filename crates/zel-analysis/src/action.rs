@@ -323,6 +323,8 @@ pub struct Action {
     pub owner_kind: String,
     /// Configuration checksum string of the owner (`ActionOwner.getConfigurationChecksum`).
     pub owner_config: String,
+    /// The owner is built in a tool (exec) configuration (`ActionOwner.isBuildConfigurationForTool`).
+    pub owner_is_tool: bool,
     pub mnemonic: String,
     /// `progress_message` (already `%{label}`/`%{input}`/`%{output}`-substituted).
     pub progress_message: Option<String>,
@@ -551,6 +553,7 @@ impl Action {
             owner,
             owner_kind: String::new(),
             owner_config: String::new(),
+            owner_is_tool: false,
             mnemonic: mnemonic.to_string(),
             progress_message: None,
             env: BTreeMap::new(),
@@ -1286,6 +1289,7 @@ impl Action {
                     java_compile: java_compile.map(Box::new),
                     deferred_command_line: deferred.then(|| Box::new(self.clone())),
                     resource_set: self.resource_set.clone(),
+                    owner_is_tool: self.owner_is_tool,
                 });
             }
             ActionKind::FileWrite {

@@ -2427,6 +2427,8 @@ pub enum ActionAnalysisMetadata {
         /// Execution platform label of the action (`ActionOwner.getExecutionPlatform`); `None`
         /// means the host platform.
         execution_platform: Option<String>,
+        /// The owner is built in a tool (exec) configuration (`ActionOwner.isBuildConfigurationForTool`).
+        owner_is_tool: bool,
     },
     FileWriteAction {
         owner: Label,
@@ -2481,6 +2483,17 @@ impl ActionAnalysisMetadata {
             Self::BuildInfoTranslateAction { .. } => "TranslateBuildInfo",
             Self::MapDirectoryAction(_) => "StarlarkMapActionTemplate",
         }
+    }
+
+    /// `ActionOwner.isBuildConfigurationForTool` (only spawn actions carry it).
+    pub fn owner_is_tool(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnAction {
+                owner_is_tool: true,
+                ..
+            }
+        )
     }
 
     pub fn owner(&self) -> &Label {
