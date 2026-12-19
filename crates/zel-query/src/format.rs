@@ -1108,8 +1108,8 @@ pub fn write_dot(
             };
         let roots: Vec<usize> = (0..n).filter(|&i| g.pred[i].is_empty()).collect();
         process(&roots, &mut class_of, &mut classes);
-        for i in 0..n {
-            let s = g.succ[i].clone();
+        for succ in g.succ.iter().take(n) {
+            let s = succ.clone();
             process(&s, &mut class_of, &mut classes);
         }
         // Nodes not reached via roots/successors (cycle members that are nobody's successor).
@@ -1147,8 +1147,8 @@ pub fn write_dot(
         // Class graph.
         let cn = sorted_classes.len();
         let mut csucc: Vec<Vec<usize>> = vec![Vec::new(); cn];
-        for i in 0..n {
-            for &j in &g.succ[i] {
+        for (i, succs) in g.succ.iter().enumerate().take(n) {
+            for &j in succs {
                 let (a, b) = (cls(i), cls(j));
                 if !csucc[a].contains(&b) {
                     csucc[a].push(b);

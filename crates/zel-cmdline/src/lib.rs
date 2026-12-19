@@ -368,7 +368,7 @@ fn edit_distance_bounded(s1: &str, s2: &str, max: usize) -> Option<usize> {
 /// Port of `SpellChecker.didYouMean` for apparent repository names.
 pub fn did_you_mean_repo<'a>(input: &str, words: impl IntoIterator<Item = &'a str>) -> String {
     let mut best: Option<&'a str> = None;
-    let mut best_distance = std::cmp::min(5, (input.chars().count() + 1) / 2);
+    let mut best_distance = std::cmp::min(5, input.chars().count().div_ceil(2));
     if best_distance == 0 {
         return String::new();
     }
@@ -507,7 +507,7 @@ impl RepositoryMapping {
     /// Suggests the closest visible apparent repository name (`SpellChecker.didYouMean`),
     /// walking entries in insertion order and keeping the first strictly closer candidate.
     pub fn did_you_mean(&self, requested: &str) -> String {
-        let max_dist = std::cmp::min(5, (requested.encode_utf16().count() + 1) / 2);
+        let max_dist = std::cmp::min(5, requested.encode_utf16().count().div_ceil(2));
         if max_dist == 0 {
             return String::new();
         }

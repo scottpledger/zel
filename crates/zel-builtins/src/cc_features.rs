@@ -954,8 +954,7 @@ impl Variables {
         let mut fields: Vec<&str> = vec![];
         let mut path = name;
         let mut var: Option<Var> = None;
-        loop {
-            let Some(idx) = path.rfind('.') else { break };
+        while let Some(idx) = path.rfind('.') {
             fields.push(&path[idx + 1..]);
             path = &path[..idx];
             if let Some(v) = self.non_structured(path) {

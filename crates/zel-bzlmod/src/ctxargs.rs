@@ -277,7 +277,7 @@ fn bind_with(
 /// `SpellChecker.suggest`: the most similar word (case-insensitive), if close enough.
 fn suggest<'a>(input: &str, words: &[&'a str]) -> Option<&'a str> {
     let mut best = None;
-    let mut best_d = std::cmp::min(5, (input.chars().count() + 1) / 2) as i64;
+    let mut best_d = std::cmp::min(5, input.chars().count().div_ceil(2)) as i64;
     let input = input.to_lowercase();
     for w in words {
         let d = edit_distance(&input, &w.to_lowercase(), best_d);

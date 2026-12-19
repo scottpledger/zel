@@ -637,7 +637,7 @@ pub fn synthesize_xml(
         format!("exited with error code {exit_code}")
     };
     let target_name = label.rsplit_once(':').map(|x| x.1).unwrap_or(label);
-    let secs = if duration_ms % 1000 == 0 {
+    let secs = if duration_ms.is_multiple_of(1000) {
         (duration_ms / 1000).to_string()
     } else {
         format!("{}", duration_ms as f64 / 1000.0)
@@ -1831,10 +1831,7 @@ fn merge_coverage(spec: &TestSpec, files: &[PathBuf]) -> std::io::Result<()> {
                 .status()?;
             let _ = std::fs::remove_file(&list);
             if !status.success() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::Other,
-                    "lcov merger failed",
-                ));
+                return Err(std::io::Error::other("lcov merger failed"));
             }
         }
     }

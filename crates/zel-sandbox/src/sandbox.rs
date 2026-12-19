@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use zel_vfs::PathFragment;
 
@@ -45,6 +45,18 @@ pub struct SandboxOptions {
     /// (source, target) from `--sandbox_add_mount_pair`.
     pub mount_pairs: Vec<(String, String)>,
     pub default_allow_network: bool,
+    /// `SandboxHelpers.shouldAllowNetwork`: true when `--test_arg=--wrapper_script_flag=--debug`
+    /// is set; overrides the `block-network` execution tag for every spawn.
+    pub force_allow_network: bool,
+    /// `--experimental_sandbox_async_tree_delete_idle_threads`: 0 deletes sandboxes synchronously;
+    /// otherwise they are moved into `_moved_trash_dir` and deleted in the background.
+    pub async_tree_delete_idle_threads: usize,
+    /// `SandboxOptions.getLimits()`: `--experimental_sandbox_memory_limit_mb` (as `memory`, in MB)
+    /// overlaid with the `--experimental_sandbox_limits` assignments (`cpu` in cores, `memory`
+    /// in MB). Applied to Linux sandboxes through cgroups.
+    pub limits: BTreeMap<String, f64>,
+    /// `--incompatible_use_new_cgroup_implementation` (default true).
+    pub use_new_cgroup_implementation: bool,
     pub fake_hostname: bool,
     pub fake_username: bool,
     pub explicit_pseudoterminal: bool,
@@ -74,6 +86,10 @@ impl Default for SandboxOptions {
             mount_pairs: Vec::new(),
             // `--sandbox_default_allow_network` defaults to true.
             default_allow_network: true,
+            force_allow_network: false,
+            async_tree_delete_idle_threads: 0,
+            limits: BTreeMap::new(),
+            use_new_cgroup_implementation: true,
             fake_hostname: false,
             fake_username: false,
             explicit_pseudoterminal: false,
@@ -769,20 +785,14 @@ fn query_developer_dir(version: &str, client_env: &BTreeMap<String, String>) -> 
     }
     let mut cmd = std::process::Command::new("/usr/bin/xcode-select");
     cmd.arg("-p").env_clear().envs(client_env);
-    let out = cmd.output().map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::Other,
-            format!("Failed to locate Xcode '{version}': {e}"),
-        )
-    })?;
+    let out = cmd
+        .output()
+        .map_err(|e| io::Error::other(format!("Failed to locate Xcode '{version}': {e}")))?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "xcode-locator failed for Xcode version '{version}': {}",
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "xcode-locator failed for Xcode version '{version}': {}",
+            String::from_utf8_lossy(&out.stderr)
+        )));
     }
     let val = trim_ascii_le_space(&String::from_utf8_lossy(&out.stdout)).to_string();
     cache
@@ -807,21 +817,13 @@ fn query_sdk_root(developer_dir: &str, apple_sdk_platform: &str) -> io::Result<S
     let out = cmd
         .args(["--sdk", &plat, "--show-sdk-path"])
         .output()
-        .map_err(|e| {
-            io::Error::new(
-                io::ErrorKind::Other,
-                format!("xcrun failed for SDK '{plat}': {e}"),
-            )
-        })?;
+        .map_err(|e| io::Error::other(format!("xcrun failed for SDK '{plat}': {e}")))?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "xcrun failed for SDK '{plat}' (status {}): {}",
-                out.status,
-                String::from_utf8_lossy(&out.stderr)
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "xcrun failed for SDK '{plat}' (status {}): {}",
+            out.status,
+            String::from_utf8_lossy(&out.stderr)
+        )));
     }
     let val = trim_ascii_le_space(&String::from_utf8_lossy(&out.stdout)).to_string();
     cache.lock().unwrap().insert(key, val.clone());
@@ -1739,10 +1741,58 @@ static STALE_TRASH_IDS: AtomicU64 = AtomicU64::new(1);
 /// leftover stale sandbox directories (`stale-trash-N` rename + helper chmod + `delete_tree`),
 /// propagating setup I/O errors so callers report `Sandbox.INITIALIZATION_FAILURE` (exit 36).
 pub fn initialize_sandbox_base(sandbox_base: &Path) -> io::Result<()> {
+    initialize_sandbox_base_with(sandbox_base, None)
+}
+
+/// [`initialize_sandbox_base`] with an optional `AsynchronousTreeDeleter`: leftovers are moved to
+/// the trash directory and deleted in the background; if that fails (e.g. renames across overlay
+/// layers) the whole base is deleted synchronously.
+pub fn initialize_sandbox_base_with(
+    sandbox_base: &Path,
+    deleter: Option<&crate::tree_deleter::AsyncTreeDeleter>,
+) -> io::Result<()> {
     let seen =
         INITIALIZED_SANDBOX_BASES.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     let first_time = seen.lock().unwrap().insert(sandbox_base.to_path_buf());
-    if first_time && sandbox_base.exists() {
+    if let (true, true, Some(d)) = (first_time, sandbox_base.exists(), deleter) {
+        chmod_inaccessible_helpers_writable(sandbox_base);
+        let trash = sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR);
+        let wipe = || -> io::Result<()> {
+            if trash.exists() {
+                // Stale trash from a previous server instance.
+                let stale = sandbox_base.join(format!(
+                    "stale-trash-{}",
+                    STALE_TRASH_IDS.fetch_add(1, Ordering::SeqCst)
+                ));
+                std::fs::rename(&trash, &stale)?;
+                std::fs::create_dir(&trash)?;
+                d.delete_tree(&stale)?;
+            } else {
+                std::fs::create_dir(&trash)?;
+            }
+            for entry in std::fs::read_dir(sandbox_base)? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                if name == crate::tree_deleter::MOVED_TRASH_DIR {
+                    continue;
+                }
+                if name == "inaccessibleHelperDir" {
+                    delete_tree(&path)?;
+                } else if std::fs::symlink_metadata(&path)?.is_dir() {
+                    d.delete_tree(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            Ok(())
+        };
+        if wipe().is_err() {
+            // Let already-queued background deletions finish before wiping the base under them.
+            d.wait_idle();
+            delete_tree(sandbox_base)?;
+        }
+    } else if first_time && sandbox_base.exists() {
         chmod_inaccessible_helpers_writable(sandbox_base);
         let entries: Vec<PathBuf> = std::fs::read_dir(sandbox_base)?
             .collect::<io::Result<Vec<_>>>()?
@@ -1766,6 +1816,12 @@ pub fn initialize_sandbox_base(sandbox_base: &Path) -> io::Result<()> {
         }
     }
     std::fs::create_dir_all(sandbox_base)?;
+    if deleter.is_some() {
+        match std::fs::create_dir(sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
     let helper_file = sandbox_base.join("inaccessibleHelperFile");
     if std::fs::symlink_metadata(&helper_file).is_err() {
         std::fs::File::create(&helper_file)?;
@@ -1895,6 +1951,10 @@ pub struct SandboxRunner {
     /// Stashed sandbox directories by mnemonic (`SandboxStash`), used with
     /// `--reuse_sandbox_directories`.
     stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// `AsynchronousTreeDeleter` (None = `SynchronousTreeDeleter`).
+    tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
+    /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
+    cgroup_factory: Option<crate::cgroups::VirtualCgroupFactory>,
 }
 
 impl SandboxRunner {
@@ -1920,6 +1980,34 @@ impl SandboxRunner {
             } else {
                 (None, None, None)
             };
+        let tree_deleter = (options.async_tree_delete_idle_threads > 0).then(|| {
+            crate::tree_deleter::shared_for(
+                &sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR),
+            )
+        });
+        // `LinuxSandboxedSpawnRunner`: `sandbox_<id>.scope` cgroups under the
+        // `blaze_<pid>_spawns.slice` cgroup, limited by `getLimits()`. The slice is only created
+        // when some limit is positive (otherwise every spawn would get the NULL cgroup anyway).
+        let cgroup_limits: BTreeMap<String, f64> = if options.use_new_cgroup_implementation {
+            options.limits.clone()
+        } else {
+            // The old implementation only supports the memory controller and ignores
+            // `--experimental_sandbox_limits`.
+            options
+                .limits
+                .get("memory")
+                .map(|m| BTreeMap::from([("memory".to_string(), *m)]))
+                .unwrap_or_default()
+        };
+        let cgroup_factory =
+            (kind == SandboxKind::Linux && cgroup_limits.values().any(|v| *v > 0.0)).then(|| {
+                crate::cgroups::VirtualCgroupFactory::new(
+                    "sandbox_",
+                    crate::cgroups::instance(),
+                    cgroup_limits,
+                    false,
+                )
+            });
         Self {
             kind,
             exec_root: exec_root.to_path_buf(),
@@ -1934,6 +2022,22 @@ impl SandboxRunner {
             init_warning,
             next_id: AtomicU64::new(1),
             stashes: Mutex::new(HashMap::new()),
+            tree_deleter,
+            cgroup_factory,
+        }
+    }
+
+    /// `--experimental_sandbox_async_tree_delete_idle_threads` this runner was created with.
+    pub fn async_tree_delete_idle_threads(&self) -> usize {
+        self.options.async_tree_delete_idle_threads
+    }
+
+    /// `TreeDeleter.deleteTree`: asynchronous when `--experimental_sandbox_async_tree_delete_idle_threads`
+    /// is positive, synchronous otherwise.
+    fn delete_sandbox_tree(&self, path: &Path) -> io::Result<()> {
+        match &self.tree_deleter {
+            Some(d) => d.delete_tree(path),
+            None => delete_tree(path),
         }
     }
 
@@ -1971,7 +2075,7 @@ impl SandboxRunner {
             if std::fs::rename(&stash, dest).is_ok() {
                 return true;
             }
-            let _ = delete_tree(&stash);
+            let _ = self.delete_sandbox_tree(&stash);
         }
     }
 
@@ -1979,7 +2083,7 @@ impl SandboxRunner {
     /// the next spawn with the same mnemonic; falls back to deleting it.
     fn stash_or_delete_sandbox(&self, mnemonic: &str, sandbox_path: &Path) -> io::Result<()> {
         if !self.reuse_enabled() {
-            return delete_tree(sandbox_path);
+            return self.delete_sandbox_tree(sandbox_path);
         }
         // Drop per-run files (debug output, statistics, ...), keeping the execroot tree.
         if let Ok(rd) = std::fs::read_dir(sandbox_path) {
@@ -2011,7 +2115,7 @@ impl SandboxRunner {
                 .push(stash);
             Ok(())
         } else {
-            delete_tree(sandbox_path)
+            self.delete_sandbox_tree(sandbox_path)
         }
     }
 
@@ -2142,7 +2246,7 @@ impl SandboxRunner {
         hooks: &ExecHooks,
     ) -> io::Result<(SandboxLayout, BTreeMap<String, String>)> {
         if let Some(err) = &self.always_writable_error {
-            return Err(io::Error::new(io::ErrorKind::Other, err.clone()));
+            return Err(io::Error::other(err.clone()));
         }
         // Held for the whole setup (input mapping reads and runfiles staging) so a concurrent
         // tool runfiles rebuild cannot remove entries underneath it. Not re-entrant: do not
@@ -2403,6 +2507,12 @@ impl SandboxRunner {
     }
 
     /// Runs `spawn` in a fresh sandbox.
+    /// `shouldAllowNetwork(buildOptions) || Spawns.requiresNetwork(spawn, default)`.
+    fn allow_network(&self, spawn: &Spawn) -> bool {
+        self.options.force_allow_network
+            || requires_network(spawn, self.options.default_allow_network)
+    }
+
     pub fn exec(&self, spawn: &Spawn) -> io::Result<SpawnResult> {
         self.exec_with(spawn, &crate::ExecHooks::default())
     }
@@ -2458,7 +2568,7 @@ impl SandboxRunner {
         )?;
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Ok(mk(SpawnStatus::Timeout, 142, Vec::new(), Vec::new()));
         }
@@ -2503,7 +2613,7 @@ impl SandboxRunner {
             }
         } else if self.kind == SandboxKind::Darwin {
             let config = layout.sandbox_path.join("sandbox.sb");
-            let allow_net = requires_network(spawn, self.options.default_allow_network);
+            let allow_net = self.allow_network(spawn);
             let darwin_writable: BTreeSet<String> = layout
                 .writable_dirs
                 .iter()
@@ -2549,7 +2659,7 @@ impl SandboxRunner {
                 Ok(m) => m,
                 Err(msg) => {
                     if !self.options.debug {
-                        let _ = delete_tree(&layout.sandbox_path);
+                        let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                     }
                     let mut r = mk(
                         SpawnStatus::ExecutionFailed,
@@ -2563,7 +2673,7 @@ impl SandboxRunner {
             };
             if let Err(msg) = crate::linux::validate_bind_mounts(&user_mounts) {
                 if !self.options.debug {
-                    let _ = delete_tree(&layout.sandbox_path);
+                    let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                 }
                 let mut r = mk(
                     SpawnStatus::ExecutionFailed,
@@ -2682,7 +2792,7 @@ impl SandboxRunner {
                 b.bind_mounts = bind_mounts;
                 b.use_fake_hostname = self.options.fake_hostname;
                 b.enable_pseudoterminal = self.options.explicit_pseudoterminal;
-                if !requires_network(spawn, self.options.default_allow_network) {
+                if !self.allow_network(spawn) {
                     b.create_network_namespace = crate::linux::NetworkNamespace::NetnsWithLoopback;
                 }
                 b.kill_delay = Some(spawn.kill_delay.unwrap_or(self.kill_delay));
@@ -2708,6 +2818,18 @@ impl SandboxRunner {
                         Some(layout.sandbox_exec_root.to_string_lossy().into_owned());
                 }
                 b.statistics_path = Some(stats_path.to_string_lossy().into_owned());
+                if let Some(f) = &self.cgroup_factory {
+                    let cg = io_context(
+                        f.create(id, &BTreeMap::new()),
+                        "creating sandbox cgroup",
+                        &layout.sandbox_path,
+                    )?;
+                    b.cgroups_dirs = cg
+                        .paths()
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                }
                 if let Ok(built) = b.build_for_command(&argv) {
                     argv = built;
                     linux_sandbox_used = true;
@@ -2724,9 +2846,9 @@ impl SandboxRunner {
         if self.kind == SandboxKind::Windows {
             // The helper has no network isolation option, so refuse to run a spawn that needs it
             // instead of silently leaving the network enabled.
-            if !requires_network(spawn, self.options.default_allow_network) {
+            if !self.allow_network(spawn) {
                 if !self.options.debug {
-                    let _ = delete_tree(&layout.sandbox_path);
+                    let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                 }
                 let msg = "windows-sandbox cannot disable network access (block-network or --nosandbox_default_allow_network); use another strategy".to_string();
                 let mut r = mk(
@@ -2788,9 +2910,14 @@ impl SandboxRunner {
         };
         let cwd = layout.sandbox_exec_root.to_string_lossy().into_owned();
         let outcome = process_wrapper::run(&opt, Some(&env), Some(&cwd));
+        // `verifyPostCondition`: remove the spawn's cgroup right away (Linux caps the number of
+        // memory controllers at 65535).
+        if let Some(f) = &self.cgroup_factory {
+            f.remove(id);
+        }
         if matches!(&outcome, Ok(o) if o.cancelled) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Err(crate::cancelled_error());
         }
@@ -2831,6 +2958,38 @@ impl SandboxRunner {
                 r.usage = o.usage;
                 r
             }
+            // `AbstractSandboxSpawnRunner`: the wrapper subprocess failed to start. Errors raised
+            // while it ran, and failures to exec the action itself through the in-process
+            // wrapper, keep the legacy shape below.
+            Err(e)
+                if process_wrapper::is_start_failure(&e)
+                    && (linux_sandbox_used || external_pw_used) =>
+            {
+                let msg = e.to_string();
+                let msg = msg.split(" (os error").next().unwrap_or(&msg);
+                let mut text = format!("Action failed to execute: java.io.IOException: {msg}\n");
+                let dbg = sandbox_debug_output(&layout.sandbox_path, debug_output.as_deref());
+                if !dbg.is_empty() {
+                    text.push_str("Sandbox debug output:\n");
+                    text.push_str(&dbg);
+                    text.push('\n');
+                }
+                let mut r = mk(
+                    SpawnStatus::ExecutionFailed,
+                    -1,
+                    Vec::new(),
+                    text.into_bytes(),
+                );
+                r.failure_message = Some(format!(
+                    "Sandbox execution failed: {msg}{}",
+                    if self.options.debug {
+                        ""
+                    } else {
+                        "\n\nUse --sandbox_debug to see verbose messages from the sandbox and retain the sandbox build root for debugging"
+                    }
+                ));
+                r
+            }
             Err(e) => {
                 let prog = spawn.argv.first().map(String::as_str).unwrap_or("");
                 let msg = e.to_string();
@@ -2845,14 +3004,14 @@ impl SandboxRunner {
         };
         if let Err(e) = verify_hermetic_inputs_unchanged(&layout.hermetic_file_snapshots) {
             if !self.options.debug {
-                let _ = delete_tree(&layout.sandbox_path);
+                let _ = self.delete_sandbox_tree(&layout.sandbox_path);
             }
             return Err(e);
         }
         // `stopConcurrentSpawns`: the dynamic-execution branch that gets here first wins.
         if hooks.is_cancelled() || !hooks.lock(result.exit_code) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Err(crate::cancelled_error());
         }
@@ -2864,7 +3023,7 @@ impl SandboxRunner {
         );
         if let Err(e) = move_res {
             if !self.options.debug {
-                let _ = delete_tree(&layout.sandbox_path);
+                let _ = self.delete_sandbox_tree(&layout.sandbox_path);
             }
             return Err(io::Error::new(
                 e.kind(),
@@ -2937,7 +3096,7 @@ impl SandboxRunner {
         if root.exists() {
             for e in std::fs::read_dir(&root)? {
                 let p = e?.path();
-                delete_tree(&p)?;
+                self.delete_sandbox_tree(&p)?;
             }
             let _ = std::fs::remove_dir(&root);
         }
@@ -2945,6 +3104,10 @@ impl SandboxRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if self.cgroup_factory.is_some() {
+            // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.
+            crate::cgroups::delete_instance();
+        }
         let _ = delete_tree(&self.stash_root());
         chmod_inaccessible_helpers_writable(&self.sandbox_base);
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperDir"));
@@ -3022,17 +3185,63 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// `AbstractSandboxSpawnRunner.getSandboxDebugOutput`: the non-empty contents of `debug.out`.
+fn sandbox_debug_output(sandbox_path: &Path, interactive: Option<&str>) -> String {
+    let mut parts = Vec::new();
+    if let Ok(bytes) = std::fs::read(sandbox_path.join("debug.out")) {
+        if !bytes.is_empty() {
+            parts.push(String::from_utf8_lossy(&bytes).into_owned());
+        }
+    }
+    if let Some(i) = interactive.filter(|i| !i.is_empty()) {
+        parts.push(i.replace('\0', " "));
+    }
+    parts.join("\n")
+}
+
+/// Host-native lexical normalization (drops `.` and empty segments, folds `..`), like
+/// `FileSystem.getPath`; unlike `PathFragment`, applies no Windows rules on Unix hosts.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut stack: Vec<Component> = Vec::new();
+    for c in path.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => match stack.last() {
+                Some(Component::Normal(_)) => {
+                    stack.pop();
+                }
+                // `/..` is `/` (a bare drive prefix like `C:` is drive-relative, so keep `..`).
+                Some(Component::RootDir) => {}
+                _ => stack.push(c),
+            },
+            other => stack.push(other),
+        }
+    }
+    stack.iter().map(|c| c.as_os_str()).collect()
+}
+
 /// `SandboxModule.computeSandboxBase`: `<output_base>/sandbox`, or
-/// `<--sandbox_base>/<product>-sandbox.<md5(output_base)>`.
+/// `<resolved --sandbox_base>/<product>-sandbox.<sha256(output_base)>`.
 pub fn compute_sandbox_base(output_base: &str, sandbox_base_opt: &str) -> PathBuf {
     if sandbox_base_opt.is_empty() {
         PathBuf::from(output_base).join("sandbox")
     } else {
         let dir = format!(
             "bazel-sandbox.{}",
-            zel_util::md5::hex_digest(output_base.as_bytes())
+            zel_util::sha256::hex_digest(output_base.as_bytes())
         );
-        PathBuf::from(sandbox_base_opt).join(dir)
+        // `getPath(options.sandboxBase).resolveSymbolicLinks()`, except on macOS where Bazel
+        // leaves the path alone (https://github.com/bazelbuild/bazel/issues/13766).
+        // `fileSystem.getPath` lexically normalizes `.`/`..`/`//` in either case.
+        let normalized = normalize_lexically(Path::new(sandbox_base_opt));
+        let normalized = normalized.as_path();
+        let base = if cfg!(target_os = "macos") {
+            normalized.to_path_buf()
+        } else {
+            std::fs::canonicalize(normalized).unwrap_or_else(|_| normalized.to_path_buf())
+        };
+        base.join(dir)
     }
 }
 
@@ -3125,7 +3334,56 @@ mod tests {
         assert_eq!(p.parent(), Some(Path::new("/dev/shm")));
         let name = p.file_name().unwrap().to_string_lossy();
         assert!(name.starts_with("bazel-sandbox."), "{name}");
-        assert_eq!(name.len(), "bazel-sandbox.".len() + 32);
+        assert_eq!(name.len(), "bazel-sandbox.".len() + 64);
+    }
+
+    #[test]
+    fn sandbox_base_normalizes_dot_segments() {
+        let p = compute_sandbox_base("/ob", "/nonexistent-zel/a/../b/./c");
+        assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/b/c")));
+        assert_eq!(
+            normalize_lexically(Path::new("../../d/./x/..")),
+            PathBuf::from("../../d")
+        );
+        assert_eq!(normalize_lexically(Path::new("/../a")), PathBuf::from("/a"));
+        #[cfg(unix)]
+        {
+            let p = compute_sandbox_base("/ob", "/nonexistent-zel/a\\b");
+            assert_eq!(p.parent(), Some(Path::new("/nonexistent-zel/a\\b")));
+        }
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn sandbox_base_resolves_symlinks_and_uses_sha256() {
+        let root = tmp("sbase");
+        let real = root.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = root.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let p = compute_sandbox_base("/ob", link.to_str().unwrap());
+        assert_eq!(p.parent(), Some(real.as_path()));
+        let want = format!("bazel-sandbox.{}", zel_util::sha256::hex_digest(b"/ob"));
+        assert_eq!(p.file_name().unwrap().to_string_lossy(), want);
+    }
+
+    #[test]
+    fn force_allow_network_overrides_block_network() {
+        let mut s = spawn("true", &[], &[]);
+        s.execution_info.insert("block-network".into(), "".into());
+        assert!(!requires_network(&s, true));
+        let r = SandboxRunner::new(
+            SandboxKind::ProcessWrapper,
+            Path::new("/x"),
+            Path::new("/y"),
+            SandboxOptions {
+                force_allow_network: true,
+                ..Default::default()
+            },
+            BTreeMap::new(),
+            None,
+        );
+        assert!(r.allow_network(&s));
     }
 
     #[cfg(unix)]

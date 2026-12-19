@@ -894,7 +894,7 @@ fn path_and_all_paths_in_complex_graph() {
     let d = key("D", "1.0");
     let g = key("G", "1.0");
     assert_eq!(
-        run(&|ex| ex.all_paths(&[root()], &[d.clone()])),
+        run(&|ex| ex.all_paths(&[root()], std::slice::from_ref(&d))),
         text_out(&[
             "<root> (main@1.0)",
             "├───A@1.0 ",
@@ -906,7 +906,7 @@ fn path_and_all_paths_in_complex_graph() {
         ])
     );
     assert_eq!(
-        run(&|ex| ex.path(&[root()], &[d.clone()])),
+        run(&|ex| ex.path(&[root()], std::slice::from_ref(&d))),
         text_out(&["<root> (main@1.0)", "└───I@1.0 ", "    └───D@1.0 # "])
     );
     assert_eq!(
@@ -932,7 +932,7 @@ fn path_and_all_paths_in_complex_graph() {
         ])
     );
     assert_eq!(
-        run(&|ex| ex.all_paths(&[key("E", "1.0")], &[d.clone()])),
+        run(&|ex| ex.all_paths(&[key("E", "1.0")], std::slice::from_ref(&d))),
         text_out(&[
             "<root> (main@1.0)",
             "└╌╌╌E@1.0 ",

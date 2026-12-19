@@ -180,8 +180,8 @@ impl DigestFn {
             x ^ (x >> 33)
         }
         let (mut h1, mut h2) = (0u64, 0u64);
-        let mut chunks = data.chunks_exact(16);
-        for chunk in &mut chunks {
+        let (chunks, tail) = data.as_chunks::<16>();
+        for chunk in chunks {
             let k1 = u64::from_le_bytes(chunk[..8].try_into().unwrap());
             let k2 = u64::from_le_bytes(chunk[8..].try_into().unwrap());
             h1 ^= k1.wrapping_mul(C1).rotate_left(31).wrapping_mul(C2);
@@ -197,7 +197,6 @@ impl DigestFn {
                 .wrapping_mul(5)
                 .wrapping_add(0x38495ab5);
         }
-        let tail = chunks.remainder();
         let mut k1 = 0u64;
         let mut k2 = 0u64;
         for (i, byte) in tail.iter().enumerate() {
