@@ -933,6 +933,11 @@ fn run_xml_generator_spawn(
         execution_info: info,
         kill_delay: e.runtime.kill_delay,
         client_env: Some(spec.base_env.client_env.clone()),
+        // `createXmlGeneratingSpawn` uses `SpawnAction.DEFAULT_RESOURCE_SET` (250 MB, 1 CPU), ignoring the
+        // test target's own `cpu:`/`resources:` entries.
+        local_resources: zel_sandbox::LocalResources(
+            crate::resources::ResourceSet::default_action().to_map(),
+        ),
         ..Default::default()
     };
     let desc = format!("Testing {}", spec.label);

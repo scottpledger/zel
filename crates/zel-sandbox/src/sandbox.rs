@@ -2007,10 +2007,13 @@ impl SandboxRunner {
                 .unwrap_or_default()
         };
         // `sandboxOptions.enforceResources.matcher().test(mnemonic)`: a full match of the (DOTALL-less) regex.
-        let enforce_resources = (!options.enforce_resources_regexp.is_empty())
-            .then(|| zel_util::java_regex::Regex::new(&options.enforce_resources_regexp).ok())
-            .flatten();
-        let enforcing = options.use_new_cgroup_implementation && enforce_resources.is_some();
+        // The legacy cgroup implementation (`CgroupsInfo`) only supports a memory limit and never enforces
+        // per-spawn resources.
+        let enforce_resources = (options.use_new_cgroup_implementation
+            && !options.enforce_resources_regexp.is_empty())
+        .then(|| zel_util::java_regex::Regex::new(&options.enforce_resources_regexp).ok())
+        .flatten();
+        let enforcing = enforce_resources.is_some();
         let cgroup_factory = (kind == SandboxKind::Linux
             && (enforcing || cgroup_limits.values().any(|v| *v > 0.0)))
         .then(|| {
@@ -3332,6 +3335,9 @@ mod tests {
         assert!(none.cgroup_factory.is_none());
         // The legacy cgroup implementation never enforces per-spawn resources.
         assert!(runner("Test.*", false).cgroup_factory.is_none());
+        let mut legacy = runner("Test.*", false);
+        legacy.options.limits.insert("memory".into(), 64.0);
+        assert!(legacy.spawn_cgroup_limits(&sp).is_empty());
     }
 
     #[test]
