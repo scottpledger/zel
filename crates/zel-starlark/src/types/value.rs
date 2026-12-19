@@ -51,6 +51,12 @@ pub fn host_kind_is_mutable(kind: &str) -> bool {
 pub static HOST_IS_IMMUTABLE: std::sync::OnceLock<fn(&str, &str) -> bool> =
     std::sync::OnceLock::new();
 
+/// Fields stored on a provider instance only as native backing data. Bazel's `FeatureFlagInfo`
+/// keeps its `valid_values` predicate private, so it must not show in `dir`, `repr`, or `getattr`.
+pub fn is_hidden_provider_field(provider_name: &str, field: &str) -> bool {
+    field == "valid_values" && resolve_provider_instance_key(provider_name) == "FeatureFlagInfo"
+}
+
 /// Embedder hook mapping the placeholder key of a `ProviderInstance` created before its provider
 /// was exported (`%anonymous#<idx>%...`) to the provider's key once exported.
 pub static PROVIDER_KEY_RESOLVER: std::sync::OnceLock<fn(&str) -> String> =
@@ -811,7 +817,11 @@ impl Value {
                 let shown = provider_name.rsplit('%').next().unwrap_or(provider_name);
                 out.push_str(shown);
                 out.push('(');
-                for (i, (k, v)) in fields.iter().enumerate() {
+                for (i, (k, v)) in fields
+                    .iter()
+                    .filter(|(k, _)| !is_hidden_provider_field(provider_name, k))
+                    .enumerate()
+                {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -1225,7 +1235,11 @@ impl fmt::Display for Value {
             } => {
                 let shown = provider_name.rsplit('%').next().unwrap_or(provider_name);
                 write!(f, "{shown}(")?;
-                for (i, (k, v)) in fields.iter().enumerate() {
+                for (i, (k, v)) in fields
+                    .iter()
+                    .filter(|(k, _)| !is_hidden_provider_field(provider_name, k))
+                    .enumerate()
+                {
                     if i > 0 {
                         f.write_str(", ")?;
                     }

@@ -83,6 +83,9 @@ pub(crate) fn platforms_api_guarded(
     attr: &str,
     semantics: &StarlarkSemantics,
 ) -> bool {
+    if types::value::is_hidden_provider_field(provider_name, attr) {
+        return true;
+    }
     if semantics.experimental_platforms_api {
         return false;
     }
@@ -1908,9 +1911,15 @@ impl EvalContext {
                             provider_name,
                         },
                         Value::String(n),
-                    ) => fields.get(&n).cloned().ok_or_else(|| {
-                        StarlarkError(format!("{loc}: key \"{n}\" not found in {provider_name}"))
-                    }),
+                    ) => fields
+                        .get(&n)
+                        .filter(|_| !types::value::is_hidden_provider_field(&provider_name, &n))
+                        .cloned()
+                        .ok_or_else(|| {
+                            StarlarkError(format!(
+                                "{loc}: key \"{n}\" not found in {provider_name}"
+                            ))
+                        }),
                     (other, idx) => Err(StarlarkError(format!(
                         "{loc}: type '{}' is not indexable with '{}'",
                         other.type_name(),
@@ -2106,6 +2115,23 @@ impl EvalContext {
                     }
                     _ => r,
                 })
+            }
+            Value::ProviderInstance {
+                provider_name,
+                fields,
+            } if provider_name == "FeatureFlagInfo"
+                && attr == "is_valid_value"
+                && !fields.contains_key(attr) =>
+            {
+                // A method of the builtin provider, readable without calling it.
+                Ok(self.bound_method(
+                    Value::ProviderInstance {
+                        provider_name,
+                        fields,
+                    },
+                    attr,
+                    loc,
+                ))
             }
             Value::ProviderInstance {
                 provider_name,
@@ -2558,9 +2584,12 @@ impl EvalContext {
             Value::Set(s) => s.lock().unwrap().contains_checked(item),
             Value::Dict(d) => d.lock().unwrap().contains_key_checked(item),
             // `"group" in target[OutputGroupInfo]`: membership of a field name.
-            Value::ProviderInstance { fields, .. } => {
-                Ok(item.as_str().is_some_and(|n| fields.contains_key(n)))
-            }
+            Value::ProviderInstance {
+                fields,
+                provider_name,
+            } => Ok(item.as_str().is_some_and(|n| {
+                fields.contains_key(n) && !types::value::is_hidden_provider_field(provider_name, n)
+            })),
             Value::Range(r) => {
                 if let Some(i) = item.as_i64() {
                     if r.step > 0 && i >= r.start && i < r.stop && (i - r.start) % r.step == 0 {
@@ -2794,7 +2823,23 @@ impl EvalContext {
             self.arg_eval_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             self.attr_loc = attr_loc.clone();
-            return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            // Only methods of core value types are builtins; struct fields, providers and host
+            // objects may dispatch to Starlark functions, which have frames of their own.
+            let builtin_recv = matches!(
+                recv,
+                Value::String(_)
+                    | Value::List(_)
+                    | Value::Tuple(_)
+                    | Value::Dict(_)
+                    | Value::Set(_)
+                    | Value::Range(_)
+                    | Value::Depset(_)
+            );
+            let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            if builtin_recv {
+                crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            }
+            return result;
         }
 
         // Evaluate callee BEFORE arguments (matching Starlark's left-to-right call evaluation).
@@ -2847,7 +2892,10 @@ impl EvalContext {
             PreCallee::Bound(bound_val) => self.call_callable(bound_val, eval_pos, eval_kw, loc),
             PreCallee::Builtin(func_name) => {
                 match self.try_call_builtin(func_name, eval_pos, eval_kw, loc)? {
-                    Ok(res) => Ok(res),
+                    Ok(res) => {
+                        crate::profiler::record_builtin_sample(&self.thread, func_name, loc);
+                        Ok(res)
+                    }
                     Err((ep, ek)) => {
                         let callee_val = self.eval_expr(callee)?;
                         self.call_callable(callee_val, ep, ek, loc)
@@ -3479,6 +3527,14 @@ impl EvalContext {
                             eval::builtins::label_attr_enabled(&name, &self.semantics)
                                 && eval::builtins::LABEL_METHODS.contains(&name.as_str())
                         }
+                        Value::ProviderInstance {
+                            provider_name,
+                            fields,
+                        } => {
+                            provider_name == "FeatureFlagInfo"
+                                && name == "is_valid_value"
+                                && !fields.contains_key(&name)
+                        }
                         _ => false,
                     };
                     if is_method {
@@ -3836,7 +3892,7 @@ impl EvalContext {
                         "{loc}: {bf}() got multiple values for argument '{d}'"
                     )));
                 }
-                match bf.as_str() {
+                let result = match bf.as_str() {
                     "json.encode" | "json.decode" | "json.indent" | "json.encode_indent" => {
                         self.eval_json_builtin(bf.as_str(), &eval_pos, &eval_kw, loc)
                     }
@@ -3848,7 +3904,9 @@ impl EvalContext {
                         Ok(v) => Ok(v),
                         Err(_) => Err(StarlarkError(format!("{loc}: unknown builtin '{bf}'"))),
                     },
-                }
+                };
+                crate::profiler::record_builtin_sample(&self.thread, &bf, loc);
+                result
             }
             Value::Provider { name } => {
                 if let Some(d) = &pending_dup {
