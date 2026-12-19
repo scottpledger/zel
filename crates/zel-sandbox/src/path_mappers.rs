@@ -407,3 +407,29 @@ mod tests {
         assert_eq!(fingerprint_contribution(OutputPathsMode::Off), None);
     }
 }
+
+#[cfg(test)]
+mod spawn_staging_tests {
+    use super::*;
+    use crate::{FilesetInputData, Spawn};
+
+    #[test]
+    fn fileset_entries_are_staged_at_mapped_paths() {
+        let spawn = Spawn {
+            path_mapper: PathMapper::Stripping {
+                output_root: PathFragment::create("bazel-out"),
+            },
+            fileset_inputs: vec![FilesetInputData {
+                exec_path: PathFragment::create("bazel-out/k8-fastbuild/bin/pkg/fs"),
+                symlinks: vec![(
+                    PathFragment::create("a.txt"),
+                    PathFragment::create("pkg/a.txt"),
+                )],
+            }],
+            ..Default::default()
+        };
+        let mapping = spawn.build_input_mapping(&PathFragment::empty()).unwrap();
+        let keys: Vec<&str> = mapping.keys().map(|k| k.0.path_string()).collect();
+        assert_eq!(keys, vec!["bazel-out/cfg/bin/pkg/fs/a.txt"]);
+    }
+}

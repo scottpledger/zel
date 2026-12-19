@@ -1054,7 +1054,7 @@ impl Spawn {
             for (name, target) in &fs_in.symlinks {
                 add(
                     &mut out,
-                    fs_in.exec_path.get_relative(name),
+                    self.path_mapper.map(&fs_in.exec_path).get_relative(name),
                     ExpandedInput::File {
                         exec_path: target.clone(),
                         is_symlink: false,

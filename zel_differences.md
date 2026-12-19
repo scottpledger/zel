@@ -90,7 +90,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Analysis | exec transition, output directory naming, `--allowed_cpu_values` | [#119](https://github.com/scottpledger/zel/issues/119) |
 | Analysis | allowlist checkers, transitive visibility, `check_private_api` | [#120](https://github.com/scottpledger/zel/issues/120) |
 | Analysis | dormant dependencies and materializer rules, `PROJECT.scl` | [#118](https://github.com/scottpledger/zel/issues/118) |
-| Analysis | action path mapping (`--experimental_output_paths=strip`) | [#117](https://github.com/scottpledger/zel/issues/117) |
 | Analysis / execution | true Skymeld (overlapped analysis and execution) | [#71](https://github.com/scottpledger/zel/issues/71) |
 | Loading / diagnostics | `--toolchain_resolution_debug`, cycle reporters, subpackage label errors, deprecation warnings | [#123](https://github.com/scottpledger/zel/issues/123) |
 | Query | remaining query/cquery/aquery fidelity gaps | [#105](https://github.com/scottpledger/zel/issues/105) |
