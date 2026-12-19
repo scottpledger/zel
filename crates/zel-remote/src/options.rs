@@ -65,6 +65,26 @@ pub fn options_from_args(args: &[&str]) -> HashMap<String, Vec<String>> {
     m
 }
 
+/// `--remote_print_execution_messages` (Bazel's `ExecutionMessagePrintMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionMessagePrintMode {
+    /// Print execution messages only on failure.
+    #[default]
+    Failure,
+    /// Print execution messages only on success.
+    Success,
+    /// Always print execution messages.
+    All,
+}
+
+impl ExecutionMessagePrintMode {
+    pub fn should_print_messages(self, success: bool) -> bool {
+        (!success && self == Self::Failure)
+            || (success && self == Self::Success)
+            || self == Self::All
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DownloadMode {
     /// Download all outputs of remotely executed / cached actions.
@@ -518,6 +538,10 @@ pub struct RemoteOptions {
     pub disk_cache_gc_idle_delay: Duration,
     pub upload_local_results: bool,
     pub accept_cached: bool,
+    /// `--experimental_remote_require_cached`: fail actions that are not cached.
+    pub require_cached: bool,
+    /// `--remote_print_execution_messages`.
+    pub print_execution_messages: ExecutionMessagePrintMode,
     pub download_mode: DownloadMode,
     pub headers: Vec<Header>,
     pub cache_headers: Vec<Header>,
@@ -579,6 +603,8 @@ impl Default for RemoteOptions {
             disk_cache_gc_idle_delay: Duration::from_secs(5 * 60),
             upload_local_results: true,
             accept_cached: true,
+            require_cached: false,
+            print_execution_messages: ExecutionMessagePrintMode::Failure,
             download_mode: DownloadMode::TopLevel,
             headers: vec![],
             cache_headers: vec![],
@@ -779,6 +805,19 @@ impl RemoteOptions {
         };
         o.upload_local_results = b("remote_upload_local_results", true)?;
         o.accept_cached = b("remote_accept_cached", true)?;
+        o.require_cached = b("experimental_remote_require_cached", false)?;
+        if let Some(v) = src.last("remote_print_execution_messages") {
+            o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
+                "failure" => ExecutionMessagePrintMode::Failure,
+                "success" => ExecutionMessagePrintMode::Success,
+                "all" => ExecutionMessagePrintMode::All,
+                _ => {
+                    return Err(format!(
+                        "While parsing option --remote_print_execution_messages={v}: Not a valid execution message print mode: '{v}' (should be failure, success or all)"
+                    ))
+                }
+            };
+        }
         o.local_fallback = b("remote_local_fallback", false)?;
         o.local_fallback_for_remote_cache =
             b("incompatible_remote_local_fallback_for_remote_cache", false)?;
@@ -1500,6 +1539,31 @@ mod tests {
         assert_eq!(o.digest_fn, DigestFn::Blake3);
         assert_eq!(o.default_exec_properties["OSFamily"], "linux");
         assert_eq!(o.disk_cache.as_deref(), Some("/tmp/dc"));
+    }
+
+    #[test]
+    fn require_cached_and_print_execution_messages() {
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(!o.require_cached);
+        assert_eq!(
+            o.print_execution_messages,
+            ExecutionMessagePrintMode::Failure
+        );
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_require_cached",
+            "--remote_print_execution_messages=ALL",
+        ]))
+        .unwrap();
+        assert!(o.require_cached);
+        assert_eq!(o.print_execution_messages, ExecutionMessagePrintMode::All);
+        assert!(RemoteOptions::from_source(&options_from_args(&[
+            "--remote_print_execution_messages=never"
+        ]))
+        .is_err());
+        let m = ExecutionMessagePrintMode::Failure;
+        assert!(m.should_print_messages(false) && !m.should_print_messages(true));
+        let m = ExecutionMessagePrintMode::Success;
+        assert!(!m.should_print_messages(false) && m.should_print_messages(true));
     }
 
     #[test]

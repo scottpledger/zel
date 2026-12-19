@@ -2307,6 +2307,15 @@ impl RemoteSpawnRunner {
 
         // 2. Remote execution (if enabled and permitted for this spawn).
         if will_exec_remotely {
+            if self.opts.require_cached {
+                return Ok(self.failed_with_code(
+                    "Action must be cached due to --experimental_remote_require_cached but it is not"
+                        .into(),
+                    start,
+                    SpawnStatus::ExecutionDenied,
+                    1,
+                ));
+            }
             let mut skip_cache = force_skip_cache_lookup
                 || !may_be_cached_remotely(spawn)
                 || has(spawn, "zel-rewind");
@@ -2337,9 +2346,11 @@ impl RemoteSpawnRunner {
                                 REMOTE_ERROR_EXIT_CODE,
                             ));
                         };
-                        if !resp.message.is_empty() {
-                            self.warn(resp.message.clone());
-                        }
+                        let print_message = !resp.message.is_empty()
+                            && self
+                                .opts
+                                .print_execution_messages
+                                .should_print_messages(r.exit_code == 0);
                         let cached = resp.cached_result;
                         // Cached non-zero exit code or missing mandatory output from Execute
                         // (`cached_result == true`) -> re-run once with `skip_cache_lookup = true`.
@@ -2367,7 +2378,7 @@ impl RemoteSpawnRunner {
                                 if mode.hooks.is_cancelled() || !mode.hooks.lock(r.exit_code) {
                                     return Err(zel_sandbox::cancelled_error());
                                 }
-                                let (stdout, stderr, all_downloaded) =
+                                let (stdout, mut stderr, all_downloaded) =
                                     match self.commit_staged_result(staged, spawn, &root) {
                                         Ok(v) => v,
                                         Err(e) => {
@@ -2379,6 +2390,15 @@ impl RemoteSpawnRunner {
                                             ));
                                         }
                                     };
+                                if print_message {
+                                    stderr.extend_from_slice(
+                                        format!(
+                                            "Remote server execution message: {}\n",
+                                            resp.message
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
                                 if let Some(cb) = &mode.hooks.stream_out {
                                     if !stdout.is_empty() {
                                         cb(&stdout);
