@@ -2328,6 +2328,80 @@ impl TargetResolver {
         Ok(self.package_group_contents(spec)?.contains(from))
     }
 
+    /// `RuleConfiguredTargetBuilder`: evaluates the rule class's `AllowlistChecker`s against the
+    /// allowlist package groups (`$allowlist_<name>` / `$whitelist_<name>` attribute defaults).
+    fn evaluate_rule_allowlists(&self, r: &zel_packages::RuleInstance) -> Result<(), String> {
+        let Some(rc) = r.extra.rule_class.as_ref() else {
+            return Ok(());
+        };
+        let Some(spec) = rc.starlark.as_ref() else {
+            return Ok(());
+        };
+        if spec.allowlist_checkers.is_empty() {
+            return Ok(());
+        }
+        // Analysis tests are defined in their `BUILD` file, which has no `.bzl` label.
+        let definition =
+            Label::parse_canonical(&spec.defined_in).unwrap_or_else(|_| r.label.clone());
+        for checker in &spec.allowlist_checkers {
+            let group = zel_packages::allowlist::allowlist_attr_names(&checker.allowlist_attr)
+                .into_iter()
+                .find_map(|n| {
+                    let a = rc.attrs.get(n.replace('$', "_").as_str())?;
+                    match &a.default {
+                        Some(AttrValue::Label(Some(l))) => Some(l.clone()),
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    (checker.allowlist_attr
+                        == zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_NAME)
+                        .then(|| {
+                            Label::parse_canonical(&format!(
+                                "@bazel_tools{}",
+                                zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_LABEL
+                            ))
+                            .ok()
+                        })
+                        .flatten()
+                });
+            let Some(group) = group else {
+                continue;
+            };
+            let declared = rc
+                .attrs
+                .keys()
+                .any(|k| k.contains("allowlist_function_transition"));
+            let contents = match self.package_group_contents(&group) {
+                Ok(c) => c,
+                // The implicit default lives in `@bazel_tools`; analyses without that repository
+                // (minimal test workspaces) have no allowlist to enforce.
+                Err(_) if !declared => continue,
+                Err(e) => return Err(e),
+            };
+            checker
+                .check(
+                    &|_| true,
+                    std::slice::from_ref(&contents),
+                    &r.label,
+                    &definition,
+                )
+                .map_err(|msg| {
+                    format!(
+                        "{}in {} rule {}: {msg}",
+                        r.extra
+                            .location
+                            .clone()
+                            .map(|l| format!("{l}: "))
+                            .unwrap_or_default(),
+                        r.rule_class,
+                        r.label.canonical_form()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     fn package_group_contents(
         &self,
         group: &Label,
@@ -2420,6 +2494,10 @@ pub(crate) fn validate_execution_property_groups(
 }
 
 impl DepResolver for TargetResolver {
+    fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
+        self.evaluate_rule_allowlists(rule)
+    }
+
     fn map_platform_configuration(
         &self,
         cfg: &BuildConfigurationKey,

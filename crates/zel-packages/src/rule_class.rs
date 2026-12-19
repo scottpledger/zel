@@ -76,6 +76,8 @@ pub struct StarlarkRuleSpec {
     pub initializers: Vec<Value>,
     /// Whether `build_setting` has `flag = True` (false when `flag = False` or omitted).
     pub build_setting_flag: bool,
+    /// `RuleClass.getAllowlistCheckers()`, checked when a target of this rule class is analyzed.
+    pub allowlist_checkers: Vec<crate::allowlist::AllowlistChecker>,
 }
 
 impl RuleClass {

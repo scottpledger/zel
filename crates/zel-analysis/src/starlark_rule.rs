@@ -75,6 +75,12 @@ pub trait DepResolver: Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// `RuleConfiguredTargetBuilder`'s `AllowlistChecker`s for a Starlark rule target: `Err` is a
+    /// rule error (reported like any other analysis failure of the rule).
+    fn check_rule_allowlists(&self, _rule: &RuleInstance) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -1075,6 +1081,7 @@ def _bad_kwargs_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {
@@ -1257,6 +1264,7 @@ def _cross_sib(ctx):
                         definition_stack: Vec::new(),
                         initializers: Vec::new(),
                         build_setting_flag: false,
+                        allowlist_checkers: Vec::new(),
                     })),
                 });
                 let mut attr_vals = BTreeMap::new();
@@ -1455,6 +1463,7 @@ def _rule_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {

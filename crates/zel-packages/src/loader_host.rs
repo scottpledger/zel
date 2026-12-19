@@ -828,6 +828,10 @@ impl PackageLoader {
                         definition_stack: r.definition_stack.clone(),
                         initializers: r.initializers.clone(),
                         build_setting_flag: r.build_setting_flag,
+                        allowlist_checkers: crate::allowlist::function_transition_checkers(
+                            r.has_starlark_transition,
+                            owner.repository().name() == "_builtins",
+                        ),
                     }));
                     let arc = Arc::new(rc);
                     r.class = Some(arc.clone());
@@ -4192,7 +4196,7 @@ impl PackageLoader {
         // `StarlarkRuleClassFunctions.checkAndAddAllowlistIfNecessary` for the function-based
         // transition allowlist: validate a declared `_allowlist_function_transition` attribute and
         // reject it when the rule uses no Starlark-defined transition.
-        {
+        let has_starlark_transition = {
             let has_starlark_transition = kw
                 .get("cfg")
                 .into_iter()
@@ -4236,7 +4240,8 @@ impl PackageLoader {
                     ));
                 }
             }
-        }
+            has_starlark_transition
+        };
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
         if build_setting {
@@ -4323,6 +4328,7 @@ impl PackageLoader {
             parent_implementations,
             kwargs: rest_kwargs,
             definition_stack,
+            has_starlark_transition,
         });
         Ok(Value::Host("rule".to_string(), (reg.rules.len() - 1).to_string()))
     }
