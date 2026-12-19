@@ -757,7 +757,11 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
     // `:java_plugins` (exec configuration): the labels of `--plugin`.
     let exec_cfg = n.cfg.to_exec_for(&n.default_exec_platform()?);
     const PLUGIN_INFO: &str = "@@rules_java+//java/private:java_info.bzl%JavaPluginInfo";
-    let mut infos: Vec<zel_starlark::Value> = Vec::new();
+    const BUILTIN_PLUGIN_INFO: &str = "//java/private:java_info.bzl%JavaPluginInfo";
+    // `getPrerequisites(":java_plugins", PROVIDER)`; only when that whole list is empty, the
+    // `RULES_JAVA_PROVIDER` prerequisites are used instead.
+    let mut builtin_infos: Vec<zel_starlark::Value> = Vec::new();
+    let mut rules_java_infos: Vec<zel_starlark::Value> = Vec::new();
     for raw in &raw_plugins {
         let norm_raw = if raw.starts_with("//") || raw.starts_with('@') {
             raw.clone()
@@ -770,18 +774,24 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
         let ct = n.resolver.configured_target(&l, &exec_cfg)?;
         n.resolver.check_dependency(n.rule, ":java_plugins", &ct)?;
         let actual = ct.get_actual();
-        match actual.providers.get(PLUGIN_INFO) {
-            Some(i) => infos.push(i.clone()),
-            None => {
-                return Err(format!(
-                    "--plugin: '{raw}' does not have mandatory providers: 'JavaPluginInfo'"
-                ))
-            }
+        let builtin = actual.providers.get(BUILTIN_PLUGIN_INFO);
+        let rules_java = actual.providers.get(PLUGIN_INFO);
+        if builtin.is_none() && rules_java.is_none() {
+            return Err(format!(
+                "--plugin: '{raw}' does not have mandatory providers: 'JavaPluginInfo'"
+            ));
         }
+        builtin_infos.extend(builtin.cloned());
+        rules_java_infos.extend(rules_java.cloned());
     }
+    let infos = if builtin_infos.is_empty() {
+        rules_java_infos
+    } else {
+        builtin_infos
+    };
     // JavaPluginInfo.mergeWithoutJavaOutputs: union of the plugin data of all plugins.
     use zel_starlark::{Depset, DepsetOrder};
-    let merged = |which: &str, field: &str| -> Value {
+    let merged = |which: &str, field: &str| -> Result<Value, String> {
         let mut children: Vec<Arc<Depset>> = Vec::new();
         for i in &infos {
             if let Value::ProviderInstance { fields, .. } = i {
@@ -792,26 +802,28 @@ pub(crate) fn java_plugins_flag_alias(n: &Nctx) -> Result<ConfiguredTarget, Stri
                 }
             }
         }
-        Value::Depset(Arc::new(
-            Depset::new(DepsetOrder::Default, vec![], children).unwrap(),
-        ))
+        Ok(Value::Depset(Arc::new(
+            // `JavaPluginData.merge` uses `NestedSetBuilder.naiveLinkOrder()` (`preorder`).
+            Depset::new(DepsetOrder::Preorder, vec![], children)
+                .map_err(|e| format!("java_plugins_flag_alias: cannot merge plugin data: {e}"))?,
+        )))
     };
     let data_key = "@@rules_java+//java/private:java_info.bzl%JavaPluginDataInfo";
-    let mk = |which: &str| {
-        provider_instance(
+    let mk = |which: &str| -> Result<Value, String> {
+        Ok(provider_instance(
             data_key,
             vec![
-                ("processor_classes", merged(which, "processor_classes")),
-                ("processor_jars", merged(which, "processor_jars")),
-                ("processor_data", merged(which, "processor_data")),
+                ("processor_classes", merged(which, "processor_classes")?),
+                ("processor_jars", merged(which, "processor_jars")?),
+                ("processor_data", merged(which, "processor_data")?),
             ],
-        )
+        ))
     };
     let info = provider_instance(
         PLUGIN_INFO,
         vec![
-            ("plugins", mk("plugins")),
-            ("api_generating_plugins", mk("api_generating_plugins")),
+            ("plugins", mk("plugins")?),
+            ("api_generating_plugins", mk("api_generating_plugins")?),
             ("java_outputs", zel_analysis::starlark_rule::mk_list(vec![])),
         ],
     );

@@ -506,7 +506,7 @@ impl RepoContentsCache {
                 }
             }
             // Newest-mtime-first so the freshest live copy wins deduplication.
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
             for (mtime, cand) in candidates {
                 if cancelled() {

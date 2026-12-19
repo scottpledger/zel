@@ -741,8 +741,8 @@ fn large_layered_graph_evaluates_in_parallel_and_updates_incrementally() {
         names_v.push(row);
     }
     let mut defs = vec![];
-    for i in 0..width {
-        defs.push((names_v[0][i], Def::Leaf(1)));
+    for &name in names_v[0].iter().take(width) {
+        defs.push((name, Def::Leaf(1)));
     }
     for l in 1..layers {
         for i in 0..width {

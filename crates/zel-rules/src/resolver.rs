@@ -1784,7 +1784,7 @@ impl TargetResolver {
                 c.checksum(),
             )
         };
-        deps.sort_by(|a, b| ckey(&a.0, &a.1).cmp(&ckey(&b.0, &b.1)));
+        deps.sort_by_key(|a| ckey(&a.0, &a.1));
         deps.dedup_by(|a, b| ckey(&a.0, &a.1) == ckey(&b.0, &b.1));
         let children: Vec<_> = deps
             .iter()
@@ -3161,7 +3161,7 @@ pub(crate) fn source_file_target_with_layout(
         "DefaultInfo".into(),
         zel_analysis::starlark_rule::// FilesToRunProvider.fromSingleExecutableArtifact: a source file is its own executable.
         default_info_provider(
-            &[art.clone()],
+            std::slice::from_ref(&art),
             Default::default(),
             Default::default(),
             Some(art.clone()),

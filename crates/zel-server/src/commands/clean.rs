@@ -172,34 +172,42 @@ pub fn leftover_marker_name(token: &str) -> String {
     format!("{LEFTOVER_MARKER_PREFIX}{token}")
 }
 
-/// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: a detached
-/// shell (own process group) that makes directories writable and removes the tree.
-#[cfg(unix)]
+/// `AsyncDirectoryCleaner.spawnDaemonizedDeletion` without the `daemonize` helper: this binary
+/// re-executes itself detached (own process group on Unix) with `--internal_async_clean`, so no
+/// host `sh`/`find`/`chmod`/`rm` is needed.
 fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
+    // The helper runs from `parent`, so hand it a path that does not depend on its cwd.
+    let target = std::path::absolute(parent.join(name)).unwrap_or_else(|_| parent.join(name));
+    if spawn_helper(
+        "--internal_async_clean",
+        &[target.as_os_str()],
+        &parent.join("async-clean.log"),
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
+    // The executable may be gone (unlinked or replaced while running). A thread would die with
+    // this process, so delete synchronously instead.
+    run_async_deletion(&target)
+}
+
+#[cfg(unix)]
+fn spawn_helper(flag: &str, args: &[&std::ffi::OsStr], _log: &Path) -> std::io::Result<()> {
     use std::os::unix::process::CommandExt;
-    std::process::Command::new("/bin/sh")
-        .args([
-            "-c",
-            "/usr/bin/find \"./$1\" -type d -not -perm -u=rwx -exec /bin/chmod -f u=rwx {} +; /bin/rm -rf \"./$1\"",
-            "_",
-            name,
-        ])
-        .current_dir(parent)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
+    use std::process::{Command, Stdio};
+
+    let cwd = Path::new(args[0]).parent().unwrap_or(Path::new("/"));
+    Command::new(std::env::current_exe()?)
+        .arg(flag)
+        .args(args)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .process_group(0)
         .spawn()
         .map(|_| ())
-}
-
-#[cfg(windows)]
-fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
-    spawn_helper(
-        "--internal_async_clean",
-        &[parent.join(name).as_os_str()],
-        &parent.join("async-clean.log"),
-    )
 }
 
 /// Runs this binary detached with `<flag> <args...>` (see `zel-client`'s `main`).
@@ -233,7 +241,6 @@ fn spawn_helper(flag: &str, args: &[&std::ffi::OsStr], log: &Path) -> std::io::R
     crate::sys::spawn_without_inherited_stdio(&mut cmd).map(|_| ())
 }
 
-#[cfg(windows)]
 pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     loop {
@@ -249,24 +256,12 @@ pub fn run_async_deletion(target: &Path) -> std::io::Result<()> {
         match res {
             Ok(()) => return Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(_) if std::time::Instant::now() < deadline => {
+            Err(_) if cfg!(windows) && std::time::Instant::now() < deadline => {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
             Err(e) => return Err(e),
         }
     }
-}
-
-#[cfg(all(not(unix), not(windows)))]
-fn spawn_deletion(parent: &Path, name: &str) -> std::io::Result<()> {
-    let target = parent.join(name);
-    std::thread::spawn(move || {
-        make_writable_tree(&target);
-        if let Err(e) = std::fs::remove_dir_all(&target) {
-            eprintln!("Failed to delete {}: {e}", target.display());
-        }
-    });
-    Ok(())
 }
 
 /// `deleteTreesBelow`: removes everything inside `dir` but keeps `dir`.
@@ -522,6 +517,8 @@ impl BlazeRuntime {
 
         // `clearCaches` + `WorkerModule.beforeCommand`: shut down persistent workers and clear caches.
         crate::exec_phase::shutdown_worker_pools(self.dirs.output_base.path_string());
+        // Don't race background sandbox deletions (`_moved_trash_dir`) while removing the base.
+        zel_sandbox::tree_deleter::wait_idle_shared();
         for cache_name in ["action_cache", "action_cache.bad", "action_cache.tmp"] {
             let p = output_base.join(cache_name);
             if let Ok(md) = std::fs::symlink_metadata(&p) {

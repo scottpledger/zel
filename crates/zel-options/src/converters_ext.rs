@@ -377,8 +377,7 @@ fn memory_mode(raw: &str) -> R {
     // `collectionMode` holds the *last* assigned mode in Java; `full` must reflect that.
     let last = items[0]
         .split(',')
-        .filter(|w| ["shallow", "deep", "transitive", "full"].contains(w))
-        .last();
+        .rfind(|w| ["shallow", "deep", "transitive", "full"].contains(w));
     if let Some(l) = last {
         full = l == "full";
     }
@@ -1137,7 +1136,7 @@ fn sharding_strategy(raw: &str) -> R {
 /// `MemoryProfileStableHeapParameters.Converter`.
 fn memory_profile_stable_heap(raw: &str) -> R {
     let values: Vec<&str> = raw.split(',').collect();
-    if values.len() % 2 != 0 {
+    if !values.len().is_multiple_of(2) {
         return Err(err(
             "Expected even number of comma-separated integer values",
         ));
@@ -1434,7 +1433,7 @@ fn guava_base64_decode(input: &str) -> Option<Vec<u8>> {
     }
     // Guava: the trimmed length must be a valid padding start position (len % 4 != 1); explicit
     // padding must complete a chunk of 4.
-    if trimmed.len() % 4 == 1 || (input.len() != trimmed.len() && input.len() % 4 != 0) {
+    if trimmed.len() % 4 == 1 || (input.len() != trimmed.len() && !input.len().is_multiple_of(4)) {
         return None;
     }
     let mut out = Vec::new();

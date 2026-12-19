@@ -427,7 +427,7 @@ fn build_client_config(tls: &TlsConfig, alpn: Option<&str>) -> io::Result<Arc<Cl
     let roots = build_root_cert_store(tls.ca_certificate.as_deref())?;
     let builder = ClientConfig::builder_with_provider(tls_crypto_provider())
         .with_safe_default_protocol_versions()
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("TLS config error: {e}")))?
+        .map_err(|e| io::Error::other(format!("TLS config error: {e}")))?
         .with_root_certificates(roots);
 
     let mut cfg = match (&tls.client_certificate, &tls.client_key) {

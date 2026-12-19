@@ -337,7 +337,7 @@ mod tests {
             Vec::<&str>::new()
         );
         assert_eq!(
-            FileType::filter_list(["a.cc", "b.h", "c.cpp"], &[cc.clone()]),
+            FileType::filter_list(["a.cc", "b.h", "c.cpp"], std::slice::from_ref(&cc)),
             vec!["a.cc", "c.cpp"]
         );
         assert!(FileType::contains(["a.h", "b.cc"], &[cc]));

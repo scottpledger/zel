@@ -936,10 +936,7 @@ pub trait FileSystem: Send + Sync {
             }
             match self.delete(&child) {
                 Ok(false) if idx == 0 => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::Other,
-                        format!("Unlink of '{child}' failed"),
-                    ));
+                    return Err(io::Error::other(format!("Unlink of '{child}' failed")));
                 }
                 Ok(_) => {}
                 Err(_) if idx == 0 => {

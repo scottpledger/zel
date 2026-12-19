@@ -15,10 +15,12 @@
 //! Bazel Spawn Runners, Local & Sandboxed Execution, and Persistent Worker Protocol.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/sandbox` and `worker`.
 
+pub mod cgroups;
 pub mod linux;
 pub mod linux_sandbox;
 pub mod process_wrapper;
 pub mod sandbox;
+pub mod tree_deleter;
 pub mod worker;
 
 use std::cmp::Ordering;
@@ -479,7 +481,7 @@ impl RunfilesTreeUpdater {
                     done = s.cv.wait(done).unwrap();
                 }
                 if let Some(Err(msg)) = &*done {
-                    return Err(io::Error::new(io::ErrorKind::Other, msg.clone()));
+                    return Err(io::Error::other(msg.clone()));
                 }
             }
         }
