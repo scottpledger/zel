@@ -659,9 +659,16 @@ impl Default for RemoteOptions {
     }
 }
 
-/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `1d` (bare numbers are seconds).
+/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `500ns`, `1d` (bare numbers are seconds).
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
+    if let Some(n) = s.strip_suffix("ns") {
+        let v: u64 = n
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid duration: '{s}'"))?;
+        return Ok(Duration::from_nanos(v));
+    }
     let (num, mult_ms): (&str, f64) = if let Some(n) = s.strip_suffix("ms") {
         (n, 1.0)
     } else if let Some(n) = s.strip_suffix('s') {
@@ -1605,6 +1612,11 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(o.reapi_config("i").download_idle_timeout, Duration::ZERO);
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=500ns",
+        ]))
+        .unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_nanos(500));
     }
 
     #[test]
