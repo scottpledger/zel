@@ -101,9 +101,11 @@ impl BlazeRuntime {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
-                let packages: HashSet<String> = resolved_targets
+                // Packages of every configured target (roots and their dependencies).
+                let packages: HashSet<String> = analysis
+                    .configured
                     .iter()
-                    .map(|t| t.label().package_name().to_string())
+                    .map(|c| c.label.package_name().to_string())
                     .collect();
                 writeln_bytes(
                     stderr,
