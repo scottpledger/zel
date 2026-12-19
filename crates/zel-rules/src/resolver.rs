@@ -3169,7 +3169,10 @@ pub(crate) fn source_file_target_with_layout(
     );
     let mut groups = BTreeMap::new();
     groups.insert("default".to_string(), vec![art]);
-    ct.output_groups = zel_analysis::OutputGroupInfo { groups };
+    ct.output_groups = zel_analysis::OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     ct
 }
 

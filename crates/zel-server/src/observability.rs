@@ -1537,9 +1537,11 @@ impl BuildObserver {
 
     /// `TargetCompleteEvent.toOutputGroupProtos`: the output groups' files as named file sets
     /// and/or inline files, depending on `--build_event_publish_all_actions`-style file modes.
+    #[allow(clippy::too_many_arguments)]
     fn bep_output_groups(
         &self,
         all: Vec<(String, Vec<&zel_analysis::Artifact>)>,
+        nested: &std::collections::BTreeMap<String, std::sync::Arc<zel_analysis::NestedArtifacts>>,
         execroot: &str,
         max_named_set_entries: Option<usize>,
         directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
@@ -1559,38 +1561,13 @@ impl BuildObserver {
             let msgs: Vec<_> = dedup_files
                 .iter()
                 .map(|a| {
-                    let p = a.exec_path.path_string().to_string();
-                    let (prefix, rest) = if a.is_source {
-                        split_source_exec_path(&p)
-                    } else {
-                        split_exec_path(&p)
-                    };
-                    let mut full_path = format!("{execroot}/{p}");
-                    if a.is_source {
-                        // The URI of a source file is its real location, not the symlink under
-                        // the execroot.
-                        full_path = resolve_execroot_link(execroot, &p);
-                    }
                     if a.is_tree_artifact {
-                        let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
+                        let p = a.exec_path.path_string().to_string();
                         if seen_dir.insert(p) {
-                            directory_outputs.push(dir_msg.clone());
+                            directory_outputs.push(artifact_file_msg(execroot, a));
                         }
-                        dir_msg
-                    } else if a.is_unresolved_symlink {
-                        let target = std::fs::read_link(&full_path)
-                            .ok()
-                            .map(|t| t.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        BepBuilder::symlink_file(&rest, &prefix, &target)
-                    } else {
-                        let (len, dig) =
-                            match zel_util::sha256::hash_file(std::path::Path::new(&full_path)) {
-                                Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
-                                Err(_) => (None, None),
-                            };
-                        BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
                     }
+                    artifact_file_msg(execroot, a)
                 })
                 .collect();
             // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
@@ -1613,11 +1590,27 @@ impl BuildObserver {
                 group_mode,
                 bep::OutputGroupMode::NamedSetOfFilesOnly | bep::OutputGroupMode::Both
             ) {
-                let (set_id, nodes) = self
-                    .namer
-                    .lock()
-                    .unwrap()
-                    .maybe_deposit(msgs.clone(), max_named_set_entries);
+                // The group's own depset graph is named by identity, so shared sub-sets are
+                // reported once.
+                let group_paths: HashSet<&str> = dedup_files
+                    .iter()
+                    .map(|a| a.exec_path.path_string())
+                    .collect();
+                let tree = nested
+                    .get(&name)
+                    .and_then(|n| nested_file_msgs(execroot, n, &group_paths));
+                let (set_id, nodes) = match tree {
+                    Some(t) => self
+                        .namer
+                        .lock()
+                        .unwrap()
+                        .maybe_deposit_nested(&t, max_named_set_entries),
+                    None => self
+                        .namer
+                        .lock()
+                        .unwrap()
+                        .maybe_deposit(msgs.clone(), max_named_set_entries),
+                };
                 for n in nodes {
                     self.reporter.post_bep_node(n);
                 }
@@ -1690,6 +1683,7 @@ impl BuildObserver {
                 }
                 groups = self.bep_output_groups(
                     all,
+                    &ct.output_groups.nested,
                     execroot,
                     max_named_set_entries,
                     &mut directory_outputs,
@@ -1753,6 +1747,7 @@ impl BuildObserver {
                         .collect();
                     groups = self.bep_output_groups(
                         all,
+                        &Default::default(),
                         execroot,
                         max_named_set_entries,
                         &mut Vec::new(),
@@ -3085,6 +3080,84 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
         }
     }
     format!("{execroot}/{p}")
+}
+
+/// `TargetCompleteEvent.newFile` for one output or source artifact.
+fn artifact_file_msg(execroot: &str, a: &zel_analysis::Artifact) -> zel_proto::dynamic::Msg {
+    let p = a.exec_path.path_string().to_string();
+    let (prefix, rest) = if a.is_source {
+        split_source_exec_path(&p)
+    } else {
+        split_exec_path(&p)
+    };
+    let mut full_path = format!("{execroot}/{p}");
+    if a.is_source {
+        // The URI of a source file is its real location, not the symlink under the execroot.
+        full_path = resolve_execroot_link(execroot, &p);
+    }
+    if a.is_tree_artifact {
+        BepBuilder::file_without_uri(&rest, &prefix)
+    } else if a.is_unresolved_symlink {
+        let target = std::fs::read_link(&full_path)
+            .ok()
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        BepBuilder::symlink_file(&rest, &prefix, &target)
+    } else {
+        let (len, dig) = match zel_util::sha256::hash_file(std::path::Path::new(&full_path)) {
+            Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
+            Err(_) => (None, None),
+        };
+        BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
+    }
+}
+
+/// The nested set of a group as `File` messages, when the depset the group was declared with holds
+/// exactly the group's files; `None` falls back to one flat set.
+fn nested_file_msgs(
+    execroot: &str,
+    set: &zel_analysis::NestedArtifacts,
+    group_paths: &HashSet<&str>,
+) -> Option<bep::NestedFiles> {
+    fn collect<'a>(n: &'a zel_analysis::NestedArtifacts, out: &mut HashSet<&'a str>) {
+        for a in &n.direct {
+            out.insert(a.exec_path.path_string());
+        }
+        for t in &n.transitive {
+            collect(t, out);
+        }
+    }
+    fn build(
+        execroot: &str,
+        n: &zel_analysis::NestedArtifacts,
+        memo: &mut std::collections::HashMap<u64, std::sync::Arc<bep::NestedFiles>>,
+    ) -> std::sync::Arc<bep::NestedFiles> {
+        if let Some(done) = memo.get(&n.id) {
+            return done.clone();
+        }
+        let node = std::sync::Arc::new(bep::NestedFiles {
+            id: n.id,
+            direct: n
+                .direct
+                .iter()
+                .map(|a| artifact_file_msg(execroot, a))
+                .collect(),
+            transitive: n
+                .transitive
+                .iter()
+                .map(|t| build(execroot, t, memo))
+                .collect(),
+        });
+        memo.insert(n.id, node.clone());
+        node
+    }
+    let mut paths = HashSet::new();
+    collect(set, &mut paths);
+    if &paths != group_paths {
+        return None;
+    }
+    let root = build(execroot, set, &mut Default::default());
+    Some((*root).clone())
 }
 
 /// Parsed options as `OptionsUtils` renders them: the canonical form of every non-hidden option

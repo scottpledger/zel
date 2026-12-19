@@ -1899,9 +1899,21 @@ impl BepBuilder {
         files: Vec<Msg>,
         max_entries: Option<usize>,
     ) -> (Msg, Vec<BuildEventNode>) {
+        Self::named_sets_with_children(group_key, files, &[], max_entries)
+    }
+
+    /// [`Self::named_sets`] for a node that also refers to other, separately reported sets
+    /// (`children`, by name): they count towards the node's size but are no child events.
+    pub fn named_sets_with_children(
+        group_key: &str,
+        files: Vec<Msg>,
+        children: &[String],
+        max_entries: Option<usize>,
+    ) -> (Msg, Vec<BuildEventNode>) {
         enum Entry {
             File(Msg),
             Set(String),
+            Named(String),
         }
 
         let Some(limit) = max_entries.filter(|m| *m >= 2) else {
@@ -1909,12 +1921,16 @@ impl BepBuilder {
             for f in files {
                 ns.set_msg("files", f);
             }
+            for c in children {
+                ns.set_msg("file_sets", ids::named_set_id(c));
+            }
             let node =
                 BuildEventNode::new(ids::named_set(group_key), vec![], "named_set_of_files", ns);
             return (ids::named_set(group_key), vec![node]);
         };
 
         let mut entries: Vec<Entry> = files.into_iter().map(Entry::File).collect();
+        entries.extend(children.iter().cloned().map(Entry::Named));
         let mut nodes = Vec::new();
         let mut sub_idx = 0usize;
 
@@ -1949,6 +1965,9 @@ impl BepBuilder {
                                 ns.set_msg("file_sets", ids::named_set_id(&cid));
                                 child_ids.push(ids::named_set(&cid));
                             }
+                            Entry::Named(cid) => {
+                                ns.set_msg("file_sets", ids::named_set_id(&cid));
+                            }
                         }
                     }
                     nodes.push(BuildEventNode::new(
@@ -1973,6 +1992,9 @@ impl BepBuilder {
                 Entry::Set(cid) => {
                     root_ns.set_msg("file_sets", ids::named_set_id(&cid));
                     root_children.push(ids::named_set(&cid));
+                }
+                Entry::Named(cid) => {
+                    root_ns.set_msg("file_sets", ids::named_set_id(&cid));
                 }
             }
         }
@@ -2500,16 +2522,67 @@ pub enum BepLogFile {
     Contents { name: String, contents: Vec<u8> },
 }
 
+/// One node of a nested set of files, already rendered as `File` messages. `id` is the identity of
+/// the set (`NestedSet.Node`): every node with the same id is the same set.
+#[derive(Debug, Clone)]
+pub struct NestedFiles {
+    pub id: u64,
+    pub direct: Vec<Msg>,
+    pub transitive: Vec<std::sync::Arc<NestedFiles>>,
+}
+
 /// Deduplicates `NamedSetOfFiles` across output groups and targets (`ArtifactGroupNamer`).
 #[derive(Debug, Default)]
 pub struct ArtifactGroupNamer {
     next_id: u64,
     by_fingerprint: std::collections::HashMap<Vec<u8>, String>,
+    by_node: std::collections::HashMap<u64, String>,
 }
 
 impl ArtifactGroupNamer {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// `BuildEventStreamer.maybeReportArtifactSet`: names `set` and every set below it by identity,
+    /// parent first, and returns the root's name with the events of the sets not named before,
+    /// children before parents. A shared sub-set is reported once, whoever reaches it first.
+    pub fn maybe_deposit_nested(
+        &mut self,
+        set: &NestedFiles,
+        max_entries: Option<usize>,
+    ) -> (String, Vec<BuildEventNode>) {
+        let mut nodes = Vec::new();
+        let id = self.name_nested(set, max_entries, &mut nodes);
+        (id, nodes)
+    }
+
+    fn name_nested(
+        &mut self,
+        set: &NestedFiles,
+        max_entries: Option<usize>,
+        out: &mut Vec<BuildEventNode>,
+    ) -> String {
+        if let Some(existing) = self.by_node.get(&set.id) {
+            return existing.clone();
+        }
+        let name = self.next_id.to_string();
+        self.next_id += 1;
+        self.by_node.insert(set.id, name.clone());
+        let child_names: Vec<String> = set
+            .transitive
+            .iter()
+            .map(|c| self.name_nested(c, max_entries, out))
+            .collect();
+        // A node over `--build_event_max_named_set_of_file_entries` is split into pieces.
+        let (_, nodes) = BepBuilder::named_sets_with_children(
+            &name,
+            set.direct.clone(),
+            &child_names,
+            max_entries,
+        );
+        out.extend(nodes);
+        name
     }
 
     /// Returns `(named_set_id, newly_created_nodes)`. Repeated identical file sets reuse their id

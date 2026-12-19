@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
 use zel_vfs::PathFragment;
@@ -2781,6 +2782,19 @@ pub struct DefaultInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputGroupInfo {
     pub groups: BTreeMap<String, Vec<Artifact>>,
+    /// The depset a group was declared with, by group name (`NestedSet` identity for the BEP's
+    /// `NamedSetOfFiles` graph). Only groups whose files are exactly one depset have an entry;
+    /// not persisted, so a target restored from the analysis cache reports flat sets.
+    pub nested: BTreeMap<String, Arc<NestedArtifacts>>,
+}
+
+/// One node of a depset of files: its direct files and its non-singleton transitive children.
+/// `id` is the depset's identity, shared by every use of the same depset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedArtifacts {
+    pub id: u64,
+    pub direct: Vec<Artifact>,
+    pub transitive: Vec<Arc<NestedArtifacts>>,
 }
 
 /// An extra action rule, resolved in the configuration of its listener.

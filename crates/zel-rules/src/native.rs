@@ -233,7 +233,10 @@ fn finish(
     {
         groups.insert("compilation_outputs".to_string(), files);
     }
-    ct.output_groups = OutputGroupInfo { groups };
+    ct.output_groups = OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     // `SpawnAction.createActionEnvironment` against the owner's configuration.
     let allow_tags = n
         .cfg
