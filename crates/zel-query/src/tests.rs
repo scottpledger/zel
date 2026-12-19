@@ -3597,6 +3597,8 @@ fn cquery_fragments_report_defines_expanded_by_starlark_rule() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(out.contains("--define:myvar"), "{out}");
     assert!(!out.contains("--define:other"), "{out}");
+}
+
 fn transition_fragments_ws() -> Ws {
     Ws::new(&[
         ("BUILD", ""),
