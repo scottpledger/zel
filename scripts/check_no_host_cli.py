@@ -121,30 +121,76 @@ def match_close(masked: str, i: int, open_ch: str, close_ch: str) -> int:
     return len(masked) - 1
 
 
+ITEM_START = re.compile(
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:default\s+|async\s+|unsafe\s+|const\s+|extern\b(?:\s*\"\")?\s*)*"
+    r"(?:fn|mod|impl|struct|enum|trait|use|type|static|const|let|macro_rules|union|extern)\b|let\b|\{"
+)
+ATTR = re.compile(r"#(!?)\[")
+MOD_DECL = re.compile(r"\s*(?:#\[[^\]]*\]\s*)*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;")
+
+
 def item_end(masked: str, i: int) -> int:
-    """End offset of the item starting at `i`: its `;` at nesting depth 0, or the `}` closing its first block."""
+    """End offset of the construct annotated at `i`. Items end at their `;` or the `}` closing their first block;
+    anything else (struct fields, parameters, call arguments, match arms) ends at its `,` or just before the
+    delimiter that closes the enclosing list."""
+    j = i
+    while True:  # skip further attributes
+        while j < len(masked) and masked[j].isspace():
+            j += 1
+        if masked.startswith("#[", j):
+            j = match_close(masked, j + 1, "[", "]") + 1
+        else:
+            break
+    is_item = bool(ITEM_START.match(masked, j))
     depth = 0
-    for j in range(i, len(masked)):
-        c = masked[j]
+    for k in range(j, len(masked)):
+        c = masked[k]
         if c in "([":
             depth += 1
         elif c in ")]":
             depth -= 1
+            if depth < 0:
+                return k - 1
         elif c == "{" and depth == 0:
-            return match_close(masked, j, "{", "}")
+            return match_close(masked, k, "{", "}")
+        elif c == "}" and depth == 0:
+            return k - 1
         elif c == ";" and depth == 0:
-            return j
+            return k
+        elif c == "," and depth == 0 and not is_item:
+            return k
     return len(masked) - 1
 
 
-ATTR = re.compile(r"#(!?)\[")
+def path_attr(src: str, masked: str, a: int, b: int):
+    """The `#[path = "..."]` string of the item spanning [a, b), read from the unmasked source."""
+    m = re.search(r"#\[\s*path\s*=", masked[a:b])
+    if not m:
+        return None
+    q = re.match(r'#\[\s*path\s*=\s*"([^"]+)"', src[a + m.start():])
+    return q.group(1) if q else None
+
+
+def top_level_mods(src: str, masked: str):
+    """`mod name;` declarations at brace depth 0 (nested inline modules would change the file layout)."""
+    out, depth, i = [], 0, 0
+    for m in re.finditer(r"[{}]|\bmod\s+\w+\s*;", masked):
+        if m.group(0) == "{":
+            depth += 1
+        elif m.group(0) == "}":
+            depth -= 1
+        elif depth == 0:
+            name = re.search(r"mod\s+(\w+)", m.group(0)).group(1)
+            start = max(masked.rfind(";", 0, m.start()), masked.rfind("}", 0, m.start()), masked.rfind("{", 0, m.start())) + 1
+            out.append((path_attr(src, masked, start, m.end()), name))
+    return out
 
 
 def scan_file(path: pathlib.Path, rel: str, force_test: bool):
     """Returns (problems, test-only module files declared by this file)."""
     src = path.read_text(encoding="utf-8", errors="replace")
     masked = mask(src)
-    skipped, test_mods, all_mods = [], [], []
+    skipped, test_mods = [], []
     for m in ATTR.finditer(masked):
         if any(a <= m.start() < b for a, b in skipped):
             continue
@@ -153,18 +199,18 @@ def scan_file(path: pathlib.Path, rel: str, force_test: bool):
         cm = re.fullmatch(r"cfg\((.*)\)", body)
         if not (cm and requires_test(cm.group(1))):
             continue
-        if m.group(1):  # `#![cfg(test)]`: the whole file is test-only
-            return [], []
+        if m.group(1):
+            # `#![cfg(test)]` before any code makes the whole file test-only; elsewhere it is not file-level.
+            if re.fullmatch(r"(?:\s*#!\[[^\]]*\])*\s*", masked[:m.start()]):
+                return [], top_level_mods(src, masked)
+            continue
         stop = item_end(masked, end + 1)
         skipped.append((m.start(), stop + 1))
-        head = src[m.start():stop + 1]
-        mod = re.search(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', head)
-        if mod:
-            test_mods.append((mod.group(1), mod.group(2)))
-    for mod in re.finditer(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', masked):
-        all_mods.append((mod.group(1), mod.group(2)))
+        d = MOD_DECL.fullmatch(masked, end + 1, stop + 1)
+        if d:
+            test_mods.append((path_attr(src, masked, end + 1, stop + 1), d.group(1)))
     if force_test:
-        return [], all_mods
+        return [], top_level_mods(src, masked)
     problems = []
     for t in TOOLS.finditer(src):
         pos = t.start()
