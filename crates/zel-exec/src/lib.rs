@@ -3657,8 +3657,12 @@ fn execute_action_with_rewind(
             unused_inputs_list,
             java_compile,
             resource_set,
+            execution_platform,
             ..
         } => {
+            let exec_platform_label = execution_platform
+                .as_deref()
+                .unwrap_or("@@platforms//host:host");
             for so in spawn_outputs {
                 let rel = execroot.get_relative(&so.exec_path);
                 let p = std::path::Path::new(rel.path_string());
@@ -3883,6 +3887,7 @@ fn execute_action_with_rewind(
                     tool_inputs,
                     symlink_inputs,
                     client_env: Some(opts.client_env.clone()),
+                    execution_platform: execution_platform.clone(),
                     ..Default::default()
                 };
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
@@ -3919,7 +3924,7 @@ fn execute_action_with_rewind(
                     };
                     let cfg_hash = config_checksum_of(opts, spawn_outputs);
                     reporter.handle(Event::subcommand(format!(
-                        "# {from_rule} [action '{progress}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: {mnemonic}]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner_name}",
+                        "# {from_rule} [action '{progress}', configuration: {cfg_hash}, execution platform: {exec_platform_label}, mnemonic: {mnemonic}]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform_label}\n# Runner: {runner_name}",
                         if PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
                             describe_command_pretty(&cmd_argv, env, execroot)
                         } else {
@@ -4099,7 +4104,7 @@ fn execute_action_with_rewind(
                     };
                     let cfg_hash = config_checksum_of(opts, spawn_outputs);
                     reporter.handle(Event::subcommand(format!(
-                    "# {from_rule} [action '{progress}', configuration: {cfg_hash}, execution platform: @@platforms//host:host, mnemonic: {mnemonic}]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host\n# Runner: {runner}",
+                    "# {from_rule} [action '{progress}', configuration: {cfg_hash}, execution platform: {exec_platform_label}, mnemonic: {mnemonic}]\n{}\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform_label}\n# Runner: {runner}",
                     if PRETTY_SUBCOMMANDS.load(std::sync::atomic::Ordering::Relaxed) {
                         describe_command_pretty(&cmd_argv, &cmd_env, &cmd_cwd)
                     } else {
@@ -4344,7 +4349,7 @@ fn execute_action_with_rewind(
                             (
                                 format!(" \n  {desc}"),
                                 format!(
-                                    "\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host"
+                                    "\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform_label}"
                                 ),
                             )
                         } else {
@@ -4423,7 +4428,7 @@ fn execute_action_with_rewind(
                             } else {
                                 // `CommandFailureUtils`: the `(from ...) ` header ends with a space, the
                                 // command block starts on its own line indented by two.
-                                desc = format!(" \n  {desc}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host");
+                                desc = format!(" \n  {desc}\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform_label}");
                             }
                         }
                         let mut msgs = vec![format!(
@@ -5473,6 +5478,7 @@ mod tests {
         fs.write_file(&in_path, &jar_bytes).unwrap();
 
         let act = ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: lbl,
             mnemonic: "JavaIjar".to_string(),
             progress_message: "Extracting interface //pkg:lib".to_string(),
@@ -5905,6 +5911,7 @@ mod tests {
                         ),
                     ]);
                     acts.push(ActionAnalysisMetadata::SpawnAction {
+                        execution_platform: None,
                         owner: self.owner.clone(),
                         mnemonic: "MapSub".to_string(),
                         progress_message: format!("Mapping {rel}"),
