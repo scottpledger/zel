@@ -325,10 +325,17 @@ impl BlazeRuntime {
             }
         };
         let label = target.label().clone();
-        // Targets of other repositories live under `<bin>/external/<repo>/`.
+        // Targets of other repositories live under `<bin>/external/<repo>/`, or under
+        // `bazel-out/<repo>/<mnemonic>/bin/` with `--experimental_sibling_repository_layout`.
         let repo = label.package_identifier().repository();
+        let sibling = !repo.is_main()
+            && crate::exec_phase::opt_bool(
+                &parsed,
+                "experimental_sibling_repository_layout",
+                false,
+            );
         let mut rel = String::new();
-        if !repo.is_main() {
+        if !repo.is_main() && !sibling {
             rel.push_str(&format!("external/{}/", repo.name()));
         }
         rel.push_str(
@@ -338,10 +345,17 @@ impl BlazeRuntime {
                 .get_relative_str(label.name())
                 .path_string(),
         );
-        let launcher = self
-            .dirs
-            .bazel_bin(config.cpu.as_str(), &parsed.compilation_mode)
-            .get_relative_str(&format!("{rel}_mi/launcher"));
+        let bin = if sibling {
+            self.dirs
+                .output_path()
+                .get_relative_str(repo.name())
+                .get_relative_str(&format!("{}-{}", config.cpu, parsed.compilation_mode))
+                .get_relative_str("bin")
+        } else {
+            self.dirs
+                .bazel_bin(config.cpu.as_str(), &parsed.compilation_mode)
+        };
+        let launcher = bin.get_relative_str(&format!("{rel}_mi/launcher"));
         let mut argv: Vec<String> = vec![launcher.path_string().to_string()];
         argv.extend(parsed.targets.iter().skip(1).cloned());
         argv.push(format!("--build_id={build_id}"));
