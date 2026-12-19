@@ -107,7 +107,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Remote | mid-RPC cancellation, leases, circuit breaker, gRPC log | [#64](https://github.com/scottpledger/zel/issues/64) |
 | Events / BEP | BuildToolLogs, OptionsParsed, TestSummary, NamedSetOfFiles and related event fidelity | [#99](https://github.com/scottpledger/zel/issues/99) |
 | Events / UI | terminal UI progress/title/flags, BEP file transport edge cases | [#152](https://github.com/scottpledger/zel/issues/152) |
-| Events / UI | `--auto_output_filter`, `BuildResultPrinter`, convenience symlinks | [#110](https://github.com/scottpledger/zel/issues/110) |
 | Profiler / metrics | JSON trace profiler schema and collectors | [#151](https://github.com/scottpledger/zel/issues/151) |
 | Profiler / metrics | `BuildMetrics`, critical path, `--progress_report_interval` | [#125](https://github.com/scottpledger/zel/issues/125) |
 | Execution log | compact and expanded exec-log fidelity | [#124](https://github.com/scottpledger/zel/issues/124) |
