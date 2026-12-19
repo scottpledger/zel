@@ -83,6 +83,9 @@ pub(crate) fn platforms_api_guarded(
     attr: &str,
     semantics: &StarlarkSemantics,
 ) -> bool {
+    if types::value::is_hidden_provider_field(provider_name, attr) {
+        return true;
+    }
     if semantics.experimental_platforms_api {
         return false;
     }
@@ -2110,6 +2113,23 @@ impl EvalContext {
             Value::ProviderInstance {
                 provider_name,
                 fields,
+            } if provider_name == "FeatureFlagInfo"
+                && attr == "is_valid_value"
+                && !fields.contains_key(attr) =>
+            {
+                // A method of the builtin provider, readable without calling it.
+                Ok(self.bound_method(
+                    Value::ProviderInstance {
+                        provider_name,
+                        fields,
+                    },
+                    attr,
+                    loc,
+                ))
+            }
+            Value::ProviderInstance {
+                provider_name,
+                fields,
             } => fields
                 .get(attr)
                 .filter(|_| !platforms_api_guarded(&provider_name, attr, &self.semantics))
@@ -3478,6 +3498,14 @@ impl EvalContext {
                         Value::Label(_) => {
                             eval::builtins::label_attr_enabled(&name, &self.semantics)
                                 && eval::builtins::LABEL_METHODS.contains(&name.as_str())
+                        }
+                        Value::ProviderInstance {
+                            provider_name,
+                            fields,
+                        } => {
+                            provider_name == "FeatureFlagInfo"
+                                && name == "is_valid_value"
+                                && !fields.contains_key(&name)
                         }
                         _ => false,
                     };

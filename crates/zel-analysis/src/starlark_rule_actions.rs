@@ -24,6 +24,11 @@ fn host_method(
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
+            if !st.cfg.bool_option("experimental_platforms_api", false) {
+                return err(format!(
+                    "'ConstraintCollection.{method}' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_platforms_api"
+                ));
+            }
             match method {
                 "get" => {
                     check_kwargs("get", pos, kw, &["constraint"])?;

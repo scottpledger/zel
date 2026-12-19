@@ -1954,6 +1954,13 @@ def _leaf_impl(ctx):
             config_common.FeatureFlagInfo(value = "x").is_valid_value("anything"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("configured"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("nope"),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value")("configured"),
+            "is_valid_value" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values", None),
+            "valid_values" in repr(ctx.attr.ff[config_common.FeatureFlagInfo]),
         ]),
         plat = str([
             hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label"),
@@ -2055,7 +2062,10 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         fields["sym"].as_str(),
         Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\", True, True, True, False]")
     );
-    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
+    assert_eq!(
+        fields["ffi"].as_str(),
+        Some("[\"x\", True, True, False, True, True, True, False, False, None, False]")
+    );
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(
         fields["plat"].as_str(),
