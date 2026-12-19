@@ -1179,7 +1179,10 @@ impl FileSystem for LocalFileSystem {
         let Some(hex) = self.get_xattr(path, &name, true)? else {
             return Ok(None);
         };
-        if hex.len() != want * 2 {
+        // Digests of this file system are always `self.hash_function` digests, so an attribute
+        // is only usable when the active `--digest_function` produces the same digest length;
+        // otherwise files with and without the attribute would hash with different algorithms.
+        if want != self.hash_function.digest_length() || hex.len() != want * 2 {
             return Ok(None);
         }
         let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
@@ -3636,6 +3639,10 @@ mod digest_xattr_tests {
         // A digest function with another digest length rejects the 32-byte attribute.
         set_digest_hash_attribute("user.zel_digest", 20);
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
+        // ... and so does a file system that hashes with another function than the active one.
+        set_digest_hash_attribute("user.zel_digest", 32);
+        let sha1_fs = LocalFileSystem::new(DigestHashFunction::Sha1);
+        assert_eq!(sha1_fs.get_fast_digest(&path).unwrap(), None);
         set_digest_hash_attribute("user.missing", 32);
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
         set_digest_hash_attribute("", 32);
