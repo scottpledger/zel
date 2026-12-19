@@ -4335,7 +4335,14 @@ fn execute_action_with_rewind(
                         } else {
                             format!("(from rule target {owner})")
                         };
-                        let desc = describe_command(&fail_argv, &fail_env, &fail_cwd, fail_verbose);
+                        let mut desc =
+                            describe_command(&fail_argv, &fail_env, &fail_cwd, fail_verbose);
+                        if fail_verbose {
+                            // Same `CommandFailureUtils` layout as a non-zero exit: command block on
+                            // its own indented line, followed by the configuration and platform footers.
+                            let cfg_hash = config_checksum_of(opts, spawn_outputs);
+                            desc = format!(" \n  {desc}\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host");
+                        }
                         let wall_secs = res.wall_time_ms / 1000;
                         let msg = format!(
                             "ERROR: {loc}: {progress} failed: (Timeout): {} failed: error executing {} command {}{} (timed out after {} seconds)",
