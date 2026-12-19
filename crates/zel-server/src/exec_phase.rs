@@ -4321,6 +4321,7 @@ pub(crate) fn run_tests(
                     announce_subcommands: parsed.subcommands,
                     config_checksum: j.config_checksum.clone(),
                     cache_results,
+                    exclusive: j.exclusive,
                     streamed_out,
                 }),
             ),
