@@ -4476,11 +4476,15 @@ fn builtin_cc_common_create_library_to_link_unix_and_windows() {
     let ws = LocalWs::new(
         "ltl",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 LibResultInfo = provider(fields = [
     "dyn_short",
@@ -4669,11 +4673,15 @@ fn builtin_cc_common_create_library_to_link_rejects_solib_interface_library() {
     let ws = LocalWs::new(
         "solib-iface",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 def _make_tc_and_fc(ctx):
     tc = make_cc_toolchain(
@@ -4786,7 +4794,12 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
     let ws = LocalWs::new(
         "win-dll",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             ("hellolib.cc", "int greet() { return 42; }\n"),
             ("hellolib.h", "int greet();\n"),
             (
@@ -4794,9 +4807,9 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
                 "#include \"hellolib.h\"\nint main() { return greet(); }\n",
             ),
             (
-                "windows_dll_defs.bzl",
+                "third_party/bazel_rules/rules_cc/windows_dll_defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 CustomCcInfo = provider(fields = ["compilation_context", "linking_context"])
 
@@ -5058,7 +5071,7 @@ def windows_dll_library(name, srcs = [], hdrs = []):
             (
                 "BUILD",
                 r#"
-load(":windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
+load("//third_party/bazel_rules/rules_cc:windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
 
 windows_dll_library(
     name = "hellolib",
@@ -5196,8 +5209,9 @@ fn cc_internal_is_tree_artifact_analysis_time_parity() {
     let ws = LocalWs::new(
         "is-tree-artifact",
         &[
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             (
-                "defs.bzl",
+                "third_party/bazel_rules/rules_cc/defs.bzl",
                 r#"
 ProbeInfo = provider(fields = ["is_tree", "is_reg"])
 
@@ -5239,7 +5253,7 @@ probe_bad_unknown_kw = rule(implementation = _bad_unknown_kw_impl)
             (
                 "BUILD",
                 r#"
-load(":defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
+load("//third_party/bazel_rules/rules_cc:defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
 
 probe_ok(name = "ok")
 probe_bad_named_artifact(name = "bad_named_artifact")
@@ -5251,7 +5265,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
 
     let ok_ct = ws.analyze("//:ok").unwrap();
     let zel_starlark::Value::ProviderInstance { fields, .. } =
-        &ok_ct.providers["//:defs.bzl%ProbeInfo"]
+        &ok_ct.providers["//third_party/bazel_rules/rules_cc:defs.bzl%ProbeInfo"]
     else {
         panic!("expected ProbeInfo provider");
     };
@@ -5707,12 +5721,19 @@ fn external_repo_cc_compile_and_genrule_paths_agree_under_sibling_repository_lay
         "#!/bin/bash\n",
     )
     .unwrap();
-    std::fs::write(ext_dir.join("tc_helpers.bzl"), CC_COMMON_TEST_HELPERS_BZL).unwrap();
+    // Private `cc_common` APIs may only be used from allowlisted packages of the main repository.
+    std::fs::create_dir_all(main_dir.join("bazel_internal/test_rules/cc")).unwrap();
+    std::fs::write(main_dir.join("bazel_internal/test_rules/cc/BUILD"), "").unwrap();
+    std::fs::write(
+        main_dir.join("bazel_internal/test_rules/cc/tc_helpers.bzl"),
+        CC_COMMON_TEST_HELPERS_BZL,
+    )
+    .unwrap();
     std::fs::write(ext_dir.join("BUILD"), "").unwrap();
     std::fs::write(
         ext_dir.join("defs.bzl"),
         r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("@@//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 ProbeCcInfo = provider(fields = [
     "is_sibling",

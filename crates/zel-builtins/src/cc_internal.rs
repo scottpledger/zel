@@ -963,7 +963,9 @@ pub fn check_private_api(
         } else if repo == "bazel_tools" {
             entry_repo == "bazel_tools"
         } else {
-            repo.starts_with(&format!("{entry_repo}+"))
+            // Any version of the module and repositories its extensions generate (`rules_cc+`,
+            // `rules_cc+ext+x`), plus the bare name for repositories defined without Bzlmod.
+            repo == entry_repo || repo.starts_with(&format!("{entry_repo}+"))
         };
         let pkg_matches = prefix.is_empty()
             || package == prefix
@@ -1031,7 +1033,9 @@ mod private_api_tests {
         let e = check_private_api(&al, "", "third_party/rulesx", "//t:f.bzl").unwrap_err();
         assert_eq!(e.0, "file '//t:f.bzl' cannot use private API");
         assert!(check_private_api(&al, "rules_java+", "other", "//a:b.bzl").is_err());
+        assert!(check_private_api(&al, "rules_cc", "cc/private", "//a:b.bzl").is_ok());
         assert!(check_private_api(&al, "evil", "cc", "//a:b.bzl").is_err());
+        assert!(check_private_api(&al, "rules_ccx", "cc", "//a:b.bzl").is_err());
     }
 }
 
