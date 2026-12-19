@@ -52,6 +52,9 @@ fn dispatch(
     if let Some(r) = cc_native(st, ctx, name, &pos, &kw) {
         return r;
     }
+    if name == "cc_internal.check_private_api" {
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+    }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
     if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {

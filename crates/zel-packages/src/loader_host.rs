@@ -413,6 +413,10 @@ impl PackageLoader {
                 return h(ctx, name, pos, kw);
             }
         }
+        if name == "cc_internal.check_private_api" {
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+                .map_err(|e| herr(ctx, e.0));
+        }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
             return r;
         }
