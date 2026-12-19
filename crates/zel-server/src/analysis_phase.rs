@@ -1594,11 +1594,9 @@ impl BlazeRuntime {
                 }
                 Err(e) => {
                     let l = effective_label.canonical_form();
-                    // `NoSuchPackageException` / `NoSuchTargetException` are loading errors too.
-                    if e.contains("error loading package '")
-                        || e.contains("no such package '")
-                        || e.contains("no such target '")
-                    {
+                    // `NoSuchPackageException` is a loading error too. (`no such target` is not matched:
+                    // rules such as `constraint_setting` report it as a plain analysis error.)
+                    if e.contains("error loading package '") || e.contains("no such package '") {
                         loading_failed = true;
                     }
                     let rep = zel_rules::failure::analysis_failure(
