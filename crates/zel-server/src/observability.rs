@@ -647,16 +647,18 @@ impl ActionListener for ActionObserver {
                     return f;
                 }
                 let full = std::path::Path::new(&execroot).join(path);
-                match std::fs::symlink_metadata(&full) {
-                    Ok(m) if m.file_type().is_symlink() => {
-                        if let Ok(t) = std::fs::read_link(&full) {
-                            f.symlink_target = t.to_string_lossy().into_owned();
-                        }
-                    }
+                // Follow symlinks: execroot inputs are usually links to the real files, and
+                // only a link that cannot be resolved is recorded by its target.
+                match std::fs::metadata(&full) {
                     Ok(m) if m.is_file() => {
                         if let Ok(h) = digest_fn.hex_file(&full) {
                             f.hash = h;
                             f.size = m.len() as i64;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(t) = std::fs::read_link(&full) {
+                            f.symlink_target = t.to_string_lossy().into_owned();
                         }
                     }
                     _ => {}
@@ -944,7 +946,11 @@ impl BuildObserver {
         profiler.log_simple_task(0, 0, ProfilerTask::PHASE, ProfilePhase::INIT.description);
 
         // Execution logs.
-        let exec_opts = ExecLogOptions::from_flags(&get);
+        let mut exec_opts = ExecLogOptions::from_flags(&get);
+        // Digests are computed with the server's digest function, so label them with it.
+        exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
+            .name()
+            .to_string();
         let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {

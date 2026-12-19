@@ -314,9 +314,19 @@ impl ExecutionLogWriter {
     }
 
     fn file_entry(&self, c: &mut Compact, f: &SpawnFile) -> u32 {
-        let key = (f.path.clone(), f.hash.clone());
+        let key = (f.path.clone(), format!("{}\0{}", f.hash, f.symlink_target));
         if let Some(id) = c.files.get(&key) {
             return *id;
+        }
+        if f.hash.is_empty() && !f.symlink_target.is_empty() {
+            let mut sl = Msg::new("tools.protos.ExecLogEntry.UnresolvedSymlink");
+            sl.set_str("path", f.path.clone());
+            sl.set_str("target_path", f.symlink_target.clone());
+            let mut e = Msg::new("tools.protos.ExecLogEntry");
+            e.set_msg("unresolved_symlink", sl);
+            let id = Self::push_entry(c, e);
+            c.files.insert(key, id);
+            return id;
         }
         let mut fe = Msg::new("tools.protos.ExecLogEntry.File");
         fe.set_str("path", f.path.clone());
