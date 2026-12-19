@@ -51,6 +51,14 @@ pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
 
+/// `--experimental_cpu_load_scheduling_window_size` (default 5s).
+fn cpu_load_window_size(p: &ParsedCommandOptions) -> std::time::Duration {
+    opt_last(p, "experimental_cpu_load_scheduling_window_size")
+        .and_then(|v| zel_options::converters::convert_duration(&v).ok())
+        .filter(|d| !d.is_zero())
+        .unwrap_or(std::time::Duration::from_secs(5))
+}
+
 pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> bool {
     match opt_last(p, name).as_deref() {
         None => default,
@@ -103,6 +111,7 @@ pub(crate) struct ExecConfig {
     #[allow(dead_code)]
     pub digest: DigestFunction,
     pub experimental_cpu_load_scheduling: bool,
+    pub experimental_cpu_load_scheduling_window_size: std::time::Duration,
     pub experimental_memory_load_scheduling: bool,
     /// `--allow_one_action_on_resource_unavailable`.
     pub allow_one_action_on_resource_unavailable: bool,
@@ -530,6 +539,7 @@ pub(crate) fn exec_config_with_env(
             "experimental_cpu_load_scheduling",
             false,
         ),
+        experimental_cpu_load_scheduling_window_size: cpu_load_window_size(parsed),
         experimental_memory_load_scheduling: opt_bool(
             parsed,
             "experimental_memory_load_scheduling",
@@ -964,6 +974,7 @@ pub(crate) fn build_runtime(
     };
     let mut resources = resources;
     resources.cpu_load_scheduling = cfg.experimental_cpu_load_scheduling;
+    resources.cpu_load_window = cfg.experimental_cpu_load_scheduling_window_size;
     resources.memory_load_scheduling = cfg.experimental_memory_load_scheduling;
     resources.allow_one_when_unavailable = cfg.allow_one_action_on_resource_unavailable;
     Ok(Arc::new(ExecRuntime {
