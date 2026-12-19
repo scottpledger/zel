@@ -3662,3 +3662,32 @@ fn cquery_fragments_include_starlark_attribute_transition_options() {
     assert!(out.contains("JavaOptions"), "{out}");
     assert!(!out.contains("CppOptions"), "{out}");
 }
+
+/// `RequiredConfigFragmentsTest.starlarkCtxVar`: only `--define` variables looked up through
+/// `ctx.var` are required defines.
+#[test]
+fn cquery_fragments_report_defines_looked_up_through_ctx_var() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "a/defs.bzl",
+            "def _impl(ctx):\n    if 'required_var' not in ctx.var:\n        fail('Missing required_var')\n    if 'prohibited_var' in ctx.var:\n        fail('Not allowed to set prohibited_var')\n    if 'COMPILATION_MODE' not in ctx.var:\n        fail('Missing COMPILATION_MODE')\nsimple_rule = rule(implementation = _impl, attrs = {})\n",
+        ),
+        (
+            "a/BUILD",
+            "load('//a:defs.bzl', 'simple_rule')\nsimple_rule(name = 'simple')\n",
+        ),
+    ]);
+    let o = ws.post_with_config(
+        defines_config(&[("required_var", "1"), ("irrelevant_var", "1")]),
+        "//a:simple",
+        |_, _, popts| {
+            popts.show_config_fragments = "direct".into();
+        },
+    );
+    assert_eq!(o.exit_code, 0, "{:?} {:?}", o.stderr, o.stdout);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("--define:required_var"), "{out}");
+    assert!(!out.contains("--define:irrelevant_var"), "{out}");
+    assert!(!out.contains("--define:COMPILATION_MODE"), "{out}");
+}

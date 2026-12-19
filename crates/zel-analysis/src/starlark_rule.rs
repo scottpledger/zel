@@ -489,7 +489,7 @@ struct CtxState {
     artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
     /// `RuleContext.getRequiredConfigFragments`: user-defined Make variables looked up so far.
-    required_defines: Mutex<Vec<String>>,
+    required_defines: Arc<Mutex<Vec<String>>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
     /// Unique identity of this context, carried by `Host("ctx", id)` values so a context

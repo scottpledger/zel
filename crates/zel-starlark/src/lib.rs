@@ -56,7 +56,7 @@ pub use syntax::parser::Parser;
 pub use syntax::resolver::Resolver;
 pub use syntax::token::{Token, TokenKind};
 pub use types::depset::{Depset, DepsetOrder};
-pub use types::dict::StarlarkDict;
+pub use types::dict::{KeyObserver, StarlarkDict};
 pub use types::list::{StarlarkError, StarlarkList};
 pub use types::mutability::Mutability;
 pub use types::range::RangeList;
