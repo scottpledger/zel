@@ -1075,6 +1075,7 @@ def _bad_kwargs_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {
@@ -1257,6 +1258,7 @@ def _cross_sib(ctx):
                         definition_stack: Vec::new(),
                         initializers: Vec::new(),
                         build_setting_flag: false,
+                        allowlist_checkers: Vec::new(),
                     })),
                 });
                 let mut attr_vals = BTreeMap::new();
@@ -1455,6 +1457,7 @@ def _rule_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {

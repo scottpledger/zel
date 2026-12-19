@@ -3043,3 +3043,60 @@ cc_win_only_probe(
         assert_eq!(get_exec_os(&host_fallback_ct), expected_host);
     }
 }
+
+#[test]
+fn function_transition_allowlist_is_enforced_at_analysis() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tools/allowlists/function_transition_allowlist/BUILD",
+        "package_group(name = 'function_transition_allowlist', packages = ['//allowed/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+def _transition(settings, attr):
+    return {"//command_line_option:compilation_mode": "opt"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:compilation_mode"])
+parent = rule(implementation = _impl, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "//tools/allowlists/function_transition_allowlist"),
+})
+plain = rule(implementation = _impl)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "allowed/BUILD",
+        "load('//:defs.bzl', 'parent', 'plain')\nplain(name = 'leaf')\nparent(name = 'p', dep = ':leaf')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad/BUILD",
+        "load('//:defs.bzl', 'parent', 'plain')\nplain(name = 'leaf')\nparent(name = 'p', dep = ':leaf')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver
+        .analyze(&Label::parse_canonical("//allowed:p").unwrap(), &cfg)
+        .unwrap();
+    resolver
+        .analyze(&Label::parse_canonical("//bad:leaf").unwrap(), &cfg)
+        .unwrap();
+    let err = resolver
+        .analyze(&Label::parse_canonical("//bad:p").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted use of Starlark transition"),
+        "{err}"
+    );
+}

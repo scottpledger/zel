@@ -362,6 +362,7 @@ def ordinary_orphan(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             }));
             rule

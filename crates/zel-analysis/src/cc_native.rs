@@ -2045,6 +2045,7 @@ mod cc_native_tests {
             definition_stack: Vec::new(),
             initializers: Vec::new(),
             build_setting_flag: false,
+            allowlist_checkers: Vec::new(),
         });
         let rc = Arc::new(zel_packages::RuleClass {
             name: "my_cpp_rule".into(),

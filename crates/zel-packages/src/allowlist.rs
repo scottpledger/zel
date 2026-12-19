@@ -94,6 +94,30 @@ impl AllowlistChecker {
     }
 }
 
+/// `FunctionSplitTransitionAllowlist.NAME` and the error message of its checker.
+pub const FUNCTION_TRANSITION_ALLOWLIST_NAME: &str = "function_transition";
+pub const FUNCTION_TRANSITION_ERROR: &str = "Non-allowlisted use of Starlark transition";
+/// `FunctionSplitTransitionAllowlist.LABEL_STR`.
+pub const FUNCTION_TRANSITION_ALLOWLIST_LABEL: &str =
+    "//tools/allowlists/function_transition_allowlist";
+
+/// `FUNCTION_TRANSITION_ALLOWLIST_CHECKER`, added to a rule class that uses a Starlark-defined
+/// transition unless it is defined in `@_builtins`.
+pub fn function_transition_checkers(
+    uses_starlark_transition: bool,
+    defined_in_builtins: bool,
+) -> Vec<AllowlistChecker> {
+    if uses_starlark_transition && !defined_in_builtins {
+        vec![AllowlistChecker::new(
+            FUNCTION_TRANSITION_ALLOWLIST_NAME,
+            FUNCTION_TRANSITION_ERROR,
+            LocationCheck::InstanceOrDefinition,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
 /// `Allowlist.getAttributeNameFromAllowlistName`: the attribute names an allowlist may be
 /// declared under, in lookup order.
 pub fn allowlist_attr_names(allowlist_name: &str) -> [String; 2] {
