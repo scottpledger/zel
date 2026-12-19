@@ -763,7 +763,12 @@ pub(crate) fn build_runtime(
     crate::install_base_gc::register_max_age(cfg.install_base_gc_max_age);
     let sandbox_base =
         sandbox::compute_sandbox_base(&output_base.to_string_lossy(), &cfg.sandbox.base);
-    sandbox::initialize_sandbox_base(&sandbox_base)
+    let tree_deleter = (cfg.sandbox.async_tree_delete_idle_threads > 0).then(|| {
+        zel_sandbox::tree_deleter::shared_for(
+            &sandbox_base.join(zel_sandbox::tree_deleter::MOVED_TRASH_DIR),
+        )
+    });
+    sandbox::initialize_sandbox_base_with(&sandbox_base, tree_deleter.as_deref())
         .map_err(|e| RuntimeError::LocalEnv(format!("Failed to initialize sandbox: {e}")))?;
     let mut runners = Vec::new();
     if sandbox::process_wrapper_supported() {

@@ -29,7 +29,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 use zel_vfs::PathFragment;
 
@@ -48,6 +48,9 @@ pub struct SandboxOptions {
     /// `SandboxHelpers.shouldAllowNetwork`: true when `--test_arg=--wrapper_script_flag=--debug`
     /// is set; overrides the `block-network` execution tag for every spawn.
     pub force_allow_network: bool,
+    /// `--experimental_sandbox_async_tree_delete_idle_threads`: 0 deletes sandboxes synchronously;
+    /// otherwise they are moved into `_moved_trash_dir` and deleted in the background.
+    pub async_tree_delete_idle_threads: usize,
     pub fake_hostname: bool,
     pub fake_username: bool,
     pub explicit_pseudoterminal: bool,
@@ -78,6 +81,7 @@ impl Default for SandboxOptions {
             // `--sandbox_default_allow_network` defaults to true.
             default_allow_network: true,
             force_allow_network: false,
+            async_tree_delete_idle_threads: 0,
             fake_hostname: false,
             fake_username: false,
             explicit_pseudoterminal: false,
@@ -1743,10 +1747,56 @@ static STALE_TRASH_IDS: AtomicU64 = AtomicU64::new(1);
 /// leftover stale sandbox directories (`stale-trash-N` rename + helper chmod + `delete_tree`),
 /// propagating setup I/O errors so callers report `Sandbox.INITIALIZATION_FAILURE` (exit 36).
 pub fn initialize_sandbox_base(sandbox_base: &Path) -> io::Result<()> {
+    initialize_sandbox_base_with(sandbox_base, None)
+}
+
+/// [`initialize_sandbox_base`] with an optional `AsynchronousTreeDeleter`: leftovers are moved to
+/// the trash directory and deleted in the background; if that fails (e.g. renames across overlay
+/// layers) the whole base is deleted synchronously.
+pub fn initialize_sandbox_base_with(
+    sandbox_base: &Path,
+    deleter: Option<&crate::tree_deleter::AsyncTreeDeleter>,
+) -> io::Result<()> {
     let seen =
         INITIALIZED_SANDBOX_BASES.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
     let first_time = seen.lock().unwrap().insert(sandbox_base.to_path_buf());
-    if first_time && sandbox_base.exists() {
+    if let (true, true, Some(d)) = (first_time, sandbox_base.exists(), deleter) {
+        chmod_inaccessible_helpers_writable(sandbox_base);
+        let trash = sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR);
+        let wipe = || -> io::Result<()> {
+            if trash.exists() {
+                // Stale trash from a previous server instance.
+                let stale = sandbox_base.join(format!(
+                    "stale-trash-{}",
+                    STALE_TRASH_IDS.fetch_add(1, Ordering::SeqCst)
+                ));
+                std::fs::rename(&trash, &stale)?;
+                std::fs::create_dir(&trash)?;
+                d.delete_tree(&stale)?;
+            } else {
+                std::fs::create_dir(&trash)?;
+            }
+            for entry in std::fs::read_dir(sandbox_base)? {
+                let entry = entry?;
+                let path = entry.path();
+                let name = entry.file_name();
+                if name == crate::tree_deleter::MOVED_TRASH_DIR {
+                    continue;
+                }
+                if name == "inaccessibleHelperDir" {
+                    delete_tree(&path)?;
+                } else if std::fs::symlink_metadata(&path)?.is_dir() {
+                    d.delete_tree(&path)?;
+                } else {
+                    std::fs::remove_file(&path)?;
+                }
+            }
+            Ok(())
+        };
+        if wipe().is_err() {
+            delete_tree(sandbox_base)?;
+        }
+    } else if first_time && sandbox_base.exists() {
         chmod_inaccessible_helpers_writable(sandbox_base);
         let entries: Vec<PathBuf> = std::fs::read_dir(sandbox_base)?
             .collect::<io::Result<Vec<_>>>()?
@@ -1770,6 +1820,12 @@ pub fn initialize_sandbox_base(sandbox_base: &Path) -> io::Result<()> {
         }
     }
     std::fs::create_dir_all(sandbox_base)?;
+    if deleter.is_some() {
+        match std::fs::create_dir(sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR)) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            _ => {}
+        }
+    }
     let helper_file = sandbox_base.join("inaccessibleHelperFile");
     if std::fs::symlink_metadata(&helper_file).is_err() {
         std::fs::File::create(&helper_file)?;
@@ -1899,6 +1955,8 @@ pub struct SandboxRunner {
     /// Stashed sandbox directories by mnemonic (`SandboxStash`), used with
     /// `--reuse_sandbox_directories`.
     stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
+    /// `AsynchronousTreeDeleter` (None = `SynchronousTreeDeleter`).
+    tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
 }
 
 impl SandboxRunner {
@@ -1924,6 +1982,11 @@ impl SandboxRunner {
             } else {
                 (None, None, None)
             };
+        let tree_deleter = (options.async_tree_delete_idle_threads > 0).then(|| {
+            crate::tree_deleter::shared_for(
+                &sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR),
+            )
+        });
         Self {
             kind,
             exec_root: exec_root.to_path_buf(),
@@ -1938,6 +2001,21 @@ impl SandboxRunner {
             init_warning,
             next_id: AtomicU64::new(1),
             stashes: Mutex::new(HashMap::new()),
+            tree_deleter,
+        }
+    }
+
+    /// `--experimental_sandbox_async_tree_delete_idle_threads` this runner was created with.
+    pub fn async_tree_delete_idle_threads(&self) -> usize {
+        self.options.async_tree_delete_idle_threads
+    }
+
+    /// `TreeDeleter.deleteTree`: asynchronous when `--experimental_sandbox_async_tree_delete_idle_threads`
+    /// is positive, synchronous otherwise.
+    fn delete_sandbox_tree(&self, path: &Path) -> io::Result<()> {
+        match &self.tree_deleter {
+            Some(d) => d.delete_tree(path),
+            None => delete_tree(path),
         }
     }
 
@@ -1975,7 +2053,7 @@ impl SandboxRunner {
             if std::fs::rename(&stash, dest).is_ok() {
                 return true;
             }
-            let _ = delete_tree(&stash);
+            let _ = self.delete_sandbox_tree(&stash);
         }
     }
 
@@ -1983,7 +2061,7 @@ impl SandboxRunner {
     /// the next spawn with the same mnemonic; falls back to deleting it.
     fn stash_or_delete_sandbox(&self, mnemonic: &str, sandbox_path: &Path) -> io::Result<()> {
         if !self.reuse_enabled() {
-            return delete_tree(sandbox_path);
+            return self.delete_sandbox_tree(sandbox_path);
         }
         // Drop per-run files (debug output, statistics, ...), keeping the execroot tree.
         if let Ok(rd) = std::fs::read_dir(sandbox_path) {
@@ -2015,7 +2093,7 @@ impl SandboxRunner {
                 .push(stash);
             Ok(())
         } else {
-            delete_tree(sandbox_path)
+            self.delete_sandbox_tree(sandbox_path)
         }
     }
 
@@ -2468,7 +2546,7 @@ impl SandboxRunner {
         )?;
         if matches!(parsed_timeout, Some(s) if s < 0) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Ok(mk(SpawnStatus::Timeout, 142, Vec::new(), Vec::new()));
         }
@@ -2559,7 +2637,7 @@ impl SandboxRunner {
                 Ok(m) => m,
                 Err(msg) => {
                     if !self.options.debug {
-                        let _ = delete_tree(&layout.sandbox_path);
+                        let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                     }
                     let mut r = mk(
                         SpawnStatus::ExecutionFailed,
@@ -2573,7 +2651,7 @@ impl SandboxRunner {
             };
             if let Err(msg) = crate::linux::validate_bind_mounts(&user_mounts) {
                 if !self.options.debug {
-                    let _ = delete_tree(&layout.sandbox_path);
+                    let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                 }
                 let mut r = mk(
                     SpawnStatus::ExecutionFailed,
@@ -2736,7 +2814,7 @@ impl SandboxRunner {
             // instead of silently leaving the network enabled.
             if !self.allow_network(spawn) {
                 if !self.options.debug {
-                    let _ = delete_tree(&layout.sandbox_path);
+                    let _ = self.delete_sandbox_tree(&layout.sandbox_path);
                 }
                 let msg = "windows-sandbox cannot disable network access (block-network or --nosandbox_default_allow_network); use another strategy".to_string();
                 let mut r = mk(
@@ -2800,7 +2878,7 @@ impl SandboxRunner {
         let outcome = process_wrapper::run(&opt, Some(&env), Some(&cwd));
         if matches!(&outcome, Ok(o) if o.cancelled) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Err(crate::cancelled_error());
         }
@@ -2887,14 +2965,14 @@ impl SandboxRunner {
         };
         if let Err(e) = verify_hermetic_inputs_unchanged(&layout.hermetic_file_snapshots) {
             if !self.options.debug {
-                let _ = delete_tree(&layout.sandbox_path);
+                let _ = self.delete_sandbox_tree(&layout.sandbox_path);
             }
             return Err(e);
         }
         // `stopConcurrentSpawns`: the dynamic-execution branch that gets here first wins.
         if hooks.is_cancelled() || !hooks.lock(result.exit_code) {
             if !self.options.debug {
-                delete_tree(&layout.sandbox_path)?;
+                self.delete_sandbox_tree(&layout.sandbox_path)?;
             }
             return Err(crate::cancelled_error());
         }
@@ -2906,7 +2984,7 @@ impl SandboxRunner {
         );
         if let Err(e) = move_res {
             if !self.options.debug {
-                let _ = delete_tree(&layout.sandbox_path);
+                let _ = self.delete_sandbox_tree(&layout.sandbox_path);
             }
             return Err(io::Error::new(
                 e.kind(),
@@ -2979,7 +3057,7 @@ impl SandboxRunner {
         if root.exists() {
             for e in std::fs::read_dir(&root)? {
                 let p = e?.path();
-                delete_tree(&p)?;
+                self.delete_sandbox_tree(&p)?;
             }
             let _ = std::fs::remove_dir(&root);
         }
