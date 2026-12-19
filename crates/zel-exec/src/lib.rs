@@ -3964,6 +3964,11 @@ fn execute_action_with_rewind(
                     execution_platform: execution_platform.clone(),
                     ..Default::default()
                 };
+                // `Spawn.getLocalResources()`: the sandbox enforces it as cgroup limits for mnemonics matching
+                // `--experimental_sandbox_enforce_resources_regexp`. Invalid requests are reported below.
+                if let Ok(rs) = resources::ResourceSet::for_spawn(resource_set, execution_info) {
+                    spawn.local_resources = zel_sandbox::LocalResources(rs.to_map());
+                }
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
                 // `PathMappers.create`: config-stripped execution paths.
                 let path_mapper = path_mapping::path_mapper_for_action(

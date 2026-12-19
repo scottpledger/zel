@@ -857,8 +857,29 @@ pub fn map_for_runfiles(
     path_mapper.map(exec_path)
 }
 
+/// `ResourceSet.getResources()` of a spawn: resource name (`cpu` in cores, `memory` in MB, plus extras) to
+/// amount. Compared bit-for-bit so [`Spawn`] stays `Eq`.
+#[derive(Debug, Clone, Default)]
+pub struct LocalResources(pub BTreeMap<String, f64>);
+
+impl PartialEq for LocalResources {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0.iter())
+                .all(|((ka, a), (kb, b))| ka == kb && a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for LocalResources {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
+    /// `Spawn.getLocalResources().getResources()`: what the action asked for, enforced as per-spawn cgroup
+    /// limits by the Linux sandbox when the mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+    pub local_resources: LocalResources,
     /// Label of the execution platform (`Spawn.getExecutionPlatformLabel`); `None` is the host
     /// platform, the only one actions run on here.
     pub execution_platform: Option<String>,
