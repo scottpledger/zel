@@ -427,6 +427,11 @@ impl BuildConfigurationKey {
         if self.bool_option("experimental_enforce_transitive_visibility", false) {
             out.push_str(";experimental_enforce_transitive_visibility=true");
         }
+        // `--evaluating_for_analysis_test` makes an `analysis_test` rule fail analysis, so a
+        // result cached for the plain configuration must not be reused for it.
+        if self.bool_option("evaluating_for_analysis_test", false) {
+            out.push_str(";evaluating_for_analysis_test=true");
+        }
         out
     }
 
