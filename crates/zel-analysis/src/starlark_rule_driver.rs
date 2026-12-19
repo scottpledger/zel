@@ -1205,7 +1205,10 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        let script = analysis_test_script(&message, success, cfg!(windows));
+        // Bazel writes a `.bat` script for a Windows execution platform and runs it through its
+        // native test wrapper. Zel runs every test through `test-setup.sh` under bash and does
+        // not suffix the executable, so the `sh` form is the one that runs on all hosts.
+        let script = analysis_test_script(&message, success, false);
         let mut a = Action::new(
             label.clone(),
             "FileWrite",
