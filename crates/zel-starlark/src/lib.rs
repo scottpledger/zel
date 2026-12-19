@@ -2794,7 +2794,9 @@ impl EvalContext {
             self.arg_eval_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             self.attr_loc = attr_loc.clone();
-            return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            return result;
         }
 
         // Evaluate callee BEFORE arguments (matching Starlark's left-to-right call evaluation).
