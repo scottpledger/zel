@@ -2724,6 +2724,14 @@ fn execute_action_with_rewind(
 
     let mut parts = action_key_parts(action);
     parts.action_execution_salt = opts.action_execution_salt.clone();
+    parts.path_mapping_guid = zel_sandbox::path_mappers::fingerprint_contribution(
+        zel_sandbox::path_mappers::effective_output_paths_mode(
+            opts.output_paths_mode,
+            &parts.mnemonic,
+            &parts.execution_info,
+        ),
+    )
+    .map(str::to_string);
     if let Some(rt) = &opts.runtime {
         if let Some(remote) = &rt.remote {
             parts.remote_cache_enabled = remote.has_cache();

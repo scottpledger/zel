@@ -1324,3 +1324,61 @@ fn print_execution_messages_modes() {
         assert_eq!(printed, expect, "mode={mode:?} exit={exit_code}");
     }
 }
+
+#[test]
+fn path_mapped_actions_hit_the_remote_cache_across_configurations() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("pathmap");
+    for cfg in ["k8-fastbuild", "k8-opt"] {
+        std::fs::create_dir_all(ws.join(format!("bazel-out/{cfg}/bin"))).unwrap();
+        std::fs::write(ws.join(format!("bazel-out/{cfg}/bin/in.txt")), "same").unwrap();
+    }
+    let fb = counting();
+    let r = runner(
+        &server,
+        true,
+        &["--remote_download_outputs=all"],
+        fb.clone(),
+    );
+    let mapped = |cfg: &str| {
+        let mut s = spawn(
+            // `StrippingPathMapper` already rewrote the command line.
+            &[
+                "upper",
+                "bazel-out/cfg/bin/in.txt",
+                "bazel-out/cfg/bin/out.txt",
+            ],
+            &[&format!("bazel-out/{cfg}/bin/in.txt")],
+            &[&format!("bazel-out/{cfg}/bin/out.txt")],
+        );
+        s.path_mapper = zel_sandbox::PathMapper::Stripping {
+            output_root: PathFragment::create("bazel-out"),
+        };
+        s
+    };
+    let res = run(&r, &mapped("k8-fastbuild"), &ws);
+    assert_eq!(
+        res.status,
+        SpawnStatus::Success,
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(res.runner_name, "remote");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("bazel-out/k8-fastbuild/bin/out.txt")).unwrap(),
+        "SAME"
+    );
+    assert!(
+        !ws.join("bazel-out/cfg").exists(),
+        "mapped paths exist only remotely"
+    );
+    // The other configuration maps to the identical action: no second execution.
+    let res = run(&r, &mapped("k8-opt"), &ws);
+    assert_eq!(res.runner_name, "remote cache hit");
+    assert_eq!(
+        std::fs::read_to_string(ws.join("bazel-out/k8-opt/bin/out.txt")).unwrap(),
+        "SAME"
+    );
+    assert_eq!(server.executions(), 1);
+}
