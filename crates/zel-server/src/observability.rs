@@ -463,6 +463,8 @@ pub(crate) struct BuildObserver {
     initial_args: std::sync::Mutex<Vec<String>>,
     /// Startup options the client sent (`OptionsParsed.startup_options`).
     startup_options: std::sync::Mutex<Vec<String>>,
+    /// `--invocation_policy` the client sent, as given.
+    invocation_policy: std::sync::Mutex<String>,
     initial_workspace_dir: std::sync::Mutex<String>,
     initial_working_dir: std::sync::Mutex<String>,
     initial_server_pid: std::sync::atomic::AtomicU32,
@@ -1049,6 +1051,7 @@ impl BuildObserver {
             exec_request_posted: Default::default(),
             initial_args: Default::default(),
             startup_options: Default::default(),
+            invocation_policy: Default::default(),
             initial_workspace_dir: Default::default(),
             initial_working_dir: Default::default(),
             initial_server_pid: Default::default(),
@@ -1162,6 +1165,10 @@ impl BuildObserver {
             &args,
             &parsed,
         );
+    }
+
+    pub(crate) fn set_invocation_policy(&self, policy: &str) {
+        *self.invocation_policy.lock().unwrap() = policy.to_string();
     }
 
     pub(crate) fn set_startup_options(&self, startup: &[String]) {
@@ -1285,9 +1292,7 @@ impl BuildObserver {
             &parsed_option_args(parsed, false, false),
             &parsed_option_args(parsed, false, true),
             &self.tool_tag,
-            parsed
-                .get_str("invocation_policy")
-                .is_none_or(|p| p.is_empty()),
+            invocation_policy_msg(&self.invocation_policy.lock().unwrap()),
         ));
         let structured = |label: &str| {
             BepBuilder::structured_command_line(
@@ -3082,6 +3087,114 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
     format!("{execroot}/{p}")
 }
 
+/// `GotOptionsEvent.invocationPolicy`: the `--invocation_policy` the command was run with, as the
+/// `InvocationPolicy` proto (every flag policy, whatever command it names). Empty without a
+/// policy. Presence of empty `strategy_policy` sub-messages is not tracked, so those are omitted.
+fn invocation_policy_msg(raw: &str) -> zel_proto::dynamic::Msg {
+    use zel_options::invocation_policy::{
+        InvocationPolicy, MnemonicPolicy, PolicyOperation, ReplacementValue, SetValueBehavior,
+    };
+    use zel_proto::dynamic::Msg;
+    let mut out = Msg::new("blaze.invocation_policy.InvocationPolicy");
+    let Ok(policy) = InvocationPolicy::parse(raw) else {
+        return out;
+    };
+    fn replacement(m: &mut Msg, r: &Option<ReplacementValue>) {
+        match r {
+            Some(ReplacementValue::NewValue(v)) => {
+                m.set_str("new_value", v.clone());
+            }
+            Some(ReplacementValue::UseDefault) => {
+                m.set_empty("use_default");
+            }
+            None => {}
+        }
+    }
+    for f in &policy.flag_policies {
+        let mut fp = out.new_child("flag_policies");
+        fp.set_str("flag_name", f.flag_name.clone());
+        for c in &f.commands {
+            fp.set_str("commands", c.clone());
+        }
+        match &f.operation {
+            Some(PolicyOperation::SetValue(sv)) => {
+                let mut m = fp.new_child("set_value");
+                for v in &sv.flag_values {
+                    m.set_str("flag_value", v.clone());
+                }
+                let behavior = match sv.behavior {
+                    SetValueBehavior::Undefined if sv.behavior_set => Some("UNDEFINED"),
+                    SetValueBehavior::Undefined => None,
+                    SetValueBehavior::AllowOverrides => Some("ALLOW_OVERRIDES"),
+                    SetValueBehavior::Append => Some("APPEND"),
+                    SetValueBehavior::FinalValueIgnoreOverrides => {
+                        Some("FINAL_VALUE_IGNORE_OVERRIDES")
+                    }
+                    SetValueBehavior::FinalValueThrowOnOverride => {
+                        Some("FINAL_VALUE_THROW_ON_OVERRIDE")
+                    }
+                };
+                if let Some(b) = behavior {
+                    m.set_enum("behavior", b);
+                }
+                fp.set_msg("set_value", m);
+            }
+            Some(PolicyOperation::UseDefault(_)) => {
+                fp.set_empty("use_default");
+            }
+            Some(PolicyOperation::DisallowValues(d)) => {
+                let mut m = fp.new_child("disallow_values");
+                for v in &d.disallowed_values {
+                    m.set_str("disallowed_values", v.clone());
+                }
+                replacement(&mut m, &d.replacement);
+                fp.set_msg("disallow_values", m);
+            }
+            Some(PolicyOperation::AllowValues(a)) => {
+                let mut m = fp.new_child("allow_values");
+                for v in &a.allowed_values {
+                    m.set_str("allowed_values", v.clone());
+                }
+                replacement(&mut m, &a.replacement);
+                fp.set_msg("allow_values", m);
+            }
+            None => {}
+        }
+        if let Some(e) = &f.custom_error_message {
+            fp.set_str("custom_error_message", e.clone());
+        }
+        out.set_msg("flag_policies", fp);
+    }
+    let sp = &policy.strategy_policy;
+    if *sp != Default::default() {
+        let mut spm = out.new_child("strategy_policy");
+        for (name, mp) in [
+            ("mnemonic_policy", &sp.mnemonic_policy),
+            ("dynamic_remote_policy", &sp.dynamic_remote_policy),
+            ("dynamic_local_policy", &sp.dynamic_local_policy),
+        ] {
+            if *mp == MnemonicPolicy::default() {
+                continue;
+            }
+            let mut m = spm.new_child(name);
+            for a in &mp.default_allowlist {
+                m.set_str("default_allowlist", a.clone());
+            }
+            for e in &mp.strategy_allowlist {
+                let mut sm = m.new_child("strategy_allowlist");
+                sm.set_str("mnemonic", e.mnemonic.clone());
+                for st in &e.strategies {
+                    sm.set_str("strategy", st.clone());
+                }
+                m.set_msg("strategy_allowlist", sm);
+            }
+            spm.set_msg(name, m);
+        }
+        out.set_msg("strategy_policy", spm);
+    }
+    out
+}
+
 /// `TargetCompleteEvent.newFile` for one output or source artifact.
 fn artifact_file_msg(execroot: &str, a: &zel_analysis::Artifact) -> zel_proto::dynamic::Msg {
     let p = a.exec_path.path_string().to_string();
@@ -3577,6 +3690,31 @@ mod tests {
             "{parsed_line}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn invocation_policy_converts_to_the_proto() {
+        assert_eq!(invocation_policy_msg("").to_json(), "{}");
+        let policy = "flag_policies { flag_name: \"keep_going\" commands: \"test\" \
+            set_value { flag_value: \"true\" behavior: FINAL_VALUE_IGNORE_OVERRIDES } } \
+            flag_policies { flag_name: \"compilation_mode\" \
+            allow_values { allowed_values: \"opt\" allowed_values: \"dbg\" new_value: \"dbg\" } \
+            custom_error_message: \"no fastbuild\" } \
+            flag_policies { flag_name: \"jobs\" use_default {} } \
+            strategy_policy { mnemonic_policy { default_allowlist: \"local\" \
+            strategy_allowlist { mnemonic: \"CppCompile\" strategy: \"sandboxed\" } } }";
+        let json = invocation_policy_msg(policy).to_json();
+        for want in [
+            "\"flagName\":\"keep_going\"",
+            "\"commands\":[\"test\"]",
+            "\"setValue\":{\"flagValue\":[\"true\"],\"behavior\":\"FINAL_VALUE_IGNORE_OVERRIDES\"}",
+            "\"allowValues\":{\"allowedValues\":[\"opt\",\"dbg\"],\"newValue\":\"dbg\"}",
+            "\"customErrorMessage\":\"no fastbuild\"",
+            "\"flagName\":\"jobs\",\"useDefault\":{}",
+            "\"strategyPolicy\":{\"mnemonicPolicy\":{\"defaultAllowlist\":[\"local\"],\"strategyAllowlist\":[{\"mnemonic\":\"CppCompile\",\"strategy\":[\"sandboxed\"]}]}}",
+        ] {
+            assert!(json.contains(want), "lacks {want}: {json}");
+        }
     }
 
     #[test]
