@@ -155,10 +155,21 @@ pub fn remove_stale_out_symlink(execroot: &Path) {
             .parent()
             .and_then(|p| p.parent())
             .map(|ob| ob.join("bazel-out"));
-        match local {
-            Some(l) if l.is_dir() && std::fs::rename(&l, &out).is_ok() => {}
-            _ => {
-                let _ = std::fs::create_dir_all(&out);
+        let _ = std::fs::create_dir_all(&out);
+        if let Some(l) = local {
+            // A real directory only (a saved symlink would just recreate the problem). If
+            // renaming it whole fails, move its entries over one by one.
+            let real = std::fs::symlink_metadata(&l).is_ok_and(|m| m.is_dir());
+            if real {
+                let _ = std::fs::remove_dir(&out);
+                if std::fs::rename(&l, &out).is_err() {
+                    let _ = std::fs::create_dir_all(&out);
+                    if let Ok(rd) = std::fs::read_dir(&l) {
+                        for e in rd.filter_map(|e| e.ok()) {
+                            let _ = std::fs::rename(e.path(), out.join(e.file_name()));
+                        }
+                    }
+                }
             }
         }
     }
@@ -703,7 +714,13 @@ pub fn append_server_log_with_limits(
         .map(|rd| {
             rd.filter_map(|e| e.ok())
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n.starts_with(&prefix) && n.ends_with(&suffix))
+                // Files older than this server's start belong to an earlier process that
+                // happened to have the same pid.
+                .filter(|n| {
+                    n.starts_with(&prefix)
+                        && n.ends_with(&suffix)
+                        && n.as_str() >= name_at(started_secs).as_str()
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -1229,6 +1246,17 @@ mod tests {
         append_server_log_with_limits(ob, 2, 1_700_000_100, &line, 200, 500).unwrap();
         let after = std::fs::read_dir(ob).unwrap().count();
         assert!(after < before, "{after} < {before}");
+    }
+
+    #[test]
+    fn server_log_ignores_leftovers_from_an_earlier_process_with_same_pid() {
+        let root = tmp("server-log-pid-reuse");
+        let ob = root.as_path();
+        let old = append_server_log_with_limits(ob, 9, 1_700_000_000, "old", 0, 0).unwrap();
+        let new = append_server_log_with_limits(ob, 9, 1_700_005_000, "new", 0, 0).unwrap();
+        assert_ne!(old, new);
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old\n");
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new\n");
     }
 
     #[test]
