@@ -4944,6 +4944,7 @@ mod tests {
                 "--mobile_install_aspect=//p:mi.bzl",
                 "--mobile_install_supported_rules=filegroup",
                 "--nobuild",
+                "--run_in_client",
                 "//p:app",
             ],
         );
