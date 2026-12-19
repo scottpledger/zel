@@ -392,6 +392,29 @@ pub(crate) fn exec_config_with_env(
                 })? as usize,
             None => 4,
         },
+        limits: {
+            // `SandboxOptions.getLimits()`: memory limit overlaid with the explicit assignments
+            // (`ImmutableMap.buildKeepingLast`).
+            let mut limits = std::collections::BTreeMap::new();
+            let memory_mb = match opt_last(parsed, "experimental_sandbox_memory_limit_mb") {
+                Some(v) => zel_util::resource_converter::IntegerSpec::RAM
+                    .convert(&v, &|| host)
+                    .map_err(|e| flag_err("experimental_sandbox_memory_limit_mb", &v, e))?,
+                None => 0,
+            };
+            limits.insert("memory".to_string(), memory_mb as f64);
+            for v in opt_all(parsed, "experimental_sandbox_limits") {
+                let (k, val) = resources::convert_assignment(&v, &host)
+                    .map_err(|e| flag_err("experimental_sandbox_limits", &v, e))?;
+                limits.insert(k, val);
+            }
+            limits
+        },
+        use_new_cgroup_implementation: opt_bool(
+            parsed,
+            "incompatible_use_new_cgroup_implementation",
+            true,
+        ),
         force_allow_network: opt_all(parsed, "test_arg")
             .iter()
             .any(|a| a == "--wrapper_script_flag=--debug"),

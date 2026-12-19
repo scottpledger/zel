@@ -15,6 +15,7 @@
 //! Bazel Spawn Runners, Local & Sandboxed Execution, and Persistent Worker Protocol.
 //! Mirrors `src/main/java/com/google/devtools/build/lib/sandbox` and `worker`.
 
+pub mod cgroups;
 pub mod linux;
 pub mod linux_sandbox;
 pub mod process_wrapper;
