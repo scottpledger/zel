@@ -33,8 +33,70 @@ struct Entry {
     owner_kind: String,
     cfg: BuildConfigurationKey,
     cfg_id: String,
-    aspect: Option<String>,
+    /// `ActionOwner.getAspectDescriptors().reverse()`: the aspect applied last first, then the
+    /// aspects it was applied on top of.
+    aspect: Vec<AspectDesc>,
     synth: Synth,
+}
+
+/// `AspectDescriptor`: the aspect class name plus its (string) parameters.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct AspectDesc {
+    name: String,
+    params: Vec<(String, String)>,
+}
+
+/// The descriptor stack of the actions of aspect `ct` (`AspectKey.getBaseKeys` chain): the aspect
+/// path up to and including the aspect named `aspect_name`, top of the stack first.
+fn aspect_stack(ct: &zel_analysis::ConfiguredTarget, aspect_name: &str) -> Vec<AspectDesc> {
+    let described: Vec<(std::sync::Arc<zel_packages::aspect::AspectDef>, AspectDesc)> = ct
+        .aspect_path
+        .iter()
+        .filter_map(|(id, params)| {
+            let def = zel_packages::aspect::aspect_of(&zel_starlark::Value::Host(
+                "aspect".into(),
+                id.to_string(),
+            ))?;
+            let name = def.display_id();
+            // `StarlarkDefinedAspect`: parameters are added in the aspect's attribute definition order.
+            let params = def
+                .attrs
+                .iter()
+                .filter_map(|a| {
+                    let v = match params.get(&a.name)? {
+                        zel_packages::AttrValue::Str(s) => s.clone(),
+                        zel_packages::AttrValue::Int(i) => i.to_string(),
+                        zel_packages::AttrValue::BigInt(i) => i.to_string(),
+                        zel_packages::AttrValue::Bool(b) => b.to_string(),
+                        _ => return None,
+                    };
+                    Some((a.name.clone(), v))
+                })
+                .collect();
+            Some((def, AspectDesc { name, params }))
+        })
+        .collect();
+    let Some(owner) = described.iter().rposition(|(_, d)| d.name == aspect_name) else {
+        return vec![AspectDesc {
+            name: aspect_name.to_string(),
+            params: Vec::new(),
+        }];
+    };
+    // `AspectKey.getBaseKeys`: only the earlier aspects the owner (transitively) sees belong to
+    // its descriptor stack; others on the path merely decorated the same dependency edge.
+    let mut included = vec![owner];
+    for i in (0..owner).rev() {
+        if included
+            .iter()
+            .any(|&j| zel_packages::aspect::aspect_sees_aspect(&described[j].0, &described[i].0))
+        {
+            included.push(i);
+        }
+    }
+    included
+        .into_iter()
+        .map(|i| described[i].1.clone())
+        .collect()
 }
 
 /// Actions Bazel registers for executables (`RunfilesSupport`, `TestActionBuilder`) that zel's
@@ -236,7 +298,7 @@ fn executable_actions(
         owner_kind: kind.to_string(),
         cfg: cfg.clone(),
         cfg_id: cfg_id.to_string(),
-        aspect: None,
+        aspect: Vec::new(),
         synth,
     };
     let cfg_mnemonic = cfg.mnemonic();
@@ -615,7 +677,8 @@ fn collect(
                     .aspect_name
                     .clone()
                     .unwrap_or_else(|| asp.rule_class.clone());
-                cts.push((asp, Some(asp_name)));
+                let stack = aspect_stack(&asp, &asp_name);
+                cts.push((asp, Some(stack)));
             }
         }
         for (current_ct, asp_opt) in cts {
@@ -653,7 +716,7 @@ fn collect(
                     owner_kind: kind.clone(),
                     cfg: cfg.clone(),
                     cfg_id: id.clone(),
-                    aspect: asp_opt.clone(),
+                    aspect: asp_opt.clone().unwrap_or_default(),
                     synth: Synth::None,
                 });
             }
@@ -848,8 +911,20 @@ fn write_text(
             .unwrap_or(p);
         s.push_str(&format!("  Execution platform: {shown}\n"));
     }
-    if let Some(asp) = &e.aspect {
-        s.push_str(&format!("  AspectDescriptors: [{asp}()]\n"));
+    if !e.aspect.is_empty() {
+        let descs: Vec<String> = e
+            .aspect
+            .iter()
+            .map(|d| {
+                let params: Vec<String> =
+                    d.params.iter().map(|(k, v)| format!("{k}='{v}'")).collect();
+                format!("{}({})", d.name, params.join(", "))
+            })
+            .collect();
+        s.push_str(&format!(
+            "  AspectDescriptors: [{}]\n",
+            descs.join("\n    -> ")
+        ));
     }
     s.push_str(&format!("  ActionKey: {}\n", entry_key(e)));
     if popts.include_artifacts {
@@ -1145,8 +1220,8 @@ fn summary(entries: &[Entry]) -> String {
         if let Some(p) = exec_platform(e) {
             bump(&mut platforms, p);
         }
-        if let Some(a) = &e.aspect {
-            bump(&mut aspects, a.clone());
+        for a in &e.aspect {
+            bump(&mut aspects, a.name.clone());
         }
     }
     let total = entries.len();
@@ -1332,7 +1407,7 @@ fn proto_output(
     let mut dep_set_memo: HashMap<String, u32> = HashMap::new();
     let mut setup_dep_set_id: Option<u32> = None;
     let mut aspect_descriptors: Vec<Msg> = Vec::new();
-    let mut aspect_desc_ids: HashMap<String, u32> = HashMap::new();
+    let mut aspect_desc_ids: HashMap<AspectDesc, u32> = HashMap::new();
     let mut actions: Vec<Msg> = Vec::new();
     let params = param_files(entries);
     for e in entries {
@@ -1388,12 +1463,15 @@ fn proto_output(
         });
         let mut m = Msg::new();
         m.add(1, "target_id", PbVal::Uint32(target_id));
-        if let Some(asp) = &e.aspect {
+        for asp in &e.aspect {
             let asp_id = *aspect_desc_ids.entry(asp.clone()).or_insert_with(|| {
                 let id = aspect_descriptors.len() as u32 + 1;
                 let mut ad = Msg::new();
                 ad.add(1, "id", PbVal::Uint32(id));
-                ad.str(2, "name", asp.clone());
+                ad.str(2, "name", asp.name.clone());
+                for (k, v) in &asp.params {
+                    ad.rep(3, "parameters", PbVal::Msg(kv(k, v)));
+                }
                 ids.events.push((6, "aspect_descriptors", ad.clone()));
                 aspect_descriptors.push(ad);
                 id
@@ -1773,7 +1851,7 @@ mod exec_platform_tests {
             owner_kind: "genrule".to_string(),
             cfg: BuildConfigurationKey::default(),
             cfg_id: String::new(),
-            aspect: None,
+            aspect: Vec::new(),
             synth: Synth::None,
         }
     }
