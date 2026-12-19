@@ -83,6 +83,9 @@ pub(crate) fn platforms_api_guarded(
     attr: &str,
     semantics: &StarlarkSemantics,
 ) -> bool {
+    if types::value::is_hidden_provider_field(provider_name, attr) {
+        return true;
+    }
     if semantics.experimental_platforms_api {
         return false;
     }
@@ -1908,9 +1911,15 @@ impl EvalContext {
                             provider_name,
                         },
                         Value::String(n),
-                    ) => fields.get(&n).cloned().ok_or_else(|| {
-                        StarlarkError(format!("{loc}: key \"{n}\" not found in {provider_name}"))
-                    }),
+                    ) => fields
+                        .get(&n)
+                        .filter(|_| !types::value::is_hidden_provider_field(&provider_name, &n))
+                        .cloned()
+                        .ok_or_else(|| {
+                            StarlarkError(format!(
+                                "{loc}: key \"{n}\" not found in {provider_name}"
+                            ))
+                        }),
                     (other, idx) => Err(StarlarkError(format!(
                         "{loc}: type '{}' is not indexable with '{}'",
                         other.type_name(),
@@ -2106,6 +2115,23 @@ impl EvalContext {
                     }
                     _ => r,
                 })
+            }
+            Value::ProviderInstance {
+                provider_name,
+                fields,
+            } if provider_name == "FeatureFlagInfo"
+                && attr == "is_valid_value"
+                && !fields.contains_key(attr) =>
+            {
+                // A method of the builtin provider, readable without calling it.
+                Ok(self.bound_method(
+                    Value::ProviderInstance {
+                        provider_name,
+                        fields,
+                    },
+                    attr,
+                    loc,
+                ))
             }
             Value::ProviderInstance {
                 provider_name,
@@ -2558,9 +2584,12 @@ impl EvalContext {
             Value::Set(s) => s.lock().unwrap().contains_checked(item),
             Value::Dict(d) => d.lock().unwrap().contains_key_checked(item),
             // `"group" in target[OutputGroupInfo]`: membership of a field name.
-            Value::ProviderInstance { fields, .. } => {
-                Ok(item.as_str().is_some_and(|n| fields.contains_key(n)))
-            }
+            Value::ProviderInstance {
+                fields,
+                provider_name,
+            } => Ok(item.as_str().is_some_and(|n| {
+                fields.contains_key(n) && !types::value::is_hidden_provider_field(provider_name, n)
+            })),
             Value::Range(r) => {
                 if let Some(i) = item.as_i64() {
                     if r.step > 0 && i >= r.start && i < r.stop && (i - r.start) % r.step == 0 {
@@ -3478,6 +3507,14 @@ impl EvalContext {
                         Value::Label(_) => {
                             eval::builtins::label_attr_enabled(&name, &self.semantics)
                                 && eval::builtins::LABEL_METHODS.contains(&name.as_str())
+                        }
+                        Value::ProviderInstance {
+                            provider_name,
+                            fields,
+                        } => {
+                            provider_name == "FeatureFlagInfo"
+                                && name == "is_valid_value"
+                                && !fields.contains_key(&name)
                         }
                         _ => false,
                     };
