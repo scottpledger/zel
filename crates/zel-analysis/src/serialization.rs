@@ -503,6 +503,7 @@ impl Encode for ConfiguredTarget {
         self.is_late_bound_alias.encode(w)?;
         self.created_in_symbolic_macro.encode(w)?;
         self.warnings.encode(w)?;
+        self.required_defines.encode(w)?;
         self.alias_targets.encode(w)?;
         encode_shared(self.actual.as_ref(), w)?;
         self.incompatible.encode(w)?;
@@ -610,6 +611,7 @@ impl Decode for ConfiguredTarget {
             is_late_bound_alias: Decode::decode(r)?,
             created_in_symbolic_macro: Decode::decode(r)?,
             warnings: Decode::decode(r)?,
+            required_defines: Decode::decode(r)?,
             alias_targets: Decode::decode(r)?,
             actual: decode_shared(r)?,
             incompatible: Decode::decode(r)?,

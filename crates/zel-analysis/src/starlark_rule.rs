@@ -477,6 +477,8 @@ struct CtxState {
     declared_artifacts: Mutex<Vec<Artifact>>,
     artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
+    /// `RuleContext.getRequiredConfigFragments`: user-defined Make variables looked up so far.
+    required_defines: Mutex<Vec<String>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
     /// Unique identity of this context, carried by `Host("ctx", id)` values so a context
@@ -519,6 +521,17 @@ struct SuperState {
 }
 
 impl CtxState {
+    /// `RuleContext.getRequiredConfigFragments`: a looked-up Make variable that `--define` sets is
+    /// a required define (built-in variables such as `COMPILATION_MODE` are not).
+    fn note_make_variable(&self, name: &str) {
+        if self.cfg.user_defines.contains_key(name) {
+            let mut defines = self.required_defines.lock().unwrap();
+            if !defines.iter().any(|d| d == name) {
+                defines.push(name.to_string());
+            }
+        }
+    }
+
     /// `RepositoryMapping` for the package of this target (used for label parsing in
     /// `expand_location`, `package_relative_label`, `toolchains[...]`, etc.).
     pub fn repo_mapping(&self) -> zel_cmdline::RepositoryMapping {
