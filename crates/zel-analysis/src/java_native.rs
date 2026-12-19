@@ -1182,7 +1182,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
         let rel = output.root_relative_path.path_string().to_string();
         let name_start = rel.rfind('/').map_or(0, |i| i + 1);
         let stem = match rel[name_start..].rfind('.') {
-            Some(i) if i > 0 => &rel[..name_start + i],
+            Some(i) => &rel[..name_start + i],
             _ => rel.as_str(),
         };
         let pre = st.derived(PathFragment::create(&format!("{stem}-pre-optimization.jar")));
