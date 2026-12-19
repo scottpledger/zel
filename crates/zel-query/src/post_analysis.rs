@@ -459,7 +459,7 @@ impl<'a> PostEnv<'a> {
                     && !l.starts_with("    ")
                     && !l.starts_with(".-> ")
                     && !l.starts_with("|   ")
-                    && !l.starts_with("`-- ")
+                    && !l.starts_with("`--")
                 {
                     eval_errors.push((pri, l.clone()));
                 }
@@ -477,7 +477,7 @@ impl<'a> PostEnv<'a> {
                 let l = &g[i];
                 if l.starts_with("ERROR: ") && l.ends_with("cycle in dependency graph:") {
                     let mut j = i + 1;
-                    while j < g.len() && !g[j].starts_with("`-- ") {
+                    while j < g.len() && !g[j].starts_with("`--") {
                         j += 1;
                     }
                     let mut ident: Vec<String> = g[i + 1..j.min(g.len())]

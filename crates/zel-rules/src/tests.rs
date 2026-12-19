@@ -1750,6 +1750,14 @@ fn input_files_and_environment_groups_use_null_configuration() {
 }
 
 #[test]
+fn self_edge_cycle_is_labeled() {
+    let ws = Ws::new(&[("BUILD", "filegroup(name = \"a\", srcs = [\":a\"])\n")]);
+    let e = ws.analyze("//:a").unwrap_err();
+    assert!(e.contains("[self-edge]\n`--"), "{e}");
+    assert!(!e.contains("`-- //"), "{e}");
+}
+
+#[test]
 fn dependency_cycle_is_detected() {
     let ws = Ws::new(&[(
         "BUILD",
