@@ -1033,13 +1033,14 @@ pub trait FileSystem: Send + Sync {
 
 /// `--unix_digest_hash_attribute_name`: extended attribute that holds a file's hex digest
 /// (`UnixFileSystem.getFastDigest`). Empty disables the lookup.
-static DIGEST_HASH_ATTRIBUTE_NAME: RwLock<String> = RwLock::new(String::new());
+static DIGEST_HASH_ATTRIBUTE: RwLock<(String, usize)> = RwLock::new((String::new(), 0));
 
-/// Sets the extended attribute consulted by [`LocalFileSystem::get_fast_digest`].
-pub fn set_digest_hash_attribute_name(name: &str) {
-    *DIGEST_HASH_ATTRIBUTE_NAME
+/// Sets the extended attribute consulted by [`LocalFileSystem::get_fast_digest`] and the byte
+/// length of the active `--digest_function`'s digests (a value of any other length is ignored).
+pub fn set_digest_hash_attribute(name: &str, digest_length: usize) {
+    *DIGEST_HASH_ATTRIBUTE
         .write()
-        .unwrap_or_else(|e| e.into_inner()) = name.to_string();
+        .unwrap_or_else(|e| e.into_inner()) = (name.to_string(), digest_length);
 }
 
 /// Reads extended attribute `name` of `path`; `Ok(None)` when it is absent or unsupported.
@@ -1155,10 +1156,20 @@ impl FileSystem for LocalFileSystem {
         local_getxattr(path.path_string(), name, follow_symlinks)
     }
 
+    /// Content digest; the `--unix_digest_hash_attribute_name` attribute, when present, replaces
+    /// reading and hashing the file.
+    fn get_digest(&self, path: &PathFragment) -> io::Result<Vec<u8>> {
+        if let Some(fast) = self.get_fast_digest(path)? {
+            return Ok(fast);
+        }
+        let bytes = self.read_file(path)?;
+        Ok(self.digest_hash_function().hash_bytes(&bytes))
+    }
+
     /// `UnixFileSystem.getFastDigest`: the hex digest stored in the
     /// `--unix_digest_hash_attribute_name` extended attribute, when it has the right length.
     fn get_fast_digest(&self, path: &PathFragment) -> io::Result<Option<Vec<u8>>> {
-        let name = DIGEST_HASH_ATTRIBUTE_NAME
+        let (name, want) = DIGEST_HASH_ATTRIBUTE
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
@@ -1168,7 +1179,6 @@ impl FileSystem for LocalFileSystem {
         let Some(hex) = self.get_xattr(path, &name, true)? else {
             return Ok(None);
         };
-        let want = self.hash_function.digest_length();
         if hex.len() != want * 2 {
             return Ok(None);
         }
@@ -3617,13 +3627,18 @@ mod digest_xattr_tests {
         }
         let lfs = LocalFileSystem::new(DigestHashFunction::Sha256);
         let path = PathFragment::create(file.to_str().unwrap());
-        set_digest_hash_attribute_name("");
+        set_digest_hash_attribute("", 32);
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
-        set_digest_hash_attribute_name("user.zel_digest");
+        set_digest_hash_attribute("user.zel_digest", 32);
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), Some(vec![0xab; 32]));
-        set_digest_hash_attribute_name("user.missing");
+        // `get_digest` (what the build hashes files with) uses the attribute too.
+        assert_eq!(lfs.get_digest(&path).unwrap(), vec![0xab; 32]);
+        // A digest function with another digest length rejects the 32-byte attribute.
+        set_digest_hash_attribute("user.zel_digest", 20);
         assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
-        set_digest_hash_attribute_name("");
+        set_digest_hash_attribute("user.missing", 32);
+        assert_eq!(lfs.get_fast_digest(&path).unwrap(), None);
+        set_digest_hash_attribute("", 32);
         let _ = fs::remove_dir_all(&dir);
     }
 }
