@@ -3785,9 +3785,9 @@ fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
     assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    // One `readdir` of the 3 entries (BUILD, x.txt, y.txt) costs 1 + 3; repeating it is free; the
-    // `stat` of `x.txt` costs 1.
-    assert_eq!(seen[0].glob_filesystem_operation_cost, 5, "{:?}", seen[0]);
+    // The `stat` of the package directory costs 1; one `readdir` of the 3 entries (BUILD, x.txt,
+    // y.txt) costs 1 + 3; repeating either is free; the `stat` of `x.txt` costs 1.
+    assert_eq!(seen[0].glob_filesystem_operation_cost, 6, "{:?}", seen[0]);
     assert_eq!(seen[0].package_overhead, None);
 }
 

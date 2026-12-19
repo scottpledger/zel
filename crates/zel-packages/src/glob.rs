@@ -508,6 +508,10 @@ impl<'a, 'b> Walker<'a, 'b> {
                 let rel = Self::join(rel_dir, &e.name);
                 let child_abs = dir_abs.get_relative_str(&e.name);
                 if e.dirent_type == DirentType::Symlink {
+                    // `processSymlink` stats the resolved symlink.
+                    if let Some(c) = self.ctx.cost {
+                        c.stat(&child_abs);
+                    }
                     match self.ctx.fs.stat(&child_abs, false) {
                         Ok(lst) => {
                             if !lst.is_symlink {
@@ -578,6 +582,10 @@ pub fn evaluate_checked(
                 "{e} (in glob pattern '{pat}')"
             )));
         }
+    }
+    // `UnixGlob.globAsync` first stats the package directory.
+    if let (Some(c), false) = (ctx.cost, includes.is_empty()) {
+        c.stat(ctx.package_dir);
     }
     let mut all = BTreeSet::new();
     let mut empty_includes = Vec::new();
