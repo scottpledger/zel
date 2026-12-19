@@ -442,6 +442,11 @@ pub struct TargetResolver {
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
     constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
+    /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
+    /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
+    /// `--analysis_testing_deps_limit`.
+    #[allow(clippy::type_complexity)]
+    prerequisite_edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -775,6 +780,7 @@ impl TargetResolver {
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
+            prerequisite_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             me: me.clone(),
@@ -1901,6 +1907,10 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.prerequisite_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
         self.all_deps
             .lock()
             .unwrap()
@@ -1932,6 +1942,10 @@ impl TargetResolver {
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
         self.constraint_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
+        self.prerequisite_edges
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
@@ -2749,26 +2763,53 @@ impl DepResolver for TargetResolver {
         // `RuleConfiguredTargetBuilder.transitiveLabels`: the labels of every attribute
         // prerequisite that carries a `TransitiveLabelsInfo`, i.e. that was analyzed with
         // `--evaluating_for_analysis_test`, plus the rule's own label.
-        let edges = self.constraint_edges.lock().unwrap();
+        let edges = self.prerequisite_edges.lock().unwrap();
+        // A rule transition records a target's edges under its pre-transition lookup key, while
+        // the edges to it carry the transitioned configuration: index lookup keys by the
+        // configured target they produced.
+        let mut lookup_keys: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        for (k, ct) in self.cache.lock().unwrap().iter() {
+            lookup_keys
+                .entry(key(&ct.label, &ct.configuration))
+                .or_default()
+                .push(k.clone());
+        }
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         let mut visited: std::collections::HashSet<(String, String)> =
             std::collections::HashSet::new();
         seen.insert(label.canonical_form());
-        let mut work = vec![(label.clone(), cfg.clone())];
-        while let Some((l, c)) = work.pop() {
-            if !visited.insert(key(&l, &c)) {
+        let mut work = vec![(label.clone(), cfg.clone(), false)];
+        while let Some((l, c, inherited)) = work.pop() {
+            let k = key(&l, &c);
+            if !visited.insert(k.clone()) {
                 continue;
             }
-            let Some(deps) = edges.get(&key(&l, &c)) else {
-                continue;
-            };
-            for (attr, dl, dc) in deps {
-                // Pseudo attributes such as `[toolchain dependency: test]` are not attributes.
-                if attr.starts_with('[') || !dc.bool_option("evaluating_for_analysis_test", false) {
+            let mut keys = lookup_keys.get(&k).cloned().unwrap_or_default();
+            keys.push(k);
+            for lk in keys {
+                let Some(deps) = edges.get(&lk) else {
                     continue;
+                };
+                for (dl, dc) in deps {
+                    // Generated files are analyzed in a configuration without the dependencies'
+                    // transitions; they and the rule generating them stand in for the
+                    // prerequisite of the (flagged) consumer.
+                    let generator = match self.generating_rule(dl) {
+                        Ok(Some(rule)) => Some(rule),
+                        _ => None,
+                    };
+                    let flagged = dc.bool_option("evaluating_for_analysis_test", false)
+                        || (inherited && *dc == c)
+                        || generator.is_some()
+                            && (c.bool_option("evaluating_for_analysis_test", false) || inherited);
+                    if !flagged {
+                        continue;
+                    }
+                    let is_file = generator.is_some();
+                    let dl = generator.unwrap_or_else(|| dl.clone());
+                    seen.insert(dl.canonical_form());
+                    work.push((dl, dc.clone(), inherited || is_file));
                 }
-                seen.insert(dl.canonical_form());
-                work.push((dl.clone(), dc.clone()));
             }
         }
         Some(seen.len())
@@ -3050,10 +3091,28 @@ impl DepResolver for TargetResolver {
         dep: &ConfiguredTarget,
         private_attr_visibility_origin: Option<&Label>,
     ) -> Result<(), String> {
-        if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
+        let (stack_owner, stack_depth) = {
+            let st = self.stack.lock().unwrap();
+            (st.last().cloned(), st.len())
+        };
+        if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
                 let v = e.entry(owner.clone()).or_default();
+                if !v
+                    .iter()
+                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                {
+                    v.push((dep.label.clone(), dep.configuration.clone()));
+                }
+            }
+            let in_aspect = {
+                let ao = self.aspect_owners.lock().unwrap();
+                matches!(ao.last(), Some((_, depth)) if stack_depth == *depth)
+            };
+            if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
+                let mut pe = self.prerequisite_edges.lock().unwrap();
+                let v = pe.entry(owner.clone()).or_default();
                 if !v
                     .iter()
                     .any(|(l, c)| *l == dep.label && *c == dep.configuration)
