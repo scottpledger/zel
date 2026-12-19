@@ -4341,12 +4341,25 @@ fn execute_action_with_rewind(
                         };
                         let desc = describe_command(&fail_argv, &fail_env, &fail_cwd, fail_verbose);
                         let wall_secs = res.wall_time_ms / 1000;
+                        // The timeout sentence trails the command; with `--verbose_failures` the
+                        // `CommandFailureUtils` footers (same layout as a non-zero exit) follow it.
+                        let (cmd_part, footer) = if fail_verbose {
+                            let cfg_hash = config_checksum_of(opts, spawn_outputs);
+                            (
+                                format!(" \n  {desc}"),
+                                format!(
+                                    "\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host"
+                                ),
+                            )
+                        } else {
+                            (desc, String::new())
+                        };
                         let msg = format!(
-                            "ERROR: {loc}: {progress} failed: (Timeout): {} failed: error executing {} command {}{} (timed out after {} seconds)",
+                            "ERROR: {loc}: {progress} failed: (Timeout): {} failed: error executing {} command {}{} (timed out after {} seconds){footer}",
                             argv.first().map(|a| a.rsplit('/').next().unwrap_or(a)).unwrap_or(""),
                             mnemonic,
                             from_rule,
-                            desc,
+                            cmd_part,
                             wall_secs,
                         );
                         return Ok(fail_ext(

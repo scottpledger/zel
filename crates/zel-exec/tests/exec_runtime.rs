@@ -1060,6 +1060,20 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
         f_neg.messages
     );
 
+    // Verbose failures: Timeout uses the same indented command block and footers as other failures.
+    let verbose = ExecOptions {
+        verbose_failures: true,
+        ..ExecOptions::default()
+    };
+    let r_vneg = run(&neg_to, &w, &cache, &verbose);
+    let m = &r_vneg.failure.unwrap().messages[0];
+    assert!(
+        m.contains(" \n  (cd ")
+            && m.ends_with("\n# Execution platform: @@platforms//host:host")
+            && m.contains("(timed out after "),
+        "{m}"
+    );
+
     // The footer reports the action's real execution platform.
     let mut plat = spawn(
         "Genrule",
@@ -1074,10 +1088,6 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
     {
         *execution_platform = Some("//plat:linux_x64".into());
     }
-    let verbose = ExecOptions {
-        verbose_failures: true,
-        ..ExecOptions::default()
-    };
     let r_plat = run(&plat, &w, &cache, &verbose);
     let m = &r_plat.failure.unwrap().messages[0];
     assert!(
