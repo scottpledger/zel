@@ -2209,7 +2209,10 @@ impl RemoteSpawnRunner {
                             if is_remote_hit && staged.all_downloaded && self.write_policy(spawn).1
                             {
                                 if let Some(dc) = &self.disk {
-                                    if let Err(e) = dc.put_action_result(&ra.action_digest, &r) {
+                                    if let Err(e) = dc.put_action_result(
+                                        &ra.action_digest,
+                                        &map_result_paths(&r, spawn),
+                                    ) {
                                         disk_sync_err = Some(RemoteError::Io(e));
                                     }
                                 }
@@ -2449,7 +2452,10 @@ impl RemoteSpawnRunner {
                                 if r.exit_code == 0 && all_downloaded && self.write_policy(spawn).1
                                 {
                                     if let Some(dc) = &self.disk {
-                                        let _ = dc.put_action_result(&ra.action_digest, &r);
+                                        let _ = dc.put_action_result(
+                                            &ra.action_digest,
+                                            &map_result_paths(&r, spawn),
+                                        );
                                     }
                                 }
                                 return Ok(SpawnResult {
@@ -2830,6 +2836,14 @@ fn map_exec_path(mapper: &zel_sandbox::PathMapper, path: &str) -> String {
     }
 }
 
+/// `r` (with real output paths) as stored in the caches: with the mapped output paths.
+fn map_result_paths(r: &ActionResult, spawn: &Spawn) -> ActionResult {
+    if spawn.path_mapper.is_noop() {
+        return r.clone();
+    }
+    rewrite_result_paths(r.clone(), |p| map_exec_path(&spawn.path_mapper, p))
+}
+
 /// Applies `f` to every output path of `r`.
 fn rewrite_result_paths(mut r: ActionResult, f: impl Fn(&str) -> String) -> ActionResult {
     for o in &mut r.output_files {
@@ -2870,6 +2884,17 @@ fn unmap_result_paths(r: ActionResult, spawn: &Spawn) -> ActionResult {
 #[cfg(test)]
 mod path_mapping_tests {
     use super::*;
+
+    #[test]
+    fn map_result_paths_is_identity_without_mapper() {
+        let mut r = ActionResult::default();
+        r.output_files.push(OutputFile {
+            path: "bazel-out/k8-opt/bin/p/o.txt".into(),
+            ..Default::default()
+        });
+        let got = map_result_paths(&r, &Spawn::default());
+        assert_eq!(got.output_files[0].path, "bazel-out/k8-opt/bin/p/o.txt");
+    }
 
     #[test]
     fn results_round_trip_through_the_output_mapping() {

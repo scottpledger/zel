@@ -1381,4 +1381,35 @@ fn path_mapped_actions_hit_the_remote_cache_across_configurations() {
         "SAME"
     );
     assert_eq!(server.executions(), 1);
+    // A disk cache populated by one configuration serves the other (results are stored with
+    // mapped output paths).
+    let dc = tmp("pathmap-disk");
+    let dcs = format!("--disk_cache={}", dc.display());
+    let r_disk = runner(
+        &server,
+        true,
+        &["--remote_download_outputs=all", &dcs],
+        counting(),
+    );
+    std::fs::remove_file(ws.join("bazel-out/k8-fastbuild/bin/out.txt")).unwrap();
+    assert_eq!(
+        run(&r_disk, &mapped("k8-fastbuild"), &ws).runner_name,
+        "remote cache hit"
+    );
+    std::fs::remove_file(ws.join("bazel-out/k8-opt/bin/out.txt")).unwrap();
+    let disk_only = RemoteSpawnRunner::new(
+        RemoteOptions::from_source(&options_from_args(&["--remote_download_outputs=all", &dcs]))
+            .unwrap(),
+        None,
+        counting(),
+    )
+    .unwrap();
+    assert_eq!(
+        run(&disk_only, &mapped("k8-opt"), &ws).runner_name,
+        "disk cache hit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(ws.join("bazel-out/k8-opt/bin/out.txt")).unwrap(),
+        "SAME"
+    );
 }
