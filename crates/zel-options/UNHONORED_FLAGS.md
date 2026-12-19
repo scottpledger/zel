@@ -46,8 +46,6 @@ Honored (audited against `zel-server/src/exec_phase.rs`, `zel-exec`): `--subcomm
 
 Also honored: `--materialize_param_files`, `--test_keep_going`, `--test_strategy`, `--test_tmpdir`.
 
-Unhonored flags:
-
 Also honored (`DynamicSpawnStrategy`, `zel-exec/src/dynamic_scheduler.rs`): `--experimental_dynamic_local_load_factor`
 (local branches wait for a `ShrinkableSemaphore`-style permit: `--jobs` of them, or the available CPUs when the factor is
 positive, shrunk by queue length when it is below 1), `--experimental_dynamic_slow_remote_time` (a local branch that waited
