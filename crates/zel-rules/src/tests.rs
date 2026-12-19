@@ -2747,6 +2747,95 @@ nostack(name = "selected", expect_failure = select({"//conditions:default": "pla
 }
 
 #[test]
+fn analysis_testing_deps_limit_bounds_transitive_labels() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _leaf(ctx):
+    return [DefaultInfo()]
+leaf = rule(implementation = _leaf, attrs = {"deps": attr.label_list()})
+def _check(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+check_test = rule(
+    implementation = _check,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"leaf\", \"check_test\")\nleaf(name = \"c\")\nleaf(name = \"b\", deps = [\":c\"])\nleaf(name = \"a\", deps = [\":b\"])\ncheck_test(name = \"t\", dep = \":a\")\n",
+        ),
+    ]);
+    // t, a, b and c.
+    assert!(ws.analyze("//:t").is_ok());
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "3".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let e = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        e.contains(
+            "analysis test rule exceeded maximum dependency edge count. Count: 4. Limit is 3."
+        ),
+        "{e}"
+    );
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "4".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    assert!(r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .is_ok());
+}
+
+#[test]
+fn analysis_testing_deps_limit_follows_generated_files_to_their_rule() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _gen(ctx):
+    ctx.actions.write(ctx.outputs.out, "x")
+    return [DefaultInfo()]
+gen = rule(implementation = _gen, outputs = {"out": "%{name}.txt"}, attrs = {"deps": attr.label_list(allow_files = True)})
+def _check(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+check_test = rule(
+    implementation = _check,
+    analysis_test = True,
+    attrs = {"dep": attr.label(allow_files = True, cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"gen\", \"check_test\")\ngen(name = \"c\")\ngen(name = \"b\", deps = [\"c.txt\"])\ncheck_test(name = \"t\", dep = \":b\")\n",
+        ),
+    ]);
+    // t, b and c: the generated files stand for their rules.
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "2".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let e = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(e.contains("Count: 3. Limit is 2."), "{e}");
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "3".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    assert!(r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .is_ok());
+}
+
+#[test]
 fn analysis_test_cannot_depend_on_another_analysis_test() {
     let ws = Ws::new(&[
         (
