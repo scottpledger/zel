@@ -93,6 +93,14 @@ impl ResourceSet {
         }
     }
 
+    /// `ResourceSet.getResources()`: `cpu` (cores), `memory` (MB) and the extra resources.
+    pub fn to_map(&self) -> BTreeMap<String, f64> {
+        let mut m = self.extra.clone();
+        m.insert("cpu".to_string(), self.cpu);
+        m.insert("memory".to_string(), self.memory_mb);
+        m
+    }
+
     /// Applies one `cpu:<n>` / `resources:<name>:<amount>` execution requirement (a test tag, an
     /// `execution_requirements` key or an `exec_properties` key of the same form). Anything that does
     /// not start with one of the two prefixes is ignored; malformed or negative values are errors
@@ -626,6 +634,20 @@ mod tests {
         assert_eq!(
             convert_local_test_jobs("-1", &h).unwrap_err(),
             "Value '(-1.000000)' must be at least 0.000000."
+        );
+    }
+
+    #[test]
+    fn to_map_lists_cpu_memory_and_extras() {
+        let mut rs = ResourceSet::default_action();
+        rs.extra.insert("gpu".into(), 2.0);
+        assert_eq!(
+            rs.to_map(),
+            BTreeMap::from([
+                ("cpu".to_string(), 1.0),
+                ("gpu".to_string(), 2.0),
+                ("memory".to_string(), 250.0)
+            ])
         );
     }
 

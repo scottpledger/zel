@@ -55,6 +55,10 @@ pub struct SandboxOptions {
     /// overlaid with the `--experimental_sandbox_limits` assignments (`cpu` in cores, `memory`
     /// in MB). Applied to Linux sandboxes through cgroups.
     pub limits: BTreeMap<String, f64>,
+    /// `--experimental_sandbox_enforce_resources_regexp`: spawns whose mnemonic fully matches have their
+    /// requested resources enforced as cgroup limits, overriding `limits` (Java regex; empty matches nothing
+    /// useful, as in Bazel).
+    pub enforce_resources_regexp: String,
     /// `--incompatible_use_new_cgroup_implementation` (default true).
     pub use_new_cgroup_implementation: bool,
     pub fake_hostname: bool,
@@ -89,6 +93,7 @@ impl Default for SandboxOptions {
             force_allow_network: false,
             async_tree_delete_idle_threads: 0,
             limits: BTreeMap::new(),
+            enforce_resources_regexp: String::new(),
             use_new_cgroup_implementation: true,
             fake_hostname: false,
             fake_username: false,
@@ -1955,6 +1960,8 @@ pub struct SandboxRunner {
     tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
     /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
     cgroup_factory: Option<crate::cgroups::VirtualCgroupFactory>,
+    /// Compiled `--experimental_sandbox_enforce_resources_regexp`.
+    enforce_resources: Option<zel_util::java_regex::Regex>,
 }
 
 impl SandboxRunner {
@@ -1999,15 +2006,21 @@ impl SandboxRunner {
                 .map(|m| BTreeMap::from([("memory".to_string(), *m)]))
                 .unwrap_or_default()
         };
-        let cgroup_factory =
-            (kind == SandboxKind::Linux && cgroup_limits.values().any(|v| *v > 0.0)).then(|| {
-                crate::cgroups::VirtualCgroupFactory::new(
-                    "sandbox_",
-                    crate::cgroups::instance(),
-                    cgroup_limits,
-                    false,
-                )
-            });
+        // `sandboxOptions.enforceResources.matcher().test(mnemonic)`: a full match of the (DOTALL-less) regex.
+        let enforce_resources = (!options.enforce_resources_regexp.is_empty())
+            .then(|| zel_util::java_regex::Regex::new(&options.enforce_resources_regexp).ok())
+            .flatten();
+        let enforcing = options.use_new_cgroup_implementation && enforce_resources.is_some();
+        let cgroup_factory = (kind == SandboxKind::Linux
+            && (enforcing || cgroup_limits.values().any(|v| *v > 0.0)))
+        .then(|| {
+            crate::cgroups::VirtualCgroupFactory::new(
+                "sandbox_",
+                crate::cgroups::instance(),
+                cgroup_limits,
+                false,
+            )
+        });
         Self {
             kind,
             exec_root: exec_root.to_path_buf(),
@@ -2024,6 +2037,7 @@ impl SandboxRunner {
             stashes: Mutex::new(HashMap::new()),
             tree_deleter,
             cgroup_factory,
+            enforce_resources,
         }
     }
 
@@ -2513,6 +2527,15 @@ impl SandboxRunner {
             || requires_network(spawn, self.options.default_allow_network)
     }
 
+    /// Per-spawn cgroup limits: the spawn's requested resources when its mnemonic fully matches
+    /// `--experimental_sandbox_enforce_resources_regexp`, otherwise none (the factory defaults apply).
+    pub fn spawn_cgroup_limits(&self, spawn: &Spawn) -> BTreeMap<String, f64> {
+        match &self.enforce_resources {
+            Some(re) if re.full_match(&spawn.mnemonic) => spawn.local_resources.0.clone(),
+            _ => BTreeMap::new(),
+        }
+    }
+
     pub fn exec(&self, spawn: &Spawn) -> io::Result<SpawnResult> {
         self.exec_with(spawn, &crate::ExecHooks::default())
     }
@@ -2819,8 +2842,11 @@ impl SandboxRunner {
                 }
                 b.statistics_path = Some(stats_path.to_string_lossy().into_owned());
                 if let Some(f) = &self.cgroup_factory {
+                    // `LinuxSandboxedSpawnRunner`: the spawn's own resource request is enforced as its cgroup
+                    // limits when its mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+                    let spawn_limits = self.spawn_cgroup_limits(spawn);
                     let cg = io_context(
-                        f.create(id, &BTreeMap::new()),
+                        f.create(id, &spawn_limits),
                         "creating sandbox cgroup",
                         &layout.sandbox_path,
                     )?;
@@ -3267,6 +3293,45 @@ mod tests {
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn enforce_resources_regexp_selects_per_spawn_limits() {
+        let runner = |re: &str, new_impl: bool| {
+            let d = tmp("enforce-res");
+            SandboxRunner::new(
+                SandboxKind::Linux,
+                &d,
+                &d.join("base"),
+                SandboxOptions {
+                    enforce_resources_regexp: re.to_string(),
+                    use_new_cgroup_implementation: new_impl,
+                    ..Default::default()
+                },
+                BTreeMap::new(),
+                None,
+            )
+        };
+        let mut sp = spawn("true", &[], &[]);
+        sp.mnemonic = "TestRunner".into();
+        sp.local_resources = crate::LocalResources(BTreeMap::from([
+            ("cpu".to_string(), 3.0),
+            ("memory".to_string(), 10.0),
+        ]));
+        // The regex must match the whole mnemonic (`Matcher.matches`).
+        let r = runner("Test.*", true);
+        assert_eq!(r.spawn_cgroup_limits(&sp), sp.local_resources.0);
+        assert!(r.cgroup_factory.is_some());
+        assert!(runner("Test", true).spawn_cgroup_limits(&sp).is_empty());
+        sp.mnemonic = "Genrule".into();
+        assert!(runner("Test.*", true).spawn_cgroup_limits(&sp).is_empty());
+        // Unset: nothing enforced, and no factory is needed without default limits.
+        let none = runner("", true);
+        sp.mnemonic = "TestRunner".into();
+        assert!(none.spawn_cgroup_limits(&sp).is_empty());
+        assert!(none.cgroup_factory.is_none());
+        // The legacy cgroup implementation never enforces per-spawn resources.
+        assert!(runner("Test.*", false).cgroup_factory.is_none());
     }
 
     #[test]

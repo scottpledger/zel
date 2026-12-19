@@ -1101,6 +1101,11 @@ fn run_attempt(
         execution_info: info,
         kill_delay: exec.and_then(|e| e.runtime.kill_delay),
         client_env: Some(spec.base_env.client_env.clone()),
+        // The test's `cpu:N` / `resources:*` tags, enforced as cgroup limits for `TestRunner` when the
+        // mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+        local_resources: zel_sandbox::LocalResources(
+            exec.map(|e| e.resources.to_map()).unwrap_or_default(),
+        ),
         ..Default::default()
     };
     let execroot = PathFragment::create(&s(&spec.exec_root));

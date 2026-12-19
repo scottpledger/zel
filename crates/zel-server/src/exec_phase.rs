@@ -439,6 +439,8 @@ pub(crate) fn exec_config_with_env(
             }
             limits
         },
+        enforce_resources_regexp: opt_last(parsed, "experimental_sandbox_enforce_resources_regexp")
+            .unwrap_or_default(),
         use_new_cgroup_implementation: opt_bool(
             parsed,
             "incompatible_use_new_cgroup_implementation",
