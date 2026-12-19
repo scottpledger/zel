@@ -908,12 +908,27 @@ pub fn check_downloader_config_with_env(
 /// `info` builds a configuration and syncs package loading, which constructs the registries and
 /// rejects an invalid `--registry` URL (Bazel issue 24671) instead of crashing or succeeding.
 fn check_registry_flags(command: &str, args: &[String], workspace: &Path) -> Result<(), String> {
-    if command != "info" || !args.iter().any(|a| a.starts_with("--registry")) {
+    // Outside a workspace there is no configuration to build.
+    if command != "info" || workspace.as_os_str().is_empty() {
         return Ok(());
     }
+    // Parse unconditionally: `--invocation_policy` can also set `--registry`.
     let Ok(parsed) = ParsedCommandOptions::parse_for_command(command, args) else {
         return Ok(());
     };
+    // `InfoCommand` only builds the configuration (and syncs package loading) lazily, for the
+    // configuration-dependent keys, `--show_make_env`, or when every key is requested.
+    let needs_config = parsed.show_make_env
+        || parsed.targets.is_empty()
+        || parsed.targets.iter().any(|k| {
+            matches!(
+                k.as_str(),
+                "output_path" | "bazel-bin" | "bazel-genfiles" | "bazel-testlogs"
+            )
+        });
+    if !needs_config {
+        return Ok(());
+    }
     for raw_url in raw(&parsed, "registry") {
         // `RegistryFunction` expands `%workspace%` before URI parsing and strips trailing slashes.
         let expanded = crate::resolve::expand_registry_url(&raw_url, workspace);
