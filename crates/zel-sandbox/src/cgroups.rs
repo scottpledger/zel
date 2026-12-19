@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 
 /// A mounted cgroup pseudo-filesystem entry of `/proc/self/mounts` (`Mount`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -541,32 +541,38 @@ impl VirtualCgroup {
     }
 }
 
-static INSTANCE: OnceLock<Arc<VirtualCgroup>> = OnceLock::new();
+static INSTANCE: Mutex<Option<Arc<VirtualCgroup>>> = Mutex::new(None);
 
 /// `VirtualCgroup.getInstance`: the `blaze_<pid>_spawns.slice` cgroup that holds every spawn
-/// cgroup, created once per process; `NULL` off Linux or when no cgroup is usable.
+/// cgroup; `NULL` off Linux or when no cgroup is usable. Unlike Bazel's memoized supplier, a
+/// destroyed instance is recreated by the next call, so a later build in the same server doesn't
+/// reuse a slice whose directory (and enabled controllers) is gone.
 pub fn instance() -> Arc<VirtualCgroup> {
-    Arc::clone(INSTANCE.get_or_init(|| {
-        if !cfg!(target_os = "linux") {
-            return VirtualCgroup::null();
-        }
-        let root = match VirtualCgroup::create_root_from(
+    let mut slot = INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = slot.as_ref() {
+        return Arc::clone(i);
+    }
+    let created = if !cfg!(target_os = "linux") {
+        VirtualCgroup::null()
+    } else {
+        match VirtualCgroup::create_root_from(
             Path::new("/proc/self/mounts"),
             Path::new("/proc/self/cgroup"),
-        ) {
-            Ok(r) => r,
-            Err(_) => return VirtualCgroup::null(),
-        };
-        match root.create_child(&format!("blaze_{}_spawns.slice", std::process::id())) {
+        )
+        .and_then(|root| root.create_child(&format!("blaze_{}_spawns.slice", std::process::id())))
+        {
             Ok(c) => c,
             Err(_) => VirtualCgroup::null(),
         }
-    }))
+    };
+    *slot = Some(Arc::clone(&created));
+    created
 }
 
-/// `VirtualCgroup.deleteInstance`.
+/// `VirtualCgroup.deleteInstance`: destroys the slice; the next [`instance`] creates a new one.
 pub fn delete_instance() {
-    if let Some(i) = INSTANCE.get() {
+    let old = INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    if let Some(i) = old {
         i.destroy();
     }
 }
