@@ -633,14 +633,42 @@ impl ActionListener for ActionObserver {
             ));
         }
         if let (Some(log), true) = (&self.exec_log, a.is_spawn) {
+            // Digests and symlink targets come from the files as they are on disk now (inputs
+            // were materialized for the spawn, outputs were just produced).
+            let execroot = self.execroot.lock().unwrap().clone();
+            let digest_fn = zel_exec::digest::server_digest_function();
+            let describe = |path: &str, is_tool: bool| -> SpawnFile {
+                let mut f = SpawnFile {
+                    path: path.to_string(),
+                    is_tool,
+                    ..Default::default()
+                };
+                if execroot.is_empty() {
+                    return f;
+                }
+                let full = std::path::Path::new(&execroot).join(path);
+                // Follow symlinks: execroot inputs are usually links to the real files, and
+                // only a link that cannot be resolved is recorded by its target.
+                match std::fs::metadata(&full) {
+                    Ok(m) if m.is_file() => {
+                        if let Ok(h) = digest_fn.hex_file(&full) {
+                            f.hash = h;
+                            f.size = m.len() as i64;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(t) = std::fs::read_link(&full) {
+                            f.symlink_target = t.to_string_lossy().into_owned();
+                        }
+                    }
+                    _ => {}
+                }
+                f
+            };
             let files = |paths: &[(String, bool)]| -> Vec<SpawnFile> {
                 paths
                     .iter()
-                    .map(|(p, _)| SpawnFile {
-                        path: p.clone(),
-                        is_tool: a.tool_inputs.contains(p),
-                        ..Default::default()
-                    })
+                    .map(|(p, _)| describe(p, a.tool_inputs.contains(p)))
                     .collect()
             };
             let (remotable, cacheable, remote_cacheable) =
@@ -651,17 +679,17 @@ impl ActionListener for ActionObserver {
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
                 listed_outputs: a.outputs.clone(),
-                actual_outputs: if r.success {
-                    a.outputs
-                        .iter()
-                        .map(|p| SpawnFile {
-                            path: p.clone(),
-                            ..Default::default()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                // The outputs that actually exist, whether or not the spawn succeeded.
+                actual_outputs: a
+                    .outputs
+                    .iter()
+                    .filter(|p| {
+                        !execroot.is_empty()
+                            && std::fs::symlink_metadata(std::path::Path::new(&execroot).join(p))
+                                .is_ok()
+                    })
+                    .map(|p| describe(p, false))
+                    .collect(),
                 remotable,
                 cacheable,
                 remote_cacheable,
@@ -918,7 +946,11 @@ impl BuildObserver {
         profiler.log_simple_task(0, 0, ProfilerTask::PHASE, ProfilePhase::INIT.description);
 
         // Execution logs.
-        let exec_opts = ExecLogOptions::from_flags(&get);
+        let mut exec_opts = ExecLogOptions::from_flags(&get);
+        // Digests are computed with the server's digest function, so label them with it.
+        exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
+            .name()
+            .to_string();
         let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
