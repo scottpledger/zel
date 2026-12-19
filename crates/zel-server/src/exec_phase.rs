@@ -61,6 +61,15 @@ pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> b
     }
 }
 
+/// `--experimental_output_paths` (`CoreOptions.outputPathsMode`).
+pub(crate) fn output_paths_mode(
+    p: &ParsedCommandOptions,
+) -> zel_sandbox::path_mappers::OutputPathsMode {
+    opt_last(p, "experimental_output_paths")
+        .and_then(|v| zel_sandbox::path_mappers::OutputPathsMode::parse(&v))
+        .unwrap_or_default()
+}
+
 pub(crate) fn runfiles_enabled(p: &ParsedCommandOptions) -> bool {
     match opt_last(p, "enable_runfiles").as_deref() {
         None | Some("auto") => !cfg!(windows),
@@ -337,6 +346,26 @@ pub(crate) fn exec_config_with_env(
     );
     dynamic.local_lockfree_output = opt_bool(parsed, "experimental_local_lockfree_output", false);
     dynamic.debug = opt_bool(parsed, "debug_spawn_scheduler", false);
+    if let Some(v) = opt_last(parsed, "experimental_dynamic_slow_remote_time") {
+        dynamic.slow_remote_time_ms = zel_options::converters::convert_duration(&v)
+            .map_err(|e| flag_err("experimental_dynamic_slow_remote_time", &v, e.to_string()))?
+            .as_millis() as u64;
+    }
+    if let Some(v) = opt_last(parsed, "experimental_dynamic_local_load_factor") {
+        dynamic.local_load_factor = v.parse::<f64>().map_err(|_| {
+            flag_err(
+                "experimental_dynamic_local_load_factor",
+                &v,
+                format!("'{v}' is not a double"),
+            )
+        })?;
+    }
+    dynamic.exclude_tools = opt_bool(parsed, "experimental_dynamic_exclude_tools", true);
+    dynamic.jobs = jobs;
+    dynamic.num_cpus =
+        resources::ResourceManager::from_options(&local_resources, local_test_jobs, &host)?
+            .available_cpu
+            .max(1.0) as usize;
     zel_sandbox::set_local_retries_on_crash(
         opt_last(parsed, "experimental_local_retries_on_crash")
             .and_then(|v| v.parse::<i32>().ok())
@@ -1475,6 +1504,7 @@ pub(crate) fn prepare_execution(
             false,
         ),
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
+        output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
@@ -3031,6 +3061,7 @@ fn run_coverage_actions(
         cache_computed_file_digests: 50000,
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
+        output_paths_mode: output_paths_mode(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
@@ -4746,6 +4777,7 @@ pub(crate) fn run_tests(
                             java_compile: None,
                             deferred_command_line: None,
                             resource_set: Default::default(),
+                            owner_is_tool: false,
                         });
                     }
                     plans.push(ReportPlan {

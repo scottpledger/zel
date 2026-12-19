@@ -960,6 +960,7 @@ pub fn analyze_starlark_rule(
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(attr_errors),
+        required_defines: Mutex::new(Vec::new()),
         make_vars,
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -1662,6 +1663,7 @@ fn finish_target(
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
     ct.test_execution_platform = test_execution_platform;
+    ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;
     ct.exec_platform = st.inputs.exec_platform.clone();
     ct.exec_group_platforms = st.inputs.exec_group_platforms.clone();

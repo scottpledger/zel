@@ -667,7 +667,12 @@ fn ctx_method(
                 Some(v) => str_dict(v, "additional_substitutions")?,
                 None => BTreeMap::new(),
             };
-            let lookup = |n: &str| extra.get(n).cloned().or_else(|| st.make_vars.get(n).cloned());
+            let lookup = |n: &str| {
+                extra.get(n).cloned().or_else(|| {
+                    st.note_make_variable(n);
+                    st.make_vars.get(n).cloned()
+                })
+            };
             match expand_make_variables(&command, &lookup) {
                 Ok(s) => Ok(Value::String(s)),
                 Err(e) => {
@@ -751,7 +756,12 @@ fn ctx_method(
             }
             if let Some(extra) = make_vars {
                 let attr_s = attr_name.as_deref().unwrap_or("command");
-                let lookup = |n: &str| extra.get(n).cloned().or_else(|| st.make_vars.get(n).cloned());
+                let lookup = |n: &str| {
+                    extra.get(n).cloned().or_else(|| {
+                        st.note_make_variable(n);
+                        st.make_vars.get(n).cloned()
+                    })
+                };
                 cmd = expand_make_variables(&cmd, &lookup).map_err(|e| StarlarkError(format!("attribute {attr_s}: {e}")))?;
             }
             let exec_req: BTreeMap<String, String> = match arg(pos, kw, 6, "execution_requirements") {
@@ -2510,6 +2520,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(Vec::new()),
+        required_defines: Mutex::new(Vec::new()),
         make_vars: b.make_vars.clone(),
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),

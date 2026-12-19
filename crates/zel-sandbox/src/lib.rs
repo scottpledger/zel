@@ -864,6 +864,8 @@ pub struct Spawn {
     pub execution_platform: Option<String>,
     pub mnemonic: String,
     pub owner_label: String,
+    /// `ActionOwner.isBuildConfigurationForTool`: the owner is built in a tool (exec) configuration.
+    pub owner_is_tool: bool,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub inputs: Vec<PathFragment>,
@@ -1054,7 +1056,7 @@ impl Spawn {
             for (name, target) in &fs_in.symlinks {
                 add(
                     &mut out,
-                    fs_in.exec_path.get_relative(name),
+                    self.path_mapper.map(&fs_in.exec_path).get_relative(name),
                     ExpandedInput::File {
                         exec_path: target.clone(),
                         is_symlink: false,

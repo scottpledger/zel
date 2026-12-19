@@ -25,12 +25,14 @@ pub mod action_cache;
 pub mod bin_tools;
 pub mod buildjar;
 pub mod digest;
+pub mod dynamic_scheduler;
 pub mod file_cache;
 pub mod include_scanning;
 pub mod input_expander;
 pub mod java_compile;
 pub mod junit_runner;
 pub mod layout;
+pub mod path_mapping;
 pub mod resources;
 pub mod runfiles_tree;
 pub mod scheduler;
@@ -229,6 +231,32 @@ pub struct DynamicOptions {
     pub local_lockfree_output: bool,
     /// `--debug_spawn_scheduler`.
     pub debug: bool,
+    /// `--experimental_dynamic_exclude_tools`.
+    pub exclude_tools: bool,
+    /// `--experimental_dynamic_slow_remote_time` (ms): 0 disables.
+    pub slow_remote_time_ms: u64,
+    /// `--experimental_dynamic_local_load_factor`.
+    pub local_load_factor: f64,
+    /// `--jobs`, the permit count of the local-branch scheduler when the load factor is 0.
+    pub jobs: usize,
+    /// CPUs available for local execution (`--local_resources=cpu=`), the permit count when
+    /// the load factor is positive.
+    pub num_cpus: usize,
+    /// The local-branch scheduler, created on first use from the fields above.
+    pub scheduler: Arc<std::sync::OnceLock<dynamic_scheduler::LocalJobScheduler>>,
+}
+
+impl DynamicOptions {
+    fn local_scheduler(&self) -> &dynamic_scheduler::LocalJobScheduler {
+        self.scheduler.get_or_init(|| {
+            dynamic_scheduler::LocalJobScheduler::new(
+                self.num_cpus,
+                self.jobs,
+                self.local_load_factor,
+                std::time::Duration::from_millis(self.slow_remote_time_ms),
+            )
+        })
+    }
 }
 
 impl Default for DynamicOptions {
@@ -239,6 +267,12 @@ impl Default for DynamicOptions {
             cancel_remote_branch_on_local_win: true,
             local_lockfree_output: false,
             debug: false,
+            exclude_tools: true,
+            slow_remote_time_ms: 0,
+            local_load_factor: 0.0,
+            jobs: usize::MAX / 4,
+            num_cpus: usize::MAX / 4,
+            scheduler: Default::default(),
         }
     }
 }
@@ -794,6 +828,11 @@ impl ExecRuntime {
             // `maybeExecuteNonDynamically`.
             (None, Some(r)) => return self.run_strategy(r, spawn, execroot, fs, outer_hooks),
             (Some(l), None) => return self.run_strategy(l, spawn, execroot, fs, outer_hooks),
+            // `--experimental_dynamic_exclude_tools`: spawns built for a tool run remotely only
+            // (`maybeExecuteNonDynamically`).
+            (Some(_), Some(r)) if self.dynamic.exclude_tools && spawn.owner_is_tool => {
+                return self.run_strategy(r, spawn, execroot, fs, outer_hooks)
+            }
             (Some(l), Some(r)) => (l, r),
         };
         let race = Arc::new(Race {
@@ -857,7 +896,11 @@ impl ExecRuntime {
                 race.deliver(Branch::Remote, r);
             });
         }
-        std::thread::scope(|scope| {
+        // The permit of the local branch is held until the whole spawn is done
+        // (`DynamicSpawnStrategy.exec`'s `finally` releases it).
+        let local_permit: Mutex<Option<dynamic_scheduler::LocalPermit<'_>>> = Mutex::new(None);
+        let permit_slot = &local_permit;
+        let result = std::thread::scope(|scope| {
             let scope_done = Arc::new(AtomicBool::new(false));
             if let Some(outer_c) = outer_hooks.cancel.clone() {
                 let race_watch = race.clone();
@@ -884,6 +927,17 @@ impl ExecRuntime {
             let hooks = hooks_for(Branch::Local);
             let race2 = race.clone();
             scope.spawn(move || {
+                // `tryScheduleLocalJob`: the local branch waits for a scheduler permit first.
+                let Some(permit) = self
+                    .dynamic
+                    .local_scheduler()
+                    .acquire(&|| race2.is_cancelled(Branch::Local))
+                else {
+                    race2.local_finished();
+                    race2.deliver(Branch::Local, Err(zel_sandbox::cancelled_error()));
+                    return;
+                };
+                *permit_slot.lock().unwrap() = Some(permit);
                 let delay = self
                     .delay_local
                     .load(Ordering::SeqCst)
@@ -943,7 +997,9 @@ impl ExecRuntime {
             scope_done.store(true, Ordering::SeqCst);
             race.changed.notify_all();
             res
-        })
+        });
+        drop(local_permit.lock().unwrap().take());
+        result
     }
 
     /// Downloads the outputs known only by digest (`--remote_download_outputs`) for the given
@@ -1033,6 +1089,8 @@ pub struct ExecOptions {
     pub experimental_use_validation_aspect: bool,
     /// `--experimental_writable_outputs` (default `false`): output files/trees use `0755` when true, `0555` when false.
     pub writable_outputs: bool,
+    /// `--experimental_output_paths` (`CoreOptions.outputPathsMode`).
+    pub output_paths_mode: zel_sandbox::path_mappers::OutputPathsMode,
     /// Pre-configured tool runfiles trees, keyed by tool executable exec path.
     pub tool_runfiles: SharedMap<ToolRunfilesSpec>,
     /// Salt mixed into action cache keys (`ExecutorBuilder.setActionExecutionSalt`).
@@ -2721,6 +2779,14 @@ fn execute_action_with_rewind(
 
     let mut parts = action_key_parts(action);
     parts.action_execution_salt = opts.action_execution_salt.clone();
+    parts.path_mapping_guid = zel_sandbox::path_mappers::fingerprint_contribution(
+        zel_sandbox::path_mappers::effective_output_paths_mode(
+            opts.output_paths_mode,
+            &parts.mnemonic,
+            &parts.execution_info,
+        ),
+    )
+    .map(str::to_string);
     if let Some(rt) = &opts.runtime {
         if let Some(remote) = &rt.remote {
             parts.remote_cache_enabled = remote.has_cache();
@@ -3872,6 +3938,7 @@ fn execute_action_with_rewind(
                 let mut spawn = Spawn {
                     mnemonic: mnemonic.clone(),
                     owner_label: owner.canonical_form(),
+                    owner_is_tool: action.owner_is_tool(),
                     argv: argv_expanded.clone(),
                     env: env.clone(),
                     inputs: attempt_inputs,
@@ -3891,6 +3958,18 @@ fn execute_action_with_rewind(
                     ..Default::default()
                 };
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
+                // `PathMappers.create`: config-stripped execution paths.
+                let path_mapper = path_mapping::path_mapper_for_action(
+                    opts.output_paths_mode,
+                    mnemonic,
+                    execution_info,
+                    inputs,
+                    spawn_outputs,
+                    execroot,
+                    fs,
+                    opts.digest,
+                );
+                path_mapping::apply_path_mapper(&mut spawn, path_mapper, execroot, fs);
                 if let Err(err_msg) = spawn.parse_timeout() {
                     return Ok(fail(
                         vec![format!("ERROR: {loc}: {progress} failed: {err_msg}")],
@@ -5500,6 +5579,7 @@ mod tests {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            owner_is_tool: false,
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -5932,6 +6012,7 @@ mod tests {
                         java_compile: None,
                         deferred_command_line: None,
                         resource_set: Default::default(),
+                        owner_is_tool: false,
                     });
                 }
                 Ok(acts)

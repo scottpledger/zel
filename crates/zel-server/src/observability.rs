@@ -435,7 +435,9 @@ pub(crate) struct BuildObserver {
     /// `--experimental_record_skyframe_metrics`.
     record_skyframe_metrics: bool,
     /// `PackageMetricsModule` recorder, when `--experimental_publish_package_metrics_in_bep`.
-    package_metrics: Option<crate::package_metrics::SharedRecorder>,
+    package_metrics: crate::package_metrics::SharedRecorder,
+    /// `--experimental_publish_package_metrics_in_bep`.
+    publish_package_metrics: bool,
     /// `NetworkMetricsCollector` for this command (where the platform has counters).
     network: std::sync::Mutex<Option<crate::network_metrics::NetworkUsage>>,
     /// Worker pool counters at command start (`WorkerPoolStats` are per invocation).
@@ -970,20 +972,22 @@ impl BuildObserver {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
             .clamp(0, 3600);
-        let package_metrics = parse_bool("experimental_publish_package_metrics_in_bep", false)
-            .then(|| {
-                let top_n = get("log_top_n_packages")
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .unwrap_or(10);
-                let recorder = Arc::new(std::sync::Mutex::new(
-                    crate::package_metrics::PackageMetricsRecorder::new(
-                        parse_bool("record_metrics_for_all_packages", false),
-                        top_n,
-                    ),
-                ));
-                crate::package_metrics::install_listener(&recorder);
-                recorder
-            });
+        // `PackageMetricsModule.beforeCommand`: always record (for the INFO log lines).
+        let publish_package_metrics =
+            parse_bool("experimental_publish_package_metrics_in_bep", false);
+        let package_metrics = {
+            let top_n = get("log_top_n_packages")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(10);
+            let recorder = Arc::new(std::sync::Mutex::new(
+                crate::package_metrics::PackageMetricsRecorder::new(
+                    parse_bool("record_metrics_for_all_packages", false),
+                    top_n,
+                ),
+            ));
+            crate::package_metrics::install_listener(&recorder);
+            recorder
+        };
         let record_skyframe_metrics = parse_bool("experimental_record_skyframe_metrics", false);
         let memory_profile = get("memory_profile").is_some_and(|s| !s.is_empty());
         // `ActionCache.resetStatistics`: counters only describe this command.
@@ -1024,6 +1028,7 @@ impl BuildObserver {
             record_all_mnemonics,
             record_skyframe_metrics,
             package_metrics,
+            publish_package_metrics,
             network: std::sync::Mutex::new(
                 bep_enabled
                     .then(crate::network_metrics::NetworkUsage::start)
@@ -1897,9 +1902,16 @@ impl BuildObserver {
         if let Some(w) = self.watchdog.lock().unwrap().take() {
             w.stop();
         }
-        if self.package_metrics.is_some() {
-            // Stop collecting once loading is over; the recorder is read for the BEP below.
-            crate::package_metrics::remove_listener();
+        // Stop collecting once loading is over; the recorder is read for the BEP below.
+        crate::package_metrics::remove_listener();
+        // `PackageMetricsModule.afterCommand` -> `ExtremaPackageMetricsRecorder.loadingFinished`.
+        for line in self.package_metrics.lock().unwrap().log_lines() {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(&self.output_base),
+                std::process::id(),
+                zel_exec::layout::server_start_secs(),
+                &line,
+            );
         }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
@@ -2865,8 +2877,8 @@ impl BuildObserver {
         // PackageMetrics
         let mut pm = Msg::new("build_event_stream.BuildMetrics.PackageMetrics");
         pm.set_int("packages_loaded", st.packages_loaded);
-        if let Some(recorder) = &self.package_metrics {
-            for m in recorder.lock().unwrap().package_load_metrics() {
+        if self.publish_package_metrics {
+            for m in self.package_metrics.lock().unwrap().package_load_metrics() {
                 pm.set_msg("package_load_metrics", crate::package_metrics::to_msg(&m));
             }
         }

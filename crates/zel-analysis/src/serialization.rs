@@ -322,6 +322,7 @@ impl Encode for ActionAnalysisMetadata {
                 deferred_command_line,
                 resource_set,
                 execution_platform,
+                owner_is_tool,
             } => {
                 w.write_u8(0);
                 owner.encode(w)?;
@@ -339,7 +340,8 @@ impl Encode for ActionAnalysisMetadata {
                 java_compile.encode(w)?;
                 deferred_command_line.encode(w)?;
                 resource_set.encode(w)?;
-                execution_platform.encode(w)
+                execution_platform.encode(w)?;
+                owner_is_tool.encode(w)
             }
             ActionAnalysisMetadata::FileWriteAction {
                 owner,
@@ -439,6 +441,7 @@ impl Decode for ActionAnalysisMetadata {
                 deferred_command_line: Decode::decode(r)?,
                 resource_set: Decode::decode(r)?,
                 execution_platform: Decode::decode(r)?,
+                owner_is_tool: Decode::decode(r)?,
             },
             1 => ActionAnalysisMetadata::FileWriteAction {
                 owner: Decode::decode(r)?,
@@ -503,6 +506,7 @@ impl Encode for ConfiguredTarget {
         self.is_late_bound_alias.encode(w)?;
         self.created_in_symbolic_macro.encode(w)?;
         self.warnings.encode(w)?;
+        self.required_defines.encode(w)?;
         self.alias_targets.encode(w)?;
         encode_shared(self.actual.as_ref(), w)?;
         self.incompatible.encode(w)?;
@@ -610,6 +614,7 @@ impl Decode for ConfiguredTarget {
             is_late_bound_alias: Decode::decode(r)?,
             created_in_symbolic_macro: Decode::decode(r)?,
             warnings: Decode::decode(r)?,
+            required_defines: Decode::decode(r)?,
             alias_targets: Decode::decode(r)?,
             actual: decode_shared(r)?,
             incompatible: Decode::decode(r)?,
