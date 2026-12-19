@@ -882,7 +882,6 @@ pub fn check_downloader_config_with_env(
 ) -> Result<(), String> {
     check_repo_contents_cache_location(command, args, workspace, client_env)?;
     check_override_flags(command, args, workspace, client_env)?;
-    check_registry_flags(command, args, workspace)?;
     if !args.iter().any(|a| a.contains("downloader_config")) {
         return Ok(());
     }
@@ -905,31 +904,14 @@ pub fn check_downloader_config_with_env(
     crate::download::UrlRewriter::from_config_paths(workspace, &downloader_configs).map(|_| ())
 }
 
-/// `info` builds a configuration and syncs package loading, which constructs the registries and
-/// rejects an invalid `--registry` URL (Bazel issue 24671) instead of crashing or succeeding.
-fn check_registry_flags(command: &str, args: &[String], workspace: &Path) -> Result<(), String> {
-    // Outside a workspace there is no configuration to build.
-    if command != "info" || workspace.as_os_str().is_empty() {
-        return Ok(());
-    }
-    // Parse unconditionally: `--invocation_policy` can also set `--registry`.
-    let Ok(parsed) = ParsedCommandOptions::parse_for_command(command, args) else {
-        return Ok(());
-    };
-    // `InfoCommand` only builds the configuration (and syncs package loading) lazily, for the
-    // configuration-dependent keys, `--show_make_env`, or when every key is requested.
-    let needs_config = parsed.show_make_env
-        || parsed.targets.is_empty()
-        // The `<product>-bin|genfiles|testlogs` keys are named after `--product_name`.
-        || parsed.targets.iter().any(|k| {
-            ["-bin", "-genfiles", "-testlogs"]
-                .iter()
-                .any(|suffix| k.ends_with(suffix))
-        });
-    if !needs_config {
-        return Ok(());
-    }
-    for raw_url in raw(&parsed, "registry") {
+/// `info` builds a configuration and syncs package loading when it needs one, which constructs
+/// the registries and rejects an invalid `--registry` URL (Bazel issue 24671) instead of
+/// crashing or succeeding. Called by `info` once it knows that a configuration is needed.
+pub fn validate_registry_flags(
+    parsed: &ParsedCommandOptions,
+    workspace: &Path,
+) -> Result<(), String> {
+    for raw_url in raw(parsed, "registry") {
         // `RegistryFunction` expands `%workspace%` before URI parsing and strips trailing slashes.
         let expanded = crate::resolve::expand_registry_url(&raw_url, workspace);
         let url = expanded.trim_end_matches('/');
