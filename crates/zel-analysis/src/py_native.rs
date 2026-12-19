@@ -111,6 +111,8 @@ fn py_native(
             act.progress_message = Some(format!("Copying {} to {} (uncachable action)", jpath(&from), jpath(&to)));
             // `CopyWithoutCachingAction.executeUnconditionally()`.
             act.execute_unconditionally = true;
+            // Spawn-level caches (disk/remote) must not serve it either.
+            act.execution_requirements = [("no-cache".to_string(), String::new())].into_iter().collect();
             act.inputs = vec![from];
             act.outputs = vec![to];
             st.register(act)?;
