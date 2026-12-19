@@ -2802,7 +2802,7 @@ pub struct OutputGroupInfo {
     pub groups: BTreeMap<String, Vec<Artifact>>,
     /// The depset a group was declared with, by group name (`NestedSet` identity for the BEP's
     /// `NamedSetOfFiles` graph). Only groups whose files are exactly one depset have an entry;
-    /// not persisted, so a target restored from the analysis cache reports flat sets.
+    /// persisted with the target (ids of restored nodes are structural).
     pub nested: BTreeMap<String, Arc<NestedArtifacts>>,
 }
 
