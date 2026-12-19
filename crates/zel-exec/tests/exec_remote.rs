@@ -694,6 +694,7 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
+        xml_generator: None,
         streamed_out: None,
     };
 
