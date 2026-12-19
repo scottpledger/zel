@@ -58,17 +58,19 @@ fn aspect_stack(ct: &zel_analysis::ConfiguredTarget, aspect_name: &str) -> Vec<A
                 id.to_string(),
             ))?;
             let name = def.display_id();
-            let params = params
+            // `StarlarkDefinedAspect`: parameters are added in the aspect's attribute definition order.
+            let params = def
+                .attrs
                 .iter()
-                .filter_map(|(k, v)| {
-                    let v = match v {
+                .filter_map(|a| {
+                    let v = match params.get(&a.name)? {
                         zel_packages::AttrValue::Str(s) => s.clone(),
                         zel_packages::AttrValue::Int(i) => i.to_string(),
                         zel_packages::AttrValue::BigInt(i) => i.to_string(),
                         zel_packages::AttrValue::Bool(b) => b.to_string(),
                         _ => return None,
                     };
-                    Some((k.clone(), v))
+                    Some((a.name.clone(), v))
                 })
                 .collect();
             Some((name.clone(), AspectDesc { name, params }))

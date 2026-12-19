@@ -1460,7 +1460,7 @@ fn aquery_reports_aspect_descriptor_stack_with_parameters() {
         (
             "pkg/defs.bzl",
             "def _a1(target, ctx):\n    out = ctx.actions.declare_file(ctx.label.name + '.a1')\n    ctx.actions.write(out, 'a1')\n    return []\n\
-a1 = aspect(implementation = _a1, attrs = {'mode': attr.string(default = 'fast', values = ['fast', 'slow'])})\n\
+a1 = aspect(implementation = _a1, attrs = {'zmode': attr.string(default = 'fast', values = ['fast', 'slow']), 'amode': attr.string(default = 'x', values = ['x'])})\n\
 def _a2(target, ctx):\n    out = ctx.actions.declare_file(ctx.label.name + '.a2')\n    ctx.actions.write(out, 'a2')\n    return []\n\
 a2 = aspect(implementation = _a2, requires = [a1])\n\
 def _rule_impl(ctx):\n    pass\n\
@@ -1479,12 +1479,12 @@ leaf_rule = rule(implementation = _rule_impl)\n",
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(
         out.contains(
-            "  AspectDescriptors: [//pkg:defs.bzl%a2()\n    -> //pkg:defs.bzl%a1(mode='fast')]\n"
+            "  AspectDescriptors: [//pkg:defs.bzl%a2()\n    -> //pkg:defs.bzl%a1(zmode='fast', amode='x')]\n"
         ),
         "{out}"
     );
     assert!(
-        out.contains("  AspectDescriptors: [//pkg:defs.bzl%a1(mode='fast')]\n"),
+        out.contains("  AspectDescriptors: [//pkg:defs.bzl%a1(zmode='fast', amode='x')]\n"),
         "{out}"
     );
 }
