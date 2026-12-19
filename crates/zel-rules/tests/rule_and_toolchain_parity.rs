@@ -3178,3 +3178,48 @@ r = rule(implementation = _impl, attrs = {"dep": attr.label()})
         assert!(err.contains("Transitive visibility error"), "{bad}: {err}");
     }
 }
+
+#[test]
+fn transitive_visibility_propagates_through_generated_files() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tvgroup/BUILD",
+        "package_group(name = 'g', packages = ['//ok/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+r = rule(implementation = _impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "lib/BUILD",
+        "package(default_visibility = ['//visibility:public'], transitive_visibility = '//tvgroup:g')\ngenrule(name = 'gen', outs = ['out.txt'], cmd = 'true')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad/BUILD",
+        "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:out.txt')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let mut on = BuildConfigurationKey::target("k8", "fastbuild");
+    on.options.insert(
+        "experimental_enforce_transitive_visibility".into(),
+        "true".into(),
+    );
+    let err = resolver
+        .analyze(&Label::parse_canonical("//bad:user").unwrap(), &on)
+        .unwrap_err();
+    assert!(err.contains("Transitive visibility error"), "{err}");
+}

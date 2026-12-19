@@ -574,6 +574,16 @@ impl BuildConfigurationKey {
                 out.options.insert(name.to_string(), val.clone());
             }
         }
+        // Keep transitive visibility enforcement for noconfig targets (platforms, constraints).
+        if let Some(val) = self
+            .options
+            .get("experimental_enforce_transitive_visibility")
+        {
+            out.options.insert(
+                "experimental_enforce_transitive_visibility".to_string(),
+                val.clone(),
+            );
+        }
         out
     }
 

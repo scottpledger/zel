@@ -2061,8 +2061,19 @@ impl TargetResolver {
             self.me() as Arc<dyn DepResolver>,
             &self.config,
         )?;
-        if let Target::Rule(_) = &target {
-            self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?;
+        match &target {
+            Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
+            // A generated file carries its generating rule's requirement.
+            Target::OutputFile {
+                generating_rule, ..
+            } if cfg.bool_option("experimental_enforce_transitive_visibility", false) => {
+                let gen = self.analyze(generating_rule, cfg)?;
+                if let Some(v) = gen.providers.get(TRANSITIVE_VISIBILITY_PROVIDER) {
+                    ct.providers
+                        .insert(TRANSITIVE_VISIBILITY_PROVIDER.to_string(), v.clone());
+                }
+            }
+            _ => {}
         }
         if !ct.warnings.is_empty() {
             self.warnings
@@ -2364,9 +2375,12 @@ impl TargetResolver {
         }
         let mut groups: Vec<String> = Vec::new();
         if let Some(tv) = &pkg.args.transitive_visibility {
-            let is_group = self.package(tv.package_identifier()).ok().is_some_and(|p| {
-                matches!(p.targets.get(tv.name()), Some(Target::PackageGroup { .. }))
-            });
+            let is_group = matches!(
+                self.package(tv.package_identifier())?
+                    .targets
+                    .get(tv.name()),
+                Some(Target::PackageGroup { .. })
+            );
             if !is_group {
                 return Err(format!(
                     "Label '{}' in transitive_visibility does not refer to a package group",
