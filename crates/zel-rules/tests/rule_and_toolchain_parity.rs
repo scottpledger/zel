@@ -1961,6 +1961,7 @@ def _leaf_impl(ctx):
             hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values"),
             getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values", None),
             "valid_values" in repr(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in ctx.attr.ff[config_common.FeatureFlagInfo],
         ]),
         plat = str([
             hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label"),
@@ -2064,7 +2065,7 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
     );
     assert_eq!(
         fields["ffi"].as_str(),
-        Some("[\"x\", True, True, False, True, True, True, False, False, None, False]")
+        Some("[\"x\", True, True, False, True, True, True, False, False, None, False, False]")
     );
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(
