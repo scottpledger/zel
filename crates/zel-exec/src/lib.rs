@@ -198,7 +198,7 @@ pub struct ActionExecutionOutcome {
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
     /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
-    pub spawn_status: Option<SpawnStatus>,
+    pub spawn_status: Option<&'static str>,
 }
 
 impl ActionExecutionOutcome {
@@ -3149,7 +3149,7 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
-    let spawn_status: std::cell::Cell<Option<SpawnStatus>> = std::cell::Cell::new(None);
+    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
 
     let fail_ext = |messages: Vec<String>,
                     code: i32,
@@ -4159,8 +4159,9 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
-                spawn_status.set(Some(res.status));
-                outcome.spawn_status = Some(res.status);
+                let status_name = res.status.bazel_name(res.catastrophic);
+                spawn_status.set(Some(status_name));
+                outcome.spawn_status = Some(status_name);
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
