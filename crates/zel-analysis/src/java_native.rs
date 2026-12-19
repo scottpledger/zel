@@ -1745,6 +1745,7 @@ mod java_compile_lowering_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            configurations: Default::default(),
             subrule_scopes: Default::default(),
             aspect_subrules: Vec::new(),
             super_state: Default::default(),

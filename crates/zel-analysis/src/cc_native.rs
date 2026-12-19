@@ -240,7 +240,15 @@ fn cc_native(
         // `build_configuration` is not modelled (zel analyses a rule under one configuration).
         "wrap_link_actions" => {
             let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(|v| v.is_truthy());
-            Ok(Value::Host("actions".into(), if shareable { "0" } else { "link:0" }.into()))
+            // `build_configuration`: artifacts are rooted in that configuration's output directory.
+            let cfg_idx = match cc_kw(pos, kw, 1, "build_configuration").and_then(|v| st.configuration_of(v)) {
+                Some(cfg) => match st.configuration_value(&cfg) {
+                    Value::Host(_, id) => id,
+                    _ => "0".to_string(),
+                },
+                None => "0".to_string(),
+            };
+            Ok(Value::Host("actions".into(), if shareable { cfg_idx } else { format!("link:{cfg_idx}") }))
         }
         "actions2ctx_cheat" => Ok(Value::Host("ctx".into(), st.ctx_id.clone())),
         "rule_class" => Ok(Value::String(st.rule.rule_class.clone())),
@@ -387,8 +395,10 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
     // the bin root come from the *label's* repository, not the declaring rule's.
     let pkg = label.package_identifier().package_fragment().path_string().to_string();
     let rel = if pkg.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg}/_objs/{}/{output_name}", label.name()) };
+    // `configuration`: the compile output is rooted in that configuration's output directory.
+    let cfg = cc_kw(pos, kw, 3, "configuration").and_then(|v| st.configuration_of(v));
     let mut artifact = Artifact::derived_in_root_with_layout(
-        &st.cfg.mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+        &cfg.as_ref().unwrap_or(&st.cfg).mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
     );
     artifact.owner_label = st.label.clone();
     Ok(file_value(&artifact))
@@ -1364,6 +1374,64 @@ mod cc_native_tests {
     }
 
     #[test]
+    fn configuration_values_resolve_to_their_own_configuration() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&label);
+        let own = st.configuration_value(&st.cfg);
+        assert_eq!(own, Value::Host("configuration".into(), "0".into()));
+        let mut other_cfg = st.cfg.clone();
+        other_cfg.cpu = "other".into();
+        assert_ne!(other_cfg.mnemonic(), st.cfg.mnemonic());
+        let other = st.configuration_value(&other_cfg);
+        assert_eq!(other, Value::Host("configuration".into(), "1".into()));
+        // Asking again for the same configuration yields the same value.
+        assert_eq!(st.configuration_value(&other_cfg), other);
+        assert_eq!(st.configuration_of(&other), Some(other_cfg.clone()));
+        let bin = |v: &Value| match host_attr(&st, "configuration", "bin_dir", std::slice::from_ref(v)).unwrap() {
+            Value::Struct(s) => match s.get("path") { Ok(Value::String(p)) => p, o => panic!("{o:?}") },
+            v => panic!("{v:?}"),
+        };
+        assert!(bin(&own).contains(&st.cfg.mnemonic()));
+        assert!(bin(&other).contains(&other_cfg.mnemonic()));
+        assert!(!bin(&other).contains(&st.cfg.mnemonic()));
+    }
+
+    #[test]
+    fn cc_helpers_root_artifacts_in_the_passed_configuration() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = super::java_compile_lowering_tests::test_ctx_state(&label);
+        let mut other_cfg = st.cfg.clone();
+        other_cfg.cpu = "other".into();
+        let other = st.configuration_value(&other_cfg);
+        let own = st.configuration_value(&st.cfg);
+        let compile_out = |cfg: &Value| {
+            let kw = BTreeMap::from([
+                ("label".to_string(), Value::Label(label.clone())),
+                ("output_name".to_string(), Value::String("x.o".into())),
+                ("configuration".to_string(), cfg.clone()),
+            ]);
+            let v = cc_native(&st, &mut EvalContext::default(), "cc_internal.declare_compile_output_file", &[], &kw).unwrap().unwrap();
+            artifact_of(&v).unwrap().exec_path.path_string().to_string()
+        };
+        assert!(compile_out(&own).contains(&st.cfg.mnemonic()));
+        let o = compile_out(&other);
+        assert!(o.contains(&other_cfg.mnemonic()) && !o.contains(&st.cfg.mnemonic()), "{o}");
+
+        let link_out = |cfg: &Value| {
+            let kw = BTreeMap::from([
+                ("build_configuration".to_string(), cfg.clone()),
+                ("sharable_artifacts".to_string(), Value::Bool(true)),
+            ]);
+            let actions = cc_native(&st, &mut EvalContext::default(), "cc_internal.wrap_link_actions", &[Value::Host("actions".into(), "0".into())], &kw).unwrap().unwrap();
+            let v = actions_method(&st, &mut EvalContext::default(), "declare_shareable_artifact", &actions, &[Value::String("pkg/lib.so".into())], &BTreeMap::new()).unwrap();
+            artifact_of(&v).unwrap().exec_path.path_string().to_string()
+        };
+        assert!(link_out(&own).contains(&st.cfg.mnemonic()));
+        let l = link_out(&other);
+        assert!(l.contains(&other_cfg.mnemonic()) && !l.contains(&st.cfg.mnemonic()), "{l}");
+    }
+
+    #[test]
     fn wrap_link_actions_checks_package_prefix_unless_shareable() {
         let label = Label::parse_canonical("//pkg:rule").unwrap();
         let st = super::java_compile_lowering_tests::test_ctx_state(&label);
@@ -1833,6 +1901,7 @@ mod cc_native_tests {
             base_exec_group_platforms: BTreeMap::new(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            configurations: Default::default(),
             subrule_scopes: Default::default(),
             aspect_subrules: Vec::new(),
             super_state: Default::default(),

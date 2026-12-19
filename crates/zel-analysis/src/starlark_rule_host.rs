@@ -934,8 +934,10 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             }
         }
         "actions" => err(format!("'actions' value has no field or method '{attr}'")),
-        "configuration" => match attr {
-            "coverage_enabled" => Ok(Value::Bool(coverage_enabled(&st.cfg))),
+        "configuration" => {
+            let cfg = st.configuration_of(recv).ok_or_else(|| StarlarkError("invalid configuration".into()))?;
+            match attr {
+            "coverage_enabled" => Ok(Value::Bool(coverage_enabled(&cfg))),
             // `BuildConfigurationValue.getLocalShellEnvironment`: the fixed part of the action
             // environment (the variables inherited from the client are only known at execution).
             "default_shell_env" => Ok(mk_dict(
@@ -956,9 +958,9 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                     .collect(),
             )),
             "host_path_separator" => Ok(Value::String(if cfg!(windows) { ";" } else { ":" }.into())),
-            "short_id" => Ok(Value::String(st.cfg.short_hash())),
-            "bin_dir" => Ok(file_root_value(st.bin_dir(), ArtifactRoot::Bin)),
-            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir(), st.cfg.genfiles_root())),
+            "short_id" => Ok(Value::String(cfg.short_hash())),
+            "bin_dir" => Ok(file_root_value(st.bin_dir_in(&cfg), ArtifactRoot::Bin)),
+            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir_in(&cfg), cfg.genfiles_root())),
             // Methods are first-class values in Starlark: `ctx.configuration.stamp_binaries`
             // (rules_python reads it without calling it) is a (truthy) bound builtin.
             "stamp_binaries"
@@ -970,7 +972,8 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                 Ok(Value::BuiltinFunction(format!("host:method:configuration.{attr}")))
             }
             other => err(format!("'configuration' value has no field or method '{other}'")),
-        },
+        }
+        }
         "fragments" => fragment_value(st, attr),
         "toolchains" | "rule_toolchains" | "exec_group_toolchains" | "rule_exec_group_toolchains" => {
             if attr == "toolchain_types" {
