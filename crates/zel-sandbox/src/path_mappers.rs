@@ -105,8 +105,12 @@ pub fn fingerprint_contribution(mode: OutputPathsMode) -> Option<&'static str> {
 }
 
 /// `StrippingPathMapper.isOutputPath`.
+///
+/// Unlike Bazel (which would map `bazel-out/stable-status.txt` to `bazel-out/cfg`), requires a
+/// configuration segment and at least one more segment below it: files directly under the output
+/// root (build status files) are not configuration-qualified.
 fn is_output_path(path: &PathFragment, output_root: &PathFragment) -> bool {
-    path.starts_with(output_root)
+    path.starts_with(output_root) && path.segment_count() >= output_root.segment_count() + 2
 }
 
 /// `StrippingPathMapper.strip`: `bazel-out/k8-fastbuild/bin/x` -> `bazel-out/cfg/bin/x`.
@@ -121,7 +125,7 @@ pub fn strip(exec_path: &PathFragment) -> PathFragment {
 
 /// `StrippingPathMapper.map`: strips output paths, leaves everything else untouched.
 pub fn strip_if_output_path(path: &PathFragment, output_root: &PathFragment) -> PathFragment {
-    if is_output_path(path, output_root) && path.segment_count() >= 2 {
+    if is_output_path(path, output_root) {
         strip(path)
     } else {
         path.clone()
@@ -274,6 +278,14 @@ mod tests {
             "bazel-out/cfg/bin/tool"
         );
         assert_eq!(m.map(&pf("pkg/src.java")).path_string(), "pkg/src.java");
+        // Not configuration-qualified: build status files and the root itself.
+        for p in [
+            "bazel-out/stable-status.txt",
+            "bazel-out/k8-fastbuild",
+            "bazel-out",
+        ] {
+            assert_eq!(m.map(&pf(p)).path_string(), p);
+        }
         assert_eq!(
             m.map(&pf("external/repo/x.java")).path_string(),
             "external/repo/x.java"
@@ -331,6 +343,18 @@ mod tests {
         // The same input twice is not a collision.
         assert!(is_path_strippable(
             [input(&a, None), input(&a, None)],
+            &root
+        ));
+        // Status files directly under the root are ignored (and must not panic).
+        let st1 = pf("bazel-out/stable-status.txt");
+        let st2 = pf("bazel-out/volatile-status.txt");
+        let root_only = pf("bazel-out");
+        assert!(is_path_strippable(
+            [
+                input(&st1, None),
+                input(&st2, None),
+                input(&root_only, None)
+            ],
             &root
         ));
         // Source files never collide.
