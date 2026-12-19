@@ -732,7 +732,7 @@ mod tests {
             path: PathBuf::from("/a/b"),
         }];
         let vroot = VirtualCgroup::create_root(&mounts, &hs).unwrap();
-        assert_eq!(vroot.paths(), [parent.clone()]);
+        assert_eq!(vroot.paths(), std::slice::from_ref(&parent));
         assert!(vroot.cpu().is_some() && vroot.memory().is_some());
 
         let slice = vroot.create_child("blaze_1_spawns.slice").unwrap();
@@ -753,7 +753,7 @@ mod tests {
         );
         let cg = factory.create(7, &BTreeMap::new()).unwrap();
         let scope = slice_dir.join("sandbox_7.scope");
-        assert_eq!(cg.paths(), [scope.clone()]);
+        assert_eq!(cg.paths(), std::slice::from_ref(&scope));
         assert_eq!(
             fs::read_to_string(scope.join("memory.max")).unwrap(),
             (10 * 1024 * 1024).to_string()
@@ -770,7 +770,7 @@ mod tests {
         let cg2 = factory
             .create(8, &BTreeMap::from([("cpu".to_string(), 2.0)]))
             .unwrap();
-        assert_eq!(cg2.paths(), [scope2.clone()]);
+        assert_eq!(cg2.paths(), std::slice::from_ref(&scope2));
         assert_eq!(
             fs::read_to_string(scope2.join("cpu.max")).unwrap(),
             "200000 100000"
