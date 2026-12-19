@@ -49,7 +49,7 @@ struct AspectDesc {
 /// The descriptor stack of the actions of aspect `ct` (`AspectKey.getBaseKeys` chain): the aspect
 /// path up to and including the aspect named `aspect_name`, top of the stack first.
 fn aspect_stack(ct: &zel_analysis::ConfiguredTarget, aspect_name: &str) -> Vec<AspectDesc> {
-    let described: Vec<(String, AspectDesc)> = ct
+    let described: Vec<(std::sync::Arc<zel_packages::aspect::AspectDef>, AspectDesc)> = ct
         .aspect_path
         .iter()
         .filter_map(|(id, params)| {
@@ -73,20 +73,30 @@ fn aspect_stack(ct: &zel_analysis::ConfiguredTarget, aspect_name: &str) -> Vec<A
                     Some((a.name.clone(), v))
                 })
                 .collect();
-            Some((name.clone(), AspectDesc { name, params }))
+            Some((def, AspectDesc { name, params }))
         })
         .collect();
-    match described.iter().rposition(|(n, _)| n == aspect_name) {
-        Some(last) => described[..=last]
-            .iter()
-            .rev()
-            .map(|(_, d)| d.clone())
-            .collect(),
-        None => vec![AspectDesc {
+    let Some(owner) = described.iter().rposition(|(_, d)| d.name == aspect_name) else {
+        return vec![AspectDesc {
             name: aspect_name.to_string(),
             params: Vec::new(),
-        }],
+        }];
+    };
+    // `AspectKey.getBaseKeys`: only the earlier aspects the owner (transitively) sees belong to
+    // its descriptor stack; others on the path merely decorated the same dependency edge.
+    let mut included = vec![owner];
+    for i in (0..owner).rev() {
+        if included
+            .iter()
+            .any(|&j| zel_packages::aspect::aspect_sees_aspect(&described[j].0, &described[i].0))
+        {
+            included.push(i);
+        }
     }
+    included
+        .into_iter()
+        .map(|i| described[i].1.clone())
+        .collect()
 }
 
 /// Actions Bazel registers for executables (`RunfilesSupport`, `TestActionBuilder`) that zel's

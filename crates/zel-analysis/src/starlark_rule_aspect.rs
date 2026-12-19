@@ -72,29 +72,13 @@ fn target_matches_required_providers(ct: &ConfiguredTarget, groups: &[Vec<String
         })
 }
 
-fn aspect_requires_other(outer: &zel_packages::aspect::AspectDef, inner_id: usize) -> bool {
-    outer.requires.iter().any(|r| {
-        zel_packages::aspect::aspect_of(r).is_some_and(|d| d.id == inner_id || aspect_requires_other(&d, inner_id))
-    })
-}
+use zel_packages::aspect::{aspect_requires_other, aspect_sees_aspect};
 
 fn is_aspect_required_by_any(
     candidate_id: usize,
     selected: &[(Value, Arc<zel_packages::aspect::AspectDef>)],
 ) -> bool {
     selected.iter().any(|(_, d)| aspect_requires_other(d, candidate_id))
-}
-
-fn aspect_sees_aspect(
-    aspect: &zel_packages::aspect::AspectDef,
-    previous: &zel_packages::aspect::AspectDef,
-) -> bool {
-    aspect_requires_other(aspect, previous.id)
-        || (!aspect.required_aspect_providers.is_empty()
-            && aspect.required_aspect_providers.iter().any(|group| group.iter().all(|provider| {
-                let key = zel_packages::provider::resolve_provider_ref(provider);
-                previous.provides.iter().any(|p| zel_packages::provider::resolve_provider_ref(p) == key)
-            })))
 }
 
 /// Flattens `aspect_v` and its `requires` DAG into bottom-up order, checking for cycles
