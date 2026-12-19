@@ -2039,7 +2039,27 @@ impl TargetResolver {
             ));
         }
         if let Target::Rule(r) = &target {
-            self.check_rule_allowlists(r)?;
+            if let Err(e) = self.check_rule_allowlists(r) {
+                // Allowlist failures are rule errors: with `--allow_analysis_failures` they become
+                // an `AnalysisFailureInfo` target like any other failing rule analysis.
+                let rc = r.extra.rule_class.as_ref();
+                let is_analysis_test = rc
+                    .and_then(|rc| rc.starlark.as_ref())
+                    .and_then(|spec| spec.kwargs.get("analysis_test"))
+                    .is_some_and(|v| matches!(v, zel_starlark::Value::Bool(true)));
+                if cfg.bool_option("allow_analysis_failures", false) && !is_analysis_test {
+                    return Ok(zel_analysis::starlark_rule::make_analysis_failure_target(
+                        label,
+                        cfg,
+                        &r.rule_class,
+                        r.testonly,
+                        rc.is_some_and(|rc| rc.is_test),
+                        Some(e),
+                        Vec::new(),
+                    ));
+                }
+                return Err(e);
+            }
         }
         let mut ct = analyze_target_with(
             &target,
@@ -2343,8 +2363,9 @@ impl TargetResolver {
         if spec.allowlist_checkers.is_empty() {
             return Ok(());
         }
-        let definition = Label::parse_canonical(&spec.defined_in)
-            .map_err(|e| format!("invalid rule definition label '{}': {e}", spec.defined_in))?;
+        // Analysis tests are defined in their `BUILD` file, which has no `.bzl` label.
+        let definition =
+            Label::parse_canonical(&spec.defined_in).unwrap_or_else(|_| r.label.clone());
         for checker in &spec.allowlist_checkers {
             let group = zel_packages::allowlist::allowlist_attr_names(&checker.allowlist_attr)
                 .into_iter()

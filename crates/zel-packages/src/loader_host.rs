@@ -828,7 +828,10 @@ impl PackageLoader {
                         definition_stack: r.definition_stack.clone(),
                         initializers: r.initializers.clone(),
                         build_setting_flag: r.build_setting_flag,
-                        allowlist_checkers: Vec::new(),
+                        allowlist_checkers: crate::allowlist::function_transition_checkers(
+                            r.has_starlark_transition,
+                            owner.repository().name() == "_builtins",
+                        ),
                     }));
                     let arc = Arc::new(rc);
                     r.class = Some(arc.clone());

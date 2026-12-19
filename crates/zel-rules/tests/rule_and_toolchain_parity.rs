@@ -3099,4 +3099,13 @@ plain = rule(implementation = _impl)
         err.contains("Non-allowlisted use of Starlark transition"),
         "{err}"
     );
+    // With `--allow_analysis_failures` the failure is reported through `AnalysisFailureInfo`.
+    let mut failing_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    failing_cfg
+        .options
+        .insert("allow_analysis_failures".into(), "true".into());
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//bad:p").unwrap(), &failing_cfg)
+        .unwrap();
+    assert!(ct.providers.contains_key("AnalysisFailureInfo"));
 }
