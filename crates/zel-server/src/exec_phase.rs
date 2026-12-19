@@ -3177,6 +3177,8 @@ pub(crate) fn run_tests(
     let setup = PathBuf::from(input.output_base.path_string())
         .join("install/embedded_tools/tools/test/test-setup.sh");
     let _ = install_test_setup(&setup);
+    let xml_generator = setup.with_file_name("generate-xml.sh");
+    let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
     // Coverage mode: Bazel's collect_coverage.sh (verbatim) and the LCOV merger, overridden by flags if set.
     let coverage_tools = if input.coverage {
         let custom_support = opt_last(parsed, "coverage_support").and_then(|s| {
@@ -4322,6 +4324,7 @@ pub(crate) fn run_tests(
                     config_checksum: j.config_checksum.clone(),
                     cache_results,
                     exclusive: j.exclusive,
+                    xml_generator: Some(xml_generator.clone()),
                     streamed_out,
                 }),
             ),

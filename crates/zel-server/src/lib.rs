@@ -4073,6 +4073,11 @@ impl BlazeRuntime {
             if build_out.success {
                 if pattern_errors {
                     writeln_bytes(stderr, "ERROR: command succeeded, but there were errors parsing the target pattern");
+                } else if analysis_failed && analysis.loading_failed {
+                    writeln_bytes(
+                        stderr,
+                        "ERROR: command succeeded, but there were loading phase errors",
+                    );
                 } else if analysis_failed {
                     writeln_bytes(
                         stderr,

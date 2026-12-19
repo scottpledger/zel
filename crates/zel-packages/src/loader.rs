@@ -16,6 +16,7 @@
 //! [`Package`]s, mirroring `PackageFunction`, `PackageFactory`, `BzlLoadFunction`,
 //! `StarlarkNativeModule`, `RuleFactory` and `TargetRecorder`.
 
+use crate::allowlist::function_transition_checkers;
 use crate::attr::{
     convert_label, convert_plain, convert_value, convert_value_opt, infer_attribute, AttrType,
     AttrValue, Attribute, ConvertCtx, SelectPart,
@@ -276,6 +277,9 @@ struct RuleDef {
     parent_implementations: Vec<Value>,
     kwargs: BTreeMap<String, Value>,
     definition_stack: Vec<(String, String)>,
+    /// The rule (or its parent chain) uses a Starlark-defined transition
+    /// (`hasStarlarkDefinedTransition`).
+    has_starlark_transition: bool,
 }
 
 #[derive(Clone)]
@@ -3111,6 +3115,10 @@ impl PackageLoader {
                             definition_stack: r.definition_stack.clone(),
                             initializers: r.initializers.clone(),
                             build_setting_flag: r.build_setting_flag,
+                            allowlist_checkers: function_transition_checkers(
+                                r.has_starlark_transition,
+                                label.repository().name() == "_builtins",
+                            ),
                         }));
                         r.class = Some(Arc::new(rc));
                     }

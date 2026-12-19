@@ -1021,6 +1021,15 @@ pub fn analyze_starlark_rule(
     };
     ret.freeze();
 
+    // `RuleConfiguredTargetBuilder.build()`: allowlist checkers run once the implementation
+    // succeeded, so dependency, visibility and implementation errors are reported first.
+    if let Err(e) = st.inputs.resolver.check_rule_allowlists(rule) {
+        if allow_failure && !is_analysis_test {
+            return Ok(make_failure_target(Some(e), dep_failure_sets));
+        }
+        return Err(wrap(e));
+    }
+
     // 4. Providers.
     match finish_target(&st, &rc, rule, cfg, ret) {
         Ok(mut ct) => {

@@ -262,6 +262,9 @@ pub(crate) struct AnalysisOutcome {
     pub configured: Vec<ConfiguredTarget>,
     /// Labels whose analysis failed (`--keep_going` only).
     pub failed: Vec<String>,
+    /// Whether any analysis failure was a package-loading error
+    /// (`SkyframeAnalysisResult.hasLoadingError`).
+    pub loading_failed: bool,
     /// Roots analyzed successfully but excluded due to action conflicts.
     pub conflict_failed: HashSet<String>,
     /// Top-level targets skipped due to target-platform incompatibility (`target_compatible_with`).
@@ -1240,6 +1243,7 @@ impl BlazeRuntime {
         resolver.set_exec_aspects(exec_aspects, aspect_params.clone());
         let mut out_roots = Vec::new();
         let mut failed = Vec::new();
+        let mut loading_failed = false;
         let mut conflict_failed = HashSet::new();
         let mut skipped_incompatible = Vec::new();
         let build_tests_only = crate::exec_phase::opt_bool(parsed, "build_tests_only", false);
@@ -1426,6 +1430,7 @@ impl BlazeRuntime {
         for label in &root_labels {
             if let Ok(pkg) = loader.load_package(label.package_identifier()) {
                 if pkg.contains_errors && parsed.keep_going {
+                    loading_failed = true;
                     let l = label.canonical_form();
                     writeln_bytes(
                         stderr,
@@ -1589,6 +1594,11 @@ impl BlazeRuntime {
                 }
                 Err(e) => {
                     let l = effective_label.canonical_form();
+                    // `NoSuchPackageException` is a loading error too. (`no such target` is not matched:
+                    // rules such as `constraint_setting` report it as a plain analysis error.)
+                    if e.contains("error loading package '") || e.contains("no such package '") {
+                        loading_failed = true;
+                    }
                     let rep = zel_rules::failure::analysis_failure(
                         &e,
                         &effective_label,
@@ -2099,6 +2109,7 @@ impl BlazeRuntime {
             roots: out_roots,
             configured,
             failed,
+            loading_failed,
             conflict_failed,
             skipped_targets,
             skipped_incompatible,

@@ -84,21 +84,16 @@ impl BlazeRuntime {
         stdout: &mut Vec<u8>,
         stderr: &mut Vec<u8>,
     ) -> ExitCode {
-        // The client's `--version` fast path forwards `--startup_version`.
-        let filtered: Vec<String> = args
-            .iter()
-            .filter(|a| *a != "--startup_version")
-            .cloned()
-            .collect();
-        let parsed = match ParsedCommandOptions::parse_for_command("version", &filtered) {
+        let parsed = match ParsedCommandOptions::parse_for_command("version", args) {
             Ok(p) => p,
             Err(e) => {
                 writeln_bytes(stderr, &e.format_bazel_error());
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let gnu = args.iter().any(|a| a == "--startup_version")
-            || parsed.get_bool("gnu_format").unwrap_or(false);
+        // `--startup_version` is not a `version` option; the client prints the version for
+        // `--version` before the server runs, so the server rejects it as an unknown option.
+        let gnu = parsed.get_bool("gnu_format").unwrap_or(false);
         // `@Command(allowResidue = false)`: `OptionsParser.parse` rejects any residue with
         // "Unrecognized arguments: <residue>" (all of it, space separated).
         if !parsed.targets.is_empty() {

@@ -983,6 +983,13 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
+            if matches!(attr, "constraint_settings" | "get" | "has" | "has_constraint_value")
+                && !st.cfg.bool_option("experimental_platforms_api", false)
+            {
+                return err(format!(
+                    "'ConstraintCollection.{attr}' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_platforms_api"
+                ));
+            }
             match attr {
                 "constraint_settings" => Ok(mk_list(crate::constraint_collection_settings(&cc))),
                 "get" | "has" | "has_constraint_value" => {
