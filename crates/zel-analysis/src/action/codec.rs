@@ -302,6 +302,7 @@ impl Encode for Action {
         self.owner.encode(w)?;
         self.owner_kind.encode(w)?;
         self.owner_config.encode(w)?;
+        self.owner_is_tool.encode(w)?;
         self.mnemonic.encode(w)?;
         self.progress_message.encode(w)?;
         self.env.encode(w)?;
@@ -342,6 +343,7 @@ impl Decode for Action {
             owner: Decode::decode(r)?,
             owner_kind: Decode::decode(r)?,
             owner_config: Decode::decode(r)?,
+            owner_is_tool: Decode::decode(r)?,
             mnemonic: Decode::decode(r)?,
             progress_message: Decode::decode(r)?,
             env: Decode::decode(r)?,

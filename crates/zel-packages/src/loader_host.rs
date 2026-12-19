@@ -1592,15 +1592,17 @@ impl PackageLoader {
         op: GlobOp,
         allow_empty: bool,
     ) -> Result<Vec<String>, StarlarkError> {
-        let (pkg_id, pkg_dir, is_root_pkg) = {
+        let (pkg_id, pkg_dir, is_root_pkg, cost_holder) = {
             let s = st.lock().unwrap();
             (
                 s.id.clone(),
                 s.pkg_dir.clone(),
                 s.id.repository().is_main() && s.id.package_fragment().is_empty(),
+                Arc::clone(&s.glob_cost),
             )
         };
         let gctx = GlobContext {
+            cost: Some(&*cost_holder),
             fs: self.fs(),
             package_dir: &pkg_dir,
             skip_convenience_symlinks: is_root_pkg,

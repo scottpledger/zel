@@ -845,6 +845,7 @@ fn apply_aspect_path(
                     .cloned()
                     .collect(),
             ),
+            required_defines: Mutex::new(Vec::new()),
             make_vars,
             frozen: Mutex::new(false),
             ctx_id: crate::starlark_rule::next_ctx_id(),

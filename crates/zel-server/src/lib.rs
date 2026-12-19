@@ -306,6 +306,8 @@ pub struct BlazeRuntime {
     client_env: Mutex<Arc<BTreeMap<String, String>>>,
     /// Startup options of the command being dispatched (`OptionsParsed`).
     startup_options: Mutex<Vec<String>>,
+    /// `RunRequest.invocation_policy` of the running command (`GotOptionsEvent.invocationPolicy`).
+    invocation_policy: Mutex<String>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
@@ -593,6 +595,7 @@ impl BlazeRuntime {
             command_lock: Mutex::new(()),
             client_env: Mutex::new(Arc::new(BTreeMap::new())),
             startup_options: Mutex::new(Vec::new()),
+            invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -607,6 +610,13 @@ impl BlazeRuntime {
     /// The client environment of the running command (`CommandEnvironment.getClientEnv`).
     pub(crate) fn startup_options(&self) -> Vec<String> {
         self.startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn invocation_policy(&self) -> String {
+        self.invocation_policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -821,6 +831,10 @@ impl BlazeRuntime {
             .startup_options
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = startup.clone();
+        *self
+            .invocation_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = req.invocation_policy.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
@@ -1574,6 +1588,7 @@ impl BlazeRuntime {
         );
         obs.set_skyframe_executor(self.skyframe.clone());
         obs.set_startup_options(&self.startup_options());
+        obs.set_invocation_policy(&self.invocation_policy());
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),

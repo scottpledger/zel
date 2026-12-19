@@ -2687,6 +2687,66 @@ bin = rule(implementation = _bin, fragments = ["cpp", "platform"], attrs = {"src
 }
 
 #[test]
+fn expect_failure_matches_the_whole_failure_message() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _failing(ctx):
+    fail("boom happened")
+def _fine(ctx):
+    return [DefaultInfo()]
+failing = rule(implementation = _failing)
+fine = rule(implementation = _fine)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"load(":defs.bzl", "failing", "fine")
+failing(name = "caught", expect_failure = ".*boom.*")
+failing(name = "partial", expect_failure = "boom")
+fine(name = "unexpected_ok", expect_failure = "boom")
+"#,
+        ),
+    ]);
+    let r = ws.analyze("//:caught");
+    assert!(r.is_ok(), "{:?}", r.err());
+    // `String.matches` needs the pattern to cover the whole message.
+    assert!(ws.analyze("//:partial").is_err());
+    let e = ws.analyze("//:unexpected_ok").unwrap_err();
+    assert!(e.contains("Expected failure not found: boom"), "{e}");
+}
+
+#[test]
+fn expect_failure_handles_select_multiline_and_no_stack_trace() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _multi(ctx):
+    fail("first\nError in second")
+def _nostack(ctx):
+    fail("plain message", stack_trace = False)
+multi = rule(implementation = _multi)
+nostack = rule(implementation = _nostack)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"load(":defs.bzl", "multi", "nostack")
+multi(name = "multi", expect_failure = "first\nError in second")
+nostack(name = "nostack", expect_failure = "plain message")
+nostack(name = "selected", expect_failure = select({"//conditions:default": "plain message"}))
+"#,
+        ),
+    ]);
+    for t in ["//:multi", "//:nostack", "//:selected"] {
+        let r = ws.analyze(t);
+        assert!(r.is_ok(), "{t}: {:?}", r.err());
+    }
+}
+
+#[test]
 fn analysis_test_cannot_depend_on_another_analysis_test() {
     let ws = Ws::new(&[
         (

@@ -46,10 +46,14 @@ Honored (audited against `zel-server/src/exec_phase.rs`, `zel-exec`): `--subcomm
 
 Also honored: `--materialize_param_files`, `--test_keep_going`, `--test_strategy`, `--test_tmpdir`.
 
-Unhonored flags:
-- `--experimental_dynamic_slow_remote_time`, `--experimental_dynamic_local_load_factor`,
-  `--experimental_dynamic_exclude_tools`: dynamic-execution scheduler tuning (no thread limiter / tool configuration info).
-  Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and finishes in the background.
+Also honored (`DynamicSpawnStrategy`, `zel-exec/src/dynamic_scheduler.rs`): `--experimental_dynamic_local_load_factor`
+(local branches wait for a `ShrinkableSemaphore`-style permit: `--jobs` of them, or the available CPUs when the factor is
+positive, shrunk by queue length when it is below 1), `--experimental_dynamic_slow_remote_time` (a local branch that waited
+longer than this is scheduled before newer ones) and `--experimental_dynamic_exclude_tools` (spawns of targets built in the
+exec configuration run remotely only). Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and
+finishes in the background.
+
+Unhonored flags: none known in this group.
 
 ---
 

@@ -320,7 +320,7 @@ fn action_cache_check_up_to_date_and_digest_function() {
     assert_eq!(code, 0, "{out}");
     let (code, out) = w.zel(&["--digest_function=MD5"], &["build", "//pkg:ok"]);
     assert_eq!(code, 2, "{out}");
-    assert!(out.contains("'MD5' is not a valid hash function. Possible values are: BLAKE3, SHA-1, SHA-256, SHA-384, SHA-512"), "{out}");
+    assert!(out.contains("'MD5' is not a valid hash function. Possible values are: BLAKE3, GITSHA1, SHA-1, SHA-256, SHA-384, SHA-512"), "{out}");
 }
 
 #[test]

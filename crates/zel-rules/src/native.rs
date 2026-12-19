@@ -1332,6 +1332,8 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         }
     };
     let singleton_err: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
+    // `RuleContext.getRequiredConfigFragments`: `--define` variables the command looked up.
+    let looked_up_defines: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let lookup = |name: &str| -> Option<String> {
         match name {
             "SRCS" => Some(norm_make_path(
@@ -1375,19 +1377,26 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             } else {
                 rule_dir.clone()
             })),
-            other => n
-                .cfg
-                .user_defines
-                .get(other)
-                .cloned()
-                .or_else(|| tc_make_vars.get(other).cloned())
-                .or_else(|| match other {
-                    "BINDIR" => Some(norm_make_path(bin_dir.clone())),
-                    "GENDIR" => Some(norm_make_path(genfiles_dir.clone())),
-                    "COMPILATION_MODE" => Some(n.cfg.compilation_mode.clone()),
-                    "TARGET_CPU" => Some(target_cpu.clone()),
-                    _ => None,
-                }),
+            other => {
+                if n.cfg.user_defines.contains_key(other) {
+                    let mut seen = looked_up_defines.borrow_mut();
+                    if !seen.iter().any(|d| d == other) {
+                        seen.push(other.to_string());
+                    }
+                }
+                n.cfg
+                    .user_defines
+                    .get(other)
+                    .cloned()
+                    .or_else(|| tc_make_vars.get(other).cloned())
+                    .or_else(|| match other {
+                        "BINDIR" => Some(norm_make_path(bin_dir.clone())),
+                        "GENDIR" => Some(norm_make_path(genfiles_dir.clone())),
+                        "COMPILATION_MODE" => Some(n.cfg.compilation_mode.clone()),
+                        "TARGET_CPU" => Some(target_cpu.clone()),
+                        _ => None,
+                    })
+            }
         }
     };
     let expanded_cmd =
@@ -1481,6 +1490,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         wa.outputs.push(art.clone());
         wa.owner_kind = "genrule".to_string();
         wa.owner_config = n.cfg.short_hash();
+        wa.owner_is_tool = n.cfg.is_exec;
         wa.exec_platform = Some(selected_exec_platform.clone());
         extra_actions.push(wa);
         art
@@ -1639,6 +1649,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
     action.exec_platform = Some(selected_exec_platform);
     action.use_default_shell_env = true;
     action.owner_config = n.cfg.short_hash();
+    action.owner_is_tool = n.cfg.is_exec;
     if let Some(ep) = resolved_exec_plat {
         action.exec_platform = Some(ep);
     }
@@ -1661,6 +1672,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         executable,
         extra_actions,
     )?;
+    ct.required_defines = looked_up_defines.into_inner();
     let include = n.cfg.bool_option("collect_code_coverage", false)
         && zel_analysis::starlark_rule::should_include_local_sources(n.cfg, label, false);
     let include_generated = n.cfg.bool_option(
