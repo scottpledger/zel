@@ -47,7 +47,7 @@ impl std::fmt::Display for FileCacheError {
 
 impl From<FileCacheError> for io::Error {
     fn from(e: FileCacheError) -> Self {
-        io::Error::new(io::ErrorKind::Other, e.to_string())
+        io::Error::other(e.to_string())
     }
 }
 

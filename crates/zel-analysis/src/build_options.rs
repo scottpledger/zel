@@ -1177,7 +1177,7 @@ impl BuildOptions {
         }
         // `starlarkOptionsMap`: sorted by Label (`(repo, package, name)`), so `//a:b/c` sorts before `//a/b:a`.
         let mut starlark_sorted: Vec<(&String, &String)> = self.starlark.iter().collect();
-        starlark_sorted.sort_by(|(a, _), (b, _)| label_sort_key(a).cmp(&label_sort_key(b)));
+        starlark_sorted.sort_by_key(|(a, _)| label_sort_key(a));
         add_string(
             &mut buf,
             &map_to_cache_key(starlark_sorted.into_iter().map(|(k, v)| {
@@ -1206,7 +1206,7 @@ impl BuildOptions {
                 .or_insert_with(|| def_scope.to_string());
         }
         let mut scopes_sorted: Vec<(&String, &String)> = scopes.iter().collect();
-        scopes_sorted.sort_by(|(a, _), (b, _)| label_sort_key(a).cmp(&label_sort_key(b)));
+        scopes_sorted.sort_by_key(|(a, _)| label_sort_key(a));
         add_string(
             &mut buf,
             &map_to_cache_key(

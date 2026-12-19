@@ -1265,10 +1265,7 @@ fn should_fall_back(status: &BlazeJavacStatus, diagnostics: &str) -> bool {
             }
             // If all error lines are JSpecify `[nullness] `, do not fall back.
             let err_lines: Vec<&str> = trimmed.lines().filter(|l| l.contains("error:")).collect();
-            if !err_lines.is_empty() && err_lines.iter().all(|l| l.contains("error: [nullness] ")) {
-                return false;
-            }
-            true
+            !(!err_lines.is_empty() && err_lines.iter().all(|l| l.contains("error: [nullness] ")))
         }
     }
 }

@@ -961,6 +961,16 @@ impl ExecRuntime {
 
     /// End-of-build cleanup (`SandboxModule.afterCommand`, `--worker_quit_after_build`).
     pub fn after_command(&self, quit_workers: bool) {
+        // Asynchronous sandbox deletions may still be running: ramp the pool up to the configured
+        // number of idle threads so the backlog drains quickly.
+        if let Some(n) = self
+            .sandbox_runners
+            .iter()
+            .map(|r| r.async_tree_delete_idle_threads())
+            .max()
+        {
+            zel_sandbox::tree_deleter::ramp_up_after_command(n);
+        }
         if !self.sandbox_debug {
             for r in &self.sandbox_runners {
                 let _ = r.cleanup_sandbox_base();

@@ -9,6 +9,7 @@ name = "zel-server"
 path = "src/main.rs"
 
 [dependencies]
+libc = { workspace = true }
 zel-analysis = { workspace = true }
 zel-bazel-tools = { workspace = true }
 zel-bzlmod = { workspace = true }

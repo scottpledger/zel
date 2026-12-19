@@ -2467,7 +2467,7 @@ impl EvalContext {
                     Ok(Value::String(res))
                 }
                 (Value::String(fmt_str), single) => {
-                    let res = percent_format(fmt_str, &[single.clone()], None)
+                    let res = percent_format(fmt_str, std::slice::from_ref(single), None)
                         .map_err(|e| with_loc(e, loc))?;
                     Ok(Value::String(res))
                 }

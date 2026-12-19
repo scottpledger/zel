@@ -4806,7 +4806,7 @@ impl PackageLoader {
                     Some((_, def_pkg, _)) => def_pkg.clone(),
                 };
                 let site = Label::create(loc_pkg, "__pkg__").unwrap();
-                let mut out: Vec<Label> = if parsed.iter().any(|l| *l == public) {
+                let mut out: Vec<Label> = if parsed.contains(&public) {
                     vec![public.clone()]
                 } else {
                     let mut o: Vec<Label> =
@@ -5618,7 +5618,7 @@ fn dedup_location(msg: &str) -> String {
 /// `undocumented("internal")` `generator_*` ones).
 fn no_such_attribute(label: &Label, k: &str, rc: &RuleClass) -> String {
     let mut best: Option<&String> = None;
-    let mut best_d = std::cmp::min(5, (k.chars().count() + 1) / 2);
+    let mut best_d = std::cmp::min(5, k.chars().count().div_ceil(2));
     let input = k.to_lowercase();
     for cand in &rc.attr_order {
         if cand.starts_with('$') || cand.starts_with(':') || cand.starts_with("generator_") {

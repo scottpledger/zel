@@ -533,7 +533,7 @@ fn repo_definition(
         };
         candidates.push((unique.len(), id, rest));
     }
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     let mut original_name = None;
     for (_, id, rest) in &candidates {
         let owns = ext_info
