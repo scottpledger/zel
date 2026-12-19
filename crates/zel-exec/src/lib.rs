@@ -3887,6 +3887,7 @@ fn execute_action_with_rewind(
                     tool_inputs,
                     symlink_inputs,
                     client_env: Some(opts.client_env.clone()),
+                    execution_platform: execution_platform.clone(),
                     ..Default::default()
                 };
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
