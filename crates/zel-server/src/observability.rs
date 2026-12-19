@@ -720,6 +720,7 @@ impl BuildObserver {
         command: &str,
         output_base: &str,
         workspace_dir: &str,
+        working_dir: &str,
         fallback_invocation_id: Option<&str>,
         client_env: &std::collections::BTreeMap<String, String>,
     ) -> Self {
@@ -951,6 +952,43 @@ impl BuildObserver {
         exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
             .name()
             .to_string();
+        // `ExecutionLogModule.beforeCommand`: at most one format may be requested.
+        let exec_formats = [
+            &exec_opts.json_file,
+            &exec_opts.binary_file,
+            &exec_opts.compact_file,
+        ]
+        .iter()
+        .filter(|f| f.is_some())
+        .count();
+        if exec_formats > 1 {
+            setup_errors.push(
+                "--execution_log_binary_file, --execution_log_json_file and --execution_log_compact_file are mutually exclusive"
+                    .to_string(),
+            );
+            exec_opts.json_file = None;
+            exec_opts.binary_file = None;
+            exec_opts.compact_file = None;
+        }
+        // Relative log paths are resolved against the client's working directory.
+        let exec_base = if working_dir.is_empty() {
+            workspace_dir
+        } else {
+            working_dir
+        };
+        for f in [
+            &mut exec_opts.json_file,
+            &mut exec_opts.binary_file,
+            &mut exec_opts.compact_file,
+        ] {
+            if let Some(p) = f.as_mut() {
+                // Bazel does no `~` expansion here: relative paths are plain client-cwd paths.
+                *p = std::path::Path::new(exec_base)
+                    .join(&*p)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
         let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
@@ -3786,7 +3824,6 @@ mod tests {
                 &format!("--build_event_text_file={}", r("bep.txt")),
                 &format!("--profile={}", r("prof.gz")),
                 "--build_event_publish_all_actions",
-                &format!("--execution_log_json_file={}", r("exec.json")),
                 &format!("--execution_log_compact_file={}", r("exec.zst")),
                 "//p:ok",
             ],
@@ -3837,14 +3874,7 @@ mod tests {
                 && json.contains("\"type\":\"Genrule\""),
             "{json}"
         );
-        // Execution logs: JSON lines and a zstd-framed compact log.
-        let exec = std::fs::read_to_string(root.join("exec.json")).unwrap();
-        assert_eq!(exec.lines().count(), 1, "{exec}");
-        assert!(
-            exec.contains("\"mnemonic\":\"Genrule\"")
-                && exec.contains("\"targetLabel\":\"//p:ok\""),
-            "{exec}"
-        );
+        // Execution log: a zstd-framed compact log.
         let z = std::fs::read(root.join("exec.zst")).unwrap();
         let raw = zel_events::exec_log::zstd_unstore(&z).unwrap();
         assert!(!raw.is_empty());
@@ -4126,6 +4156,7 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             Some("99999999-9999-4999-8999-999999999999"),
             &env,
         );
@@ -4143,6 +4174,7 @@ mod tests {
             Some(&parsed_empty),
             "build",
             &ob,
+            "",
             "",
             Some(env_inv),
             &env,
@@ -4162,10 +4194,53 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             None,
             &env,
         );
         assert!(is_valid_uuid_v4(obs_auto.invocation_id()));
+
+        // Execution log formats are mutually exclusive and relative paths use the client cwd.
+        let both = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[
+                "--execution_log_json_file=a.json".to_string(),
+                "--execution_log_compact_file=a.zst".to_string(),
+            ],
+        )
+        .unwrap();
+        let obs_both = BuildObserver::new_with_fallback_invocation_id(
+            Some(&both),
+            "build",
+            &ob,
+            "",
+            "/tmp",
+            None,
+            &env,
+        );
+        assert!(obs_both.actions.exec_log.is_none());
+        assert!(obs_both
+            .take_setup_errors()
+            .iter()
+            .any(|e| e.contains("mutually exclusive")));
+        let one = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=zel_el_cwd_test.json".to_string()],
+        )
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let obs_one = BuildObserver::new_with_fallback_invocation_id(
+            Some(&one),
+            "build",
+            &ob,
+            "",
+            cwd.to_str().unwrap(),
+            None,
+            &env,
+        );
+        assert!(obs_one.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_cwd_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_cwd_test.json"));
         assert_eq!(obs_auto.reporter.invocation_id(), obs_auto.invocation_id());
         assert!(is_valid_uuid_v4(obs_auto.build_request_id()));
         assert_eq!(

@@ -1586,18 +1586,19 @@ impl BlazeRuntime {
         let has_explicit_inv_id = parsed
             .get_str("invocation_id")
             .is_some_and(|s| !s.is_empty());
+        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         let obs = observability::BuildObserver::new_with_fallback_invocation_id(
             Some(&parsed),
             command,
             &self.dirs.output_base.to_string(),
             self.dirs.workspace_dir.path_string(),
+            &working_dir,
             env_inv_id.as_deref(),
             &self.client_env(),
         );
         obs.set_skyframe_executor(self.skyframe.clone());
         obs.set_startup_options(&self.startup_options());
         obs.set_invocation_policy(&self.invocation_policy());
-        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
             &self.dirs.workspace_dir.to_string(),
