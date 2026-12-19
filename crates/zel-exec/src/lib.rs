@@ -4348,7 +4348,7 @@ fn execute_action_with_rewind(
                             (
                                 format!(" \n  {desc}"),
                                 format!(
-                                    "\n# Configuration: {cfg_hash}\n# Execution platform: @@platforms//host:host"
+                                    "\n# Configuration: {cfg_hash}\n# Execution platform: {exec_platform_label}"
                                 ),
                             )
                         } else {

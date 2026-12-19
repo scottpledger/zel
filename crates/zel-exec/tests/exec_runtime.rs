@@ -1088,6 +1088,25 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
     {
         *execution_platform = Some("//plat:linux_x64".into());
     }
+    let mut plat_to = spawn(
+        "Genrule",
+        "touch bazel-out/k8-fastbuild/bin/pkg/plat_to",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/plat_to")],
+        &[("timeout", "-1")],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        execution_platform, ..
+    } = &mut plat_to
+    {
+        *execution_platform = Some("//plat:linux_x64".into());
+    }
+    let r_plat_to = run(&plat_to, &w, &cache, &verbose);
+    let m = &r_plat_to.failure.unwrap().messages[0];
+    assert!(
+        m.ends_with("\n# Execution platform: //plat:linux_x64"),
+        "{m}"
+    );
     let r_plat = run(&plat, &w, &cache, &verbose);
     let m = &r_plat.failure.unwrap().messages[0];
     assert!(
