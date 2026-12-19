@@ -826,7 +826,17 @@ impl BlazeRuntime {
             live::start_command_log(&ob.join("command.log"));
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
-            Ok(f) => zel_exec::digest::set_server_digest_function(f),
+            Ok(f) => {
+                zel_exec::digest::set_server_digest_function(f);
+                zel_vfs::set_digest_hash_attribute(
+                    startup
+                        .iter()
+                        .rev()
+                        .find_map(|a| a.strip_prefix("--unix_digest_hash_attribute_name="))
+                        .unwrap_or(""),
+                    f.digest_length(),
+                );
+            }
             Err(e) => {
                 let mut stderr = Vec::new();
                 writeln_bytes(&mut stderr, &format!("ERROR: {e}"));
