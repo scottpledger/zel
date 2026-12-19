@@ -2794,8 +2794,22 @@ impl EvalContext {
             self.arg_eval_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             self.attr_loc = attr_loc.clone();
+            // Only methods of core value types are builtins; struct fields, providers and host
+            // objects may dispatch to Starlark functions, which have frames of their own.
+            let builtin_recv = matches!(
+                recv,
+                Value::String(_)
+                    | Value::List(_)
+                    | Value::Tuple(_)
+                    | Value::Dict(_)
+                    | Value::Set(_)
+                    | Value::Range(_)
+                    | Value::Depset(_)
+            );
             let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
-            crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            if builtin_recv {
+                crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            }
             return result;
         }
 
