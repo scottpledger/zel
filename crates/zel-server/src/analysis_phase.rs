@@ -2104,6 +2104,19 @@ impl BlazeRuntime {
             }
             session.publish_statistics();
         }
+        // `dump --rules` reports the actions of every configured target analyzed so far.
+        {
+            let mut counts = self
+                .rule_action_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ct in &configured {
+                counts.insert(
+                    format!("{}@{}", ct.label, ct.configuration.checksum()),
+                    (ct.rule_class.clone(), ct.actions.len()),
+                );
+            }
+        }
         Ok(AnalysisOutcome {
             resolver,
             roots: out_roots,
