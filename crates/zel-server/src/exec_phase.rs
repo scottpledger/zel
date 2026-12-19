@@ -6092,7 +6092,9 @@ fn post_test_bep_events(
         // `TestSummary.totalRuns`: one result per run and shard.
         runs as i32 * shards.max(1) as i32,
         runs as i32,
-        if shards > 1 { shards as i32 } else { 0 },
+        // `TestSummary.shard_count`: `TestParams.getShards()`, so an explicit `shard_count = 1`
+        // is reported as 1.
+        r.shard_count as i32,
         attempt_count,
         &passed,
         &failed,
