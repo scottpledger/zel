@@ -2,10 +2,11 @@
 """Guard for #60: production code must not shell out to host POSIX utilities (tar, gzip, git, find, ...), so Zel
 keeps working in distroless containers and on Windows.
 
-Test-only items are skipped: an item (module, fn, impl, use, ...) annotated with a `#[cfg(...)]` whose predicate
-requires `test` (`test`, `all(test, ...)`; not `not(test)`) is ignored through the end of its brace block (or `;`).
+Test-only code is ignored: an item (module, fn, impl, use, statement, ...) annotated with a `#[cfg(...)]` whose
+predicate requires `test` (`test`, `all(test, ...)`; not `not(test)`) is skipped through the end of the item, as are
+files pulled in by such a `mod x;` (and files with a top-level `#![cfg(test)]`). Comments, string literals (including
+raw and multi-line ones) and char literals are masked first, so braces or `Command::new` text inside them never count.
 Everything else is scanned for `Command::new("<host tool>")`. Intentional exceptions are listed in ALLOWED.
-Braces inside string/char literals and comments are ignored by a small tokenizer.
 """
 import pathlib
 import re
@@ -14,6 +15,10 @@ import sys
 ALLOWED = {
     # `workspace_status_command` is a user-supplied shell command line.
     ("crates/zel-server/src/lib.rs", "/bin/sh"),
+    # Bazel's `PsInfoCollector` reads worker memory from `ps` on non-Linux Unix; the macOS-only network byte
+    # counters come from `netstat -ib` (no stable native API without private frameworks).
+    ("crates/zel-server/src/sys.rs", "ps"),
+    ("crates/zel-server/src/sys.rs", "netstat"),
     # `--experimental_run_in_user_cgroup` starts the server through systemd.
     ("crates/zel-client/src/daemon_client.rs", "/usr/bin/systemd-run"),
     # Bazel itself resolves the macOS SDK through these.
@@ -22,113 +27,197 @@ ALLOWED = {
 }
 TOOLS = re.compile(
     r'Command::new\(\s*"(tar|gzip|gunzip|unzip|zip|xz|bzip2|zstd|bsdtar|7z|git|patch|curl|wget|sh|bash|find|chmod|'
-    r'chown|rm|cp|mv|ln|date|uname|sysctl|nproc|(?:/usr)?/s?bin/[A-Za-z0-9_.-]+)"'
+    r'chown|rm|cp|mv|ln|date|uname|sysctl|nproc|ps|netstat|lsof|kill|pkill|which|env|id|whoami|hostname|'
+    r'(?:/usr)?/s?bin/[A-Za-z0-9_.-]+)"'
 )
-CFG = re.compile(r'#\[cfg\((.*)\)\]\s*$')
+
+
+def mask(src: str) -> str:
+    """Replaces comments, string literals and char literals with spaces (newlines kept; offsets preserved)."""
+    out = list(src)
+    n, i = len(src), 0
+
+    def blank(a: int, b: int):
+        for k in range(a, min(b, n)):
+            if out[k] != "\n":
+                out[k] = " "
+
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            j = n if j == -1 else j
+            blank(i, j)
+            i = j
+        elif src.startswith("/*", i):
+            depth, j = 1, i + 2
+            while j < n and depth:
+                if src.startswith("/*", j):
+                    depth += 1
+                    j += 2
+                elif src.startswith("*/", j):
+                    depth -= 1
+                    j += 2
+                else:
+                    j += 1
+            blank(i, j)
+            i = j
+        elif c in "rb" and re.match(r'(?:br|r)(#*)"', src[i:i + 40]) and (i == 0 or not (src[i - 1].isalnum() or src[i - 1] == "_")):
+            m = re.match(r'(?:br|r)(#*)"', src[i:i + 40])
+            close = '"' + m.group(1)
+            j = src.find(close, i + m.end())
+            j = n if j == -1 else j + len(close)
+            blank(i, j)
+            i = j
+        elif c == '"':
+            j = i + 1
+            while j < n and src[j] != '"':
+                j += 2 if src[j] == "\\" else 1
+            blank(i, j + 1)
+            i = j + 1
+        elif c == "'":
+            m = re.match(r"'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^\\'])'", src[i:i + 14])
+            if m:
+                blank(i, i + m.end())
+                i += m.end()
+            else:
+                i += 1  # lifetime
+        else:
+            i += 1
+    return "".join(out)
 
 
 def requires_test(pred: str) -> bool:
-    """True when the cfg predicate can only hold in test builds."""
-    pred = pred.strip()
+    """True when the cfg predicate (whitespace stripped) can only hold in test builds."""
     if pred == "test":
         return True
-    m = re.fullmatch(r'all\((.*)\)', pred)
-    if m:
-        return any(requires_test(p) for p in split_top(m.group(1)))
-    return False
+    m = re.fullmatch(r"all\((.*)\)", pred)
+    return bool(m) and any(requires_test(p) for p in split_top(m.group(1)))
 
 
 def split_top(s: str):
     out, depth, cur = [], 0, ""
     for ch in s:
-        if ch == "(":
-            depth += 1
-        elif ch == ")":
-            depth -= 1
+        depth += (ch == "(") - (ch == ")")
         if ch == "," and depth == 0:
             out.append(cur)
             cur = ""
         else:
             cur += ch
-    if cur.strip():
+    if cur:
         out.append(cur)
     return out
 
 
-def code_only(line: str) -> str:
-    """Drops string/char literals and `//` comments so braces inside them are not counted."""
-    out, i, n = [], 0, len(line)
-    while i < n:
-        c = line[i]
-        if line.startswith("//", i):
-            break
-        if c == '"':
-            i += 1
-            while i < n and line[i] != '"':
-                i += 2 if line[i] == "\\" else 1
-            i += 1
-            continue
-        if c == "'" and i + 2 < n and (line[i + 2] == "'" or (line[i + 1] == "\\" and "'" in line[i + 2:i + 5])):
-            j = line.find("'", i + 2)
-            i = j + 1 if j != -1 else n
-            continue
-        out.append(c)
-        i += 1
-    return "".join(out)
+def match_close(masked: str, i: int, open_ch: str, close_ch: str) -> int:
+    depth = 0
+    for j in range(i, len(masked)):
+        if masked[j] == open_ch:
+            depth += 1
+        elif masked[j] == close_ch:
+            depth -= 1
+            if depth == 0:
+                return j
+    return len(masked) - 1
 
 
-def scan(path: pathlib.Path):
-    rel = path.as_posix()
-    lines = path.read_text(encoding="utf-8", errors="replace").split("\n")
+def item_end(masked: str, i: int) -> int:
+    """End offset of the item starting at `i`: its `;` at nesting depth 0, or the `}` closing its first block."""
+    depth = 0
+    for j in range(i, len(masked)):
+        c = masked[j]
+        if c in "([":
+            depth += 1
+        elif c in ")]":
+            depth -= 1
+        elif c == "{" and depth == 0:
+            return match_close(masked, j, "{", "}")
+        elif c == ";" and depth == 0:
+            return j
+    return len(masked) - 1
+
+
+ATTR = re.compile(r"#(!?)\[")
+
+
+def scan_file(path: pathlib.Path, rel: str, force_test: bool):
+    """Returns (problems, test-only module files declared by this file)."""
+    src = path.read_text(encoding="utf-8", errors="replace")
+    masked = mask(src)
+    skipped, test_mods, all_mods = [], [], []
+    for m in ATTR.finditer(masked):
+        if any(a <= m.start() < b for a, b in skipped):
+            continue
+        end = match_close(masked, m.end() - 1, "[", "]")
+        body = re.sub(r"\s+", "", masked[m.end():end])
+        cm = re.fullmatch(r"cfg\((.*)\)", body)
+        if not (cm and requires_test(cm.group(1))):
+            continue
+        if m.group(1):  # `#![cfg(test)]`: the whole file is test-only
+            return [], []
+        stop = item_end(masked, end + 1)
+        skipped.append((m.start(), stop + 1))
+        head = src[m.start():stop + 1]
+        mod = re.search(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', head)
+        if mod:
+            test_mods.append((mod.group(1), mod.group(2)))
+    for mod in re.finditer(r'(?:#\[path\s*=\s*"([^"]+)"\]\s*)?(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', masked):
+        all_mods.append((mod.group(1), mod.group(2)))
+    if force_test:
+        return [], all_mods
     problems = []
-    skip_pending = False  # a test cfg attribute was seen; the next item is test-only
-    depth = 0  # brace depth inside a skipped item (0 = not skipping)
-    skipping = False
-    for no, raw in enumerate(lines, 1):
-        stripped = raw.strip()
-        code = code_only(raw)
-        if skipping:
-            depth += code.count("{") - code.count("}")
-            if depth <= 0 or (depth == 0 and code.rstrip().endswith(";")):
-                skipping = False
+    for t in TOOLS.finditer(src):
+        pos = t.start()
+        if masked[pos] == " " or any(a <= pos < b for a, b in skipped):
             continue
-        m = CFG.match(stripped)
-        if m and requires_test(m.group(1)):
-            skip_pending = True
+        if (rel, t.group(1)) in ALLOWED:
             continue
-        if skip_pending:
-            if stripped.startswith("#["):
-                continue  # further attributes of the same item
-            skip_pending = False
-            opens, closes = code.count("{"), code.count("}")
-            if opens == 0 and code.rstrip().endswith(";"):
-                continue  # one-line item (use, type alias, ...)
-            depth = opens - closes
-            skipping = depth > 0 or opens == 0
-            if opens and depth <= 0:
-                skipping = False
-            continue
-        t = TOOLS.search(raw)
-        if t and (rel, t.group(1)) not in ALLOWED:
-            problems.append(
-                f"{rel}:{no}: production code runs host tool '{t.group(1)}'; use native Rust or add an intentional "
-                f"exception to scripts/check_no_host_cli.py"
-            )
-    return problems
+        no = src.count("\n", 0, pos) + 1
+        problems.append(
+            f"{rel}:{no}: production code runs host tool '{t.group(1)}'; use native Rust or add an intentional "
+            f"exception to scripts/check_no_host_cli.py"
+        )
+    return problems, test_mods
+
+
+def resolve(path: pathlib.Path, explicit, name: str):
+    base = path.parent
+    if explicit:
+        return [base / explicit]
+    if path.name in ("lib.rs", "main.rs", "mod.rs"):
+        return [base / f"{name}.rs", base / name / "mod.rs"]
+    return [base / path.stem / f"{name}.rs", base / path.stem / name / "mod.rs"]
 
 
 def main() -> int:
     root = pathlib.Path(__file__).resolve().parent.parent
+    files = sorted(root.glob("crates/*/src/**/*.rs"))
+    test_files = set()
     problems = []
-    for path in sorted(root.glob("crates/*/src/**/*.rs")):
-        problems += scan(path.relative_to(root))
+    # Pass 1 discovers test-only module files; pass 2 scans everything else.
+    for path in files:
+        _, mods = scan_file(path, path.relative_to(root).as_posix(), False)
+        for explicit, name in mods:
+            test_files.update(c.resolve() for c in resolve(path, explicit, name) if c.exists())
+    grew = True
+    while grew:  # modules declared inside test-only files are test-only too
+        grew = False
+        for path in list(test_files):
+            _, mods = scan_file(path, "", True)
+            for explicit, name in mods:
+                for c in resolve(path, explicit, name):
+                    if c.exists() and c.resolve() not in test_files:
+                        test_files.add(c.resolve())
+                        grew = True
+    for path in files:
+        if path.resolve() in test_files:
+            continue
+        p, _ = scan_file(path, path.relative_to(root).as_posix(), False)
+        problems += p
     for p in problems:
         print(p, file=sys.stderr)
     return 1 if problems else 0
 
 
 if __name__ == "__main__":
-    import os
-
-    os.chdir(pathlib.Path(__file__).resolve().parent.parent)
     sys.exit(main())
