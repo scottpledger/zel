@@ -2738,7 +2738,12 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         panic!()
     };
     assert!(is_executable);
-    assert_eq!(content.render(), b"#!/bin/sh\nexit 0\n");
+    // Bazel echoes the backslash-escaped message even on success, then exits 0
+    // (`AnalysisTestActionBuilder`).
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+    );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
     cfg.options
