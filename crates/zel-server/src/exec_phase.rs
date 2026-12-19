@@ -381,6 +381,17 @@ pub(crate) fn exec_config_with_env(
         block_paths: opt_all(parsed, "sandbox_block_path"),
         tmpfs_paths,
         default_allow_network: opt_bool(parsed, "sandbox_default_allow_network", true),
+        async_tree_delete_idle_threads: match opt_last(
+            parsed,
+            "experimental_sandbox_async_tree_delete_idle_threads",
+        ) {
+            Some(v) => zel_util::resource_converter::IntegerSpec::THREADS_MIN0
+                .convert_detected(&v)
+                .map_err(|e| {
+                    flag_err("experimental_sandbox_async_tree_delete_idle_threads", &v, e)
+                })? as usize,
+            None => 4,
+        },
         force_allow_network: opt_all(parsed, "test_arg")
             .iter()
             .any(|a| a == "--wrapper_script_flag=--debug"),
@@ -763,7 +774,12 @@ pub(crate) fn build_runtime(
     crate::install_base_gc::register_max_age(cfg.install_base_gc_max_age);
     let sandbox_base =
         sandbox::compute_sandbox_base(&output_base.to_string_lossy(), &cfg.sandbox.base);
-    sandbox::initialize_sandbox_base(&sandbox_base)
+    let tree_deleter = (cfg.sandbox.async_tree_delete_idle_threads > 0).then(|| {
+        zel_sandbox::tree_deleter::shared_for(
+            &sandbox_base.join(zel_sandbox::tree_deleter::MOVED_TRASH_DIR),
+        )
+    });
+    sandbox::initialize_sandbox_base_with(&sandbox_base, tree_deleter.as_deref())
         .map_err(|e| RuntimeError::LocalEnv(format!("Failed to initialize sandbox: {e}")))?;
     let mut runners = Vec::new();
     if sandbox::process_wrapper_supported() {

@@ -19,6 +19,7 @@ pub mod linux;
 pub mod linux_sandbox;
 pub mod process_wrapper;
 pub mod sandbox;
+pub mod tree_deleter;
 pub mod worker;
 
 use std::cmp::Ordering;
