@@ -37,6 +37,8 @@ pub struct SubtreeMaterializer<'a> {
     root: PathFragment,
     outputs: RemoteOutputs,
     fetch: &'a Fetch<'a>,
+    /// `--remote_download_symlink_template`: link instead of downloading when non-empty.
+    symlink_template: String,
 }
 
 impl<'a> SubtreeMaterializer<'a> {
@@ -45,7 +47,13 @@ impl<'a> SubtreeMaterializer<'a> {
             root,
             outputs,
             fetch,
+            symlink_template: String::new(),
         }
+    }
+
+    pub(crate) fn with_symlink_template(mut self, template: String) -> Self {
+        self.symlink_template = template;
+        self
     }
 
     pub fn materialize(&self, paths: &[String]) -> Result<usize, MaterializeError> {
@@ -130,6 +138,23 @@ impl<'a> SubtreeMaterializer<'a> {
                     }
                 }
             }
+            if !self.symlink_template.is_empty() && value.digest.size_bytes > 0 {
+                let dest = root.join(&key);
+                if let Some(parent) = dest.parent() {
+                    std::fs::create_dir_all(parent)
+                        .map_err(|e| fail(format!("Failed to write {key}: {e}")))?;
+                }
+                let target = crate::spawn_runner::expand_symlink_template(
+                    &self.symlink_template,
+                    &value.digest,
+                );
+                let _ = crate::merkle::remove_existing_entry(&dest);
+                crate::merkle::plant_symlink(&dest, &target, crate::merkle::SymlinkKindHint::File)
+                    .map_err(|e| fail(format!("Failed to write {key}: {e}")))?;
+                outputs.remove(&key);
+                count += 1;
+                continue;
+            }
             let bytes = (self.fetch)(&value.digest).map_err(|e| MaterializeError {
                 lost_path: (e.kind() == io::ErrorKind::NotFound).then(|| key.clone()),
                 message: format!("Failed to download {key}: {e}"),
@@ -148,9 +173,15 @@ pub struct RemoteActionFileSystem {
     root: PathFragment,
     outputs: RemoteOutputs,
     fetch: Arc<Fetch<'static>>,
+    symlink_template: String,
 }
 
 impl RemoteActionFileSystem {
+    pub(crate) fn with_symlink_template(mut self, template: String) -> Self {
+        self.symlink_template = template;
+        self
+    }
+
     pub(crate) fn new(
         local: Arc<dyn FileSystem>,
         root: PathFragment,
@@ -162,6 +193,7 @@ impl RemoteActionFileSystem {
             root,
             outputs,
             fetch,
+            symlink_template: String::new(),
         }
     }
 
@@ -227,6 +259,7 @@ impl RemoteActionFileSystem {
     fn materialize(&self, path: &PathFragment) -> io::Result<()> {
         if let Some(relative) = self.remote_relative(path, true)? {
             SubtreeMaterializer::new(self.root.clone(), self.outputs.clone(), self.fetch.as_ref())
+                .with_symlink_template(self.symlink_template.clone())
                 .materialize(&[relative])
                 .map_err(|e| {
                     io::Error::new(
