@@ -444,6 +444,9 @@ pub struct ReapiConfig {
     pub digest_fn: DigestFn,
     /// `--remote_timeout` (applied to every non-execution call).
     pub timeout: Duration,
+    /// `--remote_grpc_download_idle_timeout`: max gap between `ByteStream.Read` responses
+    /// (zero disables).
+    pub download_idle_timeout: Duration,
     pub retry: RetryPolicy,
     pub tool_invocation_id: String,
     pub correlated_invocations_id: String,
@@ -462,6 +465,7 @@ impl Default for ReapiConfig {
             instance_name: String::new(),
             digest_fn: DigestFn::Sha256,
             timeout: Duration::from_secs(60),
+            download_idle_timeout: Duration::from_secs(60),
             retry: RetryPolicy::default(),
             tool_invocation_id: String::new(),
             correlated_invocations_id: String::new(),
@@ -548,6 +552,7 @@ impl ReapiClient {
             } else {
                 None
             },
+            idle_timeout: None,
             metadata: vec![(
                 REQUEST_METADATA_HEADER.into(),
                 base64_encode(&rm.encode_to_vec()),
@@ -1437,7 +1442,9 @@ impl ReapiClient {
             return Ok(Vec::new());
         }
         let compress = self.should_compress(d.size_bytes);
-        let opts = self.opts(meta, true);
+        let mut opts = self.opts(meta, true);
+        opts.idle_timeout =
+            (!self.cfg.download_idle_timeout.is_zero()).then_some(self.cfg.download_idle_timeout);
 
         let res = if compress {
             let req = ReadRequest {
@@ -2002,6 +2009,30 @@ mod tests {
             ..Default::default()
         };
         ReapiClient::new(ch.clone(), if exec { Some(ch) } else { None }, cfg)
+    }
+
+    #[test]
+    fn download_idle_timeout_cancels_stalled_reads_and_zero_disables() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"hello world");
+        s.configure(|cfg| {
+            cfg.read_delay = Duration::from_millis(600);
+            cfg.max_batch_total_size_bytes = 1;
+        });
+        let mut c = client_for(&s, false);
+        c.cfg.retry.max_retries = 0;
+        c.cfg.download_idle_timeout = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let r = c.download_blob(&d, &meta());
+        let err = r.unwrap_err();
+        assert!(
+            err.to_string().contains("download_idle_timeout"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // Zero disables the idle timeout: the slow read completes.
+        c.cfg.download_idle_timeout = Duration::ZERO;
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"hello world");
     }
 
     #[test]

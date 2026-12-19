@@ -79,6 +79,8 @@ pub struct FakeConfig {
     pub symlink_absolute_path_strategy: i32,
     /// When set, Execute returns an `ExecuteResponse` with `result: None` and OK status.
     pub omit_action_result: bool,
+    /// Delay before answering `ByteStream.Read` (to exercise idle timeouts).
+    pub read_delay: std::time::Duration,
     /// `ExecuteResponse.message` attached to executed (non-cached) responses.
     pub execute_message: String,
     pub fast_cdc_2020_params: Option<FastCdc2020Params>,
@@ -128,6 +130,7 @@ impl Default for FakeConfig {
             supported_compressors: vec![0, 1], // IDENTITY, ZSTD
             symlink_absolute_path_strategy: 0,
             omit_action_result: false,
+            read_delay: std::time::Duration::ZERO,
             execute_message: String::new(),
             fast_cdc_2020_params: None,
             rep_max_cdc_params: None,
@@ -824,6 +827,10 @@ impl FakeReapiServer {
                 } else {
                     blob
                 };
+                drop(g);
+                if !cfg.read_delay.is_zero() {
+                    std::thread::sleep(cfg.read_delay);
+                }
                 let off = r.read_offset.max(0) as usize;
                 if off > wire_bytes.len() {
                     return Err(GrpcStatus::new(11, "offset out of range"));
