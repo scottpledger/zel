@@ -79,6 +79,8 @@ pub struct FakeConfig {
     pub symlink_absolute_path_strategy: i32,
     /// When set, Execute returns an `ExecuteResponse` with `result: None` and OK status.
     pub omit_action_result: bool,
+    /// `ExecuteResponse.message` attached to executed (non-cached) responses.
+    pub execute_message: String,
     pub fast_cdc_2020_params: Option<FastCdc2020Params>,
     pub rep_max_cdc_params: Option<RepMaxCdcParams>,
     pub split_blob_support: bool,
@@ -126,6 +128,7 @@ impl Default for FakeConfig {
             supported_compressors: vec![0, 1], // IDENTITY, ZSTD
             symlink_absolute_path_strategy: 0,
             omit_action_result: false,
+            execute_message: String::new(),
             fast_cdc_2020_params: None,
             rep_max_cdc_params: None,
             split_blob_support: false,
@@ -215,6 +218,11 @@ impl FakeReapiServer {
 
     pub fn configure(&self, f: impl FnOnce(&mut FakeConfig)) {
         f(&mut self.sh.cfg.lock().unwrap());
+    }
+
+    /// Sets `ExecuteResponse.message` on executed responses.
+    pub fn set_execute_message(&self, msg: &str) {
+        self.sh.cfg.lock().unwrap().execute_message = msg.to_string();
     }
 
     pub fn set_executor(
@@ -990,7 +998,9 @@ impl FakeReapiServer {
                 metadata: Some(meta(execution_stage::EXECUTING)),
                 ..Default::default()
             });
-            self.run_action(&action_digest)
+            let mut resp = self.run_action(&action_digest);
+            resp.message = cfg.execute_message.clone();
+            resp
         };
         ops.push(Operation {
             name: name.clone(),

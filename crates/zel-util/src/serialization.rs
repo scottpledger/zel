@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// Version of the serialized wire layout. Bump whenever any codec's field list changes: it is
 /// folded into the frontier fingerprint so old cache entries become unreachable.
-pub const FORMAT_VERSION: u32 = 2;
+pub const FORMAT_VERSION: u32 = 3;
 
 /// Maximum nesting of memoized (`Arc`) values. Deeper structures, including cyclic ones, fail with
 /// [`SerializationError::NoCodec`] instead of overflowing the stack.

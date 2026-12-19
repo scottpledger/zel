@@ -1220,6 +1220,9 @@ pub struct WorkerProcess {
     dead: Arc<AtomicBool>,
     /// Number of `WorkRequest`s this process has served (`WorkerMetrics.actions_executed`).
     actions_executed: AtomicU64,
+    /// Wall-clock time (ms since the epoch) the worker was registered or last acquired
+    /// (`WorkerProcessMetricsCollector` last-call time, `WorkerStats.last_action_start_time_in_ms`).
+    last_action_start_ms: AtomicU64,
     /// Whether `destroy` already counted this process in the pool statistics.
     destroy_counted: AtomicBool,
 }
@@ -1367,6 +1370,7 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
@@ -1807,6 +1811,8 @@ pub struct WorkerMetricsRow {
     pub key_hash: u64,
     pub worker_id: u64,
     pub actions_executed: u64,
+    /// Start of the latest action in ms since the epoch, if the worker ran any.
+    pub last_action_start_ms: Option<u64>,
     pub sandboxed: bool,
     pub multiplex: bool,
 }
@@ -1867,6 +1873,23 @@ pub struct Borrowed {
     pub worker: Arc<WorkerProcess>,
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Borrowed {
+    /// Hands out `worker`, recording the acquisition as its latest action start. `fetch_max`
+    /// keeps concurrent multiplex acquisitions from moving the time backwards.
+    fn acquire(worker: Arc<WorkerProcess>) -> Self {
+        worker
+            .last_action_start_ms
+            .fetch_max(now_epoch_ms(), Ordering::Relaxed);
+        Borrowed { worker }
+    }
+}
+
 impl WorkerPool {
     pub fn new(opts: WorkerOptions, workers_dir: &Path, workspace_dir_name: &str) -> Self {
         Self {
@@ -1912,7 +1935,7 @@ impl WorkerPool {
                         if w.is_alive() {
                             if w.key.worker_files_hash == key.worker_files_hash {
                                 kp.borrowed.push(w.clone());
-                                return Ok(Borrowed { worker: w });
+                                return Ok(Borrowed::acquire(w));
                             }
                             let diff = format_worker_files_diff(&w.key, key);
                             eprintln!(
@@ -1936,7 +1959,7 @@ impl WorkerPool {
                             self.started.fetch_add(1, Ordering::SeqCst);
                             kp.shared = Some(w.clone());
                             kp.borrowed.push(w.clone());
-                            Ok(Borrowed { worker: w })
+                            Ok(Borrowed::acquire(w))
                         }
                         Err(e) => {
                             kp.acquired = kp.acquired.saturating_sub(1);
@@ -1951,7 +1974,7 @@ impl WorkerPool {
                         if w.key.worker_files_hash == key.worker_files_hash {
                             kp.acquired += 1;
                             kp.borrowed.push(w.clone());
-                            return Ok(Borrowed { worker: w });
+                            return Ok(Borrowed::acquire(w));
                         }
                         let diff = format_worker_files_diff(&w.key, key);
                         eprintln!(
@@ -1976,7 +1999,7 @@ impl WorkerPool {
                         if let Some(kp2) = st2.get_mut(key) {
                             kp2.borrowed.push(w.clone());
                         }
-                        Ok(Borrowed { worker: w })
+                        Ok(Borrowed::acquire(w))
                     }
                     Err(e) => {
                         let mut st2 = self.state.lock().unwrap();
@@ -2084,6 +2107,8 @@ impl WorkerPool {
                     key_hash: worker_key_hash(key),
                     worker_id: w.id,
                     actions_executed: w.actions_executed.load(Ordering::Relaxed),
+                    last_action_start_ms: Some(w.last_action_start_ms.load(Ordering::Relaxed))
+                        .filter(|&ms| ms != 0),
                     sandboxed: key.sandboxed,
                     multiplex: key.multiplex,
                 });

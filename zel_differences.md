@@ -78,7 +78,7 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Area | Gap | Issue |
 |---|---|---|
 | Client / daemon | remaining native client startup flag and daemon lifecycle edge cases | [#135](https://github.com/scottpledger/zel/issues/135) |
-| Client / daemon | digest function `gitsha1`, `LocalOutputService`, server log rotation, CPU-load scheduling | [#127](https://github.com/scottpledger/zel/issues/127) |
+| Client / daemon | `LocalOutputService`, server log rotation, CPU-load scheduling | [#127](https://github.com/scottpledger/zel/issues/127) |
 | Windows | full native Windows parity | [#3](https://github.com/scottpledger/zel/issues/3) |
 | Commands | `mobile-install`, `print_action`, `dump`, `license`, `canonicalize-flags`, `config`, `version`, negative `fetch` patterns | [#134](https://github.com/scottpledger/zel/issues/134) |
 | Commands | shell completion, `help`/`info` metadata (`info-keys`, `defaults-package`, `--info_output_type`, `worker_metrics`) | [#133](https://github.com/scottpledger/zel/issues/133) |
@@ -90,7 +90,6 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Analysis | exec transition, output directory naming, `--allowed_cpu_values` | [#119](https://github.com/scottpledger/zel/issues/119) |
 | Analysis | allowlist checkers, transitive visibility, `check_private_api` | [#120](https://github.com/scottpledger/zel/issues/120) |
 | Analysis | dormant dependencies and materializer rules, `PROJECT.scl` | [#118](https://github.com/scottpledger/zel/issues/118) |
-| Analysis | action path mapping (`--experimental_output_paths=strip`) | [#117](https://github.com/scottpledger/zel/issues/117) |
 | Analysis / execution | true Skymeld (overlapped analysis and execution) | [#71](https://github.com/scottpledger/zel/issues/71) |
 | Loading / diagnostics | `--toolchain_resolution_debug`, cycle reporters, subpackage label errors, deprecation warnings | [#123](https://github.com/scottpledger/zel/issues/123) |
 | Query | remaining query/cquery/aquery fidelity gaps | [#105](https://github.com/scottpledger/zel/issues/105) |

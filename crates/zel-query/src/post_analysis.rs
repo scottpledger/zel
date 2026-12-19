@@ -2699,7 +2699,13 @@ fn add_config_setting_fragments(r: &zel_packages::RuleInstance, fragments: &mut 
     }
 }
 
-fn target_direct_fragments(env: &PostEnv<'_>, n: &Node, fragments: &mut BTreeSet<String>) {
+fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTreeSet<String>) {
+    // `RequiredConfigFragmentsProvider.defines()`: `--define` variables the analysis looked up.
+    if let Ok(Some(ct)) = env.analyzed(n) {
+        for d in &ct.required_defines {
+            fragments.insert(format!("--define:{d}"));
+        }
+    }
     let Some(info) = env.info_of(&n.label) else {
         return;
     };

@@ -561,7 +561,12 @@ fn concurrent_credential_helper_creation_and_subprocess_spawning() {
                     cmd.pre_exec(|| Ok(()));
                 }
                 let status = cmd.status().unwrap();
-                assert!(status.success());
+                assert!(
+                    status.success(),
+                    "`/bin/sh -c :` failed under concurrent fork+exec: {status:?} (exit code {:?}, signal {:?})",
+                    status.code(),
+                    std::os::unix::process::ExitStatusExt::signal(&status),
+                );
             }
         }));
     }

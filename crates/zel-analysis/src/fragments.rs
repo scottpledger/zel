@@ -89,7 +89,7 @@ impl<'a> Opts<'a> {
                 .contains_key(&format!("//command_line_option:{k}"))
     }
 
-    fn s(&self, k: &str, d: &str) -> String {
+    pub(crate) fn s(&self, k: &str, d: &str) -> String {
         self.raw(k).unwrap_or_else(|| d.to_string())
     }
 

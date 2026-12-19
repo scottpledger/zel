@@ -919,6 +919,7 @@ mod tests {
 
     fn sh(script: &str, inputs: Vec<Artifact>, outputs: Vec<Artifact>) -> ActionAnalysisMetadata {
         ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: Label::parse_canonical("//pkg:t").unwrap(),
             mnemonic: "Genrule".into(),
             progress_message: "Executing genrule //pkg:t".into(),
@@ -935,6 +936,7 @@ mod tests {
             deferred_command_line: None,
             resource_set: Default::default(),
             execute_unconditionally: false,
+            owner_is_tool: false,
         }
     }
 

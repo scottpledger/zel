@@ -1175,6 +1175,26 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
         }
         java_resource_jar_action(st, toolchain, &original, &res_pairs, &classpath_resources, &rjars, &additional_inputs)?;
     }
+    // `JavaCompilationHelper.createJavaCompileAction` with `--experimental_local_java_optimizations`:
+    // javac writes `<name>-pre-optimization.jar` and the bytecode optimizer produces the output.
+    let optimized_jar = if jopts.b("experimental_local_java_optimizations", false) {
+        // `FileSystemUtils.replaceExtension`: only a dot in the file name counts as an extension.
+        let rel = output.root_relative_path.path_string().to_string();
+        let name_start = rel.rfind('/').map_or(0, |i| i + 1);
+        let stem = match rel[name_start..].rfind('.') {
+            Some(i) => &rel[..name_start + i],
+            _ => rel.as_str(),
+        };
+        let pre = st.derived(PathFragment::create(&format!("{stem}-pre-optimization.jar")));
+        Some(std::mem::replace(&mut output, pre))
+    } else {
+        None
+    };
+    let optimizer_classpath: Vec<Artifact> = if optimized_jar.is_some() {
+        boot.iter().chain(classpath.iter()).cloned().collect()
+    } else {
+        Vec::new()
+    };
     let builder = jf(toolchain, "_javabuilder").ok_or_else(|| StarlarkError("java_toolchain has no javabuilder".into()))?;
     let (mut exe_line, tool_inputs) = java_tool_command(&builder, toolchain)?;
     let is_vanilla = exe_line
@@ -1312,7 +1332,8 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
         outs.push(o);
     }
     let javac_exec_info = java_exec_info(st, toolchain, true, deps_proto.as_ref());
-    java_register_compile(
+    let pre_optimization_jar = output.clone();
+    let compiled = java_register_compile(
         st,
         "Javac",
         &exe_line,
@@ -1329,7 +1350,81 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
         utf8_env(st),
         javac_exec_info,
         java_progress("Building", &output, sources.len(), source_jars.len(), &proc_classes),
-    )
+    )?;
+    if let Some(optimized) = optimized_jar {
+        java_local_optimization_action(st, toolchain, &pre_optimization_jar, &optimized, &optimizer_classpath)?;
+    }
+    Ok(compiled)
+}
+
+/// `JavaCompilationHelper.createLocalOptimizationAction`: runs the toolchain's bytecode optimizer
+/// (`-runtype LOCAL_ONLY`) over the pre-optimization jar.
+fn java_local_optimization_action(
+    st: &Arc<CtxState>,
+    toolchain: &Value,
+    unoptimized: &Artifact,
+    optimized: &Artifact,
+    classpath: &[Artifact],
+) -> Result<(), StarlarkError> {
+    let optimizer = jf(toolchain, "_bytecode_optimizer")
+        .filter(|v| !matches!(v, Value::None))
+        .ok_or_else(|| StarlarkError("java_toolchain has no bytecode optimizer".into()))?;
+    let (exe_line, tool_inputs) = java_tool_command(&optimizer, toolchain)?;
+    let configs = cc_artifacts(jf(toolchain, "_local_java_optimization_config").as_ref());
+    let mut args: Vec<String> = vec![
+        "-runtype".into(),
+        "LOCAL_ONLY".into(),
+        "-injars".into(),
+        jpath(unoptimized),
+        "-outjars".into(),
+        jpath(optimized),
+    ];
+    for c in classpath {
+        args.push("-libraryjars".into());
+        args.push(jpath(c));
+    }
+    for c in &configs {
+        args.push(format!("@{}", jpath(c)));
+    }
+    // The optimizer's mnemonic is the `--experimental_bytecode_optimizers` key (default Proguard).
+    let jopts = crate::fragments::Opts::new(&st.cfg);
+    let raw = jopts.s("bytecode_optimizers", "{Proguard=null}");
+    let mnemonic = raw
+        .trim()
+        .trim_start_matches('{')
+        .split(',')
+        .next()
+        .and_then(|e| e.split('=').next())
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+        .unwrap_or("Proguard")
+        .to_string();
+    let (executable, leading) = exe_line.split_first().ok_or_else(|| StarlarkError("empty optimizer command".into()))?;
+    let mut arguments: Vec<CommandLineArgs> = Vec::new();
+    if !leading.is_empty() {
+        arguments.push(CommandLineArgs { args: leading.to_vec(), param_file: None, deferred: None });
+    }
+    let mut info = param_info();
+    info.use_always = false;
+    arguments.push(CommandLineArgs { args, param_file: Some(info), deferred: None });
+    let mut a = Action::new(
+        st.label.clone(),
+        &mnemonic,
+        ActionKind::Spawn { executable: executable.clone(), arguments, shell_command: None },
+    );
+    a.progress_message = Some(format!("Optimizing jar {}", st.label.canonical_form()));
+    let mut inputs = vec![unoptimized.clone()];
+    inputs.extend(classpath.iter().cloned());
+    inputs.extend(configs);
+    inputs.extend(tool_inputs);
+    a.inputs = dedup(inputs);
+    a.outputs = vec![optimized.clone()];
+    a.env = utf8_env(st);
+    a.use_default_shell_env = true;
+    // `SpawnAction.Builder.setExecGroup(execGroup)`.
+    apply_java_rule_tags_and_exec_group(st, &mut a, false)?;
+    st.register(a)?;
+    Ok(())
 }
 
 // ---- resources: JavaHelper.getJavaResourcePath / BazelJavaSemantics.getDefaultJavaResourcePath
@@ -1636,6 +1731,7 @@ mod java_compile_lowering_tests {
             declared_artifacts: Mutex::new(Vec::new()),
             artifact_origins: Mutex::new(BTreeMap::new()),
             rule_errors: Mutex::new(Vec::new()),
+            required_defines: Mutex::new(Vec::new()),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),
             ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -1702,6 +1798,50 @@ mod java_compile_lowering_tests {
                 assert!(!compile.inputs.contains(&runner));
             }
         }
+    }
+
+    #[test]
+    fn local_java_optimizations_compile_to_pre_optimization_jar_then_optimize() {
+        let label = Label::parse_canonical("//pkg:lib").unwrap();
+        let src = Artifact::source(PathFragment::create("pkg/A.java"), label.clone());
+        let builder = Artifact::source(PathFragment::create("tools/JavaBuilder"), label.clone());
+        let optimizer = Artifact::source(PathFragment::create("tools/proguard"), label.clone());
+        let config = Artifact::source(PathFragment::create("tools/proguard.cfg"), label.clone());
+        let output = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/lib.jar"), label.clone());
+        let tool = |exe: &Artifact| {
+            let ftr = Value::ProviderInstance {
+                provider_name: "FilesToRunProvider".into(),
+                fields: BTreeMap::from([("executable".into(), file_value(exe))]),
+            };
+            Value::Struct(Arc::new(StructValue::new(BTreeMap::from([("tool".into(), ftr)]))))
+        };
+        let toolchain = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
+            ("_javabuilder".into(), tool(&builder)),
+            ("_bytecode_optimizer".into(), tool(&optimizer)),
+            ("_local_java_optimization_config".into(), mk_list(vec![file_value(&config)])),
+        ]))));
+        let mut state = Arc::try_unwrap(test_ctx_state(&label)).ok().unwrap();
+        state.cfg.options.insert("experimental_local_java_optimizations".into(), "true".into());
+        let st = Arc::new(state);
+        let kw = BTreeMap::from([
+            ("java_toolchain".into(), toolchain),
+            ("output".into(), file_value(&output)),
+            ("sources".into(), mk_list(vec![file_value(&src)])),
+        ]);
+        java_create_compile_action(&st, &[], &kw).unwrap();
+        let actions = st.actions.lock().unwrap();
+        let compile = actions.iter().find(|a| a.mnemonic == "Javac").unwrap();
+        let pre = &compile.outputs[0];
+        assert_eq!(pre.root_relative_path.path_string(), "pkg/lib-pre-optimization.jar");
+        let opt = actions.iter().find(|a| a.mnemonic == "Proguard").unwrap();
+        assert_eq!(opt.outputs, vec![output.clone()]);
+        assert!(opt.inputs.contains(pre) && opt.inputs.contains(&config));
+        let ActionKind::Spawn { executable, arguments, .. } = &opt.kind else { panic!("expected spawn") };
+        assert_eq!(executable, "tools/proguard");
+        let args = &arguments.last().unwrap().args;
+        assert_eq!(&args[..2], ["-runtype", "LOCAL_ONLY"]);
+        assert!(args.contains(&"@tools/proguard.cfg".to_string()));
+        assert_eq!(opt.progress_message.as_deref(), Some("Optimizing jar //pkg:lib"));
     }
 
     #[test]

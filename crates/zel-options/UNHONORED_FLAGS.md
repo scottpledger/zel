@@ -19,14 +19,14 @@ Honored: `--batch`, `--output_base`, `--output_user_root`, `--install_base`, `--
 `--macos_qos_class`, `--block_for_lock`, `--client_debug`, `--command_port`, `--connect_timeout_secs`, `--local_startup_timeout_secs`,
 `--digest_function`, `--experimental_cgroup_parent`, `--experimental_run_in_user_cgroup`, `--failure_detail_out`,
 `--idle_server_tasks`, `--lock_install_base`, `--option_sources`, `--preemptible`, `--product_name`, `--server_jvm_out`,
-`--shutdown_on_low_sys_mem`, `--unlimit_coredumps`, `--windows_enable_symlinks`, `--workspace_directory`, `--write_command_log`,
+`--shutdown_on_low_sys_mem`, `--unlimit_coredumps`, `--unix_digest_hash_attribute_name` (hex digest read from the xattr, `LocalFileSystem::get_fast_digest`), `--windows_enable_symlinks`, `--workspace_directory`, `--write_command_log`,
 `startup:<os>` rc sections.
 
 Unhonored startup flags:
-- `--delete_output_base_on_shutdown`: Deletion of output base upon daemon exit.
-- `--unix_digest_hash_attribute_name`: Filesystem extended attribute for digest caching.
 - `--experimental_remote_repo_contents_cache`: Remote cache for external repositories.
 - `--fatal_event_bus_exceptions`: Parsed only; Zel has no event bus.
+
+`--delete_output_base_on_shutdown` only exists in Bazel HEAD; 9.3.2 rejects it as an unknown startup option, and so does Zel.
 
 JVM-only startup flags (`--host_jvm_args`, `--host_jvm_debug`, `--host_jvm_profile`, `--extra_classpath`, `--server_javabase`,
 `--experimental_use_compact_object_headers`) have no meaning for the native server and are accepted and ignored.
@@ -46,10 +46,14 @@ Honored (audited against `zel-server/src/exec_phase.rs`, `zel-exec`): `--subcomm
 
 Also honored: `--materialize_param_files`, `--test_keep_going`, `--test_strategy`, `--test_tmpdir`.
 
-Unhonored flags:
-- `--experimental_dynamic_slow_remote_time`, `--experimental_dynamic_local_load_factor`,
-  `--experimental_dynamic_exclude_tools`: dynamic-execution scheduler tuning (no thread limiter / tool configuration info).
-  Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and finishes in the background.
+Also honored (`DynamicSpawnStrategy`, `zel-exec/src/dynamic_scheduler.rs`): `--experimental_dynamic_local_load_factor`
+(local branches wait for a `ShrinkableSemaphore`-style permit: `--jobs` of them, or the available CPUs when the factor is
+positive, shrunk by queue length when it is below 1), `--experimental_dynamic_slow_remote_time` (a local branch that waited
+longer than this is scheduled before newer ones) and `--experimental_dynamic_exclude_tools` (spawns of targets built in the
+exec configuration run remotely only). Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and
+finishes in the background.
+
+Unhonored flags: none known in this group.
 
 ---
 
