@@ -78,7 +78,8 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Area | Gap | Issue |
 |---|---|---|
 | Client / daemon | remaining native client startup flag and daemon lifecycle edge cases | [#135](https://github.com/scottpledger/zel/issues/135) |
-| Client / daemon | `LocalOutputService`, server log rotation, CPU-load scheduling | [#127](https://github.com/scottpledger/zel/issues/127) |
+| Client / daemon | `LocalOutputService`, server log rotation | [#127](https://github.com/scottpledger/zel/issues/127) |
+| Client / daemon | `--experimental_cpu_load_scheduling` samples host CPU load only on Linux (`/proc/stat`); other platforms use just the window estimate and the `3 * cpu` ceiling | [#127](https://github.com/scottpledger/zel/issues/127) |
 | Windows | full native Windows parity | [#3](https://github.com/scottpledger/zel/issues/3) |
 | Commands | `mobile-install`, `print_action`, `dump`, `license`, `canonicalize-flags`, `config`, `version`, negative `fetch` patterns | [#134](https://github.com/scottpledger/zel/issues/134) |
 | Commands | shell completion, `help`/`info` metadata (`info-keys`, `defaults-package`, `--info_output_type`, `worker_metrics`) | [#133](https://github.com/scottpledger/zel/issues/133) |

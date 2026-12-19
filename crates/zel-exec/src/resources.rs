@@ -313,8 +313,75 @@ struct Used {
     tests: i32,
     extra: BTreeMap<String, f64>,
     active: usize,
+    /// `ResourceManager.windowEstimationCpu`: CPU requested by actions started in this window.
+    window_cpu: f64,
+    /// Waiter ids acquired during the current window (`windowRequestIds`).
+    window_ids: std::collections::HashSet<u64>,
+    window_start: Option<std::time::Instant>,
     waiters: Vec<Waiter>,
     next_waiter: u64,
+}
+
+/// `ResourceManager.MAX_ACTIONS_PER_CPU`.
+const MAX_ACTIONS_PER_CPU: f64 = 3.0;
+
+/// `MachineLoadProvider.getCurrentCpuUsage`: recent host CPU load as a number of cores
+/// (0..=cpus). Sampled from `/proc/stat` deltas on Linux; other platforms report 0, which
+/// leaves only the window estimate and the `3 * cpu` action ceiling in force.
+pub fn machine_cpu_usage() -> f64 {
+    #[cfg(target_os = "linux")]
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static LAST: Mutex<Option<(Instant, u64, u64, f64)>> = Mutex::new(None);
+        fn read() -> Option<(u64, u64)> {
+            let s = std::fs::read_to_string("/proc/stat").ok()?;
+            let line = s.lines().next()?;
+            let v: Vec<u64> = line
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|x| x.parse().ok())
+                .collect();
+            if v.len() < 4 {
+                return None;
+            }
+            let idle = v[3] + v.get(4).copied().unwrap_or(0);
+            Some((v.iter().take(8).sum(), idle))
+        }
+        let mut last = LAST.lock().unwrap();
+        let now = Instant::now();
+        let Some((total, idle)) = read() else {
+            return 0.0;
+        };
+        let cpus = std::thread::available_parallelism()
+            .map(|n| n.get() as f64)
+            .unwrap_or(1.0);
+        match *last {
+            Some((t, pt, pi, v)) if now.duration_since(t) < Duration::from_millis(250) => {
+                let _ = (pt, pi);
+                v
+            }
+            Some((_, pt, pi, _)) => {
+                let dt = total.saturating_sub(pt);
+                let load = if dt == 0 {
+                    0.0
+                } else {
+                    1.0 - idle.saturating_sub(pi) as f64 / dt as f64
+                };
+                let v = load.clamp(0.0, 1.0) * cpus;
+                *last = Some((now, total, idle, v));
+                v
+            }
+            None => {
+                *last = Some((now, total, idle, 0.0));
+                0.0
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        0.0
+    }
 }
 
 /// `ResourceManager`.
@@ -327,6 +394,10 @@ pub struct ResourceManager {
     pub allow_one_when_unavailable: bool,
     pub cpu_load_scheduling: bool,
     pub memory_load_scheduling: bool,
+    /// Fixed host CPU usage in cores instead of sampling the machine (tests).
+    pub host_cpu_usage_override: Option<f64>,
+    /// `--experimental_cpu_load_scheduling_window_size` (default 5s).
+    pub cpu_load_window: std::time::Duration,
     used: Mutex<Used>,
     cv: Condvar,
 }
@@ -334,11 +405,12 @@ pub struct ResourceManager {
 pub struct ResourceHandle<'a> {
     mgr: &'a ResourceManager,
     rs: ResourceSet,
+    id: u64,
 }
 
 impl Drop for ResourceHandle<'_> {
     fn drop(&mut self) {
-        self.mgr.release(&self.rs);
+        self.mgr.release(&self.rs, self.id);
     }
 }
 
@@ -371,12 +443,17 @@ impl ResourceManager {
             allow_one_when_unavailable: true,
             cpu_load_scheduling: false,
             memory_load_scheduling: false,
+            host_cpu_usage_override: None,
+            cpu_load_window: std::time::Duration::from_secs(5),
             used: Mutex::new(Used {
                 cpu: 0.0,
                 mem: 0.0,
                 tests: 0,
                 extra: BTreeMap::new(),
                 active: 0,
+                window_cpu: 0.0,
+                window_ids: Default::default(),
+                window_start: None,
                 waiters: Vec::new(),
                 next_waiter: 0,
             }),
@@ -388,13 +465,25 @@ impl ResourceManager {
     /// not in use at all is always available when `allow_one_when_unavailable` is set (so an
     /// over-sized request still runs when that resource is idle).
     fn fits(&self, u: &Used, rs: &ResourceSet) -> bool {
-        if (self.cpu_load_scheduling || self.memory_load_scheduling) && u.active > 0 {
-            if self.cpu_load_scheduling && u.cpu >= self.available_cpu {
-                return false;
+        if self.cpu_load_scheduling {
+            // `ResourceManager.isCpuAvailable`: CPU usage is the host's current load plus the
+            // CPU requested by actions started during this window, and at most
+            // `MAX_ACTIONS_PER_CPU * cpu` actions run at once.
+            let requested = rs.cpu * MIN_NECESSARY_CPU_RATIO;
+            if requested != 0.0 {
+                let usage = self.host_cpu_usage() + u.window_cpu;
+                let ceiling = u.active as f64 >= MAX_ACTIONS_PER_CPU * self.available_cpu;
+                // With nothing of ours running, one action may always start (the
+                // `allow_one_action_on_resource_unavailable` rule): foreign host load must not
+                // block it forever, and a zero-CPU budget must not either.
+                let alone = self.allow_one_when_unavailable && u.active == 0;
+                if !alone && (ceiling || usage + requested > self.available_cpu) {
+                    return false;
+                }
             }
-            if self.memory_load_scheduling && u.mem >= self.available_mem_mb {
-                return false;
-            }
+        }
+        if self.memory_load_scheduling && u.active > 0 && u.mem >= self.available_mem_mb {
+            return false;
         }
         let allow_one = self.allow_one_when_unavailable;
         let ok = |requested: f64, used: f64, available: f64| {
@@ -417,7 +506,8 @@ impl ResourceManager {
         });
         test_ok
             && extra_ok
-            && ok(rs.cpu * MIN_NECESSARY_CPU_RATIO, u.cpu, self.available_cpu)
+            && (self.cpu_load_scheduling
+                || ok(rs.cpu * MIN_NECESSARY_CPU_RATIO, u.cpu, self.available_cpu))
             && ok(rs.memory_mb, u.mem, self.available_mem_mb)
     }
 
@@ -506,7 +596,14 @@ impl ResourceManager {
             rs: rs.clone(),
         });
         while self.next_waiter(&u) != Some(id) {
-            u = self.cv.wait(u).unwrap();
+            if self.cpu_load_scheduling {
+                // The host load changes without any release; re-check once per window
+                // (`windowUpdate` -> `processAllWaitingRequests`).
+                u = self.cv.wait_timeout(u, self.cpu_load_window).unwrap().0;
+                self.roll_window(&mut u);
+            } else {
+                u = self.cv.wait(u).unwrap();
+            }
         }
         u.waiters.retain(|w| w.id != id);
         u.cpu += rs.cpu;
@@ -516,6 +613,11 @@ impl ResourceManager {
             *u.extra.entry(k.clone()).or_insert(0.0) += v;
         }
         u.active += 1;
+        if self.cpu_load_scheduling {
+            self.roll_window(&mut u);
+            u.window_ids.insert(id);
+            u.window_cpu += rs.cpu;
+        }
         GLOBAL_CPU_MILLI.fetch_add((rs.cpu * 1000.0).round() as i64, Ordering::Relaxed);
         GLOBAL_MEM_MILLI_MB.fetch_add((rs.memory_mb * 1000.0).round() as i64, Ordering::Relaxed);
         // The queue head changed: let the next waiter re-evaluate.
@@ -523,11 +625,34 @@ impl ResourceManager {
         Ok(ResourceHandle {
             mgr: self,
             rs: rs.clone(),
+            id,
         })
     }
 
-    fn release(&self, rs: &ResourceSet) {
+    /// Starts a new window once the current one has lasted `cpu_load_window`
+    /// (`ResourceManager.windowUpdate`).
+    fn host_cpu_usage(&self) -> f64 {
+        self.host_cpu_usage_override
+            .unwrap_or_else(machine_cpu_usage)
+    }
+
+    fn roll_window(&self, u: &mut Used) {
+        let now = std::time::Instant::now();
+        match u.window_start {
+            Some(t) if now.duration_since(t) < self.cpu_load_window => {}
+            _ => {
+                u.window_start = Some(now);
+                u.window_ids.clear();
+                u.window_cpu = 0.0;
+            }
+        }
+    }
+
+    fn release(&self, rs: &ResourceSet, id: u64) {
         let mut u = self.used.lock().unwrap();
+        if u.window_ids.remove(&id) {
+            u.window_cpu -= rs.cpu;
+        }
         u.cpu -= rs.cpu;
         u.mem -= rs.memory_mb;
         u.tests -= rs.local_test_count;
@@ -574,6 +699,61 @@ mod tests {
             ResourceSet::default_test_resource_overrides(&["memory=1,2".into()], "small", &h)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn cpu_load_scheduling_caps_running_actions_at_three_per_cpu() {
+        let mut m = ResourceManager::new(1.0, 4096.0, BTreeMap::new(), 0);
+        m.cpu_load_scheduling = true;
+        m.host_cpu_usage_override = Some(0.0);
+        m.cpu_load_window = std::time::Duration::from_secs(60);
+        let rs = ResourceSet {
+            cpu: 0.0001,
+            ..Default::default()
+        };
+        let u = |active, window_cpu| Used {
+            cpu: 0.0,
+            mem: 0.0,
+            tests: 0,
+            extra: BTreeMap::new(),
+            active,
+            window_cpu,
+            window_ids: Default::default(),
+            window_start: None,
+            waiters: Vec::new(),
+            next_waiter: 0,
+        };
+        assert!(m.fits(&u(2, 0.0), &rs));
+        // runningActions >= 3 * availableCpu is refused.
+        assert!(!m.fits(&u(3, 0.0), &rs));
+        // The window estimate counts against the CPU budget on top of host load.
+        let big = ResourceSet {
+            cpu: 1.0,
+            ..Default::default()
+        };
+        assert!(!m.fits(&u(1, 5.0), &big));
+        // Idle manager: one action always runs, even with zero CPU or foreign host load.
+        m.host_cpu_usage_override = Some(8.0);
+        assert!(m.fits(&u(0, 0.0), &big));
+        m.available_cpu = 0.0;
+        assert!(m.fits(&u(0, 0.0), &big));
+        assert!(!m.fits(&u(1, 0.0), &big));
+    }
+
+    #[test]
+    fn cpu_load_scheduling_window_tracks_and_releases() {
+        let mut m = ResourceManager::new(64.0, 4096.0, BTreeMap::new(), 0);
+        m.cpu_load_scheduling = true;
+        m.host_cpu_usage_override = Some(0.0);
+        m.cpu_load_window = std::time::Duration::from_secs(60);
+        let rs = ResourceSet {
+            cpu: 2.0,
+            ..Default::default()
+        };
+        let h = m.acquire(&rs).unwrap();
+        assert_eq!(m.used.lock().unwrap().window_cpu, 2.0);
+        drop(h);
+        assert_eq!(m.used.lock().unwrap().window_cpu, 0.0);
     }
 
     #[test]
