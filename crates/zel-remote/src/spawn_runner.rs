@@ -1859,6 +1859,7 @@ impl RemoteSpawnRunner {
                                     ar.output_directories.push(OutputDirectory {
                                         path: o,
                                         tree_digest: Some(td),
+                                        is_topologically_sorted: true,
                                         ..Default::default()
                                     });
                                 }
@@ -1930,6 +1931,7 @@ impl RemoteSpawnRunner {
                         ar.output_directories.push(OutputDirectory {
                             path: o,
                             tree_digest: Some(td),
+                            is_topologically_sorted: true,
                             ..Default::default()
                         });
                     }
