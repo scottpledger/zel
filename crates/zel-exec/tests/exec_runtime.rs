@@ -1281,6 +1281,7 @@ fn streamed_test_output_emits_live_chunks_before_child_exits_and_posts_progress(
                 announce_subcommands: false,
                 config_checksum: "deadbeef".into(),
                 cache_results: false,
+                exclusive: false,
                 streamed_out: Some(Arc::new(move |chunk: &[u8]| {
                     live_buf_sink.lock().unwrap().extend_from_slice(chunk);
                 })),
@@ -1409,6 +1410,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         announce_subcommands: false,
         config_checksum: "deadbeef".into(),
         cache_results: false,
+        exclusive: false,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed1_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1440,6 +1442,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         announce_subcommands: false,
         config_checksum: "deadbeef".into(),
         cache_results: false,
+        exclusive: false,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed2_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1453,6 +1456,92 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         ),
         "expected full sharding diagnostic trailer in streamed output, got: {out2:?}"
     );
+}
+
+#[test]
+fn shards_of_one_test_run_concurrently() {
+    use std::os::unix::fs::PermissionsExt;
+    use zel_exec::test_runner::{
+        install_test_setup, run_test_in, TestBaseEnv, TestExec, TestSpec, TestStatus,
+    };
+
+    let w = ws("concurrent-shards");
+    let er = std::path::Path::new(w.execroot.path_string());
+    std::fs::create_dir_all(er.join("bin/rendezvous.runfiles/_main")).unwrap();
+    let exe = er.join("bin/rendezvous");
+    let dir = er.join("rendezvous_dir");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Each shard announces itself and then waits for its sibling: only concurrent shards can
+    // both see the other's marker (sequential shards would time out waiting).
+    let script = format!(
+        "#!/bin/sh\nd='{}'\ntouch \"$d/shard_$TEST_SHARD_INDEX\"\nother=$((1 - TEST_SHARD_INDEX))\ni=0\nwhile [ ! -f \"$d/shard_$other\" ]; do\n  i=$((i + 1))\n  [ $i -gt 400 ] && exit 3\n  sleep 0.025\ndone\nexit 0\n",
+        dir.display()
+    );
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let setup = er.join("test-setup.sh");
+    install_test_setup(&setup).unwrap();
+    let rt = runtime(
+        &w,
+        StrategyOptions::from_raw(&["local".into()], &[], &[], &[]).unwrap(),
+        4.0,
+    );
+    let spec = TestSpec {
+        label: "//pkg:rendezvous".into(),
+        exe_runfiles_path: exe.to_string_lossy().into_owned(),
+        exe_path: exe,
+        runfiles_dir: er.join("bin/rendezvous.runfiles"),
+        exec_root: er.to_path_buf(),
+        workspace_name: "_main".into(),
+        test_log_dir: er.join("testlogs/pkg/rendezvous"),
+        size: "small".into(),
+        timeout_secs: 30,
+        shard_count: 2,
+        runs_per_test: 1,
+        flaky_attempts: 1,
+        runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: zel_exec::test_runner::CancelConcurrentTests::Never,
+        run_under: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        base_env: TestBaseEnv {
+            action_env: zel_util::action_env::EnvConfig::default().action_environment(false),
+            ..Default::default()
+        },
+        test_filter: None,
+        coverage: false,
+        coverage_script: None,
+        lcov_merger: None,
+        coverage_manifest: None,
+        zip_undeclared_outputs: false,
+        setup_script: setup,
+        kill_delay_ms: Some(200),
+        test_tmpdir: None,
+        check_sharding_support: false,
+        test_runner_fail_fast: false,
+    };
+    let rep = Reporter::new();
+    let te = TestExec {
+        runtime: &rt,
+        reporter: &rep,
+        inputs: vec![],
+        execution_info: BTreeMap::new(),
+        resources: zel_exec::resources::ResourceSet::default(),
+        announce_subcommands: false,
+        config_checksum: "deadbeef".into(),
+        cache_results: false,
+        exclusive: false,
+        streamed_out: None,
+    };
+    let res = run_test_in(&spec, Some(&te)).unwrap();
+    assert_eq!(res.status, TestStatus::Passed);
+    assert_eq!(res.attempts.len(), 2);
+    assert!(er
+        .join("testlogs/pkg/rendezvous/shard_1_of_2/test.log")
+        .exists());
+    assert!(er
+        .join("testlogs/pkg/rendezvous/shard_2_of_2/test.log")
+        .exists());
 }
 
 #[test]
@@ -1655,6 +1744,7 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
         announce_subcommands: false,
         config_checksum: "deadbeef".into(),
         cache_results: false,
+        exclusive: false,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();

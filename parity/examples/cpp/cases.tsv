@@ -2,4 +2,4 @@
 pass	run	//examples/cpp:hello-world	Hello world
 pass	test	//examples/cpp:hello-success_test
 # Builds, then the test runs and fails with exit 1 as in Bazel.
-fail	test	//examples/cpp:hello-fail_test
+fail	test	//examples/cpp:hello-fail_test	1 test FAILED
