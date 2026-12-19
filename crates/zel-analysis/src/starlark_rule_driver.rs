@@ -42,6 +42,31 @@ pub(crate) fn analysis_test_script(message: &str, success: bool, windows: bool) 
     sb
 }
 
+/// `EvalException.getMessage()` of a rendered implementation failure: the text after the
+/// `Error in <function>: ` line. With a traceback that line follows the last indented frame
+/// line (so a multi-line message may itself contain `Error`); without one (`stack_trace =
+/// False`) it is the first `Error in `.
+fn eval_error_message(rendered: &str) -> &str {
+    let rest = match rendered.split_once("Traceback (most recent call last):\n") {
+        Some((_, frames)) => {
+            let mut pos = 0;
+            for line in frames.split_inclusive('\n') {
+                if line.starts_with('\t') {
+                    pos += line.len();
+                } else {
+                    break;
+                }
+            }
+            &frames[pos..]
+        }
+        None => match rendered.find("Error in ") {
+            Some(i) => &rendered[i..],
+            None => return rendered,
+        },
+    };
+    rest.split_once(": ").map_or(rendered, |(_, m)| m)
+}
+
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -936,6 +961,11 @@ pub fn analyze_starlark_rule(
         make_vars.insert(k.clone(), v.clone());
     }
 
+    // The resolved (`select()`ed) `expect_failure` of this configuration.
+    let expect_failure = match attr_fields.get("expect_failure") {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
     let st = Arc::new(CtxState {
         rule: rule.clone(),
         label: label.clone(),
@@ -1043,6 +1073,12 @@ pub fn analyze_starlark_rule(
     }
     *st.frozen.lock().unwrap() = true;
     ectx.mutability.freeze();
+    // `StarlarkRuleConfiguredTargetUtil.evalRule`: `expect_failure` (a regex the failure message
+    // must match in full) turns an expected implementation error into an empty target.
+    let expected_failure_hit = !expect_failure.is_empty()
+        && matches!(&ret, Err(e) if zel_util::java_regex::Regex::new(&expect_failure)
+            .is_ok_and(|re| re.full_match(eval_error_message(&e.0))));
+    let ret = if expected_failure_hit { Ok(Value::None) } else { ret };
     let ret = match ret {
         Ok(v) => v,
         Err(e) => {
@@ -1053,6 +1089,10 @@ pub fn analyze_starlark_rule(
         }
     };
     ret.freeze();
+    // The implementation was expected to fail but did not.
+    if !expect_failure.is_empty() && !expected_failure_hit && st.rule_errors.lock().unwrap().is_empty() {
+        return Err(wrap(format!("Expected failure not found: {expect_failure}")));
+    }
 
     // `RuleConfiguredTargetBuilder.build()`: allowlist checkers run once the implementation
     // succeeded, so dependency, visibility and implementation errors are reported first.
