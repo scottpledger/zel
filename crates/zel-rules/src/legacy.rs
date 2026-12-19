@@ -204,7 +204,10 @@ pub(crate) fn analyze_legacy(
         default_runfiles: Vec::new(),
         executable,
     };
-    ct.output_groups = OutputGroupInfo { groups };
+    ct.output_groups = OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     ct.actions = actions;
     ct.is_test = rule.is_test_rule();
     ct.testonly = rule.testonly;

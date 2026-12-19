@@ -1082,7 +1082,10 @@ fn analyze_output_file(
         ct.providers
             .insert("InstrumentedFilesInfo".into(), info.clone());
     }
-    ct.output_groups = OutputGroupInfo { groups };
+    ct.output_groups = OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     ct.testonly = generator.testonly;
     ct.visibility = generator.visibility.clone();
     ct.created_in_symbolic_macro = generator.created_in_symbolic_macro;

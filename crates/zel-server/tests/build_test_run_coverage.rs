@@ -3779,3 +3779,59 @@ fn test_coverage_report_generator_is_action_cached() {
         .join()
         .unwrap();
 }
+
+/// `BuildEventStreamer.maybeReportArtifactSet`: output groups built from a shared depset name the
+/// sub-set once and reference it from each group's `NamedSetOfFiles`.
+#[test]
+fn bep_names_nested_depsets_by_identity() {
+    let w = make_ws("bep-nested-sets");
+    w.write(
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    names = ["s1", "s2", "a", "b"]
+    f = {n: ctx.actions.declare_file(n) for n in names}
+    for n in names:
+        ctx.actions.write(f[n], n)
+    shared = depset([f["s1"], f["s2"]])
+    return [OutputGroupInfo(
+        g1 = depset([f["a"]], transitive = [shared]),
+        g2 = depset([f["b"]], transitive = [shared]),
+    )]
+outputs = rule(implementation = _impl)
+"#,
+    );
+    w.write(
+        "BUILD",
+        "load(':defs.bzl', 'outputs')\noutputs(name = 't')\n",
+    );
+    let bep = w.ws.join("bep.json");
+    let bep_arg = format!("--build_event_json_file={}", bep.display());
+    let res = w.run(&["build", &bep_arg, "--output_groups=g1,g2", "//:t"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let json = std::fs::read_to_string(&bep).unwrap();
+    let sets: Vec<&str> = json
+        .lines()
+        .filter(|l| l.starts_with("{\"id\":{\"namedSet\""))
+        .collect();
+    assert_eq!(sets.len(), 3, "{sets:#?}");
+    let with_names = |names: &[&str]| {
+        sets.iter()
+            .filter(|l| {
+                names
+                    .iter()
+                    .all(|n| l.contains(&format!("\"name\":\"{n}\"")))
+            })
+            .count()
+    };
+    assert_eq!(with_names(&["s1", "s2"]), 1, "{sets:#?}");
+    // Each group's own set holds its direct file and refers to the shared set.
+    for own in ["a", "b"] {
+        let line = sets
+            .iter()
+            .find(|l| l.contains(&format!("\"name\":\"{own}\"")))
+            .unwrap_or_else(|| panic!("{own}: {sets:#?}"));
+        assert!(line.contains("\"fileSets\""), "{line}");
+        assert!(!line.contains("\"name\":\"s1\""), "{line}");
+    }
+}

@@ -171,7 +171,19 @@ zel_util::auto_codec!(DefaultInfo {
     default_runfiles,
     executable
 });
-zel_util::auto_codec!(OutputGroupInfo { groups });
+impl Encode for OutputGroupInfo {
+    fn encode(&self, w: &mut Writer) -> Result<()> {
+        Encode::encode(&self.groups, w)
+    }
+}
+impl Decode for OutputGroupInfo {
+    fn decode(r: &mut Reader<'_>) -> Result<Self> {
+        Ok(Self {
+            groups: Decode::decode(r)?,
+            nested: Default::default(),
+        })
+    }
+}
 zel_util::auto_codec!(ExtraActionSpec {
     label,
     command,
@@ -658,6 +670,7 @@ mod tests {
         };
         ct.output_groups = OutputGroupInfo {
             groups: BTreeMap::from([("g".to_string(), vec![src.clone()])]),
+            ..Default::default()
         };
         ct.extra_action_spec = Some(Box::new(ExtraActionSpec {
             label: l.clone(),
