@@ -90,7 +90,7 @@ pub(crate) fn analyze_legacy(
                     java_compile: None,
                     deferred_command_line: None,
                     resource_set: Default::default(),
-                    owner_is_tool: false,
+                    owner_is_tool: config.is_exec,
                 });
             }
         }
@@ -172,7 +172,7 @@ pub(crate) fn analyze_legacy(
                     java_compile: None,
                     deferred_command_line: None,
                     resource_set: Default::default(),
-                    owner_is_tool: false,
+                    owner_is_tool: config.is_exec,
                 });
             } else {
                 actions.push(ActionAnalysisMetadata::FileWriteAction {
