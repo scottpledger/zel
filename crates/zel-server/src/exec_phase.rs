@@ -1882,17 +1882,109 @@ impl ProcStats {
 
 /// `java.util.logging.SimpleFormatter` header (`Nov 06, 2026 4:42:11 PM <source>`), local time or UTC.
 pub(crate) fn java_log_header(source: &str, utc: bool) -> String {
-    let mut c = std::process::Command::new("date");
-    if utc {
-        c.arg("-u");
-    }
-    let stamp = c
-        .arg("+%b %d, %Y %-I:%M:%S %p")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
+    let stamp = format_log_time(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64),
+        utc,
+    );
     format!("{stamp} {source}")
+}
+
+/// `date +"%b %d, %Y %-I:%M:%S %p"` for `secs` since the epoch, without the host `date`.
+fn format_log_time(secs: i64, utc: bool) -> String {
+    // (year, month 1-12, day, hour, minute, second)
+    #[cfg(unix)]
+    let fields = {
+        let t: libc::time_t = secs as libc::time_t;
+        // SAFETY: `tm` is plain data, fully written by the `*_r` call on success.
+        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            if utc {
+                !libc::gmtime_r(&t, &mut tm).is_null()
+            } else {
+                !libc::localtime_r(&t, &mut tm).is_null()
+            }
+        };
+        ok.then(|| {
+            (
+                tm.tm_year as i64 + 1900,
+                tm.tm_mon as i64 + 1,
+                tm.tm_mday as i64,
+                tm.tm_hour as i64,
+                tm.tm_min as i64,
+                tm.tm_sec as i64,
+            )
+        })
+    };
+    #[cfg(windows)]
+    let fields = {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SystemTime {
+            year: u16,
+            month: u16,
+            day_of_week: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            millis: u16,
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn FileTimeToLocalFileTime(a: *const u64, b: *mut u64) -> i32;
+            fn FileTimeToSystemTime(a: *const u64, b: *mut SystemTime) -> i32;
+        }
+        // FILETIME: 100ns ticks since 1601-01-01; the struct is two u32s, laid out as one u64.
+        let ft = ((secs + 11_644_473_600).max(0) as u64) * 10_000_000;
+        let mut local = ft;
+        let mut st = SystemTime::default();
+        // SAFETY: all pointers are valid for the calls.
+        let ok = unsafe {
+            (utc || FileTimeToLocalFileTime(&ft, &mut local) != 0)
+                && FileTimeToSystemTime(&local, &mut st) != 0
+        };
+        ok.then(|| {
+            (
+                i64::from(st.year),
+                i64::from(st.month),
+                i64::from(st.day),
+                i64::from(st.hour),
+                i64::from(st.minute),
+                i64::from(st.second),
+            )
+        })
+    };
+    #[cfg(not(any(unix, windows)))]
+    let fields = {
+        let _ = utc;
+        let days = secs.div_euclid(86_400);
+        let rem = secs.rem_euclid(86_400);
+        // Howard Hinnant's civil_from_days.
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        Some((y, m, d, rem / 3600, rem % 3600 / 60, rem % 60))
+    };
+    let Some((y, mo, d, h, mi, s)) = fields else {
+        return String::new();
+    };
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 };
+    let ampm = if h < 12 { "AM" } else { "PM" };
+    format!(
+        "{} {d:02}, {y} {h12}:{mi:02}:{s:02} {ampm}",
+        MONTHS[(mo - 1) as usize]
+    )
 }
 
 /// Number of actions `RunfilesSupport` creates for an executable: the executable symlink, the
@@ -5284,6 +5376,17 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn log_time_utc_format() {
+        // 2026-11-06 16:42:11 UTC
+        assert_eq!(
+            super::format_log_time(1_793_983_331, true),
+            "Nov 06, 2026 4:42:11 PM"
+        );
+        // Midnight is 12 AM.
+        assert_eq!(super::format_log_time(0, true), "Jan 01, 1970 12:00:00 AM");
+    }
+
     #[test]
     fn pretty_path_uses_links_and_parent_prefix() {
         let links = vec![
