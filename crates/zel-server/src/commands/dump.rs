@@ -55,11 +55,32 @@ impl RegexFilter {
     fn parse(src: &str) -> Result<RegexFilter, String> {
         let mut included = Vec::new();
         let mut excluded = Vec::new();
-        for part in src.split(',') {
-            let (neg, pat) = match part.strip_prefix('-') {
-                Some(rest) => (true, rest),
-                None => (false, part),
+        // Split on commas not preceded by a backslash; `\,` is a literal comma.
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut prev_backslash = false;
+        for c in src.chars() {
+            if c == ',' && !prev_backslash {
+                parts.push(std::mem::take(&mut cur));
+                prev_backslash = false;
+                continue;
+            }
+            prev_backslash = c == '\\';
+            cur.push(c);
+        }
+        parts.push(cur);
+        for part in parts {
+            let part = part.replace("\\,", ",");
+            let (neg, pat) = if let Some(rest) = part.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = part.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, part.as_str())
             };
+            if pat.is_empty() {
+                continue;
+            }
             let re = Regex::new(pat).map_err(|e| {
                 format!("Illegal regular expression syntax in --skykey_filter: {e}")
             })?;
@@ -681,5 +702,11 @@ mod regex_filter_tests {
         let only_neg = RegexFilter::parse("-foo").unwrap();
         assert!(only_neg.find("bar"));
         assert!(!only_neg.find("foo"));
+        // `+` inclusion marker, empty pieces ignored, escaped commas are literal.
+        let plus = RegexFilter::parse("+foo,,").unwrap();
+        assert!(plus.find("foo") && !plus.find("bar"));
+        assert!(RegexFilter::parse("-").unwrap().find("anything"));
+        let esc = RegexFilter::parse("a\\,b").unwrap();
+        assert!(esc.find("a,b") && !esc.find("a"));
     }
 }
