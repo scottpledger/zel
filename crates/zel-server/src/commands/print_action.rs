@@ -96,6 +96,10 @@ impl BlazeRuntime {
             for line in &analysis.frontier_manifest {
                 writeln_bytes(stdout, line);
             }
+            if analysis_failed {
+                writeln_bytes(stderr, "ERROR: Build failed when printing actions");
+                return ExitCode::BUILD_FAILURE;
+            }
             return ExitCode::SUCCESS;
         }
 
