@@ -146,7 +146,7 @@ fn gen_mixed(n: usize, r: &mut Rng) -> Vec<u8> {
         match r.below(5) {
             0 => v.extend(gen_random(len, r)),
             1 => v.extend(gen_text(len, r)),
-            2 => v.extend(std::iter::repeat(0u8).take(len)),
+            2 => v.extend(std::iter::repeat_n(0u8, len)),
             3 if v.len() > 10 => {
                 let from = r.below(v.len() as u64) as usize;
                 for k in 0..len {
@@ -154,7 +154,7 @@ fn gen_mixed(n: usize, r: &mut Rng) -> Vec<u8> {
                     v.push(b);
                 }
             }
-            _ => v.extend(std::iter::repeat(r.below(256) as u8).take(len)),
+            _ => v.extend(std::iter::repeat_n(r.below(256) as u8, len)),
         }
     }
     v.truncate(n);
@@ -376,10 +376,10 @@ fn xz_matrix() {
             let flagsets = xz_flag_sets(n);
             for (i, flags) in flagsets.iter().enumerate() {
                 // quick mode: rotate through the flag sets so that each is exercised for several kinds/sizes
-                if !big && n >= 300_000 && (i + seed as usize) % 3 != 0 {
+                if !big && n >= 300_000 && !(i + seed as usize).is_multiple_of(3) {
                     continue;
                 }
-                if !big && n < 300_000 && (i + seed as usize) % 2 != 0 {
+                if !big && n < 300_000 && !(i + seed as usize).is_multiple_of(2) {
                     continue;
                 }
                 let f: Vec<&str> = flags.clone();
@@ -491,10 +491,10 @@ fn zstd_matrix() {
             let inp = dir.join("in.bin");
             fs::write(&inp, &data).unwrap();
             for (i, flags) in zstd_flag_sets(n).iter().enumerate() {
-                if !big && n >= 300_000 && (i + seed as usize) % 3 != 0 {
+                if !big && n >= 300_000 && !(i + seed as usize).is_multiple_of(3) {
                     continue;
                 }
-                if !big && n < 300_000 && (i + seed as usize) % 2 != 0 {
+                if !big && n < 300_000 && !(i + seed as usize).is_multiple_of(2) {
                     continue;
                 }
                 let mut args = vec!["-c", "-q"];

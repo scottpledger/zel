@@ -204,6 +204,45 @@ fn touching_a_file_without_changing_it_is_pruned() {
 }
 
 #[test]
+fn graph_stats_split_dirtied_built_and_cleaned_nodes() {
+    let (fs, ws) = mem_world(&[("p/BUILD", BUILD_V1)]);
+    let evaluator = old_style_evaluator(&fs, &ws);
+    let k = SkyKey::Package(pkg("p"));
+    evaluator.evaluate(std::slice::from_ref(&k));
+    // First command: everything was built, nothing was cleaned.
+    let first = evaluator.graph_stats();
+    assert!(first.built.values().sum::<i64>() > 0);
+    assert!(first.cleaned.is_empty(), "{:?}", first.cleaned);
+    // Rewriting identical bytes dirties FILE_STATE and PACKAGE; PACKAGE is only verified.
+    fs.write_file(&ws.get_relative_str("p/BUILD"), BUILD_V1.as_bytes())
+        .unwrap();
+    let nd = evaluator.invalidate(&[SkyKey::FileState(rooted(&ws, "p/BUILD"))]);
+    assert!(nd >= 2, "invalidate returned {nd}");
+    evaluator.evaluate(std::slice::from_ref(&k));
+    let second = evaluator.graph_stats();
+    assert!(
+        second.dirtied.values().sum::<i64>() >= 2,
+        "{:?}",
+        second.dirtied
+    );
+    assert!(second.built.is_empty(), "{:?}", second.built);
+    assert!(
+        second.cleaned.values().sum::<i64>() >= 2,
+        "{:?}",
+        second.cleaned
+    );
+    // The dirtied counts are consumed by the call.
+    assert!(evaluator.graph_stats().dirtied.is_empty());
+    // A new command starts from zero evaluation counts.
+    evaluator.invalidate(&[SkyKey::FileState(rooted(&ws, "p/BUILD"))]);
+    evaluator.evaluate(std::slice::from_ref(&k));
+    evaluator.reset_run_stats();
+    let third = evaluator.graph_stats();
+    assert!(third.evaluated.is_empty() && third.cleaned.is_empty());
+    assert!(!third.dirtied.is_empty());
+}
+
+#[test]
 fn missing_package_is_an_error_and_recovers_when_created() {
     let (fs, ws) = mem_world(&[("other/BUILD", "")]);
     let evaluator = old_style_evaluator(&fs, &ws);

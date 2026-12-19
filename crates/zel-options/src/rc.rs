@@ -716,10 +716,7 @@ fn discover_and_load_rc_files_with_env(
                         .get(rest)
                         .is_some_and(|d| d.uses_boolean_syntax())
                 });
-                if f.starts_with("--")
-                    && naked != "block_for_lock"
-                    && (is_nullary(naked) || nullary_negated)
-                {
+                if f.starts_with("--") && (is_nullary(naked) || nullary_negated) {
                     finish_raw_tagged(startup, cli_tagged);
                     return Err(OptionsParsingError::new(format!(
                         "FATAL: In argument '{flag}': option '{f}' does not take a value."

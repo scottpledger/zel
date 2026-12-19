@@ -17,7 +17,10 @@
 //! gRPC `CommandServer` connection, streaming `RunResponse`, and `ExecRequest` execution).
 
 pub mod bazelisk;
+#[cfg(target_os = "linux")]
+mod cgroup;
 pub mod daemon_client;
+mod platform_fs;
 
 pub use bazelisk::{
     plan_invocation, BazeliskEnv, LauncherAction, ResolvedVersionSpec, VersionSource,
@@ -1001,6 +1004,11 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
     } else {
         (None, 0)
     };
+    // Mark the install base as recently used so idle servers of other installs do not
+    // garbage-collect it (`InstallBaseGarbageCollector`). Best effort.
+    if let Ok(dir) = std::fs::File::open(install_base.path_string()) {
+        let _ = dir.set_modified(std::time::SystemTime::now());
+    }
     let (output_lock, output_wait_ms) = match daemon_client::acquire_output_base_lock(
         std::path::Path::new(output_base.path_string()),
         startup.batch,
@@ -1010,6 +1018,11 @@ pub fn execute_cli_with_exec<O: Write + Send, E: Write + Send>(
         Ok(v) => v,
         Err(code) => return code,
     };
+    // `WarnFilesystemType` runs once the locks are held, before the server is contacted.
+    platform_fs::warn_filesystem_type(
+        std::path::Path::new(output_base.path_string()),
+        stderr_writer,
+    );
     let wait_ms = install_wait_ms + output_wait_ms;
     let client_locks = daemon_client::ClientLocks {
         install_lock,

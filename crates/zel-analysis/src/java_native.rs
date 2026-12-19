@@ -10,7 +10,24 @@ fn java_native(
     let n = name.strip_prefix("builtins.").unwrap_or(name).strip_prefix("java_common_internal_do_not_use.")?;
     let a = |i: usize, k: &str| kw.get(k).or_else(|| pos.get(i));
     Some(match n {
-        "_check_java_toolchain_is_declared_on_rule" => Ok(Value::None),
+        // `JavaStarlarkCommon.checkJavaToolchainIsDeclaredOnRule`.
+        "_check_java_toolchain_is_declared_on_rule" => {
+            const JAVA_TOOLCHAIN_TYPE: &str = "@@bazel_tools//tools/jdk:toolchain_type";
+            let resolved = st
+                .inputs
+                .toolchains
+                .iter()
+                .any(|(k, v)| (k == JAVA_TOOLCHAIN_TYPE || k == "@bazel_tools//tools/jdk:toolchain_type") && !matches!(v, Value::None));
+            if resolved {
+                Ok(Value::None)
+            } else {
+                err(format!(
+                    "Rule '{}' in '{}' must declare '{JAVA_TOOLCHAIN_TYPE}' toolchain in order to use java_common. See https://github.com/bazelbuild/bazel/issues/18970.",
+                    st.rule.rule_class,
+                    st.label.canonical_form()
+                ))
+            }
+        }
         "target_kind" => Ok(Value::String(
             // `JavaStarlarkCommon.getTargetKind`: follows aliases; file targets have no kind.
             a(0, "target")
@@ -85,7 +102,8 @@ fn java_native(
                 if !shared {
                     return Some(err(format!("not a shared library :{}", art.exec_path.path_string())));
                 }
-                let rp = art.root_relative_path.path_string().to_string();
+                // `artifact.getRunfilesPath().getParentDirectory()`: external artifacts sit under `../<repo>`.
+                let rp = art.short_path();
                 let dir = rp.rsplit_once('/').map(|x| x.0.to_string()).unwrap_or_default();
                 if !dirs.contains(&dir) {
                     dirs.push(dir);
@@ -1997,6 +2015,16 @@ mod java_compile_lowering_tests {
 mod java_target_kind_tests {
     use super::*;
     use super::java_compile_lowering_tests::test_ctx_state;
+
+    #[test]
+    fn java_toolchain_must_be_declared_on_rule() {
+        let label = Label::parse_canonical("//pkg:rule").unwrap();
+        let st = test_ctx_state(&label);
+        let e = java_native(&st, "java_common_internal_do_not_use._check_java_toolchain_is_declared_on_rule", &[], &BTreeMap::new())
+            .unwrap()
+            .unwrap_err();
+        assert!(e.0.contains("must declare '@@bazel_tools//tools/jdk:toolchain_type' toolchain"), "{}", e.0);
+    }
 
     #[test]
     fn target_label_arg_uses_main_repo_display_form() {

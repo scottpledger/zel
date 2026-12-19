@@ -216,14 +216,12 @@ pub fn export_provider(idx: usize, name: &str, bzl_label: &str) -> Option<Value>
         .enumerate()
         .find(|(i, d)| *i != idx && d.pre_registered && d.key.as_deref() == Some(full_key.as_str()))
         .map(|(i, _)| i);
-    let (new_fields, new_init) = match reg.get_mut(idx) {
-        Some(d) => {
-            if d.key.is_none() {
-                d.key = Some(full_key.clone());
-            }
-            (d.fields.clone(), d.init.clone())
+    let (new_fields, new_init) = {
+        let d = reg.get_mut(idx)?;
+        if d.key.is_none() {
+            d.key = Some(full_key.clone());
         }
-        None => return None,
+        (d.fields.clone(), d.init.clone())
     };
     if let Some(ex_idx) = existing_idx {
         if let Some(ex) = reg.get_mut(ex_idx) {

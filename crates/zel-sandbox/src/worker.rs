@@ -2098,12 +2098,7 @@ impl WorkerPool {
         let mut st = self.state.lock().unwrap();
         let mut destroyed = BTreeSet::new();
         for (_, kp) in st.drain() {
-            for w in kp
-                .idle
-                .into_iter()
-                .chain(kp.borrowed.into_iter())
-                .chain(kp.shared.into_iter())
-            {
+            for w in kp.idle.into_iter().chain(kp.borrowed).chain(kp.shared) {
                 if destroyed.insert(w.id) {
                     w.destroy();
                 }
@@ -2193,10 +2188,9 @@ pub fn expand_argument_with_cancel(
     };
     if let Some(value) = flagfile {
         if !declared_inputs.iter().any(|i| i == value) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::Other,
-                format!("Failed to read @-argument '{value}': file is not a declared input"),
-            ));
+            return Err(std::io::Error::other(format!(
+                "Failed to read @-argument '{value}': file is not a declared input"
+            )));
         }
         let path = exec_root.join(value);
         let text = std::fs::read_to_string(&path).map_err(|e| {
@@ -2273,7 +2267,10 @@ impl WorkerSpawnRunner {
         let digest_fn = self.digest;
         let digest_bytes = |b: &[u8]| -> Vec<u8> {
             let hex = digest_fn(b);
-            if hex.len() >= 2 && hex.len() % 2 == 0 && hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+            if hex.len() >= 2
+                && hex.len().is_multiple_of(2)
+                && hex.bytes().all(|c| c.is_ascii_hexdigit())
+            {
                 let mut raw = Vec::with_capacity(hex.len() / 2);
                 let mut i = 0;
                 while i + 1 < hex.len() {

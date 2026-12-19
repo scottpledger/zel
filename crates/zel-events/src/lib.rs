@@ -374,7 +374,9 @@ struct BepState {
     history: Arc<MemoryTransport>,
     transports: Vec<Arc<dyn BuildEventTransport>>,
     publish_all_actions: bool,
+    publish_target_summary: bool,
     outerr_chunk_size: usize,
+    outerr_buffer_size: Option<usize>,
 }
 
 /// Collects events, dispatches them to handlers while the build progresses, and owns the
@@ -415,7 +417,9 @@ impl Default for Reporter {
                 history: Arc::new(MemoryTransport::default()),
                 transports: Vec::new(),
                 publish_all_actions: false,
+                publish_target_summary: false,
                 outerr_chunk_size: 0,
+                outerr_buffer_size: None,
             }),
             invocation_id: Mutex::new("cmd-0".to_string()),
             build_request_id: Mutex::new(None),
@@ -675,6 +679,11 @@ impl Reporter {
 
     // ------------------------------------------------------------------ BEP
 
+    /// `--experimental_bep_target_summary`.
+    pub fn publish_target_summaries(&self) -> bool {
+        self.bep.lock().unwrap().publish_target_summary
+    }
+
     /// Adds a BEP transport (must be called before the first BEP event).
     pub fn add_bep_transport(&self, t: Arc<dyn BuildEventTransport>) {
         self.bep.lock().unwrap().transports.push(t);
@@ -705,7 +714,9 @@ impl Reporter {
         let mut errors = Vec::new();
         let mut st = self.bep.lock().unwrap();
         st.publish_all_actions = opts.publish_all_actions;
+        st.publish_target_summary = opts.publish_target_summary;
         st.outerr_chunk_size = opts.bes_outerr_chunk_size;
+        st.outerr_buffer_size = Some(opts.bes_outerr_buffer_size);
         for r in opts.open_file_transports() {
             match r {
                 Ok(t) => st.transports.push(t),
@@ -728,6 +739,9 @@ impl Reporter {
         ts.extend(st.transports.iter().cloned());
         let s = Arc::new(BuildEventStreamer::new(ts, st.publish_all_actions));
         s.set_outerr_chunk_size(st.outerr_chunk_size);
+        if let Some(n) = st.outerr_buffer_size {
+            s.set_outerr_buffer_size(n);
+        }
         let handlers = self.handlers.clone();
         s.set_transport_closed_listener(Arc::new(move |id| {
             for h in handlers.lock().unwrap().clone() {

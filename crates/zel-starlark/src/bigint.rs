@@ -478,9 +478,9 @@ impl BigInt {
                 // x & ~ny
                 let ny = other.bit_not();
                 let mut res = Vec::with_capacity(self.limbs.len());
-                for i in 0..self.limbs.len() {
+                for (i, &limb) in self.limbs.iter().enumerate() {
                     let ny_limb = ny.limbs.get(i).copied().unwrap_or(0);
-                    res.push(self.limbs[i] & !ny_limb);
+                    res.push(limb & !ny_limb);
                 }
                 let mut r = Self {
                     is_negative: false,

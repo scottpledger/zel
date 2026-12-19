@@ -117,8 +117,7 @@ struct RecordTagMappingsGuard {
 
 impl RecordTagMappingsGuard {
     fn enter() -> Self {
-        let prev = crate::rt::RECORD_TAG_MAPPINGS
-            .with(|g| std::mem::replace(&mut *g.borrow_mut(), Some(vec![])));
+        let prev = crate::rt::RECORD_TAG_MAPPINGS.with(|g| g.borrow_mut().replace(vec![]));
         Self { prev: Some(prev) }
     }
 

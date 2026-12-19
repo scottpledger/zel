@@ -444,6 +444,8 @@ pub(crate) struct BuildObserver {
     /// Set once the `run` command posted its `ExecRequestEvent`, which `BuildFinished` announces.
     exec_request_posted: std::sync::atomic::AtomicBool,
     initial_args: std::sync::Mutex<Vec<String>>,
+    /// Startup options the client sent (`OptionsParsed.startup_options`).
+    startup_options: std::sync::Mutex<Vec<String>>,
     initial_workspace_dir: std::sync::Mutex<String>,
     initial_working_dir: std::sync::Mutex<String>,
     initial_server_pid: std::sync::atomic::AtomicU32,
@@ -1029,6 +1031,7 @@ impl BuildObserver {
             build_started: Default::default(),
             exec_request_posted: Default::default(),
             initial_args: Default::default(),
+            startup_options: Default::default(),
             initial_workspace_dir: Default::default(),
             initial_working_dir: Default::default(),
             initial_server_pid: Default::default(),
@@ -1044,6 +1047,8 @@ impl BuildObserver {
     }
 
     pub(crate) fn set_skyframe_executor(&self, executor: Arc<zel_skyframe::SkyframeExecutor>) {
+        // Each command reports only its own evaluation counts.
+        executor.evaluator.reset_run_stats();
         if self.profile_path.is_some() {
             executor.set_profiler(Some(self.profiler.clone()));
             if let Some(sampler) = &self.sampler {
@@ -1130,10 +1135,7 @@ impl BuildObserver {
         let server_pid = self
             .initial_server_pid
             .load(std::sync::atomic::Ordering::SeqCst);
-        let desc =
-            zel_options::parser::ParsedCommandOptions::parse_for_command(&self.command, &args)
-                .map(|p| options_description(&p))
-                .unwrap_or_default();
+        let parsed = ParsedCommandOptions::parse_for_command_best_effort(&self.command, &args);
         self.begin_build(
             &[],
             &args,
@@ -1141,8 +1143,12 @@ impl BuildObserver {
             &working_dir,
             server_pid,
             &args,
-            &desc,
+            &parsed,
         );
+    }
+
+    pub(crate) fn set_startup_options(&self, startup: &[String]) {
+        *self.startup_options.lock().unwrap() = startup.to_vec();
     }
 
     /// Records the execroot before analysis completes (overlapped execution reports actions earlier).
@@ -1160,7 +1166,7 @@ impl BuildObserver {
         working_dir: &str,
         server_pid: u32,
         explicit_options: &[String],
-        options_description: &str,
+        parsed: &ParsedCommandOptions,
     ) {
         *self.workspace_dir.lock().unwrap() = workspace.to_string();
         if !self.bep_enabled {
@@ -1189,7 +1195,7 @@ impl BuildObserver {
             &r.invocation_id(),
             self.start_time_millis,
             zel_events::BUILD_TOOL_VERSION,
-            options_description,
+            &options_description(parsed),
             &self.command,
             working_dir,
             workspace,
@@ -1254,12 +1260,17 @@ impl BuildObserver {
                 None => (o.to_string(), String::new()),
             })
             .collect();
+        // `GotOptionsEvent`: every parsed option, and the ones the user wrote on the command line.
+        let startup = startup_option_args(&self.startup_options.lock().unwrap());
         r.post_bep_node(BepBuilder::options_parsed(
-            &[],
-            &[],
-            exp_before_dash,
-            exp_before_dash,
+            &startup,
+            &startup,
+            &parsed_option_args(parsed, false, false),
+            &parsed_option_args(parsed, false, true),
             &self.tool_tag,
+            parsed
+                .get_str("invocation_policy")
+                .is_none_or(|p| p.is_empty()),
         ));
         let structured = |label: &str| {
             BepBuilder::structured_command_line(
@@ -1516,6 +1527,7 @@ impl BuildObserver {
         max_named_set_entries: Option<usize>,
         directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
         seen_dir: &mut HashSet<String>,
+        important: &mut (Vec<zel_proto::dynamic::Msg>, HashSet<String>),
     ) -> Vec<bep::BepOutputGroup> {
         let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
         for (name, files) in all {
@@ -1564,6 +1576,19 @@ impl BuildObserver {
                     }
                 })
                 .collect();
+            // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
+            // minus sources; directories are reported through `directory_output` instead.
+            if !name.starts_with('_') {
+                // The same artifact in several groups is reported once.
+                for (a, m) in dedup_files.iter().zip(&msgs) {
+                    if !a.is_source
+                        && !a.is_tree_artifact
+                        && important.1.insert(a.exec_path.path_string().to_string())
+                    {
+                        important.0.push(m.clone());
+                    }
+                }
+            }
             let group_mode = self.bep_opts.output_group_mode(&name);
             let mut file_sets = Vec::new();
             let mut inline_files = Vec::new();
@@ -1623,6 +1648,8 @@ impl BuildObserver {
             let success = !failed.contains(&l);
             let mut groups: Vec<bep::BepOutputGroup> = Vec::new();
             let mut directory_outputs: Vec<zel_proto::dynamic::Msg> = Vec::new();
+            let mut important: (Vec<zel_proto::dynamic::Msg>, HashSet<String>) =
+                (Vec::new(), HashSet::new());
             let mut seen_dir = HashSet::new();
             if success {
                 let mut all: Vec<(String, Vec<_>)> = vec![(
@@ -1650,6 +1677,7 @@ impl BuildObserver {
                     max_named_set_entries,
                     &mut directory_outputs,
                     &mut seen_dir,
+                    &mut important,
                 );
             }
             let tags: Vec<String> = Vec::new();
@@ -1663,6 +1691,9 @@ impl BuildObserver {
                 &tags,
                 None,
             );
+            if self.bep_opts.legacy_important_outputs {
+                node = BepBuilder::with_important_outputs(node, important.0);
+            }
             // Named sets are chained in through progress events rather than announced here.
             node.children = Vec::new();
             if !success {
@@ -1709,6 +1740,7 @@ impl BuildObserver {
                         max_named_set_entries,
                         &mut Vec::new(),
                         &mut HashSet::new(),
+                        &mut (Vec::new(), HashSet::new()),
                     );
                 }
                 self.reporter
@@ -1722,6 +1754,20 @@ impl BuildObserver {
                         &[],
                         None,
                     ));
+            }
+            // `TargetSummaryPublisher`: tests publish theirs once the `TestSummary` is known; the
+            // overall build success also requires every top-level aspect to succeed.
+            if self.reporter.publish_target_summaries()
+                && (!success || !test_units.contains_key(&l))
+            {
+                let aspects_ok = aspects.get(&l).into_iter().flatten().all(|a| a.success);
+                self.reporter.post_bep_node(BepBuilder::target_summary(
+                    &l,
+                    &cfg_id,
+                    success && aspects_ok,
+                    false,
+                    None,
+                ));
             }
         }
     }
@@ -2943,7 +2989,10 @@ impl BuildObserver {
                 let gs = executor.evaluator.graph_stats();
                 bgm.set_int("post_invocation_skyframe_node_count", gs.node_count as i64);
                 for (field, map) in [
+                    ("dirtied_values", &gs.dirtied),
                     ("changed_values", &gs.changed),
+                    ("built_values", &gs.built),
+                    ("cleaned_values", &gs.cleaned),
                     ("evaluated_values", &gs.evaluated),
                 ] {
                     for (name, count) in map {
@@ -3013,52 +3062,93 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
     format!("{execroot}/{p}")
 }
 
-/// `OptionsUtils.asShellEscapedString` over the parsed options: the canonical, shell-escaped form of every
-/// non-hidden option (`--flag` / `--noflag` for booleans, `--name=value` otherwise), ordered by option
-/// priority (`OptionsParserImpl.asCompleteListOfParsedOptions` sorts stably by priority). Expansion
-/// children and implicit requirements are included; Starlark flags are not native parsed options.
-/// A single-valued option that was set more than once is listed once with its winning value.
-pub(crate) fn options_description(parsed: &zel_options::parser::ParsedCommandOptions) -> String {
+/// Parsed options as `OptionsUtils` renders them: the canonical form of every non-hidden option
+/// (`--flag` / `--noflag` for booleans, `--name=value` otherwise), ordered by option priority
+/// (`OptionsParserImpl.asCompleteListOfParsedOptions` sorts stably by priority). Expansion children and
+/// implicit requirements are included, and so is every occurrence of a repeated option (overridden
+/// ones too); Starlark flags are not native parsed options. `escape` shell-escapes
+/// the values (`asShellEscapedString`); `explicit_only` keeps what the user wrote
+/// (`asListOfExplicitOptions`).
+fn parsed_option_args(
+    parsed: &zel_options::parser::ParsedCommandOptions,
+    escape: bool,
+    explicit_only: bool,
+) -> Vec<String> {
     use zel_options::tags::OptionMetadataTag as Tag;
-    use zel_options::types::{OptionType, OptionValue};
     let mut entries: Vec<(&zel_options::priority::OptionPriority, String)> = Vec::new();
-    for e in parsed.parsed_options.values() {
-        let def = e.definition;
+    for o in &parsed.parsed_occurrences {
+        let def = o.definition;
+        if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
+            continue;
+        }
+        // Explicit: written by the user on the command line itself (not rc-sourced, an expansion
+        // child or an implicit requirement). rc options carry `RcFile` priority.
+        if explicit_only
+            && !(o.explicit
+                && o.priority.category == zel_options::priority::PriorityCategory::CommandLine)
+        {
+            continue;
+        }
+        let form = match (&o.bool_value, &o.value) {
+            (Some(on), _) => format!("--{}{}", if *on { "" } else { "no" }, def.name),
+            (None, Some(v)) => format!(
+                "--{}={}",
+                def.name,
+                if escape {
+                    crate::shell_escape_word(v)
+                } else {
+                    v.clone()
+                }
+            ),
+            (None, None) => format!("--{}", def.name),
+        };
+        entries.push((&o.priority, form));
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    entries.into_iter().map(|(_, s)| s).collect()
+}
+
+/// `OptionsUtils.asShellEscapedString` over the parsed options (`BuildStarted.options_description`).
+pub(crate) fn options_description(parsed: &zel_options::parser::ParsedCommandOptions) -> String {
+    parsed_option_args(parsed, true, false).join(" ")
+}
+
+/// `OptionsUtils.asArgumentList` for the startup options the client sent (`--name[=value]`,
+/// `--noname`): the non-hidden ones in their canonical, unescaped form.
+fn startup_option_args(raw: &[String]) -> Vec<String> {
+    use zel_options::tags::OptionMetadataTag as Tag;
+    use zel_options::types::OptionType;
+    let defs = zel_options::flag_tables::get_startup_options_map();
+    let mut out = Vec::new();
+    for o in raw {
+        let Some(body) = o.strip_prefix("--") else {
+            continue;
+        };
+        let (name, value) = match body.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (body, None),
+        };
+        let (def, negated) = match defs.get(name) {
+            Some(d) => (*d, false),
+            None => match name.strip_prefix("no").and_then(|n| defs.get(n)) {
+                Some(d) => (*d, true),
+                None => continue,
+            },
+        };
         if def.metadata_tags.contains(&Tag::Hidden) || def.metadata_tags.contains(&Tag::Internal) {
             continue;
         }
         if def.option_type == OptionType::Boolean {
-            let on = !matches!(e.value, OptionValue::Boolean(false));
-            entries.push((
-                &e.priority,
-                format!("--{}{}", if on { "" } else { "no" }, def.name),
-            ));
-        } else if def.option_type == OptionType::Void {
-            entries.push((&e.priority, format!("--{}", def.name)));
+            let off = negated || matches!(value, Some("0" | "false" | "no"));
+            out.push(format!("--{}{}", if off { "no" } else { "" }, def.name));
         } else {
-            // Options with boolean syntax (TriState, boolean-style enums) keep Bazel's `1` / `0`
-            // unconverted values for the bare and negated forms.
-            let bare = e
-                .command_line_form
-                .as_deref()
-                .is_some_and(|f| !f.contains('='));
-            for (i, v) in e.raw_values.iter().enumerate() {
-                let v = match (def.uses_boolean_syntax() && bare, v.as_str()) {
-                    (true, "true") => "1",
-                    (true, "false") => "0",
-                    _ => v.as_str(),
-                };
-                let prio = e.value_priorities.get(i).unwrap_or(&e.priority);
-                entries.push((
-                    prio,
-                    format!("--{}={}", def.name, crate::shell_escape_word(v)),
-                ));
-            }
+            out.push(match value {
+                Some(v) => format!("--{}={v}", def.name),
+                None => format!("--{}", def.name),
+            });
         }
     }
-    entries.sort_by(|a, b| a.0.cmp(b.0));
-    let out: Vec<String> = entries.into_iter().map(|(_, s)| s).collect();
-    out.join(" ")
+    out
 }
 
 fn split_source_exec_path(p: &str) -> (Vec<String>, String) {
@@ -3308,8 +3398,12 @@ mod tests {
                 "--nocheck_visibility",
                 "--copt=-Wa",
                 "--copt=-Wb",
+                "--compilation_mode=opt",
+                "--compilation_mode=dbg",
                 "--experimental_spawn_scheduler",
                 "--platform_suffix=a b",
+                "--rc_source=/x/.bazelrc",
+                "--default_override=0:build=--linkopt=-Wrc",
                 "//p:fg",
             ],
         );
@@ -3327,6 +3421,40 @@ mod tests {
                 "BuildStarted.optionsDescription lacks {want}: {json}"
             );
         }
+        // `GotOptionsEvent`: `cmd_line` holds every parsed option (expansion children included),
+        // `explicit_cmd_line` only what the user wrote.
+        let parsed_line = json
+            .lines()
+            .find(|l| l.starts_with("{\"id\":{\"optionsParsed\""))
+            .expect("OptionsParsed event");
+        let (cmd, explicit) = parsed_line.split_once("\"explicitCmdLine\"").unwrap();
+        assert!(
+            cmd.contains("\"--spawn_strategy\\u003ddynamic\""),
+            "{parsed_line}"
+        );
+        // Every occurrence is listed, overridden ones too.
+        assert!(
+            cmd.contains("\"--compilation_mode\\u003dopt\",\"--compilation_mode\\u003ddbg\""),
+            "{parsed_line}"
+        );
+        assert!(
+            cmd.contains("\"--platform_suffix\\u003da b\""),
+            "{parsed_line}"
+        );
+        assert!(cmd.contains("--linkopt\\u003d-Wrc"), "{parsed_line}");
+        assert!(!explicit.contains("-Wrc"), "{parsed_line}");
+        assert!(
+            explicit.contains("\"--experimental_spawn_scheduler\""),
+            "{parsed_line}"
+        );
+        assert!(
+            !explicit.contains("\"--spawn_strategy\\u003ddynamic\""),
+            "{parsed_line}"
+        );
+        assert!(
+            parsed_line.contains("\"invocationPolicy\":{}"),
+            "{parsed_line}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

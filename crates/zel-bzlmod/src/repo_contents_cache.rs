@@ -506,7 +506,7 @@ impl RepoContentsCache {
                 }
             }
             // Newest-mtime-first so the freshest live copy wins deduplication.
-            candidates.sort_by(|a, b| b.0.cmp(&a.0));
+            candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
 
             for (mtime, cand) in candidates {
                 if cancelled() {
@@ -614,6 +614,21 @@ mod filetime {
 mod tests {
     use super::*;
 
+    /// Runs GC until it completes (up to ~2s). `flock` locks live on the open file description,
+    /// so a child that a concurrently running test forks while the lock is open keeps it until
+    /// it execs; the first GC after a release can therefore briefly see a busy lock and skip.
+    fn run_gc_until_completed(cache: &RepoContentsCache, max_age: Duration) -> GcOutcome {
+        let mut outcome = GcOutcome::Skipped;
+        for _ in 0..400 {
+            outcome = cache.run_gc_cancellable(max_age, None).unwrap();
+            if outcome != GcOutcome::Skipped {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        outcome
+    }
+
     #[test]
     fn gc_skips_while_cache_user_holds_shared_lock() {
         let root = std::env::temp_dir().join(format!("zel-rcc-lock-{}", std::process::id()));
@@ -633,7 +648,7 @@ mod tests {
             "GC must not evict while a user holds the lock"
         );
         drop(held);
-        cache.run_gc(Duration::from_millis(1)).unwrap();
+        run_gc_until_completed(&cache, Duration::from_millis(1));
         assert!(!dir.exists(), "GC runs once the lock is released");
         let _ = fs::remove_dir_all(&root);
     }
@@ -757,9 +772,7 @@ mod tests {
         assert!(entry.join("repo").exists());
         release_gc_lease(&ob);
         assert_eq!(
-            cache
-                .run_gc_cancellable(Duration::from_secs(1), None)
-                .unwrap(),
+            run_gc_until_completed(&cache, Duration::from_secs(1)),
             GcOutcome::Completed
         );
         assert!(!entry.join("repo").exists());

@@ -21,4 +21,8 @@ When running `zel` against this workspace, always specify an isolated `--output_
 
 ## Repository Structure
 
-All 19 Rust crates live in `crates/zel-*` and are wired into both `Cargo.toml` and `crates/BUILD.bazel`.
+All Rust crates live in `crates/zel-*` and are wired into both `Cargo.toml` and `crates/BUILD.bazel`; the crate table in `README.md` must list every workspace member (checked by `scripts/check_parity_docs.sh`).
+
+## Parity docs
+
+`zel_differences.md` is the single living parity document: every known gap links to its GitHub issue. Update it in the same PR as the code change that closes or opens a gap. Do not hard-code line counts or percentages in docs; link to code or to the harness that measures them. `AGENT_NOTES.md` is a historical log, not a source of truth.

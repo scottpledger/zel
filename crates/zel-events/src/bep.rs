@@ -766,10 +766,16 @@ impl BuildEventTransport for MemoryTransport {
 /// `--bes_outerr_chunk_size` default (2^20).
 pub const DEFAULT_OUTERR_CHUNK_SIZE: usize = 1 << 20;
 
+/// `--bes_outerr_buffer_size` default.
+pub const DEFAULT_OUTERR_BUFFER_SIZE: usize = 10240;
+
 #[derive(Default)]
 struct State {
     /// `--bes_outerr_chunk_size`; `0` means the default.
     outerr_chunk_size: usize,
+    /// `--bes_outerr_buffer_size`; `None` means the default (`0` is a valid explicit size that
+    /// flushes every write).
+    outerr_buffer_size: Option<usize>,
     frontier: Option<HashSet<Vec<u8>>>,
     posted: HashSet<Vec<u8>>,
     progress_count: i32,
@@ -858,20 +864,59 @@ impl BuildEventStreamer {
 
     /// Records build stdout to be carried by the next progress event.
     pub fn report_stdout(&self, s: &str) {
-        let mut st = self.state.lock().unwrap();
-        if st.final_events_to_come.is_some() || s.is_empty() {
-            return;
-        }
-        st.out_chunks.push(s.to_string());
+        self.buffer_outerr(s, false);
     }
 
     /// Records build stderr to be carried by the next progress event.
     pub fn report_stderr(&self, s: &str) {
-        let mut st = self.state.lock().unwrap();
-        if st.final_events_to_come.is_some() || s.is_empty() {
+        self.buffer_outerr(s, true);
+    }
+
+    /// `SynchronizedOutputStream.write`: a write is buffered when it keeps the stream below
+    /// `--bes_outerr_buffer_size` (or the stream is empty, so a single write is never split);
+    /// otherwise the buffered output is flushed as a progress event first. Reaching the size after
+    /// a write flushes too.
+    fn buffer_outerr(&self, s: &str, is_stderr: bool) {
+        if s.is_empty() {
             return;
         }
-        st.err_chunks.push(s.to_string());
+        loop {
+            let mut should_flush = false;
+            let mut wrote = false;
+            {
+                let mut st = self.state.lock().unwrap();
+                if st.final_events_to_come.is_some() {
+                    return;
+                }
+                let max = st.outerr_buffer_size.unwrap_or(DEFAULT_OUTERR_BUFFER_SIZE);
+                let chunks = if is_stderr {
+                    &mut st.err_chunks
+                } else {
+                    &mut st.out_chunks
+                };
+                let count: usize = chunks.iter().map(String::len).sum();
+                if count + s.len() < max || count == 0 {
+                    chunks.push(s.to_string());
+                    wrote = true;
+                    if count + s.len() >= max {
+                        should_flush = true;
+                    }
+                } else {
+                    should_flush = true;
+                }
+            }
+            if should_flush {
+                self.flush();
+            }
+            if wrote {
+                return;
+            }
+        }
+    }
+
+    /// Sets `--bes_outerr_buffer_size`.
+    pub fn set_outerr_buffer_size(&self, size: usize) {
+        self.state.lock().unwrap().outerr_buffer_size = Some(size);
     }
 
     fn send_all(&self, ev: &Msg) {
@@ -906,14 +951,20 @@ impl BuildEventStreamer {
         out
     }
 
-    fn take_out_err(st: &mut State) -> Vec<(String, String)> {
-        // The UI's buffered output reaches the streamer as one chunk per stream, which is then
-        // split to at most `--bes_outerr_chunk_size` bytes per progress event.
-        let max = if st.outerr_chunk_size == 0 {
+    /// `SynchronizedOutputStream`: pieces are at most `max(chunk size, buffer size)` bytes.
+    fn max_chunk(st: &State) -> usize {
+        let chunk = if st.outerr_chunk_size == 0 {
             DEFAULT_OUTERR_CHUNK_SIZE
         } else {
             st.outerr_chunk_size
         };
+        chunk.max(st.outerr_buffer_size.unwrap_or(DEFAULT_OUTERR_BUFFER_SIZE))
+    }
+
+    fn take_out_err(st: &mut State) -> Vec<(String, String)> {
+        // The UI's buffered output reaches the streamer as one chunk per stream, which is then
+        // split to at most `--bes_outerr_chunk_size` bytes per progress event.
+        let max = Self::max_chunk(st);
         let join = |v: Vec<String>| {
             if v.len() > 1 {
                 Self::split_chunks(v.concat(), max)
@@ -1029,11 +1080,7 @@ impl BuildEventStreamer {
                     // The UI writes its buffered output as one chunk per stream, so everything
                     // pending is carried by a single progress event.
                     // `--bes_outerr_chunk_size` still bounds each piece.
-                    let max = if st.outerr_chunk_size == 0 {
-                        DEFAULT_OUTERR_CHUNK_SIZE
-                    } else {
-                        st.outerr_chunk_size
-                    };
+                    let max = Self::max_chunk(st);
                     let o: String = chain.iter().map(|p| p.0.as_str()).collect();
                     let e: String = chain.iter().map(|p| p.1.as_str()).collect();
                     let o = if o.is_empty() {
@@ -1549,6 +1596,7 @@ impl BepBuilder {
         cmd_line: &[String],
         explicit_cmd_line: &[String],
         tool_tag: &str,
+        empty_invocation_policy: bool,
     ) -> BuildEventNode {
         let mut b = Msg::new("build_event_stream.OptionsParsed");
         for (f, v) in [
@@ -1560,6 +1608,11 @@ impl BepBuilder {
             for s in v {
                 b.set_str(f, s.clone());
             }
+        }
+        if empty_invocation_policy {
+            // `setInvocationPolicy(InvocationPolicy.getDefaultInstance())`: present but empty.
+            let p = b.new_child("invocation_policy");
+            b.set_msg("invocation_policy", p);
         }
         b.set_str("tool_tag", tool_tag);
         // `GotOptionsEvent.postedAfter`: the build start and the unstructured command line.
@@ -1932,6 +1985,19 @@ impl BepBuilder {
         (ids::named_set(group_key), nodes)
     }
 
+    /// `TargetCompleteEvent` with `--legacy_important_outputs`: adds the legacy
+    /// `important_output` files directly to the `TargetComplete`.
+    pub fn with_important_outputs(mut node: BuildEventNode, files: Vec<Msg>) -> BuildEventNode {
+        if let Some(c) = node.payload.get_msg("completed") {
+            let mut c = c.clone();
+            for f in files {
+                c.set_msg("important_output", f);
+            }
+            node.payload.set_msg("completed", c);
+        }
+        node
+    }
+
     pub fn target_completed(
         label: &str,
         config_id: &str,
@@ -2209,6 +2275,36 @@ impl BepBuilder {
         n
     }
 
+    /// `TargetSummaryEvent.asStreamProto`: posted after the target's `TargetComplete` (and
+    /// `TestSummary` when `expect_test_summary`). The overall test status is only reported when
+    /// the build of the target succeeded.
+    pub fn target_summary(
+        label: &str,
+        config_id: &str,
+        overall_build_success: bool,
+        expect_test_summary: bool,
+        overall_test_status: Option<&str>,
+    ) -> BuildEventNode {
+        let mut s = Msg::new("build_event_stream.TargetSummary");
+        s.set_bool("overall_build_success", overall_build_success);
+        if overall_build_success && expect_test_summary {
+            if let Some(st) = overall_test_status {
+                s.set_enum("overall_test_status", st);
+            }
+        }
+        let mut n = BuildEventNode::new(
+            ids::target_summary(label, config_id),
+            vec![],
+            "target_summary",
+            s,
+        )
+        .after(ids::target_completed(label, config_id));
+        if expect_test_summary {
+            n = n.after(ids::test_summary(label, config_id));
+        }
+        n
+    }
+
     pub fn fetch(url: &str, success: bool) -> BuildEventNode {
         let mut f = Msg::new("build_event_stream.Fetch");
         f.set_bool("success", success);
@@ -2454,6 +2550,10 @@ pub struct BepOptions {
     pub text_upload_mode: BepUploadMode,
     pub output_group_modes: Vec<(String, OutputGroupMode)>,
     pub publish_all_actions: bool,
+    /// `--legacy_important_outputs`: also report the default outputs directly on `TargetComplete`.
+    pub legacy_important_outputs: bool,
+    /// `--experimental_bep_target_summary`: publish `TargetSummary` events.
+    pub publish_target_summary: bool,
     /// `--build_event_max_named_set_of_file_entries`; `None` when negative (unlimited).
     pub max_named_set_entries: Option<usize>,
     pub bes_backend: Option<String>,
@@ -2471,6 +2571,9 @@ pub struct BepOptions {
     pub bes_check_preceding_lifecycle_events: bool,
     /// `--bes_outerr_chunk_size`: maximal size of stdout or stderr in a single progress event.
     pub bes_outerr_chunk_size: usize,
+    /// `--bes_outerr_buffer_size`: maximal size of stdout or stderr buffered before it is
+    /// reported as a progress event.
+    pub bes_outerr_buffer_size: usize,
     pub project_id: Option<String>,
     /// Remote ByteStream URI prefix (`<authority>[/<instance>]`) used when
     /// `--build_event_*_file_path_conversion` is enabled (`ByteStreamBuildEventArtifactUploader`).
@@ -2630,6 +2733,8 @@ impl BepOptions {
             text_upload_mode: upload_mode("build_event_text_file_upload_mode"),
             output_group_modes,
             publish_all_actions: b("build_event_publish_all_actions", false),
+            legacy_important_outputs: b("legacy_important_outputs", false),
+            publish_target_summary: b("experimental_bep_target_summary", false),
             max_named_set_entries: if max < 0 { None } else { Some(max as usize) },
             bes_backend: nonempty(get("bes_backend")),
             bes_proxy: nonempty(get("bes_proxy")),
@@ -2644,6 +2749,9 @@ impl BepOptions {
             bes_system_keywords: split_comma_keywords(get_all("bes_system_keywords")),
             bes_lifecycle_events: b("bes_lifecycle_events", true),
             bes_check_preceding_lifecycle_events: b("bes_check_preceding_lifecycle_events", false),
+            bes_outerr_buffer_size: get("bes_outerr_buffer_size")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .map_or(DEFAULT_OUTERR_BUFFER_SIZE, |n| n.max(0) as usize),
             bes_outerr_chunk_size: get("bes_outerr_chunk_size")
                 .and_then(|v| v.trim().parse::<i64>().ok())
                 .filter(|n| *n > 0)
@@ -2756,6 +2864,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn legacy_important_outputs_are_added_to_target_complete() {
+        let node = BepBuilder::target_completed("//a:b", "c1", true, &[], &[], None);
+        let f = BepBuilder::file("out.txt", "/x/out.txt", &[], Some(3), None);
+        let node = BepBuilder::with_important_outputs(node, vec![f]);
+        let tc = node.payload.get_msg("completed").unwrap();
+        assert_eq!(tc.get_msgs("important_output").len(), 1);
+        assert!(tc.get_bool("success"));
+    }
+
+    #[test]
+    fn target_summary_posts_after_completion_and_test_summary() {
+        let n = BepBuilder::target_summary("//a:t", "c1", true, true, Some("FAILED"));
+        let body = n.payload.get_msg("target_summary").unwrap();
+        assert!(body.get_bool("overall_build_success"));
+        assert_eq!(body.get_enum_name("overall_test_status"), "FAILED");
+        assert_eq!(n.posted_after.len(), 2);
+        // A failed build never reports a test status.
+        let n = BepBuilder::target_summary("//a:t", "c1", false, true, Some("PASSED"));
+        let body = n.payload.get_msg("target_summary").unwrap();
+        assert!(!body.get_bool("overall_build_success"));
+        assert_eq!(body.get_enum_name("overall_test_status"), "NO_STATUS");
+        // Non-test targets only follow their `TargetComplete`.
+        let n = BepBuilder::target_summary("//a:b", "c1", true, false, None);
+        assert_eq!(n.posted_after.len(), 1);
+    }
+
+    #[test]
     fn file_transport_closes_and_preserves_first_error() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -2829,6 +2964,7 @@ mod tests {
     fn outerr_is_split_into_chunk_size_pieces_on_char_boundaries() {
         let mut st = State {
             outerr_chunk_size: 4,
+            outerr_buffer_size: Some(1),
             ..State::default()
         };
         st.out_chunks.push("abcdefghij".to_string());
@@ -2872,6 +3008,7 @@ mod tests {
     fn progress_events_respect_outerr_chunk_size() {
         let (s, mem) = streamer();
         s.set_outerr_chunk_size(4);
+        s.set_outerr_buffer_size(1);
         s.post(BepBuilder::build_started(
             "u",
             1_700_000_000_123,
@@ -2906,9 +3043,87 @@ mod tests {
     }
 
     #[test]
+    fn outerr_is_flushed_once_the_buffer_size_is_reached() {
+        let (s, mem) = streamer();
+        s.set_outerr_buffer_size(8);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        let stderr_pieces = || -> Vec<String> {
+            mem.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|e| {
+                    e.get_msg("progress")
+                        .map(|p| p.get_str("stderr").to_string())
+                })
+                .filter(|t| !t.is_empty())
+                .collect()
+        };
+        s.report_stderr("abc");
+        assert!(stderr_pieces().is_empty(), "below the buffer size");
+        // 3 + 6 >= 8: the buffered output is flushed first; the write is then buffered alone.
+        s.report_stderr("defghi");
+        assert_eq!(stderr_pieces(), vec!["abc".to_string()]);
+        // A buffered write that reaches the size flushes right away.
+        s.report_stderr("jklmnopq");
+        assert_eq!(
+            stderr_pieces(),
+            vec![
+                "abc".to_string(),
+                "defghi".to_string(),
+                "jklmnopq".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn zero_buffer_size_flushes_every_write() {
+        let (s, mem) = streamer();
+        s.set_outerr_buffer_size(0);
+        s.post(BepBuilder::build_started(
+            "u",
+            1_700_000_000_123,
+            "release 9",
+            "",
+            "build",
+            "/w",
+            "/w",
+            7,
+            "h",
+            "u",
+            vec![ids::progress(0)],
+        ));
+        s.report_stderr("abc");
+        let n = mem
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|e| {
+                e.get_msg("progress")
+                    .is_some_and(|p| p.get_str("stderr") == "abc")
+            })
+            .count();
+        assert_eq!(n, 1);
+    }
+
+    #[test]
     fn unannounced_event_is_chained_only_after_the_last_output_chunk() {
         let (s, mem) = streamer();
         s.set_outerr_chunk_size(4);
+        s.set_outerr_buffer_size(1);
         s.post(BepBuilder::build_started(
             "u",
             1_700_000_000_123,

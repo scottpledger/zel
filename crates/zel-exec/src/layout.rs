@@ -445,13 +445,23 @@ pub fn plant_external_repo_links_with_layout(
 
 static BZLMOD_ENABLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
+thread_local! {
+    /// The value set by the last command that ran on this thread. Commands that run concurrently
+    /// (in-process tests) with different `--enable_bzlmod` values must not change the execroot
+    /// name under each other mid-command.
+    static BZLMOD_ENABLED_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// Records `--enable_bzlmod` of the running command (affects the execroot directory name).
 pub fn set_bzlmod_enabled(v: bool) {
     BZLMOD_ENABLED.store(v, std::sync::atomic::Ordering::SeqCst);
+    BZLMOD_ENABLED_HERE.with(|c| c.set(Some(v)));
 }
 
 pub fn bzlmod_enabled() -> bool {
-    BZLMOD_ENABLED.load(std::sync::atomic::Ordering::SeqCst)
+    BZLMOD_ENABLED_HERE
+        .with(|c| c.get())
+        .unwrap_or_else(|| BZLMOD_ENABLED.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Unix time at which this server process first asked (used in the server log file name).

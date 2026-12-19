@@ -222,13 +222,20 @@ fn detect_linux_cgroup_memory_bytes() -> Option<u64> {
 fn detect_memory_mb() -> f64 {
     #[cfg(target_os = "macos")]
     {
-        if let Ok(o) = std::process::Command::new("/usr/sbin/sysctl")
-            .args(["-n", "hw.memsize"])
-            .output()
-        {
-            if let Ok(b) = String::from_utf8_lossy(&o.stdout).trim().parse::<f64>() {
-                return b / (1024.0 * 1024.0);
-            }
+        let mut memsize: u64 = 0;
+        let mut len = std::mem::size_of::<u64>();
+        // SAFETY: `memsize`/`len` are valid for the call; the name is NUL-terminated.
+        let rc = unsafe {
+            libc::sysctlbyname(
+                c"hw.memsize".as_ptr(),
+                (&raw mut memsize).cast(),
+                &mut len,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if rc == 0 && memsize > 0 {
+            return memsize as f64 / (1024.0 * 1024.0);
         }
     }
     #[cfg(windows)]
