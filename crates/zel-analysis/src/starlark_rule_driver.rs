@@ -1103,6 +1103,24 @@ pub fn analyze_starlark_rule(
         return Err(wrap(e));
     }
 
+    // `RuleConfiguredTargetBuilder.build()`: a rule with an `analysis_test_transition` attribute
+    // may only have so many transitive dependencies.
+    if rc.attrs.values().any(|a| {
+        matches!(&a.cfg_transition, Some(Value::Struct(t)) if t.fields.contains_key("_analysis_test_transition"))
+    }) {
+        let limit = cfg
+            .option_str("analysis_testing_deps_limit")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(2000);
+        if let Some(count) = st.inputs.resolver.transitive_analysis_test_label_count(&label, cfg) {
+            if count as i64 > limit {
+                return Err(wrap(format!(
+                    "analysis test rule exceeded maximum dependency edge count. Count: {count}. Limit is {limit}. This limit is imposed on analysis test rules which use analysis_test_transition attribute transitions. Exceeding this limit indicates either the analysis_test has too many dependencies, or the underlying toolchains may be large. Try decreasing the number of test dependencies, (Analysis tests should not be very large!) or, if possible, try not using configuration transitions. If underlying toolchain size is to blame, it might be worth considering increasing --analysis_testing_deps_limit. (Beware, however, that large values of this flag can lead to no safeguards against giant test suites that can lead to Out Of Memory exceptions in the build server.)"
+                )));
+            }
+        }
+    }
+
     // 4. Providers.
     match finish_target(&st, &rc, rule, cfg, ret) {
         Ok(mut ct) => {

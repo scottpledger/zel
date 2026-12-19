@@ -2741,6 +2741,39 @@ impl DepResolver for TargetResolver {
             .collect()
     }
 
+    fn transitive_analysis_test_label_count(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<usize> {
+        // `RuleConfiguredTargetBuilder.transitiveLabels`: the labels of every attribute
+        // prerequisite that carries a `TransitiveLabelsInfo`, i.e. that was analyzed with
+        // `--evaluating_for_analysis_test`, plus the rule's own label.
+        let edges = self.constraint_edges.lock().unwrap();
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut visited: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        seen.insert(label.canonical_form());
+        let mut work = vec![(label.clone(), cfg.clone())];
+        while let Some((l, c)) = work.pop() {
+            if !visited.insert(key(&l, &c)) {
+                continue;
+            }
+            let Some(deps) = edges.get(&key(&l, &c)) else {
+                continue;
+            };
+            for (attr, dl, dc) in deps {
+                // Pseudo attributes such as `[toolchain dependency: test]` are not attributes.
+                if attr.starts_with('[') || !dc.bool_option("evaluating_for_analysis_test", false) {
+                    continue;
+                }
+                seen.insert(dl.canonical_form());
+                work.push((dl.clone(), dc.clone()));
+            }
+        }
+        Some(seen.len())
+    }
+
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
         let owner = if repo.is_empty() {
             zel_cmdline::RepositoryName::main()

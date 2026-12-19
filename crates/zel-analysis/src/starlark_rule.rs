@@ -95,6 +95,17 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
+    /// The number of distinct labels reachable from `label` through attribute dependencies that
+    /// were analyzed with `--evaluating_for_analysis_test` (Bazel's `TransitiveLabelsInfo`),
+    /// including `label` itself. `None` when the resolver does not record dependency edges.
+    fn transitive_analysis_test_label_count(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Returns the configured target for `label` analysed in `cfg`.
     fn configured_target(
         &self,
