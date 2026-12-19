@@ -28,6 +28,7 @@ use zel_util::{md5, sha1, sha256, Os};
 
 pub mod digest_utils;
 pub mod fs_utils;
+pub mod syscall_cache;
 
 pub use digest_utils::*;
 pub use fs_utils::{
