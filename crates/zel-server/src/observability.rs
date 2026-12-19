@@ -982,7 +982,11 @@ impl BuildObserver {
             &mut exec_opts.compact_file,
         ] {
             if let Some(p) = f.as_mut() {
-                *p = resolve_bep_file_path(p, Some(exec_base));
+                // Bazel does no `~` expansion here: relative paths are plain client-cwd paths.
+                *p = std::path::Path::new(exec_base)
+                    .join(&*p)
+                    .to_string_lossy()
+                    .into_owned();
             }
         }
         let exec_log_compact_file = exec_opts.compact_file.clone();
