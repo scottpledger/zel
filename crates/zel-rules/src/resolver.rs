@@ -509,7 +509,13 @@ fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
 }
 
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
-    zel_analysis::serialization::analysis_node_key(label, cfg)
+    let (l, mut c) = zel_analysis::serialization::analysis_node_key(label, cfg);
+    // The `TransitiveVisibilityProvider` depends on this semantics flag, which does not alter the
+    // configuration checksum, so keep enforcing and non-enforcing results apart.
+    if cfg.bool_option("experimental_enforce_transitive_visibility", false) {
+        c.push_str("+tv");
+    }
+    (l, c)
 }
 
 /// [`PatternExpander`] backed by a [`PackageLoader`] (`PatternResolver` semantics: `:all`,
