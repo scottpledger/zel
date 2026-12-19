@@ -1,0 +1,10 @@
+# expect<TAB>upstream test file<TAB>test function
+# Upstream expects a from-source build (`release: development version`); zel reports the release it emulates.
+xfail	src/test/shell/integration/info_test.sh	test_info
+pass	src/test/shell/integration/info_test.sh	test_server_pid
+pass	src/test/shell/integration/info_test.sh	test_used_heap_size_after_gc
+pass	src/test/shell/integration/info_test.sh	test_starlark_semantics
+xfail	src/test/shell/integration/info_test.sh	test_multiple_keys
+pass	src/test/shell/integration/info_test.sh	test_multiple_keys_wrong_keys
+# #425: `info --registry=foobarbaz` succeeds; Bazel fails with `Invalid registry URL: foobarbaz`.
+xfail	src/test/shell/integration/info_test.sh	test_invalid_flag_error

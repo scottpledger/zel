@@ -838,6 +838,8 @@ pub struct TestExec<'a> {
     /// Whether `--cache_test_results` allows caching this test (`StandaloneTestStrategy` injects
     /// `no-cache` into execution info when false).
     pub cache_results: bool,
+    /// An `exclusive` test needs the machine to itself, so its shards run one at a time.
+    pub exclusive: bool,
     /// Live output sink when `--test_output=streamed` is active.
     pub streamed_out: Option<zel_sandbox::StreamOutHook>,
 }
@@ -1383,6 +1385,20 @@ fn write_writable_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::write(path, bytes)
 }
 
+/// Everything one (run, shard) unit produced, merged in shard order by [`run_test_in`].
+struct UnitOutcome {
+    unit_status: TestStatus,
+    unit_failed: usize,
+    unit_exit: i32,
+    last_exit: i32,
+    times: Vec<u64>,
+    log: Vec<u8>,
+    failed_attempts: usize,
+    xml_src: Option<PathBuf>,
+    coverage: Vec<PathBuf>,
+    attempts: Vec<AttemptResult>,
+}
+
 /// Runs a test target: for each of `runs_per_test` runs and each shard, up to `flaky_attempts`
 /// attempts (stopping at the first pass). Writes `test.log`, `test.xml`, `test.cache_status` (and
 /// `test_attempts/attempt_N.log` for failed attempts of flaky runs) under `test_log_dir`.
@@ -1414,10 +1430,14 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
     let mut coverage_files: Vec<PathBuf> = Vec::new();
     let mut cancelled_shards = BTreeSet::new();
     for run in 0..runs {
-        for shard in 0..shards {
-            if cancelled_shards.contains(&shard) {
-                continue;
-            }
+        let run_unit = |shard: u32| -> std::io::Result<UnitOutcome> {
+            let mut u_last_exit = 0;
+            let mut u_times: Vec<u64> = Vec::new();
+            let mut u_log: Vec<u8> = Vec::new();
+            let mut u_failed_attempts = 0usize;
+            let mut u_xml_src: Option<PathBuf> = None;
+            let mut u_coverage: Vec<PathBuf> = Vec::new();
+            let mut u_attempts: Vec<AttemptResult> = Vec::new();
             let base = unit_log_dir(&spec.test_log_dir, run, runs, shard, spec.shard_count);
             std::fs::create_dir_all(&base)?;
             for stale_dir in [
@@ -1456,9 +1476,9 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                     base.join("attempt")
                 };
                 let r = run_attempt(spec, &adir, shard, run, attempt, exec)?;
-                last_exit = r.exit_code;
+                u_last_exit = r.exit_code;
                 unit_exit = r.exit_code;
-                times.push(r.duration_ms);
+                u_times.push(r.duration_ms);
                 let pass = r.exit_code == 0
                     && !r.timed_out
                     && !r.sharding_unsupported
@@ -1472,10 +1492,10 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 } else {
                     unit_status = TestStatus::Failed;
                 }
-                full_log.extend_from_slice(&r.log);
+                u_log.extend_from_slice(&r.log);
                 if !pass {
                     unit_failed += 1;
-                    failed_attempts += 1;
+                    u_failed_attempts += 1;
                 }
                 let is_final_attempt =
                     max_attempts == 1 || attempt == max_attempts || pass || r.sharding_unsupported;
@@ -1523,7 +1543,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                     let _ = std::fs::remove_file(&dst_xml);
                     let x = adir.join("test.xml");
                     if x.exists() && std::fs::copy(&x, &dst_xml).is_ok() {
-                        xml_src = Some(dst_xml);
+                        u_xml_src = Some(dst_xml);
                     }
                     let dst_uo = base.join("test.outputs");
                     let _ = std::fs::remove_dir_all(&dst_uo);
@@ -1537,7 +1557,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                         if cov.exists() {
                             let dst = base.join("coverage.dat");
                             if std::fs::copy(&cov, &dst).is_ok() {
-                                coverage_files.push(dst);
+                                u_coverage.push(dst);
                             }
                         }
                     }
@@ -1566,11 +1586,74 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
                 }
                 let stop_unit = pass || r.sharding_unsupported;
                 let _ = std::fs::remove_dir_all(&adir);
-                all_attempts.push(r);
+                u_attempts.push(r);
                 if stop_unit {
                     break;
                 }
             }
+            Ok(UnitOutcome {
+                unit_status,
+                unit_failed,
+                unit_exit,
+                last_exit: u_last_exit,
+                times: u_times,
+                log: u_log,
+                failed_attempts: u_failed_attempts,
+                xml_src: u_xml_src,
+                coverage: u_coverage,
+                attempts: u_attempts,
+            })
+        };
+        // `StandaloneTestStrategy`: every shard is its own action, so the shards of one run
+        // execute concurrently (bounded by the local resource manager) rather than in sequence.
+        let shard_list: Vec<u32> = (0..shards)
+            .filter(|s| !cancelled_shards.contains(s))
+            .collect();
+        let outcomes: Box<dyn Iterator<Item = (u32, std::io::Result<UnitOutcome>)> + '_> =
+            if exec.is_some_and(|e| !e.exclusive) && shard_list.len() > 1 {
+                let results: Vec<(u32, std::io::Result<UnitOutcome>)> = std::thread::scope(|sc| {
+                    let handles: Vec<_> = shard_list
+                        .iter()
+                        .map(|&shard| (shard, sc.spawn(move || run_unit(shard))))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .map(|(shard, h)| {
+                            (
+                                shard,
+                                h.join().unwrap_or_else(|_| {
+                                    Err(std::io::Error::other("test shard thread panicked"))
+                                }),
+                            )
+                        })
+                        .collect()
+                });
+                Box::new(results.into_iter())
+            } else {
+                Box::new(shard_list.into_iter().map(|shard| (shard, run_unit(shard))))
+            };
+        for (shard, outcome) in outcomes {
+            let UnitOutcome {
+                unit_status,
+                unit_failed,
+                unit_exit,
+                last_exit: unit_last_exit,
+                times: unit_times,
+                log: unit_log,
+                failed_attempts: unit_failed_attempts,
+                xml_src: unit_xml_src,
+                coverage: unit_coverage,
+                attempts: unit_attempts,
+            } = outcome?;
+            last_exit = unit_last_exit;
+            times.extend(unit_times);
+            full_log.extend_from_slice(&unit_log);
+            failed_attempts += unit_failed_attempts;
+            if unit_xml_src.is_some() {
+                xml_src = unit_xml_src;
+            }
+            coverage_files.extend(unit_coverage);
+            all_attempts.extend(unit_attempts);
             if unit_status == TestStatus::Passed && unit_failed > 0 {
                 any_flaky = true;
             }
