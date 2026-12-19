@@ -920,11 +920,11 @@ fn check_registry_flags(command: &str, args: &[String], workspace: &Path) -> Res
     // configuration-dependent keys, `--show_make_env`, or when every key is requested.
     let needs_config = parsed.show_make_env
         || parsed.targets.is_empty()
+        // The `<product>-bin|genfiles|testlogs` keys are named after `--product_name`.
         || parsed.targets.iter().any(|k| {
-            matches!(
-                k.as_str(),
-                "output_path" | "bazel-bin" | "bazel-genfiles" | "bazel-testlogs"
-            )
+            ["-bin", "-genfiles", "-testlogs"]
+                .iter()
+                .any(|suffix| k.ends_with(suffix))
         });
     if !needs_config {
         return Ok(());
