@@ -42,6 +42,20 @@ pub(crate) fn analysis_test_script(message: &str, success: bool, windows: bool) 
     sb
 }
 
+/// `EvalException.getMessage()` of a rendered implementation failure: the text after the
+/// `Error in <function>: ` (or `Error: `) line that ends the traceback.
+fn eval_error_message(rendered: &str) -> &str {
+    if !rendered.contains("Traceback (most recent call last):") {
+        return rendered;
+    }
+    let Some(i) = rendered.rfind("\nError") else {
+        return rendered;
+    };
+    rendered[i + 1..]
+        .split_once(": ")
+        .map_or(rendered, |(_, m)| m)
+}
+
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -1042,6 +1056,16 @@ pub fn analyze_starlark_rule(
     }
     *st.frozen.lock().unwrap() = true;
     ectx.mutability.freeze();
+    // `StarlarkRuleConfiguredTargetUtil.evalRule`: `expect_failure` (a regex the failure message
+    // must match in full) turns an expected implementation error into an empty target.
+    let expect_failure = match rule.attr_or_default("expect_failure") {
+        Some(AttrValue::Str(s)) => s,
+        _ => String::new(),
+    };
+    let expected_failure_hit = !expect_failure.is_empty()
+        && matches!(&ret, Err(e) if zel_util::java_regex::Regex::new(&expect_failure)
+            .is_ok_and(|re| re.full_match(eval_error_message(&e.0))));
+    let ret = if expected_failure_hit { Ok(Value::None) } else { ret };
     let ret = match ret {
         Ok(v) => v,
         Err(e) => {
@@ -1052,6 +1076,10 @@ pub fn analyze_starlark_rule(
         }
     };
     ret.freeze();
+    // The implementation was expected to fail but did not.
+    if !expect_failure.is_empty() && !expected_failure_hit && st.rule_errors.lock().unwrap().is_empty() {
+        return Err(wrap(format!("Expected failure not found: {expect_failure}")));
+    }
 
     // `RuleConfiguredTargetBuilder.build()`: allowlist checkers run once the implementation
     // succeeded, so dependency, visibility and implementation errors are reported first.
