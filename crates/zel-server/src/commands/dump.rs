@@ -379,6 +379,16 @@ impl BlazeRuntime {
                 }
             }
         }
+        for (rule_class, n) in self
+            .rule_action_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if let Some(e) = counts.get_mut(rule_class) {
+                e.1 += n;
+            }
+        }
         if counts.is_empty() {
             let _ = write!(
                 out,

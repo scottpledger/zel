@@ -2484,9 +2484,16 @@ impl TargetResolver {
                         })
                         .flatten()
                 });
+            // The rule extension allowlists default to groups in `@bazel_tools`.
+            let group = group.or_else(|| {
+                zel_packages::allowlist::rule_extension_allowlist_label(&checker.allowlist_attr)
+                    .and_then(|l| Label::parse_canonical(&format!("@bazel_tools{l}")).ok())
+            });
             let Some(group) = group else {
                 continue;
             };
+            let is_function_transition = checker.allowlist_attr
+                == zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_NAME;
             let declared = rc
                 .attrs
                 .keys()
@@ -2495,7 +2502,12 @@ impl TargetResolver {
                 Ok(c) => c,
                 // The implicit default lives in `@bazel_tools`; analyses without that repository
                 // (minimal test workspaces) have no allowlist to enforce.
-                Err(_) if !declared => continue,
+                Err(_) if is_function_transition && !declared => continue,
+                // Without a bundled group (open-source `@bazel_tools` defines none for the rule
+                // extension allowlists) nothing is allowlisted.
+                Err(_) if !is_function_transition => {
+                    zel_packages::pkg_spec::PackageGroupContents::default()
+                }
                 Err(e) => return Err(e),
             };
             checker

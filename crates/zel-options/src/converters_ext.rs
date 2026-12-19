@@ -822,13 +822,14 @@ fn default_visibility(raw: &str) -> R {
 /// `DigestHashFunction.DigestFunctionConverter`.
 fn digest_function(raw: &str) -> R {
     const NAMES: &[&str] = &[
-        "BLAKE3", "SHA-1", "SHA1", "SHA-256", "SHA256", "SHA-384", "SHA384", "SHA-512", "SHA512",
+        "BLAKE3", "GITSHA1", "SHA-1", "SHA1", "SHA-256", "SHA256", "SHA-384", "SHA384", "SHA-512",
+        "SHA512",
     ];
     if NAMES.iter().any(|n| n.eq_ignore_ascii_case(raw)) {
         return ok(raw);
     }
     Err(err(format!(
-        "'{raw}' is not a valid hash function. Possible values are: BLAKE3, SHA-1, SHA-256, SHA-384, SHA-512"
+        "'{raw}' is not a valid hash function. Possible values are: BLAKE3, GITSHA1, SHA-1, SHA-256, SHA-384, SHA-512"
     )))
 }
 

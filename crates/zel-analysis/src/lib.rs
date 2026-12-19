@@ -2427,6 +2427,8 @@ pub enum ActionAnalysisMetadata {
         /// Execution platform label of the action (`ActionOwner.getExecutionPlatform`); `None`
         /// means the host platform.
         execution_platform: Option<String>,
+        /// The owner is built in a tool (exec) configuration (`ActionOwner.isBuildConfigurationForTool`).
+        owner_is_tool: bool,
     },
     FileWriteAction {
         owner: Label,
@@ -2481,6 +2483,17 @@ impl ActionAnalysisMetadata {
             Self::BuildInfoTranslateAction { .. } => "TranslateBuildInfo",
             Self::MapDirectoryAction(_) => "StarlarkMapActionTemplate",
         }
+    }
+
+    /// `ActionOwner.isBuildConfigurationForTool` (only spawn actions carry it).
+    pub fn owner_is_tool(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnAction {
+                owner_is_tool: true,
+                ..
+            }
+        )
     }
 
     pub fn owner(&self) -> &Label {
@@ -2891,6 +2904,9 @@ pub struct ConfiguredTarget {
     pub created_in_symbolic_macro: bool,
     /// Analysis-time rule warnings emitted while configuring this target.
     pub warnings: Vec<String>,
+    /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
+    /// target's analysis looked up, in lookup order.
+    pub required_defines: Vec<String>,
     /// For `alias` targets: the chain of aliased target labels ending at the final non-alias target.
     pub alias_targets: Vec<Label>,
     /// Direct aliased `ConfiguredTarget` (`AliasConfiguredTarget.getActualNoFollow`).
@@ -2991,6 +3007,7 @@ impl ConfiguredTarget {
             is_late_bound_alias: false,
             created_in_symbolic_macro: false,
             warnings: Vec::new(),
+            required_defines: Vec::new(),
             alias_targets: Vec::new(),
             actual: None,
             incompatible: None,

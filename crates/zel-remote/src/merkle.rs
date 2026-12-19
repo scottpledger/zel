@@ -1120,6 +1120,9 @@ pub fn tree_from_local_dir_ext(
     )?;
     let mut seen = HashSet::new();
     children.retain(|c| seen.insert(digest_fn.hash(&c.encode_to_vec())));
+    // `rec` collects children bottom-up (children before parents); `UploadManifest` emits the
+    // records topologically sorted (parents before children), so reverse them.
+    children.reverse();
     Ok(Tree {
         root: Some(root),
         children,
@@ -1294,6 +1297,43 @@ mod tests {
         remove_existing_entry(&ext_entry).unwrap();
         remove_existing_entry(&ext_a_to_b).unwrap();
         remove_existing_entry(&ext_b_to_a).unwrap();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tree_children_are_topologically_sorted_parents_before_children() {
+        let base = std::env::temp_dir().join(format!("zel-merkle-topo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("a/b/c")).unwrap();
+        std::fs::write(base.join("a/b/c/f"), b"x").unwrap();
+        let mut blobs = BTreeMap::new();
+        let tree = tree_from_local_dir_ext(&base, DigestFn::Sha256, false, &mut blobs).unwrap();
+        let f = DigestFn::Sha256;
+        let index = |d: &Directory| {
+            let h = f.digest(&d.encode_to_vec());
+            tree.children
+                .iter()
+                .position(|c| f.digest(&c.encode_to_vec()) == h)
+                .unwrap()
+        };
+        let root = tree.root.as_ref().unwrap();
+        let mut prev = None;
+        let mut cur = root;
+        // Walk root -> a -> b -> c; each child must appear after its parent.
+        for _ in 0..3 {
+            let dn = &cur.directories[0];
+            let child = tree
+                .children
+                .iter()
+                .find(|c| f.digest(&c.encode_to_vec()) == *dn.digest.as_ref().unwrap())
+                .unwrap();
+            let i = index(child);
+            if let Some(p) = prev {
+                assert!(i > p, "child must follow parent");
+            }
+            prev = Some(i);
+            cur = child;
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
