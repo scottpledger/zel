@@ -1352,6 +1352,13 @@ impl RemoteSpawnRunner {
     }
 }
 
+/// Expands `{hash}` and `{size_bytes}` in `--remote_download_symlink_template`.
+fn expand_symlink_template(template: &str, d: &Digest) -> String {
+    template
+        .replace("{hash}", &d.hash)
+        .replace("{size_bytes}", &d.size_bytes.to_string())
+}
+
 struct StagedTreeOutput {
     rel_dir: String,
     subdirs: Vec<String>,
@@ -1451,7 +1458,17 @@ impl RemoteSpawnRunner {
                 files.push((f.path.clone(), f.contents.clone(), f.is_executable));
                 continue;
             }
-            if dl || digest.size_bytes == 0 {
+            if dl && digest.size_bytes > 0 && !self.opts.download_symlink_template.is_empty() {
+                // `--remote_download_symlink_template`: link instead of downloading.
+                unmaterialized_files.push(f.path.clone());
+                symlinks_to_plant.insert(
+                    f.path.clone(),
+                    (
+                        expand_symlink_template(&self.opts.download_symlink_template, &digest),
+                        crate::merkle::SymlinkKindHint::File,
+                    ),
+                );
+            } else if dl || digest.size_bytes == 0 {
                 let b = if digest.size_bytes == 0 {
                     Vec::new()
                 } else {
@@ -1502,7 +1519,18 @@ impl RemoteSpawnRunner {
                             r.exit_code,
                             cached,
                         );
-                        if dl || digest.size_bytes == 0 {
+                        if dl
+                            && digest.size_bytes > 0
+                            && !self.opts.download_symlink_template.is_empty()
+                        {
+                            tree_symlinks.push((
+                                path,
+                                expand_symlink_template(
+                                    &self.opts.download_symlink_template,
+                                    &digest,
+                                ),
+                            ));
+                        } else if dl || digest.size_bytes == 0 {
                             let b = if digest.size_bytes == 0 {
                                 Vec::new()
                             } else {

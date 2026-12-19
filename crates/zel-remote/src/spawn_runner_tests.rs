@@ -1324,3 +1324,30 @@ fn print_execution_messages_modes() {
         assert_eq!(printed, expect, "mode={mode:?} exit={exit_code}");
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn download_symlink_template_links_instead_of_downloading() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("symlink_template");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["upper", "i", "o"], &["i"], &["o"]);
+    let r = runner(
+        &server,
+        true,
+        &[
+            "--remote_download_outputs=all",
+            "--remote_download_symlink_template=/cas/{hash}/{size_bytes}",
+        ],
+        counting(),
+    );
+    let res = run(&r, &s, &ws);
+    assert_eq!(res.status, SpawnStatus::Success);
+    let d = FakeReapiServer::new().put_blob(b"X");
+    let target = std::fs::read_link(ws.join("o")).unwrap();
+    assert_eq!(
+        target.to_str().unwrap(),
+        format!("/cas/{}/{}", d.hash, d.size_bytes)
+    );
+}

@@ -540,6 +540,9 @@ pub struct RemoteOptions {
     pub accept_cached: bool,
     /// `--experimental_remote_require_cached`: fail actions that are not cached.
     pub require_cached: bool,
+    /// `--remote_download_symlink_template`: when non-empty, downloaded output files are replaced
+    /// by symlinks to this template (`{hash}` / `{size_bytes}` expanded).
+    pub download_symlink_template: String,
     /// `--remote_print_execution_messages`.
     pub print_execution_messages: ExecutionMessagePrintMode,
     pub download_mode: DownloadMode,
@@ -604,6 +607,7 @@ impl Default for RemoteOptions {
             upload_local_results: true,
             accept_cached: true,
             require_cached: false,
+            download_symlink_template: String::new(),
             print_execution_messages: ExecutionMessagePrintMode::Failure,
             download_mode: DownloadMode::TopLevel,
             headers: vec![],
@@ -805,6 +809,9 @@ impl RemoteOptions {
         };
         o.upload_local_results = b("remote_upload_local_results", true)?;
         o.accept_cached = b("remote_accept_cached", true)?;
+        if let Some(v) = src.last("remote_download_symlink_template") {
+            o.download_symlink_template = v;
+        }
         o.require_cached = b("experimental_remote_require_cached", false)?;
         if let Some(v) = src.last("remote_print_execution_messages") {
             o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
@@ -1564,6 +1571,17 @@ mod tests {
         assert!(m.should_print_messages(false) && !m.should_print_messages(true));
         let m = ExecutionMessagePrintMode::Success;
         assert!(!m.should_print_messages(false) && m.should_print_messages(true));
+    }
+
+    #[test]
+    fn download_symlink_template_option() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_download_symlink_template=/cas/{hash}-{size_bytes}",
+        ]))
+        .unwrap();
+        assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(o.download_symlink_template.is_empty());
     }
 
     #[test]
