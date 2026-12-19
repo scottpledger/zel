@@ -643,7 +643,7 @@ impl Channel {
             p.closed = true;
             p.close_gen = p.close_gen.wrapping_add(1);
             p.dialing = 0;
-            p.conns.drain(..).collect()
+            std::mem::take(&mut p.conns)
         };
         self.pool_cv.notify_all();
         for c in to_close {

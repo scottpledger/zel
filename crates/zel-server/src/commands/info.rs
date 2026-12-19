@@ -101,6 +101,7 @@ pub fn info_key_descriptions() -> Vec<(String, String)> {
         ),
         ("build-language", "A protobuffer with the build language structure".into()),
         ("default-package-path", "The default package path".into()),
+        ("defaults-package", "Returns the contents of the 'defaults' package.".into()),
         ("starlark-semantics", "The effective set of Starlark semantics option values.".into()),
         ("worker_metrics", "persistent worker metrics".into()),
         ("local_resources", "Auto detected local resources".into()),
@@ -113,7 +114,15 @@ pub fn info_key_descriptions() -> Vec<(String, String)> {
         ),
     ];
     v.sort_by(|a, b| a.0.cmp(b.0));
-    v.into_iter().map(|(k, d)| (k.to_string(), d)).collect()
+    let mut out: Vec<(String, String)> = v
+        .into_iter()
+        .map(|(k, d)| match k.strip_prefix("bazel-") {
+            Some(rest) => (format!("{p}-{rest}"), d),
+            None => (k.to_string(), d),
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
 }
 
 /// The hardwired info item names in declaration order (`getHardwiredInfoItemNames`), used by the
@@ -147,6 +156,7 @@ pub fn hardwired_info_item_names() -> Vec<String> {
         "character-encoding",
         "build-language",
         "default-package-path",
+        "defaults-package",
         "starlark-semantics",
         "worker_metrics",
         "local_resources",
@@ -168,6 +178,81 @@ fn field_bytes(out: &mut Vec<u8>, field: u32, data: &[u8]) {
     varint(out, ((field as u64) << 3) | 2);
     varint(out, data.len() as u64);
     out.extend_from_slice(data);
+}
+
+/// Values equal to the attribute type's default are not serialized (`AttributeFormatter`).
+fn is_type_default(v: &zel_packages::attr::AttrValue) -> bool {
+    use zel_packages::attr::AttrValue as V;
+    match v {
+        V::Int(0) | V::Tristate(-1) | V::Bool(false) => true,
+        V::Str(s) => s.is_empty(),
+        V::Label(None) | V::Output(None) => true,
+        V::StrList(l) => l.is_empty(),
+        V::IntList(l) => l.is_empty(),
+        V::LabelList(l) | V::OutputList(l) => l.is_empty(),
+        V::StrDict(d) => d.is_empty(),
+        _ => false,
+    }
+}
+
+/// `AttributeValue` (`build.proto`) for a simple (not computed / late-bound) default; `None` when
+/// the default is absent or not representable (`AttributeFormatter.getAttributeValue`).
+fn attribute_value_bytes(v: &zel_packages::attr::AttrValue) -> Option<Vec<u8>> {
+    use zel_packages::attr::AttrValue as V;
+    fn string(out: &mut Vec<u8>, s: &str) {
+        field_bytes(out, 2, s.as_bytes());
+    }
+    let mut out = Vec::new();
+    match v {
+        V::Int(i) => {
+            varint(&mut out, 1 << 3);
+            varint(&mut out, *i as i32 as i64 as u64);
+        }
+        V::Tristate(i) => {
+            varint(&mut out, 1 << 3);
+            varint(&mut out, *i as i64 as u64);
+        }
+        V::Bool(b) => {
+            varint(&mut out, 3 << 3);
+            varint(&mut out, *b as u64);
+        }
+        V::Str(s) => string(&mut out, s),
+        V::Label(Some(l)) | V::Output(Some(l)) => string(&mut out, &l.to_string()),
+        V::StrList(l) => {
+            for s in l {
+                let mut e = Vec::new();
+                string(&mut e, s);
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::IntList(l) => {
+            for i in l {
+                let mut e = Vec::new();
+                varint(&mut e, 1 << 3);
+                varint(&mut e, *i as i32 as i64 as u64);
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::LabelList(l) | V::OutputList(l) => {
+            for x in l {
+                let mut e = Vec::new();
+                string(&mut e, &x.to_string());
+                field_bytes(&mut out, 4, &e);
+            }
+        }
+        V::StrDict(d) => {
+            for (k, val) in d {
+                let mut ve = Vec::new();
+                string(&mut ve, val);
+                let mut e = Vec::new();
+                field_bytes(&mut e, 1, k.as_bytes());
+                field_bytes(&mut e, 2, &ve);
+                field_bytes(&mut out, 5, &e);
+            }
+        }
+        _ => return None,
+    }
+    Some(out)
 }
 
 /// `BuildLanguage` proto (`build.proto`): one `RuleDefinition` per native rule class, sorted by
@@ -205,6 +290,26 @@ fn build_language_proto() -> Vec<u8> {
             varint(&mut a, disc);
             varint(&mut a, 3 << 3);
             varint(&mut a, attr.mandatory as u64);
+            // `AllowedRuleClassInfo`: only emitted when the predicate is known (SPECIFIED, 2);
+            // Zel's native schemas do not record "any rule" vs. an unmodeled restriction.
+            if matches!(
+                attr.ty,
+                AttrType::Label
+                    | AttrType::LabelList
+                    | AttrType::LabelKeyedStringDict
+                    | AttrType::StringKeyedLabelDict
+                    | AttrType::LabelListDict
+            ) {
+                if let Some(classes) = &attr.allowed_rule_classes {
+                    let mut info = Vec::new();
+                    varint(&mut info, 1 << 3);
+                    varint(&mut info, 2);
+                    for c in classes {
+                        field_bytes(&mut info, 2, c.as_bytes());
+                    }
+                    field_bytes(&mut a, 4, &info);
+                }
+            }
             if matches!(
                 attr.ty,
                 AttrType::StringList
@@ -223,6 +328,18 @@ fn build_language_proto() -> Vec<u8> {
             if attr.ty == AttrType::Label {
                 varint(&mut a, 7 << 3);
                 varint(&mut a, attr.allow_single_file as u64);
+            }
+            if attr.computed_default.is_none() && attr.late_bound.is_none() {
+                if let Some(bytes) = attr
+                    .default
+                    .as_ref()
+                    .filter(|d| !is_type_default(d))
+                    .and_then(attribute_value_bytes)
+                {
+                    field_bytes(&mut a, 9, &bytes);
+                }
+            }
+            if attr.ty == AttrType::Label {
                 varint(&mut a, 10 << 3);
                 varint(&mut a, attr.executable as u64);
             }
@@ -303,16 +420,18 @@ impl BlazeRuntime {
         let client_env = self.client_env();
         let mut client_env_text = String::new();
         // `env.getAllowlistedActionEnv()` / `getAllowlistedTestEnv()`: last-op-wins allowlist of
-        // variables named without a value (`NAME` adds; `NAME=val` or `=NAME` removes), sorted.
+        // variables named without a value (`NAME` adds; `NAME=val`, `-NAME` or `=NAME` removes), sorted.
         for (flag, label) in [("action_env", "action_env"), ("test_env", "test_env")] {
             if let Some(d) = parsed.parsed_options.get(flag) {
                 let mut inherited = std::collections::BTreeSet::new();
                 for raw in &d.raw_values {
-                    if let Some(unset) = raw.strip_prefix('=') {
+                    if let Some(unset) = raw.strip_prefix('-').or_else(|| raw.strip_prefix('=')) {
+                        // `-NAME` / `=NAME` unset a previously inherited variable.
                         inherited.remove(unset);
                     } else if let Some((k, _)) = raw.split_once('=') {
+                        // `NAME=value` pins a value;
                         inherited.remove(k);
-                    } else if !raw.starts_with('-') && !raw.is_empty() {
+                    } else if !raw.is_empty() {
                         inherited.insert(raw.clone());
                     }
                 }
@@ -499,6 +618,7 @@ impl BlazeRuntime {
             mk("character-encoding", false, false, text(character_encoding)),
             mk("build-language", true, true, build_language_proto()),
             mk("default-package-path", true, true, text(pkg_path)),
+            mk("defaults-package", true, false, text("")),
             mk("starlark-semantics", true, false, text(starlark_semantics)),
             mk("worker_metrics", true, false, text(worker_metrics)),
             mk(
@@ -636,10 +756,7 @@ impl BlazeRuntime {
             }
         }
         let print_keys = residue.len() != 1;
-        let is_proto_output = args.iter().any(|a| {
-            a.eq_ignore_ascii_case("--info_output_type=response_proto")
-                || a.eq_ignore_ascii_case("-info_output_type=response_proto")
-        }) || parsed
+        let is_proto_output = parsed
             .get_str("info_output_type")
             .is_some_and(|s| s.eq_ignore_ascii_case("response_proto"));
 

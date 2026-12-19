@@ -1,0 +1,2 @@
+module(name = "io_bazel_parity_java", repo_name = "io_bazel")
+bazel_dep(name = "rules_java", version = "9.1.0")

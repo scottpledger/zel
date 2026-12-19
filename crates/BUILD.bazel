@@ -78,6 +78,8 @@ rust_library(
     edition = "2021",
     deps = [
         ":zel_proto",
+        "@crates//:blake3",
+        "@crates//:libc",
         "@crates//:md-5",
         "@crates//:sha1",
         "@crates//:sha2",
@@ -481,6 +483,7 @@ rust_library(
     crate_name = "zel_server",
     edition = "2021",
     deps = [
+        "@crates//:libc",
         ":zel_analysis",
         ":zel_bazel_tools",
         ":zel_bzlmod",

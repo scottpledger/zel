@@ -580,10 +580,7 @@ pub fn split_command_line(
                     .get(rest)
                     .is_some_and(|d| d.uses_boolean_syntax())
             });
-            if f.starts_with("--")
-                && naked != "block_for_lock"
-                && (is_nullary(naked) || nullary_negated)
-            {
+            if f.starts_with("--") && (is_nullary(naked) || nullary_negated) {
                 return Err(OptionsParsingError::new(format!(
                     "In argument '{arg}': option '{f}' does not take a value."
                 )));
@@ -665,6 +662,9 @@ fn startup_range_error(name: &str, value: &str) -> Option<String> {
         "command_port" if n.is_none_or(|n| !(0..=65535).contains(&n)) => Some(format!(
             "Invalid argument to --command_port: '{value}'.\nMust be a valid port number or 0.\n"
         )),
+        "macos_qos_class" if !matches!(value, "utility" | "background") => {
+            Some(format!("Invalid argument to --macos_qos_class: '{value}'."))
+        }
         _ => None,
     }
 }
@@ -699,5 +699,47 @@ mod tests {
         assert!(err
             .message
             .contains("Unknown startup option: '--unknown_startup_xyz'"));
+    }
+
+    fn split(args: &[&str]) -> Result<(), OptionsParsingError> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        split_command_line(&args).map(|_| ())
+    }
+
+    #[test]
+    fn block_for_lock_with_inline_value_is_rejected() {
+        let err = split(&["--block_for_lock=false", "build"]).unwrap_err();
+        assert!(
+            err.message.contains("does not take a value"),
+            "{}",
+            err.message
+        );
+        split(&["--noblock_for_lock", "build"]).unwrap();
+    }
+
+    #[test]
+    fn nohost_jvm_debug_is_accepted() {
+        let args: Vec<String> = ["--host_jvm_debug", "--nohost_jvm_debug", "build"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (startup, cmd, _) = split_command_line(&args).unwrap();
+        assert_eq!(cmd, "build");
+        assert!(startup.deferred_error.is_none());
+    }
+
+    #[test]
+    fn macos_qos_class_accepts_only_utility_and_background() {
+        split(&["--macos_qos_class=utility", "build"]).unwrap();
+        split(&["--macos_qos_class=background", "build"]).unwrap();
+        let args = vec!["--macos_qos_class=default".to_string(), "build".to_string()];
+        let (startup, _, _) = split_command_line(&args).unwrap();
+        let err = startup.deferred_error.expect("deferred error");
+        assert!(
+            err.message
+                .contains("Invalid argument to --macos_qos_class: 'default'."),
+            "{}",
+            err.message
+        );
     }
 }

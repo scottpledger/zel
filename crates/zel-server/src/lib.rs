@@ -21,6 +21,7 @@ pub mod daemon;
 mod exec_phase;
 mod extra_actions;
 mod failure;
+mod install_base_gc;
 mod introspection;
 pub mod live;
 mod loading;
@@ -303,6 +304,8 @@ pub struct BlazeRuntime {
     /// / `CommandEnvironment.getClientEnv`). Written once at the start of every command, under
     /// `command_lock` for the build-family commands that read it.
     client_env: Mutex<Arc<BTreeMap<String, String>>>,
+    /// Startup options of the command being dispatched (`OptionsParsed`).
+    startup_options: Mutex<Vec<String>>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
@@ -589,6 +592,7 @@ impl BlazeRuntime {
             repo_resolver,
             command_lock: Mutex::new(()),
             client_env: Mutex::new(Arc::new(BTreeMap::new())),
+            startup_options: Mutex::new(Vec::new()),
             last_resolver: Mutex::new(None),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
@@ -601,6 +605,13 @@ impl BlazeRuntime {
     }
 
     /// The client environment of the running command (`CommandEnvironment.getClientEnv`).
+    pub(crate) fn startup_options(&self) -> Vec<String> {
+        self.startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
     pub(crate) fn client_env(&self) -> Arc<BTreeMap<String, String>> {
         Arc::clone(&self.client_env.lock().unwrap_or_else(|e| e.into_inner()))
     }
@@ -806,6 +817,10 @@ impl BlazeRuntime {
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
         // build sets up its output tree.
+        *self
+            .startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = startup.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
@@ -1546,6 +1561,7 @@ impl BlazeRuntime {
             &self.client_env(),
         );
         obs.set_skyframe_executor(self.skyframe.clone());
+        obs.set_startup_options(&self.startup_options());
         let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
@@ -1685,7 +1701,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             args,
-            &observability::options_description(&parsed),
+            &parsed,
         );
         let code = inner(self, stdout, stderr);
         self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
@@ -2103,7 +2119,7 @@ impl BlazeRuntime {
             &working_dir,
             self.server_pid,
             cmdline_args,
-            &observability::options_description(&parsed),
+            &parsed,
         );
         for e in obs.take_setup_errors() {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
@@ -2227,7 +2243,7 @@ impl BlazeRuntime {
                             }
                         }
                     } else {
-                        let res = resolver.resolve_patterns(&[p.clone()]);
+                        let res = resolver.resolve_patterns(std::slice::from_ref(p));
                         if res.targets.iter().any(|t| matches!(t, zel_packages::Target::Rule(r) if r.rule_class == "test_suite")) {
                             seen_suite = true;
                         }
@@ -2300,7 +2316,7 @@ impl BlazeRuntime {
             if let Some(ru) = exec_phase::opt_last(&parsed, "run_under") {
                 let first = ru.split_whitespace().next().unwrap_or("").to_string();
                 if first.starts_with("//") || first.starts_with('@') {
-                    let res = resolver.resolve_patterns(&[first.clone()]);
+                    let res = resolver.resolve_patterns(std::slice::from_ref(&first));
                     match res.targets.into_iter().next() {
                         Some(t) => {
                             if !resolved_targets.iter().any(|rt| rt.label() == t.label()) {
@@ -2353,7 +2369,7 @@ impl BlazeRuntime {
             for flag in ["coverage_support", "coverage_report_generator"] {
                 if let Some(lbl) = exec_phase::opt_last(&parsed, flag) {
                     if lbl.starts_with("//") || lbl.starts_with('@') {
-                        let res = resolver.resolve_patterns(&[lbl.clone()]);
+                        let res = resolver.resolve_patterns(std::slice::from_ref(&lbl));
                         if res.targets.is_empty() {
                             // The tests implicitly depend on the label (`:coverage_report_generator`
                             // / `:coverage_support` attributes): their analysis fails.
@@ -3464,7 +3480,7 @@ impl BlazeRuntime {
                 .collect();
             cfgs.sort();
             cfgs.dedup();
-            cfgs.len() > 1 && !cfgs.iter().any(|m| *m == top_cfg)
+            cfgs.len() > 1 && !cfgs.contains(&top_cfg)
         };
         {
             let genfiles = execroot.get_relative_str(&format!(
@@ -4252,7 +4268,7 @@ impl BlazeRuntime {
         let run_args = final_run_args;
 
         let resolver = self.pattern_resolver(&parsed);
-        let outcome = resolver.resolve_patterns(&[target_pattern.clone()]);
+        let outcome = resolver.resolve_patterns(std::slice::from_ref(&target_pattern));
         if let Some(err) = outcome.errors.first() {
             if let Some(fetch_err) = &err.repo_fetch_error {
                 let formatted = zel_packages::lookup::format_repo_fetch_error(&fetch_err.message);
@@ -4796,10 +4812,10 @@ impl BlazeRuntime {
                 }
             }
             let mut argv_s: Vec<String> = Vec::new();
-            let display: String;
+
             let test_binary_rel =
                 zel_analysis::location::callable_path(exe_art.root_relative_path.path_string());
-            if ct.is_test {
+            let display: String = if ct.is_test {
                 let setup = self
                     .dirs
                     .output_base
@@ -4831,9 +4847,9 @@ impl BlazeRuntime {
                     test_args_str.push_str(&format!(" {ta}"));
                 }
                 argv_s.extend(run_args.iter().cloned());
-                display = format!(
+                format!(
                 "external/bazel_tools/tools/test/test-setup.sh {test_binary_rel}{test_args_str}"
-            );
+            )
             } else {
                 let mut ru_prefix = String::new();
                 let mut shell_run_under: Option<String> = None;
@@ -4896,12 +4912,12 @@ impl BlazeRuntime {
                             .unwrap_or(exe_art.exec_path.path_string())
                     )
                 };
-                display = if expanded_rule_args.is_empty() {
+                if expanded_rule_args.is_empty() {
                     format!("{ru_prefix}{target_bin}")
                 } else {
                     format!("{ru_prefix}{target_bin} {}", expanded_rule_args.join(" "))
-                };
-            }
+                }
+            };
 
             let script_path = exec_phase::opt_last(&parsed, "script_path");
             let emit_script_in_exec_req =

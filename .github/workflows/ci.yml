@@ -32,18 +32,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # Clippy is kept clean against the Bazel toolchain's Rust (1.85.0); the rest of CI uses
-      # the newer pinned compiler from mise.toml (a debug `zel` built with 1.85.0 ran the
-      # self-host Bazel build ~3x slower than one built with current stable).
-      - name: Install pinned Rust toolchain for lint (mise, 1.85.0)
-        env:
-          MISE_RUST_VERSION: "1.85.0"
+      - name: Install pinned Rust toolchain (mise)
         uses: ./.github/actions/setup-deps
         with:
           tools: rust
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Check parity docs
+        run: ./scripts/check_parity_docs.sh
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -53,6 +51,31 @@ jobs:
 
       - name: Check Cargo compilation & Clippy (linux-arm64)
         run: cargo clippy --workspace --all-targets --locked --target aarch64-unknown-linux-gnu -- -D warnings
+
+  parity:
+    name: Upstream parity harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: parity-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build zel
+        run: cargo build --locked --bin zel
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+
+      - name: Run parity harness
+        run: ./parity/run.sh --zel="$PWD/target/debug/zel"
 
   test:
     name: Test & Self-Host (${{ matrix.os }})
@@ -219,7 +242,8 @@ jobs:
             Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $root, $short
           }
 
-  # macOS runs on a self-hosted Mac Studio (labels: self-hosted, macOS, macos-studio)
+  # macOS runs on self-hosted Macs (labels: self-hosted, macOS, zel-macos; the Mac Studio also
+  # carries macos-studio)
   # because GitHub-hosted macOS capacity is scarce. The job only runs on pushes,
   # manual runs, non-draft PRs, and PRs labeled `macos-compat`. The job name is
   # static so a skipped run still satisfies a required "Test & Self-Host
@@ -232,17 +256,17 @@ jobs:
   # repository settings: Settings > Actions > General > "Fork pull request
   # workflows" must be "Require approval for all external contributors" (and the
   # runner should live in a runner group limited to this repository). Never
-  # approve a fork PR's workflow run that touches .github/ or targets the Studio. Setting the
+  # approve a fork PR's workflow run that touches .github/ or targets a self-hosted Mac. Setting the
   # repository variable MACOS_RUNNER=hosted (Settings > Secrets and variables >
   # Actions > Variables) sends every run to GitHub-hosted macOS, e.g. when the
-  # Studio is offline.
+  # self-hosted Macs are offline.
   test-macos:
     name: Test & Self-Host (macos-latest)
     if: >-
       github.event_name != 'pull_request' ||
       github.event.pull_request.draft == false ||
       contains(github.event.pull_request.labels.*.name, 'macos-compat')
-    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","macos-studio"]') || 'macos-latest' }}
+    runs-on: ${{ ((github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && vars.MACOS_RUNNER != 'hosted') && fromJSON('["self-hosted","macOS","zel-macos"]') || 'macos-latest' }}
     timeout-minutes: 90
     steps:
       # Runs BEFORE checkout so leftovers from a cancelled run (untracked files that

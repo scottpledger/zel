@@ -1,0 +1,2 @@
+module(name = "io_bazel_parity_py", repo_name = "io_bazel")
+bazel_dep(name = "rules_python", version = "1.7.0")

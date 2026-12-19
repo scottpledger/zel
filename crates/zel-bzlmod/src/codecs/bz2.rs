@@ -472,5 +472,5 @@ fn bunzip2_stream(input: &[u8], decompressed: &mut Vec<u8>) -> Result<usize, Str
         decompressed.extend_from_slice(&block_out);
     }
 
-    Ok(4 + (reader.bit_pos + 7) / 8)
+    Ok(4 + reader.bit_pos.div_ceil(8))
 }
