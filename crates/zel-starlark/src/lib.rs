@@ -1428,11 +1428,12 @@ impl EvalContext {
         let module = frame.module.as_ref().unwrap_or(&self.module_env);
         let (pkg, _) = module.label_ctx.lock().unwrap().clone()?;
         let label = module
-            .label_string
+            .bzl_label
             .lock()
             .unwrap()
             .clone()
-            .unwrap_or_default();
+            .or_else(|| module.label_string.lock().unwrap().clone())
+            .unwrap_or_else(|| pkg.to_string());
         Some((pkg, label))
     }
 
