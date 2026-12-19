@@ -1353,7 +1353,7 @@ impl RemoteSpawnRunner {
 }
 
 /// Expands `{hash}` and `{size_bytes}` in `--remote_download_symlink_template`.
-fn expand_symlink_template(template: &str, d: &Digest) -> String {
+pub(crate) fn expand_symlink_template(template: &str, d: &Digest) -> String {
     template
         .replace("{hash}", &d.hash)
         .replace("{size_bytes}", &d.size_bytes.to_string())
@@ -1742,6 +1742,7 @@ impl RemoteSpawnRunner {
             self.lazy.clone(),
             &fetch,
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
         .materialize(paths)
     }
 
@@ -1773,6 +1774,7 @@ impl RemoteSpawnRunner {
                     })
             }),
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
     }
 
     fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {

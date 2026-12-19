@@ -1351,3 +1351,30 @@ fn download_symlink_template_links_instead_of_downloading() {
         format!("/cas/{}/{}", d.hash, d.size_bytes)
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn download_symlink_template_applies_to_lazy_materialization() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("symlink_template_lazy");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["upper", "i", "o"], &["i"], &["o"]);
+    let r = runner(
+        &server,
+        true,
+        &[
+            "--remote_download_minimal",
+            "--remote_download_symlink_template=/cas/{hash}/{size_bytes}",
+        ],
+        counting(),
+    );
+    run(&r, &s, &ws);
+    assert!(!ws.join("o").exists());
+    r.materialize(&["o".to_string()], &ws).unwrap();
+    let d = FakeReapiServer::new().put_blob(b"X");
+    assert_eq!(
+        std::fs::read_link(ws.join("o")).unwrap().to_str().unwrap(),
+        format!("/cas/{}/{}", d.hash, d.size_bytes)
+    );
+}
