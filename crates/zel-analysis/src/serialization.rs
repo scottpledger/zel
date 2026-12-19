@@ -321,6 +321,7 @@ impl Encode for ActionAnalysisMetadata {
                 java_compile,
                 deferred_command_line,
                 resource_set,
+                execute_unconditionally,
                 execution_platform,
                 owner_is_tool,
             } => {
@@ -340,6 +341,7 @@ impl Encode for ActionAnalysisMetadata {
                 java_compile.encode(w)?;
                 deferred_command_line.encode(w)?;
                 resource_set.encode(w)?;
+                execute_unconditionally.encode(w)?;
                 execution_platform.encode(w)?;
                 owner_is_tool.encode(w)
             }
@@ -440,6 +442,7 @@ impl Decode for ActionAnalysisMetadata {
                 java_compile: Decode::decode(r)?,
                 deferred_command_line: Decode::decode(r)?,
                 resource_set: Decode::decode(r)?,
+                execute_unconditionally: Decode::decode(r)?,
                 execution_platform: Decode::decode(r)?,
                 owner_is_tool: Decode::decode(r)?,
             },
