@@ -246,6 +246,7 @@ fn glob_respects_bazelignore_and_repo_ignore_directories() {
         package_roots: Vec::new(),
     };
     let gctx = GlobContext {
+        cost: None,
         fs: fs.as_ref(),
         package_dir: &root,
         skip_convenience_symlinks: false,
@@ -987,6 +988,7 @@ fn testing_execution_info_defaults_exec_group_and_glob_rejects_question_mark() {
     );
 
     let gctx = GlobContext {
+        cost: None,
         fs: fs.as_ref(),
         package_dir: &root,
         skip_convenience_symlinks: false,

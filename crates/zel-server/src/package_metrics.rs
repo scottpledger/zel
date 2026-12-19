@@ -24,16 +24,32 @@ use std::sync::{Arc, Mutex};
 use zel_packages::metrics::PackageLoadMetrics;
 use zel_proto::dynamic::Msg;
 
-/// The metrics `ExtremaPackageMetricsRecorder` tracks (those the loader measures).
-const METRIC_COUNT: usize = 4;
+/// The metrics `ExtremaPackageMetricsRecorder` tracks, in the order of
+/// `ExtremaPackageMetricsRecorder.getPackageLoadMetrics`.
+const METRIC_COUNT: usize = 6;
 
-fn metric(m: &PackageLoadMetrics, which: usize) -> u128 {
-    match which {
+/// `ExtremaPackageMetricsRecorder.loadingFinished`: the INFO line prefix of each metric, in
+/// logging order, as `(index into the metrics above, prefix)`.
+const LOG_LINES: [(usize, &str); METRIC_COUNT] = [
+    (0, "Slowest packages (ms)"),
+    (1, "Packages with highest glob filesystem operation cost"),
+    (3, "Largest packages (num targets)"),
+    (2, "Packages with most computation steps"),
+    (4, "Packages with most transitive loads (num bzl files)"),
+    (5, "Packages with most overhead"),
+];
+
+/// The value of metric `which` for `m`; `None` when the package doesn't have it (only
+/// `package_overhead` can be absent).
+fn metric(m: &PackageLoadMetrics, which: usize) -> Option<u128> {
+    Some(match which {
         0 => m.load_duration.as_nanos(),
-        1 => m.num_targets as u128,
+        1 => m.glob_filesystem_operation_cost as u128,
         2 => m.computation_steps as u128,
-        _ => m.num_transitive_loads as u128,
-    }
+        3 => m.num_targets as u128,
+        4 => m.num_transitive_loads as u128,
+        _ => m.package_overhead? as u128,
+    })
 }
 
 pub(crate) enum PackageMetricsRecorder {
@@ -69,17 +85,38 @@ impl PackageMetricsRecorder {
                     return;
                 }
                 for (which, list) in top.iter_mut().enumerate() {
-                    let value = metric(m, which);
-                    if list.len() == *n && metric(&list[*n - 1], which) >= value {
+                    let Some(value) = metric(m, which) else {
+                        continue;
+                    };
+                    if list.len() == *n && metric(&list[*n - 1], which) >= Some(value) {
                         continue;
                     }
                     // Insert after every element at least as extreme, keeping the sort stable.
-                    let at = list.partition_point(|e| metric(e, which) >= value);
+                    let at = list.partition_point(|e| metric(e, which) >= Some(value));
                     list.insert(at, m.clone());
                     list.truncate(*n);
                 }
             }
         }
+    }
+
+    /// `ExtremaPackageMetricsRecorder.loadingFinished`: the INFO server-log lines for the
+    /// extreme packages (`--log_top_n_packages`). The complete recorder logs nothing.
+    pub(crate) fn log_lines(&self) -> Vec<String> {
+        let Self::Extrema { top, .. } = self else {
+            return Vec::new();
+        };
+        LOG_LINES
+            .iter()
+            .filter(|(which, _)| !top[*which].is_empty())
+            .map(|(which, prefix)| {
+                let items: Vec<String> = top[*which]
+                    .iter()
+                    .map(|m| format!("{} ({})", m.name, display_value(m, *which)))
+                    .collect();
+                format!("I {prefix}: {}", items.join(", "))
+            })
+            .collect()
     }
 
     /// `PackageMetricsRecorder.getPackageLoadMetrics`: the distinct recorded packages. Extrema
@@ -98,6 +135,14 @@ impl PackageMetricsRecorder {
                 out
             }
         }
+    }
+}
+
+/// The logged value of metric `which` (the load time is logged in milliseconds).
+fn display_value(m: &PackageLoadMetrics, which: usize) -> u128 {
+    match which {
+        0 => m.load_duration.as_millis(),
+        _ => metric(m, which).unwrap_or(0),
     }
 }
 
@@ -127,6 +172,13 @@ pub(crate) fn to_msg(m: &PackageLoadMetrics) -> Msg {
     msg.set_uint("num_targets", m.num_targets);
     msg.set_uint("computation_steps", m.computation_steps);
     msg.set_uint("num_transitive_loads", m.num_transitive_loads);
+    if let Some(overhead) = m.package_overhead {
+        msg.set_uint("package_overhead", overhead);
+    }
+    msg.set_uint(
+        "glob_filesystem_operation_cost",
+        m.glob_filesystem_operation_cost,
+    );
     msg
 }
 
@@ -142,6 +194,8 @@ mod tests {
             num_targets: targets,
             computation_steps: steps,
             num_transitive_loads: loads,
+            package_overhead: None,
+            glob_filesystem_operation_cost: 0,
         }
     }
 
@@ -157,7 +211,36 @@ mod tests {
             .into_iter()
             .map(|m| m.name)
             .collect();
-        assert_eq!(names, ["//a", "//b", "//d", "//c"]);
+        // Bazel order: load time, glob cost, computation steps, targets, transitive loads.
+        assert_eq!(names, ["//a", "//d", "//b", "//c"]);
+    }
+
+    #[test]
+    fn extrema_logs_info_lines_and_skips_absent_overhead() {
+        let mut r = PackageMetricsRecorder::new(false, 2);
+        let mut a = pkg("//a", 10, 1, 5, 1);
+        a.glob_filesystem_operation_cost = 7;
+        r.record(&a);
+        r.record(&pkg("@@r//b", 20, 9, 1, 3));
+        let lines = r.log_lines();
+        assert_eq!(
+            lines,
+            [
+                "I Slowest packages (ms): @@r//b (20), //a (10)",
+                "I Packages with highest glob filesystem operation cost: //a (7), @@r//b (0)",
+                "I Largest packages (num targets): @@r//b (9), //a (1)",
+                "I Packages with most computation steps: //a (5), @@r//b (1)",
+                "I Packages with most transitive loads (num bzl files): @@r//b (3), //a (1)",
+            ]
+        );
+        let mut o = pkg("//o", 1, 1, 1, 1);
+        o.package_overhead = Some(42);
+        r.record(&o);
+        assert_eq!(
+            r.log_lines().last().unwrap(),
+            "I Packages with most overhead: //o (42)"
+        );
+        assert!(PackageMetricsRecorder::new(true, 2).log_lines().is_empty());
     }
 
     #[test]
