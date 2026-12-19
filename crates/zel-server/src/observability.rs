@@ -46,6 +46,23 @@ struct ActionSpan {
     outputs: Vec<String>,
 }
 
+/// `AggregatedCriticalPath.toString()`: the total, the `Remote` spawn metrics (zel runs nothing
+/// remotely, so every share is `0.00%`, or `N/A` for a zero total) and one line per component,
+/// the last action first.
+fn aggregated_critical_path_text(total_ns: i64, components: &[String]) -> String {
+    let total_ms = total_ns / 1_000_000;
+    let pct = if total_ms == 0 { "N/A" } else { "0.00%" };
+    let mut sb = format!(
+        "Critical Path: {:.2}s, Remote ({pct} of the time): [queue: {pct}, setup: {pct}, process: {pct}]",
+        total_ms as f64 / 1000.0
+    );
+    for c in components {
+        sb.push_str("\n  ");
+        sb.push_str(c);
+    }
+    sb
+}
+
 /// Removes `, Critical Path: <n>s` from every `INFO: Elapsed time: ...` line of `text`.
 fn strip_critical_path_item(text: &str) -> String {
     text.split_inclusive('\n')
@@ -1891,6 +1908,7 @@ impl BuildObserver {
         }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
+        let mut critical_path_components: Vec<String> = Vec::new();
         {
             // `action count` / `action count (local)` lanes and multi-component critical path.
             let spans = self.actions.spans.lock().unwrap();
@@ -1973,6 +1991,11 @@ impl BuildObserver {
                                 (s.end_ns - s.start_ns).max(0),
                                 &format!("action '{}'", s.description),
                             );
+                            critical_path_components.push(format!(
+                                "{:.2}s action '{}'",
+                                ((s.end_ns - s.start_ns).max(0) / 1_000_000) as f64 / 1000.0,
+                                s.description
+                            ));
                             cur = pred[ci];
                         }
                     }
@@ -2293,6 +2316,7 @@ impl BuildObserver {
                 &text,
                 profile_file.as_ref(),
                 critical_path_ns,
+                &critical_path_components,
                 analysis_ran,
             );
             for (name, path) in self.tool_logs.lock().unwrap().iter() {
@@ -2460,6 +2484,7 @@ impl BuildObserver {
         stderr_text: &str,
         profile_file: Option<&(String, String)>,
         critical_path_ns: i64,
+        critical_path_components: &[String],
         analysis_ran: bool,
     ) -> Vec<bep::BepLogFile> {
         let mut logs = vec![bep::BepLogFile::Contents {
@@ -2470,7 +2495,7 @@ impl BuildObserver {
             let ns = critical_path_ns;
             logs.push(bep::BepLogFile::Contents {
                 name: "critical path".to_string(),
-                contents: format!("Critical Path: {:.2}s", ns as f64 / 1e9).into_bytes(),
+                contents: aggregated_critical_path_text(ns, critical_path_components).into_bytes(),
             });
         }
         // `SpawnStats.convertSummaryToString`, as printed in the `INFO: N processes...` line.
@@ -3377,6 +3402,21 @@ mod tests {
             "source file missing from the named set: {json}"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn critical_path_log_text_lists_components() {
+        assert_eq!(
+            aggregated_critical_path_text(0, &[]),
+            "Critical Path: 0.00s, Remote (N/A of the time): [queue: N/A, setup: N/A, process: N/A]"
+        );
+        assert_eq!(
+            aggregated_critical_path_text(
+                1_500_000_000,
+                &["1.00s action 'b'".to_string(), "0.50s action 'a'".to_string()]
+            ),
+            "Critical Path: 1.50s, Remote (0.00% of the time): [queue: 0.00%, setup: 0.00%, process: 0.00%]\n  1.00s action 'b'\n  0.50s action 'a'"
+        );
     }
 
     #[test]
