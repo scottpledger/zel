@@ -2419,6 +2419,8 @@ pub enum ActionAnalysisMetadata {
         deferred_command_line: Option<Box<Action>>,
         /// Resources the spawn asks for (`Spawn.getLocalResources` / `ctx.actions.run(resource_set=)`).
         resource_set: crate::action::ResourceSet,
+        /// The owner is built in a tool (exec) configuration (`ActionOwner.isBuildConfigurationForTool`).
+        owner_is_tool: bool,
     },
     FileWriteAction {
         owner: Label,
@@ -2473,6 +2475,17 @@ impl ActionAnalysisMetadata {
             Self::BuildInfoTranslateAction { .. } => "TranslateBuildInfo",
             Self::MapDirectoryAction(_) => "StarlarkMapActionTemplate",
         }
+    }
+
+    /// `ActionOwner.isBuildConfigurationForTool` (only spawn actions carry it).
+    pub fn owner_is_tool(&self) -> bool {
+        matches!(
+            self,
+            Self::SpawnAction {
+                owner_is_tool: true,
+                ..
+            }
+        )
     }
 
     pub fn owner(&self) -> &Label {

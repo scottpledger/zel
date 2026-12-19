@@ -272,6 +272,7 @@ impl Encode for ActionAnalysisMetadata {
                 java_compile,
                 deferred_command_line,
                 resource_set,
+                owner_is_tool,
             } => {
                 w.write_u8(0);
                 owner.encode(w)?;
@@ -288,7 +289,8 @@ impl Encode for ActionAnalysisMetadata {
                 unused_inputs_list.encode(w)?;
                 java_compile.encode(w)?;
                 deferred_command_line.encode(w)?;
-                resource_set.encode(w)
+                resource_set.encode(w)?;
+                owner_is_tool.encode(w)
             }
             ActionAnalysisMetadata::FileWriteAction {
                 owner,
@@ -387,6 +389,7 @@ impl Decode for ActionAnalysisMetadata {
                 java_compile: Decode::decode(r)?,
                 deferred_command_line: Decode::decode(r)?,
                 resource_set: Decode::decode(r)?,
+                owner_is_tool: Decode::decode(r)?,
             },
             1 => ActionAnalysisMetadata::FileWriteAction {
                 owner: Decode::decode(r)?,
