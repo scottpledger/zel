@@ -421,6 +421,11 @@ impl BuildConfigurationKey {
                 out.push_str(if effective { "true" } else { "false" });
             }
         }
+        // Not a StarlarkSemantics flag, but it changes analysis results (the
+        // `TransitiveVisibilityProvider`) without altering the configuration checksum.
+        if self.bool_option("experimental_enforce_transitive_visibility", false) {
+            out.push_str(";experimental_enforce_transitive_visibility=true");
+        }
         out
     }
 
