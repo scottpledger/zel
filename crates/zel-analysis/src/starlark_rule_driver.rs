@@ -816,6 +816,13 @@ pub fn analyze_starlark_rule(
         )
     };
 
+    if let Err(e) = inputs.resolver.check_rule_allowlists(rule) {
+        if allow_failure && !is_analysis_test {
+            return Ok(make_failure_target(Some(e), Vec::new()));
+        }
+        return Err(e);
+    }
+
     let AttrBundle {
         attr_fields,
         file_fields,

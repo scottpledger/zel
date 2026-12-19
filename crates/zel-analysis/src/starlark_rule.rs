@@ -75,6 +75,12 @@ pub trait DepResolver: Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// `RuleConfiguredTargetBuilder`'s `AllowlistChecker`s for a Starlark rule target: `Err` is a
+    /// rule error (reported like any other analysis failure of the rule).
+    fn check_rule_allowlists(&self, _rule: &RuleInstance) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None

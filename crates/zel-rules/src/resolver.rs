@@ -2038,29 +2038,6 @@ impl TargetResolver {
                 label.canonical_form(), macro_name
             ));
         }
-        if let Target::Rule(r) = &target {
-            if let Err(e) = self.check_rule_allowlists(r) {
-                // Allowlist failures are rule errors: with `--allow_analysis_failures` they become
-                // an `AnalysisFailureInfo` target like any other failing rule analysis.
-                let rc = r.extra.rule_class.as_ref();
-                let is_analysis_test = rc
-                    .and_then(|rc| rc.starlark.as_ref())
-                    .and_then(|spec| spec.kwargs.get("analysis_test"))
-                    .is_some_and(|v| matches!(v, zel_starlark::Value::Bool(true)));
-                if cfg.bool_option("allow_analysis_failures", false) && !is_analysis_test {
-                    return Ok(zel_analysis::starlark_rule::make_analysis_failure_target(
-                        label,
-                        cfg,
-                        &r.rule_class,
-                        r.testonly,
-                        rc.is_some_and(|rc| rc.is_test),
-                        Some(e),
-                        Vec::new(),
-                    ));
-                }
-                return Err(e);
-            }
-        }
         let mut ct = analyze_target_with(
             &target,
             cfg,
@@ -2353,7 +2330,7 @@ impl TargetResolver {
 
     /// `RuleConfiguredTargetBuilder`: evaluates the rule class's `AllowlistChecker`s against the
     /// allowlist package groups (`$allowlist_<name>` / `$whitelist_<name>` attribute defaults).
-    fn check_rule_allowlists(&self, r: &zel_packages::RuleInstance) -> Result<(), String> {
+    fn evaluate_rule_allowlists(&self, r: &zel_packages::RuleInstance) -> Result<(), String> {
         let Some(rc) = r.extra.rule_class.as_ref() else {
             return Ok(());
         };
@@ -2517,6 +2494,10 @@ pub(crate) fn validate_execution_property_groups(
 }
 
 impl DepResolver for TargetResolver {
+    fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
+        self.evaluate_rule_allowlists(rule)
+    }
+
     fn map_platform_configuration(
         &self,
         cfg: &BuildConfigurationKey,
