@@ -2718,6 +2718,30 @@ outer_test = rule(
 }
 
 #[test]
+fn noop_analysis_test_transition_does_not_mark_dependencies() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _impl, analysis_test = True)
+outer_test = rule(
+    implementation = _impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "fastbuild"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:outer").is_ok());
+}
+
+#[test]
 fn analysis_test_rules_late_bound_defaults_and_config_exec() {
     let ws = Ws::new(&[
         (
