@@ -10,6 +10,38 @@ fn pkg_relative(label: &Label, pkg_dir: &PathFragment) -> PathFragment {
     label.package_identifier().package_fragment().get_relative_str(label.name())
 }
 
+/// `AnalysisTestActionBuilder.writeAnalysisTestAction`: a script that echoes the (escaped)
+/// message line by line and exits `0` on success and `1` on failure.
+pub(crate) fn analysis_test_script(message: &str, success: bool, windows: bool) -> String {
+    let escaped = if windows {
+        message.replace('%', "%%")
+    } else {
+        // `replaceAll("(.)", "\\$1")`: backslash-escape every character `.` matches, i.e. all
+        // but the Java line terminators.
+        let mut out = String::with_capacity(message.len() * 2);
+        for c in message.chars() {
+            if !matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out
+    };
+    let mut sb = String::new();
+    sb.push_str(if windows { "@echo off\n" } else { "#!/bin/sh\n" });
+    for line in escaped.split('\n') {
+        sb.push_str("echo ");
+        sb.push_str(line);
+        sb.push('\n');
+    }
+    sb.push_str("exit ");
+    if windows {
+        sb.push_str("/b ");
+    }
+    sb.push_str(if success { "0" } else { "1" });
+    sb
+}
+
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -1173,11 +1205,10 @@ fn finish_target(
             }
         };
         let exe = st.default_executable.clone().ok_or("analysis test rules must be executable")?;
-        let script = if success {
-            "#!/bin/sh\nexit 0\n".to_string()
-        } else {
-            format!("#!/bin/sh\ncat <<'__ZEL_ANALYSIS_TEST_MESSAGE__'\n{message}\n__ZEL_ANALYSIS_TEST_MESSAGE__\nexit 1\n")
-        };
+        // Bazel writes a `.bat` script for a Windows execution platform and runs it through its
+        // native test wrapper. Zel runs every test through `test-setup.sh` under bash and does
+        // not suffix the executable, so the `sh` form is the one that runs on all hosts.
+        let script = analysis_test_script(&message, success, false);
         let mut a = Action::new(
             label.clone(),
             "FileWrite",
@@ -1659,4 +1690,32 @@ pub fn default_info_provider(
             ("default_runfiles", runfiles_value(default_runfiles)),
         ],
     )
+}
+
+#[cfg(test)]
+mod analysis_test_script_tests {
+    use super::analysis_test_script;
+
+    #[test]
+    fn unix_script_escapes_every_character_and_keeps_message_on_pass() {
+        assert_eq!(
+            analysis_test_script("a $b\n`c`", true, false),
+            "#!/bin/sh\necho \\a\\ \\$\\b\necho \\`\\c\\`\nexit 0"
+        );
+    }
+
+    #[test]
+    fn heredoc_delimiter_in_message_is_inert() {
+        let s = analysis_test_script("__ZEL_ANALYSIS_TEST_MESSAGE__\nexit 0", false, false);
+        assert!(s.ends_with("\nexit 1"));
+        assert!(!s.contains("\n__ZEL"));
+    }
+
+    #[test]
+    fn windows_script_doubles_percent() {
+        assert_eq!(
+            analysis_test_script("50%\nx", false, true),
+            "@echo off\necho 50%%\necho x\nexit /b 1"
+        );
+    }
 }
