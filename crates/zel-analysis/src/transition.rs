@@ -1117,8 +1117,10 @@ pub fn apply_transition_split_with_exec_ctx(
         }
         // `AnalysisTestTransition`: the dependencies are analyzed only for the sake of the test
         // (`--evaluating_for_analysis_test`), which forbids nested analysis tests.
-        out.options
-            .insert("evaluating_for_analysis_test".to_string(), "true".to_string());
+        out.options.insert(
+            "evaluating_for_analysis_test".to_string(),
+            "true".to_string(),
+        );
         // Like Bazel's `PATCH_TRANSITION_KEY`: a split with a single anonymous entry, so that
         // `ctx.attr.<name>` is a list (`target_under_test[0]`).
         return Ok(vec![(Some(String::new()), out)]);
