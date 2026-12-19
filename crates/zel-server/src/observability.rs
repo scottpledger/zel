@@ -1930,11 +1930,14 @@ impl BuildObserver {
         )];
         if self.critical_path_profiling {
             if let Some((total_ns, path)) = critical_path(&spans) {
+                // The path total already excludes overlapping run time, so the raw durations
+                // are capped by it: setup + action wall time never exceeds the total.
                 let action_ns: i64 = path
                     .iter()
                     .map(|&i| (spans[i].end_ns - spans[i].start_ns).max(0))
-                    .sum();
-                let setup_ns = (total_ns - action_ns).max(0);
+                    .sum::<i64>()
+                    .min(total_ns);
+                let setup_ns = total_ns - action_ns;
                 lines.push(format!(
                     "INFO: Execution critical path {:.2}s (setup {:.2}s, action wall time {:.2}s)",
                     (total_ns / 1_000_000) as f64 / 1000.0,
