@@ -1454,6 +1454,42 @@ fn aspects_in_query_and_post_analysis_graph() {
 }
 
 #[test]
+fn aquery_reports_aspect_descriptor_stack_with_parameters() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "pkg/defs.bzl",
+            "def _a1(target, ctx):\n    out = ctx.actions.declare_file(ctx.label.name + '.a1')\n    ctx.actions.write(out, 'a1')\n    return []\n\
+a1 = aspect(implementation = _a1, attrs = {'mode': attr.string(default = 'fast', values = ['fast', 'slow'])})\n\
+def _a2(target, ctx):\n    out = ctx.actions.declare_file(ctx.label.name + '.a2')\n    ctx.actions.write(out, 'a2')\n    return []\n\
+a2 = aspect(implementation = _a2, requires = [a1])\n\
+def _rule_impl(ctx):\n    pass\n\
+top_rule = rule(implementation = _rule_impl, attrs = {'deps': attr.label_list(aspects = [a2])})\n\
+leaf_rule = rule(implementation = _rule_impl)\n",
+        ),
+        (
+            "pkg/BUILD",
+            "load('//pkg:defs.bzl', 'top_rule', 'leaf_rule')\ntop_rule(name = 'top', deps = [':leaf'])\nleaf_rule(name = 'leaf')\n",
+        ),
+    ]);
+    let o = ws.post("deps(//pkg:top)", |_, _, popts| {
+        popts.aquery = true;
+        popts.output = "text".into();
+    });
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        out.contains(
+            "  AspectDescriptors: [//pkg:defs.bzl%a2()\n    -> //pkg:defs.bzl%a1(mode='fast')]\n"
+        ),
+        "{out}"
+    );
+    assert!(
+        out.contains("  AspectDescriptors: [//pkg:defs.bzl%a1(mode='fast')]\n"),
+        "{out}"
+    );
+}
+
+#[test]
 fn keep_going_skips_bad_patterns_before_other_output() {
     let ws = Ws::new(&[("foo/BUILD", "filegroup(name='a', srcs=['x.txt'])")]);
     let o = q(&ws, "//nope:all + //foo:a", |o, _| o.keep_going = true);
