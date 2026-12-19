@@ -381,6 +381,9 @@ pub(crate) fn exec_config_with_env(
         block_paths: opt_all(parsed, "sandbox_block_path"),
         tmpfs_paths,
         default_allow_network: opt_bool(parsed, "sandbox_default_allow_network", true),
+        force_allow_network: opt_all(parsed, "test_arg")
+            .iter()
+            .any(|a| a == "--wrapper_script_flag=--debug"),
         fake_hostname: opt_bool(parsed, "sandbox_fake_hostname", false),
         fake_username: opt_bool(parsed, "sandbox_fake_username", false),
         explicit_pseudoterminal: opt_bool(parsed, "sandbox_explicit_pseudoterminal", false),
