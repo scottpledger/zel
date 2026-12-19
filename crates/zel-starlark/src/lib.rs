@@ -2823,7 +2823,23 @@ impl EvalContext {
             self.arg_eval_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             self.attr_loc = attr_loc.clone();
-            return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            // Only methods of core value types are builtins; struct fields, providers and host
+            // objects may dispatch to Starlark functions, which have frames of their own.
+            let builtin_recv = matches!(
+                recv,
+                Value::String(_)
+                    | Value::List(_)
+                    | Value::Tuple(_)
+                    | Value::Dict(_)
+                    | Value::Set(_)
+                    | Value::Range(_)
+                    | Value::Depset(_)
+            );
+            let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            if builtin_recv {
+                crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            }
+            return result;
         }
 
         // Evaluate callee BEFORE arguments (matching Starlark's left-to-right call evaluation).
@@ -2876,7 +2892,10 @@ impl EvalContext {
             PreCallee::Bound(bound_val) => self.call_callable(bound_val, eval_pos, eval_kw, loc),
             PreCallee::Builtin(func_name) => {
                 match self.try_call_builtin(func_name, eval_pos, eval_kw, loc)? {
-                    Ok(res) => Ok(res),
+                    Ok(res) => {
+                        crate::profiler::record_builtin_sample(&self.thread, func_name, loc);
+                        Ok(res)
+                    }
                     Err((ep, ek)) => {
                         let callee_val = self.eval_expr(callee)?;
                         self.call_callable(callee_val, ep, ek, loc)
@@ -3873,7 +3892,7 @@ impl EvalContext {
                         "{loc}: {bf}() got multiple values for argument '{d}'"
                     )));
                 }
-                match bf.as_str() {
+                let result = match bf.as_str() {
                     "json.encode" | "json.decode" | "json.indent" | "json.encode_indent" => {
                         self.eval_json_builtin(bf.as_str(), &eval_pos, &eval_kw, loc)
                     }
@@ -3885,7 +3904,9 @@ impl EvalContext {
                         Ok(v) => Ok(v),
                         Err(_) => Err(StarlarkError(format!("{loc}: unknown builtin '{bf}'"))),
                     },
-                }
+                };
+                crate::profiler::record_builtin_sample(&self.thread, &bf, loc);
+                result
             }
             Value::Provider { name } => {
                 if let Some(d) = &pending_dup {
