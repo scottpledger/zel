@@ -695,13 +695,17 @@ impl ActionListener for ActionObserver {
                 remote_cacheable,
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
-                runner: if r.cache_hit {
-                    "remote cache hit".into()
-                } else {
-                    r.runner.clone().unwrap_or_else(|| "local".into())
+                // The runner is the spawn runner's own name, which already distinguishes
+                // `disk cache hit` from `remote cache hit`.
+                runner: match (&r.runner, r.cache_hit) {
+                    (Some(n), _) if !n.is_empty() => n.clone(),
+                    (_, true) => "disk cache hit".into(),
+                    _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if r.exit_code == 0 {
+                status: if !r.spawn_status.is_empty() {
+                    r.spawn_status.clone()
+                } else if r.exit_code == 0 {
                     String::new()
                 } else {
                     "NON_ZERO_EXIT".into()

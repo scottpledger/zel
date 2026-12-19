@@ -1881,6 +1881,10 @@ fn action_result_info(
             stdout: o.stdout.clone(),
             stderr: o.stderr.clone(),
             error: None,
+            spawn_status: o
+                .spawn_status
+                .map(|s| s.bazel_name().to_string())
+                .unwrap_or_default(),
         },
         Err(e) => zel_events::ActionResultInfo {
             success: false,
