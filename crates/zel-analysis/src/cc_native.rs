@@ -397,12 +397,15 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
     let rel = if pkg.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg}/_objs/{}/{output_name}", label.name()) };
     // `configuration`: the compile output is rooted in that configuration's output directory.
     let cfg = cc_kw(pos, kw, 3, "configuration").and_then(|v| st.configuration_of(v));
-    let mut artifact = match &cfg {
-        Some(cfg) => st.derived_in(cfg, PathFragment::create(&rel)),
-        None => Artifact::derived_in_root_with_layout(
-            &st.cfg.mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
-        ),
+    // A passed configuration roots the output in its bin directory; the label still selects the
+    // repository (`external/<repo>` or the sibling-layout bin root).
+    let (mnemonic, root) = match &cfg {
+        Some(cfg) => (cfg.mnemonic(), ArtifactRoot::Bin),
+        None => (st.cfg.mnemonic(), st.root()),
     };
+    let mut artifact = Artifact::derived_in_root_with_layout(
+        &mnemonic, root, PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+    );
     artifact.owner_label = st.label.clone();
     Ok(file_value(&artifact))
 }
@@ -1436,6 +1439,16 @@ mod cc_native_tests {
         assert!(compile_out(&own).contains(&st.cfg.mnemonic()));
         let o = compile_out(&other);
         assert!(o.contains(&other_cfg.mnemonic()) && !o.contains(&st.cfg.mnemonic()), "{o}");
+        // The label still selects the repository directory.
+        let ext = Label::parse_canonical("@@ext//lib:foo").unwrap();
+        let kw = BTreeMap::from([
+            ("label".to_string(), Value::Label(ext)),
+            ("output_name".to_string(), Value::String("x.o".into())),
+            ("configuration".to_string(), other.clone()),
+        ]);
+        let v = cc_native(&st, &mut EvalContext::default(), "cc_internal.declare_compile_output_file", &[], &kw).unwrap().unwrap();
+        let ext_out = artifact_of(&v).unwrap().exec_path.path_string().to_string();
+        assert!(ext_out.contains(&other_cfg.mnemonic()) && ext_out.ends_with("/bin/external/ext/lib/_objs/foo/x.o"), "{ext_out}");
 
         let link_out = |cfg: &Value| {
             let kw = BTreeMap::from([
