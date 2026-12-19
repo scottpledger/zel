@@ -1594,7 +1594,11 @@ impl BlazeRuntime {
                 }
                 Err(e) => {
                     let l = effective_label.canonical_form();
-                    if e.contains("error loading package '") {
+                    // `NoSuchPackageException` / `NoSuchTargetException` are loading errors too.
+                    if e.contains("error loading package '")
+                        || e.contains("no such package '")
+                        || e.contains("no such target '")
+                    {
                         loading_failed = true;
                     }
                     let rep = zel_rules::failure::analysis_failure(
