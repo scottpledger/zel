@@ -1178,8 +1178,13 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
     // `JavaCompilationHelper.createJavaCompileAction` with `--experimental_local_java_optimizations`:
     // javac writes `<name>-pre-optimization.jar` and the bytecode optimizer produces the output.
     let optimized_jar = if jopts.b("experimental_local_java_optimizations", false) {
+        // `FileSystemUtils.replaceExtension`: only a dot in the file name counts as an extension.
         let rel = output.root_relative_path.path_string().to_string();
-        let stem = rel.rsplit_once('.').map_or(rel.as_str(), |(stem, _)| stem);
+        let name_start = rel.rfind('/').map_or(0, |i| i + 1);
+        let stem = match rel[name_start..].rfind('.') {
+            Some(i) if i > 0 => &rel[..name_start + i],
+            _ => rel.as_str(),
+        };
         let pre = st.derived(PathFragment::create(&format!("{stem}-pre-optimization.jar")));
         Some(std::mem::replace(&mut output, pre))
     } else {
@@ -1416,6 +1421,8 @@ fn java_local_optimization_action(
     a.outputs = vec![optimized.clone()];
     a.env = utf8_env(st);
     a.use_default_shell_env = true;
+    // `SpawnAction.Builder.setExecGroup(execGroup)`.
+    apply_java_rule_tags_and_exec_group(st, &mut a, false)?;
     st.register(a)?;
     Ok(())
 }
