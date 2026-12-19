@@ -496,6 +496,11 @@ impl BlazeRuntime {
             let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
             if cache_discarded {
                 self.bump_state_generation();
+                // The discarded configured targets no longer count towards `dump --rules`.
+                self.rule_action_counts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clear();
                 if let Some(r) = self.last_resolver.lock().unwrap().as_ref() {
                     r.retain_exec_only();
                     if guard
@@ -2103,6 +2108,19 @@ impl BlazeRuntime {
                 );
             }
             session.publish_statistics();
+        }
+        // `dump --rules` reports the actions of every configured target analyzed so far.
+        {
+            let mut counts = self
+                .rule_action_counts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for ct in &configured {
+                counts.insert(
+                    format!("{}@{}", ct.label, ct.configuration.checksum()),
+                    (ct.rule_class.clone(), ct.actions.len()),
+                );
+            }
         }
         Ok(AnalysisOutcome {
             resolver,

@@ -309,6 +309,9 @@ pub struct BlazeRuntime {
     /// `RunRequest.invocation_policy` of the running command (`GotOptionsEvent.invocationPolicy`).
     invocation_policy: Mutex<String>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
+    /// `label@config` -> (rule class, action count) of every analyzed configured target, for
+    /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
+    pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -597,6 +600,7 @@ impl BlazeRuntime {
             startup_options: Mutex::new(Vec::new()),
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
+            rule_action_counts: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
@@ -680,6 +684,10 @@ impl BlazeRuntime {
     pub(crate) fn invalidate_analysis_cache(&self) {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
+        self.rule_action_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Configures Skyframe's `DiffAwareness` according to `--watchfs` / `--nowatchfs`.
