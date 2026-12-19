@@ -1486,7 +1486,7 @@ impl TargetResolver {
                 let mut lines = vec![format!("{head}cycle in dependency graph:")];
                 lines.extend(path);
                 if cyc.len() == 1 {
-                    // `AbstractLabelCycleReporter.printCycle`: a one-element cycle is a self-edge.
+                    // `AbstractLabelCycleReporter.printCycle`: a one-node cycle is a self-edge.
                     lines.push(format!(".-> {first} [self-edge]"));
                     lines.push("`--".to_string());
                 } else {
