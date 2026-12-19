@@ -27,10 +27,9 @@ done
 # Isolate from any ambient Bazelisk/Zel configuration.
 unset USE_ZEL_VERSION USE_BAZEL_VERSION ZEL_SKIP_WRAPPER BAZELISK_SKIP_WRAPPER
 
-# Known gap: actions run through linux-sandbox cannot yet see the absolute
-# execroot symlink targets used by sh_test/cc_test outputs, so default to
-# the standalone strategy. Set PARITY_SPAWN_STRATEGY="" to use the default.
-SPAWN="${PARITY_SPAWN_STRATEGY-standalone}"
+# Optional override, e.g. PARITY_SPAWN_STRATEGY=standalone. Unset uses the default
+# (sandboxed) strategy.
+SPAWN="${PARITY_SPAWN_STRATEGY-}"
 SPAWN_FLAG=()
 [[ -n "${SPAWN}" ]] && SPAWN_FLAG=("--spawn_strategy=${SPAWN}")
 

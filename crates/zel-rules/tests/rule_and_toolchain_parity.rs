@@ -479,11 +479,12 @@ flag = rule(implementation = _impl, build_setting = config.string(flag = True), 
 fn project_scoped_flag_transitions_reset_outside_active_directories() {
     let fs = Arc::new(InMemoryFileSystem::default());
     let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
     write(
         &fs,
         &root,
-        "BUILD",
-        "package_group(name = 'allow', packages = ['//...'])",
+        "tools/allowlists/function_transition_allowlist/BUILD",
+        "package_group(name = 'function_transition_allowlist', packages = ['//...'])",
     );
     write(
         &fs,
@@ -505,7 +506,7 @@ def _parent(ctx):
     return [Info(value = ctx.attr.dep[0][Info].value)]
 parent = rule(implementation = _parent, attrs = {
     "dep": attr.label(cfg = trans),
-    "_allowlist_function_transition": attr.label(default = "//:allow"),
+    "_allowlist_function_transition": attr.label(default = "//tools/allowlists/function_transition_allowlist"),
 })
 def _list_probe(ctx):
     value = ctx.attr._flag[Info].value
@@ -516,7 +517,7 @@ def _list_transition(settings, attr):
 list_trans = transition(implementation = _list_transition, inputs = [], outputs = ["//proj:list_flag"])
 list_parent = rule(implementation = _parent, attrs = {
     "dep": attr.label(cfg = list_trans),
-    "_allowlist_function_transition": attr.label(default = "//:allow"),
+    "_allowlist_function_transition": attr.label(default = "//tools/allowlists/function_transition_allowlist"),
 })
 def _exec_parent(ctx):
     return [Info(value = ctx.attr.dep[Info].value)]
