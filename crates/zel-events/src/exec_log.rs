@@ -352,10 +352,11 @@ impl ExecutionLogWriter {
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &sorted {
             let id = self.file_entry(&mut c, f);
+            // `SpawnLogReconstructor` intersects the tool set with the input set, so tools are
+            // listed in both.
+            input_ids.push(id);
             if f.is_tool {
                 tool_ids.push(id);
-            } else {
-                input_ids.push(id);
             }
         }
         let set = |ids: &[u32], c: &mut Compact| -> u32 {
@@ -422,7 +423,8 @@ impl ExecutionLogWriter {
         }
         let mut e = Msg::new("tools.protos.ExecLogEntry");
         e.set_msg("spawn", sp);
-        Self::push_entry(&mut c, e);
+        // `Spawn` entries carry no id of their own (as with `Invocation` and `SymlinkAction`).
+        c.entries.extend(delimited(&e));
     }
 
     /// Removes the files again: Bazel creates its execution log when the execution phase starts,
@@ -572,6 +574,32 @@ mod tests {
         let s0 = spawns[0].get_msg("spawn").unwrap();
         assert_eq!(s0.get_str("target_label"), "//p:a");
         assert!(s0.get_i64("input_set_id") > 0 && s0.get_i64("tool_set_id") > 0);
+        // Spawn and Invocation entries carry no id; the tool is in both the input and tool sets.
+        for e in &spawns {
+            assert!(!e.has("id"), "spawn entries must not carry an id");
+        }
+        assert!(!entries[0].has("id"));
+        let set_ids = |set_id: i64| -> Vec<u64> {
+            let set = entries
+                .iter()
+                .filter(|e| e.has("input_set"))
+                .find(|e| e.get_i64("id") == set_id)
+                .expect("input set entry");
+            set.get_msg("input_set")
+                .unwrap()
+                .values("input_ids")
+                .iter()
+                .map(|v| match v {
+                    zel_proto::dynamic::Value::UInt(u) => *u,
+                    zel_proto::dynamic::Value::Int(i) => *i as u64,
+                    other => panic!("unexpected input id {other:?}"),
+                })
+                .collect()
+        };
+        let inputs = set_ids(s0.get_i64("input_set_id"));
+        let tools = set_ids(s0.get_i64("tool_set_id"));
+        assert_eq!(inputs.len(), 2);
+        assert!(tools.iter().all(|t| inputs.contains(t)));
         let _ = std::fs::remove_dir_all(std::path::Path::new(&tmp("x")).parent().unwrap());
     }
 
