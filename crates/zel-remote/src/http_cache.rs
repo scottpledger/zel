@@ -364,6 +364,9 @@ pub struct HttpCacheClient {
 /// idle keep-alive connections after a few seconds to a minute).
 const POOL_IDLE_LIMIT: Duration = Duration::from_secs(20);
 
+/// Idle connections kept when `max_connections` is unlimited (0).
+const MAX_IDLE_UNLIMITED: usize = 256;
+
 struct PooledConn {
     reader: Box<dyn Read + Send>,
     writer: Box<dyn Write + Send>,
@@ -508,7 +511,13 @@ impl HttpCacheClient {
     fn checkin(&self, mut conn: PooledConn) {
         conn.idle_since = Instant::now();
         let mut pool = self.pool.lock().unwrap();
-        if pool.len() < self.cfg.max_connections.max(1) {
+        // `0` means unlimited (`--remote_max_connections=0`); keep a generous bounded idle set then.
+        let cap = if self.cfg.max_connections == 0 {
+            MAX_IDLE_UNLIMITED
+        } else {
+            self.cfg.max_connections
+        };
+        if pool.len() < cap {
             pool.push(conn);
         } else {
             drop(pool);
@@ -516,17 +525,21 @@ impl HttpCacheClient {
         }
     }
 
+    /// Errors that suggest a reused connection died while idle: closed or reset by the peer, or silently
+    /// dropped (blackholed) so the first request on it times out. Only reused connections are retried,
+    /// and only once on a fresh connection, so a genuinely slow server costs at most one extra timeout.
     fn is_stale_connection_error(e: &HttpAttemptError) -> bool {
-        matches!(
-            e,
-            HttpAttemptError::Io(e) if matches!(
+        match e {
+            HttpAttemptError::Io(e) | HttpAttemptError::UploadTimeout(e) => matches!(
                 e.kind(),
                 io::ErrorKind::UnexpectedEof
                     | io::ErrorKind::ConnectionReset
                     | io::ErrorKind::ConnectionAborted
                     | io::ErrorKind::BrokenPipe
-            )
-        )
+                    | io::ErrorKind::TimedOut
+            ),
+            HttpAttemptError::Fatal(_) => false,
+        }
     }
 
     fn send_once(
