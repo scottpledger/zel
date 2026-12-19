@@ -51,6 +51,12 @@ pub struct SandboxOptions {
     /// `--experimental_sandbox_async_tree_delete_idle_threads`: 0 deletes sandboxes synchronously;
     /// otherwise they are moved into `_moved_trash_dir` and deleted in the background.
     pub async_tree_delete_idle_threads: usize,
+    /// `SandboxOptions.getLimits()`: `--experimental_sandbox_memory_limit_mb` (as `memory`, in MB)
+    /// overlaid with the `--experimental_sandbox_limits` assignments (`cpu` in cores, `memory`
+    /// in MB). Applied to Linux sandboxes through cgroups.
+    pub limits: BTreeMap<String, f64>,
+    /// `--incompatible_use_new_cgroup_implementation` (default true).
+    pub use_new_cgroup_implementation: bool,
     pub fake_hostname: bool,
     pub fake_username: bool,
     pub explicit_pseudoterminal: bool,
@@ -82,6 +88,8 @@ impl Default for SandboxOptions {
             default_allow_network: true,
             force_allow_network: false,
             async_tree_delete_idle_threads: 0,
+            limits: BTreeMap::new(),
+            use_new_cgroup_implementation: true,
             fake_hostname: false,
             fake_username: false,
             explicit_pseudoterminal: false,
@@ -1959,6 +1967,8 @@ pub struct SandboxRunner {
     stashes: Mutex<HashMap<String, Vec<PathBuf>>>,
     /// `AsynchronousTreeDeleter` (None = `SynchronousTreeDeleter`).
     tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
+    /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
+    cgroup_factory: Option<crate::cgroups::VirtualCgroupFactory>,
 }
 
 impl SandboxRunner {
@@ -1989,6 +1999,29 @@ impl SandboxRunner {
                 &sandbox_base.join(crate::tree_deleter::MOVED_TRASH_DIR),
             )
         });
+        // `LinuxSandboxedSpawnRunner`: `sandbox_<id>.scope` cgroups under the
+        // `blaze_<pid>_spawns.slice` cgroup, limited by `getLimits()`. The slice is only created
+        // when some limit is positive (otherwise every spawn would get the NULL cgroup anyway).
+        let cgroup_limits: BTreeMap<String, f64> = if options.use_new_cgroup_implementation {
+            options.limits.clone()
+        } else {
+            // The old implementation only supports the memory controller and ignores
+            // `--experimental_sandbox_limits`.
+            options
+                .limits
+                .get("memory")
+                .map(|m| BTreeMap::from([("memory".to_string(), *m)]))
+                .unwrap_or_default()
+        };
+        let cgroup_factory =
+            (kind == SandboxKind::Linux && cgroup_limits.values().any(|v| *v > 0.0)).then(|| {
+                crate::cgroups::VirtualCgroupFactory::new(
+                    "sandbox_",
+                    crate::cgroups::instance(),
+                    cgroup_limits,
+                    false,
+                )
+            });
         Self {
             kind,
             exec_root: exec_root.to_path_buf(),
@@ -2004,6 +2037,7 @@ impl SandboxRunner {
             next_id: AtomicU64::new(1),
             stashes: Mutex::new(HashMap::new()),
             tree_deleter,
+            cgroup_factory,
         }
     }
 
@@ -2798,6 +2832,18 @@ impl SandboxRunner {
                         Some(layout.sandbox_exec_root.to_string_lossy().into_owned());
                 }
                 b.statistics_path = Some(stats_path.to_string_lossy().into_owned());
+                if let Some(f) = &self.cgroup_factory {
+                    let cg = io_context(
+                        f.create(id, &BTreeMap::new()),
+                        "creating sandbox cgroup",
+                        &layout.sandbox_path,
+                    )?;
+                    b.cgroups_dirs = cg
+                        .paths()
+                        .iter()
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .collect();
+                }
                 if let Ok(built) = b.build_for_command(&argv) {
                     argv = built;
                     linux_sandbox_used = true;
@@ -2878,6 +2924,11 @@ impl SandboxRunner {
         };
         let cwd = layout.sandbox_exec_root.to_string_lossy().into_owned();
         let outcome = process_wrapper::run(&opt, Some(&env), Some(&cwd));
+        // `verifyPostCondition`: remove the spawn's cgroup right away (Linux caps the number of
+        // memory controllers at 65535).
+        if let Some(f) = &self.cgroup_factory {
+            f.remove(id);
+        }
         if matches!(&outcome, Ok(o) if o.cancelled) {
             if !self.options.debug {
                 self.delete_sandbox_tree(&layout.sandbox_path)?;
@@ -3067,6 +3118,10 @@ impl SandboxRunner {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
+        if self.cgroup_factory.is_some() {
+            // `cleanupSandboxBase`: `VirtualCgroup.deleteInstance()`.
+            crate::cgroups::delete_instance();
+        }
         let _ = delete_tree(&self.stash_root());
         chmod_inaccessible_helpers_writable(&self.sandbox_base);
         let _ = delete_tree(&self.sandbox_base.join("inaccessibleHelperDir"));
