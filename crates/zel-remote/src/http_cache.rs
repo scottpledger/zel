@@ -483,13 +483,18 @@ impl HttpCacheClient {
 
     /// Takes an idle keep-alive connection from the pool (dropping ones idle for too long), or dials a
     /// new one. The flag says whether the connection was reused.
-    fn checkout(&self) -> std::result::Result<(PooledConn, bool), HttpAttemptError> {
-        loop {
-            let pooled = self.pool.lock().unwrap().pop();
-            match pooled {
-                Some(c) if c.idle_since.elapsed() > POOL_IDLE_LIMIT => (c.shutdown)(),
-                Some(c) => return Ok((c, true)),
-                None => break,
+    fn checkout(
+        &self,
+        allow_pooled: bool,
+    ) -> std::result::Result<(PooledConn, bool), HttpAttemptError> {
+        if allow_pooled {
+            loop {
+                let pooled = self.pool.lock().unwrap().pop();
+                match pooled {
+                    Some(c) if c.idle_since.elapsed() > POOL_IDLE_LIMIT => (c.shutdown)(),
+                    Some(c) => return Ok((c, true)),
+                    None => break,
+                }
             }
         }
         let transport = self
@@ -553,8 +558,11 @@ impl HttpCacheClient {
         let hdrs = self
             .collect_headers(extra_headers)
             .map_err(HttpAttemptError::Fatal)?;
+        // After a stale pooled connection only a freshly dialed one is used, so one request waits out
+        // at most one extra timeout.
+        let mut allow_pooled = true;
         loop {
-            let (mut conn, reused) = self.checkout()?;
+            let (mut conn, reused) = self.checkout(allow_pooled)?;
             match self.exchange(&mut conn, method, path, body, &hdrs) {
                 Ok((resp, reusable)) => {
                     if reusable {
@@ -569,6 +577,7 @@ impl HttpCacheClient {
                     // A pooled connection the server closed while idle fails before any response
                     // byte: retry on a fresh connection without consuming a retry attempt.
                     if reused && Self::is_stale_connection_error(&e) {
+                        allow_pooled = false;
                         continue;
                     }
                     return Err(e);
