@@ -1115,6 +1115,10 @@ pub fn apply_transition_split_with_exec_ctx(
             let spec = resolve_build_setting(&ck, &out, resolver)?;
             set_setting_with_spec(&mut out, &ck, &v, spec.as_ref(), tctx.as_ref())?;
         }
+        // `AnalysisTestTransition`: the dependencies are analyzed only for the sake of the test
+        // (`--evaluating_for_analysis_test`), which forbids nested analysis tests.
+        out.options
+            .insert("evaluating_for_analysis_test".to_string(), "true".to_string());
         // Like Bazel's `PATCH_TRANSITION_KEY`: a split with a single anonymous entry, so that
         // `ctx.attr.<name>` is a list (`target_under_test[0]`).
         return Ok(vec![(Some(String::new()), out)]);

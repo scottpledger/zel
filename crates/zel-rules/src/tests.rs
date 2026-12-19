@@ -2687,6 +2687,37 @@ bin = rule(implementation = _bin, fragments = ["cpp", "platform"], attrs = {"src
 }
 
 #[test]
+fn analysis_test_cannot_depend_on_another_analysis_test() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _leaf_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _leaf_impl, analysis_test = True)
+def _outer_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+outer_test = rule(
+    implementation = _outer_impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:inner").is_ok());
+    let e = ws.analyze("//:outer").unwrap_err();
+    assert!(
+        e.contains("analysis_test rule '//:inner' cannot be transitively depended on by another analysis test rule"),
+        "{e}"
+    );
+}
+
+#[test]
 fn analysis_test_rules_late_bound_defaults_and_config_exec() {
     let ws = Ws::new(&[
         (

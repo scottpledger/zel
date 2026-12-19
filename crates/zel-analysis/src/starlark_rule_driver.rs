@@ -1173,6 +1173,14 @@ fn finish_target(
         .map(|v| v.is_truthy())
         .unwrap_or(false);
     let mut analysis_test_exe: Option<Artifact> = None;
+    if analysis_test && cfg.bool_option("evaluating_for_analysis_test", false) {
+        // `RuleConfiguredTargetBuilder`: an analysis test below another analysis test's
+        // `analysis_test_transition` is rejected.
+        return Err(format!(
+            "analysis_test rule '{}' cannot be transitively depended on by another analysis test rule",
+            label.canonical_form()
+        ));
+    }
     if analysis_test {
         if !st.actions.lock().unwrap().is_empty() {
             return Err(format!(
