@@ -2847,7 +2847,10 @@ impl EvalContext {
             PreCallee::Bound(bound_val) => self.call_callable(bound_val, eval_pos, eval_kw, loc),
             PreCallee::Builtin(func_name) => {
                 match self.try_call_builtin(func_name, eval_pos, eval_kw, loc)? {
-                    Ok(res) => Ok(res),
+                    Ok(res) => {
+                        crate::profiler::record_builtin_sample(&self.thread, func_name, loc);
+                        Ok(res)
+                    }
                     Err((ep, ek)) => {
                         let callee_val = self.eval_expr(callee)?;
                         self.call_callable(callee_val, ep, ek, loc)
@@ -3836,7 +3839,7 @@ impl EvalContext {
                         "{loc}: {bf}() got multiple values for argument '{d}'"
                     )));
                 }
-                match bf.as_str() {
+                let result = match bf.as_str() {
                     "json.encode" | "json.decode" | "json.indent" | "json.encode_indent" => {
                         self.eval_json_builtin(bf.as_str(), &eval_pos, &eval_kw, loc)
                     }
@@ -3848,7 +3851,9 @@ impl EvalContext {
                         Ok(v) => Ok(v),
                         Err(_) => Err(StarlarkError(format!("{loc}: unknown builtin '{bf}'"))),
                     },
-                }
+                };
+                crate::profiler::record_builtin_sample(&self.thread, &bf, loc);
+                result
             }
             Value::Provider { name } => {
                 if let Some(d) = &pending_dup {

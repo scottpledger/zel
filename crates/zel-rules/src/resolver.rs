@@ -1485,11 +1485,17 @@ impl TargetResolver {
                     .unwrap_or_else(|| "in cycle: ".to_string());
                 let mut lines = vec![format!("{head}cycle in dependency graph:")];
                 lines.extend(path);
-                lines.push(format!(".-> {first}"));
-                for c in cyc.iter().skip(1) {
-                    lines.push(format!("|   {c}"));
+                if cyc.len() == 1 {
+                    // `AbstractLabelCycleReporter.printCycle`: a one-element cycle is a self-edge.
+                    lines.push(format!(".-> {first} [self-edge]"));
+                    lines.push("`--".to_string());
+                } else {
+                    lines.push(format!(".-> {first}"));
+                    for c in cyc.iter().skip(1) {
+                        lines.push(format!("|   {c}"));
+                    }
+                    lines.push(format!("`-- {first}"));
                 }
-                lines.push(format!("`-- {first}"));
                 return Err(lines.join("\n"));
             }
             st.push(k.clone());
