@@ -1273,7 +1273,6 @@ impl Rt {
                 .collect();
             names.extend(ctx.globals.keys().cloned());
             let mut seen = std::collections::HashSet::new();
-            let mut replacements = Vec::new();
             for n in names {
                 if !seen.insert(n.clone()) {
                     continue;
@@ -1281,18 +1280,13 @@ impl Rt {
                 if let Some(Value::Host(kind, id)) = ctx.globals.get(&n) {
                     if kind == "provider" {
                         if let Ok(idx) = id.parse::<usize>() {
-                            if let Some(shared) =
-                                zel_packages::provider::export_provider(idx, &n, &bzl_label)
-                            {
-                                replacements.push((n.clone(), shared));
-                            }
+                            // Pre-registered builtin provider symbols only exist for plain `.bzl` files
+                            // loaded through the package loader, never for this path, so the shared
+                            // symbol returned for them is not needed here.
+                            let _ = zel_packages::provider::export_provider(idx, &n, &bzl_label);
                         }
                     }
                 }
-            }
-            // Reuse the pre-registered shared provider symbol so identity matches.
-            for (n, v) in replacements {
-                ctx.globals.insert(n, v);
             }
         }
         for pass_private in [false, true] {
