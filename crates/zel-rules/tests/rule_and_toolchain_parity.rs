@@ -1954,6 +1954,14 @@ def _leaf_impl(ctx):
             config_common.FeatureFlagInfo(value = "x").is_valid_value("anything"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("configured"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("nope"),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value")("configured"),
+            "is_valid_value" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values", None),
+            "valid_values" in repr(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in ctx.attr.ff[config_common.FeatureFlagInfo],
         ]),
         plat = str([
             hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label"),
@@ -2055,7 +2063,10 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         fields["sym"].as_str(),
         Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\", True, True, True, False]")
     );
-    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
+    assert_eq!(
+        fields["ffi"].as_str(),
+        Some("[\"x\", True, True, False, True, True, True, False, False, None, False, False]")
+    );
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(
         fields["plat"].as_str(),
@@ -3108,4 +3119,118 @@ plain = rule(implementation = _impl)
         .analyze(&Label::parse_canonical("//bad:p").unwrap(), &failing_cfg)
         .unwrap();
     assert!(ct.providers.contains_key("AnalysisFailureInfo"));
+}
+
+#[test]
+fn transitive_visibility_is_enforced_when_flag_is_set() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tvgroup/BUILD",
+        "package_group(name = 'g', packages = ['//ok/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+r = rule(implementation = _impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "lib/BUILD",
+        "load('//:defs.bzl', 'r')\npackage(default_visibility = ['//visibility:public'], transitive_visibility = '//tvgroup:g')\nr(name = 'lib')\n",
+    );
+    for pkg in ["ok", "bad"] {
+        write(
+            &fs,
+            &root,
+            &format!("{pkg}/BUILD"),
+            "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:lib')\n",
+        );
+    }
+    // A target that depends on the restricted package picks up its requirement transitively.
+    write(
+        &fs,
+        &root,
+        "ok/mid/BUILD",
+        "load('//:defs.bzl', 'r')\npackage(default_visibility = ['//visibility:public'])\nr(name = 'mid', dep = '//lib:lib')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad2/BUILD",
+        "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//ok/mid:mid')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let off = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver
+        .analyze(&Label::parse_canonical("//bad:user").unwrap(), &off)
+        .unwrap();
+    let mut on = BuildConfigurationKey::target("k8", "fastbuild");
+    on.options.insert(
+        "experimental_enforce_transitive_visibility".into(),
+        "true".into(),
+    );
+    resolver
+        .analyze(&Label::parse_canonical("//ok:user").unwrap(), &on)
+        .unwrap();
+    for bad in ["//bad:user", "//bad2:user"] {
+        let err = resolver
+            .analyze(&Label::parse_canonical(bad).unwrap(), &on)
+            .unwrap_err();
+        assert!(err.contains("Transitive visibility error"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn transitive_visibility_propagates_through_generated_files() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tvgroup/BUILD",
+        "package_group(name = 'g', packages = ['//ok/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+r = rule(implementation = _impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "lib/BUILD",
+        "package(default_visibility = ['//visibility:public'], transitive_visibility = '//tvgroup:g')\ngenrule(name = 'gen', outs = ['out.txt'], cmd = 'true')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad/BUILD",
+        "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:out.txt')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let mut on = BuildConfigurationKey::target("k8", "fastbuild");
+    on.options.insert(
+        "experimental_enforce_transitive_visibility".into(),
+        "true".into(),
+    );
+    let err = resolver
+        .analyze(&Label::parse_canonical("//bad:user").unwrap(), &on)
+        .unwrap_err();
+    assert!(err.contains("Transitive visibility error"), "{err}");
 }

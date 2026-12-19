@@ -8,44 +8,28 @@ Below is the comprehensive audit and registry of unhonored flags by subsystem.
 
 ---
 
+> **Re-audited against `main` after PRs #7–#51 (issue #66).** Each flag below was checked by looking for a reader outside
+> `zel-options`. Flags that used to be listed here and are now honored are named in the "Honored" paragraphs. Gaps that remain
+> are listed under "Unhonored".
+
 ## 1. Startup & Server Lifecycle Options
 
-Currently honored: `--batch`, `--output_base`, `--output_user_root`, `--install_base`, `--quiet`, `--ignore_all_rc_files`, `--system_rc`, `--workspace_rc`, `--home_rc`, `--bazelrc`, `--max_idle_secs`, `--invocation_policy`.
+Honored: `--batch`, `--output_base`, `--output_user_root`, `--install_base`, `--quiet`, `--ignore_all_rc_files`, `--system_rc`,
+`--workspace_rc`, `--home_rc`, `--bazelrc`, `--max_idle_secs`, `--invocation_policy`, `--batch_cpu_scheduling`, `--io_nice_level`,
+`--macos_qos_class`, `--block_for_lock`, `--client_debug`, `--command_port`, `--connect_timeout_secs`, `--local_startup_timeout_secs`,
+`--digest_function`, `--experimental_cgroup_parent`, `--experimental_run_in_user_cgroup`, `--failure_detail_out`,
+`--idle_server_tasks`, `--lock_install_base`, `--option_sources`, `--preemptible`, `--product_name`, `--server_jvm_out`,
+`--shutdown_on_low_sys_mem`, `--unlimit_coredumps`, `--unix_digest_hash_attribute_name` (hex digest read from the xattr, `LocalFileSystem::get_fast_digest`), `--windows_enable_symlinks`, `--workspace_directory`, `--write_command_log`,
+`startup:<os>` rc sections.
 
 Unhonored startup flags:
-- `--batch_cpu_scheduling`: Linux `SCHED_BATCH` scheduling priority.
-- `--block_for_lock`: Server output base locking (Zel does not yet acquire `fcntl`/`flock` on `$OUTPUT_BASE/lock`).
-- `--client_debug`: Verbose diagnostic client socket logging.
-- `--command_port`: Port for gRPC server socket.
-- `--connect_timeout_secs`: Connection timeout to server daemon.
-- `--delete_output_base_on_shutdown`: Deletion of output base upon daemon exit.
-- `--digest_function`: Configurable action digest function (Zel uses BLAKE3 / SHA-256 hardcoded in `zel-util`).
-- `--experimental_cgroup_parent`: Linux cgroup parent directory for server process.
 - `--experimental_remote_repo_contents_cache`: Remote cache for external repositories.
-- `--experimental_run_in_user_cgroup`: Runs server inside user cgroup.
-- `--experimental_use_compact_object_headers`: JVM compact object header flag.
-- `--extra_classpath`: Additional server classpath jars.
-- `--failure_detail_out`: Binary path for writing `FailureDetail` proto on exit.
-- `--fatal_event_bus_exceptions`: Crash daemon on EventBus handler exception.
-- `--host_jvm_args`: JVM flags for Java-based Bazel server.
-- `--host_jvm_debug`: Starts server JVM with JDWP debugging.
-- `--host_jvm_profile`: JVM profiling agent flags.
-- `--idle_server_tasks`: Background cache and memory cleanup while idle.
-- `--io_nice_level`: Linux IO scheduling nice level.
-- `--local_startup_timeout_secs`: Client timeout waiting for daemon to become healthy.
-- `--lock_install_base`: Shared flock on install base.
-- `--macos_qos_class`: macOS pthread QoS class.
-- `--option_sources`: Server-side provenance logging.
-- `--preemptible`: Mark invocation preemptible by later invocations.
-- `--product_name`: Custom binary product name.
-- `--server_javabase`: Javabase used for server JVM.
-- `--server_jvm_out`: Server daemon stderr/stdout log file path.
-- `--shutdown_on_low_sys_mem`: Server daemon emergency shutdown on memory exhaustion.
-- `--unix_digest_hash_attribute_name`: Filesystem extended attribute for digest caching.
-- `--unlimit_coredumps`: Core dump size removal.
-- `--windows_enable_symlinks`: Windows native symlinks in execroot.
-- `--workspace_directory`: Explicit workspace directory override.
-- `--write_command_log`: Writing command log to `$OUTPUT_BASE/command.log`.
+- `--fatal_event_bus_exceptions`: Parsed only; Zel has no event bus.
+
+`--delete_output_base_on_shutdown` only exists in Bazel HEAD; 9.3.2 rejects it as an unknown startup option, and so does Zel.
+
+JVM-only startup flags (`--host_jvm_args`, `--host_jvm_debug`, `--host_jvm_profile`, `--extra_classpath`, `--server_javabase`,
+`--experimental_use_compact_object_headers`) have no meaning for the native server and are accepted and ignored.
 
 ---
 
@@ -60,11 +44,9 @@ Honored (audited against `zel-server/src/exec_phase.rs`, `zel-exec`): `--subcomm
 `--experimental_dynamic_cancel_remote_branch_on_local_win`, `--debug_spawn_scheduler` (parsed only),
 `--remote_local_fallback_strategy`.
 
+Also honored: `--materialize_param_files`, `--test_keep_going`, `--test_strategy`, `--test_tmpdir`.
+
 Unhonored flags:
-- `--materialize_param_files`: Disk materialization of `@params` files.
-- `--test_keep_going`: Continuing test execution on failure.
-- `--test_strategy`: Selects the `TestActionContext` (`standalone`/`exclusive`); only the standalone strategy exists.
-- `--test_tmpdir`: Base directory for test temp directories.
 - `--experimental_dynamic_slow_remote_time`, `--experimental_dynamic_local_load_factor`,
   `--experimental_dynamic_exclude_tools`: dynamic-execution scheduler tuning (no thread limiter / tool configuration info).
   Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and finishes in the background.
@@ -99,10 +81,10 @@ Honored via `zel-remote` + `ExecRuntime` (`remote` strategy, remote cache wrappe
 the server `--digest_function` (SHA256/MD5 only).
 
 Unhonored (rejected with an explicit error or warning, see `crates/zel-remote/README.md`):
-- `--tls_certificate`, `--tls_enabled`, `grpcs://`: no TLS stack (rejected).
+- TLS (`--tls_certificate`, `--tls_enabled`, `grpcs://`) is implemented in `zel-remote/src/transport.rs` and is no longer listed.
 - `--google_credentials`: needs an OAuth token exchange over TLS (rejected when a remote cache is configured).
 - `--remote_cache_compression`: warning, blobs are uncompressed.
-- `--remote_download_regex`, HTTP/1.1 caches, circuit breaker, lease extension, `--remote_grpc_log`.
+- HTTP/1.1 caches, circuit breaker, lease extension, `--remote_grpc_log`.
 - Tests keep absolute paths: test spawns are never executed remotely (`no-remote-exec`) but use the caches.
 
 ---
@@ -113,29 +95,18 @@ Currently honored: `--compilation_mode` (`fastbuild`, `dbg`, `opt`), `--define` 
 
 Honored since the integration pass: `--platforms`, `--extra_toolchains`, `--extra_execution_platforms`, `--deleted_packages`, `--repo_env`.
 
-Unhonored flags (environment flags are being wired by the env-semantics work):
-- `--action_env`: Passing specific host environment variables to actions.
-- `--host_action_env`: Host configuration action environment.
-- `--cpu`: Target CPU architecture.
-- `--host_cpu`: Host CPU architecture.
-- `--features`: Toolchain features (e.g. `opt`, `pic`, `thin_lto`).
-- `--copt`, `--cxxopt`, `--conlyopt`: C/C++ compiler arguments.
-- `--linkopt`: Linker arguments.
-- `--strip`: Binary stripping mode (`always`, `sometimes`, `never`).
-- `--javacopt`: Java compiler options.
-- `--jvmopt`: JVM execution options for Java binaries.
-- `--java_language_version`: Java source/target version.
-- `--stamp`: Build information stamping (`BUILD_EMBED_LABEL`, etc.).
+Also honored: `--action_env`, `--host_action_env`, `--cpu`, `--host_cpu`, `--features`, `--copt`, `--cxxopt`, `--conlyopt`,
+`--linkopt`, `--strip`, `--javacopt`, `--jvmopt`, `--java_language_version`, `--stamp`.
+
+Unhonored flags: none known in this group.
 
 ---
 
 ## 6. Starlark & Package Semantics Options (`BuildLanguageOptions`, `PackageOptions`)
 
-Unhonored flags:
-- `--incompatible_*`: Backwards-incompatible Starlark semantic flags.
-- `--default_visibility`: Default visibility for packages without explicit `default_visibility`.
-- `--package_path`: Search path for package roots.
-- `--max_computation_steps`: Limit on Starlark execution steps to prevent infinite loops.
+Honored: `--incompatible_*` (via the semantics tables), `--default_visibility`, `--package_path`, `--max_computation_steps`.
+
+Unhonored flags: none known in this group.
 
 ---
 
@@ -155,12 +126,7 @@ Unhonored flags:
 
 Currently honored: `--build_event_json_file`, `--profile`.
 
-Unhonored flags:
-- `--build_event_binary_file`: Protobuf binary format BEP file destination.
-- `--build_event_text_file`: Protobuf text format BEP file destination.
-- `--bes_backend`: Build Event Service gRPC streaming endpoint.
-- `--bes_results_url`: Base URL for viewing BES build results.
-- `--color`: ANSI terminal color escape codes (`yes`, `no`, `auto`).
-- `--curses`: Interactive curses terminal output with dynamic progress bars.
-- `--terminal_columns`: Forced terminal width.
-- `--show_progress`: Console progress update display.
+Also honored: `--build_event_binary_file`, `--build_event_text_file`, `--bes_backend`, `--bes_results_url`, `--color`, `--curses`,
+`--terminal_columns`, `--show_progress`.
+
+Unhonored flags: none known in this group.

@@ -1750,6 +1750,14 @@ fn input_files_and_environment_groups_use_null_configuration() {
 }
 
 #[test]
+fn self_edge_cycle_is_labeled() {
+    let ws = Ws::new(&[("BUILD", "filegroup(name = \"a\", srcs = [\":a\"])\n")]);
+    let e = ws.analyze("//:a").unwrap_err();
+    assert!(e.contains("[self-edge]\n`--"), "{e}");
+    assert!(!e.contains("`-- //"), "{e}");
+}
+
+#[test]
 fn dependency_cycle_is_detected() {
     let ws = Ws::new(&[(
         "BUILD",
@@ -2679,6 +2687,61 @@ bin = rule(implementation = _bin, fragments = ["cpp", "platform"], attrs = {"src
 }
 
 #[test]
+fn analysis_test_cannot_depend_on_another_analysis_test() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _leaf_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _leaf_impl, analysis_test = True)
+def _outer_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+outer_test = rule(
+    implementation = _outer_impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:inner").is_ok());
+    let e = ws.analyze("//:outer").unwrap_err();
+    assert!(
+        e.contains("analysis_test rule '//:inner' cannot be transitively depended on by another analysis test rule"),
+        "{e}"
+    );
+}
+
+#[test]
+fn noop_analysis_test_transition_does_not_mark_dependencies() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _impl, analysis_test = True)
+outer_test = rule(
+    implementation = _impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "fastbuild"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:outer").is_ok());
+}
+
+#[test]
 fn analysis_test_rules_late_bound_defaults_and_config_exec() {
     let ws = Ws::new(&[
         (
@@ -2738,7 +2801,12 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         panic!()
     };
     assert!(is_executable);
-    assert_eq!(content.render(), b"#!/bin/sh\nexit 0\n");
+    // Bazel echoes the backslash-escaped message even on success, then exits 0
+    // (`AnalysisTestActionBuilder`).
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+    );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
     cfg.options

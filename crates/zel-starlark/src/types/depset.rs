@@ -249,6 +249,11 @@ impl Depset {
         self.depth
     }
 
+    /// The only element of a depth-1 depset.
+    pub fn singleton(&self) -> Option<&Value> {
+        self.singleton.as_ref()
+    }
+
     /// Internal layout (`node_order`, `depth`, compacted leaf) needed to serialize this node.
     pub(crate) fn layout(&self) -> (DepsetOrder, u32, Option<&Value>) {
         (self.node_order, self.depth, self.singleton.as_ref())

@@ -18,6 +18,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::Fingerprint;
 use zel_vfs::PathFragment;
@@ -421,6 +422,16 @@ impl BuildConfigurationKey {
                 out.push_str(if effective { "true" } else { "false" });
             }
         }
+        // Not a StarlarkSemantics flag, but it changes analysis results (the
+        // `TransitiveVisibilityProvider`) without altering the configuration checksum.
+        if self.bool_option("experimental_enforce_transitive_visibility", false) {
+            out.push_str(";experimental_enforce_transitive_visibility=true");
+        }
+        // `--evaluating_for_analysis_test` makes an `analysis_test` rule fail analysis, so a
+        // result cached for the plain configuration must not be reused for it.
+        if self.bool_option("evaluating_for_analysis_test", false) {
+            out.push_str(";evaluating_for_analysis_test=true");
+        }
         out
     }
 
@@ -573,6 +584,16 @@ impl BuildConfigurationKey {
             if let Some(val) = self.options.get(name) {
                 out.options.insert(name.to_string(), val.clone());
             }
+        }
+        // Keep transitive visibility enforcement for noconfig targets (platforms, constraints).
+        if let Some(val) = self
+            .options
+            .get("experimental_enforce_transitive_visibility")
+        {
+            out.options.insert(
+                "experimental_enforce_transitive_visibility".to_string(),
+                val.clone(),
+            );
         }
         out
     }
@@ -2403,6 +2424,9 @@ pub enum ActionAnalysisMetadata {
         deferred_command_line: Option<Box<Action>>,
         /// Resources the spawn asks for (`Spawn.getLocalResources` / `ctx.actions.run(resource_set=)`).
         resource_set: crate::action::ResourceSet,
+        /// Execution platform label of the action (`ActionOwner.getExecutionPlatform`); `None`
+        /// means the host platform.
+        execution_platform: Option<String>,
     },
     FileWriteAction {
         owner: Label,
@@ -2781,6 +2805,19 @@ pub struct DefaultInfo {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutputGroupInfo {
     pub groups: BTreeMap<String, Vec<Artifact>>,
+    /// The depset a group was declared with, by group name (`NestedSet` identity for the BEP's
+    /// `NamedSetOfFiles` graph). Only groups whose files are exactly one depset have an entry;
+    /// persisted with the target (ids of restored nodes are structural).
+    pub nested: BTreeMap<String, Arc<NestedArtifacts>>,
+}
+
+/// One node of a depset of files: its direct files and its non-singleton transitive children.
+/// `id` is the depset's identity, shared by every use of the same depset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NestedArtifacts {
+    pub id: u64,
+    pub direct: Vec<Artifact>,
+    pub transitive: Vec<Arc<NestedArtifacts>>,
 }
 
 /// An extra action rule, resolved in the configuration of its listener.

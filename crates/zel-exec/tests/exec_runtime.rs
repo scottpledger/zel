@@ -55,6 +55,7 @@ fn spawn(
     info: &[(&str, &str)],
 ) -> ActionAnalysisMetadata {
     ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: Label::parse_canonical("//pkg:t").unwrap(),
         mnemonic: mnemonic.into(),
         progress_message: format!("Doing {mnemonic} //pkg:t"),
@@ -1059,6 +1060,60 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
         f_neg.messages
     );
 
+    // Verbose failures: Timeout uses the same indented command block and footers as other failures.
+    let verbose = ExecOptions {
+        verbose_failures: true,
+        ..ExecOptions::default()
+    };
+    let r_vneg = run(&neg_to, &w, &cache, &verbose);
+    let m = &r_vneg.failure.unwrap().messages[0];
+    assert!(
+        m.contains(" \n  (cd ")
+            && m.ends_with("\n# Execution platform: @@platforms//host:host")
+            && m.contains("(timed out after "),
+        "{m}"
+    );
+
+    // The footer reports the action's real execution platform.
+    let mut plat = spawn(
+        "Genrule",
+        "exit 3",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/plat")],
+        &[],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        execution_platform, ..
+    } = &mut plat
+    {
+        *execution_platform = Some("//plat:linux_x64".into());
+    }
+    let mut plat_to = spawn(
+        "Genrule",
+        "touch bazel-out/k8-fastbuild/bin/pkg/plat_to",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/plat_to")],
+        &[("timeout", "-1")],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        execution_platform, ..
+    } = &mut plat_to
+    {
+        *execution_platform = Some("//plat:linux_x64".into());
+    }
+    let r_plat_to = run(&plat_to, &w, &cache, &verbose);
+    let m = &r_plat_to.failure.unwrap().messages[0];
+    assert!(
+        m.ends_with("\n# Execution platform: //plat:linux_x64"),
+        "{m}"
+    );
+    let r_plat = run(&plat, &w, &cache, &verbose);
+    let m = &r_plat.failure.unwrap().messages[0];
+    assert!(
+        m.ends_with("\n# Execution platform: //plat:linux_x64"),
+        "{m}"
+    );
+
     // Strategy regexp: TestRunner and None description are exempt; lookahead works.
     let so = StrategyOptions::from_raw(
         &["sandboxed".into()],
@@ -1650,6 +1705,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             owner_lbl.clone(),
         );
         ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: owner_lbl,
             mnemonic: mnemonic.into(),
             progress_message: format!("Doing {mnemonic} {owner}"),

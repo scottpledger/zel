@@ -1352,6 +1352,13 @@ impl RemoteSpawnRunner {
     }
 }
 
+/// Expands `{hash}` and `{size_bytes}` in `--remote_download_symlink_template`.
+pub(crate) fn expand_symlink_template(template: &str, d: &Digest) -> String {
+    template
+        .replace("{hash}", &d.hash)
+        .replace("{size_bytes}", &d.size_bytes.to_string())
+}
+
 struct StagedTreeOutput {
     rel_dir: String,
     subdirs: Vec<String>,
@@ -1451,7 +1458,17 @@ impl RemoteSpawnRunner {
                 files.push((f.path.clone(), f.contents.clone(), f.is_executable));
                 continue;
             }
-            if dl || digest.size_bytes == 0 {
+            if dl && digest.size_bytes > 0 && !self.opts.download_symlink_template.is_empty() {
+                // `--remote_download_symlink_template`: link instead of downloading.
+                unmaterialized_files.push(f.path.clone());
+                symlinks_to_plant.insert(
+                    f.path.clone(),
+                    (
+                        expand_symlink_template(&self.opts.download_symlink_template, &digest),
+                        crate::merkle::SymlinkKindHint::File,
+                    ),
+                );
+            } else if dl || digest.size_bytes == 0 {
                 let b = if digest.size_bytes == 0 {
                     Vec::new()
                 } else {
@@ -1502,7 +1519,18 @@ impl RemoteSpawnRunner {
                             r.exit_code,
                             cached,
                         );
-                        if dl || digest.size_bytes == 0 {
+                        if dl
+                            && digest.size_bytes > 0
+                            && !self.opts.download_symlink_template.is_empty()
+                        {
+                            tree_symlinks.push((
+                                path,
+                                expand_symlink_template(
+                                    &self.opts.download_symlink_template,
+                                    &digest,
+                                ),
+                            ));
+                        } else if dl || digest.size_bytes == 0 {
                             let b = if digest.size_bytes == 0 {
                                 Vec::new()
                             } else {
@@ -1714,6 +1742,7 @@ impl RemoteSpawnRunner {
             self.lazy.clone(),
             &fetch,
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
         .materialize(paths)
     }
 
@@ -1745,6 +1774,7 @@ impl RemoteSpawnRunner {
                     })
             }),
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
     }
 
     fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {
@@ -2307,6 +2337,15 @@ impl RemoteSpawnRunner {
 
         // 2. Remote execution (if enabled and permitted for this spawn).
         if will_exec_remotely {
+            if self.opts.require_cached {
+                return Ok(self.failed_with_code(
+                    "Action must be cached due to --experimental_remote_require_cached but it is not"
+                        .into(),
+                    start,
+                    SpawnStatus::ExecutionDenied,
+                    1,
+                ));
+            }
             let mut skip_cache = force_skip_cache_lookup
                 || !may_be_cached_remotely(spawn)
                 || has(spawn, "zel-rewind");
@@ -2337,9 +2376,11 @@ impl RemoteSpawnRunner {
                                 REMOTE_ERROR_EXIT_CODE,
                             ));
                         };
-                        if !resp.message.is_empty() {
-                            self.warn(resp.message.clone());
-                        }
+                        let print_message = !resp.message.is_empty()
+                            && self
+                                .opts
+                                .print_execution_messages
+                                .should_print_messages(r.exit_code == 0);
                         let cached = resp.cached_result;
                         // Cached non-zero exit code or missing mandatory output from Execute
                         // (`cached_result == true`) -> re-run once with `skip_cache_lookup = true`.
@@ -2367,7 +2408,7 @@ impl RemoteSpawnRunner {
                                 if mode.hooks.is_cancelled() || !mode.hooks.lock(r.exit_code) {
                                     return Err(zel_sandbox::cancelled_error());
                                 }
-                                let (stdout, stderr, all_downloaded) =
+                                let (stdout, mut stderr, all_downloaded) =
                                     match self.commit_staged_result(staged, spawn, &root) {
                                         Ok(v) => v,
                                         Err(e) => {
@@ -2379,6 +2420,15 @@ impl RemoteSpawnRunner {
                                             ));
                                         }
                                     };
+                                if print_message {
+                                    stderr.extend_from_slice(
+                                        format!(
+                                            "Remote server execution message: {}\n",
+                                            resp.message
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
                                 if let Some(cb) = &mode.hooks.stream_out {
                                     if !stdout.is_empty() {
                                         cb(&stdout);

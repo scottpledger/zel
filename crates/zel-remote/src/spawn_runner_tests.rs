@@ -1264,3 +1264,117 @@ fn materialize_action_result_plants_cross_tree_and_dangling_directory_symlinks()
     let _ = crate::merkle::remove_existing_entry(&ws.join("out_a/to_b"));
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn require_cached_denies_uncached_actions() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("require_cached");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["upper", "i", "o"], &["i"], &["o"]);
+    let r = runner(
+        &server,
+        true,
+        &["--experimental_remote_require_cached"],
+        counting(),
+    );
+    let res = run(&r, &s, &ws);
+    assert_eq!(res.status, SpawnStatus::ExecutionDenied);
+    assert_eq!(res.exit_code, 1);
+    assert!(res
+        .failure_message
+        .unwrap()
+        .contains("--experimental_remote_require_cached"));
+    assert_eq!(server.request_count("Execute"), 0);
+
+    // Once cached, the action is served without executing.
+    let r2 = runner(&server, true, &[], counting());
+    assert_eq!(run(&r2, &s, &ws).status, SpawnStatus::Success);
+    let res = run(&r, &s, &ws);
+    assert_eq!(res.status, SpawnStatus::Success);
+    assert_eq!(res.runner_name, "remote cache hit");
+}
+
+#[test]
+fn print_execution_messages_modes() {
+    let ws = tmp("print_msgs");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    for (mode, exit_code, expect) in [
+        (None, 0, false),
+        (None, 3, true),
+        (Some("success"), 0, true),
+        (Some("success"), 3, false),
+        (Some("all"), 0, true),
+    ] {
+        let server = FakeReapiServer::new();
+        server.set_executor(move |_| {
+            Ok(ActionResult {
+                exit_code,
+                ..Default::default()
+            })
+        });
+        server.set_execute_message("hello from server");
+        let s = spawn(&["tool"], &["i"], &[]);
+        let flag = mode.map(|m| format!("--remote_print_execution_messages={m}"));
+        let args: Vec<&str> = flag.iter().map(String::as_str).collect();
+        let r = runner(&server, true, &args, counting());
+        let res = run(&r, &s, &ws);
+        let printed = String::from_utf8_lossy(&res.stderr)
+            .contains("Remote server execution message: hello from server\n");
+        assert_eq!(printed, expect, "mode={mode:?} exit={exit_code}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn download_symlink_template_links_instead_of_downloading() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("symlink_template");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["upper", "i", "o"], &["i"], &["o"]);
+    let r = runner(
+        &server,
+        true,
+        &[
+            "--remote_download_outputs=all",
+            "--remote_download_symlink_template=/cas/{hash}/{size_bytes}",
+        ],
+        counting(),
+    );
+    let res = run(&r, &s, &ws);
+    assert_eq!(res.status, SpawnStatus::Success);
+    let d = FakeReapiServer::new().put_blob(b"X");
+    let target = std::fs::read_link(ws.join("o")).unwrap();
+    assert_eq!(
+        target.to_str().unwrap(),
+        format!("/cas/{}/{}", d.hash, d.size_bytes)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn download_symlink_template_applies_to_lazy_materialization() {
+    let server = FakeReapiServer::new();
+    install_upper(&server);
+    let ws = tmp("symlink_template_lazy");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["upper", "i", "o"], &["i"], &["o"]);
+    let r = runner(
+        &server,
+        true,
+        &[
+            "--remote_download_minimal",
+            "--remote_download_symlink_template=/cas/{hash}/{size_bytes}",
+        ],
+        counting(),
+    );
+    run(&r, &s, &ws);
+    assert!(!ws.join("o").exists());
+    r.materialize(&["o".to_string()], &ws).unwrap();
+    let d = FakeReapiServer::new().put_blob(b"X");
+    assert_eq!(
+        std::fs::read_link(ws.join("o")).unwrap().to_str().unwrap(),
+        format!("/cas/{}/{}", d.hash, d.size_bytes)
+    );
+}

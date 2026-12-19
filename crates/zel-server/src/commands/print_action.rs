@@ -101,11 +101,24 @@ impl BlazeRuntime {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
+                // Packages of every configured target (roots and their dependencies).
+                let packages: HashSet<String> = analysis
+                    .configured
+                    .iter()
+                    .map(|c| c.label.package_name().to_string())
+                    .collect();
                 writeln_bytes(
                     stderr,
                     &format!(
-                        "INFO: Analyzed target {} (2 packages loaded, 2 targets configured).",
-                        ct.label
+                        "INFO: Analyzed target {} ({} packages loaded, {} {} configured).",
+                        ct.label,
+                        packages.len(),
+                        analysis.configured.len(),
+                        if analysis.configured.len() == 1 {
+                            "target"
+                        } else {
+                            "targets"
+                        }
                     ),
                 );
                 writeln_bytes(stderr, "INFO: Found 1 target...");
@@ -135,7 +148,21 @@ impl BlazeRuntime {
         let mut printed_actions = 0;
         let mut action_id = 0;
         for ct in &analysis.configured {
-            for act in &ct.actions {
+            // `PrintActionVisitor`: the actions that generate the target's files-to-build and are
+            // owned by this configured target (its own label and configuration), each once.
+            let mut seen: HashSet<usize> = HashSet::new();
+            for file in &ct.default_info.files {
+                let Some((idx, act)) = ct
+                    .actions
+                    .iter()
+                    .enumerate()
+                    .find(|(_, a)| a.outputs().iter().any(|o| o.exec_path == file.exec_path))
+                else {
+                    continue;
+                };
+                if !seen.insert(idx) {
+                    continue;
+                }
                 let mnemonic = act.mnemonic();
                 if !mnemonics.is_empty() && !mnemonics.contains(mnemonic) {
                     continue;
@@ -147,8 +174,9 @@ impl BlazeRuntime {
                 writeln_bytes(stdout, &format!("    mnemonic: \"{mnemonic}\""));
                 writeln_bytes(stdout, &format!("    id: \"{action_id}\""));
                 action_id += 1;
-                writeln_bytes(stdout, "    [blaze.SpawnInfo.spawn_info] {");
+                // `SpawnInfo` extension only for spawn actions.
                 if let ActionAnalysisMetadata::SpawnAction { argv, env, .. } = act {
+                    writeln_bytes(stdout, "    [blaze.SpawnInfo.spawn_info] {");
                     for arg in argv {
                         let escaped = arg.replace('\\', "\\\\").replace('"', "\\\"");
                         writeln_bytes(stdout, &format!("      argument: \"{escaped}\""));
@@ -161,24 +189,24 @@ impl BlazeRuntime {
                         writeln_bytes(stdout, &format!("        value: \"{ev}\""));
                         writeln_bytes(stdout, "      }");
                     }
+                    for inp in act.inputs() {
+                        let p = inp
+                            .exec_path
+                            .path_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        writeln_bytes(stdout, &format!("      input_file: \"{p}\""));
+                    }
+                    for outp in act.outputs() {
+                        let p = outp
+                            .exec_path
+                            .path_string()
+                            .replace('\\', "\\\\")
+                            .replace('"', "\\\"");
+                        writeln_bytes(stdout, &format!("      output_file: \"{p}\""));
+                    }
+                    writeln_bytes(stdout, "    }");
                 }
-                for inp in act.inputs() {
-                    let p = inp
-                        .exec_path
-                        .path_string()
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    writeln_bytes(stdout, &format!("      input_file: \"{p}\""));
-                }
-                for outp in act.outputs() {
-                    let p = outp
-                        .exec_path
-                        .path_string()
-                        .replace('\\', "\\\\")
-                        .replace('"', "\\\"");
-                    writeln_bytes(stdout, &format!("      output_file: \"{p}\""));
-                }
-                writeln_bytes(stdout, "    }");
                 writeln_bytes(stdout, "  }");
                 writeln_bytes(stdout, "}");
             }
@@ -192,12 +220,14 @@ impl BlazeRuntime {
 
     /// `MobileInstallCommand`: a build of the first target with the options
     /// `editOptions` adds (`--aspects=<mobile_install_aspect>%MIASPECT` and the internal output
-    /// groups); the other residue are arguments of the deployer.
+    /// groups); the other residue are arguments of the deployer, which is then launched as
+    /// `<bin>/<label>_mi/launcher` (or returned as an exec request under `--run_in_client`).
     pub(crate) fn cmd_mobile_install(
         &self,
         args: &[String],
         stdout: &mut Vec<u8>,
         stderr: &mut Vec<u8>,
+        exec_request: &mut Option<zel_proto::command_server::ExecRequest>,
     ) -> ExitCode {
         let parsed = match ParsedCommandOptions::parse_for_command("mobile-install", args) {
             Ok(p) => p,
@@ -234,7 +264,8 @@ impl BlazeRuntime {
         for (i, e) in edit.into_iter().enumerate() {
             build_args.insert(at + i, e);
         }
-        let code = self.cmd_build_or_test("mobile-install", &build_args, stdout, stderr);
+        let (code, build_id) =
+            self.cmd_build_or_test_with_id("mobile-install", &build_args, None, stdout, stderr);
         if code != ExitCode::SUCCESS {
             writeln_bytes(
                 stderr,
@@ -244,7 +275,7 @@ impl BlazeRuntime {
         }
         let patterns = self.command_patterns(&parsed).unwrap_or_default();
         let resolver = self.pattern_resolver(&parsed);
-        if let Ok((targets, _)) = self.resolve_for_build(
+        let targets = match self.resolve_for_build(
             &resolver,
             &patterns[..patterns.len().min(1)],
             parsed.keep_going,
@@ -252,28 +283,199 @@ impl BlazeRuntime {
             true,
             &mut Vec::new(),
         ) {
-            if let Some(t) = targets.first() {
-                let supported = parsed
-                    .parsed_options
-                    .get("mobile_install_supported_rules")
-                    .and_then(|d| d.raw_values.last().cloned())
-                    .unwrap_or_else(|| "android_binary".to_string());
-                let list: Vec<&str> = supported.split(',').filter(|s| !s.is_empty()).collect();
-                let kind = t.target_kind().to_string();
-                let class = kind.strip_suffix(" rule").unwrap_or(&kind);
-                if !list.is_empty() && !list.contains(&class) {
+            Ok((t, _)) => t,
+            Err(c) => return c,
+        };
+        if targets.is_empty() {
+            writeln_bytes(stderr, "WARNING: No targets found to run");
+            return ExitCode::SUCCESS;
+        }
+        if targets.len() != 1 {
+            writeln_bytes(
+                stderr,
+                "ERROR: Can only run a single target. Do not use wildcards that match more than one target",
+            );
+            // `MobileInstall.Code.MULTIPLE_TARGETS_SPECIFIED`.
+            return ExitCode::COMMAND_LINE_ERROR;
+        }
+        // `getActual()`: unwrap alias targets to the configured target they point at.
+        let loader = Arc::clone(resolver.loader());
+        let mut target = targets[0].clone();
+        for _ in 0..100 {
+            let actual = match &target {
+                zel_packages::Target::Rule(r) if r.rule_class == "alias" => {
+                    match r.attr_or_default("actual") {
+                        Some(zel_packages::AttrValue::Label(Some(l))) => l,
+                        _ => break,
+                    }
+                }
+                _ => break,
+            };
+            match loader
+                .load_package(actual.package_identifier())
+                .ok()
+                .and_then(|pkg| pkg.get_target(actual.name(), &*self.fs).ok().cloned())
+            {
+                Some(t) => target = t,
+                None => break,
+            }
+        }
+        let supported = parsed
+            .parsed_options
+            .get("mobile_install_supported_rules")
+            .and_then(|d| d.raw_values.last().cloned())
+            .unwrap_or_else(|| "android_binary".to_string());
+        // Empty comma-separated segments are kept, as with Guava's `Splitter.on(',')`.
+        let list: Vec<&str> = supported.split(',').collect();
+        let class = match &target {
+            zel_packages::Target::Rule(r) => r.rule_class.as_str(),
+            _ => "",
+        };
+        if !list.contains(&class) {
+            writeln_bytes(
+                stderr,
+                &format!(
+                    "ERROR: mobile-install can only be run on [{}] targets. Got: {class}",
+                    list.join(", ")
+                ),
+            );
+            // `MobileInstall.Code.TARGET_TYPE_INVALID`.
+            return ExitCode::from_numeric(6);
+        }
+
+        // The deployer: `<bin>/<package>/<name>_mi/launcher` plus its arguments.
+        let loader_for_cfg = Arc::clone(resolver.loader());
+        let config = match self.build_config_key(&parsed, &loader_for_cfg) {
+            Ok(c) => c,
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: {e}"));
+                return ExitCode::COMMAND_LINE_ERROR;
+            }
+        };
+        let label = target.label().clone();
+        // Targets of other repositories live under `<bin>/external/<repo>/`, or under
+        // `bazel-out/<repo>/<mnemonic>/bin/` with `--experimental_sibling_repository_layout`.
+        let repo = label.package_identifier().repository();
+        let sibling = !repo.is_main()
+            && crate::exec_phase::opt_bool(
+                &parsed,
+                "experimental_sibling_repository_layout",
+                false,
+            );
+        let mut rel = String::new();
+        if !repo.is_main() && !sibling {
+            rel.push_str(&format!("external/{}/", repo.name()));
+        }
+        rel.push_str(
+            label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(label.name())
+                .path_string(),
+        );
+        let bin = if sibling {
+            self.dirs
+                .output_path()
+                .get_relative_str(repo.name())
+                .get_relative_str(&format!("{}-{}", config.cpu, parsed.compilation_mode))
+                .get_relative_str("bin")
+        } else {
+            self.dirs
+                .bazel_bin(config.cpu.as_str(), &parsed.compilation_mode)
+        };
+        let launcher = bin.get_relative_str(&format!("{rel}_mi/launcher"));
+        let mut argv: Vec<String> = vec![launcher.path_string().to_string()];
+        argv.extend(parsed.targets.iter().skip(1).cloned());
+        argv.push(format!("--build_id={build_id}"));
+        let opt = |n: &str| crate::exec_phase::opt_last(&parsed, n).unwrap_or_default();
+        let tool_tag = opt("tool_tag");
+        if !tool_tag.is_empty() {
+            argv.push(format!("--tool_tag={tool_tag}"));
+        }
+        argv.push(format!("--start={}", opt("start")));
+        for (flag, name) in [("--adb", "adb"), ("--device", "device")] {
+            let v = opt(name);
+            if !v.is_empty() {
+                argv.push(format!("{flag}={v}"));
+            }
+        }
+        for a in crate::exec_phase::opt_all(&parsed, "adb_arg") {
+            argv.push(format!("--adb_arg={a}"));
+        }
+        let test_filter = opt("test_filter");
+        if !test_filter.is_empty() {
+            argv.push(format!("--test_filter={test_filter}"));
+        }
+        for a in crate::exec_phase::opt_all(&parsed, "test_arg") {
+            if !a.is_empty() {
+                argv.push(format!("--test_arg={a}"));
+            }
+        }
+        let execroot = self.dirs.execroot();
+        let cwd = execroot.parent_directory().unwrap_or(execroot);
+        let cwd = cwd.path_string().to_string();
+        let env = self.client_env();
+        if crate::exec_phase::opt_bool(&parsed, "run_in_client", false) {
+            *exec_request = Some(zel_proto::command_server::ExecRequest {
+                working_directory: cwd.clone().into_bytes(),
+                argv: argv.iter().map(|a| a.as_bytes().to_vec()).collect(),
+                environment_variable: env
+                    .iter()
+                    .map(|(k, v)| zel_proto::command_server::EnvironmentVariable {
+                        name: k.as_bytes().to_vec(),
+                        value: v.as_bytes().to_vec(),
+                    })
+                    .collect(),
+                environment_variable_to_clear: Vec::new(),
+                should_exec: true,
+                script_path: None,
+                path_to_replace: vec![
+                    zel_proto::command_server::PathToReplace {
+                        r#type: zel_proto::command_server::PathToReplaceType::BuildWorkingDirectory,
+                        value: cwd.into_bytes(),
+                    },
+                    zel_proto::command_server::PathToReplace {
+                        r#type:
+                            zel_proto::command_server::PathToReplaceType::BuildWorkspaceDirectory,
+                        value: self.dirs.workspace_dir.path_string().as_bytes().to_vec(),
+                    },
+                ],
+            });
+            return ExitCode::SUCCESS;
+        }
+        let mut cmd = std::process::Command::new(&argv[0]);
+        cmd.args(&argv[1..])
+            .current_dir(&cwd)
+            .env_clear()
+            .envs(env.iter());
+        match cmd.output() {
+            Ok(out) => {
+                stdout.extend_from_slice(&out.stdout);
+                stderr.extend_from_slice(&out.stderr);
+                if out.status.success() {
+                    ExitCode::SUCCESS
+                } else {
+                    let status = out
+                        .status
+                        .code()
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-1".to_string());
                     writeln_bytes(
                         stderr,
                         &format!(
-                            "ERROR: mobile-install can only be run on [{}] targets. Got: {class}",
-                            list.join(", ")
+                            "ERROR: Non-zero return code '{status}' from command: {}",
+                            argv.join(" ")
                         ),
                     );
-                    // `MobileInstall.Code.TARGET_TYPE_INVALID`.
-                    return ExitCode::from_numeric(6);
+                    // `MobileInstall.Code.NON_ZERO_EXIT`.
+                    ExitCode::from_numeric(6)
                 }
             }
+            Err(e) => {
+                writeln_bytes(stderr, &format!("ERROR: Error running program: {e}"));
+                // `MobileInstall.Code.ERROR_RUNNING_PROGRAM`.
+                ExitCode::from_numeric(6)
+            }
         }
-        ExitCode::SUCCESS
     }
 }

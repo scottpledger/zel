@@ -31,8 +31,8 @@ use crate::location::{
 use crate::objects::*;
 use crate::{
     Action, ActionConflict, ActionGraph, ActionKind, Artifact, ArtifactRoot, BuildConfigurationKey,
-    CommandLineArgs, ConfiguredTarget, DefaultInfo, FileContent, OutputGroupInfo, ParamFileFormat,
-    ResourceSet, Runfiles,
+    CommandLineArgs, ConfiguredTarget, DefaultInfo, FileContent, NestedArtifacts, OutputGroupInfo,
+    ParamFileFormat, ResourceSet, Runfiles,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -390,6 +390,49 @@ fn files_in(v: &Value, what: &str) -> Result<Vec<Artifact>, StarlarkError> {
             })
         })
         .collect()
+}
+
+/// The node graph of a depset of files, as Bazel's `NestedSet` exposes it: direct files (singleton
+/// children are hoisted into them) and the other non-empty children, each identified by the
+/// depset's id. `None` if some member is not a file.
+pub fn nested_artifacts(v: &Value) -> Option<Arc<NestedArtifacts>> {
+    fn node(
+        d: &zel_starlark::types::depset::Depset,
+        memo: &mut std::collections::HashMap<u64, Option<Arc<NestedArtifacts>>>,
+    ) -> Option<Arc<NestedArtifacts>> {
+        if let Some(done) = memo.get(&d.id) {
+            return done.clone();
+        }
+        let mut direct = Vec::new();
+        for v in &d.direct {
+            direct.push(artifact_of(v)?);
+        }
+        let mut transitive = Vec::new();
+        for t in &d.transitive {
+            match t.depth() {
+                0 => {}
+                1 => {
+                    // One leaf per file, as `NestedSetBuilder` keeps.
+                    let a = artifact_of(t.singleton()?)?;
+                    if !direct.contains(&a) {
+                        direct.push(a);
+                    }
+                }
+                _ => transitive.push(node(t, memo)?),
+            }
+        }
+        let n = Some(Arc::new(NestedArtifacts {
+            id: d.id,
+            direct,
+            transitive,
+        }));
+        memo.insert(d.id, n.clone());
+        n
+    }
+    match v {
+        Value::Depset(d) if d.depth() >= 2 => node(d, &mut Default::default()),
+        _ => None,
+    }
 }
 
 fn dedup(files: Vec<Artifact>) -> Vec<Artifact> {

@@ -649,6 +649,18 @@ pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::Wo
         .unwrap_or_default()
 }
 
+/// The `<N>MB, last action <m>m <s>s ago, ` segment of `WorkerMetricsInfoItem`.
+fn format_worker_memory_and_recency(memory_kb: u64, now_ms: u64, last_start_ms: u64) -> String {
+    let diff_seconds = now_ms.saturating_sub(last_start_ms) / 1000;
+    let minutes = diff_seconds / 60;
+    let mut s = format!("{}MB, last action ", memory_kb / 1024);
+    if minutes > 0 {
+        s.push_str(&format!("{minutes}m "));
+    }
+    s.push_str(&format!("{}s ago, ", diff_seconds - 60 * minutes));
+    s
+}
+
 /// `WorkerMetricsInfoItem.get`: one line per live persistent worker of `output_base`, or the "none" message.
 pub fn worker_metrics_text(output_base: &str) -> String {
     let rows: Vec<_> = WORKER_POOLS
@@ -660,12 +672,20 @@ pub fn worker_metrics_text(output_base: &str) -> String {
     if rows.is_empty() {
         return "No persistent workers active.".to_string();
     }
+    let now_ms = zel_events::now_millis().max(0) as u64;
     let mut out = String::new();
     for r in rows {
         out.push_str(&format!(
-            "- pid {}, {} (hash: {:x}), executed {} actions, ",
-            r.pid, r.mnemonic, r.key_hash, r.actions_executed
+            "- pid {}, {} (hash: {:x}), ",
+            r.pid, r.mnemonic, r.key_hash
         ));
+        if let (Some(rss), Some(start)) = (
+            crate::sys::process_resident_bytes(r.pid),
+            r.last_action_start_ms,
+        ) {
+            out.push_str(&format_worker_memory_and_recency(rss / 1024, now_ms, start));
+        }
+        out.push_str(&format!("executed {} actions, ", r.actions_executed));
         if r.sandboxed {
             out.push_str("sandboxed, ");
         }
@@ -4698,6 +4718,7 @@ pub(crate) fn run_tests(
                             )
                         };
                         registered.push(zel_analysis::ActionAnalysisMetadata::SpawnAction {
+                            execution_platform: None,
                             owner: owner_label.clone(),
                             mnemonic: "CoverageReport".to_string(),
                             progress_message: "Coverage report generation".to_string(),
@@ -5419,6 +5440,14 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn worker_memory_and_recency_segment() {
+        let f = super::format_worker_memory_and_recency;
+        assert_eq!(f(300 * 1024 + 5, 59_999, 0), "300MB, last action 59s ago, ");
+        assert_eq!(f(2048, 61_000, 0), "2MB, last action 1m 1s ago, ");
+        assert_eq!(f(0, 10_000, 20_000), "0MB, last action 0s ago, ");
+    }
+
     #[test]
     fn log_time_utc_format() {
         // 2026-11-06 16:42:11 UTC
