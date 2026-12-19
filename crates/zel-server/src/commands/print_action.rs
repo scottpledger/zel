@@ -325,17 +325,23 @@ impl BlazeRuntime {
             }
         };
         let label = target.label().clone();
+        // Targets of other repositories live under `<bin>/external/<repo>/`.
+        let repo = label.package_identifier().repository();
+        let mut rel = String::new();
+        if !repo.is_main() {
+            rel.push_str(&format!("external/{}/", repo.name()));
+        }
+        rel.push_str(
+            label
+                .package_identifier()
+                .package_fragment()
+                .get_relative_str(label.name())
+                .path_string(),
+        );
         let launcher = self
             .dirs
             .bazel_bin(config.cpu.as_str(), &parsed.compilation_mode)
-            .get_relative_str(&format!(
-                "{}_mi/launcher",
-                label
-                    .package_identifier()
-                    .package_fragment()
-                    .get_relative_str(label.name())
-                    .path_string()
-            ));
+            .get_relative_str(&format!("{rel}_mi/launcher"));
         let mut argv: Vec<String> = vec![launcher.path_string().to_string()];
         argv.extend(parsed.targets.iter().skip(1).cloned());
         argv.push(format!("--build_id={build_id}"));
