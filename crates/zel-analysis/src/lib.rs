@@ -2419,6 +2419,8 @@ pub enum ActionAnalysisMetadata {
         deferred_command_line: Option<Box<Action>>,
         /// Resources the spawn asks for (`Spawn.getLocalResources` / `ctx.actions.run(resource_set=)`).
         resource_set: crate::action::ResourceSet,
+        /// `Action.executeUnconditionally` (`CopyWithoutCachingAction`): never an action-cache hit.
+        execute_unconditionally: bool,
     },
     FileWriteAction {
         owner: Label,

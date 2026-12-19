@@ -310,6 +310,7 @@ impl Encode for Action {
         self.tools.encode(w)?;
         self.outputs.encode(w)?;
         self.resource_set.encode(w)?;
+        self.execute_unconditionally.encode(w)?;
         self.use_default_shell_env.encode(w)?;
         self.action_env.encode(w)?;
         self.exec_group.encode(w)?;
@@ -350,6 +351,7 @@ impl Decode for Action {
             tools: Decode::decode(r)?,
             outputs: Decode::decode(r)?,
             resource_set: Decode::decode(r)?,
+            execute_unconditionally: Decode::decode(r)?,
             use_default_shell_env: Decode::decode(r)?,
             action_env: Decode::decode(r)?,
             exec_group: Decode::decode(r)?,

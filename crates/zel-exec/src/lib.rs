@@ -2917,6 +2917,13 @@ fn execute_action_with_rewind(
         || is_busted
         || matches!(
             action,
+            ActionAnalysisMetadata::SpawnAction {
+                execute_unconditionally: true,
+                ..
+            }
+        )
+        || matches!(
+            action,
             ActionAnalysisMetadata::BuildInfoTranslateAction {
                 is_volatile: true,
                 ..
@@ -5368,6 +5375,58 @@ mod tests {
         assert_eq!(out2.exit_code, 0);
     }
 
+    /// `Action.executeUnconditionally()` (`CopyWithoutCachingAction`): never an action-cache hit.
+    #[cfg(unix)]
+    #[test]
+    fn execute_unconditionally_spawn_is_never_an_action_cache_hit() {
+        let d = std::env::temp_dir().join(format!("zel-unconditional-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let lbl = Label::parse_canonical("//pkg:t").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/out.txt"),
+            lbl.clone(),
+        );
+        let make = |unconditional: bool| ActionAnalysisMetadata::SpawnAction {
+            owner: lbl.clone(),
+            mnemonic: "Touch".to_string(),
+            progress_message: String::new(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo hi > {}", out.exec_path.path_string()),
+            ],
+            env: BTreeMap::new(),
+            inherited_env: Default::default(),
+            unset_env: Default::default(),
+            inputs: Vec::new(),
+            outputs: vec![out.clone()],
+            execution_info: BTreeMap::new(),
+            tools: Vec::new(),
+            unused_inputs_list: None,
+            java_compile: None,
+            deferred_command_line: None,
+            resource_set: Default::default(),
+            execute_unconditionally: unconditional,
+        };
+        let reporter = Reporter::new();
+        for (unconditional, second_is_hit) in [(false, true), (true, false)] {
+            let cache = CompactPersistentActionCache::new();
+            let act = make(unconditional);
+            let first = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+            assert!(first.succeeded() && !first.cache_hit);
+            let second = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+            assert_eq!(
+                second.cache_hit, second_is_hit,
+                "unconditional={unconditional}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
@@ -5481,6 +5540,7 @@ mod tests {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
         };
 
         let cache = CompactPersistentActionCache::new();
@@ -5912,6 +5972,7 @@ mod tests {
                         java_compile: None,
                         deferred_command_line: None,
                         resource_set: Default::default(),
+                        execute_unconditionally: false,
                     });
                 }
                 Ok(acts)

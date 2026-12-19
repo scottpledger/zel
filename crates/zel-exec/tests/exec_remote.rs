@@ -208,6 +208,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
@@ -286,6 +287,7 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
     let opts = ExecOptions {
@@ -411,6 +413,7 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
             unused_inputs_list: None,
         };
         let reporter = Reporter::new();
@@ -521,6 +524,7 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
             unused_inputs_list: None,
         }
     };
@@ -1353,6 +1357,7 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
 
@@ -1620,6 +1625,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
 
@@ -1648,6 +1654,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
 
@@ -2002,6 +2009,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
     let act_ext_tree = ActionAnalysisMetadata::SpawnAction {
@@ -2019,6 +2027,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
     let act_my_tree = ActionAnalysisMetadata::SpawnAction {
@@ -2036,6 +2045,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
         unused_inputs_list: None,
     };
 

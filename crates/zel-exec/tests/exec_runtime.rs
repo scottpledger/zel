@@ -73,6 +73,7 @@ fn spawn(
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
     }
 }
 
@@ -1672,6 +1673,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
         }
     };
 

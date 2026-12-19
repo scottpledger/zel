@@ -334,6 +334,8 @@ pub struct Action {
     pub tools: Vec<Artifact>,
     pub outputs: Vec<Artifact>,
     pub resource_set: ResourceSet,
+    /// `Action.executeUnconditionally()`: the action always runs (never an action-cache hit).
+    pub execute_unconditionally: bool,
     pub use_default_shell_env: bool,
     /// The complete environment of the action (`SpawnAction.createActionEnvironment`) once the
     /// configuration is known (`apply_configuration_env`); `None` means just `env`.
@@ -559,6 +561,7 @@ impl Action {
             tools: Vec::new(),
             outputs: Vec::new(),
             resource_set: ResourceSet::default(),
+            execute_unconditionally: false,
             use_default_shell_env: false,
             action_env: None,
             exec_group: None,
@@ -1285,6 +1288,7 @@ impl Action {
                     java_compile: java_compile.map(Box::new),
                     deferred_command_line: deferred.then(|| Box::new(self.clone())),
                     resource_set: self.resource_set.clone(),
+                    execute_unconditionally: self.execute_unconditionally,
                 });
             }
             ActionKind::FileWrite {
