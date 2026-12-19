@@ -1178,6 +1178,8 @@ pub fn serve_grpc(
         return Err(io::Error::other(PidFileLost));
     }
     crate::exec_phase::shutdown_worker_pools(d.rt.dirs.output_base.path_string());
+    // `SandboxModule.commonShutdown`: block on pending asynchronous sandbox deletions.
+    zel_sandbox::tree_deleter::shutdown_shared();
     if !pid_file_lost
         && !d.rt.expunge_requested.load(Ordering::SeqCst)
         && !d.rt.skip_action_cache_save.load(Ordering::SeqCst)

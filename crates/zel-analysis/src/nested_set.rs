@@ -102,12 +102,11 @@ impl<E: Clone + PartialEq> NSet<E> {
             for s in &t {
                 match &s.children {
                     Some(NNode::Arr(a)) => children.push(NNode::Arr(a.clone())),
-                    Some(NNode::Leaf(x)) => {
-                        if !hoisted.contains(x) {
-                            hoisted.push(x.clone());
-                            children.push(NNode::Leaf(x.clone()));
-                        }
+                    Some(NNode::Leaf(x)) if !hoisted.contains(x) => {
+                        hoisted.push(x.clone());
+                        children.push(NNode::Leaf(x.clone()));
                     }
+                    Some(NNode::Leaf(_)) => {}
                     None => {}
                 }
             }
@@ -116,12 +115,11 @@ impl<E: Clone + PartialEq> NSet<E> {
             for s in &t {
                 match &s.children {
                     Some(NNode::Arr(a)) => children.push(NNode::Arr(a.clone())),
-                    Some(NNode::Leaf(x)) => {
-                        if !hoisted.contains(x) {
-                            hoisted.push(x.clone());
-                            children.push(NNode::Leaf(x.clone()));
-                        }
+                    Some(NNode::Leaf(x)) if !hoisted.contains(x) => {
+                        hoisted.push(x.clone());
+                        children.push(NNode::Leaf(x.clone()));
                     }
+                    Some(NNode::Leaf(_)) => {}
                     None => {}
                 }
             }

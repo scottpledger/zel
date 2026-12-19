@@ -276,7 +276,7 @@ fn fse_read_table(data: &[u8], max_sv: usize, max_al: u32) -> Result<(Fse, usize
     if remaining != 1 {
         return Err("Zstd FSE table is corrupt".into());
     }
-    let used = (bitpos + 7) / 8;
+    let used = bitpos.div_ceil(8);
     if used > data.len() {
         return Err("Zstd FSE table truncated".into());
     }
@@ -402,10 +402,10 @@ impl Huf {
 fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
     let hb = *data.first().ok_or("Zstd Huffman header truncated")? as usize;
     let mut weights: Vec<u8> = Vec::new();
-    let used;
-    if hb >= 128 {
+
+    let used = if hb >= 128 {
         let n = hb - 127;
-        let nbytes = (n + 1) / 2;
+        let nbytes = n.div_ceil(2);
         if data.len() < 1 + nbytes {
             return Err("Zstd Huffman header truncated".into());
         }
@@ -413,7 +413,7 @@ fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
             let b = data[1 + i / 2];
             weights.push(if i % 2 == 0 { b >> 4 } else { b & 15 });
         }
-        used = 1 + nbytes;
+        1 + nbytes
     } else {
         if hb == 0 || data.len() < 1 + hb {
             return Err("Zstd Huffman header invalid".into());
@@ -443,8 +443,8 @@ fn read_huf_tree(data: &[u8]) -> Result<(Huf, usize), String> {
         if weights.len() > 255 {
             return Err("Zstd Huffman weights overflow".into());
         }
-        used = 1 + hb;
-    }
+        1 + hb
+    };
     Ok((Huf::from_weights(&weights)?, used))
 }
 
@@ -553,7 +553,7 @@ fn decode_literals(blk: &[u8], st: &mut FrameState, lits: &mut Vec<u8>) -> Resul
                 if s1 + s2 + s3 > rest.len() {
                     return Err("Zstd literal stream sizes invalid".into());
                 }
-                let seg = (regen + 3) / 4;
+                let seg = regen.div_ceil(4);
                 if seg * 3 > regen {
                     return Err("Zstd literal stream sizes invalid".into());
                 }
@@ -1201,7 +1201,7 @@ pub fn xxh64(data: &[u8], seed: u64) -> u64 {
         let mut v3 = seed;
         let mut v4 = seed.wrapping_sub(prime1);
 
-        for chunk in data[..len - len % 32].chunks_exact(32) {
+        for chunk in data[..len - len % 32].as_chunks::<32>().0 {
             let u0 = u64::from_le_bytes(chunk[0..8].try_into().unwrap());
             let u1 = u64::from_le_bytes(chunk[8..16].try_into().unwrap());
             let u2 = u64::from_le_bytes(chunk[16..24].try_into().unwrap());

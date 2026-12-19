@@ -54,8 +54,8 @@ fn canonical_cwd() -> String {
 }
 
 fn main() {
-    #[cfg(windows)]
     {
+        #[cfg(windows)]
         use zel_client::daemon_client::run_async_expunge_leftover;
         use zel_server::commands::clean::run_async_deletion;
         let mut args = std::env::args_os().skip(1);
@@ -72,6 +72,7 @@ fn main() {
                 }
                 return;
             }
+            #[cfg(windows)]
             (Some("--internal_async_expunge_leftover"), [target, pid, token]) => {
                 let pid = pid.to_str().and_then(|p| p.parse::<i32>().ok());
                 let (Some(pid), Some(token)) = (pid, token.to_str()) else {
@@ -83,7 +84,12 @@ fn main() {
                 }
                 return;
             }
-            (Some("--internal_async_clean" | "--internal_async_expunge_leftover"), _) => {
+            (Some("--internal_async_clean"), _) => {
+                eprintln!("ERROR: wrong number of arguments for internal helper");
+                std::process::exit(2);
+            }
+            #[cfg(windows)]
+            (Some("--internal_async_expunge_leftover"), _) => {
                 eprintln!("ERROR: wrong number of arguments for internal helper");
                 std::process::exit(2);
             }

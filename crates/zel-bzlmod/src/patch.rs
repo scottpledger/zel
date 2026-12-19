@@ -504,14 +504,12 @@ fn apply_fuzzy_to_at(
     if from > to {
         return Err(format!("fromIndex({from}) > toIndex({to})"));
     }
-    let mut i = fuzz;
-    for line in &d.target[from as usize..to as usize] {
+    for (i, line) in (fuzz..).zip(&d.target[from as usize..to as usize]) {
         let idx = position + i;
         if idx < 0 || idx > target.len() as i64 {
             return Err(format!("Index: {idx}, Size: {}", target.len()));
         }
         target.insert(idx as usize, line.clone());
-        i += 1;
     }
     Ok(())
 }
@@ -681,7 +679,7 @@ pub(crate) fn apply_module(patch: &[u8], strip: i64, module: &str) -> Result<Str
     apply_lines(split_lines(patch), strip, Path::new(""), Some(&mut lines)).map_err(patch_error)?;
     let bytes: Vec<u8> = lines
         .iter()
-        .flat_map(|l| l.chars().map(|c| c as u32 as u8).chain([b'\n']))
+        .flat_map(|l| l.chars().map(|c| c as u32 as u8).chain(*b"\n"))
         .collect();
     String::from_utf8(bytes).map_err(|e| PatchError::Failed(e.to_string()))
 }

@@ -1371,7 +1371,7 @@ impl<'a, E: QueryEnv> Engine<'a, E> {
                     xs.insert(x.clone());
                     // Closure of x not already visited by previous starts.
                     self.diag.path_mode = true;
-                    let xtc = self.closure(expr, &[x.clone()], None);
+                    let xtc = self.closure(expr, std::slice::from_ref(x), None);
                     self.diag.path_mode = false;
                     let xtc = xtc?;
                     let hit = to.iter().find(|t| xtc.contains(t)).cloned();

@@ -430,7 +430,7 @@ fn resource_manager_limits_parallel_spawns() {
             &[],
         )
     };
-    let actions = vec![mk("r1"), mk("r2"), mk("r3")];
+    let actions = [mk("r1"), mk("r2"), mk("r3")];
     let refs: Vec<&ActionAnalysisMetadata> = actions.iter().collect();
     let opts = ExecOptions {
         runtime: Some(rt),

@@ -379,6 +379,7 @@ pub struct PkgMeta {
 
 /// Extra `computeKey` inputs of specific action types.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ActionKeyInfo {
     RepoMapping {
         packages: crate::nested_set::NSet<PkgMeta>,

@@ -1056,7 +1056,7 @@ fn analyze_output_file(
     ct.providers.insert(
         "DefaultInfo".into(),
         zel_analysis::starlark_rule::default_info_provider(
-            &[art.clone()],
+            std::slice::from_ref(&art),
             Default::default(),
             Default::default(),
             Some(art.clone()),

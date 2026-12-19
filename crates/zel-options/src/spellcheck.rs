@@ -64,7 +64,7 @@ pub fn edit_distance(s1: &str, s2: &str, max_edit_distance: usize) -> i32 {
 pub fn suggest<'a>(input: &str, words: impl IntoIterator<Item = &'a str>) -> Option<String> {
     let mut best: Option<String> = None;
     let input_len = input.chars().count();
-    let mut best_distance = std::cmp::min(5, (input_len + 1) / 2);
+    let mut best_distance = std::cmp::min(5, input_len.div_ceil(2));
     let input_lower = input.to_lowercase();
 
     for candidate in words {

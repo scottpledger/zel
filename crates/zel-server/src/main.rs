@@ -17,6 +17,27 @@ use zel_server::{create_default_runtime, serve_command_server};
 use zel_vfs::PathFragment;
 
 fn main() {
+    // `clean --async` re-executes the running binary, which may be this standalone server.
+    {
+        let mut raw = std::env::args_os().skip(1);
+        if raw.next().is_some_and(|f| f == "--internal_async_clean") {
+            let rest: Vec<_> = raw.collect();
+            let [target] = rest.as_slice() else {
+                eprintln!("ERROR: wrong number of arguments for internal helper");
+                std::process::exit(2);
+            };
+            if let Err(e) =
+                zel_server::commands::clean::run_async_deletion(std::path::Path::new(target))
+            {
+                eprintln!(
+                    "ERROR: failed to delete {}: {e}",
+                    std::path::Path::new(target).display()
+                );
+                std::process::exit(36);
+            }
+            return;
+        }
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut workspace_dir = PathFragment::create(
         &std::env::current_dir()

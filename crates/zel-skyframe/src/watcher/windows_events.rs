@@ -34,7 +34,7 @@ pub(super) fn parse(buffer: &[u8]) -> Result<Vec<Change>, &'static str> {
         let next = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
         let action = u32::from_le_bytes(header[4..8].try_into().unwrap());
         let name_len = u32::from_le_bytes(header[8..12].try_into().unwrap()) as usize;
-        if !(1..=5).contains(&action) || name_len == 0 || name_len % 2 != 0 {
+        if !(1..=5).contains(&action) || name_len == 0 || !name_len.is_multiple_of(2) {
             return Err("invalid notification record");
         }
         let name_start = offset.checked_add(12).ok_or("offset overflow")?;
@@ -43,7 +43,9 @@ pub(super) fn parse(buffer: &[u8]) -> Result<Vec<Change>, &'static str> {
             .get(name_start..name_end)
             .ok_or("truncated notification name")?;
         let utf16: Vec<u16> = name_bytes
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
             .collect();
         let name = String::from_utf16(&utf16).map_err(|_| "invalid UTF-16 notification name")?;
@@ -56,7 +58,7 @@ pub(super) fn parse(buffer: &[u8]) -> Result<Vec<Change>, &'static str> {
         if next == 0 {
             return Ok(changes);
         }
-        if next % 4 != 0 || next < 12 + name_len {
+        if !next.is_multiple_of(4) || next < 12 + name_len {
             return Err("invalid notification offset");
         }
         offset = offset.checked_add(next).ok_or("offset overflow")?;

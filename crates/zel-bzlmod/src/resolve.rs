@@ -1662,10 +1662,10 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
             },
         )) = overrides.iter().find(|(n, _)| *n == k.name)
         {
-            if (!patches.is_empty() || !patch_cmds.is_empty() || *patch_strip != 0)
-                && spec.is_some()
+            if let Some(s) = spec
+                .as_mut()
+                .filter(|_| !patches.is_empty() || !patch_cmds.is_empty() || *patch_strip != 0)
             {
-                let s = spec.as_mut().unwrap();
                 s.set_attr(
                     "patches",
                     AttrVal::List(patches.iter().map(|p| AttrVal::Str(p.clone())).collect()),
@@ -2113,7 +2113,7 @@ impl Resolution {
             };
             candidates.push((unique.len(), id, rest));
         }
-        candidates.sort_by(|a, b| b.0.cmp(&a.0));
+        candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
         candidates
             .into_iter()
             .map(|(_, id, rest)| (id, rest))
