@@ -1220,6 +1220,9 @@ pub struct WorkerProcess {
     dead: Arc<AtomicBool>,
     /// Number of `WorkRequest`s this process has served (`WorkerMetrics.actions_executed`).
     actions_executed: AtomicU64,
+    /// Wall-clock start (ms since the epoch) of the latest `WorkRequest`; 0 until one was sent
+    /// (`WorkerStats.last_action_start_time_in_ms`).
+    last_action_start_ms: AtomicU64,
     /// Whether `destroy` already counted this process in the pool statistics.
     destroy_counted: AtomicBool,
 }
@@ -1367,6 +1370,7 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            last_action_start_ms: AtomicU64::new(0),
             destroy_counted: AtomicBool::new(false),
         });
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
@@ -1519,6 +1523,10 @@ impl WorkerProcess {
         cancel: Option<&crate::process_wrapper::CancelFlag>,
     ) -> Result<WorkResponse, String> {
         self.actions_executed.fetch_add(1, Ordering::Relaxed);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64);
+        self.last_action_start_ms.store(now_ms, Ordering::Relaxed);
         if self.key.multiplex {
             if !self.is_alive() {
                 return Err(format!("Worker process for {} has died", self.key.mnemonic));
@@ -1807,6 +1815,8 @@ pub struct WorkerMetricsRow {
     pub key_hash: u64,
     pub worker_id: u64,
     pub actions_executed: u64,
+    /// Start of the latest action in ms since the epoch, if the worker ran any.
+    pub last_action_start_ms: Option<u64>,
     pub sandboxed: bool,
     pub multiplex: bool,
 }
@@ -2084,6 +2094,8 @@ impl WorkerPool {
                     key_hash: worker_key_hash(key),
                     worker_id: w.id,
                     actions_executed: w.actions_executed.load(Ordering::Relaxed),
+                    last_action_start_ms: Some(w.last_action_start_ms.load(Ordering::Relaxed))
+                        .filter(|&ms| ms != 0),
                     sandboxed: key.sandboxed,
                     multiplex: key.multiplex,
                 });
