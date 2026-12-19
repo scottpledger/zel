@@ -2718,6 +2718,35 @@ fine(name = "unexpected_ok", expect_failure = "boom")
 }
 
 #[test]
+fn expect_failure_handles_select_multiline_and_no_stack_trace() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _multi(ctx):
+    fail("first\nError in second")
+def _nostack(ctx):
+    fail("plain message", stack_trace = False)
+multi = rule(implementation = _multi)
+nostack = rule(implementation = _nostack)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"load(":defs.bzl", "multi", "nostack")
+multi(name = "multi", expect_failure = "first\nError in second")
+nostack(name = "nostack", expect_failure = "plain message")
+nostack(name = "selected", expect_failure = select({"//conditions:default": "plain message"}))
+"#,
+        ),
+    ]);
+    for t in ["//:multi", "//:nostack", "//:selected"] {
+        let r = ws.analyze(t);
+        assert!(r.is_ok(), "{t}: {:?}", r.err());
+    }
+}
+
+#[test]
 fn analysis_test_cannot_depend_on_another_analysis_test() {
     let ws = Ws::new(&[
         (

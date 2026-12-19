@@ -43,17 +43,28 @@ pub(crate) fn analysis_test_script(message: &str, success: bool, windows: bool) 
 }
 
 /// `EvalException.getMessage()` of a rendered implementation failure: the text after the
-/// `Error in <function>: ` (or `Error: `) line that ends the traceback.
+/// `Error in <function>: ` line. With a traceback that line follows the last indented frame
+/// line (so a multi-line message may itself contain `Error`); without one (`stack_trace =
+/// False`) it is the first `Error in `.
 fn eval_error_message(rendered: &str) -> &str {
-    if !rendered.contains("Traceback (most recent call last):") {
-        return rendered;
-    }
-    let Some(i) = rendered.rfind("\nError") else {
-        return rendered;
+    let rest = match rendered.split_once("Traceback (most recent call last):\n") {
+        Some((_, frames)) => {
+            let mut pos = 0;
+            for line in frames.split_inclusive('\n') {
+                if line.starts_with('\t') {
+                    pos += line.len();
+                } else {
+                    break;
+                }
+            }
+            &frames[pos..]
+        }
+        None => match rendered.find("Error in ") {
+            Some(i) => &rendered[i..],
+            None => return rendered,
+        },
     };
-    rendered[i + 1..]
-        .split_once(": ")
-        .map_or(rendered, |(_, m)| m)
+    rest.split_once(": ").map_or(rendered, |(_, m)| m)
 }
 
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
@@ -950,6 +961,11 @@ pub fn analyze_starlark_rule(
         make_vars.insert(k.clone(), v.clone());
     }
 
+    // The resolved (`select()`ed) `expect_failure` of this configuration.
+    let expect_failure = match attr_fields.get("expect_failure") {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
     let st = Arc::new(CtxState {
         rule: rule.clone(),
         label: label.clone(),
@@ -1058,10 +1074,6 @@ pub fn analyze_starlark_rule(
     ectx.mutability.freeze();
     // `StarlarkRuleConfiguredTargetUtil.evalRule`: `expect_failure` (a regex the failure message
     // must match in full) turns an expected implementation error into an empty target.
-    let expect_failure = match rule.attr_or_default("expect_failure") {
-        Some(AttrValue::Str(s)) => s,
-        _ => String::new(),
-    };
     let expected_failure_hit = !expect_failure.is_empty()
         && matches!(&ret, Err(e) if zel_util::java_regex::Regex::new(&expect_failure)
             .is_ok_and(|re| re.full_match(eval_error_message(&e.0))));
