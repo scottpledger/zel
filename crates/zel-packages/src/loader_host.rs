@@ -203,6 +203,27 @@ fn is_exec_transition_step(v: &Value) -> bool {
     )
 }
 
+const FUNCTION_TRANSITION_ALLOWLIST_ATTR: &str = "_allowlist_function_transition";
+
+/// Whether `cfg` is (or composes) a transition whose logic is a Starlark function
+/// (`StarlarkDefinedConfigTransition`), as opposed to `config.exec()`/`config.target()`/`"exec"`.
+fn is_starlark_defined_transition(v: &Value) -> bool {
+    match v {
+        Value::Struct(s) => {
+            if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
+                return chain
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .any(is_starlark_defined_transition);
+            }
+            s.fields.contains_key("implementation") && !s.fields.contains_key("_build_setting")
+        }
+        _ => false,
+    }
+}
+
 fn is_attr_only_transition_step(v: &Value) -> bool {
     is_exec_transition_step(v)
         || matches!(
@@ -4167,6 +4188,54 @@ impl PackageLoader {
                     attrs.len()
                 ),
             ));
+        }
+        // `StarlarkRuleClassFunctions.checkAndAddAllowlistIfNecessary` for the function-based
+        // transition allowlist: validate a declared `_allowlist_function_transition` attribute and
+        // reject it when the rule uses no Starlark-defined transition.
+        {
+            let has_starlark_transition = kw
+                .get("cfg")
+                .into_iter()
+                .chain(parent_kwargs.get("cfg"))
+                .any(is_starlark_defined_transition)
+                || attrs
+                    .iter()
+                    .filter_map(|a| a.cfg_transition.as_ref())
+                    .any(is_starlark_defined_transition);
+            if let Some(a) = attrs.iter().find(|a| a.name == FUNCTION_TRANSITION_ALLOWLIST_ATTR) {
+                if !matches!(a.ty, AttrType::Label) {
+                    return Err(herr(
+                        ctx,
+                        format!("{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute must be a label type"),
+                    ));
+                }
+                let Some(AttrValue::Label(Some(default_label))) = &a.default else {
+                    return Err(herr(
+                        ctx,
+                        format!(
+                            "{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute must have a default value"
+                        ),
+                    ));
+                };
+                let expected = "tools/allowlists/function_transition_allowlist";
+                if default_label.package_identifier().package_fragment().to_string() != expected
+                    || default_label.name() != "function_transition_allowlist"
+                {
+                    return Err(herr(
+                        ctx,
+                        format!(
+                            "{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute ({}) does not have the expected value //{expected}:function_transition_allowlist",
+                            default_label.canonical_form()
+                        ),
+                    ));
+                }
+                if !has_starlark_transition {
+                    return Err(herr(
+                        ctx,
+                        "Unused function-based split transition allowlist: rule()",
+                    ));
+                }
+            }
         }
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
