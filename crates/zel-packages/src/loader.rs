@@ -355,6 +355,9 @@ pub struct PackageLoader {
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
     autoload_values_cv: std::sync::Condvar,
+    /// Canonical labels of the autoloaded modules and their transitive loads (counted in
+    /// `PackageLoadMetrics.num_transitive_loads` for packages that use autoloads).
+    autoload_modules: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
@@ -406,6 +409,8 @@ struct PackageState {
     /// Set when a target-scoped load dropped macro calls it did not need (a partial package).
     lazy_skipped_macros: bool,
     glob_io_error: Option<String>,
+    /// Filesystem-operation cost of every `glob()` of this package (`GlobCache`).
+    glob_cost: Arc<crate::glob::GlobCost>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
     in_finalizer_phase: bool,
@@ -714,6 +719,7 @@ impl PackageLoader {
             autoload_symbols,
             autoload_values: Mutex::new(AutoloadValues::Unloaded),
             autoload_values_cv: std::sync::Condvar::new(),
+            autoload_modules: Mutex::new(Default::default()),
             cfg,
             rule_classes: native_rule_classes(),
             registry: Mutex::new(Registry::default()),
@@ -756,12 +762,24 @@ impl PackageLoader {
         self: &Arc<Self>,
         label: &Label,
     ) -> Result<BTreeMap<String, Value>, String> {
+        self.load_bzl_exports_and_modules(label)
+            .map(|(exports, _)| exports)
+    }
+
+    /// Like [`Self::load_bzl_exports`], also returning the module itself and its transitive
+    /// loads (canonical labels).
+    fn load_bzl_exports_and_modules(
+        self: &Arc<Self>,
+        label: &Label,
+    ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
             lines.push(e.message.clone());
             lines.join("\n")
         })?;
-        Ok(m.exports.clone())
+        let mut modules = vec![label.canonical_form()];
+        modules.extend(m.transitive_loads.iter().cloned());
+        Ok((m.exports.clone(), modules))
     }
 
     pub fn invalidate_bzl_cache(&self) {
@@ -1050,6 +1068,7 @@ impl PackageLoader {
             lazy_target: lazy_target.map(str::to_string),
             lazy_skipped_macros: false,
             glob_io_error: None,
+            glob_cost: Default::default(),
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
             in_finalizer_phase: false,
@@ -1204,6 +1223,21 @@ impl PackageLoader {
             None,
             Arc::clone(&loaded_modules),
         );
+        // Autoloaded modules are transitive loads of every package that uses them
+        // (`AutoloadSymbols.getLoadKeys` are loaded alongside the BUILD file's own `load()`s).
+        if self
+            .autoload_symbols
+            .as_ref()
+            .is_ok_and(|a| a.is_enabled() && !a.disabled_in_build_for_repo(id.repository()))
+        {
+            loaded_modules.lock().unwrap().extend(
+                self.autoload_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned(),
+            );
+        }
         let build_label_display = Label::create(id.clone(), bf_name)
             .map(|l| l.canonical_form())
             .unwrap_or_else(|_| format!("{}:{bf_name}", id.canonical_form()));
@@ -1388,6 +1422,9 @@ impl PackageLoader {
                 num_targets: package.targets.len() as u64,
                 computation_steps: ctx.thread.steps,
                 num_transitive_loads: loaded_modules.lock().unwrap().len() as u64,
+                // Open-source Bazel uses `PackageOverheadEstimator.NOOP_ESTIMATOR`.
+                package_overhead: None,
+                glob_filesystem_operation_cost: s.glob_cost.total(),
             });
         }
         (package, fatal)
@@ -2130,6 +2167,7 @@ impl PackageLoader {
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
                 autoload_values: Mutex::new(AutoloadValues::Unloaded),
                 autoload_values_cv: std::sync::Condvar::new(),
+                autoload_modules: Mutex::new(Default::default()),
                 cfg,
                 rule_classes: native_rule_classes(),
                 registry: Mutex::new(Registry::default()),
@@ -2417,6 +2455,7 @@ impl PackageLoader {
             armed: true,
         };
         let mut loaded: BTreeMap<String, Value> = BTreeMap::new();
+        let mut autoload_modules = std::collections::BTreeSet::new();
         let mut err: Option<String> = None;
         for sym in autoloads.autoloaded_symbols() {
             let Some(redirect) = crate::autoload::lookup(sym) else {
@@ -2441,8 +2480,9 @@ impl PackageLoader {
                             break;
                         }
                     };
-                    match self.load_bzl_exports(&label) {
-                        Ok(exports) => {
+                    match self.load_bzl_exports_and_modules(&label) {
+                        Ok((exports, modules)) => {
+                            autoload_modules.extend(modules);
                             let export_name = redirect.exported_name();
                             if let Some(val) = exports.get(export_name) {
                                 loaded.insert(sym.clone(), val.clone());
@@ -2478,6 +2518,10 @@ impl PackageLoader {
                 Err(e)
             }
             None => {
+                *self
+                    .autoload_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = autoload_modules;
                 *st = AutoloadValues::Ready(loaded.clone());
                 Ok(loaded)
             }

@@ -3758,6 +3758,40 @@ fn package_load_metrics_report_targets_steps_and_transitive_loads() {
 }
 
 #[test]
+fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
+    let _guard = METRICS_LISTENER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "glob_cost_pkg/BUILD",
+            "filegroup(name = \"a\", srcs = glob([\"*.txt\"]))\n\
+             filegroup(name = \"b\", srcs = glob([\"*.txt\"]))\n\
+             filegroup(name = \"c\", srcs = glob([\"x.txt\"]))\n",
+        ),
+        ("glob_cost_pkg/x.txt", ""),
+        ("glob_cost_pkg/y.txt", ""),
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    crate::metrics::set_listener(Some(Arc::new(move |m| {
+        if m.name == "//glob_cost_pkg" {
+            sink.lock().unwrap().push(m.clone());
+        }
+    })));
+    let pkg = ws.load("glob_cost_pkg");
+    crate::metrics::set_listener(None);
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    // One `readdir` of the 3 entries (BUILD, x.txt, y.txt) costs 1 + 3; repeating it is free; the
+    // `stat` of `x.txt` costs 1.
+    assert_eq!(seen[0].glob_filesystem_operation_cost, 5, "{:?}", seen[0]);
+    assert_eq!(seen[0].package_overhead, None);
+}
+
+#[test]
 fn package_load_metrics_skip_partial_lazy_pieces_but_report_full_loads() {
     let _guard = METRICS_LISTENER_LOCK
         .lock()
