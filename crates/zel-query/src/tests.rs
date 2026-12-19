@@ -133,21 +133,22 @@ impl Ws {
         expr: &str,
         configure: impl FnOnce(&mut QueryOpts, &mut FormatOpts, &mut PostOpts),
     ) -> PostOutcome {
+        self.post_with_config(BuildConfigurationKey::default(), expr, configure)
+    }
+
+    pub(crate) fn post_with_config(
+        &self,
+        config: BuildConfigurationKey,
+        expr: &str,
+        configure: impl FnOnce(&mut QueryOpts, &mut FormatOpts, &mut PostOpts),
+    ) -> PostOutcome {
         let resolver = self.resolver();
         let tr = TargetResolver::new(resolver.loader().clone(), query_analysis_config());
         let mut qopts = QueryOpts::default();
         let mut fopts = FormatOpts::default();
         let mut popts = PostOpts::default();
         configure(&mut qopts, &mut fopts, &mut popts);
-        run_post_analysis(
-            &resolver,
-            tr,
-            BuildConfigurationKey::default(),
-            expr,
-            &qopts,
-            &fopts,
-            &popts,
-        )
+        run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts)
     }
 }
 
@@ -3536,4 +3537,64 @@ fn same_pkg_direct_rdeps_stays_package_local_and_genrule_executables() {
     assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
     assert_eq!(lines(&o), vec!["//a:user"]);
     assert_eq!(ql(&ws, "executables(//a:all)"), vec!["//a:one"]);
+}
+
+fn defines_config(defines: &[(&str, &str)]) -> BuildConfigurationKey {
+    let mut cfg = BuildConfigurationKey::default();
+    for (k, v) in defines {
+        cfg.user_defines.insert(k.to_string(), v.to_string());
+    }
+    cfg
+}
+
+/// `RequiredConfigFragmentsTest.requiresMakeVariablesSuppliedByDefine`: only the `--define`
+/// variable a genrule command looks up is a required define, not `COMPILATION_MODE`.
+#[test]
+fn cquery_fragments_report_defines_looked_up_by_genrule() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "a/BUILD",
+            "genrule(name = 'myrule', srcs = [], outs = ['myrule.out'], cmd = 'echo $(myvar) $(COMPILATION_MODE) > $@')\n",
+        ),
+    ]);
+    let o = ws.post_with_config(
+        defines_config(&[("myvar", "myval"), ("unused", "1")]),
+        "//a:myrule",
+        |_, _, popts| {
+            popts.show_config_fragments = "direct".into();
+        },
+    );
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("--define:myvar"), "{out}");
+    assert!(!out.contains("--define:unused"), "{out}");
+    assert!(!out.contains("--define:COMPILATION_MODE"), "{out}");
+}
+
+/// `starlarkExpandMakeVariables` / `starlarkCtxVar`'s lookup rule for `ctx.expand_make_variables`.
+#[test]
+fn cquery_fragments_report_defines_expanded_by_starlark_rule() {
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "a/defs.bzl",
+            "def _impl(ctx):\n    ctx.expand_make_variables('dummy attribute', 'string with $(myvar) $(COMPILATION_MODE)!', {})\nsimple_rule = rule(implementation = _impl, attrs = {})\n",
+        ),
+        (
+            "a/BUILD",
+            "load('//a:defs.bzl', 'simple_rule')\nsimple_rule(name = 'simple')\n",
+        ),
+    ]);
+    let o = ws.post_with_config(
+        defines_config(&[("myvar", "myval"), ("other", "1")]),
+        "//a:simple",
+        |_, _, popts| {
+            popts.show_config_fragments = "direct".into();
+        },
+    );
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("--define:myvar"), "{out}");
+    assert!(!out.contains("--define:other"), "{out}");
 }
