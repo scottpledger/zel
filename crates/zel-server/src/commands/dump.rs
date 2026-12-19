@@ -40,9 +40,38 @@ pub(crate) const SKY_FUNCTIONS: &[SkyFunctionName] = &[
 /// `RegexFilterConverter`: the `--skykey_filter` regex. Only the constructs commonly used in
 /// filters are supported (`.*`, literal text, `^`, `$`, `.`, `|`, `[...]` classes via a small
 /// backtracking matcher); anything else is rejected with Bazel's message.
-fn compile_filter(src: &str) -> Result<Regex, String> {
-    Regex::new(src)
-        .map_err(|e| format!("Illegal regular expression syntax in --skykey_filter: {e}"))
+fn compile_filter(src: &str) -> Result<RegexFilter, String> {
+    RegexFilter::parse(src)
+}
+
+/// `RegexFilter`: a comma-separated list of regexes where a leading `-` makes an exclusion. A key
+/// passes when it matches some inclusion (or there are none) and no exclusion (`find` semantics).
+pub struct RegexFilter {
+    included: Vec<Regex>,
+    excluded: Vec<Regex>,
+}
+
+impl RegexFilter {
+    fn parse(src: &str) -> Result<RegexFilter, String> {
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        for part in src.split(',') {
+            let (neg, pat) = match part.strip_prefix('-') {
+                Some(rest) => (true, rest),
+                None => (false, part),
+            };
+            let re = Regex::new(pat).map_err(|e| {
+                format!("Illegal regular expression syntax in --skykey_filter: {e}")
+            })?;
+            if neg { &mut excluded } else { &mut included }.push(re);
+        }
+        Ok(RegexFilter { included, excluded })
+    }
+
+    fn find(&self, s: &str) -> bool {
+        (self.included.is_empty() || self.included.iter().any(|r| r.find(s)))
+            && !self.excluded.iter().any(|r| r.find(s))
+    }
 }
 
 /// Tiny regex engine (`java.util.regex.Pattern.find`-style semantics) — literals, `.`, `*`, `+`,
@@ -362,7 +391,7 @@ impl BlazeRuntime {
         }
     }
 
-    fn sky_dump(&self, mode: &str, filter: &Regex, out: &mut Vec<u8>) -> Result<(), String> {
+    fn sky_dump(&self, mode: &str, filter: &RegexFilter, out: &mut Vec<u8>) -> Result<(), String> {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
         let mut keys: Vec<SkyKey> = ev.keys_by_function(SKY_FUNCTIONS);
@@ -636,4 +665,21 @@ fn skyframe_enum_error(value: &str) -> String {
     skyframe_enum_check(value)
         .err()
         .unwrap_or_else(|| format!("unsupported skyframe mode '{value}'"))
+}
+
+#[cfg(test)]
+mod regex_filter_tests {
+    use super::RegexFilter;
+
+    #[test]
+    fn comma_and_negative_patterns() {
+        let f = RegexFilter::parse("PACKAGE,FILE,-FILE:foo").unwrap();
+        assert!(f.find("PACKAGE:x"));
+        assert!(f.find("FILE:bar"));
+        assert!(!f.find("FILE:foo"));
+        assert!(!f.find("OTHER"));
+        let only_neg = RegexFilter::parse("-foo").unwrap();
+        assert!(only_neg.find("bar"));
+        assert!(!only_neg.find("foo"));
+    }
 }
