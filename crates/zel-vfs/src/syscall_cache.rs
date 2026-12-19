@@ -112,15 +112,11 @@ impl SyscallCachingFileSystem {
         !first.starts_with("bazel-")
     }
 
-    /// Drops everything cached for `path` and its parent listing after a mutation.
-    fn invalidate(&self, path: &PathFragment) {
-        let mut c = self.cache.lock().unwrap();
-        c.stats.remove(&(path.clone(), true));
-        c.stats.remove(&(path.clone(), false));
-        c.dirs.remove(path);
-        if let Some(parent) = path.parent_directory() {
-            c.dirs.remove(&parent);
-        }
+    /// Any mutation through this file system flushes the cache: a change to `path` can alter
+    /// the cached result of any descendant (a not-found stat under a directory just created) or
+    /// of its parent listing. Source trees are not written during a build, so this is rare.
+    fn invalidate(&self, _path: &PathFragment) {
+        self.clear();
     }
 
     fn invalidate_all(&self) {
@@ -322,12 +318,19 @@ mod tests {
         assert!(fs.stat(&p, true).is_err());
         fs.write_file(&p, b"x").unwrap();
         assert!(fs.stat(&p, true).is_ok());
+        // A cached not-found below a path is dropped when an ancestor appears.
+        let child = PathFragment::create(root.join("d/f").to_str().unwrap());
+        assert!(fs.stat(&child, true).is_err());
+        fs.create_directory(&PathFragment::create(root.join("d").to_str().unwrap()))
+            .unwrap();
+        fs.write_file(&child, b"y").unwrap();
+        assert!(fs.stat(&child, true).is_ok());
         // Outside the cached root and under `bazel-*` nothing is cached.
         let out = PathFragment::create(root.join("bazel-out").to_str().unwrap());
         assert!(fs.stat(&out, false).is_err());
         let elsewhere = PathFragment::create(std::env::temp_dir().to_str().unwrap());
         let _ = fs.stat(&elsewhere, true);
         let (_, misses) = fs.counters();
-        assert_eq!(misses, 2); // only `x` (twice: before and after the write)
+        assert_eq!(misses, 4); // `x` and `d/f`, each before and after their write
     }
 }

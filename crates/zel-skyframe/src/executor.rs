@@ -172,7 +172,7 @@ impl SkyframeExecutor {
         }
         Arc::new(Self {
             evaluator,
-            recording_fs: RecordingFileSystem::new(Arc::clone(&raw_fs)),
+            recording_fs: RecordingFileSystem::new(Arc::clone(&cached_fs)),
             raw_fs,
             syscall_cache,
             pkg_ctx,
