@@ -61,6 +61,15 @@ pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> b
     }
 }
 
+/// `--experimental_output_paths` (`CoreOptions.outputPathsMode`).
+pub(crate) fn output_paths_mode(
+    p: &ParsedCommandOptions,
+) -> zel_sandbox::path_mappers::OutputPathsMode {
+    opt_last(p, "experimental_output_paths")
+        .and_then(|v| zel_sandbox::path_mappers::OutputPathsMode::parse(&v))
+        .unwrap_or_default()
+}
+
 pub(crate) fn runfiles_enabled(p: &ParsedCommandOptions) -> bool {
     match opt_last(p, "enable_runfiles").as_deref() {
         None | Some("auto") => !cfg!(windows),
@@ -1455,6 +1464,7 @@ pub(crate) fn prepare_execution(
             false,
         ),
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
+        output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
@@ -3011,6 +3021,7 @@ fn run_coverage_actions(
         cache_computed_file_digests: 50000,
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
+        output_paths_mode: output_paths_mode(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
