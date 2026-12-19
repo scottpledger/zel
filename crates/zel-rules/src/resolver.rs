@@ -491,6 +491,23 @@ impl ProjectInput {
     }
 }
 
+/// Key under which a target's `TransitiveVisibilityProvider` (a list of package group labels) is
+/// stored in [`ConfiguredTarget::providers`].
+const TRANSITIVE_VISIBILITY_PROVIDER: &str = "TransitiveVisibilityProvider";
+
+fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
+    match ct.providers.get(TRANSITIVE_VISIBILITY_PROVIDER) {
+        Some(zel_starlark::Value::List(l)) => l
+            .lock()
+            .unwrap()
+            .elements
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn key(label: &Label, cfg: &BuildConfigurationKey) -> (String, String) {
     zel_analysis::serialization::analysis_node_key(label, cfg)
 }
@@ -2050,6 +2067,20 @@ impl TargetResolver {
             self.me() as Arc<dyn DepResolver>,
             &self.config,
         )?;
+        match &target {
+            Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
+            // A generated file carries its generating rule's requirement.
+            Target::OutputFile {
+                generating_rule, ..
+            } if cfg.bool_option("experimental_enforce_transitive_visibility", false) => {
+                let gen = self.analyze(generating_rule, cfg)?;
+                if let Some(v) = gen.providers.get(TRANSITIVE_VISIBILITY_PROVIDER) {
+                    ct.providers
+                        .insert(TRANSITIVE_VISIBILITY_PROVIDER.to_string(), v.clone());
+                }
+            }
+            _ => {}
+        }
         if !ct.warnings.is_empty() {
             self.warnings
                 .lock()
@@ -2332,6 +2363,88 @@ impl TargetResolver {
             });
         }
         Ok(self.package_group_contents(spec)?.contains(from))
+    }
+
+    /// `RuleConfiguredTargetBuilder` / `ConfiguredTargetFactory`: with
+    /// `--experimental_enforce_transitive_visibility`, gathers the package's `transitive_visibility`
+    /// group and those of the dependencies into a `TransitiveVisibilityProvider` (stored as the
+    /// list of package group labels under [`TRANSITIVE_VISIBILITY_PROVIDER`]).
+    fn attach_transitive_visibility(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+        pkg: &Package,
+        ct: &mut ConfiguredTarget,
+    ) -> Result<(), String> {
+        if !cfg.bool_option("experimental_enforce_transitive_visibility", false) {
+            return Ok(());
+        }
+        let mut groups: Vec<String> = Vec::new();
+        if let Some(tv) = &pkg.args.transitive_visibility {
+            let is_group = matches!(
+                self.package(tv.package_identifier())?
+                    .targets
+                    .get(tv.name()),
+                Some(Target::PackageGroup { .. })
+            );
+            if !is_group {
+                return Err(format!(
+                    "Label '{}' in transitive_visibility does not refer to a package group",
+                    tv.canonical_form()
+                ));
+            }
+            groups.push(tv.canonical_form());
+        }
+        let dep_edges = self
+            .edges
+            .lock()
+            .unwrap()
+            .get(&key(label, cfg))
+            .cloned()
+            .unwrap_or_default();
+        {
+            let cache = self.cache.lock().unwrap();
+            for (dl, dc) in dep_edges {
+                if let Some(dct) = cache.get(&key(&dl, &dc)) {
+                    for g in transitive_visibility_groups(dct) {
+                        if !groups.contains(&g) {
+                            groups.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        if !groups.is_empty() {
+            ct.providers.insert(
+                TRANSITIVE_VISIBILITY_PROVIDER.to_string(),
+                zel_starlark::Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(
+                    groups
+                        .into_iter()
+                        .map(zel_starlark::Value::String)
+                        .collect(),
+                )))),
+            );
+        }
+        Ok(())
+    }
+
+    /// `CommonPrerequisiteValidator.validateTransitiveVisibility`.
+    fn validate_transitive_visibility(
+        &self,
+        consumer: &RuleInstance,
+        dep: &ConfiguredTarget,
+    ) -> Result<bool, String> {
+        for group in transitive_visibility_groups(dep) {
+            let group = Label::parse_canonical(&group)
+                .map_err(|e| format!("invalid transitive visibility group '{group}': {e}"))?;
+            if !self
+                .package_group_contents(&group)?
+                .contains(consumer.label.package_identifier())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `RuleConfiguredTargetBuilder`: evaluates the rule class's `AllowlistChecker`s against the
@@ -2995,6 +3108,16 @@ impl DepResolver for TargetResolver {
                     ));
                 }
             }
+        }
+        if !self.validate_transitive_visibility(consumer, dep)? {
+            return Err(format!(
+                "{}Transitive visibility error: {} is not transitively visible from {}. {} inherits a transitive_visibility declaration from its package or one of its dependencies that does not allow {}",
+                prefix(),
+                dep.label.canonical_form(),
+                consumer.label.canonical_form(),
+                dep.label.canonical_form(),
+                consumer.label.canonical_form()
+            ));
         }
         // `package_group` prerequisite check (`CommonPrerequisiteValidator.validateDirectPrerequisiteForLocalFiles`):
         // a `package_group` may only appear in `visibility`, `includes`, or an attribute expecting

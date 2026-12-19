@@ -421,6 +421,11 @@ impl BuildConfigurationKey {
                 out.push_str(if effective { "true" } else { "false" });
             }
         }
+        // Not a StarlarkSemantics flag, but it changes analysis results (the
+        // `TransitiveVisibilityProvider`) without altering the configuration checksum.
+        if self.bool_option("experimental_enforce_transitive_visibility", false) {
+            out.push_str(";experimental_enforce_transitive_visibility=true");
+        }
         out
     }
 
@@ -573,6 +578,16 @@ impl BuildConfigurationKey {
             if let Some(val) = self.options.get(name) {
                 out.options.insert(name.to_string(), val.clone());
             }
+        }
+        // Keep transitive visibility enforcement for noconfig targets (platforms, constraints).
+        if let Some(val) = self
+            .options
+            .get("experimental_enforce_transitive_visibility")
+        {
+            out.options.insert(
+                "experimental_enforce_transitive_visibility".to_string(),
+                val.clone(),
+            );
         }
         out
     }
