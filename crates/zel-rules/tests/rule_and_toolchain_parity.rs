@@ -3234,3 +3234,62 @@ r = rule(implementation = _impl, attrs = {"dep": attr.label()})
         .unwrap_err();
     assert!(err.contains("Transitive visibility error"), "{err}");
 }
+
+#[test]
+fn rule_extension_allowlists_apply_without_rule_extension_api() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+def _init(**kwargs):
+    return kwargs
+init_rule = rule(implementation = _impl, initializer = _init)
+def _child_impl(ctx):
+    return ctx.super()
+plain = rule(implementation = _impl, extendable = True)
+child = rule(implementation = _child_impl, parent = plain)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "load('//:defs.bzl', 'init_rule', 'child')\ninit_rule(name = 'i')\nchild(name = 'c')\n",
+    );
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    // Enabled by default: no allowlist is consulted.
+    let resolver = resolver_for(fs.clone(), root.clone());
+    resolver
+        .analyze(&Label::parse_canonical("//:i").unwrap(), &cfg)
+        .unwrap();
+    resolver
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap();
+    // Disabled: both are rejected as the bundled allowlists are missing.
+    let mut lc = LoaderConfig::new(
+        fs.clone() as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    );
+    lc.experimental_rule_extension_api = false;
+    let resolver = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:i").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted attempt to use initializer."),
+        "{err}"
+    );
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted attempt to use extend rule APIs."),
+        "{err}"
+    );
+}
