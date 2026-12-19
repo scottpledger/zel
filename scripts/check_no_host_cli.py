@@ -143,9 +143,14 @@ def item_end(masked: str, i: int) -> int:
             break
     is_item = bool(ITEM_START.match(masked, j))
     depth = 0
+    angle = 0  # generic arguments (`Name<A, B>`, `Name::<A, B>`); comparisons and `->`/`=>` are not counted
     for k in range(j, len(masked)):
         c = masked[k]
-        if c in "([":
+        if c == "<" and (masked[k - 1].isalnum() or masked[k - 1] in "_:"):
+            angle += 1
+        elif c == ">" and angle and masked[k - 1] not in "-=":
+            angle -= 1
+        elif c in "([":
             depth += 1
         elif c in ")]":
             depth -= 1
@@ -157,7 +162,7 @@ def item_end(masked: str, i: int) -> int:
             return k - 1
         elif c == ";" and depth == 0:
             return k
-        elif c == "," and depth == 0 and not is_item:
+        elif c == "," and depth == 0 and angle == 0 and not is_item:
             return k
     return len(masked) - 1
 
