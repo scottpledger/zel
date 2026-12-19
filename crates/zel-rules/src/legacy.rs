@@ -70,6 +70,7 @@ pub(crate) fn analyze_legacy(
             }
             if let (Some(src), Some(dst)) = (src_artifacts.first(), out_artifacts.first()) {
                 actions.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: None,
                     owner: rule.label.clone(),
                     mnemonic: "CopyFile".to_string(),
                     progress_message: format!("Copying {} to {}", src.exec_path, dst.exec_path),
@@ -157,6 +158,7 @@ pub(crate) fn analyze_legacy(
                     }
                 }
                 actions.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: None,
                     owner: rule.label.clone(),
                     mnemonic: "Rustc".to_string(),
                     progress_message: format!("Compiling Rust {} {}", rule.rule_class, rule.label),

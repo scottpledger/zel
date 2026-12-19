@@ -1251,6 +1251,7 @@ impl Action {
                         .or_insert_with(|| v.clone());
                 }
                 out.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: self.exec_platform.clone(),
                     owner: self.owner.clone(),
                     mnemonic: self.mnemonic.clone(),
                     progress_message: self.progress_message.clone().unwrap_or_else(|| {

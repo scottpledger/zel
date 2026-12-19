@@ -4718,6 +4718,7 @@ pub(crate) fn run_tests(
                             )
                         };
                         registered.push(zel_analysis::ActionAnalysisMetadata::SpawnAction {
+                            execution_platform: None,
                             owner: owner_label.clone(),
                             mnemonic: "CoverageReport".to_string(),
                             progress_message: "Coverage report generation".to_string(),
