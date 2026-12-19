@@ -2845,29 +2845,13 @@ fn label_to_string(l: &Label) -> String {
 /// required Starlark option (a label) or the options class of a native `--flag`
 /// (`BuildOptionDetails.getOptionClass`). Composed transitions contribute each step.
 fn transition_required_fragments(t: &zel_starlark::Value, fragments: &mut BTreeSet<String>) {
-    let zel_starlark::Value::Struct(s) = t else {
-        return;
-    };
-    if let Some(zel_starlark::Value::List(chain)) = s.fields.get("_composed_transitions") {
-        for step in chain.lock().unwrap().elements.iter() {
-            transition_required_fragments(step, fragments);
-        }
-    }
-    for field in ["inputs", "outputs"] {
-        let Some(zel_starlark::Value::List(l)) = s.fields.get(field) else {
-            continue;
-        };
-        for item in l.lock().unwrap().elements.iter() {
-            let Some(setting) = item.as_str() else {
-                continue;
-            };
-            if let Some(native) = setting.strip_prefix("//command_line_option:") {
-                if let Some((class, _)) = zel_analysis::build_options::find_option(native) {
-                    fragments.insert(class.rsplit('.').next().unwrap_or(class).to_string());
-                }
-            } else if let Ok(label) = Label::parse_canonical(setting) {
-                fragments.insert(label_to_string(&label));
+    for setting in zel_analysis::transition::transition_setting_names(t) {
+        if let Some(native) = setting.strip_prefix("//command_line_option:") {
+            if let Some((class, _)) = zel_analysis::build_options::find_option(native) {
+                fragments.insert(class.rsplit('.').next().unwrap_or(class).to_string());
             }
+        } else if let Ok(label) = Label::parse_canonical(&setting) {
+            fragments.insert(label_to_string(&label));
         }
     }
 }
