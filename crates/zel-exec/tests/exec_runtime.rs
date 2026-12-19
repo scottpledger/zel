@@ -1067,7 +1067,9 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
     let r_vneg = run(&neg_to, &w, &cache, &verbose);
     let m = &r_vneg.failure.unwrap().messages[0];
     assert!(
-        m.contains(" \n  (cd ") && m.contains("\n# Execution platform: @@platforms//host:host"),
+        m.contains(" \n  (cd ")
+            && m.ends_with("\n# Execution platform: @@platforms//host:host")
+            && m.contains("(timed out after "),
         "{m}"
     );
 
