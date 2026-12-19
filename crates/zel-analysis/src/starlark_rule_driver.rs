@@ -1526,9 +1526,11 @@ fn finish_target(
     let mut default_files = files_to_build.clone();
     if let Some(explicit) = groups.remove("default") {
         default_files.extend(explicit);
-        // The default group is `DefaultInfo.files` plus the explicit group: no single depset.
-        nested_groups.remove("default");
-    } else if let Some(n) = get_field(&fields, "files").and_then(nested_artifacts) {
+    }
+    // The BEP's default group is `DefaultInfo.files` (plus the executable), not the merged group;
+    // the BEP uses the graph only if it holds exactly the files it reports.
+    nested_groups.remove("default");
+    if let Some(n) = get_field(&fields, "files").and_then(nested_artifacts) {
         nested_groups.insert("default".to_string(), n);
     }
     let default_files = dedup(default_files);
@@ -1555,7 +1557,6 @@ fn finish_target(
         let validations = dedup(validations);
         normalized_og_fields.insert("_validation".to_string(), files_depset(&validations));
         groups.insert("_validation".to_string(), validations);
-        nested_groups.remove("_validation");
     }
 
     // `provides`

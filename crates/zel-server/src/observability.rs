@@ -3119,12 +3119,20 @@ fn nested_file_msgs(
     set: &zel_analysis::NestedArtifacts,
     group_paths: &HashSet<&str>,
 ) -> Option<bep::NestedFiles> {
-    fn collect<'a>(n: &'a zel_analysis::NestedArtifacts, out: &mut HashSet<&'a str>) {
+    fn collect<'a>(
+        n: &'a zel_analysis::NestedArtifacts,
+        out: &mut HashSet<&'a str>,
+        seen: &mut HashSet<u64>,
+    ) {
+        // A shared node is walked once, however many parents reach it.
+        if !seen.insert(n.id) {
+            return;
+        }
         for a in &n.direct {
             out.insert(a.exec_path.path_string());
         }
         for t in &n.transitive {
-            collect(t, out);
+            collect(t, out, seen);
         }
     }
     fn build(
@@ -3152,7 +3160,7 @@ fn nested_file_msgs(
         node
     }
     let mut paths = HashSet::new();
-    collect(set, &mut paths);
+    collect(set, &mut paths, &mut HashSet::new());
     if &paths != group_paths {
         return None;
     }

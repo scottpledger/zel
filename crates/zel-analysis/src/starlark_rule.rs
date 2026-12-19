@@ -406,7 +406,11 @@ pub fn nested_artifacts(v: &Value) -> Option<Arc<NestedArtifacts>> {
             match t.depth() {
                 0 => {}
                 1 => {
-                    direct.push(artifact_of(t.singleton()?)?);
+                    // One leaf per file, as `NestedSetBuilder` keeps.
+                    let a = artifact_of(t.singleton()?)?;
+                    if !direct.contains(&a) {
+                        direct.push(a);
+                    }
                 }
                 _ => transitive.push(node(t, memo)?),
             }
