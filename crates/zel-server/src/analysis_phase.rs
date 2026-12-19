@@ -1002,17 +1002,17 @@ impl BlazeRuntime {
         }
         let roots = &transformed_roots;
 
-        let toolchain_debug = crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug");
-        if let Some(ref pattern) = toolchain_debug {
-            if let Ok(re) = zel_bzlmod::download::Regex::new(pattern) {
-                if re.full_match("@@platforms//host:host").is_some()
-                    || pattern == ".*"
-                    || pattern.contains("platforms")
-                {
-                    writeln_bytes(stderr, "INFO: ToolchainResolution: Target platform @@platforms//host:host: Selected execution platform @@platforms//host:host, ");
-                }
-            }
-        }
+        // `--toolchain_resolution_debug`: a comma-separated list of regexes (`-` excludes) matched
+        // against toolchain type labels.
+        zel_rules::toolchain::set_resolution_debug(
+            crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug")
+                .filter(|pattern| !pattern.is_empty())
+                .and_then(|pattern| zel_exec::strategy::RegexFilter::convert(&pattern).ok())
+                .map(|filter| {
+                    Box::new(move |ty: &str| filter.is_included(ty))
+                        as zel_rules::toolchain::ResolutionDebugFilter
+                }),
+        );
 
         let acfg = match self.analysis_config(parsed, loader) {
             Ok(a) => a,
@@ -1473,7 +1473,12 @@ impl BlazeRuntime {
             } else {
                 label.clone()
             };
-            match resolver.analyze_with_aspects(&effective_label, key, &aspects, &aspect_params) {
+            let analyzed =
+                resolver.analyze_with_aspects(&effective_label, key, &aspects, &aspect_params);
+            for event in zel_rules::toolchain::take_resolution_debug_events() {
+                writeln_bytes(stderr, &format!("INFO: {event}"));
+            }
+            match analyzed {
                 Ok(ct) => {
                     if parsed.get_bool("enforce_constraints").unwrap_or(true)
                         && !target_environment_labels.is_empty()
