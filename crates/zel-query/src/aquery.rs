@@ -280,6 +280,7 @@ fn executable_actions(
     st.inputs.push(rs.manifest.clone());
     st.outputs.push(manifest_in_tree.clone());
     st.use_default_shell_env = true;
+    st.exec_platform = ct.exec_platform.clone();
     st.apply_configuration_env(cfg);
     if matches_filters(&st, filters) {
         local.push(mk(st, Synth::SymlinkTree));
@@ -307,6 +308,7 @@ fn executable_actions(
     }
     rt.inputs.push(manifest_in_tree);
     rt.outputs.push(tree_dir.clone());
+    rt.exec_platform = ct.exec_platform.clone();
     if matches_filters(&rt, filters) {
         local.push(mk(rt, Synth::RunfilesTree));
     }
@@ -784,9 +786,15 @@ fn describe_command(e: &Entry) -> String {
     msg
 }
 
-/// The execution platform of the action's owner: the default host platform for target
-/// configurations, the (single) execution platform for exec configurations.
+/// The execution platform of the action's owner: the platform resolved during analysis, else the
+/// default host platform for target configurations and the (single) execution platform for exec
+/// configurations.
 fn exec_platform(e: &Entry) -> Option<String> {
+    // `ActionOwner.getExecutionPlatform`: the platform resolved for the action's toolchain or
+    // exec group, when analysis recorded one.
+    if let Some(p) = &e.action.exec_platform {
+        return Some(p.clone());
+    }
     if e.cfg.is_exec {
         e.cfg
             .platforms
@@ -1740,5 +1748,45 @@ mod path_id_tests {
         assert_eq!(ids.path_msgs.len(), 2);
         assert!(!ids.paths.contains_key(""));
         assert!(!ids.paths.contains_key("C:"));
+    }
+}
+
+#[cfg(test)]
+mod exec_platform_tests {
+    use super::*;
+
+    fn entry(action_platform: Option<&str>) -> Entry {
+        let owner = zel_cmdline::Label::parse_canonical("//p:t").unwrap();
+        let mut action = Action::new(
+            owner.clone(),
+            "Genrule",
+            ActionKind::Symlink {
+                target_file: None,
+                target_path: None,
+                is_executable: false,
+            },
+        );
+        action.exec_platform = action_platform.map(str::to_string);
+        Entry {
+            action,
+            owner,
+            owner_kind: "genrule".to_string(),
+            cfg: BuildConfigurationKey::default(),
+            cfg_id: String::new(),
+            aspect: None,
+            synth: Synth::None,
+        }
+    }
+
+    #[test]
+    fn exec_platform_prefers_the_resolved_action_platform() {
+        assert_eq!(
+            exec_platform(&entry(Some("@@//plat:linux"))).as_deref(),
+            Some("@@//plat:linux")
+        );
+        assert_eq!(
+            exec_platform(&entry(None)).as_deref(),
+            Some("@@platforms//host:host")
+        );
     }
 }
