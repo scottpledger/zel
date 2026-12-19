@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! `DigestHashFunction`: the hash functions Bazel registers for `--digest_function`
-//! (`SHA-1`, `SHA-256`, `SHA-384`, `SHA-512` in `DigestHashFunction`, `BLAKE3` in
+//! (`SHA-1`, `SHA-256`, `SHA-384`, `SHA-512` in `DigestHashFunction`, `BLAKE3` and `GITSHA1` in
 //! `BazelHashFunctions`), each with its alternative spellings, plus from-scratch
 //! implementations of SHA-1, SHA-384/512 and BLAKE3 (SHA-256 comes from `zel_util`).
 
@@ -27,15 +27,18 @@ pub enum DigestFunction {
     Sha384,
     Sha512,
     Blake3,
+    /// `GitSha1HashFunction`: the Git blob object id, `sha1("blob <size>\0" + data)`.
+    GitSha1,
 }
 
 impl DigestFunction {
-    pub const ALL: [DigestFunction; 5] = [
+    pub const ALL: [DigestFunction; 6] = [
         DigestFunction::Sha1,
         DigestFunction::Sha256,
         DigestFunction::Sha384,
         DigestFunction::Sha512,
         DigestFunction::Blake3,
+        DigestFunction::GitSha1,
     ];
 
     /// Canonical name (`toString()`).
@@ -46,6 +49,7 @@ impl DigestFunction {
             DigestFunction::Sha384 => "SHA-384",
             DigestFunction::Sha512 => "SHA-512",
             DigestFunction::Blake3 => "BLAKE3",
+            DigestFunction::GitSha1 => "GITSHA1",
         }
     }
 
@@ -56,6 +60,7 @@ impl DigestFunction {
             DigestFunction::Sha384 => &["SHA-384", "SHA384", "sha384"],
             DigestFunction::Sha512 => &["SHA-512", "SHA512", "sha512"],
             DigestFunction::Blake3 => &["BLAKE3"],
+            DigestFunction::GitSha1 => &["GITSHA1"],
         }
     }
 
@@ -76,7 +81,7 @@ impl DigestFunction {
 
     pub fn digest_length(self) -> usize {
         match self {
-            DigestFunction::Sha1 => 20,
+            DigestFunction::Sha1 | DigestFunction::GitSha1 => 20,
             DigestFunction::Sha256 | DigestFunction::Blake3 => 32,
             DigestFunction::Sha384 => 48,
             DigestFunction::Sha512 => 64,
@@ -90,6 +95,12 @@ impl DigestFunction {
             DigestFunction::Sha384 => sha384(data).to_vec(),
             DigestFunction::Sha512 => sha512(data).to_vec(),
             DigestFunction::Blake3 => blake3(data).to_vec(),
+            DigestFunction::GitSha1 => {
+                // `GitSha1MessageDigest`: SHA-1 over `blob <decimal size>\0` and the payload.
+                let mut buf = format!("blob {}\0", data.len()).into_bytes();
+                buf.extend_from_slice(data);
+                sha1(&buf).to_vec()
+            }
         }
     }
 
@@ -616,6 +627,19 @@ mod tests {
     }
 
     #[test]
+    fn gitsha1_is_git_blob_hash() {
+        assert_eq!(DigestFunction::GitSha1.digest_length(), 20);
+        assert_eq!(
+            DigestFunction::GitSha1.hex(b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert_eq!(
+            DigestFunction::GitSha1.hex(b"hello\n"),
+            "ce013625030ba8dba906f756967f9e9ca394464a"
+        );
+    }
+
+    #[test]
     fn sha1_vectors() {
         assert_eq!(
             to_hex(&sha1(b"")),
@@ -711,7 +735,7 @@ mod tests {
         );
         assert_eq!(
             DigestFunction::parse("MD5").unwrap_err(),
-            "'MD5' is not a valid hash function. Possible values are: BLAKE3, SHA-1, SHA-256, SHA-384, SHA-512"
+            "'MD5' is not a valid hash function. Possible values are: BLAKE3, GITSHA1, SHA-1, SHA-256, SHA-384, SHA-512"
         );
         assert_eq!(DigestFunction::default(), DigestFunction::Sha256);
         for f in DigestFunction::ALL {
