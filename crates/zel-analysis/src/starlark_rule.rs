@@ -574,11 +574,11 @@ impl CtxState {
     /// A `BuildConfigurationValue` as seen by Starlark. A configuration with the rule's own
     /// output directory is the rule's `ctx.configuration`.
     fn configuration_value(&self, cfg: &BuildConfigurationKey) -> Value {
-        if cfg.mnemonic() == self.cfg.mnemonic() {
+        if *cfg == self.cfg {
             return Value::Host("configuration".into(), "0".into());
         }
         let mut others = self.configurations.lock().unwrap();
-        let idx = match others.iter().position(|c| c.mnemonic() == cfg.mnemonic()) {
+        let idx = match others.iter().position(|c| c == cfg) {
             Some(i) => i,
             None => {
                 others.push(cfg.clone());

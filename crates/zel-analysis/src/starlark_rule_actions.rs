@@ -175,7 +175,7 @@ fn host_method(
             }
             // `--stamp` defaults to false for `bazel build`.
             "stamp_binaries" => Ok(Value::Bool(
-                st.cfg
+                cfg
                     .options
                     .get("stamp")
                     .is_some_and(|v| parse_bazel_bool(v) == Some(true)),

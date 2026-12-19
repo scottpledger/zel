@@ -941,7 +941,7 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             // `BuildConfigurationValue.getLocalShellEnvironment`: the fixed part of the action
             // environment (the variables inherited from the client are only known at execution).
             "default_shell_env" => Ok(mk_dict(
-                st.cfg
+                cfg
                     .action_environment()
                     .fixed_env()
                     .iter()
@@ -950,7 +950,7 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             )),
             // `BuildConfigurationValue.getTestEnv`: the fixed variables of `--test_env`.
             "test_env" => Ok(mk_dict(
-                st.cfg
+                cfg
                     .test_action_environment()
                     .fixed_env()
                     .iter()

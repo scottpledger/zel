@@ -397,9 +397,12 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
     let rel = if pkg.is_empty() { format!("_objs/{}/{output_name}", label.name()) } else { format!("{pkg}/_objs/{}/{output_name}", label.name()) };
     // `configuration`: the compile output is rooted in that configuration's output directory.
     let cfg = cc_kw(pos, kw, 3, "configuration").and_then(|v| st.configuration_of(v));
-    let mut artifact = Artifact::derived_in_root_with_layout(
-        &cfg.as_ref().unwrap_or(&st.cfg).mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
-    );
+    let mut artifact = match &cfg {
+        Some(cfg) => st.derived_in(cfg, PathFragment::create(&rel)),
+        None => Artifact::derived_in_root_with_layout(
+            &st.cfg.mnemonic(), st.root(), PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+        ),
+    };
     artifact.owner_label = st.label.clone();
     Ok(file_value(&artifact))
 }
@@ -1391,6 +1394,23 @@ mod cc_native_tests {
             Value::Struct(s) => match s.get("path") { Ok(Value::String(p)) => p, o => panic!("{o:?}") },
             v => panic!("{v:?}"),
         };
+        // Configurations with the same output directory but different options stay distinct.
+        let mut same_dir = other_cfg.clone();
+        same_dir.user_defines.insert("k".into(), "v".into());
+        assert_ne!(same_dir, other_cfg);
+        let same_dir_value = st.configuration_value(&same_dir);
+        assert_ne!(same_dir_value, other);
+        assert_eq!(st.configuration_of(&same_dir_value), Some(same_dir.clone()));
+        assert_eq!(st.configuration_of(&other), Some(other_cfg.clone()));
+        // Methods read the value's own configuration.
+        let stamp = |v: &Value| {
+            host_method(&st, &mut EvalContext::default(), "configuration", "stamp_binaries", v, &[], &BTreeMap::new()).unwrap()
+        };
+        assert_eq!(stamp(&own), Value::Bool(false));
+        let mut stamped = other_cfg.clone();
+        stamped.options.insert("stamp".into(), "true".into());
+        let stamped_value = st.configuration_value(&stamped);
+        assert_eq!(stamp(&stamped_value), Value::Bool(true));
         assert!(bin(&own).contains(&st.cfg.mnemonic()));
         assert!(bin(&other).contains(&other_cfg.mnemonic()));
         assert!(!bin(&other).contains(&st.cfg.mnemonic()));
