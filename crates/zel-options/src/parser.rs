@@ -135,6 +135,9 @@ pub struct ParsedCommandOptions {
     pub raw_starlark_args: Vec<StarlarkOccurrence>,
     pub flag_aliases: BTreeMap<String, String>,
     pub parsed_options: BTreeMap<String, OptionValueDescription>,
+    /// Every parsed option occurrence in encounter order, including overridden ones, implicit
+    /// requirements and expansion options themselves (`OptionsParserImpl.parsedOptions`).
+    pub parsed_occurrences: Vec<ParsedOccurrence>,
     /// `Option '<old>' is deprecated: Use --<name> instead` for options given by their `oldName`.
     pub old_name_warnings: Vec<String>,
     /// Parser warnings (expansion value ignored, expansion override, implicit-default, etc.).
@@ -150,6 +153,19 @@ pub struct ParsedCommandOptions {
     /// Effective home directory for `~` expansion in `PathFragment`-based converters (`--client_env`
     /// `HOME` / `USERPROFILE` overriding process `HOME` / `USERPROFILE`).
     user_home: Option<String>,
+}
+
+/// One parsed option occurrence (`ParsedOptionDescription`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedOccurrence {
+    pub definition: &'static OptionDefinition,
+    pub priority: OptionPriority,
+    /// Unconverted value; `None` for booleans, void options and expansion options.
+    pub value: Option<String>,
+    /// The value of a plain boolean option.
+    pub bool_value: Option<bool>,
+    /// Written by the user: neither an expansion child nor an implicit requirement.
+    pub explicit: bool,
 }
 
 /// `--jobs` default (`auto` = `HOST_CPUS`, capped at `MAX_JOBS`); kept as a plain number for the
@@ -188,6 +204,7 @@ impl Default for ParsedCommandOptions {
             raw_starlark_args: Vec::new(),
             flag_aliases: BTreeMap::new(),
             parsed_options: BTreeMap::new(),
+            parsed_occurrences: Vec::new(),
             old_name_warnings: Vec::new(),
             warnings: Vec::new(),
             pre_double_dash_residue: Vec::new(),
@@ -1063,6 +1080,13 @@ impl ParsedCommandOptions {
                         }
                         Err(e) => return Err(e),
                     };
+                    self.parsed_occurrences.push(ParsedOccurrence {
+                        definition: def,
+                        priority: priority.clone(),
+                        value: None,
+                        bool_value: None,
+                        explicit: implicit_dependent.is_none() && expanded_from.is_none(),
+                    });
                     let exp_source = if source.is_empty() {
                         format!("expanded from option '--{}'", def.name)
                     } else {
@@ -1159,6 +1183,27 @@ impl ParsedCommandOptions {
                     _ => {}
                 }
             }
+
+            // `ParsedOptionDescription.getCanonicalForm`: booleans as `--[no]flag`, other values
+            // unconverted (`1` / `0` for the bare and negated forms of boolean-syntax options).
+            self.parsed_occurrences.push(ParsedOccurrence {
+                definition: def,
+                priority: priority.clone(),
+                value: (def.option_type != OptionType::Boolean
+                    && def.option_type != OptionType::Void)
+                    .then(|| {
+                        if is_negated_bool {
+                            "0".to_string()
+                        } else if inline_value.is_none() && def.uses_boolean_syntax() {
+                            "1".to_string()
+                        } else {
+                            raw_value.clone()
+                        }
+                    }),
+                bool_value: (def.option_type == OptionType::Boolean)
+                    .then(|| !is_negated_bool && converted.as_bool().unwrap_or(true)),
+                explicit: implicit_dependent.is_none() && expanded_from.is_none(),
+            });
 
             // Record into canonical flags unless this instance is an implicit requirement.
             if implicit_dependent.is_none() {

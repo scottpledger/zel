@@ -1536,6 +1536,29 @@ fn build_wrapped_command(args: &[String]) -> Command {
 ///
 /// `env`: when `Some`, the child environment is cleared and replaced by it. `cwd`: working
 /// directory. Output is captured unless the options redirect it to files.
+/// Marker payload on an `io::Error` returned by [`run`] when the wrapper subprocess itself could
+/// not be started (as opposed to errors raised while it was running).
+#[derive(Debug)]
+pub struct StartFailure(String);
+
+impl std::fmt::Display for StartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for StartFailure {}
+
+fn tag_start_failure(e: std::io::Error) -> std::io::Error {
+    let kind = e.kind();
+    std::io::Error::new(kind, StartFailure(e.to_string()))
+}
+
+/// True when `e` came from the subprocess failing to start in [`run`].
+pub fn is_start_failure(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|i| i.is::<StartFailure>())
+}
+
 pub fn run(
     opt: &ProcessWrapperOptions,
     env: Option<&std::collections::BTreeMap<String, String>>,
@@ -1593,9 +1616,9 @@ pub fn run(
         }
     }
     #[cfg(windows)]
-    let (mut win_job, mut child) = win_job::spawn_in_job(&mut cmd)?;
+    let (mut win_job, mut child) = win_job::spawn_in_job(&mut cmd).map_err(tag_start_failure)?;
     #[cfg(not(windows))]
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().map_err(tag_start_failure)?;
     let pid = child.id() as i32;
     #[cfg(target_os = "macos")]
     let mut exit_watcher = darwin_watch_child(pid)?;
