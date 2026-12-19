@@ -10,9 +10,11 @@ use crate::{ActionAnalysisMetadata, Runfiles, RunfilesSupport};
 use crate::{
     Artifact, ArtifactRoot, BuildConfigurationKey, BuildInfoTranslator, ConfiguredTarget,
     DefaultInfo, ExtraActionArtifactsProvider, ExtraActionSpec, IncompatiblePlatform,
-    InstrumentedFiles, JavaCompileSpec, NativeSetting, OutputGroupInfo, ParamFileWriteSpec,
-    RunEnvironment, SourceSymlinkManifestSpec,
+    InstrumentedFiles, JavaCompileSpec, NativeSetting, NestedArtifacts, OutputGroupInfo,
+    ParamFileWriteSpec, RunEnvironment, SourceSymlinkManifestSpec,
 };
+use std::collections::BTreeMap;
+use std::sync::Arc;
 use zel_cmdline::Label;
 use zel_util::serialization::{Decode, Encode, Reader, Result, SerializationError, Writer};
 
@@ -173,17 +175,64 @@ zel_util::auto_codec!(DefaultInfo {
 });
 impl Encode for OutputGroupInfo {
     fn encode(&self, w: &mut Writer) -> Result<()> {
-        Encode::encode(&self.groups, w)
+        Encode::encode(&self.groups, w)?;
+        w.write_usize(self.nested.len());
+        for (name, set) in &self.nested {
+            Encode::encode(name, w)?;
+            encode_nested(set, w)?;
+        }
+        Ok(())
     }
 }
+
 impl Decode for OutputGroupInfo {
     fn decode(r: &mut Reader<'_>) -> Result<Self> {
-        Ok(Self {
-            groups: Decode::decode(r)?,
-            nested: Default::default(),
-        })
+        let groups = Decode::decode(r)?;
+        let len = r.read_len()?;
+        let mut nested = BTreeMap::new();
+        for _ in 0..len {
+            let name = String::decode(r)?;
+            nested.insert(name, decode_nested(r)?);
+        }
+        Ok(Self { groups, nested })
     }
 }
+
+fn encode_nested(set: &Arc<NestedArtifacts>, w: &mut Writer) -> Result<()> {
+    w.write_arc(set, |n, w| {
+        Encode::encode(&n.direct, w)?;
+        w.write_usize(n.transitive.len());
+        for child in &n.transitive {
+            encode_nested(child, w)?;
+        }
+        Ok(())
+    })
+}
+
+/// A decoded node's id is structural (the high bit keeps it apart from live depset ids), so equal
+/// sets restored for different targets still share one `NamedSetOfFiles`.
+fn decode_nested(r: &mut Reader<'_>) -> Result<Arc<NestedArtifacts>> {
+    r.read_arc(|r| {
+        let direct = Vec::<Artifact>::decode(r)?;
+        let len = r.read_len()?;
+        let transitive = (0..len)
+            .map(|_| decode_nested(r))
+            .collect::<Result<Vec<_>>>()?;
+        let mut w = Writer::new();
+        Encode::encode(&direct, &mut w)?;
+        for child in &transitive {
+            w.write_u64(child.id);
+        }
+        let digest = zel_util::sha256::digest(&w.into_bytes());
+        let id = u64::from_le_bytes(digest[..8].try_into().unwrap()) | (1 << 63);
+        Ok(NestedArtifacts {
+            id,
+            direct,
+            transitive,
+        })
+    })
+}
+
 zel_util::auto_codec!(ExtraActionSpec {
     label,
     command,
@@ -802,6 +851,43 @@ mod tests {
         ct.exec_group_toolchain_targets
             .insert("g".into(), BTreeMap::from([("//t:type".to_string(), dep)]));
         ct
+    }
+
+    #[test]
+    fn nested_output_group_graphs_roundtrip_with_shared_identity() {
+        let l = label("//pkg:t");
+        let mut ct = ConfiguredTarget::new(
+            l.clone(),
+            BuildConfigurationKey::target("k8", "opt"),
+            "r".into(),
+        );
+        let shared = Arc::new(NestedArtifacts {
+            id: 7,
+            direct: vec![artifact(&l, "pkg/s1"), artifact(&l, "pkg/s2")],
+            transitive: vec![],
+        });
+        let top = |id, name: &str| {
+            Arc::new(NestedArtifacts {
+                id,
+                direct: vec![artifact(&l, name)],
+                transitive: vec![shared.clone()],
+            })
+        };
+        ct.output_groups.nested = BTreeMap::from([
+            ("g1".to_string(), top(8, "pkg/a")),
+            ("g2".to_string(), top(9, "pkg/b")),
+        ]);
+        let back = roundtrip(&ct);
+        let (g1, g2) = (
+            &back.output_groups.nested["g1"],
+            &back.output_groups.nested["g2"],
+        );
+        assert_eq!(g1.direct, vec![artifact(&l, "pkg/a")]);
+        assert_eq!(g2.direct, vec![artifact(&l, "pkg/b")]);
+        assert_eq!(g1.transitive[0].direct.len(), 2);
+        assert_eq!(g1.transitive[0].id, g2.transitive[0].id);
+        assert!(Arc::ptr_eq(&g1.transitive[0], &g2.transitive[0]));
+        assert_ne!(g1.id, g2.id);
     }
 
     #[test]
