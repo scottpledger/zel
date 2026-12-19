@@ -190,8 +190,8 @@ impl StarlarkList {
 
         if s < e && s < self.elements.len() {
             let slice_end = e.min(self.elements.len());
-            for i in s..slice_end {
-                if &self.elements[i] == item {
+            for (i, el) in self.elements.iter().enumerate().take(slice_end).skip(s) {
+                if el == item {
                     return Ok(i as i64);
                 }
             }

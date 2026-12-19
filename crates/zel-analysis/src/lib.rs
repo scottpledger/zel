@@ -934,8 +934,10 @@ impl BuildConfigurationKey {
         let host_platform = native("host_platform")
             .filter(|p| !p.is_empty())
             .unwrap_or_else(|| "@@platforms//host:host".to_string());
-        out.transition_baseline
-            .insert(KEY.to_string(), Some(render_list(&[host_platform.clone()])));
+        out.transition_baseline.insert(
+            KEY.to_string(),
+            Some(render_list(std::slice::from_ref(&host_platform))),
+        );
         out.platforms = vec![exec_platform.to_string()];
         let new = render_list(&out.platforms);
         if out.transition_baseline[KEY].as_deref() == Some(new.as_str()) {

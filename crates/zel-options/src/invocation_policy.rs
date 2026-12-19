@@ -279,7 +279,7 @@ pub fn base64_decode_strict(input: &str) -> Result<Vec<u8>, String> {
     let clean: String = input.chars().filter(|c| !c.is_whitespace()).collect();
     let body = clean.trim_end_matches('=');
     let pad = clean.len() - body.len();
-    if clean.len() % 4 != 0 || pad > 2 || body.contains('=') {
+    if !clean.len().is_multiple_of(4) || pad > 2 || body.contains('=') {
         return Err("Invalid base64 input".to_string());
     }
     base64_decode(body)

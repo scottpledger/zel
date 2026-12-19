@@ -94,7 +94,7 @@ impl<'a> Rd<'a> {
         Ok(n as usize)
     }
     fn bit_vector(&mut self, n: usize) -> Result<Vec<bool>, String> {
-        let bytes = self.bytes((n + 7) / 8)?;
+        let bytes = self.bytes(n.div_ceil(8))?;
         Ok((0..n)
             .map(|i| bytes[i / 8] & (0x80 >> (i % 8)) != 0)
             .collect())
@@ -452,7 +452,7 @@ fn read_files_info(r: &mut Rd) -> Result<Vec<FileRec>, String> {
                 }
                 let mut units: Vec<u16> = Vec::new();
                 let mut idx = 0usize;
-                for ch in rest.chunks_exact(2) {
+                for ch in rest.as_chunks::<2>().0 {
                     let u = u16::from_le_bytes([ch[0], ch[1]]);
                     if u == 0 {
                         if idx >= n {

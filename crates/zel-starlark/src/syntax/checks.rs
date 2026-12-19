@@ -715,7 +715,7 @@ fn edit_distance(s1: &str, s2: &str, max: usize) -> Option<usize> {
 /// Port of `SpellChecker.didYouMean`: `" (did you mean 'x'?)"` or `""`.
 pub fn did_you_mean<'a>(input: &str, words: impl IntoIterator<Item = &'a str>) -> String {
     let mut best: Option<&str> = None;
-    let mut best_distance = std::cmp::min(5, (input.chars().count() + 1) / 2);
+    let mut best_distance = std::cmp::min(5, input.chars().count().div_ceil(2));
     let lower = input.to_lowercase();
     for cand in words {
         if let Some(d) = edit_distance(&lower, &cand.to_lowercase(), best_distance) {

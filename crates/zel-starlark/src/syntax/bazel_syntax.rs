@@ -622,8 +622,8 @@ impl Lexer {
         let off = offset.clamp(0, self.size as isize) as usize;
         // Greatest line >= 1 whose start <= off.
         let mut line = 1;
-        for l in 1..self.linestart.len() {
-            if self.linestart[l] <= off {
+        for (l, &start) in self.linestart.iter().enumerate().skip(1) {
+            if start <= off {
                 line = l;
             } else {
                 break;
@@ -918,12 +918,10 @@ impl Lexer {
                         return;
                     }
                 }
-                '\'' | '"' => {
-                    if c == quot {
-                        self.set_token(TK::String, literal_start, self.pos as isize);
-                        self.value = Val::Text(self.slice(content_start, self.pos - 1));
-                        return;
-                    }
+                '\'' | '"' if c == quot => {
+                    self.set_token(TK::String, literal_start, self.pos as isize);
+                    self.value = Val::Text(self.slice(content_start, self.pos - 1));
+                    return;
                 }
                 _ => {}
             }

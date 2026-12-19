@@ -522,8 +522,8 @@ impl Parser<'_> {
     fn context(&self, from: usize) -> String {
         let max = std::cmp::min(self.tokens.len() - 1, from + 3);
         let mut parts = Vec::new();
-        for i in from..max {
-            parts.push(self.tokens[i].to_string());
+        for tok in self.tokens.iter().take(max).skip(from) {
+            parts.push(tok.to_string());
         }
         parts.join(" ")
     }

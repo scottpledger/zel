@@ -2309,7 +2309,12 @@ consumer = rule(implementation = _consumer, attrs = {
     let ordinary = r.loader().load_bzl_export(&file, "ordinary").unwrap();
     let output = Label::parse_canonical("//:out.txt").unwrap();
     let decorated = r
-        .analyze_with_aspects(&output, &cfg, &[asp.clone()], &Default::default())
+        .analyze_with_aspects(
+            &output,
+            &cfg,
+            std::slice::from_ref(&asp),
+            &Default::default(),
+        )
         .unwrap();
     assert_eq!(decorated.label, output);
     assert!(decorated.aspect_name.is_some());

@@ -1268,11 +1268,12 @@ impl ParsedCommandOptions {
                             && existing.expanded_from.is_none()
                             && expanded_from.is_some()
                         {
-                            let ef = expanded_from.unwrap();
-                            let prev_clf = existing.command_line_form.as_deref().unwrap_or("");
-                            self.warnings.push(format!(
-                                "option '--{ef}' was expanded and now overrides the explicit option {prev_clf} with {command_line_form}"
-                            ));
+                            if let Some(ef) = expanded_from {
+                                let prev_clf = existing.command_line_form.as_deref().unwrap_or("");
+                                self.warnings.push(format!(
+                                    "option '--{ef}' was expanded and now overrides the explicit option {prev_clf} with {command_line_form}"
+                                ));
+                            }
                         }
                     }
                     existing.raw_values = vec![raw_value.clone()];

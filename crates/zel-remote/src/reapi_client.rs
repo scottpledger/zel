@@ -2339,7 +2339,9 @@ mod tests {
         assert_eq!(c.download_blob(&bd, &meta()).unwrap(), big);
         assert_eq!(s.compressed_bytestream_reads(), 1);
         assert_eq!(c.download_blob(&sd, &meta()).unwrap(), small);
-        let m = c.batch_read_blobs(&[sd.clone()], &meta()).unwrap();
+        let m = c
+            .batch_read_blobs(std::slice::from_ref(&sd), &meta())
+            .unwrap();
         assert_eq!(m[&sd], small);
         // Missing blob -> NotFound.
         let nd = c.cfg.digest_fn.digest(b"never uploaded");
@@ -2491,7 +2493,8 @@ mod tests {
         s.inject_fault("FindMissingBlobs", GrpcStatus::new(code::ABORTED, "flaky"));
         let d = c.cfg.digest_fn.digest(b"zz");
         assert_eq!(
-            c.find_missing_blobs(&[d.clone()], &meta()).unwrap(),
+            c.find_missing_blobs(std::slice::from_ref(&d), &meta())
+                .unwrap(),
             vec![d.clone()]
         );
         assert_eq!(s.request_count("FindMissingBlobs"), 3);

@@ -1045,10 +1045,8 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return bad(&d.kind);
             }
         }
-        "label" | "output" => {
-            if !matches!(a, AttrVal::Str(_) | AttrVal::Label(_)) {
-                return bad("string");
-            }
+        "label" | "output" if !matches!(a, AttrVal::Str(_) | AttrVal::Label(_)) => {
+            return bad("string");
         }
         _ => {}
     }
