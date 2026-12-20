@@ -3147,7 +3147,7 @@ bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
     let e = r
         .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
         .unwrap_err();
-    assert!(e.to_string().contains("declared by the subrule"), "{e}");
+    assert!(e.clone().contains("declared by the subrule"), "{e}");
 }
 
 #[test]
@@ -5430,7 +5430,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_named = ws
         .analyze("//:bad_named_artifact")
         .expect_err("named `artifact = ...` must be rejected as positional-only");
-    let msg_named = err_named.to_string();
+    let msg_named = err_named.clone();
     assert!(
         msg_named.contains(
             "is_tree_artifact() got named argument for positional-only parameter 'artifact'"
@@ -5441,7 +5441,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_unknown = ws
         .analyze("//:bad_unknown_kw")
         .expect_err("unknown keyword `file = ...` must be rejected");
-    let msg_unknown = err_unknown.to_string();
+    let msg_unknown = err_unknown.clone();
     assert!(
         msg_unknown.contains("is_tree_artifact() got unexpected keyword argument 'file'"),
         "unexpected error for unknown keyword `file`: {msg_unknown}"
@@ -7084,7 +7084,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "/usr/bin/strip|no-remote|/usr/bin/clang"
     );
 
-    let err = ws.analyze("//:bad_unconfigured").unwrap_err().to_string();
+    let err = ws.analyze("//:bad_unconfigured").unwrap_err().clone();
     assert!(
         err.contains(
             "Action unregistered-action does not have an enabled configuration in the toolchain."
@@ -7092,7 +7092,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "unexpected error: {err}"
     );
 
-    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().to_string();
+    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().clone();
     assert!(
         no_tool_err.contains(
             "Matching tool for action empty-tool not found for given feature configuration"
@@ -7285,7 +7285,7 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
-    let err = ws.analyze("//inc:bad").unwrap_err().to_string();
+    let err = ws.analyze("//inc:bad").unwrap_err().clone();
     assert!(
         err.contains("want 'Target or NoneType'"),
         "unexpected error: {err}"
@@ -7358,25 +7358,25 @@ r(name = "bad_param", mode = "bad_param")
         .iter()
         .any(|a| a.mnemonic == "StarlarkMapActionTemplate"));
 
-    let orphan_err = ws.analyze("//:orphan").unwrap_err().to_string();
+    let orphan_err = ws.analyze("//:orphan").unwrap_err().clone();
     assert!(
         orphan_err.contains("have no generating action"),
         "unexpected error: {orphan_err}"
     );
 
-    let in_err = ws.analyze("//:empty_in").unwrap_err().to_string();
+    let in_err = ws.analyze("//:empty_in").unwrap_err().clone();
     assert!(
         in_err.contains("requires at least one input"),
         "unexpected error: {in_err}"
     );
 
-    let out_err = ws.analyze("//:empty_out").unwrap_err().to_string();
+    let out_err = ws.analyze("//:empty_out").unwrap_err().clone();
     assert!(
         out_err.contains("requires at least one output"),
         "unexpected error: {out_err}"
     );
 
-    let param_err = ws.analyze("//:bad_param").unwrap_err().to_string();
+    let param_err = ws.analyze("//:bad_param").unwrap_err().clone();
     assert!(
         param_err.contains("Expected one of [bool, int, string]"),
         "unexpected error: {param_err}"
@@ -7390,7 +7390,7 @@ r(name = "bad_param", mode = "bad_param")
     let flag_err = res
         .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
         .unwrap_err()
-        .to_string();
+        .clone();
     assert!(
         flag_err.contains("--experimental_allow_map_directory"),
         "unexpected error: {flag_err}"

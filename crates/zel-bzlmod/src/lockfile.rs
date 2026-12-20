@@ -246,7 +246,7 @@ impl Lockfile {
                 (
                     u.clone(),
                     Json::str(match h {
-                        Some(h) => h.to_string(),
+                        Some(h) => h.clone(),
                         None => NOT_FOUND_MARKER.to_string(),
                     }),
                 )

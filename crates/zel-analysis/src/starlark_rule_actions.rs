@@ -1630,7 +1630,7 @@ fn run_action(
                 // `StarlarkActionFactory.runShell`: the sequence is the whole command line
                 // (`SpawnAction.Builder.setShellCommand(List<String>)`).
                 let items = match cmd {
-                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
+                    Value::List(l) => l.lock().unwrap().elements.clone(),
                     Value::Tuple(t) => t.clone(),
                     _ => unreachable!(),
                 };

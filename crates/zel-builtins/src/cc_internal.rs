@@ -994,7 +994,7 @@ fn allowlist_entry(v: &Value) -> Result<(String, String), StarlarkError> {
     };
     match v {
         Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
-            (Value::String(a), Value::String(b)) => Ok((a.to_string(), b.to_string())),
+            (Value::String(a), Value::String(b)) => Ok((a.clone(), b.clone())),
             _ => Err(bad()),
         },
         _ => Err(bad()),

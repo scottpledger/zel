@@ -366,7 +366,7 @@ impl BazelrcConfig {
                     } else {
                         target_pf
                     };
-                    (fs_pf, import_target_str.to_string())
+                    (fs_pf, import_target_str.clone())
                 };
 
                 // Import cycles are exact string matches on the path pushed onto `import_stack`.

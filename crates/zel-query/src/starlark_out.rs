@@ -882,7 +882,7 @@ pub(crate) fn run(
                 if let Some(attr) = op.strip_prefix("attr:file.") {
                     return match attr {
                         "path" => Ok(Value::String(art.exec_path.path_string().to_string())),
-                        "short_path" => Ok(Value::String(art.short_path().to_string())),
+                        "short_path" => Ok(Value::String(art.short_path().clone())),
                         "is_source" => Ok(Value::Bool(art.is_source)),
                         "basename" => Ok(Value::String(art.exec_path.base_name().to_string())),
                         "dirname" => Ok(Value::String(
