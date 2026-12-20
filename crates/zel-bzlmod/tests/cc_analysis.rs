@@ -68,7 +68,7 @@ fn analyze_cc_binary() {
     let t = Instant::now();
     let s = Session::open(cfg).unwrap_or_else(|e| panic!("{}", e.message));
     eprintln!("session open: {:?}", t.elapsed());
-    let resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(s.rt.clone()));
+    let resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(s.rt));
     let lcfg = zel_packages::LoaderConfig::new(
         Arc::new(zel_vfs::LocalFileSystem::new(
             zel_vfs::DigestHashFunction::Sha256,

@@ -527,12 +527,7 @@ mod tests {
         let leaf =
             Arc::new(Depset::new(DepsetOrder::Default, vec![s("a"), s("b")], vec![]).unwrap());
         let root = Arc::new(
-            Depset::new(
-                DepsetOrder::Default,
-                vec![s("c")],
-                vec![leaf.clone(), leaf.clone()],
-            )
-            .unwrap(),
+            Depset::new(DepsetOrder::Default, vec![s("c")], vec![leaf.clone(), leaf]).unwrap(),
         );
         let value = Value::Depset(root.clone());
         let Value::Depset(back) = roundtrip(&value) else {
@@ -547,12 +542,7 @@ mod tests {
         };
         assert_eq!(back.id, again.id);
         // A restored depset nested inside a new one still flattens/deduplicates correctly.
-        let combined = Depset::new(
-            DepsetOrder::Default,
-            vec![s("d")],
-            vec![back.clone(), again.clone()],
-        )
-        .unwrap();
+        let combined = Depset::new(DepsetOrder::Default, vec![s("d")], vec![back, again]).unwrap();
         assert_eq!(combined.to_list().len(), 4);
     }
 

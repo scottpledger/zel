@@ -49,8 +49,8 @@ test_suite(name = "suite_small", tags = ["manual", "+small"])
 
     let resolver = PatternResolver::new(
         PackageLoader::new(LoaderConfig::new(
-            fs.clone(),
-            Arc::new(SimpleRepoResolver::new(root.clone())),
+            fs,
+            Arc::new(SimpleRepoResolver::new(root)),
         )),
         PathFragment::empty(),
     );

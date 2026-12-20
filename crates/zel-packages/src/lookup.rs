@@ -559,7 +559,7 @@ impl PackageLookupConfig {
         // Examine directories pkg/seg0, pkg/seg0/seg1, ... (all but the file itself); the deepest
         // existing sub-package wins.
         let mut found: Option<(usize, PathFragment)> = None;
-        let mut cur = pkg_frag.clone();
+        let mut cur = pkg_frag;
         for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
             cur = cur.get_relative_str(seg);
             let Ok(id) = PackageIdentifier::create(
@@ -589,8 +589,7 @@ impl PackageLookupConfig {
         // enclosing package lives under a different package path root than the label's package,
         // suggest `--deleted_packages` instead of moving the colon.
         let pkg_root = self.package_root_of(label.package_identifier());
-        let sub_root =
-            self.package_root_of(&PackageIdentifier::create(repo.clone(), sub.clone()).ok()?);
+        let sub_root = self.package_root_of(&PackageIdentifier::create(repo.clone(), sub).ok()?);
         if pkg_root == sub_root {
             let colon_prefix = if repo.is_main() { "//" } else { "" };
             message.push_str(&format!(
@@ -737,7 +736,7 @@ mod tests {
         touch(&fs, "/ws/a/BUILD");
         touch(&fs, "/other/a/sub/BUILD");
         let mut cfg = PackageLookupConfig {
-            fs: fs.clone(),
+            fs,
             resolver: Arc::new(TwoRepoResolver),
             deleted_packages: BTreeSet::new(),
             package_roots: Vec::new(),

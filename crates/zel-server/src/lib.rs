@@ -1135,10 +1135,7 @@ impl BlazeRuntime {
                 crate::query_cmd::emit_deprecation_warnings(command, cmd_args, &mut stderr);
                 writeln_bytes(
                     &mut stderr,
-                    &format!(
-                        "ERROR: {}",
-                        downloader_config_error.clone().unwrap_or_default()
-                    ),
+                    &format!("ERROR: {}", downloader_config_error.unwrap_or_default()),
                 );
                 ExitCode::COMMAND_LINE_ERROR
             }
@@ -1280,6 +1277,14 @@ impl BlazeRuntime {
             self.invalidate_analysis_cache();
             *self.last_build_options.lock().unwrap() = None;
             *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
+        }
+
+        // Streamed stdout the daemon has not drained yet goes ahead of the rest of the output.
+        let pending_stdout = crate::live::take_pending_stdout();
+        if !pending_stdout.is_empty() {
+            let mut merged = pending_stdout;
+            merged.extend_from_slice(&stdout);
+            stdout = merged;
         }
 
         // Output base bookkeeping: `command.log` (output of the last command) and the server log

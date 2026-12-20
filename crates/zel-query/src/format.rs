@@ -106,6 +106,58 @@ impl LabelPrinter {
     }
 }
 
+/// Receives output as it is produced (`StreamedFormatter` writing to the client while the
+/// result is still being formatted).
+pub type StreamSink = Box<dyn FnMut(&[u8])>;
+
+thread_local! {
+    static STREAM_SINK: std::cell::RefCell<Option<StreamSink>> = const { std::cell::RefCell::new(None) };
+    static STREAM_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs (or clears) the sink that streaming-capable formatters flush to. Streaming only
+/// happens while a [`StreamGuard`] is alive, so only commands that print straight to the client
+/// (and not to `--output_file` or a wrapper) opt in.
+pub fn set_stream_sink(sink: Option<StreamSink>) {
+    STREAM_SINK.with(|s| *s.borrow_mut() = sink);
+}
+
+/// Enables streaming for the current thread until dropped.
+pub struct StreamGuard(bool);
+
+impl StreamGuard {
+    pub fn enable() -> StreamGuard {
+        StreamGuard(STREAM_ENABLED.with(|e| e.replace(true)))
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        STREAM_ENABLED.with(|e| e.set(self.0));
+    }
+}
+
+/// Chunk size at which a streaming formatter hands accumulated output to the sink.
+const STREAM_CHUNK: usize = 4096;
+
+/// `--order_output=no` streams results as they are formatted: flushes `out` to the sink once it
+/// is large enough. A no-op unless streaming is enabled, a sink is installed and the order is
+/// `no` (ordered output needs the whole result first).
+fn maybe_stream(opts: &FormatOpts, out: &mut String) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(|e| e.get())
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out.as_bytes());
+            out.clear();
+        }
+    });
+}
+
 thread_local! {
     static PRINTER: std::cell::RefCell<LabelPrinter> = std::cell::RefCell::new(LabelPrinter::default());
 }
@@ -379,19 +431,20 @@ pub fn format_targets(
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
                 if opts.output == "label_kind" {
-                    let info = env.info(&n.label).map_err(|e| e.clone())?;
+                    let info = env.info(&n.label)?;
                     out.push_str(&kind_of(&info, opts));
                     out.push(' ');
                 }
                 out.push_str(&lp(&n.label));
                 out.push_str(lt);
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
         "location" => {
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let loc = if let Some(ref_pkg) = env.fake_load_targets.borrow().get(&n.label) {
                     crate::target_env::fake_load_target_location(ref_pkg, opts.relative_locations)
                 } else {
@@ -404,6 +457,7 @@ pub fn format_targets(
                     lp(&n.label),
                     lt
                 ));
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
@@ -426,7 +480,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut printed: BTreeSet<Label> = BTreeSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 if let Target::PackageGroup { label, packages } = &info.target {
                     if !printed.insert(label.clone()) {
                         continue;
@@ -514,7 +568,7 @@ pub fn format_targets(
             let mut qr = Msg::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 qr.rmsg(1, "target", tp);
             }
@@ -524,7 +578,7 @@ pub fn format_targets(
             let mut out = Vec::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.extend(tp.encode_delimited());
             }
@@ -534,7 +588,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.push_str(&tp.to_json_compact());
                 out.push('\n');
@@ -1429,7 +1483,7 @@ fn xml_output(
 ) -> Result<String, String> {
     let mut root = XmlEl::new("query").attr("version", "2");
     for n in order_nodes(env, nodes, opts, false) {
-        let info = env.info(&n.label).map_err(|e| e.clone())?;
+        let info = env.info(&n.label)?;
         let mut el = match &info.target {
             Target::Rule(r) => {
                 let class = r.rule_class.clone();
@@ -1477,7 +1531,7 @@ fn xml_output(
                             }
                             le.children.push(ex);
                             le.children.push(lt_);
-                            le.set("name", a.name.clone());
+                            le.set("name", a.name);
                             el.children.push(le);
                             continue;
                         }
@@ -1485,7 +1539,7 @@ fn xml_output(
                         if a.null_default && ve.name == "string" {
                             ve.attrs.remove("value");
                         }
-                        ve.set("name", a.name.clone());
+                        ve.set("name", a.name);
                         el.children.push(ve);
                     }
                 }
@@ -2307,7 +2361,7 @@ pub fn try_target_proto_ex(
                     };
                     let msg = attribute_proto_with_aspect(&asp_entry, v.as_ref(), None, src_opt);
                     if seen_asp_attr_bytes.insert(msg.encode()) {
-                        asp_msgs.push((asp_entry.name.clone(), msg));
+                        asp_msgs.push((asp_entry.name, msg));
                     }
                 }
                 asp_msgs.sort_by(|a, b| a.0.cmp(&b.0));

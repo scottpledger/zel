@@ -257,6 +257,8 @@ impl BlazeRuntime {
             let mut seen_pats = std::collections::HashSet::new();
             pats.retain(|p| !(p.starts_with('$') && p.len() > 1) && seen_pats.insert(p.clone()));
             // With an empty expression there are no top-level targets, whatever the universe.
+            // `qopts` is used again below (by reference), so this clone is required.
+            #[allow(clippy::redundant_clone)]
             let top = if qopts.universe_scope.is_empty() || expr.trim().is_empty() {
                 pats
             } else {

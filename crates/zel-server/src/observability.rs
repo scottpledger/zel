@@ -3227,7 +3227,7 @@ impl BuildObserver {
                 let mut ps =
                     Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics.WorkerPoolStats");
                 ps.set_int("hash", hash as i32 as i64);
-                ps.set_str("mnemonic", now.mnemonic.clone());
+                ps.set_str("mnemonic", now.mnemonic);
                 ps.set_int("created_count", created as i64);
                 // The reason a worker was destroyed is not tracked.
                 ps.set_int("destroyed_count", destroyed as i64);

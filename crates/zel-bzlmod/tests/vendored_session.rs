@@ -98,7 +98,7 @@ fn fetch_all_repos_from_vendored_registry() {
         std::sync::Arc::new(zel_vfs::LocalFileSystem::new(
             zel_vfs::DigestHashFunction::Sha256,
         )),
-        resolver.clone(),
+        resolver,
     );
     let loader = zel_packages::PackageLoader::new(cfg);
     let entries = [

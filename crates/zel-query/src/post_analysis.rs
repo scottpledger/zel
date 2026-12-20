@@ -684,7 +684,7 @@ impl<'a> PostEnv<'a> {
             &|failing: &str| {
                 let fl = Label::parse_canonical(failing).ok()?;
                 match self.tenv.info(&fl).ok().map(|i| i.target.clone()) {
-                    Some(Target::Rule(r)) => r.extra.location.clone(),
+                    Some(Target::Rule(r)) => r.extra.location,
                     _ => None,
                 }
             },

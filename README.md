@@ -30,6 +30,20 @@ Zel is organized as a Rust workspace under `crates/` (one crate per row below). 
 | `zel-client` | The `zel` CLI client: workspace discovery, server lifecycle, built-in Bazelisk launcher |
 | `zel-ffi-bridge` | C-ABI/JNI bridge exposing selected Rust crates (`zel-vfs`, `zel-cmdline`, `zel-skyframe`, `zel-util`) to Java callers |
 
+## Installing a release
+
+Both installers download the release binary for your platform and refuse to install it unless its published SHA-256 matches.
+
+```sh
+# Linux and macOS (installs to ~/.local/bin; set ZEL_VERSION, ZEL_INSTALL_DIR, ZEL_INSTALL_BAZEL=1 to customize)
+curl -fsSL https://raw.githubusercontent.com/scottpledger/zel/main/scripts/install/install.sh | sh
+```
+
+```powershell
+# Windows (installs to %LOCALAPPDATA%\zel\bin)
+irm https://raw.githubusercontent.com/scottpledger/zel/main/scripts/install/install.ps1 | iex
+```
+
 ## Building & Testing
 
 ### With Cargo

@@ -1973,7 +1973,7 @@ fn dispatch_object_inner(
     if !is_method {
         return match member {
             "name" if kind != "module_ctx" => Ok(str_value(&data.name)),
-            "attr" if kind != "module_ctx" => Ok(data.attr.clone()),
+            "attr" if kind != "module_ctx" => Ok(data.attr),
             "os" => {
                 if crate::workspace_log::enabled() {
                     crate::workspace_log::write(&crate::workspace_log::event(
@@ -1992,11 +1992,11 @@ fn dispatch_object_inner(
             }
             "workspace_root" if kind != "module_ctx" => Ok(path_value(&rt.opts.workspace_root)),
             "original_name" if kind != "module_ctx" => Ok(str_value(&data.original_name)),
-            "modules" if kind == "module_ctx" => Ok(data.modules.clone()),
+            "modules" if kind == "module_ctx" => Ok(data.modules),
             "root_module_has_non_dev_dependency" if kind == "module_ctx" => {
                 Ok(Value::Bool(data.root_has_non_dev))
             }
-            "facts" if kind == "module_ctx" => Ok(data.facts.clone()),
+            "facts" if kind == "module_ctx" => Ok(data.facts),
             "is_isolated" if kind == "module_ctx" && rt.opts.isolated_extension_usages => {
                 Ok(Value::Bool(data.is_isolated))
             }
@@ -2536,7 +2536,7 @@ fn dispatch_object_inner(
                 executable: if extract_after { false } else { executable },
                 canonical_id,
                 context: urls.first().cloned().unwrap_or_default(),
-                archive_type: type_suffix.clone().unwrap_or_default(),
+                archive_type: type_suffix.unwrap_or_default(),
                 // Only extracted archives are never touched by the rule afterwards.
                 may_hardlink: extract_after,
             };
@@ -2556,7 +2556,7 @@ fn dispatch_object_inner(
             let pd = PendingDownload {
                 owner: idx,
                 receiver: None,
-                output: output.clone(),
+                output,
                 target: target.clone(),
                 allow_fail,
                 extract_after,
@@ -2564,7 +2564,7 @@ fn dispatch_object_inner(
                 extract_opts,
                 deferred,
                 canonical: data.canonical.clone(),
-                urls: urls.clone(),
+                urls,
                 report_cache_hit: data.kind == CtxKind::Repository,
             };
             if !block {
@@ -2994,7 +2994,7 @@ fn dispatch_object_inner(
             Ok(Value::Host("repo_metadata".into(), id.to_string()))
         }
         "extension_metadata" if kind == "module_ctx" => {
-            rt.host_dispatch(ctx, "extension_metadata", args.to_vec(), kw.clone())
+            rt.host_dispatch(ctx, "extension_metadata", args.to_vec(), kw)
         }
         other => err(format!(
             "{NOFN}'{kind}' value has no field or method '{other}'"
@@ -3650,7 +3650,7 @@ mod tests {
     fn file_bytes_round_trip_through_string() {
         let all: Vec<u8> = (0..=255u8).collect();
         for bytes in [
-            all.clone(),
+            all,
             b"caf\xc3\xa9 ok".to_vec(),
             b"\xff\xfe\xc3".to_vec(),
             b"a\xe2\x82".to_vec(),

@@ -152,9 +152,8 @@ pub fn parse_instances_flag_opt(
     if value == "auto" || value == "null" {
         return Ok(Some((name, default_auto)));
     }
-    let converted = zel_util::resource_converter::IntegerSpec::WORKER_VALUE
-        .convert_detected(value)
-        .map_err(|e| e.clone())?;
+    let converted =
+        zel_util::resource_converter::IntegerSpec::WORKER_VALUE.convert_detected(value)?;
     Ok(Some((name, usize::try_from(converted).unwrap_or(0))))
 }
 
@@ -1613,7 +1612,7 @@ impl WorkerProcess {
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
             pending_kill: AtomicBool::new(false),
-            cgroup_factory: cgroup_factory.clone(),
+            cgroup_factory,
             last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
@@ -3268,7 +3267,7 @@ impl WorkerSpawnRunner {
         }
         result.wall_time_ms = started.elapsed().as_millis() as u64;
         result.executed_command = Some(ExecutedCommand {
-            argv: key.args.clone(),
+            argv: key.args,
             env,
             cwd: self.exec_root.to_string_lossy().into_owned(),
             debug_output: None,

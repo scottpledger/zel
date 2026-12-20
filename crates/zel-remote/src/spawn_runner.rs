@@ -1240,6 +1240,7 @@ impl RemoteSpawnRunner {
                 action_id: action_digest.hash.clone(),
                 mnemonic: spawn.mnemonic.clone(),
                 target_id: spawn.owner_label.clone(),
+                cancel: None,
             },
             command_bytes,
             action_bytes,
@@ -1878,7 +1879,14 @@ impl RemoteSpawnRunner {
 
     /// Uploads a locally produced result (`exit_code == 0`) to the disk and/or remote cache
     /// (`UploadManifest` + `CombinedCache`).
-    fn upload_result(&self, ra: &RemoteAction, spawn: &Spawn, execroot: &Path, res: &SpawnResult) {
+    fn upload_result(
+        &self,
+        ra: &RemoteAction,
+        spawn: &Spawn,
+        execroot: &Path,
+        res: &SpawnResult,
+        finished_at: std::time::SystemTime,
+    ) {
         if res.exit_code != 0 || res.status != SpawnStatus::Success {
             return;
         }
@@ -1903,6 +1911,29 @@ impl RemoteSpawnRunner {
             exit_code: res.exit_code,
             ..Default::default()
         };
+        // `UploadManifest.create`: when the wall time is known, the local execution window is
+        // recorded as the worker/execution start and completion timestamps. The window ends when
+        // the execution returned and spans the reported wall time, so sandbox setup or retries
+        // before the measured run don't push the completion into the past.
+        if res.wall_time_ms != 0 {
+            let to_ts = |t: std::time::SystemTime| {
+                let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+                Timestamp {
+                    seconds: d.as_secs() as i64,
+                    nanos: d.subsec_nanos() as i32,
+                }
+            };
+            let wall = std::time::Duration::from_millis(res.wall_time_ms);
+            let start = to_ts(finished_at.checked_sub(wall).unwrap_or(finished_at));
+            let done = to_ts(finished_at);
+            ar.execution_metadata = Some(ExecutedActionMetadata {
+                worker_start_timestamp: Some(start.clone()),
+                execution_start_timestamp: Some(start),
+                execution_completed_timestamp: Some(done.clone()),
+                worker_completed_timestamp: Some(done),
+                ..Default::default()
+            });
+        }
         let f = self.opts.digest_fn;
         let allow_abs = self.allows_absolute_symlinks();
         let trees = tree_outputs(spawn);
@@ -2197,7 +2228,13 @@ impl RemoteSpawnRunner {
                 }
             }
             if let Some(ra) = ra {
-                self.upload_result(ra, spawn, Path::new(execroot.path_string()), &res);
+                self.upload_result(
+                    ra,
+                    spawn,
+                    Path::new(execroot.path_string()),
+                    &res,
+                    std::time::SystemTime::now(),
+                );
             }
         }
         Ok(res)
@@ -2328,7 +2365,7 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let ra = match self.build_action(spawn, &root) {
+        let mut ra = match self.build_action(spawn, &root) {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2336,6 +2373,9 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
+        // RPCs made for this spawn abort mid-flight when its branch is cancelled (the losing
+        // side of a dynamic-execution race, or the command itself).
+        ra.meta.cancel = mode.hooks.cancel.clone();
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
@@ -2463,6 +2503,9 @@ impl RemoteSpawnRunner {
                                 ..Default::default()
                             });
                         }
+                        Err(e) if e.is_cancelled_by_caller() => {
+                            return Err(zel_sandbox::cancelled_error())
+                        }
                         Err(e) if e.is_credential_helper_error() => {
                             return Ok(self.failed_with_code(
                                 format!("Credential helper failed: {e}"),
@@ -2501,6 +2544,7 @@ impl RemoteSpawnRunner {
                 }
             }
             Ok(None) => {}
+            Err(e) if e.is_cancelled_by_caller() => return Err(zel_sandbox::cancelled_error()),
             Err(e) if e.is_credential_helper_error() => {
                 return Ok(self.failed_with_code(
                     format!("Credential helper failed: {e}"),
@@ -2656,6 +2700,9 @@ impl RemoteSpawnRunner {
                                     ..Default::default()
                                 });
                             }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
+                            }
                             Err(e)
                                 if cached
                                     && !retried_stale_exec_cache
@@ -2664,6 +2711,9 @@ impl RemoteSpawnRunner {
                                 retried_stale_exec_cache = true;
                                 skip_cache = true;
                                 continue;
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e) => {
                                 if self.opts.local_fallback
@@ -2701,6 +2751,9 @@ impl RemoteSpawnRunner {
                                 return Ok(sr);
                             }
                         }
+                    }
+                    Err(e) if e.is_cancelled_by_caller() => {
+                        return Err(zel_sandbox::cancelled_error())
                     }
                     Err(e) => {
                         if let RemoteError::Exec(status) = &e {

@@ -85,7 +85,7 @@ impl FrontierSerializer {
                 .ok()
                 .map(|l| l.package_identifier().clone());
             if let Some(pkg) = own_package {
-                if !graph.contains_key(&zel_skyframe_key(pkg.clone())) {
+                if !graph.contains_key(&zel_skyframe_key(pkg)) {
                     summary.skipped_no_dependency_data += 1;
                     summary
                         .notes
@@ -149,7 +149,7 @@ impl FrontierSerializer {
             match self.store.put(&fingerprint, &bytes) {
                 Ok(()) => {
                     summary.uploaded += 1;
-                    summary.entries.push((key.0.clone(), bytes.len()));
+                    summary.entries.push((key.0, bytes.len()));
                 }
                 Err(e) => {
                     summary.failed += 1;
