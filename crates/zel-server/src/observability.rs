@@ -658,6 +658,41 @@ impl ActionListener for ActionObserver {
                             f.size = m.len() as i64;
                         }
                     }
+                    // A tree artifact or source directory: record every file in it.
+                    Ok(m) if m.is_dir() => {
+                        let mut files = Vec::new();
+                        let mut stack = vec![(full.clone(), String::new())];
+                        while let Some((dir, rel)) = stack.pop() {
+                            let Ok(rd) = std::fs::read_dir(&dir) else {
+                                continue;
+                            };
+                            for entry in rd.flatten() {
+                                let name = entry.file_name().to_string_lossy().into_owned();
+                                let rel_path = if rel.is_empty() {
+                                    name
+                                } else {
+                                    format!("{rel}/{name}")
+                                };
+                                let p = entry.path();
+                                match std::fs::metadata(&p) {
+                                    Ok(fm) if fm.is_dir() => stack.push((p, rel_path)),
+                                    Ok(fm) if fm.is_file() => {
+                                        if let Ok(h) = digest_fn.hex_file(&p) {
+                                            files.push(SpawnFile {
+                                                path: rel_path,
+                                                hash: h,
+                                                size: fm.len() as i64,
+                                                ..Default::default()
+                                            });
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        files.sort_by(|a, b| a.path.cmp(&b.path));
+                        f.dir_files = Some(files);
+                    }
                     Err(_) => {
                         if let Ok(t) = std::fs::read_link(&full) {
                             f.symlink_target = t.to_string_lossy().into_owned();
