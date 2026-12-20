@@ -2279,6 +2279,11 @@ impl BlazeRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation`.
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
+                // value does not count.
+                if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
+                    continue;
+                }
                 if let Some(zel_packages::attr::AttrValue::Str(d)) =
                     r.extra.attr_values.get("deprecation")
                 {

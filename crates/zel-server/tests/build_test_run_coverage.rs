@@ -2469,6 +2469,32 @@ genrule(name = "so", outs = ["so.out"], cmd = "echo hello-stdout; echo warn >&2;
 }
 
 #[test]
+fn package_default_deprecation_is_not_reported_for_requested_target() {
+    let w = make_ws("pkg-default-deprecation");
+    w.write(
+        "dep/BUILD",
+        r#"
+package(default_deprecation = "pkg default")
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@")
+genrule(name = "explicit", outs = ["e.out"], cmd = "echo e > $@", deprecation = "own")
+"#,
+    );
+    let res = w.run(&["build", "//dep:old", "//dep:explicit"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        !res.err.contains("target '//dep:old' is deprecated"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err
+            .contains("target '//dep:explicit' is deprecated: own"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
 fn round7_deprecation_warnings_and_source_file_target() {
     let w = make_ws("r7-deprecation");
     w.write(
