@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use zel_proto::wire;
 use zel_proto::worker_protocol::{Input, WorkRequest, WorkResponse};
@@ -63,6 +63,17 @@ pub struct WorkerOptions {
     /// `--experimental_worker_sandbox_inmemory_tracking`: mnemonics whose sandboxed worker exec
     /// root contents are tracked in memory across requests (`SandboxedWorker`).
     pub in_memory_tracking: Vec<String>,
+}
+
+impl WorkerOptions {
+    /// The options a pool is built from: `WorkerPoolConfig` (instance limits) and `WorkerFactory`
+    /// (verbosity). Changing any other worker flag keeps the pool and its live workers.
+    pub fn pool_signature(&self) -> String {
+        format!(
+            "{:?}|{:?}|{}",
+            self.max_instances, self.max_multiplex_instances, self.verbose
+        )
+    }
 }
 
 impl Default for WorkerOptions {
@@ -1869,7 +1880,7 @@ fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String 
 
 /// `WorkerPoolImpl`: per-key pools bounded by `--worker_max_instances`.
 pub struct WorkerPool {
-    opts: WorkerOptions,
+    opts: RwLock<WorkerOptions>,
     workers_dir: PathBuf,
     workspace_dir_name: String,
     state: Mutex<HashMap<WorkerKey, KeyPool>>,
@@ -1901,7 +1912,7 @@ impl Borrowed {
 impl WorkerPool {
     pub fn new(opts: WorkerOptions, workers_dir: &Path, workspace_dir_name: &str) -> Self {
         Self {
-            opts,
+            opts: RwLock::new(opts),
             workers_dir: workers_dir.to_path_buf(),
             workspace_dir_name: workspace_dir_name.to_string(),
             state: Mutex::new(HashMap::new()),
@@ -1910,15 +1921,24 @@ impl WorkerPool {
         }
     }
 
-    pub fn options(&self) -> &WorkerOptions {
-        &self.opts
+    /// A snapshot of the pool's current options.
+    pub fn options(&self) -> WorkerOptions {
+        self.opts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the options of a pool that is being kept across commands. Only options outside
+    /// `WorkerOptions::pool_signature` may differ (`WorkerPool` recycles on `WorkerPoolConfig` /
+    /// `WorkerFactory` equality, not on every worker flag).
+    pub fn set_options(&self, opts: WorkerOptions) {
+        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
     }
 
     fn limit(&self, key: &WorkerKey) -> usize {
+        let opts = self.options();
         let n = if key.multiplex {
-            self.opts.max_multiplex_instances_for(&key.mnemonic)
+            opts.max_multiplex_instances_for(&key.mnemonic)
         } else {
-            self.opts.max_instances_for(&key.mnemonic)
+            opts.max_instances_for(&key.mnemonic)
         };
         n.max(1)
     }
@@ -2275,7 +2295,8 @@ impl WorkerSpawnRunner {
         {
             return false;
         }
-        let allowlist = &self.pool.options().allowlist;
+        let options = self.pool.options();
+        let allowlist = &options.allowlist;
         if !allowlist.is_empty() && !allowlist.contains(&worker_key_mnemonic(spawn)) {
             return false;
         }
@@ -2487,7 +2508,7 @@ impl WorkerSpawnRunner {
             ));
         }
         let opts = self.pool.options();
-        let (worker_args, flag_files) = match split_spawn_args(spawn, opts) {
+        let (worker_args, flag_files) = match split_spawn_args(spawn, &opts) {
             Ok(x) => x,
             Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
         };
@@ -2546,7 +2567,7 @@ impl WorkerSpawnRunner {
             env.clone(),
             &self.exec_root.to_string_lossy(),
             hash,
-            opts,
+            &opts,
             is_dynamic,
             protocol,
         );
@@ -2896,6 +2917,29 @@ mod tests {
         s.execution_info
             .insert("worker-key-mnemonic".into(), "Special".into());
         assert_eq!(k(&s, &o, false).mnemonic, "Special");
+    }
+
+    #[test]
+    fn pool_signature_only_covers_pool_config_and_factory() {
+        let base = WorkerOptions::default();
+        let mut other = base.clone();
+        other.allowlist = vec!["Javac".into()];
+        other.cancellation = true;
+        other.strict_flagfiles = true;
+        other.extra_flags = vec![("Javac".into(), "-x".into())];
+        other.in_memory_tracking = vec!["Javac".into()];
+        assert_eq!(base.pool_signature(), other.pool_signature());
+        other.max_instances = vec![(String::new(), 2)];
+        assert_ne!(base.pool_signature(), other.pool_signature());
+        let mut verbose = base.clone();
+        verbose.verbose = true;
+        assert_ne!(base.pool_signature(), verbose.pool_signature());
+
+        let d = std::env::temp_dir().join(format!("zel-pool-sig-{}", std::process::id()));
+        let pool = WorkerPool::new(base, &d, "ws");
+        assert!(pool.options().allowlist.is_empty());
+        pool.set_options(other);
+        assert_eq!(pool.options().allowlist, ["Javac"]);
     }
 
     #[test]
