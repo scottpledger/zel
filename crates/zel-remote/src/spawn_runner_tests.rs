@@ -1520,3 +1520,26 @@ fn concurrent_path_mapped_spawns_with_one_action_key_are_deduplicated() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn local_execution_upload_records_execution_metadata_timestamps() {
+    let server = FakeReapiServer::new();
+    let ws = tmp("exec_metadata");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["sh", "-c", "sleep 0.05; echo r > o"], &["i"], &["o"]);
+    let r = runner(&server, false, &[], counting());
+    let res = run(&r, &s, &ws);
+    assert!(res.wall_time_ms > 0);
+    assert_eq!(server.ac_count(), 1);
+    let ar = server.action_results().pop().unwrap();
+    let m = ar.execution_metadata.expect("execution metadata");
+    let (ws_ts, we_ts) = (
+        m.execution_start_timestamp.unwrap(),
+        m.execution_completed_timestamp.unwrap(),
+    );
+    assert_eq!(m.worker_start_timestamp.as_ref(), Some(&ws_ts));
+    assert_eq!(m.worker_completed_timestamp.as_ref(), Some(&we_ts));
+    let ms = |t: &Timestamp| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000;
+    assert_eq!(ms(&we_ts) - ms(&ws_ts), res.wall_time_ms as i64);
+}

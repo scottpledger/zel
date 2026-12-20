@@ -1878,7 +1878,14 @@ impl RemoteSpawnRunner {
 
     /// Uploads a locally produced result (`exit_code == 0`) to the disk and/or remote cache
     /// (`UploadManifest` + `CombinedCache`).
-    fn upload_result(&self, ra: &RemoteAction, spawn: &Spawn, execroot: &Path, res: &SpawnResult) {
+    fn upload_result(
+        &self,
+        ra: &RemoteAction,
+        spawn: &Spawn,
+        execroot: &Path,
+        res: &SpawnResult,
+        started_at: std::time::SystemTime,
+    ) {
         if res.exit_code != 0 || res.status != SpawnStatus::Success {
             return;
         }
@@ -1903,6 +1910,26 @@ impl RemoteSpawnRunner {
             exit_code: res.exit_code,
             ..Default::default()
         };
+        // `UploadManifest.create`: when the wall time is known, the local execution window is
+        // recorded as the worker/execution start and completion timestamps.
+        if res.wall_time_ms != 0 {
+            let to_ts = |t: std::time::SystemTime| {
+                let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+                Timestamp {
+                    seconds: d.as_secs() as i64,
+                    nanos: d.subsec_nanos() as i32,
+                }
+            };
+            let start = to_ts(started_at);
+            let done = to_ts(started_at + std::time::Duration::from_millis(res.wall_time_ms));
+            ar.execution_metadata = Some(ExecutedActionMetadata {
+                worker_start_timestamp: Some(start.clone()),
+                execution_start_timestamp: Some(start),
+                execution_completed_timestamp: Some(done.clone()),
+                worker_completed_timestamp: Some(done),
+                ..Default::default()
+            });
+        }
         let f = self.opts.digest_fn;
         let allow_abs = self.allows_absolute_symlinks();
         let trees = tree_outputs(spawn);
@@ -2182,6 +2209,7 @@ impl RemoteSpawnRunner {
             return Ok(result);
         }
         self.stats.local_executions.fetch_add(1, Ordering::SeqCst);
+        let started_at = std::time::SystemTime::now();
         let res = match mode.fallback {
             Some(f) => f.exec(spawn, execroot, fs)?,
             None => self.fallback.exec(spawn, execroot, fs)?,
@@ -2197,7 +2225,13 @@ impl RemoteSpawnRunner {
                 }
             }
             if let Some(ra) = ra {
-                self.upload_result(ra, spawn, Path::new(execroot.path_string()), &res);
+                self.upload_result(
+                    ra,
+                    spawn,
+                    Path::new(execroot.path_string()),
+                    &res,
+                    started_at,
+                );
             }
         }
         Ok(res)
