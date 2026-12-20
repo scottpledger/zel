@@ -773,6 +773,7 @@ impl ActionListener for ActionObserver {
                 .collect();
             log.log(&SpawnRecord {
                 runfiles_trees,
+                platform: log.platform_for(&a.execution_info),
                 args: a.argv.clone(),
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
@@ -1050,6 +1051,11 @@ impl BuildObserver {
 
         // Execution logs.
         let mut exec_opts = ExecLogOptions::from_flags(&get);
+        exec_opts.default_exec_properties = get_all("remote_default_exec_properties")
+            .iter()
+            .filter_map(|v| v.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
         // Digests are computed with the server's digest function, so label them with it.
         exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
             .name()
