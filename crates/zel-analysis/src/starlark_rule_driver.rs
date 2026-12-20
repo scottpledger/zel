@@ -1101,7 +1101,7 @@ pub fn analyze_starlark_rule(
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(attr_errors),
-        required_defines: Mutex::new(Vec::new()),
+        required_defines: Arc::new(Mutex::new(Vec::new())),
         make_vars,
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
