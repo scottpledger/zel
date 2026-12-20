@@ -87,8 +87,8 @@ impl fmt::Display for RemoteError {
             Self::Grpc(s) => write!(f, "{s}"),
             Self::Exec(s) => write!(
                 f,
-                "remote execution failed (code {}): {}",
-                s.code, s.message
+                "{}",
+                crate::status_details::format_execution_status(s).trim_end()
             ),
             Self::ActionTimeout(s) => {
                 if s.message.is_empty() {

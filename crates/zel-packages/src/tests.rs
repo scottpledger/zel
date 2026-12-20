@@ -803,9 +803,20 @@ fn bzl_load_errors() {
     ]);
     let e = load_errors(&ws, "").join("\n");
     assert!(
-        e.contains("Starlark load cycle detected: //:a.bzl -> //:b.bzl -> //:a.bzl"),
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
         "{e}"
     );
+    // A cached cycle failure is not replayed with another package's BUILD path.
+    let ws = Ws::new(&[
+        ("BUILD", "load(':a.bzl', 'x')"),
+        ("p/BUILD", "load('//:a.bzl', 'x')"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
+    assert!(e.contains("    p/BUILD\n.-> //:a.bzl"), "{e}");
     // external repo that is not defined: surfaces, no scraper fallback
     let ws = Ws::new(&[(
         "BUILD",

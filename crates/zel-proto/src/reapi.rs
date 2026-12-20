@@ -446,6 +446,46 @@ message!(
     PreconditionFailure { 1 violations: Vec<PreconditionViolation> }
 );
 message!(
+    /// `google.rpc.DebugInfo`.
+    DebugInfo { 1 stack_entries: Vec<String>, 2 detail: String }
+);
+message!(
+    /// `google.rpc.QuotaFailure.Violation`.
+    QuotaViolation { 1 subject: String, 2 description: String }
+);
+message!(
+    /// `google.rpc.QuotaFailure`.
+    QuotaFailure { 1 violations: Vec<QuotaViolation> }
+);
+message!(
+    /// `google.rpc.BadRequest.FieldViolation`.
+    FieldViolation { 1 field: String, 2 description: String }
+);
+message!(
+    /// `google.rpc.BadRequest`.
+    BadRequest { 1 field_violations: Vec<FieldViolation> }
+);
+message!(
+    /// `google.rpc.RequestInfo`.
+    RequestInfo { 1 request_id: String, 2 serving_data: String }
+);
+message!(
+    /// `google.rpc.ResourceInfo`.
+    ResourceInfo { 1 resource_type: String, 2 resource_name: String, 3 owner: String, 4 description: String }
+);
+message!(
+    /// `google.rpc.Help.Link`.
+    HelpLink { 1 description: String, 2 url: String }
+);
+message!(
+    /// `google.rpc.Help`.
+    Help { 1 links: Vec<HelpLink> }
+);
+message!(
+    /// `google.rpc.LocalizedMessage`.
+    LocalizedMessage { 1 locale: String, 2 message: String }
+);
+message!(
     /// `google.rpc.RetryInfo`.
     RetryInfo { 1 retry_delay: Option<Duration> }
 );

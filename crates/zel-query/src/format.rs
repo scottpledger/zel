@@ -106,6 +106,58 @@ impl LabelPrinter {
     }
 }
 
+/// Receives output as it is produced (`StreamedFormatter` writing to the client while the
+/// result is still being formatted).
+pub type StreamSink = Box<dyn FnMut(&[u8])>;
+
+thread_local! {
+    static STREAM_SINK: std::cell::RefCell<Option<StreamSink>> = const { std::cell::RefCell::new(None) };
+    static STREAM_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs (or clears) the sink that streaming-capable formatters flush to. Streaming only
+/// happens while a [`StreamGuard`] is alive, so only commands that print straight to the client
+/// (and not to `--output_file` or a wrapper) opt in.
+pub fn set_stream_sink(sink: Option<StreamSink>) {
+    STREAM_SINK.with(|s| *s.borrow_mut() = sink);
+}
+
+/// Enables streaming for the current thread until dropped.
+pub struct StreamGuard(bool);
+
+impl StreamGuard {
+    pub fn enable() -> StreamGuard {
+        StreamGuard(STREAM_ENABLED.with(|e| e.replace(true)))
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        STREAM_ENABLED.with(|e| e.set(self.0));
+    }
+}
+
+/// Chunk size at which a streaming formatter hands accumulated output to the sink.
+const STREAM_CHUNK: usize = 4096;
+
+/// `--order_output=no` streams results as they are formatted: flushes `out` to the sink once it
+/// is large enough. A no-op unless streaming is enabled, a sink is installed and the order is
+/// `no` (ordered output needs the whole result first).
+fn maybe_stream(opts: &FormatOpts, out: &mut String) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(|e| e.get())
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out.as_bytes());
+            out.clear();
+        }
+    });
+}
+
 thread_local! {
     static PRINTER: std::cell::RefCell<LabelPrinter> = std::cell::RefCell::new(LabelPrinter::default());
 }
@@ -385,6 +437,7 @@ pub fn format_targets(
                 }
                 out.push_str(&lp(&n.label));
                 out.push_str(lt);
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
@@ -404,6 +457,7 @@ pub fn format_targets(
                     lp(&n.label),
                     lt
                 ));
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
