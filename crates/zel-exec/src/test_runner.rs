@@ -182,6 +182,8 @@ pub struct TestResult {
     pub remotely_cached: bool,
     pub is_remote_strategy: bool,
     pub runs: usize,
+    /// The effective shard count of the test (`TestParams.getShards()`): `0` unless sharded.
+    pub shard_count: u32,
     pub exit_code: i32,
     pub start_time_ms: u64,
     pub has_coverage: bool,
@@ -933,6 +935,11 @@ fn run_xml_generator_spawn(
         execution_info: info,
         kill_delay: e.runtime.kill_delay,
         client_env: Some(spec.base_env.client_env.clone()),
+        // `createXmlGeneratingSpawn` uses `SpawnAction.DEFAULT_RESOURCE_SET` (250 MB, 1 CPU), ignoring the
+        // test target's own `cpu:`/`resources:` entries.
+        local_resources: zel_sandbox::LocalResources(
+            crate::resources::ResourceSet::default_action().to_map(),
+        ),
         ..Default::default()
     };
     let desc = format!("Testing {}", spec.label);
@@ -1101,6 +1108,11 @@ fn run_attempt(
         execution_info: info,
         kill_delay: exec.and_then(|e| e.runtime.kill_delay),
         client_env: Some(spec.base_env.client_env.clone()),
+        // The test's `cpu:N` / `resources:*` tags, enforced as cgroup limits for `TestRunner` when the
+        // mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+        local_resources: zel_sandbox::LocalResources(
+            exec.map(|e| e.resources.to_map()).unwrap_or_default(),
+        ),
         ..Default::default()
     };
     let execroot = PathFragment::create(&s(&spec.exec_root));
@@ -1379,7 +1391,12 @@ fn run_attempt(
                     inputs: logged_test_inputs(spec, dir),
                     outputs: outputs_logged,
                     is_spawn: true,
-                    execution_info: e.execution_info.clone(),
+                    // The effective test timeout is a requirement of the test spawn itself.
+                    execution_info: {
+                        let mut info = e.execution_info.clone();
+                        info.insert("timeout".to_string(), spec.timeout_secs.to_string());
+                        info
+                    },
                     tool_inputs: Default::default(),
                 };
                 let res_info = zel_events::ActionResultInfo {
@@ -1864,6 +1881,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
+        shard_count: spec.shard_count,
         exit_code: if overall.is_passed() {
             last_exit
         } else {
@@ -2023,6 +2041,7 @@ pub fn read_cache_status(dir: &Path) -> Option<TestResult> {
         remotely_cached: d.remotely_cached.unwrap_or(false),
         is_remote_strategy: d.is_remote_strategy.unwrap_or(false),
         runs: 1,
+        shard_count: 0,
         exit_code: d.exit_code.unwrap_or(0),
         start_time_ms: d.start_time_millis_epoch.unwrap_or(0).max(0) as u64,
         has_coverage: d.has_coverage.unwrap_or(false),

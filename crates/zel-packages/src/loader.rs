@@ -52,6 +52,8 @@ pub struct LoaderConfig {
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// Whether `--experimental_dormant_deps` is enabled.
     pub experimental_dormant_deps: bool,
+    /// Whether `--experimental_rule_extension_api` is enabled (the default).
+    pub experimental_rule_extension_api: bool,
     /// Whether `--incompatible_no_attr_license` is enabled (default true).
     pub incompatible_no_attr_license: bool,
     /// Config-setting visibility compatibility flags.
@@ -137,6 +139,7 @@ impl LoaderConfig {
             allow_empty_glob: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             experimental_dormant_deps: false,
+            experimental_rule_extension_api: true,
             incompatible_no_attr_license: true,
             incompatible_enforce_config_setting_visibility: true,
             incompatible_config_setting_private_default_visibility: false,
@@ -1554,6 +1557,16 @@ impl PackageLoader {
             });
         }
         install_analysis_modules(ctx);
+        if self.cfg.experimental_dormant_deps {
+            ctx.globals.insert(
+                "materializer_rule".into(),
+                Value::BuiltinFunction("host:materializer_rule".into()),
+            );
+            ctx.globals.insert(
+                "MaterializedDepsInfo".into(),
+                provider("MaterializedDepsInfo"),
+            );
+        }
         // Natives that Bazel's builtins reference through `_builtins.toplevel`.
         let mut pcdnu = BTreeMap::new();
         pcdnu.insert(
@@ -2731,6 +2744,7 @@ impl PackageLoader {
                 .resolver
                 .mapping(label.package_identifier().repository()),
         ));
+        *ctx.module_env.bzl_label.lock().unwrap() = Some(label.canonical_form());
         if is_scl {
             // `.scl` files predeclare only `visibility` and `struct` + Starlark universe.
             ctx.globals.remove("json");
@@ -3159,10 +3173,24 @@ impl PackageLoader {
                             definition_stack: r.definition_stack.clone(),
                             initializers: r.initializers.clone(),
                             build_setting_flag: r.build_setting_flag,
-                            allowlist_checkers: function_transition_checkers(
-                                r.has_starlark_transition,
-                                label.repository().name() == "_builtins",
-                            ),
+                            allowlist_checkers: {
+                                let in_builtins = label.repository().name() == "_builtins";
+                                let mut c = function_transition_checkers(
+                                    r.has_starlark_transition,
+                                    in_builtins,
+                                );
+                                c.extend(crate::allowlist::rule_extension_checkers(
+                                    self.cfg.experimental_rule_extension_api,
+                                    in_builtins,
+                                    !r.initializers.is_empty(),
+                                    r.kwargs.get("subrules").is_some_and(|v| {
+                                        zel_starlark::eval::builtins::value_to_sequence(v)
+                                            .is_ok_and(|s| !s.is_empty())
+                                    }),
+                                    !r.parent_implementations.is_empty(),
+                                ));
+                                c
+                            },
                         }));
                         r.class = Some(Arc::new(rc));
                     }

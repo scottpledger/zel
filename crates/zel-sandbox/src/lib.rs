@@ -857,8 +857,29 @@ pub fn map_for_runfiles(
     path_mapper.map(exec_path)
 }
 
+/// `ResourceSet.getResources()` of a spawn: resource name (`cpu` in cores, `memory` in MB, plus extras) to
+/// amount. Compared bit-for-bit so [`Spawn`] stays `Eq`.
+#[derive(Debug, Clone, Default)]
+pub struct LocalResources(pub BTreeMap<String, f64>);
+
+impl PartialEq for LocalResources {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0.iter())
+                .all(|((ka, a), (kb, b))| ka == kb && a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for LocalResources {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
+    /// `Spawn.getLocalResources().getResources()`: what the action asked for, enforced as per-spawn cgroup
+    /// limits by the Linux sandbox when the mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+    pub local_resources: LocalResources,
     /// Label of the execution platform (`Spawn.getExecutionPlatformLabel`); `None` is the host
     /// platform, the only one actions run on here.
     pub execution_platform: Option<String>,
@@ -1150,6 +1171,25 @@ pub enum SpawnStatus {
     ExecutionFailed,
     MissingInputs,
     MissingOutputs,
+}
+
+impl SpawnStatus {
+    /// Name of the corresponding Bazel `SpawnResult.Status` constant (empty for success).
+    pub fn bazel_name(self, catastrophic: bool) -> &'static str {
+        match self {
+            SpawnStatus::Success => "",
+            SpawnStatus::NonZeroExit => "NON_ZERO_EXIT",
+            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => "TIMEOUT",
+            SpawnStatus::OutOfMemory => "OUT_OF_MEMORY",
+            SpawnStatus::ExecutionDenied if catastrophic => "EXECUTION_DENIED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionDenied => "EXECUTION_DENIED",
+            SpawnStatus::RemoteCacheEvicted => "REMOTE_CACHE_FAILED",
+            SpawnStatus::ExecutionFailed if catastrophic => "EXECUTION_FAILED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionFailed
+            | SpawnStatus::MissingInputs
+            | SpawnStatus::MissingOutputs => "EXECUTION_FAILED",
+        }
+    }
 }
 
 /// The command line/environment/cwd actually used (shown in failure messages; differs from the
@@ -1711,5 +1751,21 @@ mod tests {
             "{out}"
         );
         assert!(root_p.join("_bin/helper").exists());
+    }
+
+    #[test]
+    fn spawn_status_names_match_bazel() {
+        assert_eq!(SpawnStatus::Success.bazel_name(false), "");
+        assert_eq!(SpawnStatus::NonZeroExit.bazel_name(false), "NON_ZERO_EXIT");
+        assert_eq!(SpawnStatus::Timeout.bazel_name(false), "TIMEOUT");
+        assert_eq!(SpawnStatus::OutOfMemory.bazel_name(false), "OUT_OF_MEMORY");
+        assert_eq!(
+            SpawnStatus::MissingOutputs.bazel_name(false),
+            "EXECUTION_FAILED"
+        );
+        assert_eq!(
+            SpawnStatus::ExecutionFailed.bazel_name(true),
+            "EXECUTION_FAILED_CATASTROPHICALLY"
+        );
     }
 }

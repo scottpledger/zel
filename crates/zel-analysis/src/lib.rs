@@ -2424,6 +2424,8 @@ pub enum ActionAnalysisMetadata {
         deferred_command_line: Option<Box<Action>>,
         /// Resources the spawn asks for (`Spawn.getLocalResources` / `ctx.actions.run(resource_set=)`).
         resource_set: crate::action::ResourceSet,
+        /// `Action.executeUnconditionally` (`CopyWithoutCachingAction`): never an action-cache hit.
+        execute_unconditionally: bool,
         /// Execution platform label of the action (`ActionOwner.getExecutionPlatform`); `None`
         /// means the host platform.
         execution_platform: Option<String>,
@@ -2904,6 +2906,9 @@ pub struct ConfiguredTarget {
     pub created_in_symbolic_macro: bool,
     /// Analysis-time rule warnings emitted while configuring this target.
     pub warnings: Vec<String>,
+    /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
+    /// target's analysis looked up, in lookup order.
+    pub required_defines: Vec<String>,
     /// For `alias` targets: the chain of aliased target labels ending at the final non-alias target.
     pub alias_targets: Vec<Label>,
     /// Direct aliased `ConfiguredTarget` (`AliasConfiguredTarget.getActualNoFollow`).
@@ -3004,6 +3009,7 @@ impl ConfiguredTarget {
             is_late_bound_alias: false,
             created_in_symbolic_macro: false,
             warnings: Vec::new(),
+            required_defines: Vec::new(),
             alias_targets: Vec::new(),
             actual: None,
             incompatible: None,

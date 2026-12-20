@@ -374,6 +374,9 @@ pub struct ModuleEnv {
     >,
     /// Label of the `.bzl` file as Bazel prints it in `<function f from LABEL>` (`//:e.bzl`, `@@repo+//p:f.bzl`).
     pub label_string: std::sync::Mutex<Option<String>>,
+    /// Canonical label of the `.bzl` file, for diagnostics such as `check_private_api`. Unlike
+    /// `label_string` it does not take part in analysis fingerprints.
+    pub bzl_label: std::sync::Mutex<Option<String>>,
     /// Global variable `#:` doc comments in declaration order.
     pub doc_comments: std::sync::Mutex<Vec<(String, DocComments)>>,
     /// Unattached `#:` doc comment blocks in file order.

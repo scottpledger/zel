@@ -334,6 +334,8 @@ pub struct ActionResultInfo {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
+    /// Bazel `SpawnResult.Status` name of the spawn (empty when it succeeded or none ran).
+    pub spawn_status: String,
 }
 
 /// Observes action execution (UI progress, BEP `ActionExecuted`, execution logs, profiling).

@@ -53,6 +53,9 @@ pub struct SyncReport {
 pub struct SkyframeExecutor {
     pub evaluator: InMemoryMemoizingEvaluator,
     raw_fs: Arc<dyn FileSystem>,
+    /// `DefaultSyscallCache`: per-command cache of source-tree `stat`/`readdir` used by package
+    /// loading; cleared at the start of every command.
+    syscall_cache: Arc<zel_vfs::syscall_cache::SyscallCachingFileSystem>,
     recording_fs: Arc<dyn FileSystem>,
     pkg_ctx: Arc<PackageLoadContext>,
     deleted_packages: Arc<RwLock<std::collections::BTreeSet<PackageIdentifier>>>,
@@ -93,6 +96,11 @@ impl SkyframeExecutor {
             Arc::new(crate::timestamp_granularity::TimestampGranularityMonitor::default());
         let profiler = Arc::new(RwLock::new(None));
         let pkg_ctx = Arc::new(PackageLoadContext::default());
+        let syscall_cache = Arc::new(zel_vfs::syscall_cache::SyscallCachingFileSystem::new(
+            Arc::clone(&raw_fs),
+            workspace_root.clone(),
+        ));
+        let cached_fs: Arc<dyn FileSystem> = Arc::clone(&syscall_cache) as Arc<dyn FileSystem>;
         let deleted_packages = Arc::new(RwLock::new(std::collections::BTreeSet::new()));
         let diff = Arc::new(RwLock::new(default_awareness()));
         let watch_hook: crate::WatchHook = {
@@ -128,7 +136,7 @@ impl SkyframeExecutor {
                 Arc::new(PackageLookupFunction {
                     workspace_root,
                     repo_resolver: repo_resolver.clone(),
-                    fs: Arc::clone(&raw_fs),
+                    fs: Arc::clone(&cached_fs),
                     deleted_packages: Arc::clone(&deleted_packages),
                 }),
             )
@@ -139,7 +147,7 @@ impl SkyframeExecutor {
             .register_function(
                 SkyFunctionName::PACKAGE,
                 Arc::new(PackageFunction::with_resolver(
-                    Arc::clone(&raw_fs),
+                    Arc::clone(&cached_fs),
                     repo_resolver,
                 )),
             )
@@ -164,8 +172,9 @@ impl SkyframeExecutor {
         }
         Arc::new(Self {
             evaluator,
-            recording_fs: RecordingFileSystem::new(Arc::clone(&raw_fs)),
+            recording_fs: RecordingFileSystem::new(Arc::clone(&cached_fs)),
             raw_fs,
+            syscall_cache,
             pkg_ctx,
             deleted_packages,
             diff,
@@ -293,6 +302,8 @@ impl SkyframeExecutor {
     }
 
     fn sync_inner(&self, loading_options: &str, probe_leaf_changes: bool) -> (SyncReport, bool) {
+        // `SyscallCache.clear`: drop the previous command's cached source-tree lookups.
+        self.syscall_cache.clear();
         let mut report = SyncReport::default();
         let mut state_reset = false;
         if !self.track_incremental_state.load(Ordering::SeqCst) {

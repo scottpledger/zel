@@ -197,6 +197,8 @@ pub struct ActionExecutionOutcome {
     pub runner: Option<String>,
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
+    /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
+    pub spawn_status: Option<&'static str>,
 }
 
 impl ActionExecutionOutcome {
@@ -213,6 +215,7 @@ impl ActionExecutionOutcome {
             wall_time_ms: 0,
             runner: None,
             progress: String::new(),
+            spawn_status: None,
         }
     }
 }
@@ -2734,6 +2737,7 @@ fn execute_action_with_rewind(
                 wall_time_ms: started.elapsed().as_millis() as u64,
                 runner: None,
                 progress: String::new(),
+                spawn_status: None,
             });
         }
         let expanded = match original
@@ -2763,6 +2767,7 @@ fn execute_action_with_rewind(
                     wall_time_ms: started.elapsed().as_millis() as u64,
                     runner: None,
                     progress: String::new(),
+                    spawn_status: None,
                 });
             }
         };
@@ -2983,6 +2988,13 @@ fn execute_action_with_rewind(
         || is_busted
         || matches!(
             action,
+            ActionAnalysisMetadata::SpawnAction {
+                execute_unconditionally: true,
+                ..
+            }
+        )
+        || matches!(
+            action,
             ActionAnalysisMetadata::BuildInfoTranslateAction {
                 is_volatile: true,
                 ..
@@ -3126,6 +3138,7 @@ fn execute_action_with_rewind(
             wall_time_ms: 0,
             runner: None,
             progress: String::new(),
+            spawn_status: None,
         });
     }
 
@@ -3136,6 +3149,7 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
+    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
 
     let fail_ext = |messages: Vec<String>,
                     code: i32,
@@ -3162,6 +3176,7 @@ fn execute_action_with_rewind(
             wall_time_ms: started.elapsed().as_millis() as u64,
             runner,
             progress: String::new(),
+            spawn_status: spawn_status.get(),
         }
     };
     let fail = |messages: Vec<String>,
@@ -3957,6 +3972,11 @@ fn execute_action_with_rewind(
                     execution_platform: execution_platform.clone(),
                     ..Default::default()
                 };
+                // `Spawn.getLocalResources()`: the sandbox enforces it as cgroup limits for mnemonics matching
+                // `--experimental_sandbox_enforce_resources_regexp`. Invalid requests are reported below.
+                if let Ok(rs) = resources::ResourceSet::for_spawn(resource_set, execution_info) {
+                    spawn.local_resources = zel_sandbox::LocalResources(rs.to_map());
+                }
                 prune_scanned_include_inputs(&mut spawn, include_scan_reachable.as_ref());
                 // `PathMappers.create`: config-stripped execution paths.
                 let path_mapper = path_mapping::path_mapper_for_action(
@@ -4139,6 +4159,9 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
+                let status_name = res.status.bazel_name(res.catastrophic);
+                spawn_status.set(Some(status_name));
+                outcome.spawn_status = Some(status_name);
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
@@ -5465,6 +5488,60 @@ mod tests {
         assert_eq!(out2.exit_code, 0);
     }
 
+    /// `Action.executeUnconditionally()` (`CopyWithoutCachingAction`): never an action-cache hit.
+    #[cfg(unix)]
+    #[test]
+    fn execute_unconditionally_spawn_is_never_an_action_cache_hit() {
+        let d = std::env::temp_dir().join(format!("zel-unconditional-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("pkg")).unwrap();
+        let execroot = PathFragment::create(d.to_str().unwrap());
+        let fs = zel_vfs::LocalFileSystem::default();
+        let lbl = Label::parse_canonical("//pkg:t").unwrap();
+        let out = Artifact::derived(
+            "k8-fastbuild",
+            PathFragment::create("pkg/out.txt"),
+            lbl.clone(),
+        );
+        let make = |unconditional: bool| ActionAnalysisMetadata::SpawnAction {
+            owner: lbl.clone(),
+            mnemonic: "Touch".to_string(),
+            progress_message: String::new(),
+            argv: vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                format!("echo hi > {}", out.exec_path.path_string()),
+            ],
+            env: BTreeMap::new(),
+            inherited_env: Default::default(),
+            unset_env: Default::default(),
+            inputs: Vec::new(),
+            outputs: vec![out.clone()],
+            execution_info: BTreeMap::new(),
+            tools: Vec::new(),
+            unused_inputs_list: None,
+            java_compile: None,
+            deferred_command_line: None,
+            resource_set: Default::default(),
+            execution_platform: None,
+            owner_is_tool: false,
+            execute_unconditionally: unconditional,
+        };
+        let reporter = Reporter::new();
+        for (unconditional, second_is_hit) in [(false, true), (true, false)] {
+            let cache = CompactPersistentActionCache::new();
+            let act = make(unconditional);
+            let first = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+            assert!(first.succeeded() && !first.cache_hit);
+            let second = execute_action(&act, &execroot, &fs, &cache, &reporter, false).unwrap();
+            assert_eq!(
+                second.cache_hit, second_is_hit,
+                "unconditional={unconditional}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn file_write_preserves_raw_bytes_and_ors_executable_bits() {
         let d = std::env::temp_dir().join(format!("zel-fw-raw-{}", std::process::id()));
@@ -5579,6 +5656,7 @@ mod tests {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
             owner_is_tool: false,
         };
 
@@ -6012,6 +6090,7 @@ mod tests {
                         java_compile: None,
                         deferred_command_line: None,
                         resource_set: Default::default(),
+                        execute_unconditionally: false,
                         owner_is_tool: false,
                     });
                 }

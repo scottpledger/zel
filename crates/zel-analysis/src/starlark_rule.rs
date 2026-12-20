@@ -95,6 +95,17 @@ pub trait DepResolver: Send + Sync {
         Vec::new()
     }
 
+    /// The number of distinct labels reachable from `label` through attribute dependencies that
+    /// were analyzed with `--evaluating_for_analysis_test` (Bazel's `TransitiveLabelsInfo`),
+    /// including `label` itself. `None` when the resolver does not record dependency edges.
+    fn transitive_analysis_test_label_count(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Option<usize> {
+        None
+    }
+
     /// Returns the configured target for `label` analysed in `cfg`.
     fn configured_target(
         &self,
@@ -477,6 +488,8 @@ struct CtxState {
     declared_artifacts: Mutex<Vec<Artifact>>,
     artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
+    /// `RuleContext.getRequiredConfigFragments`: user-defined Make variables looked up so far.
+    required_defines: Mutex<Vec<String>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
     /// Unique identity of this context, carried by `Host("ctx", id)` values so a context
@@ -499,6 +512,9 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// Configurations other than the rule's own that Starlark holds `configuration` values for
+    /// (`Host("configuration", "<n>")` is `configurations[n - 1]`; `"0"` is `cfg`).
+    configurations: Mutex<Vec<BuildConfigurationKey>>,
     /// Active `subrule_ctx` scopes (innermost last): `(ctx id, subrule definition)`. A
     /// `subrule_ctx` is locked (inaccessible) once its subrule returns and is popped.
     subrule_scopes: Mutex<Vec<(u64, Arc<zel_packages::aspect::SubruleDef>)>>,
@@ -519,6 +535,17 @@ struct SuperState {
 }
 
 impl CtxState {
+    /// `RuleContext.getRequiredConfigFragments`: a looked-up Make variable that `--define` sets is
+    /// a required define (built-in variables such as `COMPILATION_MODE` are not).
+    fn note_make_variable(&self, name: &str) {
+        if self.cfg.user_defines.contains_key(name) {
+            let mut defines = self.required_defines.lock().unwrap();
+            if !defines.iter().any(|d| d == name) {
+                defines.push(name.to_string());
+            }
+        }
+    }
+
     /// `RepositoryMapping` for the package of this target (used for label parsing in
     /// `expand_location`, `package_relative_label`, `toolchains[...]`, etc.).
     pub fn repo_mapping(&self) -> zel_cmdline::RepositoryMapping {
@@ -555,6 +582,58 @@ impl CtxState {
         )
     }
 
+    /// A `BuildConfigurationValue` as seen by Starlark. A configuration with the rule's own
+    /// output directory is the rule's `ctx.configuration`.
+    fn configuration_value(&self, cfg: &BuildConfigurationKey) -> Value {
+        if *cfg == self.cfg {
+            return Value::Host("configuration".into(), "0".into());
+        }
+        let mut others = self.configurations.lock().unwrap();
+        let idx = match others.iter().position(|c| c == cfg) {
+            Some(i) => i,
+            None => {
+                others.push(cfg.clone());
+                others.len() - 1
+            }
+        };
+        Value::Host("configuration".into(), (idx + 1).to_string())
+    }
+    /// The configuration a `configuration` value stands for.
+    fn configuration_of(&self, v: &Value) -> Option<BuildConfigurationKey> {
+        match v {
+            Value::Host(k, id) if k == "configuration" => match id.parse::<usize>().ok()? {
+                0 => Some(self.cfg.clone()),
+                n => self.configurations.lock().unwrap().get(n - 1).cloned(),
+            },
+            _ => None,
+        }
+    }
+    fn bin_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::bin_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
+    fn genfiles_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::output_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+            cfg.genfiles_root(),
+        )
+    }
+    /// Declares an artifact under `cfg`'s output directory (`RuleContext.getDerivedArtifact`
+    /// with that configuration's root).
+    fn derived_in(&self, cfg: &BuildConfigurationKey, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_with_layout(
+            &cfg.mnemonic(),
+            ArtifactRoot::Bin,
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),

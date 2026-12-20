@@ -353,8 +353,8 @@ pub fn call(name: &str, pos: Vec<Value>, kw: Kwargs) -> Result<Value, StarlarkEr
                 other => other.clone(),
             })
         }
-        // The Java implementation verifies the calling package against an allowlist; callers
-        // here are always rules_cc/rules_java themselves, so the check always passes.
+        // Needs the Starlark call stack, so the hosts handle it via [`check_private_api`] before
+        // dispatching here; reaching this arm means there is no stack to check.
         "check_private_api" => Ok(Value::None),
         // Interning only affects memory sharing in Bazel.
         "intern_seq" => kwarg(&pos, &kw, 0, "seq")
@@ -928,4 +928,148 @@ if not (v1 < v2) or v1.compare_to(v2) >= 0:
             Value::Bool(true)
         );
     }
+}
+
+/// `BuiltinRestriction.failIfModuleOutsideAllowlist` for `cc_internal.check_private_api`:
+/// `Ok` when the `.bzl` file in `package` of repository `repo` (canonical name, empty for the main
+/// repository; `bzl_label` is its label for the error message) is in the builtins repository or
+/// in a package or subpackage of an `allowlist` entry. `allowlist` is a sequence of
+/// `(repo, package_prefix)` tuples as in `BuiltinRestriction.allowlistFromStarlark`.
+///
+/// Deviation: the root module's `repo_name` is not known here, so a non-empty entry never
+/// matches a `.bzl` in the main repository.
+pub fn check_private_api(
+    allowlist: &Value,
+    repo: &str,
+    package: &str,
+    bzl_label: &str,
+) -> Result<(), StarlarkError> {
+    let entries = zel_starlark::eval::builtins::value_to_sequence(allowlist)
+        .map_err(|_| StarlarkError("parameter 'allowlist': expected sequence of tuples".into()))?;
+    if repo == "_builtins" {
+        // Still validate the allowlist's shape, as Java parses it first.
+        for e in &entries {
+            allowlist_entry(e)?;
+        }
+        return Ok(());
+    }
+    let mut allowed = false;
+    for e in &entries {
+        let (entry_repo, prefix) = allowlist_entry(e)?;
+        let repo_matches = if entry_repo.is_empty() {
+            repo.is_empty()
+        } else if repo.is_empty() {
+            false
+        } else if repo == "bazel_tools" {
+            entry_repo == "bazel_tools"
+        } else {
+            // Any version of the module and repositories its extensions generate (`rules_cc+`,
+            // `rules_cc+ext+x`), plus the bare name for repositories defined without Bzlmod.
+            repo == entry_repo || repo.starts_with(&format!("{entry_repo}+"))
+        };
+        let pkg_matches = prefix.is_empty()
+            || package == prefix
+            || package
+                .strip_prefix(prefix.as_str())
+                .is_some_and(|r| r.starts_with('/'));
+        if repo_matches && pkg_matches {
+            allowed = true;
+        }
+    }
+    if allowed {
+        Ok(())
+    } else {
+        Err(StarlarkError(format!(
+            "file '{bzl_label}' cannot use private API"
+        )))
+    }
+}
+
+fn allowlist_entry(v: &Value) -> Result<(String, String), StarlarkError> {
+    let bad = || {
+        StarlarkError(format!(
+            "Expected '(string, string)' tuple for allowlist elements; got {}",
+            v.repr()
+        ))
+    };
+    match v {
+        Value::Tuple(t) if t.len() == 2 => match (&t[0], &t[1]) {
+            (Value::String(a), Value::String(b)) => Ok((a.to_string(), b.to_string())),
+            _ => Err(bad()),
+        },
+        _ => Err(bad()),
+    }
+}
+
+#[cfg(test)]
+mod private_api_tests {
+    use super::*;
+
+    fn list(entries: &[(&str, &str)]) -> Value {
+        let items = entries
+            .iter()
+            .map(|(a, b)| {
+                Value::Tuple(vec![
+                    Value::String(a.to_string()),
+                    Value::String(b.to_string()),
+                ])
+            })
+            .collect();
+        Value::List(Arc::new(Mutex::new(StarlarkList::new(items))))
+    }
+
+    #[test]
+    fn matches_repo_and_package_prefix() {
+        let al = list(&[
+            ("", "third_party/rules"),
+            ("rules_cc", ""),
+            ("rules_java", "java"),
+        ]);
+        assert!(check_private_api(&al, "", "third_party/rules/x", "//a:b.bzl").is_ok());
+        assert!(check_private_api(&al, "", "third_party/rules", "//a:b.bzl").is_ok());
+        assert!(check_private_api(&al, "rules_cc+", "cc/private", "//a:b.bzl").is_ok());
+        assert!(check_private_api(&al, "rules_java+", "java/common", "//a:b.bzl").is_ok());
+        assert!(check_private_api(&al, "_builtins", "anything", "//a:b.bzl").is_ok());
+        let e = check_private_api(&al, "", "third_party/rulesx", "//t:f.bzl").unwrap_err();
+        assert_eq!(e.0, "file '//t:f.bzl' cannot use private API");
+        assert!(check_private_api(&al, "rules_java+", "other", "//a:b.bzl").is_err());
+        assert!(check_private_api(&al, "rules_cc", "cc/private", "//a:b.bzl").is_ok());
+        assert!(check_private_api(&al, "evil", "cc", "//a:b.bzl").is_err());
+        assert!(check_private_api(&al, "rules_ccx", "cc", "//a:b.bzl").is_err());
+    }
+}
+
+/// `CcStarlarkInternal.checkPrivateApi(allowlist, depth)`, called by the hosts with the
+/// evaluator so it can inspect the Starlark call stack. `depth` counts Starlark functions above
+/// the one making the call (default 1); a missing function (no such frame, or one not from a
+/// `.bzl` file) passes, as in Java for callbacks run in the execution phase.
+pub fn check_private_api_in(
+    ctx: &zel_starlark::EvalContext,
+    pos: &[Value],
+    kw: &Kwargs,
+) -> Result<Value, StarlarkError> {
+    let allowlist = kwarg(pos, kw, usize::MAX, "allowlist")
+        .ok_or_else(|| StarlarkError("check_private_api() missing argument: allowlist".into()))?;
+    let depth = match kwarg(pos, kw, usize::MAX, "depth") {
+        Some(Value::Int(n)) => n.to_string().parse::<i64>().unwrap_or(i64::MAX),
+        Some(other) => {
+            return Err(StarlarkError(format!(
+                "parameter 'depth': expected int, got {}",
+                other.type_name()
+            )))
+        }
+        None => 1,
+    };
+    if depth < 0 {
+        return Err(StarlarkError(format!(
+            "depth must be non-negative, got {depth}"
+        )));
+    }
+    let Some((pkg, label)) = ctx.enclosing_function_bzl(depth as usize) else {
+        return Ok(Value::None);
+    };
+    let repo = pkg.repository().name().to_string();
+    let package = pkg.package_fragment().path_string().to_string();
+    check_private_api(&allowlist, &repo, &package, &label)?;
+    Ok(Value::None)
 }

@@ -528,6 +528,21 @@ impl PackageLookupConfig {
         }
     }
 
+    /// The package path root `pkg`'s BUILD file is found under: the first root, in lookup order,
+    /// that actually contains a BUILD file for the package.
+    fn package_root_of(&self, pkg: &PackageIdentifier) -> Option<PathFragment> {
+        let roots: Vec<PathFragment> =
+            if pkg.repository().is_main() && !self.package_roots.is_empty() {
+                self.package_roots.clone()
+            } else {
+                vec![self.resolver.repo_root(pkg.repository())?]
+            };
+        roots.into_iter().find(|root| {
+            let dir = root.get_relative(pkg.package_fragment());
+            matches!(find_build_file_checked(self.fs.as_ref(), &dir), Ok(Some(_)))
+        })
+    }
+
     /// For a label `l`, finds the deepest enclosing sub-package that makes the label cross a
     /// package boundary, and renders Bazel's error (`ContainingPackageLookupValue`). Returns `None`
     /// if the label's package is the closest containing package of the label's path.
@@ -560,16 +575,33 @@ impl PackageLookupConfig {
         let (depth, sub) = found?;
         let rest = segs[depth..].join("/");
         let label_str = label.canonical_form();
-        let sub_display = sub.path_string().to_string();
         let repo = label.package_identifier().repository();
-        let prefix = if repo.is_main() {
-            "//".to_string()
+        // `PackageIdentifier.toString`: bare package path in the main repository,
+        // `@@repo//path` elsewhere.
+        let sub_display = if repo.is_main() {
+            sub.path_string().to_string()
         } else {
-            format!("{}//", repo.canonical_form())
+            format!("{}//{}", repo.canonical_form(), sub.path_string())
         };
-        Some(format!(
-            "Label '{label_str}' is invalid because '{sub_display}' is a subpackage; perhaps you meant to put the colon here: '{prefix}{sub_display}:{rest}'?"
-        ))
+        let mut message =
+            format!("Label '{label_str}' is invalid because '{sub_display}' is a subpackage");
+        // `ContainingPackageLookupValue.getErrorMessageForLabelCrossingPackageBoundary`: when the
+        // enclosing package lives under a different package path root than the label's package,
+        // suggest `--deleted_packages` instead of moving the colon.
+        let pkg_root = self.package_root_of(label.package_identifier());
+        let sub_root =
+            self.package_root_of(&PackageIdentifier::create(repo.clone(), sub.clone()).ok()?);
+        if pkg_root == sub_root {
+            let colon_prefix = if repo.is_main() { "//" } else { "" };
+            message.push_str(&format!(
+                "; perhaps you meant to put the colon here: '{colon_prefix}{sub_display}:{rest}'?"
+            ));
+        } else {
+            message.push_str(&format!(
+                "; have you deleted {sub_display}/BUILD? If so, use the --deleted_packages={sub_display} option"
+            ));
+        }
+        Some(message)
     }
 }
 
@@ -668,5 +700,61 @@ mod tests {
         assert_eq!(short_repo_fetch_error(nofetch), nofetch);
         assert_eq!(repo_fetch_error_preamble(nofetch), None);
         assert!(format_repo_fetch_error(nofetch).starts_with("ERROR: to fix, run"));
+    }
+
+    struct TwoRepoResolver;
+
+    impl RepoResolver for TwoRepoResolver {
+        fn repo_root(&self, repo: &RepositoryName) -> Option<PathFragment> {
+            Some(PathFragment::create(if repo.is_main() {
+                "/ws"
+            } else {
+                "/ext"
+            }))
+        }
+
+        fn resolve_repo_root(&self, repo: &RepositoryName) -> Result<PathFragment, RepoRootError> {
+            Ok(self.repo_root(repo).unwrap())
+        }
+
+        fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
+            RepositoryMapping::new(std::collections::HashMap::new(), owner.clone())
+        }
+    }
+
+    fn touch(fs: &InMemoryFileSystem, path: &str) {
+        let p = PathFragment::create(path);
+        fs.create_directory_and_parents(&p.parent_directory().unwrap())
+            .unwrap();
+        fs.write_file(&p, b"").unwrap();
+    }
+
+    #[test]
+    fn subpackage_error_keeps_repo_prefix_and_deleted_packages_hint() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        touch(&fs, "/ext/a/BUILD");
+        touch(&fs, "/ext/a/sub/BUILD");
+        touch(&fs, "/ws/a/BUILD");
+        touch(&fs, "/other/a/sub/BUILD");
+        let mut cfg = PackageLookupConfig {
+            fs: fs.clone(),
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+        };
+        let repo = RepositoryName::create_unvalidated("ext+");
+        let label = Label::parse_canonical("@@ext+//a:sub/f.txt").unwrap();
+        assert_eq!(repo.canonical_form(), "@@ext+");
+        assert_eq!(
+            cfg.label_crossing_subpackage_error(&label).unwrap(),
+            "Label '@@ext+//a:sub/f.txt' is invalid because '@@ext+//a/sub' is a subpackage; perhaps you meant to put the colon here: '@@ext+//a/sub:f.txt'?"
+        );
+
+        cfg.package_roots = vec![PathFragment::create("/ws"), PathFragment::create("/other")];
+        let label = Label::parse_canonical("//a:sub/f.txt").unwrap();
+        assert_eq!(
+            cfg.label_crossing_subpackage_error(&label).unwrap(),
+            "Label '//a:sub/f.txt' is invalid because 'a/sub' is a subpackage; have you deleted a/sub/BUILD? If so, use the --deleted_packages=a/sub option"
+        );
     }
 }

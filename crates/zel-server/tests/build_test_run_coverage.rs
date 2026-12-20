@@ -3835,3 +3835,61 @@ outputs = rule(implementation = _impl)
         assert!(!line.contains("\"name\":\"s1\""), "{line}");
     }
 }
+
+/// `TestSummary.shard_count` is `TestParams.getShards()`: the effective shard count, so an explicit
+/// `shard_count = 1` is reported as 1 and an unset one as 0 (the field is then absent from JSON).
+#[test]
+fn test_summary_reports_the_effective_shard_count() {
+    let w = make_ws("summary-shard-count");
+    w.write(
+        "pkg/BUILD",
+        r#"
+sh_test(name = "unsharded", srcs = ["s.sh"])
+sh_test(name = "one", srcs = ["s.sh"], shard_count = 1)
+sh_test(name = "two", srcs = ["s.sh"], shard_count = 2)
+"#,
+    );
+    w.write(
+        "pkg/s.sh",
+        "#!/bin/sh\n[ -n \"$TEST_SHARD_STATUS_FILE\" ] && touch \"$TEST_SHARD_STATUS_FILE\"\nexit 0\n",
+    );
+    let bep = w.ws.join("bep.json");
+    let bep_arg = format!("--build_event_json_file={}", bep.display());
+    let res = w.run(&[
+        "test",
+        &bep_arg,
+        "//pkg:unsharded",
+        "//pkg:one",
+        "//pkg:two",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let json = std::fs::read_to_string(&bep).unwrap();
+    let summary = |name: &str| -> String {
+        json.lines()
+            .find(|l| {
+                l.starts_with("{\"id\":{\"testSummary\"") && l.contains(&format!("//pkg:{name}\""))
+            })
+            .unwrap_or_else(|| panic!("{name}: {json}"))
+            .to_string()
+    };
+    assert!(
+        !summary("unsharded").contains("shardCount"),
+        "{}",
+        summary("unsharded")
+    );
+    assert!(
+        summary("one").contains("\"shardCount\":1"),
+        "{}",
+        summary("one")
+    );
+    assert!(
+        summary("two").contains("\"shardCount\":2"),
+        "{}",
+        summary("two")
+    );
+    assert!(
+        summary("two").contains("\"totalRunCount\":2"),
+        "{}",
+        summary("two")
+    );
+}

@@ -935,6 +935,7 @@ mod tests {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
             owner_is_tool: false,
         }
     }
@@ -1880,6 +1881,7 @@ fn action_result_info(
             stdout: o.stdout.clone(),
             stderr: o.stderr.clone(),
             error: None,
+            spawn_status: o.spawn_status.unwrap_or_default().to_string(),
         },
         Err(e) => zel_events::ActionResultInfo {
             success: false,

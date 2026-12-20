@@ -42,6 +42,31 @@ pub(crate) fn analysis_test_script(message: &str, success: bool, windows: bool) 
     sb
 }
 
+/// `EvalException.getMessage()` of a rendered implementation failure: the text after the
+/// `Error in <function>: ` line. With a traceback that line follows the last indented frame
+/// line (so a multi-line message may itself contain `Error`); without one (`stack_trace =
+/// False`) it is the first `Error in `.
+fn eval_error_message(rendered: &str) -> &str {
+    let rest = match rendered.split_once("Traceback (most recent call last):\n") {
+        Some((_, frames)) => {
+            let mut pos = 0;
+            for line in frames.split_inclusive('\n') {
+                if line.starts_with('\t') {
+                    pos += line.len();
+                } else {
+                    break;
+                }
+            }
+            &frames[pos..]
+        }
+        None => match rendered.find("Error in ") {
+            Some(i) => &rendered[i..],
+            None => return rendered,
+        },
+    };
+    rest.split_once(": ").map_or(rendered, |(_, m)| m)
+}
+
 /// Whether `e` is already a complete rule error (`<loc>: in <rule> rule //x: ...`), e.g. the
 /// failure of a dependency, which Bazel reports once for the failing target and does not wrap
 /// again for its dependents.
@@ -167,8 +192,24 @@ fn attr_to_value_in(
     hook: Option<&AspectHook>,
 ) -> Result<ConvertedAttr, String> {
     let cfg = _cfg;
-    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
-        let mut ct = inputs.resolver.configured_target(l, dep_cfg)?;
+    if attr.dormant {
+        // `attr.dormant_label()` / `attr.dormant_label_list()`: possible dependencies that are
+        // not analyzed here; the rule sees `DormantDependency` objects.
+        let dormant = |l: &Label| dormant_dependency_value(l);
+        return Ok(match av {
+            AttrValue::Label(Some(l)) => ConvertedAttr { value: dormant(l), deps: vec![], split: None },
+            AttrValue::Label(None) => ConvertedAttr { value: Value::None, deps: vec![], split: None },
+            AttrValue::LabelList(ls) => ConvertedAttr {
+                value: mk_list(ls.iter().map(dormant).collect()),
+                deps: vec![],
+                split: None,
+            },
+            _ => return Err(format!("internal error: unexpected value for dormant attribute '{}'", attr.name)),
+        });
+    }
+    // Checks and aspects every direct dependency of this attribute goes through, including
+    // the targets a materializer returns.
+    let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {
         inputs.resolver.check_dependency_with_private_attr_origin(
             rule,
             &attr.name,
@@ -261,6 +302,19 @@ fn attr_to_value_in(
         }
         Ok(ct)
     };
+    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
+        let ct = inputs.resolver.configured_target(l, dep_cfg)?;
+        if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) && !matches!(av, AttrValue::LabelList(_)) {
+            return Err(format!(
+                "Error while evaluating materializer target in attribute '{}' of target '{}': Target {} is a materializer target but attribute '{}' is a label, not a label list",
+                attr.name,
+                rule.label.canonical_form(),
+                ct.label.canonical_form(),
+                attr.name,
+            ));
+        }
+        finish(ct)
+    };
     let out_art = |l: &Label| {
         Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
@@ -334,7 +388,44 @@ fn attr_to_value_in(
         AttrValue::LabelList(ls) => {
             let mut cts = Vec::new();
             for l in ls {
-                cts.push(resolve(l)?);
+                // A materializer target stands for the dependencies its rule returns.
+                let raw = inputs.resolver.configured_target(l, dep_cfg)?;
+                if let Some(deps) = materialized_deps(&raw)? {
+                    inputs.resolver.check_dependency_with_private_attr_origin(
+                        rule,
+                        &attr.name,
+                        &raw,
+                        inputs.private_attr_visibility_origin.as_ref(),
+                    )?;
+                    let nested = |dep: &Label| {
+                        format!(
+                            "Error while evaluating materializer target in attribute '{}' of target '{}': Materializer target {} depends on another materializer target {}, which is not supported.",
+                            attr.name,
+                            rule.label.canonical_form(),
+                            raw.label.canonical_form(),
+                            dep.canonical_form()
+                        )
+                    };
+                    for d in deps {
+                        match d {
+                            MaterializedDep::Target(ct) => {
+                                if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) {
+                                    return Err(nested(&ct.label));
+                                }
+                                cts.push(finish(ct)?)
+                            }
+                            MaterializedDep::Dormant(label) => {
+                                let dep = inputs.resolver.configured_target(&label, dep_cfg)?;
+                                if dep.providers.contains_key(MATERIALIZED_DEPS_INFO) {
+                                    return Err(nested(&label));
+                                }
+                                cts.push(resolve(&label)?)
+                            }
+                        }
+                    }
+                } else {
+                    cts.push(resolve(l)?);
+                }
             }
             ConvertedAttr {
                 value: mk_list(cts.iter().map(|c| target_value(c.clone())).collect()),
@@ -366,6 +457,51 @@ fn attr_to_value_in(
         },
         AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
+}
+
+/// Whether `rule` was declared with `materializer_rule()`.
+pub(crate) fn is_materializer_rule(rule: &RuleInstance) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("_materializer_rule"))
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
+}
+
+const MATERIALIZED_DEPS_INFO: &str = "MaterializedDepsInfo";
+
+/// `DormantDependency`: not an actual dependency, but the possibility of one.
+pub fn dormant_dependency_value(label: &Label) -> Value {
+    crate::starlark_rule::provider_instance("dormant_dependency", vec![("label", Value::Label(label.clone()))])
+}
+
+enum MaterializedDep {
+    Target(Arc<ConfiguredTarget>),
+    Dormant(Label),
+}
+
+/// The dependencies a materializer target returned in its `MaterializedDepsInfo`, if it is one.
+fn materialized_deps(ct: &ConfiguredTarget) -> Result<Option<Vec<MaterializedDep>>, String> {
+    let Some(Value::ProviderInstance { fields, .. }) = ct.providers.get(MATERIALIZED_DEPS_INFO) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for item in fields.get("deps").and_then(sequence).unwrap_or_default() {
+        match &item {
+            Value::ProviderInstance { provider_name, fields } if provider_name == "dormant_dependency" => {
+                match fields.get("label") {
+                    Some(Value::Label(l)) => out.push(MaterializedDep::Dormant(l.clone())),
+                    _ => return Err("malformed DormantDependency".to_string()),
+                }
+            }
+            other => match crate::objects::target_of(other) {
+                Some(t) => out.push(MaterializedDep::Target(t)),
+                None => return Err("MaterializedDepsInfo holds an unknown dependency".to_string()),
+            },
+        }
+    }
+    Ok(Some(out))
 }
 
 fn files_of_deps(deps: &[Arc<ConfiguredTarget>]) -> Vec<Artifact> {
@@ -936,6 +1072,11 @@ pub fn analyze_starlark_rule(
         make_vars.insert(k.clone(), v.clone());
     }
 
+    // The resolved (`select()`ed) `expect_failure` of this configuration.
+    let expect_failure = match attr_fields.get("expect_failure") {
+        Some(Value::String(s)) => s.clone(),
+        _ => String::new(),
+    };
     let st = Arc::new(CtxState {
         rule: rule.clone(),
         label: label.clone(),
@@ -960,6 +1101,7 @@ pub fn analyze_starlark_rule(
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(attr_errors),
+        required_defines: Mutex::new(Vec::new()),
         make_vars,
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -973,6 +1115,7 @@ pub fn analyze_starlark_rule(
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::Struct(Arc::new(StructValue::new(split_fields))),
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        configurations: Default::default(),
         subrule_scopes: Default::default(),
         aspect_subrules: Vec::new(),
         super_state: Default::default(),
@@ -1042,6 +1185,12 @@ pub fn analyze_starlark_rule(
     }
     *st.frozen.lock().unwrap() = true;
     ectx.mutability.freeze();
+    // `StarlarkRuleConfiguredTargetUtil.evalRule`: `expect_failure` (a regex the failure message
+    // must match in full) turns an expected implementation error into an empty target.
+    let expected_failure_hit = !expect_failure.is_empty()
+        && matches!(&ret, Err(e) if zel_util::java_regex::Regex::new(&expect_failure)
+            .is_ok_and(|re| re.full_match(eval_error_message(&e.0))));
+    let ret = if expected_failure_hit { Ok(Value::None) } else { ret };
     let ret = match ret {
         Ok(v) => v,
         Err(e) => {
@@ -1052,6 +1201,10 @@ pub fn analyze_starlark_rule(
         }
     };
     ret.freeze();
+    // The implementation was expected to fail but did not.
+    if !expect_failure.is_empty() && !expected_failure_hit && st.rule_errors.lock().unwrap().is_empty() {
+        return Err(wrap(format!("Expected failure not found: {expect_failure}")));
+    }
 
     // `RuleConfiguredTargetBuilder.build()`: allowlist checkers run once the implementation
     // succeeded, so dependency, visibility and implementation errors are reported first.
@@ -1060,6 +1213,24 @@ pub fn analyze_starlark_rule(
             return Ok(make_failure_target(Some(e), dep_failure_sets));
         }
         return Err(wrap(e));
+    }
+
+    // `RuleConfiguredTargetBuilder.build()`: a rule with an `analysis_test_transition` attribute
+    // may only have so many transitive dependencies.
+    if rc.attrs.values().any(|a| {
+        matches!(&a.cfg_transition, Some(Value::Struct(t)) if t.fields.contains_key("_analysis_test_transition"))
+    }) {
+        let limit = cfg
+            .option_str("analysis_testing_deps_limit")
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(2000);
+        if let Some(count) = st.inputs.resolver.transitive_analysis_test_label_count(&label, cfg) {
+            if count as i64 > limit {
+                return Err(wrap(format!(
+                    "analysis test rule exceeded maximum dependency edge count. Count: {count}. Limit is {limit}. This limit is imposed on analysis test rules which use analysis_test_transition attribute transitions. Exceeding this limit indicates either the analysis_test has too many dependencies, or the underlying toolchains may be large. Try decreasing the number of test dependencies, (Analysis tests should not be very large!) or, if possible, try not using configuration transitions. If underlying toolchain size is to blame, it might be worth considering increasing --analysis_testing_deps_limit. (Beware, however, that large values of this flag can lead to no safeguards against giant test suites that can lead to Out Of Memory exceptions in the build server.)"
+                )));
+            }
+        }
     }
 
     // 4. Providers.
@@ -1165,6 +1336,18 @@ fn finish_target(
             return Err("Returning a struct from a rule implementation function is deprecated.".to_string())
         }
         other => return Err(format!("Rule should return a struct or a list, but got {}", type_name(other))),
+    }
+    if is_materializer_rule(rule) && !(declared.len() == 1 && declared.contains_key(MATERIALIZED_DEPS_INFO)) {
+        let mut names = Vec::new();
+        for p in sequence(&ret).unwrap_or_else(|| vec![ret.clone()]) {
+            if let Ok(k) = provider_key(&p) {
+                names.push(zel_packages::provider::provider_display_name(&k).to_string());
+            }
+        }
+        return Err(format!(
+            "Materializer rules must return exactly one MaterializedDepsInfo provider, but got [{}]",
+            names.join(", ")
+        ));
     }
     let analysis_test = rc
         .starlark
@@ -1662,6 +1845,7 @@ fn finish_target(
     ct.is_test = rc.is_test;
     ct.test_exec_group = test_exec_group;
     ct.test_execution_platform = test_execution_platform;
+    ct.required_defines = st.required_defines.lock().unwrap().clone();
     ct.warnings = rule_warnings;
     ct.exec_platform = st.inputs.exec_platform.clone();
     ct.exec_group_platforms = st.inputs.exec_group_platforms.clone();

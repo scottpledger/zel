@@ -22,3 +22,5 @@ at the commit in `UPSTREAM_COMMIT`, verified against `upstream.lock`
 zel. `cases.tsv` lists `expect<TAB>file<TAB>function` (`pass`, `fail`, `xfail`);
 to add a test, add its file (and any new dependency) to `upstream.lock` with
 its sha256 and a case row.
+
+The harness preloads the Bash runfiles library via `BASH_ENV` (as Bazel's test runner does), so tests like `client_test.sh` that do not source it themselves work. Currently covered files: `info_test.sh`, `loading_phase_test.sh`, `startup_options_test.sh`, `client_test.sh`. Known-diverging tests are `xfail`.

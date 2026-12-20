@@ -85,13 +85,20 @@ impl BlazeRuntime {
                     return code;
                 }
             };
-        if !analysis.failed.is_empty() {
+        // With `--keep_going` the actions of the targets that did analyze are still printed and the
+        // command then fails; without it the first analysis failure ends the command.
+        let analysis_failed = !analysis.failed.is_empty();
+        if analysis_failed && !parsed.keep_going {
             writeln_bytes(stderr, "ERROR: Build failed when printing actions");
             return ExitCode::BUILD_FAILURE;
         }
         if analysis.dump_frontier_manifest_only {
             for line in &analysis.frontier_manifest {
                 writeln_bytes(stdout, line);
+            }
+            if analysis_failed {
+                writeln_bytes(stderr, "ERROR: Build failed when printing actions");
+                return ExitCode::BUILD_FAILURE;
             }
             return ExitCode::SUCCESS;
         }
@@ -210,6 +217,10 @@ impl BlazeRuntime {
                 writeln_bytes(stdout, "  }");
                 writeln_bytes(stdout, "}");
             }
+        }
+        if analysis_failed {
+            writeln_bytes(stderr, "ERROR: Build failed when printing actions");
+            return ExitCode::BUILD_FAILURE;
         }
         if printed_actions == 0 {
             writeln_bytes(stderr, "ERROR: no actions to print were found");

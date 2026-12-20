@@ -845,6 +845,7 @@ fn apply_aspect_path(
                     .cloned()
                     .collect(),
             ),
+            required_defines: Mutex::new(Vec::new()),
             make_vars,
             frozen: Mutex::new(false),
             ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -858,6 +859,7 @@ fn apply_aspect_path(
             base_exec_group_platforms: base_inputs.exec_group_platforms.clone(),
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
+            configurations: Default::default(),
             subrule_scopes: Default::default(),
             aspect_subrules: def.subrules.clone(),
             super_state: Default::default(),

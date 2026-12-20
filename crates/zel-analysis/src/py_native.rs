@@ -30,14 +30,7 @@ fn py_native(
         }
         "get_rule_name" => Ok(Value::String(st.rule.rule_class.clone())),
         "get_current_os_name" => Ok(Value::String(
-            if cfg!(target_os = "macos") {
-                "osx"
-            } else if cfg!(target_os = "windows") {
-                "windows"
-            } else {
-                "linux"
-            }
-            .to_string(),
+            zel_util::Os::current().canonical_name().to_string(),
         )),
         "get_label_repo_runfiles_path" => match a(0, "label") {
             Some(Value::Label(l)) => {
@@ -116,6 +109,9 @@ fn py_native(
                 },
             );
             act.progress_message = Some(format!("Copying {} to {} (uncachable action)", jpath(&from), jpath(&to)));
+            // `CopyWithoutCachingAction.executeUnconditionally()`.
+            act.execute_unconditionally = true;
+            // Spawn-level caches (disk/remote) must not serve it either.
             act.execution_requirements = [("no-cache".to_string(), String::new())].into_iter().collect();
             act.inputs = vec![from];
             act.outputs = vec![to];
