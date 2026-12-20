@@ -2467,6 +2467,9 @@ impl RemoteSpawnRunner {
                                 ..Default::default()
                             });
                         }
+                        Err(e) if e.is_cancelled_by_caller() => {
+                            return Err(zel_sandbox::cancelled_error())
+                        }
                         Err(e) if e.is_credential_helper_error() => {
                             return Ok(self.failed_with_code(
                                 format!("Credential helper failed: {e}"),
@@ -2505,6 +2508,7 @@ impl RemoteSpawnRunner {
                 }
             }
             Ok(None) => {}
+            Err(e) if e.is_cancelled_by_caller() => return Err(zel_sandbox::cancelled_error()),
             Err(e) if e.is_credential_helper_error() => {
                 return Ok(self.failed_with_code(
                     format!("Credential helper failed: {e}"),
@@ -2660,6 +2664,9 @@ impl RemoteSpawnRunner {
                                     ..Default::default()
                                 });
                             }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
+                            }
                             Err(e)
                                 if cached
                                     && !retried_stale_exec_cache
@@ -2668,6 +2675,9 @@ impl RemoteSpawnRunner {
                                 retried_stale_exec_cache = true;
                                 skip_cache = true;
                                 continue;
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e) => {
                                 if self.opts.local_fallback
@@ -2705,6 +2715,9 @@ impl RemoteSpawnRunner {
                                 return Ok(sr);
                             }
                         }
+                    }
+                    Err(e) if e.is_cancelled_by_caller() => {
+                        return Err(zel_sandbox::cancelled_error())
                     }
                     Err(e) => {
                         if let RemoteError::Exec(status) = &e {

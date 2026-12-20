@@ -68,6 +68,11 @@ impl RemoteError {
         matches!(self, Self::Grpc(g) if g.credential_helper_error)
     }
 
+    /// The call was aborted because its caller was cancelled.
+    pub fn is_cancelled_by_caller(&self) -> bool {
+        matches!(self, Self::Grpc(g) if g.cancelled_by_caller)
+    }
+
     pub fn is_capabilities_error(&self) -> bool {
         matches!(self, Self::Capabilities(_))
     }
