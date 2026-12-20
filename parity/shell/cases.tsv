@@ -132,3 +132,73 @@ pass	src/test/shell/integration/client_test.sh	test_proxy_settings
 pass	src/test/shell/integration/client_test.sh	test_macos_qos_class
 xfail	src/test/shell/integration/client_test.sh	test_ignores_jdk_option_environment_variables
 xfail	src/test/shell/integration/client_test.sh	test_client_is_quiet_by_default
+# runfiles "obscured by" warning missing
+xfail	src/test/shell/integration/runfiles_test.sh	test_hidden
+pass	src/test/shell/integration/runfiles_test.sh	test_foo_runfiles
+# OutputGroupInfo lacks _hidden_top_level_INTERNAL_
+xfail	src/test/shell/integration/runfiles_test.sh	test_fail_on_runfiles_tree_in_transitive_runfiles_for_executable
+# runfiles manifest does not embed workspace path
+xfail	src/test/shell/integration/runfiles_test.sh	test_manifest_action_reruns_on_output_base_change
+pass	src/test/shell/integration/runfiles_test.sh	test_removal_of_old_tempfiles
+pass	src/test/shell/integration/runfiles_test.sh	test_rebuilt_when_mapping_changes
+# special characters in runfiles source paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_paths
+pass	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_target_paths
+# special characters in runfiles source/target paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_and_target_paths
+# package/BUILD setup of upstream snippet test fails
+xfail	src/test/shell/integration/runfiles_test.sh	test_compatibility_with_bash_runfiles_library_snippet
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_text
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_commands
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_proto
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_jsonproto
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_prunable_headers
+pass	src/test/shell/integration/aquery_test.sh	test_unused_inputs
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_starlark_env
+# aspect parameter default validated for values-restricted attrs
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_all_filters_only_match_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_exact_mnemonic_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_non_aquery_enclosing_function_query_error
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_inputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_outputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_mnemonic_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_noinclude_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_starlark_rule
+# aquery tree-artifact write output path
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_files_tree_artifact_writes_unexpanded_dir
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_not_enabled_by_default
+# aquery lacks CppCompileActionTemplate
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_cpp_action_template_treeartifact_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_single_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_aspect_on_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_no_previous_build_empty
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_wrong_syntax
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_with_previous_build
+# MODULE.bazel written by the test fails to parse
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_textproto_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_default_output
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_to_specified_file
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_summary_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_of_py_binary
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
+pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
+pass	src/test/shell/integration/aquery_test.sh	test_execution_info
+pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
+pass	src/test/shell/integration/aquery_test.sh	test_file_write
+pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
+pass	src/test/shell/integration/aquery_test.sh	test_source_symlink_manifest
+pass	src/test/shell/integration/aquery_test.sh	test_does_not_fail_horribly_with_file
+pass	src/test/shell/integration/aquery_test.sh	test_cpp_compile_action_env
