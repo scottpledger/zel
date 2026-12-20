@@ -1230,8 +1230,8 @@ impl BuildObserver {
                     } else {
                         working_dir
                     };
-                    let expanded = zel_options::converters::expand_tilde_path(&p);
-                    let full = std::path::Path::new(base).join(expanded);
+                    // `PathFragmentConverter` already expanded a leading `~` with the client's home.
+                    let full = std::path::Path::new(base).join(p);
                     zel_bzlmod::workspace_log::set_log_file(Some(&full)).map_err(|e| e.to_string())
                 }
                 None => zel_bzlmod::workspace_log::set_log_file(None).map_err(|e| e.to_string()),

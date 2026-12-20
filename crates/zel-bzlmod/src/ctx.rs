@@ -1563,10 +1563,10 @@ fn log_workspace_event(
                         Value::Host(k, p) if k == "path" => {
                             m.set_str("arguments", p);
                         }
-                        Value::Label(l) => {
-                            if let Ok(p) = data.resolve(rt, &Value::Label(l)) {
-                                m.set_str("arguments", p.display().to_string());
-                            }
+                        // Not resolved here: resolving would fetch and watch the label's
+                        // repository as a side effect of logging.
+                        l @ Value::Label(_) => {
+                            m.set_str("arguments", l.to_string());
                         }
                         _ => {}
                     }
