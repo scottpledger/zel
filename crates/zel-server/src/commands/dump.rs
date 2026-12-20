@@ -441,9 +441,8 @@ impl BlazeRuntime {
             let n = s.encode_utf16().count();
             format!("{s}{}", " ".repeat((width + 2).saturating_sub(n)))
         };
-        let pad_before = |s: &str, width: usize| {
-            format!("{}{s}  ", " ".repeat(width.saturating_sub(s.len())))
-        };
+        let pad_before =
+            |s: &str, width: usize| format!("{}{s}  ", " ".repeat(width.saturating_sub(s.len())));
         let _ = writeln!(
             out,
             "{}{}{}",
