@@ -88,7 +88,7 @@ Unhonored (rejected with an explicit error or warning, see `crates/zel-remote/RE
 - TLS (`--tls_certificate`, `--tls_enabled`, `grpcs://`) is implemented in `zel-remote/src/transport.rs` and is no longer listed.
 - `--google_credentials`: needs an OAuth token exchange over TLS (rejected when a remote cache is configured).
 - `--remote_cache_compression`: warning, blobs are uncompressed.
-- HTTP/1.1 caches, circuit breaker, lease extension, `--remote_grpc_log`.
+- Lease extension and `--remote_grpc_log`. (The failure-rate circuit breaker, `--experimental_circuit_breaker_strategy=failure`, is honored for cache and execution calls; the execution call counts as one call including its retries.)
 - Tests keep absolute paths: test spawns are never executed remotely (`no-remote-exec`) but use the caches.
 
 ---

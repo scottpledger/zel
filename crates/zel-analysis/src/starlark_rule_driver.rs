@@ -192,8 +192,24 @@ fn attr_to_value_in(
     hook: Option<&AspectHook>,
 ) -> Result<ConvertedAttr, String> {
     let cfg = _cfg;
-    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
-        let mut ct = inputs.resolver.configured_target(l, dep_cfg)?;
+    if attr.dormant {
+        // `attr.dormant_label()` / `attr.dormant_label_list()`: possible dependencies that are
+        // not analyzed here; the rule sees `DormantDependency` objects.
+        let dormant = |l: &Label| dormant_dependency_value(l);
+        return Ok(match av {
+            AttrValue::Label(Some(l)) => ConvertedAttr { value: dormant(l), deps: vec![], split: None },
+            AttrValue::Label(None) => ConvertedAttr { value: Value::None, deps: vec![], split: None },
+            AttrValue::LabelList(ls) => ConvertedAttr {
+                value: mk_list(ls.iter().map(dormant).collect()),
+                deps: vec![],
+                split: None,
+            },
+            _ => return Err(format!("internal error: unexpected value for dormant attribute '{}'", attr.name)),
+        });
+    }
+    // Checks and aspects every direct dependency of this attribute goes through, including
+    // the targets a materializer returns.
+    let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {
         inputs.resolver.check_dependency_with_private_attr_origin(
             rule,
             &attr.name,
@@ -286,6 +302,19 @@ fn attr_to_value_in(
         }
         Ok(ct)
     };
+    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
+        let ct = inputs.resolver.configured_target(l, dep_cfg)?;
+        if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) && !matches!(av, AttrValue::LabelList(_)) {
+            return Err(format!(
+                "Error while evaluating materializer target in attribute '{}' of target '{}': Target {} is a materializer target but attribute '{}' is a label, not a label list",
+                attr.name,
+                rule.label.canonical_form(),
+                ct.label.canonical_form(),
+                attr.name,
+            ));
+        }
+        finish(ct)
+    };
     let out_art = |l: &Label| {
         Artifact::derived_in_root_with_layout(
             &cfg.mnemonic(),
@@ -359,7 +388,44 @@ fn attr_to_value_in(
         AttrValue::LabelList(ls) => {
             let mut cts = Vec::new();
             for l in ls {
-                cts.push(resolve(l)?);
+                // A materializer target stands for the dependencies its rule returns.
+                let raw = inputs.resolver.configured_target(l, dep_cfg)?;
+                if let Some(deps) = materialized_deps(&raw)? {
+                    inputs.resolver.check_dependency_with_private_attr_origin(
+                        rule,
+                        &attr.name,
+                        &raw,
+                        inputs.private_attr_visibility_origin.as_ref(),
+                    )?;
+                    let nested = |dep: &Label| {
+                        format!(
+                            "Error while evaluating materializer target in attribute '{}' of target '{}': Materializer target {} depends on another materializer target {}, which is not supported.",
+                            attr.name,
+                            rule.label.canonical_form(),
+                            raw.label.canonical_form(),
+                            dep.canonical_form()
+                        )
+                    };
+                    for d in deps {
+                        match d {
+                            MaterializedDep::Target(ct) => {
+                                if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) {
+                                    return Err(nested(&ct.label));
+                                }
+                                cts.push(finish(ct)?)
+                            }
+                            MaterializedDep::Dormant(label) => {
+                                let dep = inputs.resolver.configured_target(&label, dep_cfg)?;
+                                if dep.providers.contains_key(MATERIALIZED_DEPS_INFO) {
+                                    return Err(nested(&label));
+                                }
+                                cts.push(resolve(&label)?)
+                            }
+                        }
+                    }
+                } else {
+                    cts.push(resolve(l)?);
+                }
             }
             ConvertedAttr {
                 value: mk_list(cts.iter().map(|c| target_value(c.clone())).collect()),
@@ -391,6 +457,51 @@ fn attr_to_value_in(
         },
         AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
+}
+
+/// Whether `rule` was declared with `materializer_rule()`.
+pub(crate) fn is_materializer_rule(rule: &RuleInstance) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("_materializer_rule"))
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
+}
+
+const MATERIALIZED_DEPS_INFO: &str = "MaterializedDepsInfo";
+
+/// `DormantDependency`: not an actual dependency, but the possibility of one.
+pub fn dormant_dependency_value(label: &Label) -> Value {
+    crate::starlark_rule::provider_instance("dormant_dependency", vec![("label", Value::Label(label.clone()))])
+}
+
+enum MaterializedDep {
+    Target(Arc<ConfiguredTarget>),
+    Dormant(Label),
+}
+
+/// The dependencies a materializer target returned in its `MaterializedDepsInfo`, if it is one.
+fn materialized_deps(ct: &ConfiguredTarget) -> Result<Option<Vec<MaterializedDep>>, String> {
+    let Some(Value::ProviderInstance { fields, .. }) = ct.providers.get(MATERIALIZED_DEPS_INFO) else {
+        return Ok(None);
+    };
+    let mut out = Vec::new();
+    for item in fields.get("deps").and_then(sequence).unwrap_or_default() {
+        match &item {
+            Value::ProviderInstance { provider_name, fields } if provider_name == "dormant_dependency" => {
+                match fields.get("label") {
+                    Some(Value::Label(l)) => out.push(MaterializedDep::Dormant(l.clone())),
+                    _ => return Err("malformed DormantDependency".to_string()),
+                }
+            }
+            other => match crate::objects::target_of(other) {
+                Some(t) => out.push(MaterializedDep::Target(t)),
+                None => return Err("MaterializedDepsInfo holds an unknown dependency".to_string()),
+            },
+        }
+    }
+    Ok(Some(out))
 }
 
 fn files_of_deps(deps: &[Arc<ConfiguredTarget>]) -> Vec<Artifact> {
@@ -1225,6 +1336,18 @@ fn finish_target(
             return Err("Returning a struct from a rule implementation function is deprecated.".to_string())
         }
         other => return Err(format!("Rule should return a struct or a list, but got {}", type_name(other))),
+    }
+    if is_materializer_rule(rule) && !(declared.len() == 1 && declared.contains_key(MATERIALIZED_DEPS_INFO)) {
+        let mut names = Vec::new();
+        for p in sequence(&ret).unwrap_or_else(|| vec![ret.clone()]) {
+            if let Ok(k) = provider_key(&p) {
+                names.push(zel_packages::provider::provider_display_name(&k).to_string());
+            }
+        }
+        return Err(format!(
+            "Materializer rules must return exactly one MaterializedDepsInfo provider, but got [{}]",
+            names.join(", ")
+        ));
     }
     let analysis_test = rc
         .starlark

@@ -554,6 +554,8 @@ pub struct RemoteOptions {
     pub grpc_download_idle_timeout: Duration,
     pub retries: u32,
     pub retry_max_delay: Duration,
+    /// `--experimental_circuit_breaker_strategy=failure`, shared by every client built from these options.
+    pub circuit_breaker: Option<std::sync::Arc<crate::circuit_breaker::FailureCircuitBreaker>>,
     /// `0` means unlimited connections (Bazel parity).
     pub max_connections: usize,
     /// `0` means unlimited concurrent streams per connection (Bazel default: 100).
@@ -619,6 +621,7 @@ impl Default for RemoteOptions {
             grpc_download_idle_timeout: Duration::from_secs(60),
             retries: 5,
             retry_max_delay: Duration::from_secs(5),
+            circuit_breaker: None,
             max_connections: 100,
             max_concurrency_per_connection: 100,
             local_fallback: false,
@@ -952,6 +955,33 @@ impl RemoteOptions {
         if let Some(v) = src.last("remote_retry_max_delay") {
             o.retry_max_delay = parse_duration(&v)?;
         }
+        // `CircuitBreakerFactory.createCircuitBreaker`: only strategy `failure` builds a breaker; an invalid value
+        // behaves as if the option was not set.
+        if src
+            .last("experimental_circuit_breaker_strategy")
+            .is_some_and(|v| v.eq_ignore_ascii_case("failure"))
+        {
+            let threshold = match src.last("experimental_remote_failure_rate_threshold") {
+                Some(v) => match v.trim().parse::<i32>() {
+                    Ok(n) if (0..=100).contains(&n) => n,
+                    _ => {
+                        return Err(format!(
+                            "While parsing option --experimental_remote_failure_rate_threshold={v}: '{v}' should be an integer in 0-100 range"
+                        ))
+                    }
+                },
+                None => 10,
+            };
+            // A zero or negative window counts calls for the whole build.
+            let window = match src.last("experimental_remote_failure_window_interval") {
+                Some(v) if v.trim().starts_with('-') => None,
+                Some(v) => Some(parse_duration(&v)?).filter(|d| !d.is_zero()),
+                None => Some(Duration::from_secs(60)),
+            };
+            o.circuit_breaker = Some(std::sync::Arc::new(
+                crate::circuit_breaker::FailureCircuitBreaker::new(threshold, window),
+            ));
+        }
         if let Some(v) = src.last("remote_max_connections") {
             let n: i32 = v.parse().map_err(|_| {
                 format!("While parsing option --remote_max_connections: '{v}' is not an int")
@@ -1112,6 +1142,7 @@ impl RemoteOptions {
         RetryPolicy {
             max_retries: self.retries,
             max_delay: self.retry_max_delay,
+            circuit_breaker: self.circuit_breaker.clone(),
             ..Default::default()
         }
     }
@@ -1523,6 +1554,36 @@ mod tests {
             Some("/a/c".to_string())
         );
         assert_eq!(normalize_path_option("a/b/../c"), Some("a/c".to_string()));
+    }
+
+    #[test]
+    fn circuit_breaker_flags() {
+        let build = |args: &[&str]| RemoteOptions::from_source(&options_from_args(args));
+        // Unset or an unknown strategy: no breaker.
+        assert!(build(&[]).unwrap().circuit_breaker.is_none());
+        assert!(build(&["--experimental_circuit_breaker_strategy=bogus"])
+            .unwrap()
+            .circuit_breaker
+            .is_none());
+        let o = build(&[
+            "--experimental_circuit_breaker_strategy=failure",
+            "--experimental_remote_failure_rate_threshold=20",
+            "--experimental_remote_failure_window_interval=-1s",
+        ])
+        .unwrap();
+        let b = o.circuit_breaker.clone().expect("breaker");
+        // 12 failures trip a 20% breaker, and the policy handed to clients shares it.
+        let policy = o.retry_policy();
+        for _ in 0..12 {
+            policy.record_call_failure();
+        }
+        assert_eq!(b.state(), crate::circuit_breaker::CircuitState::RejectCalls);
+        assert!(policy.circuit_rejection().is_some());
+        assert!(build(&[
+            "--experimental_circuit_breaker_strategy=failure",
+            "--experimental_remote_failure_rate_threshold=101",
+        ])
+        .is_err());
     }
 
     #[test]

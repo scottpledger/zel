@@ -125,6 +125,15 @@ pub fn execution_flags(
     (remotable, cacheable, remote_cacheable)
 }
 
+/// `Spawns.getTimeout`: the `timeout` execution requirement in seconds, as milliseconds (0 when
+/// absent or unparsable).
+pub fn timeout_millis(exec_info: &std::collections::BTreeMap<String, String>) -> i64 {
+    exec_info
+        .get("timeout")
+        .and_then(|t| t.trim().parse::<i32>().ok())
+        .map_or(0, |secs| i64::from(secs) * 1000)
+}
+
 fn digest(hash: &str, size: i64, fname: &str) -> Msg {
     let mut d = Msg::new("tools.protos.Digest");
     d.set_str("hash", hash);
@@ -769,6 +778,16 @@ mod tests {
             repetitive.len()
         );
         assert!(zstd_unstore(b"not a zstd frame").is_err());
+    }
+
+    #[test]
+    fn timeout_comes_from_execution_info_seconds() {
+        let mut m = std::collections::BTreeMap::new();
+        assert_eq!(timeout_millis(&m), 0);
+        m.insert("timeout".to_string(), "30".to_string());
+        assert_eq!(timeout_millis(&m), 30_000);
+        m.insert("timeout".to_string(), "soon".to_string());
+        assert_eq!(timeout_millis(&m), 0);
     }
 
     #[test]

@@ -47,6 +47,22 @@ pub(crate) fn opt_list(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
     opt_all(p, name)
 }
 
+/// `CommaSeparatedOptionSetConverter`: every occurrence is split on commas; a later occurrence
+/// replaces earlier ones.
+fn opt_csv_set(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in opt_last(p, name)
+        .iter()
+        .flat_map(|v| v.split(','))
+        .filter(|v| !v.is_empty())
+    {
+        if !out.iter().any(|o| o == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
 }
@@ -304,6 +320,7 @@ pub(crate) fn exec_config_with_env(
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
     // true) is set; `--experimental_spawn_scheduler` expands to it.
     av.dynamic = opt_bool(parsed, "internal_spawn_scheduler", true);
+    av.worker_allowlist = opt_csv_set(parsed, "experimental_worker_allowlist");
     // `RemoteModule`: the executor makes `remote` usable and part of the default strategy list.
     av.remote_exec = remote.remote_executor.is_some();
     // Without a client environment (flag validation only) the binary cannot be located.
@@ -499,6 +516,8 @@ pub(crate) fn exec_config_with_env(
         multiplex_sandboxing: opt_bool(parsed, "experimental_worker_multiplex_sandboxing", false),
         strict_flagfiles: opt_bool(parsed, "experimental_worker_strict_flagfiles", false),
         cancellation: opt_bool(parsed, "experimental_worker_cancellation", false),
+        allowlist: opt_csv_set(parsed, "experimental_worker_allowlist"),
+        in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
     for v in opt_all(parsed, "worker_max_instances") {
@@ -916,15 +935,26 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
-    let sig = format!("{:?}|{}", cfg.worker, exec_root.display());
+    let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
-            Some((s, p)) if *s == sig => p.clone(),
+            Some((s, p)) if *s == sig => {
+                p.set_options(cfg.worker.clone());
+                p.clone()
+            }
             other => {
                 if let Some((_, old)) = other {
                     old.shutdown();
+                }
+                // `WorkerModule`: the first build of a server removes worker logs left over from
+                // earlier server processes (pool removal after `clean` or
+                // `--worker_quit_after_build` must not retrigger it).
+                static LOGS_CLEANED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGS_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
                 pools.insert(key, (sig, p.clone()));
@@ -6105,7 +6135,9 @@ fn post_test_bep_events(
         // `TestSummary.totalRuns`: one result per run and shard.
         runs as i32 * shards.max(1) as i32,
         runs as i32,
-        if shards > 1 { shards as i32 } else { 0 },
+        // `TestSummary.shard_count`: `TestParams.getShards()`, so an explicit `shard_count = 1`
+        // is reported as 1.
+        r.shard_count as i32,
         attempt_count,
         &passed,
         &failed,
@@ -6561,6 +6593,27 @@ mod remote_setup_error_tests {
             format_remote_setup_error("unix:/tmp/remote.sock", unix_err),
             unix_err
         );
+    }
+
+    #[test]
+    fn worker_allowlist_and_in_memory_tracking_flags_are_plumbed() {
+        use super::exec_config;
+        use zel_options::ParsedCommandOptions;
+        let parse = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            ParsedCommandOptions::parse_for_command("build", &a).unwrap()
+        };
+        let cfg = exec_config(&parse(&[])).unwrap();
+        assert!(cfg.worker.allowlist.is_empty());
+        assert!(cfg.worker.in_memory_tracking.is_empty());
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_allowlist=Javac,Turbine",
+            "--experimental_worker_sandbox_inmemory_tracking=Javac",
+            "--experimental_worker_sandbox_inmemory_tracking=Turbine",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
+        assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
     }
 
     #[test]

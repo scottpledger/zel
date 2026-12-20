@@ -32,6 +32,7 @@ mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
 mod result_printer;
+mod scl_config;
 mod skymeld;
 pub mod sys;
 pub mod system_monitors;
@@ -341,6 +342,11 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
                 Some("false" | "0" | "no" | "f" | "n")
             )
     }) && command != "clean"
+}
+
+thread_local! {
+    /// Set while a command re-runs with the flags a project file applied.
+    static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl BlazeRuntime {
@@ -1904,6 +1910,40 @@ impl BlazeRuntime {
             }
         };
         zel_exec::layout::set_bzlmod_enabled(exec_phase::opt_bool(&parsed, "enable_bzlmod", true));
+        // `Project.applySclConfig`: a `PROJECT.scl` buildable unit contributes flags; the command
+        // is parsed again with them applied.
+        if matches!(command, "build" | "test" | "run" | "coverage")
+            && self.in_workspace()
+            && !PROJECT_FLAGS_APPLIED.with(|c| c.get())
+        {
+            match self.resolve_project_flags(command, &parsed) {
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+                Ok((flags, messages)) => {
+                    for m in messages {
+                        match m {
+                            zel_rules::project_flags::Message::Info(m) => {
+                                writeln_bytes(stderr, &format!("INFO: {m}"))
+                            }
+                            zel_rules::project_flags::Message::Warn(m) => {
+                                writeln_bytes(stderr, &format!("WARNING: {m}"))
+                            }
+                        }
+                    }
+                    if !flags.is_empty() {
+                        let new_args = scl_config::splice_flags(args, &flags);
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(true));
+                        let code = self.cmd_build_or_test_inner(
+                            command, &new_args, bep_args, stdout, stderr, obs,
+                        );
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(false));
+                        return code;
+                    }
+                }
+            }
+        }
         if let Err(e) = exec_phase::validate_exec_options(&parsed) {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
             // `ExecutionTool` fails to set up the executor after analysis: the usual build

@@ -22,5 +22,5 @@ Remote caching / execution client, implemented from scratch with **no external c
 * **Compression** — `--remote_cache_compression` (zstd) and gRPC message compression: no pure-Rust implementation here; the flag
   produces a warning and blobs go uncompressed. Compressed gRPC replies are rejected.
 * HTTP/1.1 REST caches (`--remote_cache=http://…`), SHA-1/BLAKE3 digest functions (`--digest_function` accepts SHA256 and MD5),
-  native OAuth, `--remote_grpc_log`, circuit breaker, lease extension, cache eviction retries.
+  native OAuth, `--remote_grpc_log`, lease extension, cache eviction retries.
 * `--watchfs` has no native file-watcher backend; see zel-skyframe.

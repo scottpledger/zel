@@ -76,6 +76,12 @@ cat > "${SRC}/io_bazel/src/bazel" <<EOS
 #!/usr/bin/env bash
 exec "${ZEL}" "\$@"
 EOS
+# Some tests (e.g. client_test.sh) rely on the Bash runfiles library being
+# preloaded by the Bazel test runner; preload it for every test via BASH_ENV.
+cat > "${SRC}/preload.bash" <<EOS
+export RUNFILES_DIR="${SRC}"
+source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
+EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
 pass=0; xfail=0; failed=0
@@ -88,7 +94,7 @@ while IFS=$'\t' read -r expect path func; do
   out="$(cd "${tdir}" && env \
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
-    TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel \
+    TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
     bash "${SRC}/io_bazel/${path}" 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then
