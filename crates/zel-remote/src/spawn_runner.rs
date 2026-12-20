@@ -643,6 +643,7 @@ pub struct RemoteSpawnRunner {
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
     lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
@@ -730,6 +731,7 @@ impl RemoteSpawnRunner {
             download_regexes,
             fallback,
             lazy: Arc::new(Mutex::new(HashMap::new())),
+            lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
@@ -1748,6 +1750,17 @@ impl RemoteSpawnRunner {
         }
         for (k, v) in staged.lazy_updates {
             lazy.insert(k, v);
+        }
+        drop(lazy);
+        // `LeaseService.finalizeAction`: the first finished action starts the lease extension.
+        if self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
         }
         Ok((staged.stdout, staged.stderr, staged.all_downloaded))
     }

@@ -27,6 +27,7 @@ pub mod grpc_log;
 pub mod hpack;
 pub mod http2;
 pub mod http_cache;
+mod lease_extension;
 pub mod merkle;
 pub mod options;
 pub mod output_service;
