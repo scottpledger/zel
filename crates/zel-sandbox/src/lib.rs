@@ -1173,6 +1173,25 @@ pub enum SpawnStatus {
     MissingOutputs,
 }
 
+impl SpawnStatus {
+    /// Name of the corresponding Bazel `SpawnResult.Status` constant (empty for success).
+    pub fn bazel_name(self, catastrophic: bool) -> &'static str {
+        match self {
+            SpawnStatus::Success => "",
+            SpawnStatus::NonZeroExit => "NON_ZERO_EXIT",
+            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => "TIMEOUT",
+            SpawnStatus::OutOfMemory => "OUT_OF_MEMORY",
+            SpawnStatus::ExecutionDenied if catastrophic => "EXECUTION_DENIED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionDenied => "EXECUTION_DENIED",
+            SpawnStatus::RemoteCacheEvicted => "REMOTE_CACHE_FAILED",
+            SpawnStatus::ExecutionFailed if catastrophic => "EXECUTION_FAILED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionFailed
+            | SpawnStatus::MissingInputs
+            | SpawnStatus::MissingOutputs => "EXECUTION_FAILED",
+        }
+    }
+}
+
 /// The command line/environment/cwd actually used (shown in failure messages; differs from the
 /// spawn's own with `--sandbox_debug`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1732,5 +1751,21 @@ mod tests {
             "{out}"
         );
         assert!(root_p.join("_bin/helper").exists());
+    }
+
+    #[test]
+    fn spawn_status_names_match_bazel() {
+        assert_eq!(SpawnStatus::Success.bazel_name(false), "");
+        assert_eq!(SpawnStatus::NonZeroExit.bazel_name(false), "NON_ZERO_EXIT");
+        assert_eq!(SpawnStatus::Timeout.bazel_name(false), "TIMEOUT");
+        assert_eq!(SpawnStatus::OutOfMemory.bazel_name(false), "OUT_OF_MEMORY");
+        assert_eq!(
+            SpawnStatus::MissingOutputs.bazel_name(false),
+            "EXECUTION_FAILED"
+        );
+        assert_eq!(
+            SpawnStatus::ExecutionFailed.bazel_name(true),
+            "EXECUTION_FAILED_CATASTROPHICALLY"
+        );
     }
 }

@@ -632,7 +632,9 @@ impl ActionListener for ActionObserver {
                 fd.as_ref(),
             ));
         }
-        if let (Some(log), true) = (&self.exec_log, a.is_spawn) {
+        // An action-cache hit runs no spawn, so it has no log entry.
+        let ran_spawn = !(r.cache_hit && r.runner.is_none());
+        if let (Some(log), true) = (&self.exec_log, a.is_spawn && ran_spawn) {
             // Digests and symlink targets come from the files as they are on disk now (inputs
             // were materialized for the spawn, outputs were just produced).
             let execroot = self.execroot.lock().unwrap().clone();
@@ -695,13 +697,16 @@ impl ActionListener for ActionObserver {
                 remote_cacheable,
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
-                runner: if r.cache_hit {
-                    "remote cache hit".into()
-                } else {
-                    r.runner.clone().unwrap_or_else(|| "local".into())
+                // The runner is the spawn runner's own name, which already distinguishes
+                // `disk cache hit` from `remote cache hit`.
+                runner: match (&r.runner, r.cache_hit) {
+                    (Some(n), _) if !n.is_empty() => n.clone(),
+                    _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if r.exit_code == 0 {
+                status: if !r.spawn_status.is_empty() {
+                    r.spawn_status.clone()
+                } else if r.exit_code == 0 {
                     String::new()
                 } else {
                     "NON_ZERO_EXIT".into()

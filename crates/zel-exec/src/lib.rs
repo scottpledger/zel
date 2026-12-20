@@ -197,6 +197,8 @@ pub struct ActionExecutionOutcome {
     pub runner: Option<String>,
     /// Progress message of the spawn (`Executing genrule //:x`), for `INFO: From <progress>:`.
     pub progress: String,
+    /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
+    pub spawn_status: Option<&'static str>,
 }
 
 impl ActionExecutionOutcome {
@@ -213,6 +215,7 @@ impl ActionExecutionOutcome {
             wall_time_ms: 0,
             runner: None,
             progress: String::new(),
+            spawn_status: None,
         }
     }
 }
@@ -2734,6 +2737,7 @@ fn execute_action_with_rewind(
                 wall_time_ms: started.elapsed().as_millis() as u64,
                 runner: None,
                 progress: String::new(),
+                spawn_status: None,
             });
         }
         let expanded = match original
@@ -2763,6 +2767,7 @@ fn execute_action_with_rewind(
                     wall_time_ms: started.elapsed().as_millis() as u64,
                     runner: None,
                     progress: String::new(),
+                    spawn_status: None,
                 });
             }
         };
@@ -3133,6 +3138,7 @@ fn execute_action_with_rewind(
             wall_time_ms: 0,
             runner: None,
             progress: String::new(),
+            spawn_status: None,
         });
     }
 
@@ -3143,6 +3149,7 @@ fn execute_action_with_rewind(
     let owner = action.owner();
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
+    let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
 
     let fail_ext = |messages: Vec<String>,
                     code: i32,
@@ -3169,6 +3176,7 @@ fn execute_action_with_rewind(
             wall_time_ms: started.elapsed().as_millis() as u64,
             runner,
             progress: String::new(),
+            spawn_status: spawn_status.get(),
         }
     };
     let fail = |messages: Vec<String>,
@@ -4151,6 +4159,9 @@ fn execute_action_with_rewind(
                     }
                     Err(error) => return Err(error),
                 };
+                let status_name = res.status.bazel_name(res.catastrophic);
+                spawn_status.set(Some(status_name));
+                outcome.spawn_status = Some(status_name);
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
