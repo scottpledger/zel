@@ -1501,6 +1501,224 @@ pub(crate) fn facts_op(name: &str, pos: &[Value]) -> Result<Value, StarlarkError
     })
 }
 
+/// `WorkspaceRuleModule`: logs a `repository_ctx` / `module_ctx` operation as a
+/// `workspace_log.WorkspaceEvent` (best effort; arguments that don't resolve are left out).
+fn log_workspace_event(
+    rt: &Arc<Rt>,
+    loc: &zel_starlark::Location,
+    data: &CtxData,
+    member: &str,
+    kwr: &BTreeMap<String, Value>,
+) {
+    use crate::workspace_log::{event, put, write};
+    use zel_proto::dynamic::Msg;
+    let s = |name: &str| match kwr.get(name) {
+        Some(Value::String(v)) => v.clone(),
+        _ => String::new(),
+    };
+    let path = |name: &str| match kwr.get(name) {
+        Some(v) => data
+            .resolve(rt, v)
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    // `output` defaults to the context's directory when omitted or empty.
+    let out_path = || match kwr.get("output") {
+        Some(Value::String(o)) if o.is_empty() => data.dir.display().to_string(),
+        Some(_) => path("output"),
+        None => data.dir.display().to_string(),
+    };
+    let flag = |name: &str, default: bool| match kwr.get(name) {
+        Some(v) => v.is_truthy(),
+        None => default,
+    };
+    let strs = |name: &str| -> Vec<String> {
+        match kwr.get(name) {
+            Some(Value::String(u)) => vec![u.clone()],
+            Some(v) => v.to_string_list(),
+            None => Vec::new(),
+        }
+    };
+    let dict = |name: &str| -> Vec<(String, String)> {
+        match kwr.get(name) {
+            Some(Value::Dict(d)) => d
+                .lock()
+                .unwrap()
+                .entries
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let context = match (&data.kind, &data.extension_id) {
+        (CtxKind::Module, Some(id)) => format!("module extension {} in {id}", data.name),
+        _ => format!("repository @@{}", data.canonical),
+    };
+    let (kind, details) = match member {
+        "execute" => {
+            let mut m = Msg::new("workspace_log.ExecuteEvent");
+            // Paths and labels are logged as the resolved paths that actually run.
+            if let Some(v) = kwr.get("arguments") {
+                for item in zel_starlark::eval::builtins::value_to_sequence(v).unwrap_or_default() {
+                    match item {
+                        Value::String(a) => {
+                            m.set_str("arguments", a);
+                        }
+                        Value::Host(k, p) if k == "path" => {
+                            m.set_str("arguments", p);
+                        }
+                        // Not resolved here: resolving would fetch and watch the label's
+                        // repository as a side effect of logging.
+                        l @ Value::Label(_) => {
+                            m.set_str("arguments", l.to_string());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let timeout = match kwr.get("timeout") {
+                Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
+                _ => 600,
+            };
+            m.set_int("timeout_seconds", timeout);
+            // The environment the process runs with: the client environment plus overrides,
+            // where `None` removes a variable.
+            let mut env = rt.opts.client_env.clone();
+            if let Some(Value::Dict(d)) = kwr.get("environment") {
+                for (k, v) in &d.lock().unwrap().entries {
+                    if let Value::String(ks) = k {
+                        match v {
+                            Value::None => {
+                                env.remove(ks);
+                            }
+                            Value::String(vs) => {
+                                env.insert(ks.clone(), vs.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (k, v) in &env {
+                put(&mut m, "environment", k, v);
+            }
+            m.set_bool("quiet", flag("quiet", true));
+            let wd = match kwr.get("working_directory") {
+                Some(Value::String(w)) if !w.is_empty() => path("working_directory"),
+                _ => data.dir.display().to_string(),
+            };
+            m.set_str("output_directory", wd);
+            ("execute_event", m)
+        }
+        "download" => {
+            let mut m = Msg::new("workspace_log.DownloadEvent");
+            for u in strs("url") {
+                m.set_str("url", u);
+            }
+            m.set_str("output", out_path());
+            m.set_str("sha256", s("sha256"));
+            m.set_bool("executable", flag("executable", false));
+            m.set_str("integrity", s("integrity"));
+            ("download_event", m)
+        }
+        "download_and_extract" => {
+            let mut m = Msg::new("workspace_log.DownloadAndExtractEvent");
+            for u in strs("url") {
+                m.set_str("url", u);
+            }
+            m.set_str("output", out_path());
+            m.set_str("sha256", s("sha256"));
+            m.set_str("type", s("type"));
+            let strip = if s("strip_prefix").is_empty() {
+                s("stripPrefix")
+            } else {
+                s("strip_prefix")
+            };
+            m.set_str("strip_prefix", strip);
+            m.set_str("integrity", s("integrity"));
+            for (k, v) in dict("rename_files") {
+                put(&mut m, "rename_files", &k, &v);
+            }
+            ("download_and_extract_event", m)
+        }
+        "extract" => {
+            let mut m = Msg::new("workspace_log.ExtractEvent");
+            m.set_str("archive", path("archive"));
+            m.set_str("output", out_path());
+            let strip = if s("strip_prefix").is_empty() {
+                s("stripPrefix")
+            } else {
+                s("strip_prefix")
+            };
+            m.set_str("strip_prefix", strip);
+            for (k, v) in dict("rename_files") {
+                put(&mut m, "rename_files", &k, &v);
+            }
+            ("extract_event", m)
+        }
+        "file" => {
+            let mut m = Msg::new("workspace_log.FileEvent");
+            m.set_str("path", path("path"));
+            m.set_str("content", s("content"));
+            m.set_bool("executable", flag("executable", true));
+            ("file_event", m)
+        }
+        "read" => {
+            let mut m = Msg::new("workspace_log.ReadEvent");
+            m.set_str("path", path("path"));
+            ("read_event", m)
+        }
+        "delete" => {
+            let mut m = Msg::new("workspace_log.DeleteEvent");
+            m.set_str("path", path("path"));
+            ("delete_event", m)
+        }
+        "patch" => {
+            let mut m = Msg::new("workspace_log.PatchEvent");
+            m.set_str("patch_file", path("patch_file"));
+            m.set_int(
+                "strip",
+                match kwr.get("strip") {
+                    Some(Value::Int(i)) => i.to_i64().unwrap_or(0),
+                    _ => 0,
+                },
+            );
+            ("patch_event", m)
+        }
+        "rename" => {
+            let mut m = Msg::new("workspace_log.RenameEvent");
+            m.set_str("src", path("src"));
+            m.set_str("dst", path("dst"));
+            ("rename_event", m)
+        }
+        "symlink" => {
+            let mut m = Msg::new("workspace_log.SymlinkEvent");
+            m.set_str("target", path("target"));
+            m.set_str("path", path("link_name"));
+            ("symlink_event", m)
+        }
+        "template" => {
+            let mut m = Msg::new("workspace_log.TemplateEvent");
+            m.set_str("path", path("path"));
+            m.set_str("template", path("template"));
+            for (k, v) in dict("substitutions") {
+                put(&mut m, "substitutions", &k, &v);
+            }
+            m.set_bool("executable", flag("executable", true));
+            ("template_event", m)
+        }
+        "which" => {
+            let mut m = Msg::new("workspace_log.WhichEvent");
+            m.set_str("program", s("program"));
+            ("which_event", m)
+        }
+        _ => return,
+    };
+    write(&event(&loc.to_string(), &context, kind, details));
+}
+
 pub(crate) fn dispatch_object(
     rt: &Arc<Rt>,
     ctx: &mut EvalContext,
@@ -1584,7 +1802,7 @@ pub(crate) fn dispatch_object(
 
 fn dispatch_object_inner(
     rt: &Arc<Rt>,
-    _ctx: &mut EvalContext,
+    ctx: &mut EvalContext,
     name: &str,
     pos: Vec<Value>,
     kw: BTreeMap<String, Value>,
@@ -1762,7 +1980,22 @@ fn dispatch_object_inner(
         return match member {
             "name" if kind != "module_ctx" => Ok(str_value(&data.name)),
             "attr" if kind != "module_ctx" => Ok(data.attr),
-            "os" => Ok(os_value(rt)),
+            "os" => {
+                if crate::workspace_log::enabled() {
+                    crate::workspace_log::write(&crate::workspace_log::event(
+                        &ctx.call_location,
+                        &match (&data.kind, &data.extension_id) {
+                            (CtxKind::Module, Some(id)) => {
+                                format!("module extension {} in {id}", data.name)
+                            }
+                            _ => format!("repository @@{}", data.canonical),
+                        },
+                        "os_event",
+                        zel_proto::dynamic::Msg::new("workspace_log.OsEvent"),
+                    ));
+                }
+                Ok(os_value(rt))
+            }
             "workspace_root" if kind != "module_ctx" => Ok(path_value(&rt.opts.workspace_root)),
             "original_name" if kind != "module_ctx" => Ok(str_value(&data.original_name)),
             "modules" if kind == "module_ctx" => Ok(data.modules),
@@ -1835,6 +2068,9 @@ fn dispatch_object_inner(
         return err(format!(
             "{NOFN}'{kind}' value has no field or method '{member}'"
         ));
+    }
+    if crate::workspace_log::enabled() {
+        log_workspace_event(rt, &ctx.last_call_loc, &data, member, kwr);
     }
     match member {
         "name" | "original_name" => err(format!("{NOFN}'string' object is not callable")),
@@ -2764,7 +3000,7 @@ fn dispatch_object_inner(
             Ok(Value::Host("repo_metadata".into(), id.to_string()))
         }
         "extension_metadata" if kind == "module_ctx" => {
-            rt.host_dispatch(_ctx, "extension_metadata", args.to_vec(), kw)
+            rt.host_dispatch(ctx, "extension_metadata", args.to_vec(), kw)
         }
         other => err(format!(
             "{NOFN}'{kind}' value has no field or method '{other}'"

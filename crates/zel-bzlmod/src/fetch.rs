@@ -3121,6 +3121,67 @@ mod tests {
     }
 
     #[test]
+    fn workspace_rules_log_records_repository_ctx_operations() {
+        let e = setup(
+            "workspace_rules_log",
+            "module(name='root')\nr = use_repo_rule('//:defs.bzl', 'r')\nr(name='wl')\n",
+            &[],
+        );
+        write(
+            &e.ws,
+            "defs.bzl",
+            "def _impl(ctx):\n    ctx.file('BUILD.bazel', 'x', executable = False)\n    ctx.read('BUILD.bazel')\n    ctx.which('sh')\n    ctx.delete('gone')\nr = repository_rule(implementation = _impl)\n",
+        );
+        let log = e.ws.join("workspace.log");
+        crate::workspace_log::set_log_file(Some(&log)).unwrap();
+        e.rt.fetch_repo("+r+wl").unwrap();
+        crate::workspace_log::set_log_file(None).unwrap();
+        let bytes = std::fs::read(&log).unwrap();
+        let mut events = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            let (mut len, mut shift) = (0usize, 0);
+            while bytes[i] & 0x80 != 0 {
+                len |= ((bytes[i] & 0x7f) as usize) << shift;
+                shift += 7;
+                i += 1;
+            }
+            len |= (bytes[i] as usize) << shift;
+            i += 1;
+            events.push(
+                zel_proto::dynamic::Msg::decode("workspace_log.WorkspaceEvent", &bytes[i..i + len])
+                    .unwrap(),
+            );
+            i += len;
+        }
+        let mine: Vec<_> = events
+            .iter()
+            .filter(|e| e.get_str("context") == "repository @@+r+wl")
+            .collect();
+        let kinds: Vec<_> = mine
+            .iter()
+            .map(|e| e.which_oneof("event").unwrap_or(""))
+            .collect();
+        assert_eq!(
+            kinds,
+            ["file_event", "read_event", "which_event", "delete_event"]
+        );
+        let file = mine[0].get_msg("file_event").unwrap();
+        assert!(file.get_str("path").ends_with("BUILD.bazel"));
+        assert_eq!(file.get_str("content"), "x");
+        assert!(!file.get_bool("executable"));
+        assert!(
+            mine[0].get_str("location").contains("defs.bzl:2"),
+            "{}",
+            mine[0].get_str("location")
+        );
+        assert_eq!(
+            mine[2].get_msg("which_event").unwrap().get_str("program"),
+            "sh"
+        );
+    }
+
+    #[test]
     fn require_repo_extension_metadata_flag_and_private_innate_rules() {
         let e = setup(
             "require_metadata_flag",

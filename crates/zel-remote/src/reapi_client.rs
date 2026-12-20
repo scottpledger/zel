@@ -2090,7 +2090,6 @@ mod tests {
             ..meta()
         };
         let canceller = {
-            let cancel = cancel.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(Duration::from_millis(150));
                 cancel.cancel();
