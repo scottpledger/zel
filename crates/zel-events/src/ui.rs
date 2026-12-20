@@ -22,6 +22,7 @@
 
 use crate::{Event, EventHandler, EventKind};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -874,7 +875,8 @@ impl UiStateTracker {
             }
         );
         if self.aspects_configured > 0 {
-            s.push_str(&format!(
+            let _ = write!(
+                s,
                 ", {} {}",
                 format_count(self.aspects_configured),
                 if self.aspects_configured == 1 {
@@ -882,7 +884,7 @@ impl UiStateTracker {
                 } else {
                     "aspect applications"
                 }
-            ));
+            );
         }
         s
     }
@@ -891,12 +893,13 @@ impl UiStateTracker {
         let progress = format!("{} packages loaded", format_count(self.packages_completed));
         let mut activity = String::new();
         if let Some(first) = self.pending_packages.first() {
-            activity.push_str(&format!("currently loading: {first}"));
+            let _ = write!(activity, "currently loading: {first}");
             if self.pending_packages.len() > 1 {
-                activity.push_str(&format!(
+                let _ = write!(
+                    activity,
                     " ... ({} packages)",
                     format_count(self.pending_packages.len() as u64)
-                ));
+                );
             }
         }
         (progress, activity)
@@ -908,9 +911,9 @@ impl UiStateTracker {
         let mut work = format!("Analyzed {}", self.additional_message);
         if self.package_progress {
             let (p, _) = self.package_progress_state();
-            work.push_str(&format!(" ({p}"));
+            let _ = write!(work, " ({p}");
             if self.analysis_progress {
-                work.push_str(&format!(", {}", self.analysis_progress_string()));
+                let _ = write!(work, ", {}", self.analysis_progress_string());
             }
             work.push(')');
         }
@@ -933,18 +936,20 @@ impl UiStateTracker {
             if self.failed_tests == 0 {
                 s.push_str(" successfully");
             } else {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     ", {}{} FAILED",
                     self.failed_tests,
                     pluralize(" test", self.failed_tests)
-                ));
+                );
             }
             if !self.new_stats_summary {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     ", {}{}",
                     self.actions_completed,
                     pluralize(" total action", self.actions_completed)
-                ));
+                );
             }
             Event::info(s)
         } else {
@@ -1028,7 +1033,7 @@ impl UiStateTracker {
             group(self.exclusive_tests + self.enqueued_actions.max(self.actions_completed))
         );
         if count != 1 {
-            s.push_str(&format!("Still waiting for {count} jobs to complete:"));
+            let _ = write!(s, "Still waiting for {count} jobs to complete:");
         } else {
             s.push_str("Still waiting for 1 job to complete:");
         }
@@ -1041,7 +1046,7 @@ impl UiStateTracker {
                 .filter(|a| a.status == status)
                 .collect();
             actions.sort_by_key(|a| a.status_nanos);
-            s.push_str(&format!("\n      {status}:"));
+            let _ = write!(s, "\n      {status}:");
             let truncate = actions.len() > MAX_LINES;
             let shown = if truncate {
                 MAX_LINES - 1
@@ -1050,13 +1055,14 @@ impl UiStateTracker {
             };
             for a in &actions[..shown] {
                 let run_secs = now.saturating_sub(a.status_nanos) / 1_000_000_000;
-                s.push_str(&format!("\n        {}, {run_secs} s", a.message));
+                let _ = write!(s, "\n        {}, {run_secs} s", a.message);
             }
             if truncate {
-                s.push_str(&format!(
+                let _ = write!(
+                    s,
                     "\n        ... {} more jobs",
                     actions.len() - MAX_LINES + 1
-                ));
+                );
             }
         }
         Some(s)
@@ -1324,7 +1330,7 @@ impl UiStateTracker {
             postfix = format!("; {secs}s");
         }
         if let Some(s) = &strategy {
-            postfix.push_str(&format!(" {s}"));
+            let _ = write!(postfix, " {s}");
         }
         let message = a.message.clone();
         let progress = Self::describe_action_progress(a, 0);
@@ -1523,7 +1529,7 @@ impl UiStateTracker {
                         if self.target_width == 0 { 0 } else { w },
                         None,
                     );
-                    msg.push_str(&format!(" ... ({})", self.count_actions().trim_start()));
+                    let _ = write!(msg, " ... ({})", self.count_actions().trim_start());
                     doc.normal().append(&format!(" {msg}"));
                 } else {
                     doc.normal()

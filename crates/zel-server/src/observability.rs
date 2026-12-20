@@ -18,6 +18,7 @@
 
 use crate::exec_phase::{opt_all, opt_last};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use zel_analysis::ConfiguredTarget;
@@ -2138,11 +2139,12 @@ impl BuildObserver {
                 if let Some(i) = rest.rfind(", ") {
                     let tail = &rest[i + 2..];
                     if tail.ends_with(" total action") || tail.ends_with(" total actions") {
-                        out.push_str(&format!(
+                        let _ = write!(
+                            out,
                             "INFO: Build completed{}{}",
                             &rest[..i],
                             &line[body.len()..]
-                        ));
+                        );
                         continue;
                     }
                 }
