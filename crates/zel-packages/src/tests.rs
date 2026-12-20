@@ -808,6 +808,15 @@ fn bzl_load_errors() {
         ),
         "{e}"
     );
+    // A cached cycle failure is not replayed with another package's BUILD path.
+    let ws = Ws::new(&[
+        ("BUILD", "load(':a.bzl', 'x')"),
+        ("p/BUILD", "load('//:a.bzl', 'x')"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
+    assert!(e.contains("    p/BUILD\n.-> //:a.bzl"), "{e}");
     // external repo that is not defined: surfaces, no scraper fallback
     let ws = Ws::new(&[(
         "BUILD",

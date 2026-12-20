@@ -2051,6 +2051,15 @@ impl PackageLoader {
             }
         }
         let result = self.load_bzl_uncached(label, chain);
+        // A load-cycle report names the BUILD file and the load path that led into the cycle, so
+        // it is specific to this request and must not be replayed for another package.
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.message.contains(BZL_LOAD_CYCLE_HEADER))
+        {
+            return result;
+        }
         self.bzl_cache
             .lock()
             .unwrap()
@@ -3653,10 +3662,12 @@ fn build_file_chain_entry(id: &PackageIdentifier) -> String {
     }
 }
 
+const BZL_LOAD_CYCLE_HEADER: &str = "cycle detected in extension files: ";
+
 /// `BzlLoadCycleReporter`: the "cycle detected in extension files" message, listing the load
 /// path that led into the cycle followed by `AbstractLabelCycleReporter.printCycle`.
 fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
-    let mut msg = String::from("cycle detected in extension files: ");
+    let mut msg = String::from(BZL_LOAD_CYCLE_HEADER);
     for k in path_to_cycle {
         msg.push_str("\n    ");
         msg.push_str(k);
