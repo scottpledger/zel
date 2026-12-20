@@ -2228,7 +2228,16 @@ impl RemoteSpawnRunner {
         mode: &ExecMode,
     ) -> io::Result<SpawnResult> {
         let deduplicated = std::cell::Cell::new(false);
-        let mut result = self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated)?;
+        let in_flight = std::cell::RefCell::new(None);
+        let mut result =
+            self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight)?;
+        // The spawn really executed (and uploads its result) unless it was served from a
+        // cache; only then may waiters reuse it as `deduplicated`.
+        if let Some(g) = in_flight.borrow_mut().take() {
+            if !result.runner_name.contains("cache hit") {
+                g.entry.executed.store(true, Ordering::SeqCst);
+            }
+        }
         // A spawn that waited for an identical in-flight execution and then hit the result it
         // uploaded reports `deduplicated` (`RemoteSpawnCache`).
         if deduplicated.get()
@@ -2292,13 +2301,14 @@ impl RemoteSpawnRunner {
         }
     }
 
-    fn exec_ext_impl(
-        &self,
+    fn exec_ext_impl<'a>(
+        &'a self,
         spawn: &Spawn,
         execroot: &PathFragment,
         fs: &dyn FileSystem,
         mode: &ExecMode,
         deduplicated: &std::cell::Cell<bool>,
+        in_flight_slot: &std::cell::RefCell<Option<InFlightGuard<'a>>>,
     ) -> io::Result<SpawnResult> {
         let start = Instant::now();
         let root = PathBuf::from(execroot.path_string());
@@ -2319,11 +2329,9 @@ impl RemoteSpawnRunner {
             && !ra.scrubbed;
         // `RemoteSpawnCache` (local execution + cache) deduplicates; remote execution leaves
         // that to the executor.
-        let in_flight = if will_exec_remotely {
-            None
-        } else {
-            self.begin_in_flight(spawn, &ra, mode, deduplicated)
-        };
+        if !will_exec_remotely {
+            *in_flight_slot.borrow_mut() = self.begin_in_flight(spawn, &ra, mode, deduplicated);
+        }
 
         if ra.scrubbed
             && mode.allow_remote_exec
@@ -2486,11 +2494,6 @@ impl RemoteSpawnRunner {
             Err(e) => {
                 self.warn(format!("Remote Cache: {e}"));
             }
-        }
-
-        if let Some(g) = &in_flight {
-            // The cache missed: this spawn executes and uploads, so waiters can reuse it.
-            g.entry.executed.store(true, Ordering::SeqCst);
         }
 
         // 2. Remote execution (if enabled and permitted for this spawn).
