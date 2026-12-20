@@ -312,9 +312,11 @@ fn sigterm_stops_server_cleanly() {
 #[test]
 fn idle_server_shuts_down() {
     let e = Env::new("idle");
-    let o = e.run(&["--max_idle_secs=1"], &["version"]);
+    // The pid comes from the command's own output: reading `server.pid.txt` afterwards races with the
+    // idle shutdown, which deletes it (the server may already be gone on a slow runner).
+    let o = e.run(&["--max_idle_secs=1"], &["info", "server_pid"]);
     assert_eq!(o.status.code(), Some(0), "{}", s(&o.stderr));
-    let pid = e.pid().unwrap();
+    let pid: i32 = s(&o.stdout).trim().parse().expect("server_pid output");
     assert!(wait_dead(pid, 10), "idle server did not exit");
 }
 
