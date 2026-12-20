@@ -3047,7 +3047,7 @@ fn scl_config_applies_project_buildable_unit_flags() {
         let bin = w
             .bin_dir()
             .to_string_lossy()
-            .replace("-fastbuild/", &format!("-{dir}/"));
+            .replace("-fastbuild", &format!("-{dir}"));
         std::fs::read_to_string(std::path::Path::new(&bin).join("mode.txt"))
             .unwrap()
             .trim()
