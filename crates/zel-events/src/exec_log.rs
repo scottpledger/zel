@@ -393,6 +393,9 @@ pub fn zstd_unstore(data: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// `Invocation.workspace_runfiles_directory`.
+const WORKSPACE_RUNFILES_DIRECTORY: &str = "_main";
+
 struct Compact {
     entries: Vec<u8>,
     next_id: u32,
@@ -469,7 +472,7 @@ impl ExecutionLogWriter {
             c.started = true;
             let mut inv = Msg::new("tools.protos.ExecLogEntry.Invocation");
             inv.set_str("hash_function_name", self.opts.hash_function_name.clone());
-            inv.set_str("workspace_runfiles_directory", "_main");
+            inv.set_str("workspace_runfiles_directory", WORKSPACE_RUNFILES_DIRECTORY);
             inv.set_str("id", self.invocation_id.clone());
             let mut e = Msg::new("tools.protos.ExecLogEntry");
             e.set_msg("invocation", inv);
@@ -682,7 +685,14 @@ impl ExecutionLogWriter {
         let mut tool_ids = Vec::new();
         let mut sorted = rec.inputs.clone();
         sorted.sort_by(|a, b| a.path.cmp(&b.path));
-        for tree in &rec.runfiles_trees {
+        // The invocation names a single workspace runfiles directory, which the reconstructor
+        // applies to every tree; a tree of another workspace stays a plain list of files.
+        let trees: Vec<&RunfilesTreeRecord> = rec
+            .runfiles_trees
+            .iter()
+            .filter(|t| t.workspace == WORKSPACE_RUNFILES_DIRECTORY)
+            .collect();
+        for tree in &trees {
             let id = self.runfiles_tree_entry(&mut c, tree);
             input_ids.push(id);
             if tree.is_tool {
@@ -690,7 +700,7 @@ impl ExecutionLogWriter {
             }
         }
         for f in &sorted {
-            if rec.runfiles_trees.iter().any(|t| {
+            if trees.iter().any(|t| {
                 f.path
                     .strip_prefix(&t.path)
                     .is_some_and(|r| r.is_empty() || r.starts_with('/'))

@@ -1838,6 +1838,7 @@ mod tests {
             tool_path.clone(),
             crate::ToolRunfilesSpec {
                 workspace_name: "_main".into(),
+                enable_runfiles: true,
                 entries: BTreeMap::from([
                     ("_main/pkg/f".to_string(), "pkg/f".to_string()),
                     ("_main/pkg/empty".to_string(), String::new()),
@@ -1925,7 +1926,12 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
             .collect();
         // `Spawn.getRunfilesSupplier`: the `.runfiles` tree of every tool that has one.
         for t in tools {
-            if let Some(spec) = opts.tool_runfiles.get(t.exec_path.path_string()) {
+            // With `--nobuild_runfile_links` only a minimal directory exists, so no tree to log.
+            if let Some(spec) = opts
+                .tool_runfiles
+                .get(t.exec_path.path_string())
+                .filter(|spec| spec.enable_runfiles)
+            {
                 info.runfiles_trees.push(zel_events::RunfilesTreeInfo {
                     path: format!("{}.runfiles", t.exec_path.path_string()),
                     workspace: spec.workspace_name.clone(),
