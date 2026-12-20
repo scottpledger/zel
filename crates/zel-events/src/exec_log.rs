@@ -990,7 +990,6 @@ mod tests {
         let tools = set_ids(s0.get_i64("tool_set_id"));
         assert_eq!(inputs.len(), 2);
         assert!(tools.iter().all(|t| inputs.contains(t)));
-        let _ = std::fs::remove_dir_all(std::path::Path::new(&tmp("x")).parent().unwrap());
     }
 
     #[test]
