@@ -280,7 +280,13 @@ impl Reconstructor {
                 result.set_msg(field, value.clone());
             }
         }
-        for field in ["target_label", "mnemonic", "status", "runner"] {
+        for field in [
+            "target_label",
+            "mnemonic",
+            "status",
+            "runner",
+            "executor_hostname",
+        ] {
             result.set_str(field, spawn.get_str(field));
         }
         for field in ["cache_hit", "remotable", "cacheable", "remote_cacheable"] {

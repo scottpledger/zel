@@ -589,6 +589,8 @@ pub struct RemoteOptions {
     pub bytestream_uri_prefix: Option<String>,
     pub build_event_upload_mode: BuildEventUploadMode,
     pub remote_cache_ttl: Duration,
+    /// `--experimental_remote_cache_lease_extension`.
+    pub remote_cache_lease_extension: bool,
     pub scrubbing_config: Option<String>,
     pub grpc_log: Option<String>,
     pub capture_corrupted_outputs: Option<String>,
@@ -654,6 +656,7 @@ impl Default for RemoteOptions {
             bytestream_uri_prefix: None,
             build_event_upload_mode: BuildEventUploadMode::All,
             remote_cache_ttl: Duration::from_secs(3 * 3600),
+            remote_cache_lease_extension: false,
             scrubbing_config: None,
             grpc_log: None,
             capture_corrupted_outputs: None,
@@ -843,6 +846,7 @@ impl RemoteOptions {
             };
         }
         o.local_fallback = b("remote_local_fallback", false)?;
+        o.remote_cache_lease_extension = b("experimental_remote_cache_lease_extension", false)?;
         o.local_fallback_for_remote_cache =
             b("incompatible_remote_local_fallback_for_remote_cache", false)?;
         o.cache_compression = b("remote_cache_compression", false)?
@@ -1059,7 +1063,7 @@ impl RemoteOptions {
         o.netrc = nonempty(src.last("netrc")).and_then(|v| normalize_path_option(&v));
 
         if let Some(v) = src.last("digest_function") {
-            o.digest_fn = DigestFn::parse(&v)?;
+            o.digest_fn = str::parse::<DigestFn>(&v)?;
         }
         for v in src.all("remote_default_exec_properties") {
             let (k, val) = v.split_once('=').ok_or_else(|| {

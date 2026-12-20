@@ -474,7 +474,7 @@ pub fn run_tidy(session: &Session) -> Result<String, (i32, String)> {
         };
         let all: BTreeSet<String> = result.generated.iter().map(|(n, _)| n.clone()).collect();
         match fixup_for(
-            &id.name.to_string(),
+            &id.name.clone(),
             &id.bzl_file,
             usage,
             result.metadata.as_ref(),

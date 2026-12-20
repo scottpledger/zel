@@ -1216,6 +1216,10 @@ pub struct SpawnResult {
     pub executed_command: Option<ExecutedCommand>,
     pub failure_message: Option<String>,
     pub catastrophic: bool,
+    /// Digest of the remote action (`SpawnResult.getDigest`): `(hash, size)`.
+    pub digest: Option<(String, i64)>,
+    /// Host that executed the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl SpawnResult {

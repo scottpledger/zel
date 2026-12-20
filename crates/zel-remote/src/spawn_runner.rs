@@ -643,6 +643,7 @@ pub struct RemoteSpawnRunner {
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
     lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
@@ -730,6 +731,7 @@ impl RemoteSpawnRunner {
             download_regexes,
             fallback,
             lazy: Arc::new(Mutex::new(HashMap::new())),
+            lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
@@ -1749,6 +1751,17 @@ impl RemoteSpawnRunner {
         for (k, v) in staged.lazy_updates {
             lazy.insert(k, v);
         }
+        drop(lazy);
+        // `LeaseService.finalizeAction`: the first finished action starts the lease extension.
+        if self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
         Ok((staged.stdout, staged.stderr, staged.all_downloaded))
     }
 
@@ -2442,6 +2455,11 @@ impl RemoteSpawnRunner {
                                 stderr,
                                 wall_time_ms: start.elapsed().as_millis() as u64,
                                 runner_name: runner.to_string(),
+                                digest: Some((
+                                    ra.action_digest.hash.clone(),
+                                    ra.action_digest.size_bytes,
+                                )),
+                                executor_hostname: executor_hostname(&r),
                                 ..Default::default()
                             });
                         }
@@ -2630,6 +2648,11 @@ impl RemoteSpawnRunner {
                                     } else {
                                         "remote".to_string()
                                     },
+                                    digest: Some((
+                                        ra.action_digest.hash.clone(),
+                                        ra.action_digest.size_bytes,
+                                    )),
+                                    executor_hostname: executor_hostname(&r),
                                     ..Default::default()
                                 });
                             }
@@ -3075,4 +3098,12 @@ mod path_mapping_tests {
         let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
         assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
+}
+
+/// The worker that produced an action result (`ExecutedActionMetadata.worker`).
+fn executor_hostname(r: &ActionResult) -> Option<String> {
+    r.execution_metadata
+        .as_ref()
+        .map(|m| m.worker.clone())
+        .filter(|w| !w.is_empty())
 }

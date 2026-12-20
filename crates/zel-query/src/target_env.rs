@@ -1842,7 +1842,7 @@ impl<'a> TargetEnv<'a> {
         if !seen.insert(label.clone()) {
             return Ok(PackageGroupContents::default());
         }
-        let info = self.info(label).map_err(|e| e.to_string())?;
+        let info = self.info(label).map_err(|e| e.clone())?;
         let Target::PackageGroup { packages, .. } = &info.target else {
             return Err(format!(
                 "target '{}' does not refer to a package group",
@@ -2517,7 +2517,7 @@ impl QueryEnv for TargetEnv<'_> {
             }
             diag.had_error |= errors.iter().any(|e| silent(e));
             for e in errors.iter().filter(|e| !silent(e)) {
-                diag.report(e.to_string());
+                diag.report(e.clone());
             }
         }
         let validated = self.validate_genquery_targets(expr, nodes)?;

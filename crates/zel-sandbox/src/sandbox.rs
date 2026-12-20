@@ -3526,7 +3526,7 @@ mod tests {
         // The sandbox directory is named by the process-wide spawn execution id (not necessarily 1
         // when other tests ran first).
         let cmd = res.executed_command.unwrap();
-        let cwd = cmd.cwd.to_string();
+        let cwd = cmd.cwd.clone();
         assert!(
             cwd.contains("processwrapper-sandbox/") && cwd.ends_with("/execroot/ws"),
             "{cwd}"
@@ -3963,7 +3963,7 @@ mod tests {
         let r = darwin_runner(&root, &er, opts);
         let res = r.exec(&spawn("echo hi > o", &[], &["o"])).unwrap();
         assert!(res.is_ok());
-        let cwd = res.executed_command.unwrap().cwd.to_string();
+        let cwd = res.executed_command.unwrap().cwd.clone();
         // `<sandbox>/darwin-sandbox/<id>/execroot/ws` -> the profile sits next to `execroot`.
         let profile = Path::new(&cwd)
             .parent()

@@ -199,6 +199,10 @@ pub struct ActionExecutionOutcome {
     pub progress: String,
     /// Status of the spawn that ran the action, if one ran (`SpawnResult.status`).
     pub spawn_status: Option<&'static str>,
+    /// Digest of the remote action of the spawn (`SpawnResult.getDigest`).
+    pub spawn_digest: Option<(String, i64)>,
+    /// Host that ran the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl ActionExecutionOutcome {
@@ -216,6 +220,8 @@ impl ActionExecutionOutcome {
             runner: None,
             progress: String::new(),
             spawn_status: None,
+            spawn_digest: None,
+            executor_hostname: None,
         }
     }
 }
@@ -2738,6 +2744,8 @@ fn execute_action_with_rewind(
                 runner: None,
                 progress: String::new(),
                 spawn_status: None,
+                spawn_digest: None,
+                executor_hostname: None,
             });
         }
         let expanded = match original
@@ -2768,6 +2776,8 @@ fn execute_action_with_rewind(
                     runner: None,
                     progress: String::new(),
                     spawn_status: None,
+                    spawn_digest: None,
+                    executor_hostname: None,
                 });
             }
         };
@@ -3139,6 +3149,8 @@ fn execute_action_with_rewind(
             runner: None,
             progress: String::new(),
             spawn_status: None,
+            spawn_digest: None,
+            executor_hostname: None,
         });
     }
 
@@ -3150,6 +3162,8 @@ fn execute_action_with_rewind(
     let loc = build_file_location(opts.workspace_dir.as_ref(), owner);
     let mut outcome = ActionExecutionOutcome::ok(false);
     let spawn_status: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+    let spawn_digest: std::cell::RefCell<Option<(String, i64)>> = std::cell::RefCell::new(None);
+    let executor_hostname: std::cell::RefCell<Option<String>> = std::cell::RefCell::new(None);
 
     let fail_ext = |messages: Vec<String>,
                     code: i32,
@@ -3177,6 +3191,8 @@ fn execute_action_with_rewind(
             runner,
             progress: String::new(),
             spawn_status: spawn_status.get(),
+            spawn_digest: spawn_digest.borrow().clone(),
+            executor_hostname: executor_hostname.borrow().clone(),
         }
     };
     let fail = |messages: Vec<String>,
@@ -4162,6 +4178,10 @@ fn execute_action_with_rewind(
                 let status_name = res.status.bazel_name(res.catastrophic);
                 spawn_status.set(Some(status_name));
                 outcome.spawn_status = Some(status_name);
+                outcome.spawn_digest = res.digest.clone();
+                outcome.executor_hostname = res.executor_hostname.clone();
+                *spawn_digest.borrow_mut() = res.digest.clone();
+                *executor_hostname.borrow_mut() = res.executor_hostname.clone();
                 let missing_after_spawn: Vec<String> = inputs
                     .iter()
                     .filter(|input| {
