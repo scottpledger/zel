@@ -23,6 +23,7 @@ pub mod digest;
 pub mod disk_cache;
 pub mod fake_server;
 pub mod grpc;
+pub mod grpc_log;
 pub mod hpack;
 pub mod http2;
 pub mod http_cache;

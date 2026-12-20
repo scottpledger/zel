@@ -556,6 +556,9 @@ pub struct RemoteOptions {
     pub retry_max_delay: Duration,
     /// `--experimental_circuit_breaker_strategy=failure`, shared by every client built from these options.
     pub circuit_breaker: Option<std::sync::Arc<crate::circuit_breaker::FailureCircuitBreaker>>,
+    /// Lazily opened `--remote_grpc_log` file, shared by every channel built from these options.
+    pub(crate) grpc_log_sink:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::grpc_log::GrpcLog>>>,
     /// `0` means unlimited connections (Bazel parity).
     pub max_connections: usize,
     /// `0` means unlimited concurrent streams per connection (Bazel default: 100).
@@ -622,6 +625,7 @@ impl Default for RemoteOptions {
             retries: 5,
             retry_max_delay: Duration::from_secs(5),
             circuit_breaker: None,
+            grpc_log_sink: Default::default(),
             max_connections: 100,
             max_concurrency_per_connection: 100,
             local_fallback: false,
@@ -1311,17 +1315,36 @@ impl RemoteOptions {
         };
         let creds = self.build_credentials_provider_with_userinfo(None, userinfo_hdr)?;
         let auth_uri = ep.auth_uri();
-        Ok(Arc::new(Channel::with_config(
-            connector,
-            ChannelConfig {
-                tls: ep.is_tls(),
-                max_connections: self.max_connections,
-                max_concurrency_per_connection: self.max_concurrency_per_connection,
-                default_metadata: headers,
-                credentials: creds,
-                auth_uri,
-            },
-        )))
+        let grpc_log = self.open_grpc_log()?;
+        Ok(Arc::new(
+            Channel::with_config(
+                connector,
+                ChannelConfig {
+                    tls: ep.is_tls(),
+                    max_connections: self.max_connections,
+                    max_concurrency_per_connection: self.max_concurrency_per_connection,
+                    default_metadata: headers,
+                    credentials: creds,
+                    auth_uri,
+                },
+            )
+            .with_grpc_log(grpc_log),
+        ))
+    }
+
+    /// Opens `--remote_grpc_log` once per command (`None` when the flag is unset).
+    fn open_grpc_log(&self) -> Result<Option<Arc<crate::grpc_log::GrpcLog>>, String> {
+        let Some(path) = &self.grpc_log else {
+            return Ok(None);
+        };
+        if let Some(log) = self.grpc_log_sink.get() {
+            return Ok(Some(log.clone()));
+        }
+        let log = crate::grpc_log::GrpcLog::create(std::path::Path::new(path))
+            .map_err(|e| format!("Could not open the remote gRPC log '{path}': {e}"))?;
+        Ok(Some(
+            self.grpc_log_sink.get_or_init(|| Arc::new(log)).clone(),
+        ))
     }
 
     /// Builds an HTTP(S) REST cache client when `--remote_cache=http(s)://...` is configured.
