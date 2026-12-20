@@ -2744,6 +2744,7 @@ impl PackageLoader {
                 .resolver
                 .mapping(label.package_identifier().repository()),
         ));
+        *ctx.module_env.bzl_label.lock().unwrap() = Some(label.canonical_form());
         if is_scl {
             // `.scl` files predeclare only `visibility` and `struct` + Starlark universe.
             ctx.globals.remove("json");

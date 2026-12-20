@@ -1410,6 +1410,33 @@ impl EvalContext {
         self.current_module_env().label_ctx.lock().unwrap().clone()
     }
 
+    /// `StarlarkThread.getInnermostEnclosingStarlarkFunction(depth)`: the package and label of the
+    /// `.bzl` that defines the Starlark function `depth` calls above the innermost one (0 is the
+    /// function making the current native call). `None` when the stack is not that deep or the
+    /// function is not from a `.bzl` file.
+    pub fn enclosing_function_bzl(
+        &self,
+        depth: usize,
+    ) -> Option<(zel_cmdline::PackageIdentifier, String)> {
+        let frame = self
+            .thread
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| f.function_name != "<comprehension>")
+            .nth(depth)?;
+        let module = frame.module.as_ref().unwrap_or(&self.module_env);
+        let (pkg, _) = module.label_ctx.lock().unwrap().clone()?;
+        let label = module
+            .bzl_label
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| module.label_string.lock().unwrap().clone())
+            .unwrap_or_else(|| pkg.to_string());
+        Some((pkg, label))
+    }
+
     /// `hasattr` / `getattr` on a host object (`repository_ctx`, `ctx`, ...): the host resolves
     /// the attribute; a failing lookup means it does not exist.
     fn probe_host_attr(
