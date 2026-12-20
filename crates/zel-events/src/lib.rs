@@ -322,6 +322,8 @@ pub struct ActionInfo {
     pub tool_inputs: std::collections::BTreeSet<String>,
     /// For a `SymlinkAction`: `(input path, output path)`, as logged by the compact execution log.
     pub symlink: Option<(String, String)>,
+    /// Exec paths of the inputs that are unresolved symlinks (`Artifact.isSymlink`).
+    pub unresolved_symlinks: std::collections::BTreeSet<String>,
     /// The runfiles trees (`<executable>.runfiles`) of the tools of a spawn.
     pub runfiles_trees: Vec<RunfilesTreeInfo>,
 }

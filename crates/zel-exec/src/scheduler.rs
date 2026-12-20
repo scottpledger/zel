@@ -1858,6 +1858,23 @@ mod tests {
     }
 
     #[test]
+    fn spawn_infos_list_their_unresolved_symlink_inputs() {
+        let mut link = out("bazel-out/k8-fastbuild/bin/pkg/link");
+        link.is_unresolved_symlink = true;
+        let file = out("bazel-out/k8-fastbuild/bin/pkg/file");
+        let a = sh(
+            "true",
+            vec![link, file],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/o")],
+        );
+        let info = action_info(&a, &ExecOptions::default());
+        assert_eq!(
+            info.unresolved_symlinks.iter().collect::<Vec<_>>(),
+            ["bazel-out/k8-fastbuild/bin/pkg/link"]
+        );
+    }
+
+    #[test]
     fn symlink_actions_expose_their_paths_and_bazel_mnemonic() {
         let link = |target_type| ActionAnalysisMetadata::SymlinkAction {
             owner: Label::parse_canonical("//pkg:t").unwrap(),
@@ -1904,6 +1921,12 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
             .map(|i| (i.exec_path.path_string().to_string(), i.is_source))
             .collect(),
         outputs,
+        unresolved_symlinks: a
+            .inputs()
+            .iter()
+            .filter(|i| i.is_unresolved_symlink)
+            .map(|i| i.exec_path.path_string().to_string())
+            .collect(),
         ..Default::default()
     };
     if let ActionAnalysisMetadata::SpawnAction {
