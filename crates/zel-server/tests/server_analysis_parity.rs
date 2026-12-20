@@ -3199,3 +3199,56 @@ chain_selector(name = "chain", next = [":sel"])
     let (code, _, _, _) = w.run(&["build", &shell, "//:bin"]);
     assert_ne!(code, 0);
 }
+
+#[test]
+fn materializer_dependency_resolution_rule_checks() {
+    let w = Ws::new("materializer-dr-checks");
+    w.write(
+        "defs.bzl",
+        r#"
+def _noop(ctx):
+    return DefaultInfo()
+
+plain = rule(implementation = _noop, attrs = {"deps": attr.label_list()})
+resolved = rule(implementation = _noop, dependency_resolution_rule = True, attrs = {"deps": attr.label_list()})
+needs_dr = rule(implementation = _noop, attrs = {"dep": attr.label(for_dependency_resolution = True)})
+
+def _mat(ctx):
+    return MaterializedDepsInfo(deps = [])
+
+real = materializer_rule(implementation = _mat, attrs = {"dep": attr.label()})
+real_ok = materializer_rule(implementation = _mat, allow_real_deps = True, attrs = {"dep": attr.label()})
+"#,
+    );
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "plain", "resolved", "needs_dr", "real", "real_ok")
+plain(name = "p")
+resolved(name = "r")
+needs_dr(name = "good", dep = ":r")
+needs_dr(name = "bad", dep = ":p")
+real(name = "mat_bad", dep = ":p")
+real(name = "mat_good", dep = ":r")
+real_ok(name = "mat_real_ok", dep = ":p")
+"#,
+    );
+    let shell = shell_flag();
+    let flag = "--experimental_dormant_deps";
+    for t in ["//:good", "//:mat_good", "//:mat_real_ok"] {
+        let (code, _, err, _) = w.run(&["build", &shell, flag, t]);
+        assert_eq!(code, 0, "{t}: {err}");
+    }
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:bad"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("attribute marked as available in materializers but prerequisite"),
+        "{err}"
+    );
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:mat_bad"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("materializer rules can depend on only dependency resolution rules via non-dormant attributes; dep is a non-dormant attribute, and //:p is not a dependency resolution rule"),
+        "{err}"
+    );
+}

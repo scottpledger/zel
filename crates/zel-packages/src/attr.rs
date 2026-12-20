@@ -124,6 +124,10 @@ pub struct Attribute {
     /// `attr.dormant_label()` / `attr.dormant_label_list()`: the attribute holds possible
     /// dependencies (`DormantDependency`), not real ones.
     pub dormant: bool,
+    /// `for_dependency_resolution = True`: the attribute is available to materializers.
+    pub for_dependency_resolution: bool,
+    /// `for_dependency_resolution` was passed explicitly (`False` included).
+    pub for_dependency_resolution_explicit: bool,
     pub ty: AttrType,
     pub mandatory: bool,
     pub non_empty: bool,
@@ -199,6 +203,8 @@ impl Attribute {
             executable: false,
             skip_validations: false,
             dormant: false,
+            for_dependency_resolution: false,
+            for_dependency_resolution_explicit: false,
             cfg_exec: false,
             cfg_exec_group: None,
             late_bound: None,

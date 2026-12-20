@@ -2904,6 +2904,9 @@ pub struct ConfiguredTarget {
     /// `VisibilityProvider.isCreatedInSymbolicMacro`: whether this target was created inside a
     /// symbolic macro.
     pub created_in_symbolic_macro: bool,
+    /// `ConfiguredTargetAndData.isForDependencyResolution`: the target is an instance of a
+    /// `rule(dependency_resolution_rule = True)` rule.
+    pub for_dependency_resolution: bool,
     /// Analysis-time rule warnings emitted while configuring this target.
     pub warnings: Vec<String>,
     /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
@@ -3008,6 +3011,7 @@ impl ConfiguredTarget {
             actual_testonly: None,
             is_late_bound_alias: false,
             created_in_symbolic_macro: false,
+            for_dependency_resolution: false,
             warnings: Vec::new(),
             required_defines: Vec::new(),
             alias_targets: Vec::new(),

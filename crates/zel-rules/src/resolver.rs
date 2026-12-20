@@ -2186,6 +2186,13 @@ impl TargetResolver {
         match &target {
             Target::Rule(rule) => {
                 ct.created_in_symbolic_macro = rule.extra.macro_instance.is_some();
+                ct.for_dependency_resolution = rule
+                    .extra
+                    .rule_class
+                    .as_ref()
+                    .and_then(|rc| rc.starlark.as_ref())
+                    .and_then(|sp| sp.kwargs.get("dependency_resolution_rule"))
+                    .is_some_and(|v| matches!(v, zel_starlark::Value::Bool(true)));
             }
             Target::InputFile { .. } => {
                 ct.created_in_symbolic_macro = pkg.macro_created_sources.contains(label.name());

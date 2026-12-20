@@ -3146,6 +3146,10 @@ impl PackageLoader {
         };
         let mut a = Attribute::new(name, ty);
         a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
+        if let Some(v) = s.fields.get("for_dependency_resolution") {
+            a.for_dependency_resolution_explicit = true;
+            a.for_dependency_resolution = matches!(v, Value::Bool(true));
+        }
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -3925,7 +3929,8 @@ impl PackageLoader {
         let own_exec = bool_kw("executable")?;
         let output_to_genfiles = bool_kw("output_to_genfiles")?;
         let skylark_testable = bool_kw("_skylark_testable")?;
-        let _ = bool_kw("dependency_resolution_rule")?;
+        let dependency_resolution_rule = bool_kw("dependency_resolution_rule")?;
+        let is_materializer_rule = bool_kw("_materializer_rule")?;
         let raw_extendable = match kw.get("extendable") {
             None | Some(Value::None) => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -3999,6 +4004,23 @@ impl PackageLoader {
                 let Some(pr) = reg.rules.get(pidx) else {
                     return Err(herr(ctx, "unknown parent rule"));
                 };
+                // `StarlarkRuleClassFunctions.createRule`.
+                if is_materializer_rule {
+                    return Err(herr(ctx, "materializer rules cannot have a parent"));
+                }
+                if dependency_resolution_rule {
+                    return Err(herr(
+                        ctx,
+                        "rules used in dependency resolution cannot have a parent",
+                    ));
+                }
+                let flag = |k: &str| matches!(pr.kwargs.get(k), Some(Value::Bool(true)));
+                if flag("dependency_resolution_rule") {
+                    return Err(herr(ctx, "dependency resolution rules cannot be parents"));
+                }
+                if flag("_materializer_rule") {
+                    return Err(herr(ctx, "materializer rules cannot be parents"));
+                }
                 if !pr.extendable {
                     return Err(herr(
                         ctx,
@@ -4196,7 +4218,22 @@ impl PackageLoader {
                         ));
                     }
                 }
-                let parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                let mut parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                let is_dependency = matches!(
+                    parsed.ty,
+                    AttrType::Label
+                        | AttrType::LabelList
+                        | AttrType::LabelKeyedStringDict
+                        | AttrType::StringKeyedLabelDict
+                        | AttrType::LabelListDict
+                );
+                if dependency_resolution_rule && is_dependency {
+                    if !parsed.for_dependency_resolution && parsed.for_dependency_resolution_explicit {
+                        return Err(herr(ctx, format!("attribute '{k}' is explicitly marked as not for dependency resolution, which is disallowed on rules for dependency resolution")));
+                    }
+                    parsed.for_dependency_resolution = true;
+                    parsed.configurable = false;
+                }
                 if matches!(parsed.computed_default, Some(Value::UserFunction(_))) {
                     if !matches!(parsed.ty, AttrType::Label | AttrType::LabelList) {
                         return Err(herr(ctx, format!("function defaults are not allowed for attribute type '{}'", parsed.ty.name())));
@@ -4231,6 +4268,47 @@ impl PackageLoader {
                     outputs_fn = Some(cb.clone());
                 }
                 other => return Err(herr(ctx, type_mismatch("outputs", other, "dict or function", "rule"))),
+            }
+        }
+        if dependency_resolution_rule {
+            let nonempty = |k: &str| {
+                rest_kwargs.get(k).is_some_and(|v| {
+                    zel_starlark::eval::builtins::value_to_sequence(v).is_ok_and(|l| !l.is_empty())
+                })
+            };
+            if nonempty("subrules") {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializers cannot have subrules",
+                ));
+            }
+            if nonempty("toolchains") {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializers cannot depend on toolchains",
+                ));
+            }
+            if attrs.iter().any(|a| !a.aspects.is_empty()) {
+                return Err(herr(
+                    ctx,
+                    "Rules that can be required for materializes cannot propagate aspects",
+                ));
+            }
+        }
+        {
+            let dormant: Vec<String> = attrs
+                .iter()
+                .filter(|a| a.dormant)
+                .map(|a| format!("'{}'", a.name))
+                .collect();
+            if !dormant.is_empty() && !dependency_resolution_rule && !is_materializer_rule {
+                return Err(herr(
+                    ctx,
+                    format!(
+                        "Has dormant attributes ({}) but is not marked as allowed in materializers",
+                        dormant.join(", ")
+                    ),
+                ));
             }
         }
         if attrs.len() > 200 {

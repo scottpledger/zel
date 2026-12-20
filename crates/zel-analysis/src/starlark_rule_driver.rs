@@ -210,6 +210,28 @@ fn attr_to_value_in(
     // Checks and aspects every direct dependency of this attribute goes through, including
     // the targets a materializer returns.
     let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {
+        // `RuleContext.getPrerequisitesCollection`: dependency resolution checks.
+        let dep_res = ct.get_actual().for_dependency_resolution;
+        let package_group = ct.actual_rule_class_name() == "package_group";
+        if attr.for_dependency_resolution && !dep_res && !package_group {
+            return Err(format!(
+                "in {} attribute of {} rule {}: attribute marked as available in materializers but prerequisite {} isn't",
+                attr.name,
+                rule.rule_class,
+                rule.label.canonical_form(),
+                ct.describe_with_aliases(true)
+            ));
+        }
+        if is_materializer_rule(rule) && !materializer_allows_real_deps(rule) && !dep_res && !package_group {
+            return Err(format!(
+                "in {} attribute of {} rule {}: materializer rules can depend on only dependency resolution rules via non-dormant attributes; {} is a non-dormant attribute, and {} is not a dependency resolution rule",
+                attr.name,
+                rule.rule_class,
+                rule.label.canonical_form(),
+                attr.name,
+                ct.label.canonical_form()
+            ));
+        }
         inputs.resolver.check_dependency_with_private_attr_origin(
             rule,
             &attr.name,
@@ -457,6 +479,16 @@ fn attr_to_value_in(
         },
         AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
+}
+
+/// Whether `rule` was declared with `materializer_rule(allow_real_deps = True)`.
+fn materializer_allows_real_deps(rule: &RuleInstance) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("_allow_real_deps"))
+        .is_some_and(|v| matches!(v, Value::Bool(true)))
 }
 
 /// Whether `rule` was declared with `materializer_rule()`.
