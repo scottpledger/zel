@@ -1952,6 +1952,9 @@ pub struct WorkerPool {
     stopped: Arc<(Mutex<bool>, Condvar)>,
     /// Warnings from the lifecycle manager, reported by the next command.
     warnings: Mutex<Vec<String>>,
+    /// Bumped by `reset`; a memory poll that sampled workers before a reset must not postpone
+    /// evictions into the next command.
+    generation: AtomicU64,
 }
 
 pub struct Borrowed {
@@ -1986,6 +1989,7 @@ impl WorkerPool {
             started: AtomicU64::new(0),
             stopped: Arc::new((Mutex::new(false), Condvar::new())),
             warnings: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
         }
     }
 
@@ -2161,6 +2165,7 @@ impl WorkerPool {
     /// Clears pool shrink counters (`WorkerPoolImpl.reset`).
     pub fn reset(&self) {
         let mut st = self.state.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         for kp in st.values_mut() {
             kp.shrunk = 0;
             // A pending memory-pressure kill belongs to the command that marked it; a late
@@ -2254,8 +2259,11 @@ impl WorkerPool {
 
     /// Marks workers `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: they are destroyed, and their key's
     /// pool shrunk, when next returned.
-    pub fn postpone_eviction(&self, ids: &BTreeSet<u64>) {
+    fn postpone_eviction(&self, ids: &BTreeSet<u64>, generation: u64) {
         let st = self.state.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
         for kp in st.values() {
             // Multiplex workers are shared by concurrent requests and are not postponed.
             for w in kp.idle.iter().chain(&kp.borrowed) {
@@ -2322,6 +2330,7 @@ impl WorkerPool {
     /// One `WorkerLifecycleManager` poll: `evictWorkers` for the total limit, then
     /// `killLargeWorkers` for the per-worker limit.
     pub fn enforce_memory_limits(&self, rss_kb: fn(u32) -> Option<u64>) {
+        let generation = self.generation.load(Ordering::SeqCst);
         let opts = self.options();
         if opts.total_memory_limit_kb == 0 && opts.memory_limit_kb == 0 {
             return;
@@ -2339,7 +2348,7 @@ impl WorkerPool {
             })
             .collect();
         if opts.total_memory_limit_kb > 0 {
-            self.evict_workers_over_total(&metrics, &opts);
+            self.evict_workers_over_total(&metrics, &opts, generation);
         }
         if opts.memory_limit_kb > 0 {
             let large: Vec<&WorkerMemory> = metrics
@@ -2356,7 +2365,12 @@ impl WorkerPool {
         }
     }
 
-    fn evict_workers_over_total(&self, metrics: &[WorkerMemory], opts: &WorkerOptions) {
+    fn evict_workers_over_total(
+        &self,
+        metrics: &[WorkerMemory],
+        opts: &WorkerOptions,
+        generation: u64,
+    ) {
         let limit = opts.total_memory_limit_kb;
         let used: u64 = metrics.iter().map(|m| m.used_kb).sum();
         if used <= limit {
@@ -2384,7 +2398,7 @@ impl WorkerPool {
                         .iter()
                         .map(|m| m.worker_id)
                         .collect();
-                self.postpone_eviction(&postponed);
+                self.postpone_eviction(&postponed, generation);
             }
         }
     }
@@ -3309,6 +3323,13 @@ mod tests {
         let b = pool.borrow(&key).unwrap();
         pool.enforce_memory_limits(|_| Some(10_000));
         pool.reset();
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 1);
+        // A poll that sampled before a reset cannot postpone evictions afterwards.
+        let b = pool.borrow(&key).unwrap();
+        let stale = pool.generation.load(Ordering::SeqCst);
+        pool.reset();
+        pool.postpone_eviction(&BTreeSet::from([b.worker.id]), stale);
         pool.release(b);
         assert_eq!(pool.live_workers(), 1);
         pool.shutdown();
