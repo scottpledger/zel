@@ -2121,10 +2121,6 @@ impl WorkerPool {
             if b.worker.pending_kill.load(Ordering::SeqCst) {
                 // Postponed memory-pressure eviction: kill on return and shrink the key's pool.
                 kp.shrunk = kp.shrunk.saturating_add(1);
-                if b.worker.key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == b.worker.id)
-                {
-                    kp.shared = None;
-                }
                 b.worker.destroy();
             } else if !b.worker.key.multiplex {
                 if b.worker.is_alive() {
@@ -2152,7 +2148,7 @@ impl WorkerPool {
                 kp.borrowed.swap_remove(pos);
             }
             kp.acquired = kp.acquired.saturating_sub(1);
-            if should_shrink {
+            if should_shrink || b.worker.pending_kill.load(Ordering::SeqCst) {
                 kp.shrunk = kp.shrunk.saturating_add(1);
             }
             if key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == wid) {
@@ -2256,8 +2252,9 @@ impl WorkerPool {
     pub fn postpone_eviction(&self, ids: &BTreeSet<u64>) {
         let st = self.state.lock().unwrap();
         for kp in st.values() {
-            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
-                if ids.contains(&w.id) {
+            // Multiplex workers are shared by concurrent requests and are not postponed.
+            for w in kp.idle.iter().chain(&kp.borrowed) {
+                if ids.contains(&w.id) && !w.key.multiplex {
                     w.pending_kill.store(true, Ordering::SeqCst);
                 }
             }
@@ -2301,7 +2298,7 @@ impl WorkerPool {
                 let interval = p
                     .options()
                     .metrics_poll_interval
-                    .max(Duration::from_millis(1));
+                    .max(Duration::from_secs(1));
                 drop(p);
                 let (lock, cv) = &*stopped;
                 let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3262,6 +3259,47 @@ mod tests {
         assert!(warnings[0].contains("Killing Javac worker"), "{warnings:?}");
         assert!(pool.take_warnings().is_empty());
         pool.release(b);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shrink_postpones_eviction_of_borrowed_workers_until_returned() {
+        let d = std::env::temp_dir().join(format!("zel-wkshrink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = WorkerKey {
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = WorkerPool::new(
+            WorkerOptions {
+                total_memory_limit_kb: 5_000,
+                shrink_pool: true,
+                ..Default::default()
+            },
+            &d.join("workers"),
+            "ws",
+        );
+        let b = pool.borrow(&key).unwrap();
+        // Borrowed (not idle): nothing is evicted now, the worker is marked for the return.
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 1);
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 0);
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&d);
     }

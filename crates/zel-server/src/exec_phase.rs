@@ -981,6 +981,8 @@ pub(crate) fn build_runtime(
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
             Some((s, p)) if *s == sig => {
+                // `WorkerPoolImpl.reset`: shrinking from memory pressure lasts one command.
+                p.reset();
                 p.set_options(cfg.worker.clone());
                 p.clone()
             }
@@ -1753,6 +1755,17 @@ pub(crate) fn finish_execution(
             writeln(stderr, &format!("ERROR: {msg}"));
             if fatal.is_none() {
                 fatal = Some(34);
+            }
+        }
+    }
+    // Lifecycle manager kills during this build, before `--worker_quit_after_build` drops the pool.
+    if runtime.is_some() {
+        if let Some(ob) = std::path::Path::new(execroot.path_string())
+            .parent()
+            .and_then(|p| p.parent())
+        {
+            for w in take_worker_warnings(&ob.to_string_lossy()) {
+                writeln(stderr, &format!("WARNING: {w}"));
             }
         }
     }
