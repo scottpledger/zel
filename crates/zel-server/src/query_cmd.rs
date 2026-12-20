@@ -853,6 +853,66 @@ mod tests {
     }
 
     #[test]
+    fn build_dumps_aquery_state_after_build() {
+        let rt = tree();
+        let dump =
+            std::env::temp_dir().join(format!("zel-aquery-dump-{}.textproto", std::process::id()));
+        let _ = std::fs::remove_file(&dump);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "//lib:l",
+                "--experimental_aquery_dump_after_build_format=textproto",
+                &format!(
+                    "--experimental_aquery_dump_after_build_output_file={}",
+                    dump.display()
+                ),
+            ],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(
+            o.stderr.replace('\\', "/").contains(&format!(
+                "INFO: Writing aquery dump to {}",
+                dump.display().to_string().replace('\\', "/")
+            )),
+            "{}",
+            o.stderr
+        );
+        let contents = std::fs::read_to_string(&dump).unwrap();
+        assert!(contents.contains("mnemonic: \"Genrule\""), "{contents}");
+        assert!(
+            !contents.contains("arguments:"),
+            "no command lines: {contents}"
+        );
+        let _ = std::fs::remove_file(&dump);
+        // Without a format nothing is dumped; an unknown format fails the build.
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "//lib:l",
+                "--experimental_aquery_dump_after_build_output_file=x",
+            ],
+        );
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(!o.stderr.contains("Writing aquery dump"), "{}", o.stderr);
+        let o = run(
+            &rt,
+            &[
+                "build",
+                "--nobuild",
+                "//lib:l",
+                "--experimental_aquery_dump_after_build_format=nope",
+            ],
+        );
+        assert_ne!(o.code, 0);
+        assert!(o.stderr.contains("--skyframe_state must be used with --output=proto|streamed_proto|textproto|jsonproto."), "{}", o.stderr);
+    }
+
+    #[test]
     fn aquery_filters_and_summary_and_flags() {
         let rt = tree();
         let o = run(&rt, &["aquery", "inputs('.*data.txt', deps(//app:app))"]);
