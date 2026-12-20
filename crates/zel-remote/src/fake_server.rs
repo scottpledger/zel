@@ -325,6 +325,11 @@ impl FakeReapiServer {
         self.sh.inner.lock().unwrap().ac.len()
     }
 
+    /// All stored action results.
+    pub fn action_results(&self) -> Vec<ActionResult> {
+        self.sh.inner.lock().unwrap().ac.values().cloned().collect()
+    }
+
     pub fn get_action_result(&self, d: &Digest) -> Option<ActionResult> {
         self.sh.inner.lock().unwrap().ac.get(&d.hash).cloned()
     }

@@ -83,6 +83,7 @@ impl ReapiFingerprintStore {
             action_id: "skycache".into(),
             mnemonic: "SkycacheNode".into(),
             target_id: String::new(),
+            cancel: None,
         }
     }
 
