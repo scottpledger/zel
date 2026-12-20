@@ -1812,6 +1812,8 @@ impl ReapiClient {
                 .cfg
                 .retry
                 .record_call_error(&GrpcStatus::from_rpc_status(st.clone())),
+            // gRPC NOT_FOUND is surfaced as `NotFound`; the retry policy classifies it as a success.
+            Err(RemoteError::NotFound) => self.cfg.retry.record_call_success(),
             // Everything else is a non-gRPC exception, which `RemoteRetrier` classifies as a permanent failure.
             Err(_) => self.cfg.retry.record_call_failure(),
         }
