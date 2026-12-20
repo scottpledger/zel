@@ -567,6 +567,9 @@ pub struct MaterializeError {
 /// An in-flight execution of an action key; later concurrent spawns with the same key wait for
 /// it to finish (and upload its result) instead of executing again.
 struct InFlight {
+    /// Set once the first spawn missed the cache and is really executing (its result will be
+    /// uploaded); waiters only count as `deduplicated` in that case.
+    executed: std::sync::atomic::AtomicBool,
     done: Mutex<bool>,
     cv: std::sync::Condvar,
 }
@@ -2259,6 +2262,7 @@ impl RemoteSpawnRunner {
                     Some(e) => e.clone(),
                     None => {
                         let entry = Arc::new(InFlight {
+                            executed: std::sync::atomic::AtomicBool::new(false),
                             done: Mutex::new(false),
                             cv: std::sync::Condvar::new(),
                         });
@@ -2271,7 +2275,6 @@ impl RemoteSpawnRunner {
                     }
                 }
             };
-            waited.set(true);
             let mut done = existing.done.lock().unwrap();
             while !*done {
                 if mode.hooks.is_cancelled() {
@@ -2282,6 +2285,9 @@ impl RemoteSpawnRunner {
                     .wait_timeout(done, std::time::Duration::from_millis(100))
                     .unwrap()
                     .0;
+            }
+            if existing.executed.load(Ordering::SeqCst) {
+                waited.set(true);
             }
         }
     }
@@ -2307,11 +2313,17 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
-        let _in_flight = self.begin_in_flight(spawn, &ra, mode, deduplicated);
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
             && !ra.scrubbed;
+        // `RemoteSpawnCache` (local execution + cache) deduplicates; remote execution leaves
+        // that to the executor.
+        let in_flight = if will_exec_remotely {
+            None
+        } else {
+            self.begin_in_flight(spawn, &ra, mode, deduplicated)
+        };
 
         if ra.scrubbed
             && mode.allow_remote_exec
@@ -2474,6 +2486,11 @@ impl RemoteSpawnRunner {
             Err(e) => {
                 self.warn(format!("Remote Cache: {e}"));
             }
+        }
+
+        if let Some(g) = &in_flight {
+            // The cache missed: this spawn executes and uploads, so waiters can reuse it.
+            g.entry.executed.store(true, Ordering::SeqCst);
         }
 
         // 2. Remote execution (if enabled and permitted for this spawn).
