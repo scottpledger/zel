@@ -320,6 +320,8 @@ pub struct ActionInfo {
     pub is_spawn: bool,
     pub execution_info: std::collections::BTreeMap<String, String>,
     pub tool_inputs: std::collections::BTreeSet<String>,
+    /// For a `SymlinkAction`: `(input path, output path)`, as logged by the compact execution log.
+    pub symlink: Option<(String, String)>,
 }
 
 /// Outcome of an executed action.

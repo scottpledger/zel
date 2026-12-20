@@ -1398,6 +1398,7 @@ fn run_attempt(
                         info
                     },
                     tool_inputs: Default::default(),
+                    symlink: None,
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,

@@ -698,6 +698,11 @@ impl ActionListener for ActionObserver {
         }
         // An action-cache hit runs no spawn, so it has no log entry.
         let ran_spawn = !(r.cache_hit && r.runner.is_none());
+        if let (Some(log), Some((input, output)), true) = (&self.exec_log, &a.symlink, r.success) {
+            if !r.cache_hit {
+                log.log_symlink_action(input, output, &a.owner, &a.mnemonic);
+            }
+        }
         if let (Some(log), true) = (&self.exec_log, a.is_spawn && ran_spawn) {
             // Digests and symlink targets come from the files as they are on disk now (inputs
             // were materialized for the spawn, outputs were just produced).

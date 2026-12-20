@@ -426,6 +426,39 @@ impl ExecutionLogWriter {
         }
     }
 
+    /// Writes the `Invocation` entry the first time anything is logged.
+    fn start_compact(&self, c: &mut Compact) {
+        if !c.started {
+            c.started = true;
+            let mut inv = Msg::new("tools.protos.ExecLogEntry.Invocation");
+            inv.set_str("hash_function_name", self.opts.hash_function_name.clone());
+            inv.set_str("workspace_runfiles_directory", "_main");
+            inv.set_str("id", self.invocation_id.clone());
+            let mut e = Msg::new("tools.protos.ExecLogEntry");
+            e.set_msg("invocation", inv);
+            // The invocation entry carries no id of its own.
+            c.entries.extend(delimited(&e));
+        }
+    }
+
+    /// Logs a `SymlinkAction` (compact format only; the expanded formats do not record them).
+    pub fn log_symlink_action(&self, input: &str, output: &str, label: &str, mnemonic: &str) {
+        if self.compact_path.is_none() {
+            return;
+        }
+        let mut c = self.compact.lock().unwrap();
+        self.start_compact(&mut c);
+        let mut sa = Msg::new("tools.protos.ExecLogEntry.SymlinkAction");
+        sa.set_str("input_path", input);
+        sa.set_str("output_path", output);
+        sa.set_str("target_label", label);
+        sa.set_str("mnemonic", mnemonic);
+        let mut e = Msg::new("tools.protos.ExecLogEntry");
+        e.set_msg("symlink_action", sa);
+        // `SymlinkAction` entries carry no id.
+        c.entries.extend(delimited(&e));
+    }
+
     fn write_expanded(&self, exec: &Msg) {
         if let Some(w) = self.json.lock().unwrap().as_mut() {
             let mut line = exec.to_json();
@@ -509,17 +542,7 @@ impl ExecutionLogWriter {
 
     fn log_compact(&self, rec: &SpawnRecord) {
         let mut c = self.compact.lock().unwrap();
-        if !c.started {
-            c.started = true;
-            let mut inv = Msg::new("tools.protos.ExecLogEntry.Invocation");
-            inv.set_str("hash_function_name", self.opts.hash_function_name.clone());
-            inv.set_str("workspace_runfiles_directory", "_main");
-            inv.set_str("id", self.invocation_id.clone());
-            let mut e = Msg::new("tools.protos.ExecLogEntry");
-            e.set_msg("invocation", inv);
-            // The invocation entry carries no id of its own.
-            c.entries.extend(delimited(&e));
-        }
+        self.start_compact(&mut c);
         let mut input_ids = Vec::new();
         let mut tool_ids = Vec::new();
         let mut sorted = rec.inputs.clone();
@@ -881,6 +904,33 @@ mod tests {
             }
         }
         assert_eq!(dirs, 1);
+    }
+
+    #[test]
+    fn symlink_actions_are_logged_in_the_compact_log_only() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("sym.zst")),
+            hash_function_name: "SHA256".into(),
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-s").unwrap();
+        w.log_symlink_action("p/in", "p/out", "//p:t", "Symlink");
+        assert!(w.close().is_empty());
+        let raw = zstd_unstore(&std::fs::read(tmp("sym.zst")).unwrap()).unwrap();
+        let mut pos = 0;
+        let mut kinds = Vec::new();
+        while pos < raw.len() {
+            let len = zel_proto::wire::decode_varint(&raw, &mut pos).unwrap() as usize;
+            let m = Msg::decode("tools.protos.ExecLogEntry", &raw[pos..pos + len]).unwrap();
+            pos += len;
+            if let Some(sa) = m.get_msg("symlink_action") {
+                assert_eq!(m.get_i64("id"), 0);
+                assert_eq!(sa.get_str("input_path"), "p/in");
+                assert_eq!(sa.get_str("output_path"), "p/out");
+            }
+            kinds.push(m.which_oneof("type").unwrap_or("?"));
+        }
+        assert_eq!(kinds, ["invocation", "symlink_action"]);
     }
 
     #[test]
