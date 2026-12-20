@@ -4227,7 +4227,7 @@ impl PackageLoader {
                         | AttrType::StringKeyedLabelDict
                         | AttrType::LabelListDict
                 );
-                if dependency_resolution_rule && is_dependency {
+                if dependency_resolution_rule && is_dependency && !parsed.dormant {
                     if !parsed.for_dependency_resolution && parsed.for_dependency_resolution_explicit {
                         return Err(herr(ctx, format!("attribute '{k}' is explicitly marked as not for dependency resolution, which is disallowed on rules for dependency resolution")));
                     }
@@ -4282,7 +4282,15 @@ impl PackageLoader {
                     "Rules that can be required for materializers cannot have subrules",
                 ));
             }
-            if nonempty("toolchains") {
+            let group_toolchains = match rest_kwargs.get("exec_groups") {
+                Some(Value::Dict(d)) => d.lock().unwrap().items().iter().any(|(_, g)| {
+                    matches!(g, Value::Struct(st) if st.fields.get("toolchains").is_some_and(|t| {
+                        zel_starlark::eval::builtins::value_to_sequence(t).is_ok_and(|l| !l.is_empty())
+                    }))
+                }),
+                _ => false,
+            };
+            if nonempty("toolchains") || group_toolchains {
                 return Err(herr(
                     ctx,
                     "Rules that can be required for materializers cannot depend on toolchains",

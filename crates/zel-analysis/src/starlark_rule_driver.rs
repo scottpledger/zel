@@ -222,7 +222,12 @@ fn attr_to_value_in(
                 ct.describe_with_aliases(true)
             ));
         }
-        if is_materializer_rule(rule) && !materializer_allows_real_deps(rule) && !dep_res && !package_group {
+        if is_materializer_rule(rule)
+            && !materializer_allows_real_deps(rule)
+            && materializer_declares_attr(rule, &attr.name)
+            && !dep_res
+            && !package_group
+        {
             return Err(format!(
                 "in {} attribute of {} rule {}: materializer rules can depend on only dependency resolution rules via non-dormant attributes; {} is a non-dormant attribute, and {} is not a dependency resolution rule",
                 attr.name,
@@ -479,6 +484,25 @@ fn attr_to_value_in(
         },
         AttrValue::Select(_) | AttrValue::Unset => return Err(format!("internal error: unresolved select() in attribute '{}'", attr.name)),
     })
+}
+
+/// Whether the materializer rule declared `name` itself in `attrs` (implicit attributes such as
+/// `applicable_licenses` and private allowlists are not subject to the real-dependency check).
+fn materializer_declares_attr(rule: &RuleInstance, name: &str) -> bool {
+    rule.extra
+        .rule_class
+        .as_ref()
+        .and_then(|rc| rc.starlark.as_ref())
+        .and_then(|sp| sp.kwargs.get("attrs"))
+        .is_some_and(|v| match v {
+            Value::Dict(d) => d
+                .lock()
+                .unwrap()
+                .items()
+                .iter()
+                .any(|(k, _)| matches!(k, Value::String(s) if s == name)),
+            _ => false,
+        })
 }
 
 /// Whether `rule` was declared with `materializer_rule(allow_real_deps = True)`.
