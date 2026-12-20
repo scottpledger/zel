@@ -1391,7 +1391,12 @@ fn run_attempt(
                     inputs: logged_test_inputs(spec, dir),
                     outputs: outputs_logged,
                     is_spawn: true,
-                    execution_info: e.execution_info.clone(),
+                    // The effective test timeout is a requirement of the test spawn itself.
+                    execution_info: {
+                        let mut info = e.execution_info.clone();
+                        info.insert("timeout".to_string(), spec.timeout_secs.to_string());
+                        info
+                    },
                     tool_inputs: Default::default(),
                 };
                 let res_info = zel_events::ActionResultInfo {

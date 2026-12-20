@@ -695,6 +695,7 @@ impl ActionListener for ActionObserver {
                 remotable,
                 cacheable,
                 remote_cacheable,
+                timeout_millis: zel_events::exec_log::timeout_millis(&a.execution_info),
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
                 // The runner is the spawn runner's own name, which already distinguishes
@@ -3978,6 +3979,68 @@ mod tests {
             bad.contains("\"spawn\":{\"code\":\"NON_ZERO_EXIT\"}"),
             "{bad}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_counter_lanes_follow_collection_flags() {
+        let root = std::env::temp_dir().join(format!("zel-obs-prof-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let prof = root.join("prof.gz");
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                "--curses=no",
+                &format!("--profile={}", prof.to_str().unwrap()),
+                "--noexperimental_collect_load_average_in_profiler",
+                "--noexperimental_collect_system_network_usage",
+                "--noexperimental_collect_worker_data_in_profiler",
+                "--experimental_collect_skyframe_counts_in_profiler",
+                "--experimental_collect_resource_estimation",
+                "//p:ok",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let trace =
+            String::from_utf8(zel_util::deflate::gunzip(&std::fs::read(&prof).unwrap()).unwrap())
+                .unwrap();
+        for lane in [
+            "CPU usage (Bazel)",
+            "Memory usage (Bazel)",
+            "CPU usage estimation",
+            "Memory usage estimation",
+        ] {
+            assert!(
+                trace.contains(&format!("\"name\":\"{lane}\"")),
+                "missing counter lane {lane}"
+            );
+        }
+        assert!(
+            trace.contains("\"name\":\"SkyFunction ("),
+            "missing Skyframe lanes"
+        );
+        // Disabled collectors emit no lanes at all.
+        for lane in [
+            "System load average",
+            "Network Down usage (total)",
+            "Network Up usage (total)",
+            "Total worker memory usage",
+        ] {
+            assert!(
+                !trace.contains(&format!("\"name\":\"{lane}\"")),
+                "unexpected counter lane {lane}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
