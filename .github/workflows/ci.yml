@@ -532,7 +532,9 @@ jobs:
           # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
           if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
-          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+          # `filter=latest` keeps jobs carried over from an earlier attempt, so "Re-run failed jobs"
+          # still sees every job (a per-attempt listing would only show the re-run ones).
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
           echo "$jobs"
           if [ -z "$jobs" ]; then
@@ -563,7 +565,9 @@ jobs:
           # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
           if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
-          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+          # `filter=latest` keeps jobs carried over from an earlier attempt, so "Re-run failed jobs"
+          # still sees every job (a per-attempt listing would only show the re-run ones).
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
           echo "$jobs"
           if [ -z "$jobs" ]; then
@@ -594,7 +598,9 @@ jobs:
           # A failed or cancelled plan would otherwise look like "this OS was not scheduled".
           if [ "$PLAN_RESULT" != success ]; then echo "plan job result: $PLAN_RESULT" >&2; exit 1; fi
           # Matrix jobs report one aggregate result, so look at this OS's jobs directly.
-          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+          # `filter=latest` keeps jobs carried over from an earlier attempt, so "Re-run failed jobs"
+          # still sees every job (a per-attempt listing would only show the re-run ones).
+          jobs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?filter=latest&per_page=100" \
             --jq '.jobs[] | select(.name | contains("(" + env.OS)) | select(.name | startswith("Test & Self-Host") | not) | "\(.conclusion)\t\(.name)"')
           echo "$jobs"
           if [ -z "$jobs" ]; then
