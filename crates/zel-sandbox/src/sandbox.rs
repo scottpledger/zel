@@ -3879,6 +3879,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn darwin_prepare_includes_sandbox_writable_paths() {
         let root = tmp("dar-wp");
@@ -3956,6 +3957,7 @@ mod tests {
         std::fs::create_dir_all(&er).unwrap();
         let opts = SandboxOptions {
             debug: true,
+            default_allow_network: false,
             ..Default::default()
         };
         let r = darwin_runner(&root, &er, opts);
