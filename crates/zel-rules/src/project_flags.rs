@@ -198,6 +198,20 @@ pub fn is_global_rc_file(path: &str) -> bool {
         .any(|g| path.ends_with(g))
 }
 
+/// The option name a `--flag[=value]` setting refers to, with a boolean `--noflag` folded onto
+/// `flag` when only the latter is a defined option.
+fn base_option_name(setting: &str, names: &BTreeSet<String>) -> String {
+    let raw = setting.strip_prefix("--").unwrap_or(setting);
+    let name = raw.split('=').next().unwrap_or("").replace('\'', "");
+    if names.contains(&name) {
+        return name;
+    }
+    match name.strip_prefix("no") {
+        Some(rest) if names.contains(rest) => rest.to_string(),
+        _ => name,
+    }
+}
+
 const STARLARK_SKIPPED_PREFIXES: [&str; 4] = ["--//", "--no//", "--@", "--no@"];
 
 /// `FlagSetFunction.supportedConfigsDesc`.
@@ -308,23 +322,36 @@ pub fn compute_flagset(
     let mut unsupported = Vec::new();
     let mut starlark = Vec::new();
     for setting in &flags {
-        let name = setting
+        let raw = setting
+            .strip_prefix("--")
+            .unwrap_or(setting)
             .split('=')
             .next()
             .unwrap_or("")
-            .replacen("--", "", 1);
-        if name == "config" {
+            .to_string();
+        if raw == "config" {
         } else if STARLARK_SKIPPED_PREFIXES
             .iter()
             .any(|p| setting.starts_with(p))
         {
-            starlark.push(name);
-        } else if !req.all_option_names.contains(&name) {
-            unrecognized.push(name);
-        } else if !req.build_option_names.contains(&name)
-            && !req.build_option_names.contains(&name.replacen("no", "", 1))
+            // Pass the label the flag names, without a negating `no`.
+            starlark.push(
+                raw.strip_prefix("no")
+                    .filter(|r| r.starts_with("//") || r.starts_with('@'))
+                    .unwrap_or(&raw)
+                    .to_string(),
+            );
+        } else if base_option_name(setting, req.all_option_names).is_empty()
+            || !req
+                .all_option_names
+                .contains(&base_option_name(setting, req.all_option_names))
         {
-            unsupported.push(name);
+            unrecognized.push(raw);
+        } else if !req
+            .build_option_names
+            .contains(&base_option_name(setting, req.all_option_names))
+        {
+            unsupported.push(raw);
         }
     }
     let eval_context = format!(
@@ -396,13 +423,7 @@ pub fn compute_flagset(
     // `filterOptions`: keep only BuildOptions flags (and Starlark flags).
     let mut options_to_apply: Vec<String> = Vec::new();
     for setting in &expanded {
-        let name = setting
-            .split('=')
-            .next()
-            .unwrap_or("")
-            .replacen("--", "", 1)
-            .replacen("no", "", 1)
-            .replace('\'', "");
+        let name = base_option_name(setting, req.build_option_names);
         let keep = req.build_option_names.contains(&name)
             || STARLARK_SKIPPED_PREFIXES
                 .iter()
@@ -432,13 +453,9 @@ fn validate_no_extra_flags_set(
     messages: &mut Vec<Message>,
 ) -> Result<(), String> {
     let mut overlap: Vec<String> = Vec::new();
+    let mut overlap_names: Vec<(String, String)> = Vec::new();
     for (option, expanded_from) in req.user_options {
-        let name = option
-            .split('=')
-            .next()
-            .unwrap_or("")
-            .replacen("--", "", 1)
-            .replace('\'', "");
+        let name = base_option_name(option, req.build_option_names);
         if !req.build_option_names.contains(&name)
             || option.starts_with("--scl_config")
             || from_config.contains(option)
@@ -451,6 +468,7 @@ fn validate_no_extra_flags_set(
         } else {
             format!("'{expanded_from}'")
         };
+        overlap_names.push((shown.clone(), name));
         if !overlap.contains(&shown) {
             overlap.push(shown);
         }
@@ -464,12 +482,14 @@ fn validate_no_extra_flags_set(
         EnforcementPolicy::Compatible => {
             let names: BTreeSet<String> = from_config
                 .iter()
-                .map(|f| f.split('=').next().unwrap_or("").replace('\'', ""))
+                .map(|f| base_option_name(f, req.build_option_names))
                 .collect();
-            let conflicting: Vec<&String> = overlap
-                .iter()
-                .filter(|o| names.contains(&o.split('=').next().unwrap_or("").replace('\'', "")))
-                .collect();
+            let mut conflicting: Vec<&String> = Vec::new();
+            for (shown, n) in &overlap_names {
+                if names.contains(n) && !conflicting.contains(&shown) {
+                    conflicting.push(shown);
+                }
+            }
             if !conflicting.is_empty() {
                 return Err(format!(
                     "This build uses a project file ({}) that does not allow conflicting flags in the command line or user bazelrc. Found [{}]. Please remove these flags or disable project file resolution via --noenforce_project_configs.",
@@ -715,6 +735,38 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(&ok.1[0], Message::Warn(_)));
+    }
+
+    #[test]
+    fn negated_and_no_prefixed_flags_are_handled() {
+        // `--nostamp` is a negation of a build option; names containing `no` stay intact.
+        let p = project(
+            vec![unit("u", &[], &["--nostamp", "--define=a=b"], false)],
+            EnforcementPolicy::Strict,
+        );
+        let err = run(&p, &[label("//a:a")], "u", &[("--stamp=false", "")]).unwrap_err();
+        assert!(
+            err.contains("does not allow output-affecting flags"),
+            "{err}"
+        );
+        let (flags, _) = run(&p, &[label("//a:a")], "u", &[]).unwrap();
+        assert_eq!(flags, ["--nostamp", "--define=a=b"]);
+    }
+
+    #[test]
+    fn config_expanded_user_flag_conflicts_by_option_name() {
+        let p = project(
+            vec![unit("u", &[], &["--compilation_mode=opt"], false)],
+            EnforcementPolicy::Compatible,
+        );
+        let err = run(
+            &p,
+            &[label("//a:a")],
+            "u",
+            &[("--compilation_mode=dbg", "--config=debug")],
+        )
+        .unwrap_err();
+        assert!(err.contains("'--config=debug'"), "{err}");
     }
 
     #[test]
