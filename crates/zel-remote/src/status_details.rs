@@ -153,17 +153,23 @@ fn detail_message(any: &AnyMsg) -> Result<String, String> {
     Ok(format!("Unrecognized error detail: {}", any.type_url))
 }
 
-/// The JVM default locale as a language tag (`en_US.UTF-8` -> `en-US`), from the environment.
+/// The JVM default locale as a language tag (`en_US.UTF-8` -> `en-US`), from the environment:
+/// the first non-empty of `LC_ALL`, `LC_MESSAGES`, `LANG` decides, and the `C`/`POSIX` locales
+/// (like an unset environment) map to `en-US`.
 fn default_language_tag() -> String {
     for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
         if let Ok(v) = std::env::var(var) {
-            let base = v.split(['.', '@']).next().unwrap_or("");
-            if !base.is_empty() && base != "C" && base != "POSIX" {
-                return base.replace('_', "-");
+            if v.is_empty() {
+                continue;
             }
+            let base = v.split(['.', '@']).next().unwrap_or("");
+            if base.is_empty() || base == "C" || base == "POSIX" {
+                break;
+            }
+            return base.replace('_', "-");
         }
     }
-    "en".to_string()
+    "en-US".to_string()
 }
 
 fn localized_status_message(status: &RpcStatus, language_tag: &str) -> String {
