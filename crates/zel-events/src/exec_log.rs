@@ -684,14 +684,30 @@ impl ExecutionLogWriter {
         let mut input_ids = Vec::new();
         let mut tool_ids = Vec::new();
         let mut sorted = rec.inputs.clone();
-        sorted.sort_by(|a, b| a.path.cmp(&b.path));
         // The invocation names a single workspace runfiles directory, which the reconstructor
-        // applies to every tree; a tree of another workspace stays a plain list of files.
-        let trees: Vec<&RunfilesTreeRecord> = rec
+        // applies to every tree; a tree of another workspace is listed as plain files.
+        let (trees, other): (Vec<&RunfilesTreeRecord>, Vec<&RunfilesTreeRecord>) = rec
             .runfiles_trees
             .iter()
-            .filter(|t| t.workspace == WORKSPACE_RUNFILES_DIRECTORY)
-            .collect();
+            .partition(|t| t.workspace == WORKSPACE_RUNFILES_DIRECTORY);
+        for t in other {
+            for (rel, f) in &t.files {
+                sorted.push(SpawnFile {
+                    path: format!("{}/{rel}", t.path),
+                    is_tool: t.is_tool,
+                    ..f.clone()
+                });
+            }
+            for rel in &t.empty_files {
+                sorted.push(SpawnFile {
+                    path: format!("{}/{rel}", t.path),
+                    is_tool: t.is_tool,
+                    ..Default::default()
+                });
+            }
+        }
+        sorted.sort_by(|a, b| a.path.cmp(&b.path));
+        sorted.dedup_by(|a, b| a.path == b.path);
         for tree in &trees {
             let id = self.runfiles_tree_entry(&mut c, tree);
             input_ids.push(id);
@@ -1151,6 +1167,49 @@ mod tests {
         ] {
             assert!(paths.contains(&p.to_string()), "{p} missing in {paths:?}");
         }
+    }
+
+    #[test]
+    fn trees_of_other_workspaces_are_listed_as_plain_files() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("rf2.zst")),
+            hash_function_name: "SHA256".into(),
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-rf2").unwrap();
+        let mut r = rec("//p:t", "aa");
+        r.inputs = Vec::new();
+        r.runfiles_trees = vec![RunfilesTreeRecord {
+            path: "tool.runfiles".into(),
+            workspace: "my_ws".into(),
+            is_tool: true,
+            files: vec![(
+                "my_ws/pkg/f".into(),
+                SpawnFile {
+                    path: "pkg/f".into(),
+                    hash: "02".into(),
+                    size: 1,
+                    ..Default::default()
+                },
+            )],
+            empty_files: vec!["my_ws/e".into()],
+        }];
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let mut f = std::fs::File::open(tmp("rf2.zst")).unwrap();
+        let recs = zel_proto::exec_log::read_compact(&mut f).unwrap();
+        let mut paths: Vec<String> = recs
+            .last()
+            .unwrap()
+            .get_msgs("inputs")
+            .iter()
+            .map(|i| i.get_str("path").to_string())
+            .collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            ["tool.runfiles/my_ws/e", "tool.runfiles/my_ws/pkg/f"]
+        );
     }
 
     #[test]
