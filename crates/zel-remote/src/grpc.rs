@@ -34,6 +34,9 @@ pub struct GrpcStatus {
     pub message: String,
     pub details: Vec<AnyMsg>,
     pub credential_helper_error: bool,
+    /// The call was rejected by the failure-rate circuit breaker without being sent
+    /// (`Retrier.CircuitBreakerException`); never retried.
+    pub circuit_breaker_rejected: bool,
 }
 
 impl GrpcStatus {
@@ -43,6 +46,7 @@ impl GrpcStatus {
             message: message.into(),
             details: Vec::new(),
             credential_helper_error: false,
+            circuit_breaker_rejected: false,
         }
     }
 
@@ -52,6 +56,18 @@ impl GrpcStatus {
             message: message.into(),
             details,
             credential_helper_error: false,
+            circuit_breaker_rejected: false,
+        }
+    }
+
+    /// `Retrier.CircuitBreakerException`.
+    pub fn circuit_breaker_open() -> Self {
+        Self {
+            code: code::UNAVAILABLE,
+            message: crate::circuit_breaker::REJECTED_MESSAGE.to_string(),
+            details: Vec::new(),
+            credential_helper_error: false,
+            circuit_breaker_rejected: true,
         }
     }
 
@@ -61,6 +77,7 @@ impl GrpcStatus {
             message: message.into(),
             details: Vec::new(),
             credential_helper_error: true,
+            circuit_breaker_rejected: false,
         }
     }
 
@@ -70,6 +87,7 @@ impl GrpcStatus {
             message: st.message,
             details: st.details,
             credential_helper_error: false,
+            circuit_breaker_rejected: false,
         }
     }
 
@@ -952,6 +970,9 @@ pub struct RetryPolicy {
     pub multiplier: f64,
     pub jitter: f64,
     pub cancelled: Option<Arc<AtomicBool>>,
+    /// `--experimental_circuit_breaker_strategy=failure`; shared by every call so failures add up. `None` allows
+    /// all calls (`Retrier.ALLOW_ALL_CALLS`).
+    pub circuit_breaker: Option<Arc<crate::circuit_breaker::FailureCircuitBreaker>>,
 }
 
 impl Default for RetryPolicy {
@@ -963,6 +984,7 @@ impl Default for RetryPolicy {
             multiplier: 2.0,
             jitter: 0.1,
             cancelled: None,
+            circuit_breaker: None,
         }
     }
 }
@@ -981,7 +1003,7 @@ impl RetryPolicy {
     }
 
     pub fn is_retriable_with_cancel(status: &GrpcStatus, caller_cancelled: bool) -> bool {
-        if status.credential_helper_error || caller_cancelled {
+        if status.credential_helper_error || status.circuit_breaker_rejected || caller_cancelled {
             return false;
         }
         if status.retry_info_delay().is_some() {
@@ -1010,16 +1032,53 @@ impl RetryPolicy {
         Duration::from_secs_f64((base * (1.0 + self.jitter * r)).max(0.0))
     }
 
-    /// Runs `f`, retrying retriable failures with backoff up to `max_retries` times.
+    /// `Retrier.execute` circuit check: the rejection to return instead of making the call, if the breaker is open.
+    pub fn circuit_rejection(&self) -> Option<GrpcStatus> {
+        self.circuit_breaker
+            .as_ref()
+            .filter(|b| b.state() == crate::circuit_breaker::CircuitState::RejectCalls)
+            .map(|_| GrpcStatus::circuit_breaker_open())
+    }
+
+    pub fn record_call_success(&self) {
+        if let Some(b) = &self.circuit_breaker {
+            b.record_success();
+        }
+    }
+
+    pub fn record_call_failure(&self) {
+        if let Some(b) = &self.circuit_breaker {
+            b.record_failure();
+        }
+    }
+
+    /// Records a failed call like `Retrier.execute`: `NOT_FOUND` / `ALREADY_EXISTS` are results, not failures.
+    pub fn record_call_error(&self, status: &GrpcStatus) {
+        if matches!(status.code, code::NOT_FOUND | code::ALREADY_EXISTS) {
+            self.record_call_success();
+        } else {
+            self.record_call_failure();
+        }
+    }
+
+    /// Runs `f`, retrying retriable failures with backoff up to `max_retries` times. Calls are rejected while the
+    /// circuit breaker is open, and a call made as the breaker opens is not retried.
     pub fn run<T>(&self, mut f: impl FnMut() -> Result<T, GrpcStatus>) -> Result<T, GrpcStatus> {
         let mut attempt = 0;
         loop {
             if self.is_caller_cancelled() {
                 return Err(GrpcStatus::new(code::CANCELLED, "Interrupted"));
             }
+            if let Some(rejected) = self.circuit_rejection() {
+                return Err(rejected);
+            }
             match f() {
-                Ok(v) => return Ok(v),
+                Ok(v) => {
+                    self.record_call_success();
+                    return Ok(v);
+                }
                 Err(e) => {
+                    self.record_call_error(&e);
                     if attempt >= self.max_retries
                         || !Self::is_retriable_with_cancel(&e, self.is_caller_cancelled())
                     {
@@ -1125,6 +1184,48 @@ mod tests {
             }],
         );
         assert!(RetryPolicy::is_retriable(&st));
+    }
+
+    #[test]
+    fn open_circuit_breaker_rejects_calls_without_running_them() {
+        let breaker = Arc::new(
+            crate::circuit_breaker::FailureCircuitBreaker::with_minimums(10, None, 100, 3),
+        );
+        let p = RetryPolicy {
+            max_retries: 0,
+            circuit_breaker: Some(breaker.clone()),
+            ..Default::default()
+        };
+        // `NOT_FOUND` is a result, not a failure.
+        for _ in 0..5 {
+            let r: Result<(), _> = p.run(|| Err(GrpcStatus::new(code::NOT_FOUND, "gone")));
+            assert_eq!(r.unwrap_err().code, code::NOT_FOUND);
+        }
+        assert_eq!(
+            breaker.state(),
+            crate::circuit_breaker::CircuitState::AcceptCalls
+        );
+        let mut calls = 0;
+        for _ in 0..3 {
+            let _: Result<(), _> = p.run(|| {
+                calls += 1;
+                Err(GrpcStatus::new(code::UNAVAILABLE, "down"))
+            });
+        }
+        assert_eq!(calls, 3);
+        // 3 failures out of 8 calls passes 10% once 3 failures were seen.
+        assert_eq!(
+            breaker.state(),
+            crate::circuit_breaker::CircuitState::RejectCalls
+        );
+        let r: Result<(), _> = p.run(|| {
+            calls += 1;
+            Ok(())
+        });
+        let e = r.unwrap_err();
+        assert!(e.circuit_breaker_rejected && !RetryPolicy::is_retriable(&e));
+        assert_eq!(e.message, "Call not executed due to a high failure rate.");
+        assert_eq!(calls, 3, "the rejected call never ran");
     }
 
     #[test]

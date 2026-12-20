@@ -1796,6 +1796,32 @@ impl ReapiClient {
         meta: &ActionMeta,
         on_stage: &mut dyn FnMut(i32),
     ) -> Result<ExecuteResponse> {
+        // `ExecuteRetrier` shares the failure-rate circuit breaker with the cache clients: an open breaker rejects
+        // the call, and the outcome of the whole execute (retries included) counts as one call.
+        if let Some(rejected) = self.cfg.retry.circuit_rejection() {
+            return Err(RemoteError::Grpc(rejected));
+        }
+        let res = self.execute_with_retries(action, skip_cache_lookup, meta, on_stage);
+        match &res {
+            Ok(_) => self.cfg.retry.record_call_success(),
+            Err(RemoteError::Grpc(g)) => self.cfg.retry.record_call_error(g),
+            Err(RemoteError::Exec(st)) => self
+                .cfg
+                .retry
+                .record_call_error(&GrpcStatus::from_rpc_status(st.clone())),
+            Err(RemoteError::Io(_)) => self.cfg.retry.record_call_failure(),
+            _ => {}
+        }
+        res
+    }
+
+    fn execute_with_retries(
+        &self,
+        action: &Digest,
+        skip_cache_lookup: bool,
+        meta: &ActionMeta,
+        on_stage: &mut dyn FnMut(i32),
+    ) -> Result<ExecuteResponse> {
         let ch = self.exec_channel()?.clone();
         let execution_policy = (self.cfg.execution_priority != 0).then_some(ExecutionPolicy {
             priority: self.cfg.execution_priority,
