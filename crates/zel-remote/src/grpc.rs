@@ -770,7 +770,18 @@ impl Channel {
             return self.call_unlogged(method, requests, opts, on_started, on_message);
         };
         let log = std::cell::RefCell::new(log);
-        let mut logged_requests = requests.inspect(|m| log.borrow_mut().on_request(m));
+        // `call_unlogged` fetches the next chunk before sending the current one, so a request is
+        // logged when the following `next()` call shows it is being sent. A lookahead chunk whose
+        // predecessor failed to send is never logged (Bazel logs in `sendMessage`).
+        let mut held: Option<Vec<u8>> = None;
+        let mut logged_requests = std::iter::from_fn(|| {
+            let next = requests.next();
+            if let Some(sent) = held.take() {
+                log.borrow_mut().on_request(&sent);
+            }
+            held = next.clone();
+            next
+        });
         let result = self.call_unlogged(method, &mut logged_requests, opts, on_started, &mut |m| {
             log.borrow_mut().on_response(&m);
             on_message(m)
