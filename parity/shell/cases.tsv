@@ -30,7 +30,7 @@ pass	src/test/shell/integration/loading_phase_test.sh	test_directory_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_missing_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_matching_BUILD
 # client_test.sh / startup_options_test.sh. Omitted: test_noblock_for_lock_new_server and test_sigquit (hang
-# on a fifo/signal zel does not yet handle) and test_nonwritable_output_base (outcome depends on running as root).
+# on a fifo/signal zel does not yet handle) and test_nonwritable_output_base and test_readonly_install_base (outcome depends on running as root).
 xfail	src/test/shell/integration/startup_options_test.sh	test_different_startup_options
 pass	src/test/shell/integration/startup_options_test.sh	test_command_args_are_not_parsed_as_startup_args
 pass	src/test/shell/integration/startup_options_test.sh	test_autodetect_server_javabase
@@ -56,7 +56,6 @@ pass	src/test/shell/integration/client_test.sh	test_cannot_create_output_base
 pass	src/test/shell/integration/client_test.sh	test_install_base_races_dont_leave_temp_files
 xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_deleted_file
 xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_touched_file
-pass	src/test/shell/integration/client_test.sh	test_readonly_install_base
 pass	src/test/shell/integration/client_test.sh	test_output_user_root
 pass	src/test/shell/integration/client_test.sh	test_multiple_commands_same_output_base
 pass	src/test/shell/integration/client_test.sh	test_multiple_commands_different_output_base
