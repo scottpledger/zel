@@ -71,6 +71,10 @@ pub struct WorkerOptions {
     pub shrink_pool: bool,
     /// `--experimental_worker_metrics_poll_interval`.
     pub metrics_poll_interval: Duration,
+    /// `--experimental_worker_sandbox_hardening`, resolved (None when off).
+    pub hardening: Option<HardenedSandbox>,
+    /// `--experimental_worker_use_cgroups_on_linux`.
+    pub use_cgroups_on_linux: bool,
 }
 
 impl WorkerOptions {
@@ -78,8 +82,12 @@ impl WorkerOptions {
     /// (verbosity). Changing any other worker flag keeps the pool and its live workers.
     pub fn pool_signature(&self) -> String {
         format!(
-            "{:?}|{:?}|{}",
-            self.max_instances, self.max_multiplex_instances, self.verbose
+            "{:?}|{:?}|{}|{:?}|{}",
+            self.max_instances,
+            self.max_multiplex_instances,
+            self.verbose,
+            self.hardening,
+            self.use_cgroups_on_linux
         )
     }
 }
@@ -104,8 +112,27 @@ impl Default for WorkerOptions {
             memory_limit_kb: 0,
             shrink_pool: false,
             metrics_poll_interval: Duration::from_secs(5),
+            hardening: None,
+            use_cgroups_on_linux: false,
         }
     }
+}
+
+/// `SandboxedWorker.WorkerSandboxOptions`: `--experimental_worker_sandbox_hardening` runs
+/// sandboxed singleplex workers under `linux-sandbox`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HardenedSandbox {
+    pub sandbox_binary: String,
+    pub fake_hostname: bool,
+    pub fake_username: bool,
+    pub tmpfs_paths: Vec<String>,
+    pub writable_paths: Vec<String>,
+    /// Paths hidden by `--sandbox_block_path` (bind-mounted over with an inaccessible helper).
+    pub inaccessible_paths: Vec<String>,
+    /// `(source, target)` pairs from `--sandbox_add_mount_pair`.
+    pub additional_mounts: Vec<(String, String)>,
+    /// Cgroup limits (`memory` in MB, `cpu` in cores) applied to each worker's cgroup.
+    pub limits: BTreeMap<String, f64>,
 }
 
 /// `--worker_max_instances` / `--worker_max_multiplex_instances` value `[name=]value`
@@ -1258,6 +1285,30 @@ pub struct WorkerProcess {
     destroy_counted: AtomicBool,
     /// `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: destroyed (and its key's pool shrunk) when returned.
     pending_kill: AtomicBool,
+    /// The factory whose cgroup (keyed by this worker's id) holds this process, if any.
+    cgroup_factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
+}
+
+/// Drops the cgroup of worker `id` when a start fails before the worker takes ownership.
+struct CgroupCleanup {
+    factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
+    id: u64,
+}
+
+impl Drop for CgroupCleanup {
+    fn drop(&mut self) {
+        if let Some(f) = self.factory.take() {
+            f.remove(self.id);
+        }
+    }
+}
+
+/// Per-start options derived from the pool (`WorkerFactory`).
+#[derive(Default)]
+pub struct StartOptions<'a> {
+    pub use_in_memory_tracking: bool,
+    pub hardening: Option<&'a HardenedSandbox>,
+    pub cgroups: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
 }
 
 /// `WorkerPoolStats` counters of one worker key (`WorkerProcessMetricsCollector`).
@@ -1275,6 +1326,86 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `SandboxedWorker.createProcess` (hardened): `linux-sandbox` command line for a sandboxed
+/// singleplex worker whose exec root is `exec_root` and whose helper files live under `base`.
+fn hardened_command(
+    h: &HardenedSandbox,
+    exec_root: &Path,
+    base: &Path,
+    cgroup: Option<&crate::cgroups::VirtualCgroup>,
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    let sandbox_tmp = SandboxHelpers::get_tmp_dir_path(exec_root);
+    std::fs::create_dir_all(&sandbox_tmp).map_err(|e| e.to_string())?;
+    let path_str = |p: &Path| p.to_string_lossy().into_owned();
+    // `getWritableDirs`: the exec root, user-writable paths (and their symlink targets),
+    // `/dev/shm`, and `/tmp` (bind-mounted to the sandbox tmp below).
+    let mut writable = vec![path_str(exec_root)];
+    for w in &h.writable_paths {
+        writable.push(w.clone());
+        if std::fs::symlink_metadata(w).is_ok_and(|m| m.file_type().is_symlink()) {
+            if let Ok(r) = std::fs::canonicalize(w) {
+                writable.push(path_str(&r));
+            }
+        }
+    }
+    if let Ok(shm) = std::fs::canonicalize("/dev/shm") {
+        writable.push(path_str(&shm));
+    }
+    writable.push("/tmp".to_string());
+    // `getBindMounts`: (target, source) pairs.
+    let mut mounts: Vec<(String, String)> = vec![("/tmp".to_string(), path_str(&sandbox_tmp))];
+    for (source, target) in &h.additional_mounts {
+        mounts.push((target.clone(), source.clone()));
+    }
+    if !h.inaccessible_paths.is_empty() {
+        let file = crate::linux::get_inaccessible_helper_file(base).map_err(|e| e.to_string())?;
+        let dir = crate::linux::get_inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
+        for p in &h.inaccessible_paths {
+            // Follows symlinks: bind-mount validation sees the target's type.
+            let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+            mounts.push((p.clone(), path_str(if is_dir { &dir } else { &file })));
+        }
+    }
+    crate::linux::validate_bind_mounts(&mounts)?;
+    let mut b = crate::linux::LinuxSandboxCommandLineBuilder::new(&h.sandbox_binary);
+    b.writable_files_and_directories = writable;
+    b.tmpfs_directories = h.tmpfs_paths.clone();
+    b.persistent_process = true;
+    b.bind_mounts = mounts;
+    b.use_fake_hostname = h.fake_hostname;
+    b.use_fake_username = h.fake_username;
+    b.create_network_namespace = crate::linux::NetworkNamespace::Netns;
+    if let Some(c) = cgroup {
+        b.cgroups_dirs = c.paths().iter().map(|p| path_str(p)).collect();
+    }
+    b.build_for_command(args)
+}
+
+/// `WorkerModule.buildStarting`: the cgroup factory for workers (Linux only). With hardening the
+/// sandbox limits apply; `--experimental_worker_use_cgroups_on_linux` forces a cgroup per worker.
+fn worker_cgroup_factory(
+    opts: &WorkerOptions,
+) -> Option<Arc<crate::cgroups::VirtualCgroupFactory>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let limits = opts
+        .hardening
+        .as_ref()
+        .map(|h| h.limits.clone())
+        .unwrap_or_default();
+    if limits.is_empty() && !opts.use_cgroups_on_linux {
+        return None;
+    }
+    Some(Arc::new(crate::cgroups::VirtualCgroupFactory::new(
+        "worker_",
+        crate::cgroups::instance(),
+        limits,
+        opts.use_cgroups_on_linux,
+    )))
 }
 
 /// Memory sample of one live worker process (`WorkerProcessMetrics`).
@@ -1344,15 +1475,21 @@ impl WorkerProcess {
         workers_dir: &Path,
         workspace_dir_name: &str,
     ) -> std::io::Result<Arc<WorkerProcess>> {
-        Self::start_with_tracking(key, workers_dir, workspace_dir_name, false)
+        Self::start_with(
+            key,
+            workers_dir,
+            workspace_dir_name,
+            StartOptions::default(),
+        )
     }
 
-    pub fn start_with_tracking(
+    pub fn start_with(
         key: &WorkerKey,
         workers_dir: &Path,
         workspace_dir_name: &str,
-        use_in_memory_tracking: bool,
+        start: StartOptions<'_>,
     ) -> std::io::Result<Arc<WorkerProcess>> {
+        let use_in_memory_tracking = start.use_in_memory_tracking;
         let id = WORKER_IDS.fetch_add(1, Ordering::SeqCst);
         std::fs::create_dir_all(workers_dir)?;
         let log_file = workers_dir.join(format!("worker-{id}-{}.log", key.mnemonic));
@@ -1390,6 +1527,26 @@ impl WorkerProcess {
                 *arg0 = exec_root.join(p).to_string_lossy().into_owned();
             }
         }
+        // `VirtualCgroupFactory.create(workerId)`: one cgroup per worker, only if something is
+        // limited or `--experimental_worker_use_cgroups_on_linux` asks for accounting.
+        let cgroup = start
+            .cgroups
+            .as_ref()
+            .and_then(|f| f.create(id, &BTreeMap::new()).ok())
+            .filter(|c| c.exists());
+        // Removes the registered cgroup if this start fails before a `WorkerProcess` owns it
+        // (`remove` is a no-op for a null cgroup, which is never registered).
+        let mut cgroup_cleanup = CgroupCleanup {
+            factory: start.cgroups.clone(),
+            id,
+        };
+        let cgroup_factory = start.cgroups.clone();
+        if let (true, Some(h)) = (key.sandboxed && !key.multiplex, start.hardening) {
+            // `SandboxedWorker.createProcess`: wrap the worker in linux-sandbox.
+            let base = work_dir_root.clone().unwrap_or_else(|| exec_root.clone());
+            args = hardened_command(h, &exec_root, &base, cgroup.as_deref(), &args)
+                .map_err(std::io::Error::other)?;
+        }
         #[cfg(windows)]
         let prog = crate::process_wrapper::normalize_windows_argv0(&args[0]);
         #[cfg(not(windows))]
@@ -1420,6 +1577,11 @@ impl WorkerProcess {
                 }
             }
         };
+        if let Some(c) = &cgroup {
+            // linux-sandbox moves its own children into the cgroup; the wrapper (or the worker
+            // itself, when unhardened) is moved here.
+            let _ = c.add_process(child.id() as i64);
+        }
         let io = Io {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()),
@@ -1451,9 +1613,12 @@ impl WorkerProcess {
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
             pending_kill: AtomicBool::new(false),
+            cgroup_factory: cgroup_factory.clone(),
             last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
+        // The worker now owns the cgroup; `destroy` removes it.
+        cgroup_cleanup.factory = None;
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
         if key.multiplex {
             // Dedicated FIFO writer thread + reader thread (`WorkerMultiplexer`).
@@ -1790,6 +1955,10 @@ impl WorkerProcess {
         for (_, tx) in p.drain() {
             let _ = tx.send(Err("worker destroyed".to_string()));
         }
+        if let Some(f) = &self.cgroup_factory {
+            // Cgroups must not linger: Linux limits the number of memory controllers.
+            f.remove(self.id);
+        }
         if self.key.sandboxed {
             if let Some(root) = &self.work_dir_root {
                 let _ = delete_tree(root);
@@ -1963,6 +2132,8 @@ pub struct WorkerPool {
     generation: AtomicU64,
     /// Source of `KeyPool::epoch`.
     key_epochs: AtomicU64,
+    /// `VirtualCgroupFactory("worker_", ...)`: Linux only, `None` when cgroups are not in use.
+    cgroups: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
 }
 
 pub struct Borrowed {
@@ -1988,6 +2159,7 @@ impl Borrowed {
 
 impl WorkerPool {
     pub fn new(opts: WorkerOptions, workers_dir: &Path, workspace_dir_name: &str) -> Self {
+        let opts_for_cgroups = opts.clone();
         Self {
             opts: RwLock::new(opts),
             workers_dir: workers_dir.to_path_buf(),
@@ -1999,6 +2171,7 @@ impl WorkerPool {
             warnings: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
             key_epochs: AtomicU64::new(0),
+            cgroups: worker_cgroup_factory(&opts_for_cgroups),
         }
     }
 
@@ -2026,6 +2199,7 @@ impl WorkerPool {
 
     /// Blocks until a worker for `key` is available (starting one if under the limit).
     pub fn borrow(&self, key: &WorkerKey) -> std::io::Result<Borrowed> {
+        let opts = self.options();
         let base_limit = self.limit(key);
         let mut st = self.state.lock().unwrap();
         // (epoch, ticket) of this borrower in the key's FIFO queue.
@@ -2075,11 +2249,11 @@ impl WorkerPool {
                         }
                     }
                     // Started under the pool lock so concurrent borrowers share one process.
-                    return match WorkerProcess::start_with_tracking(
+                    return match WorkerProcess::start_with(
                         key,
                         &self.workers_dir,
                         &self.workspace_dir_name,
-                        key.use_in_memory_tracking,
+                        self.start_options(key, &opts),
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
@@ -2113,13 +2287,13 @@ impl WorkerPool {
                     }
                 }
                 kp.acquired += 1;
-                let tracking = key.use_in_memory_tracking;
+                let start_opts = self.start_options(key, &opts);
                 drop(st);
-                return match WorkerProcess::start_with_tracking(
+                return match WorkerProcess::start_with(
                     key,
                     &self.workers_dir,
                     &self.workspace_dir_name,
-                    tracking,
+                    start_opts,
                 ) {
                     Ok(w) => {
                         self.started.fetch_add(1, Ordering::SeqCst);
@@ -2254,6 +2428,14 @@ impl WorkerPool {
         }
         rows.sort_by_key(|r| r.worker_id);
         rows
+    }
+
+    fn start_options<'a>(&self, key: &WorkerKey, opts: &'a WorkerOptions) -> StartOptions<'a> {
+        StartOptions {
+            use_in_memory_tracking: key.use_in_memory_tracking,
+            hardening: opts.hardening.as_ref(),
+            cgroups: self.cgroups.clone(),
+        }
     }
 
     /// Ids of idle (returned, non-multiplex) workers (`WorkerPool.getIdleWorkers`).
@@ -3414,6 +3596,80 @@ mod tests {
         assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardened_command_wraps_worker_in_linux_sandbox() {
+        let d = std::env::temp_dir().join(format!("zel-wkhard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let base = d.join("worker-1-Javac");
+        let exec_root = base.join("execroot").join("ws");
+        std::fs::create_dir_all(&exec_root).unwrap();
+        let blocked_dir = d.join("secret-dir");
+        let blocked_file = d.join("secret-file");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(&blocked_file, "x").unwrap();
+        // A symlink to a directory is classified by its target.
+        let blocked_link = d.join("secret-link");
+        std::os::unix::fs::symlink(&blocked_dir, &blocked_link).unwrap();
+        let h = HardenedSandbox {
+            sandbox_binary: "/bin/linux-sandbox".into(),
+            fake_hostname: true,
+            fake_username: true,
+            tmpfs_paths: vec!["/scratch".into()],
+            writable_paths: vec!["/extra".into()],
+            inaccessible_paths: vec![
+                blocked_dir.to_string_lossy().into_owned(),
+                blocked_file.to_string_lossy().into_owned(),
+                blocked_link.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let args = vec!["/tool/javac".to_string(), "@flags".to_string()];
+        let cmd = hardened_command(&h, &exec_root, &base, None, &args).unwrap();
+        assert_eq!(cmd[0], "/bin/linux-sandbox");
+        let tmp = SandboxHelpers::get_tmp_dir_path(&exec_root);
+        let has = |flag: &str, value: &str| cmd.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(has("-w", &exec_root.to_string_lossy()), "{cmd:?}");
+        assert!(has("-w", "/extra") && has("-w", "/tmp"), "{cmd:?}");
+        assert!(has("-e", "/scratch"), "{cmd:?}");
+        // `/tmp` is bind-mounted from the sandbox tmp dir.
+        assert!(
+            has("-M", &tmp.to_string_lossy()) && has("-m", "/tmp"),
+            "{cmd:?}"
+        );
+        // Blocked paths are covered by the inaccessible helpers.
+        let helper_dir = base.join("inaccessibleHelperDir");
+        let helper_file = base.join("inaccessibleHelperFile");
+        assert!(has("-M", &helper_dir.to_string_lossy()), "{cmd:?}");
+        assert!(has("-M", &helper_file.to_string_lossy()), "{cmd:?}");
+        let link_mount = cmd
+            .iter()
+            .position(|a| *a == blocked_link.to_string_lossy())
+            .unwrap();
+        assert_eq!(cmd[link_mount - 3], "-M", "{cmd:?}");
+        assert_eq!(cmd[link_mount - 2], helper_dir.to_string_lossy(), "{cmd:?}");
+        for flag in ["-p", "-n", "-H", "-U"] {
+            assert!(cmd.iter().any(|a| a == flag), "missing {flag}: {cmd:?}");
+        }
+        assert_eq!(&cmd[cmd.len() - 3..], ["--", "/tool/javac", "@flags"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pool_signature_covers_hardening_and_cgroups() {
+        let base = WorkerOptions::default();
+        let hardened = WorkerOptions {
+            hardening: Some(HardenedSandbox::default()),
+            ..base.clone()
+        };
+        let cgroups = WorkerOptions {
+            use_cgroups_on_linux: true,
+            ..base.clone()
+        };
+        assert_ne!(base.pool_signature(), hardened.pool_signature());
+        assert_ne!(base.pool_signature(), cgroups.pool_signature());
     }
 
     #[test]

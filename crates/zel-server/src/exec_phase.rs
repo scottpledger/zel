@@ -538,6 +538,22 @@ pub(crate) fn exec_config_with_env(
             *slot = mb.max(0) as u64 * 1000;
         }
     }
+    wopts.use_cgroups_on_linux =
+        opt_bool(parsed, "experimental_worker_use_cgroups_on_linux", false);
+    if opt_bool(parsed, "experimental_worker_sandbox_hardening", false) {
+        // `WorkerModule.buildStarting`: the linux-sandbox binary is located per exec root in
+        // `build_runtime`; everything else comes from the sandbox options.
+        wopts.hardening = Some(worker::HardenedSandbox {
+            sandbox_binary: String::new(),
+            fake_hostname: sandbox_opts.fake_hostname,
+            fake_username: sandbox_opts.fake_username,
+            tmpfs_paths: sandbox_opts.tmpfs_paths.clone(),
+            writable_paths: sandbox_opts.writable_paths.clone(),
+            inaccessible_paths: sandbox_opts.block_paths.clone(),
+            additional_mounts: sandbox_opts.mount_pairs.clone(),
+            limits: sandbox_opts.limits.clone(),
+        });
+    }
     wopts.shrink_pool = opt_bool(parsed, "experimental_shrink_worker_pool", false);
     if let Some(v) = opt_last(parsed, "experimental_worker_metrics_poll_interval") {
         wopts.metrics_poll_interval =
@@ -974,6 +990,16 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
+    // Hardened workers need linux-sandbox; without it (or off Linux) workers run unhardened.
+    if let Some(h) = cfg.worker.hardening.as_mut() {
+        match cfg!(target_os = "linux")
+            .then(|| sandbox::find_linux_sandbox_binary(&exec_root))
+            .flatten()
+        {
+            Some(bin) => h.sandbox_binary = bin,
+            None => cfg.worker.hardening = None,
+        }
+    }
     let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
@@ -6678,6 +6704,20 @@ mod remote_setup_error_tests {
         .unwrap();
         assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
         assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
+        assert!(cfg.worker.hardening.is_none() && !cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_sandbox_hardening",
+            "--experimental_worker_use_cgroups_on_linux",
+            "--sandbox_fake_hostname",
+            "--sandbox_tmpfs_path=/scratch",
+            "--sandbox_writable_path=/extra",
+        ]))
+        .unwrap();
+        let h = cfg.worker.hardening.as_ref().expect("hardening requested");
+        assert!(h.fake_hostname && !h.fake_username);
+        assert_eq!(h.tmpfs_paths, ["/scratch"]);
+        assert_eq!(h.writable_paths, ["/extra"]);
+        assert!(cfg.worker.use_cgroups_on_linux);
         let cfg = exec_config(&parse(&[
             "--experimental_total_worker_memory_limit_mb=2048",
             "--experimental_worker_memory_limit_mb=512",
