@@ -45,7 +45,9 @@ pub fn internal_to_os_string(s: &str) -> Option<OsString> {
 
 #[cfg(not(unix))]
 pub fn internal_to_os_string(s: &str) -> Option<OsString> {
-    String::from_utf8(latin1_to_bytes(s)?).ok().map(OsString::from)
+    String::from_utf8(latin1_to_bytes(s)?)
+        .ok()
+        .map(OsString::from)
 }
 
 #[cfg(test)]
