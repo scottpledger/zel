@@ -182,6 +182,8 @@ pub struct TestResult {
     pub remotely_cached: bool,
     pub is_remote_strategy: bool,
     pub runs: usize,
+    /// The effective shard count of the test (`TestParams.getShards()`): `0` unless sharded.
+    pub shard_count: u32,
     pub exit_code: i32,
     pub start_time_ms: u64,
     pub has_coverage: bool,
@@ -1874,6 +1876,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
+        shard_count: spec.shard_count,
         exit_code: if overall.is_passed() {
             last_exit
         } else {
@@ -2033,6 +2036,7 @@ pub fn read_cache_status(dir: &Path) -> Option<TestResult> {
         remotely_cached: d.remotely_cached.unwrap_or(false),
         is_remote_strategy: d.is_remote_strategy.unwrap_or(false),
         runs: 1,
+        shard_count: 0,
         exit_code: d.exit_code.unwrap_or(0),
         start_time_ms: d.start_time_millis_epoch.unwrap_or(0).max(0) as u64,
         has_coverage: d.has_coverage.unwrap_or(false),
