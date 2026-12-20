@@ -1860,6 +1860,15 @@ fn action_info(a: &ActionAnalysisMetadata) -> zel_events::ActionInfo {
             .map(|t| t.exec_path.path_string().to_string())
             .collect();
     }
+    if let ActionAnalysisMetadata::SymlinkAction {
+        input_path, output, ..
+    } = a
+    {
+        info.symlink = Some((
+            input_path.path_string().to_string(),
+            output.exec_path.path_string().to_string(),
+        ));
+    }
     if info.progress_message.is_empty() {
         info.progress_message = format!("{} {}", info.mnemonic, info.owner);
     }
