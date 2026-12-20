@@ -528,25 +528,18 @@ impl PackageLookupConfig {
         }
     }
 
-    /// The package path root that `lookup` found `pkg`'s BUILD file under, if any.
-    fn package_root_of(
-        &self,
-        pkg: &PackageIdentifier,
-        lookup: &PackageLookup,
-    ) -> Option<PathFragment> {
-        let PackageLookup::Found { build_file } = lookup else {
-            return None;
-        };
+    /// The package path root `pkg`'s BUILD file is found under: the first root, in lookup order,
+    /// that actually contains a BUILD file for the package.
+    fn package_root_of(&self, pkg: &PackageIdentifier) -> Option<PathFragment> {
         let roots: Vec<PathFragment> =
             if pkg.repository().is_main() && !self.package_roots.is_empty() {
                 self.package_roots.clone()
             } else {
                 vec![self.resolver.repo_root(pkg.repository())?]
             };
-        let bf = build_file.path_string();
-        roots.into_iter().find(|r| {
-            let r = r.path_string().trim_end_matches('/');
-            r.is_empty() || bf == r || bf.starts_with(&format!("{r}/"))
+        roots.into_iter().find(|root| {
+            let dir = root.get_relative(pkg.package_fragment());
+            matches!(find_build_file_checked(self.fs.as_ref(), &dir), Ok(Some(_)))
         })
     }
 
@@ -565,7 +558,7 @@ impl PackageLookupConfig {
         let pkg_frag = label.package_identifier().package_fragment().clone();
         // Examine directories pkg/seg0, pkg/seg0/seg1, ... (all but the file itself); the deepest
         // existing sub-package wins.
-        let mut found: Option<(usize, PathFragment, PathFragment)> = None;
+        let mut found: Option<(usize, PathFragment)> = None;
         let mut cur = pkg_frag.clone();
         for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
             cur = cur.get_relative_str(seg);
@@ -575,11 +568,11 @@ impl PackageLookupConfig {
             ) else {
                 continue;
             };
-            if let PackageLookup::Found { build_file } = self.lookup(&id) {
-                found = Some((i + 1, cur.clone(), build_file));
+            if let PackageLookup::Found { .. } = self.lookup(&id) {
+                found = Some((i + 1, cur.clone()));
             }
         }
-        let (depth, sub, sub_build_file) = found?;
+        let (depth, sub) = found?;
         let rest = segs[depth..].join("/");
         let label_str = label.canonical_form();
         let repo = label.package_identifier().repository();
@@ -595,16 +588,9 @@ impl PackageLookupConfig {
         // `ContainingPackageLookupValue.getErrorMessageForLabelCrossingPackageBoundary`: when the
         // enclosing package lives under a different package path root than the label's package,
         // suggest `--deleted_packages` instead of moving the colon.
-        let pkg_root = self.package_root_of(
-            label.package_identifier(),
-            &self.lookup(label.package_identifier()),
-        );
-        let sub_root = self.package_root_of(
-            &PackageIdentifier::create(repo.clone(), sub.clone()).ok()?,
-            &PackageLookup::Found {
-                build_file: sub_build_file,
-            },
-        );
+        let pkg_root = self.package_root_of(label.package_identifier());
+        let sub_root =
+            self.package_root_of(&PackageIdentifier::create(repo.clone(), sub.clone()).ok()?);
         if pkg_root == sub_root {
             let colon_prefix = if repo.is_main() { "//" } else { "" };
             message.push_str(&format!(
