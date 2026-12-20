@@ -695,6 +695,7 @@ impl ActionListener for ActionObserver {
                 remotable,
                 cacheable,
                 remote_cacheable,
+                timeout_millis: zel_events::exec_log::timeout_millis(&a.execution_info),
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
                 // The runner is the spawn runner's own name, which already distinguishes
