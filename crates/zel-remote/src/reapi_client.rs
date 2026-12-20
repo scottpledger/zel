@@ -2043,6 +2043,23 @@ mod tests {
     }
 
     #[test]
+    fn grpc_log_records_calls_made_through_a_logged_channel() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"logged payload");
+        s.configure(|cfg| cfg.max_batch_total_size_bytes = 1);
+        let path = std::env::temp_dir().join(format!("zel-grpc-log-e2e-{}", std::process::id()));
+        let log = Arc::new(crate::grpc_log::GrpcLog::create(&path).unwrap());
+        let ch = Arc::new(Channel::new(s.connector(), 4, vec![]).with_grpc_log(Some(log)));
+        let c = ReapiClient::new(ch, None, ReapiConfig::default());
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"logged payload");
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Entries are length-delimited and carry the ByteStream method name.
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("google.bytestream.ByteStream/Read"), "{text}");
+    }
+
+    #[test]
     fn download_idle_timeout_cancels_stalled_reads_and_zero_disables() {
         let s = FakeReapiServer::new();
         let d = s.put_blob(b"hello world");

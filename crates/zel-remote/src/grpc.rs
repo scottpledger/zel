@@ -468,6 +468,8 @@ pub struct Channel {
     settings: LocalSettings,
     credentials: Option<Arc<dyn CallCredentialsProvider>>,
     auth_uri: String,
+    /// `--remote_grpc_log` sink; see [`Channel::with_grpc_log`].
+    grpc_log: Option<Arc<crate::grpc_log::GrpcLog>>,
     pub connections_opened: AtomicUsize,
 }
 
@@ -526,6 +528,7 @@ impl Channel {
                 .collect(),
             scheme: if cfg.tls { "https" } else { "http" },
             settings: LocalSettings::default(),
+            grpc_log: None,
             credentials: cfg.credentials,
             auth_uri,
             connections_opened: AtomicUsize::new(0),
@@ -741,7 +744,42 @@ impl Channel {
         self.call_with_started(method, requests, opts, &mut || {}, on_message)
     }
 
+    /// Logs the REAPI/ByteStream calls made on this channel to `log` (`--remote_grpc_log`).
+    pub fn with_grpc_log(mut self, log: Option<Arc<crate::grpc_log::GrpcLog>>) -> Self {
+        self.grpc_log = log;
+        self
+    }
+
     pub fn call_with_started(
+        &self,
+        method: &str,
+        requests: &mut dyn Iterator<Item = Vec<u8>>,
+        opts: &CallOptions,
+        on_started: &mut dyn FnMut(),
+        on_message: &mut dyn FnMut(Vec<u8>) -> Result<(), GrpcStatus>,
+    ) -> Result<(), GrpcStatus> {
+        let Some(sink) = self.grpc_log.as_deref() else {
+            return self.call_unlogged(method, requests, opts, on_started, on_message);
+        };
+        let md = opts
+            .metadata
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(crate::reapi_client::REQUEST_METADATA_HEADER))
+            .map(|(_, v)| v.as_str());
+        let Some(log) = crate::grpc_log::CallLog::start(sink, method, md) else {
+            return self.call_unlogged(method, requests, opts, on_started, on_message);
+        };
+        let log = std::cell::RefCell::new(log);
+        let mut logged_requests = requests.inspect(|m| log.borrow_mut().on_request(m));
+        let result = self.call_unlogged(method, &mut logged_requests, opts, on_started, &mut |m| {
+            log.borrow_mut().on_response(&m);
+            on_message(m)
+        });
+        log.into_inner().finish(&result);
+        result
+    }
+
+    fn call_unlogged(
         &self,
         method: &str,
         requests: &mut dyn Iterator<Item = Vec<u8>>,
