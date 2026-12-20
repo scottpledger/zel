@@ -3510,21 +3510,27 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
     }
 }
 
-/// Lists the regular files below `root` (following symlinks, each directory once) with digests,
-/// sorted by relative path. `None` when a directory cannot be read.
+/// Lists the regular files below `root` (following symlinks) with digests, sorted by relative
+/// path. A symlink back to a directory that is currently being walked is skipped, but a
+/// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
+/// cannot be read.
 fn walk_exec_log_dir(
     root: &std::path::Path,
     digest_fn: &zel_exec::digest::DigestFunction,
 ) -> Option<Vec<SpawnFile>> {
-    let mut files = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        // A symlink to an ancestor would otherwise be walked forever.
-        if !seen.insert(std::fs::canonicalize(&dir).ok()?) {
-            continue;
+    fn walk(
+        dir: &std::path::Path,
+        rel: &str,
+        ancestors: &mut Vec<std::path::PathBuf>,
+        digest_fn: &zel_exec::digest::DigestFunction,
+        files: &mut Vec<SpawnFile>,
+    ) -> Option<()> {
+        let identity = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+        if ancestors.contains(&identity) {
+            return Some(());
         }
-        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+        ancestors.push(identity);
+        for entry in std::fs::read_dir(dir).ok()?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel_path = if rel.is_empty() {
                 name
@@ -3533,7 +3539,7 @@ fn walk_exec_log_dir(
             };
             let p = entry.path();
             match std::fs::metadata(&p) {
-                Ok(fm) if fm.is_dir() => stack.push((p, rel_path)),
+                Ok(fm) if fm.is_dir() => walk(&p, &rel_path, ancestors, digest_fn, files)?,
                 Ok(fm) if fm.is_file() => {
                     // An unreadable file is still listed, as a top-level input would be.
                     let (hash, size) = match digest_fn.hex_file(&p) {
@@ -3550,7 +3556,11 @@ fn walk_exec_log_dir(
                 _ => {}
             }
         }
+        ancestors.pop();
+        Some(())
     }
+    let mut files = Vec::new();
+    walk(root, "", &mut Vec::new(), digest_fn, &mut files)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Some(files)
 }
@@ -3596,6 +3606,14 @@ mod tests {
             .expect("readable");
         assert_eq!(files.len(), 1, "{files:?}");
         assert_eq!(files[0].path, "a/b/f.txt");
+        // A non-cyclic alias of an already-listed directory is listed too.
+        std::fs::remove_file(root.join("a/b/loop")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("a/alias")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a/alias/f.txt", "a/b/f.txt"]);
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
         assert!(walk_exec_log_dir(
             &root.join("missing"),
             &zel_exec::digest::server_digest_function()
