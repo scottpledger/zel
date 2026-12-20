@@ -3981,6 +3981,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Profiler collector flags turn on their counter lanes with Bazel's series names and Catapult
+    /// colors, `--experimental_profile_additional_tasks=vfs_stat` with `--record_full_profiler_data`
+    /// records `VFS stat` spans, and the trace ends with a `Finishing` event.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn profile_collector_flags_enable_counter_lanes_and_vfs_stat() {
+        let root = std::env::temp_dir().join(format!("zel-obs-prof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "genrule(name='ok', outs=['ok.txt'], cmd='sleep 1; echo hi > $@')\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let prof = root.join("prof.json").to_str().unwrap().to_string();
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                &format!("--profile={prof}"),
+                "--noslim_profile",
+                "--record_full_profiler_data",
+                "--experimental_profile_additional_tasks=vfs_stat",
+                "--experimental_collect_skyframe_counts_in_profiler",
+                "--experimental_collect_resource_estimation",
+                "--experimental_collect_system_network_usage",
+                "--experimental_collect_load_average_in_profiler",
+                "//p:ok",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let trace = std::fs::read_to_string(&prof).unwrap();
+        for (lane, series, cname) in [
+            ("CPU usage (total)", "system cpu", "rail_load"),
+            ("Memory usage (total)", "system memory", "bad"),
+            (
+                "Network Down usage (total)",
+                "system network down (Mbps)",
+                "rail_response",
+            ),
+            (
+                "Network Up usage (total)",
+                "system network up (Mbps)",
+                "rail_response",
+            ),
+            ("System load average", "load", "generic_work"),
+            ("CPU usage estimation", "cpu estimation", "cq_build_running"),
+            (
+                "Memory usage estimation",
+                "memory estimation",
+                "cq_build_passed",
+            ),
+        ] {
+            let events: Vec<&str> = trace
+                .lines()
+                .filter(|e| e.contains(&format!("\"name\":\"{lane}\"")))
+                .collect();
+            assert!(!events.is_empty(), "missing counter lane {lane}");
+            // Zero-valued buckets have empty `args`, so only some events carry the series key.
+            assert!(
+                events
+                    .iter()
+                    .all(|e| e.contains(&format!("\"cname\":\"{cname}\""))),
+                "{lane}: {events:?}"
+            );
+            assert!(
+                events.iter().any(|e| e.contains(&format!("\"{series}\":"))),
+                "{lane}: {events:?}"
+            );
+        }
+        assert!(
+            trace.contains("\"name\":\"SkyFunction (ACTION_EXECUTION)\""),
+            "{trace}"
+        );
+        assert!(trace.contains("\"cat\":\"VFS stat\""), "{trace}");
+        assert!(trace.contains("\"name\":\"Finishing\""), "{trace}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[cfg(unix)]
     #[test]
     fn bep_bytestream_end_to_end_build_and_test() {
