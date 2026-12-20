@@ -1783,7 +1783,7 @@ pub fn path_digest(
 
 /// Decodes raw `.d` bytes as ISO-8859-1 (`Latin-1`), matching Bazel's `DepsScanner`.
 pub fn decode_latin1(bytes: &[u8]) -> String {
-    bytes.iter().map(|&b| b as char).collect()
+    zel_vfs::path_encoding::latin1_from_bytes(bytes)
 }
 
 /// Filters MSVC `/showIncludes` lines (`ShowIncludesFilter`) from `stdout`, returning
