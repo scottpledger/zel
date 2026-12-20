@@ -39,6 +39,7 @@ pub mod classfile;
 pub mod deflate;
 pub mod file_type;
 pub mod ijar;
+pub mod invalid_value;
 pub mod jar;
 pub mod java_regex;
 pub mod json;

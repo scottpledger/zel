@@ -109,7 +109,10 @@ impl BlazeRuntime {
             Some(d) => d.value.as_str().unwrap_or(default_output).to_string(),
             None => default_output.to_string(),
         };
-        let order = match parsed.get_str("order_output").and_then(OrderOutput::parse) {
+        let order = match parsed
+            .get_str("order_output")
+            .and_then(|s| s.parse::<OrderOutput>().ok())
+        {
             Some(o) => o,
             None => match parsed.get_bool("order_results") {
                 Some(true) => OrderOutput::Auto,

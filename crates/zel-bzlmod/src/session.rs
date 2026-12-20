@@ -406,11 +406,13 @@ impl BzlmodConfig {
         };
         let check = |n: &str, d: &str| -> Result<CheckMode, String> {
             let s = mode_str(n, d);
-            CheckMode::parse(&s).ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
+            str::parse::<CheckMode>(&s)
+                .ok()
+                .ok_or_else(|| format!("Invalid value '{s}' for --{n}"))
         };
         let lockfile_mode = {
             let s = mode_str("lockfile_mode", "update");
-            LockfileMode::parse(&s).ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
+            str::parse::<LockfileMode>(&s).ok().ok_or_else(|| format!("While parsing option --lockfile_mode={s}: Not a valid Lockfile mode: '{s}' (should be off, update, refresh or error)"))?
         };
         let mut override_repository = BTreeMap::new();
         for v in raw(parsed, "override_repository") {

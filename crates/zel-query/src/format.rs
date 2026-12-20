@@ -35,14 +35,18 @@ pub enum OrderOutput {
     Full,
 }
 
-impl OrderOutput {
-    pub fn parse(s: &str) -> Option<Self> {
+impl OrderOutput {}
+
+impl std::str::FromStr for OrderOutput {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "no" => Some(Self::No),
-            "deps" => Some(Self::Deps),
-            "auto" => Some(Self::Auto),
-            "full" => Some(Self::Full),
-            _ => None,
+            "no" => Ok(Self::No),
+            "deps" => Ok(Self::Deps),
+            "auto" => Ok(Self::Auto),
+            "full" => Ok(Self::Full),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }

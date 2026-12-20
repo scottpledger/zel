@@ -71,13 +71,17 @@ pub enum TriState {
     Auto,
 }
 
-impl TriState {
-    pub fn parse(s: &str) -> Option<Self> {
+impl TriState {}
+
+impl std::str::FromStr for TriState {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "yes" | "true" | "1" | "y" | "t" => Some(Self::Yes),
-            "no" | "false" | "0" | "n" | "f" => Some(Self::No),
-            "auto" => Some(Self::Auto),
-            _ => None,
+            "yes" | "true" | "1" | "y" | "t" => Ok(Self::Yes),
+            "no" | "false" | "0" | "n" | "f" => Ok(Self::No),
+            "auto" => Ok(Self::Auto),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -190,10 +194,14 @@ impl UiOptions {
                 .map_err(|_| format!("bad --show_progress_rate_limit: {v}"))?;
         }
         if let Some(v) = get("color") {
-            o.color = TriState::parse(&v).ok_or_else(|| format!("bad --color value: {v}"))?;
+            o.color = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --color value: {v}"))?;
         }
         if let Some(v) = get("curses") {
-            o.curses = TriState::parse(&v).ok_or_else(|| format!("bad --curses value: {v}"))?;
+            o.curses = str::parse::<TriState>(&v)
+                .ok()
+                .ok_or_else(|| format!("bad --curses value: {v}"))?;
         }
         if let Some(v) = get("terminal_columns").and_then(|v| v.parse().ok()) {
             o.terminal_columns = v;
@@ -223,7 +231,7 @@ impl UiOptions {
             };
         }
         if let Some(v) = get("terminal_hyperlinks") {
-            o.terminal_hyperlinks = TriState::parse(&v).unwrap_or(TriState::No);
+            o.terminal_hyperlinks = str::parse::<TriState>(&v).ok().unwrap_or(TriState::No);
         }
         o.quiet = b(get("quiet"), false);
         let filters = get_all("ui_event_filters");
