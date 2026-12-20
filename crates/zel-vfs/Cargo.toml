@@ -9,4 +9,5 @@ workspace = true
 
 [dependencies]
 zel-util = { workspace = true }
+thiserror = { workspace = true }
 
