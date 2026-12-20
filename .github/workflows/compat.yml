@@ -53,10 +53,11 @@ jobs:
           ONLY: ${{ inputs.only }}
           KEEP_LOGS: ${{ runner.temp }}/compat-logs
         run: |
-          set -o pipefail
+          rc=0
           ./scripts/compat/run.sh --zel="$PWD/target/release/zel" \
-            --only="$ONLY" --report="$RUNNER_TEMP/compat-report.md" \
-            | tee -a "$GITHUB_STEP_SUMMARY" >/dev/null
+            --only="$ONLY" --report="$RUNNER_TEMP/compat-report.md" || rc=$?
+          [ -f "$RUNNER_TEMP/compat-report.md" ] && cat "$RUNNER_TEMP/compat-report.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
 
       - name: Upload logs
         if: always()

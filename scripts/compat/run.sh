@@ -6,6 +6,9 @@
 # zel binary and prints a markdown report. Exits non-zero only when a row's observed
 # outcome contradicts its `expect` column (`any` rows are informational).
 #
+# Needs git and (optionally) GNU timeout (`gtimeout` from coreutils on macOS). Runs zel with
+# ZEL_SKIP_WRAPPER=true so the built binary is tested regardless of a checkout's .bazelversion.
+#
 # Usage: scripts/compat/run.sh --zel=PATH [--manifest=FILE] [--only=NAME[,NAME...]]
 #                              [--workdir=DIR] [--report=FILE]
 
@@ -58,16 +61,25 @@ wanted() {
 }
 
 fetch() { # name repo sha -> checkout dir on stdout
-  local dir="$WORK/src/$1"
-  if [[ ! -d "$dir/.git" ]]; then
-    mkdir -p "$dir"
-    git -C "$dir" init -q &&
-      git -C "$dir" remote add origin "https://github.com/$2.git" &&
-      git -C "$dir" fetch -q --depth 1 origin "$3" &&
-      git -C "$dir" checkout -q FETCH_HEAD || return 1
+  # Keyed by sha so a changed pin is never served from a stale tree; checked out under a
+  # temporary name and renamed so a failed fetch can't leave a half-populated directory.
+  local dir="$WORK/src/$1-${3:0:12}" tmp="$WORK/src/.tmp-$1"
+  if [[ ! -d "$dir" ]]; then
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    git -C "$tmp" init -q &&
+      git -C "$tmp" remote add origin "https://github.com/$2.git" &&
+      git -C "$tmp" fetch -q --depth 1 origin "$3" &&
+      git -C "$tmp" checkout -q FETCH_HEAD || { rm -rf "$tmp"; return 1; }
+    mv "$tmp" "$dir"
   fi
   printf '%s\n' "$dir"
 }
+
+# GNU timeout is not on macOS by default (coreutils provides gtimeout); run unbounded if neither exists.
+if command -v timeout >/dev/null 2>&1; then TIMEOUT=timeout
+elif command -v gtimeout >/dev/null 2>&1; then TIMEOUT=gtimeout
+else TIMEOUT=""; echo "warning: no timeout/gtimeout found; rows run without a time limit" >&2; fi
 
 LOG="$WORK/logs"
 mkdir -p "$LOG"
@@ -86,7 +98,9 @@ while IFS=$'\t' read -r name repo sha workdir expect tmo args; do
     OUTPUT_BASES+=("$ob")
     # shellcheck disable=SC2086 # `args` is a whitespace separated zel command line.
     start=$SECONDS
-    (cd "$src/$workdir" && timeout "$tmo" "$ZEL" --output_base="$ob" $args) \
+    (cd "$src/$workdir" &&
+      env -u USE_BAZEL_VERSION -u USE_ZEL_VERSION ZEL_SKIP_WRAPPER=true BAZELISK_SKIP_WRAPPER=true \
+        ${TIMEOUT:+$TIMEOUT "$tmo"} "$ZEL" --output_base="$ob" $args) \
       >"$LOG/$name.log" 2>&1
     rc=$?
     secs=$((SECONDS - start))
@@ -105,7 +119,7 @@ while IFS=$'\t' read -r name repo sha workdir expect tmo args; do
   [[ "$verdict" == MISMATCH || "$verdict" == BAD-EXPECT ]] && mismatches=$((mismatches + 1))
   rows+="| \`$name\` | \`${repo}@${sha:0:10}\` | \`zel $args\` | $expect | $status | ${secs}s | $verdict |"$'\n'
   if [[ "$verdict" == MISMATCH ]]; then
-    echo "::group::$name log tail"; tail -n 40 "$LOG/$name.log" 2>/dev/null; echo "::endgroup::"
+    { echo "::group::$name log tail"; tail -n 40 "$LOG/$name.log" 2>/dev/null; echo "::endgroup::"; } >&2
   fi
 done <"$MANIFEST"
 
