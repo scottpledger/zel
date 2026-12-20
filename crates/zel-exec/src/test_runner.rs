@@ -1399,6 +1399,7 @@ fn run_attempt(
                     },
                     tool_inputs: Default::default(),
                     symlink: None,
+                    runfiles_trees: Vec::new(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
