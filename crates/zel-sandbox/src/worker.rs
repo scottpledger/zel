@@ -60,8 +60,9 @@ pub struct WorkerOptions {
     pub cancellation: bool,
     /// `--experimental_worker_allowlist`: if non-empty, only mnemonics in this list may use workers.
     pub allowlist: Vec<String>,
-    /// Track worker exec root contents in memory across requests (`SandboxedWorker`).
-    pub use_in_memory_tracking: bool,
+    /// `--experimental_worker_sandbox_inmemory_tracking`: mnemonics whose sandboxed worker exec
+    /// root contents are tracked in memory across requests (`SandboxedWorker`).
+    pub in_memory_tracking: Vec<String>,
 }
 
 impl Default for WorkerOptions {
@@ -79,7 +80,7 @@ impl Default for WorkerOptions {
             extra_flags: Vec::new(),
             cancellation: false,
             allowlist: Vec::new(),
-            use_in_memory_tracking: false,
+            in_memory_tracking: Vec::new(),
         }
     }
 }
@@ -157,6 +158,9 @@ pub struct WorkerKey {
     pub sandboxed: bool,
     pub multiplex: bool,
     pub cancellable: bool,
+    /// Whether the worker's sandbox contents are tracked in memory
+    /// (`--experimental_worker_sandbox_inmemory_tracking` lists its mnemonic).
+    pub use_in_memory_tracking: bool,
     pub protocol: ProtocolFormat,
 }
 
@@ -169,6 +173,7 @@ impl PartialEq for WorkerKey {
             && self.sandboxed == other.sandboxed
             && self.multiplex == other.multiplex
             && self.cancellable == other.cancellable
+            && self.use_in_memory_tracking == other.use_in_memory_tracking
             && self.protocol == other.protocol
     }
 }
@@ -184,6 +189,7 @@ impl std::hash::Hash for WorkerKey {
         self.sandboxed.hash(state);
         self.multiplex.hash(state);
         self.cancellable.hash(state);
+        self.use_in_memory_tracking.hash(state);
         self.protocol.hash(state);
     }
 }
@@ -351,6 +357,7 @@ pub fn create_worker_key(
     } else {
         (opts.sandboxing, false)
     };
+    let use_in_memory_tracking = opts.in_memory_tracking.contains(&mnemonic);
     WorkerKey {
         args: worker_args,
         env,
@@ -361,6 +368,7 @@ pub fn create_worker_key(
         sandboxed,
         multiplex,
         cancellable: opts.cancellation && supports_worker_cancellation(&spawn.execution_info),
+        use_in_memory_tracking,
         protocol,
     }
 }
@@ -1953,7 +1961,7 @@ impl WorkerPool {
                         key,
                         &self.workers_dir,
                         &self.workspace_dir_name,
-                        self.opts.use_in_memory_tracking,
+                        key.use_in_memory_tracking,
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
@@ -1985,7 +1993,7 @@ impl WorkerPool {
                     }
                 }
                 kp.acquired += 1;
-                let tracking = self.opts.use_in_memory_tracking;
+                let tracking = key.use_in_memory_tracking;
                 drop(st);
                 return match WorkerProcess::start_with_tracking(
                     key,
@@ -2891,6 +2899,41 @@ mod tests {
     }
 
     #[test]
+    fn key_in_memory_tracking_is_per_mnemonic_and_part_of_identity() {
+        let mut s = sp(&["t", "@p"]);
+        s.execution_info
+            .insert("worker-key-mnemonic".into(), "Javac".into());
+        let mut o = WorkerOptions::default();
+        let k = |s: &Spawn, o: &WorkerOptions| {
+            create_worker_key(
+                s,
+                vec![],
+                BTreeMap::new(),
+                "/er",
+                "h".into(),
+                o,
+                false,
+                ProtocolFormat::Proto,
+            )
+        };
+        let untracked = k(&s, &o);
+        assert!(!untracked.use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into()];
+        assert!(!k(&s, &o).use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into(), "Javac".into()];
+        let tracked = k(&s, &o);
+        assert!(tracked.use_in_memory_tracking);
+        assert_ne!(tracked, untracked);
+        let hash = |key: &WorkerKey| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&tracked), hash(&untracked));
+    }
+
+    #[test]
     fn instances_flag_parsing() {
         assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
         assert_eq!(
@@ -3019,6 +3062,7 @@ mod tests {
             sandboxed: false,
             multiplex: false,
             cancellable: false,
+            use_in_memory_tracking: false,
             protocol: ProtocolFormat::Proto,
         };
         let w = WorkerProcess::start(&key, &d.join("workers"), "ws").unwrap();
