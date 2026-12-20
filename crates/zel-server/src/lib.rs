@@ -4203,6 +4203,11 @@ impl BlazeRuntime {
                 analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             }
         } else {
+            if let Err(msg) = self.dump_aquery_after_build(&parsed, stderr) {
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
             if !test_keep_going && any_test_failed && !parsed.keep_going {
                 writeln_bytes(stderr, "ERROR: Test failed, aborting");
             }
