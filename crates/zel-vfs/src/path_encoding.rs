@@ -18,22 +18,25 @@ pub fn latin1_to_bytes(s: &str) -> Option<Vec<u8>> {
     s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
 }
 
-/// Converts an OS string to Bazel's internal raw-byte representation without loss.
+/// Converts an OS string to Bazel's internal representation without loss.
 ///
-/// On Unix every byte of the name maps to one `char`. On other platforms names are already
-/// Unicode, so the (possibly WTF-8) encoded bytes are used.
+/// On Unix every byte of the name maps to one `char` (raw-byte string), so this always
+/// succeeds. On other platforms names are Unicode and the internal form is the string itself;
+/// `None` is returned for names that are not valid Unicode (e.g. unpaired surrogates on
+/// Windows), which cannot be represented without loss.
 #[cfg(unix)]
-pub fn os_str_to_internal(s: &OsStr) -> String {
+pub fn os_str_to_internal(s: &OsStr) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
-    latin1_from_bytes(s.as_bytes())
+    Some(latin1_from_bytes(s.as_bytes()))
 }
 
 #[cfg(not(unix))]
-pub fn os_str_to_internal(s: &OsStr) -> String {
-    latin1_from_bytes(s.as_encoded_bytes())
+pub fn os_str_to_internal(s: &OsStr) -> Option<String> {
+    s.to_str().map(str::to_owned)
 }
 
-/// Inverse of [`os_str_to_internal`]. Returns `None` if `s` is not a raw-byte string.
+/// Inverse of [`os_str_to_internal`]. On Unix returns `None` if `s` is not a raw-byte string;
+/// elsewhere it always succeeds.
 #[cfg(unix)]
 pub fn internal_to_os_string(s: &str) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
@@ -42,8 +45,7 @@ pub fn internal_to_os_string(s: &str) -> Option<OsString> {
 
 #[cfg(not(unix))]
 pub fn internal_to_os_string(s: &str) -> Option<OsString> {
-    let bytes = latin1_to_bytes(s)?;
-    String::from_utf8(bytes).ok().map(OsString::from)
+    Some(OsString::from(s))
 }
 
 #[cfg(test)]
@@ -70,7 +72,7 @@ mod tests {
         let name = OsStr::from_bytes(b"caf\xe9-\xff.txt");
         assert!(name.to_str().is_none());
         assert!(name.to_string_lossy().contains('\u{fffd}'));
-        let internal = os_str_to_internal(name);
+        let internal = os_str_to_internal(name).unwrap();
         assert_eq!(internal, "caf\u{e9}-\u{ff}.txt");
         assert_eq!(internal_to_os_string(&internal).unwrap(), name);
     }
@@ -79,7 +81,7 @@ mod tests {
     #[test]
     fn utf8_name_becomes_one_char_per_byte() {
         // Bazel's internal form of "é" (UTF-8 C3 A9) is two chars, not one.
-        let internal = os_str_to_internal(OsStr::new("\u{e9}"));
+        let internal = os_str_to_internal(OsStr::new("\u{e9}")).unwrap();
         assert_eq!(internal, "\u{c3}\u{a9}");
         assert_eq!(
             internal_to_os_string(&internal).unwrap(),
