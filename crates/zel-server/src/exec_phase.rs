@@ -936,12 +936,15 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
-    let sig = format!("{:?}|{}", cfg.worker, exec_root.display());
+    let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
-            Some((s, p)) if *s == sig => p.clone(),
+            Some((s, p)) if *s == sig => {
+                p.set_options(cfg.worker.clone());
+                p.clone()
+            }
             other => {
                 if let Some((_, old)) = other {
                     old.shutdown();
