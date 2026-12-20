@@ -512,6 +512,9 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// Configurations other than the rule's own that Starlark holds `configuration` values for
+    /// (`Host("configuration", "<n>")` is `configurations[n - 1]`; `"0"` is `cfg`).
+    configurations: Mutex<Vec<BuildConfigurationKey>>,
     /// Active `subrule_ctx` scopes (innermost last): `(ctx id, subrule definition)`. A
     /// `subrule_ctx` is locked (inaccessible) once its subrule returns and is popped.
     subrule_scopes: Mutex<Vec<(u64, Arc<zel_packages::aspect::SubruleDef>)>>,
@@ -579,6 +582,58 @@ impl CtxState {
         )
     }
 
+    /// A `BuildConfigurationValue` as seen by Starlark. A configuration with the rule's own
+    /// output directory is the rule's `ctx.configuration`.
+    fn configuration_value(&self, cfg: &BuildConfigurationKey) -> Value {
+        if *cfg == self.cfg {
+            return Value::Host("configuration".into(), "0".into());
+        }
+        let mut others = self.configurations.lock().unwrap();
+        let idx = match others.iter().position(|c| c == cfg) {
+            Some(i) => i,
+            None => {
+                others.push(cfg.clone());
+                others.len() - 1
+            }
+        };
+        Value::Host("configuration".into(), (idx + 1).to_string())
+    }
+    /// The configuration a `configuration` value stands for.
+    fn configuration_of(&self, v: &Value) -> Option<BuildConfigurationKey> {
+        match v {
+            Value::Host(k, id) if k == "configuration" => match id.parse::<usize>().ok()? {
+                0 => Some(self.cfg.clone()),
+                n => self.configurations.lock().unwrap().get(n - 1).cloned(),
+            },
+            _ => None,
+        }
+    }
+    fn bin_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::bin_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
+    fn genfiles_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::output_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+            cfg.genfiles_root(),
+        )
+    }
+    /// Declares an artifact under `cfg`'s output directory (`RuleContext.getDerivedArtifact`
+    /// with that configuration's root).
+    fn derived_in(&self, cfg: &BuildConfigurationKey, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_with_layout(
+            &cfg.mnemonic(),
+            ArtifactRoot::Bin,
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),

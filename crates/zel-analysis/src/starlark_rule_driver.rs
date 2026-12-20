@@ -1004,6 +1004,7 @@ pub fn analyze_starlark_rule(
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::Struct(Arc::new(StructValue::new(split_fields))),
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        configurations: Default::default(),
         subrule_scopes: Default::default(),
         aspect_subrules: Vec::new(),
         super_state: Default::default(),
