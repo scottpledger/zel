@@ -180,6 +180,9 @@ impl std::error::Error for GrpcStatus {}
 #[derive(Debug, Clone, Default)]
 pub struct CallOptions {
     pub timeout: Option<Duration>,
+    /// Maximum time to wait between response events of a streaming call (sliding deadline);
+    /// exceeding it cancels the stream with `DEADLINE_EXCEEDED`.
+    pub idle_timeout: Option<Duration>,
     pub metadata: Vec<Header>,
 }
 
@@ -358,7 +361,7 @@ impl BidiStream {
         deadline: Option<Instant>,
         on_message: &mut dyn FnMut(Vec<u8>) -> Result<(), GrpcStatus>,
     ) -> Result<(), GrpcStatus> {
-        read_response(&self.stream, deadline, on_message)
+        read_response(&self.stream, deadline, None, on_message)
     }
 }
 
@@ -757,7 +760,7 @@ impl Channel {
         let _ = send_failed;
         on_started();
 
-        read_response(&stream, deadline, on_message)
+        read_response(&stream, deadline, opts.idle_timeout, on_message)
     }
 
     /// Unary call (refreshes dynamic credentials once on `UNAUTHENTICATED`).
@@ -860,16 +863,33 @@ fn status_from_trailers(h: &[Header]) -> Option<GrpcStatus> {
 fn read_response(
     stream: &Stream,
     deadline: Option<Instant>,
+    idle_timeout: Option<Duration>,
     on_message: &mut dyn FnMut(Vec<u8>) -> Result<(), GrpcStatus>,
 ) -> Result<(), GrpcStatus> {
     let mut parser = MessageParser::default();
     let mut got_headers = false;
     let mut final_status: Option<GrpcStatus> = None;
     loop {
-        let ev = match stream.recv(deadline) {
+        // Sliding read deadline: each received event pushes the idle deadline forward.
+        let idle_deadline = idle_timeout.map(|t| Instant::now() + t);
+        let recv_deadline = match (deadline, idle_deadline) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        let ev = match stream.recv(recv_deadline) {
             Ok(ev) => ev,
             Err(e) => {
                 stream.reset(crate::http2::ERR_CANCEL);
+                let overall_expired = deadline.is_some_and(|d| Instant::now() >= d);
+                if e.kind() == std::io::ErrorKind::TimedOut && !overall_expired {
+                    return Err(GrpcStatus::new(
+                        code::DEADLINE_EXCEEDED,
+                        format!(
+                            "no response data received for {:?} (--remote_grpc_download_idle_timeout)",
+                            idle_timeout.unwrap_or_default()
+                        ),
+                    ));
+                }
                 return Err(io_to_status(&e));
             }
         };

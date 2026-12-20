@@ -1244,6 +1244,7 @@ fn publish_lifecycle_rpc(
     let opts = CallOptions {
         timeout: Some(LIFECYCLE_RPC_TIMEOUT),
         metadata: cfg.request_metadata_headers(),
+        ..Default::default()
     };
     let mut attempt = 0u32;
     let mut delay = Duration::from_millis(100);
@@ -1340,6 +1341,7 @@ fn run_bidi_stream(
         let opts = CallOptions {
             timeout: None,
             metadata: req_meta.clone(),
+            ..Default::default()
         };
         let (bidi, deadline) = match channel.open_bidi(PUBLISH_STREAM, &opts) {
             Ok(b) => b,

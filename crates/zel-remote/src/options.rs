@@ -550,6 +550,8 @@ pub struct RemoteOptions {
     pub cache_headers: Vec<Header>,
     pub exec_headers: Vec<Header>,
     pub timeout: Duration,
+    /// `--remote_grpc_download_idle_timeout` (Bazel default 60s; zero disables).
+    pub grpc_download_idle_timeout: Duration,
     pub retries: u32,
     pub retry_max_delay: Duration,
     /// `0` means unlimited connections (Bazel parity).
@@ -614,6 +616,7 @@ impl Default for RemoteOptions {
             cache_headers: vec![],
             exec_headers: vec![],
             timeout: Duration::from_secs(60),
+            grpc_download_idle_timeout: Duration::from_secs(60),
             retries: 5,
             retry_max_delay: Duration::from_secs(5),
             max_connections: 100,
@@ -656,9 +659,16 @@ impl Default for RemoteOptions {
     }
 }
 
-/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `1d` (bare numbers are seconds).
+/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `500ns`, `1d` (bare numbers are seconds).
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
+    if let Some(n) = s.strip_suffix("ns") {
+        let v: u64 = n
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid duration: '{s}'"))?;
+        return Ok(Duration::from_nanos(v));
+    }
     let (num, mult_ms): (&str, f64) = if let Some(n) = s.strip_suffix("ms") {
         (n, 1.0)
     } else if let Some(n) = s.strip_suffix('s') {
@@ -921,6 +931,9 @@ impl RemoteOptions {
         for v in src.all("remote_exec_header") {
             o.exec_headers.push(parse_header("remote_exec_header", &v)?);
         }
+        if let Some(v) = src.last("remote_grpc_download_idle_timeout") {
+            o.grpc_download_idle_timeout = parse_duration(&v)?;
+        }
         if let Some(v) = src.last("remote_timeout") {
             o.timeout = parse_duration(&v)?;
         }
@@ -1108,6 +1121,7 @@ impl RemoteOptions {
             instance_name: self.remote_instance_name.clone(),
             digest_fn: self.digest_fn,
             timeout: self.timeout,
+            download_idle_timeout: self.grpc_download_idle_timeout,
             retry: self.retry_policy(),
             tool_invocation_id: tool_invocation_id.to_string(),
             correlated_invocations_id: self
@@ -1582,6 +1596,27 @@ mod tests {
         assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_download_idle_timeout_option() {
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_secs(60));
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=5s",
+        ]))
+        .unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_secs(5));
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=0",
+        ]))
+        .unwrap();
+        assert_eq!(o.reapi_config("i").download_idle_timeout, Duration::ZERO);
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=500ns",
+        ]))
+        .unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_nanos(500));
     }
 
     #[test]
