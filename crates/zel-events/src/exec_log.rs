@@ -36,6 +36,8 @@ pub struct ExecLogOptions {
     /// `--execution_log_sort` (default true): sort the JSON/binary logs with `StableSort`.
     pub sort: bool,
     pub hash_function_name: String,
+    /// `--remote_default_exec_properties`, which `PlatformUtils.getPlatformProto` applies.
+    pub default_exec_properties: Vec<(String, String)>,
 }
 
 impl ExecLogOptions {
@@ -58,6 +60,7 @@ impl ExecLogOptions {
             hash_function_name: get("digest_function")
                 .unwrap_or_else(|| "SHA256".to_string())
                 .to_ascii_uppercase(),
+            default_exec_properties: Vec::new(),
         }
     }
 
@@ -417,6 +420,30 @@ pub struct ExecutionLogWriter {
 }
 
 impl ExecutionLogWriter {
+    /// The execution platform properties of a spawn (`PlatformUtils.getPlatformProto`): the
+    /// `exec-property:` entries of its execution info on top of the default exec properties,
+    /// without the keys that only steer Bazel itself.
+    pub fn platform_for(
+        &self,
+        exec_info: &std::collections::BTreeMap<String, String>,
+    ) -> Vec<(String, String)> {
+        let mut props: std::collections::BTreeMap<String, String> =
+            self.opts.default_exec_properties.iter().cloned().collect();
+        for (k, v) in exec_info {
+            if let Some(name) = k.strip_prefix("exec-property:") {
+                let bazel_only = name.starts_with("no-")
+                    || name.starts_with("supports-")
+                    || name.starts_with("disable-")
+                    || name == "local"
+                    || name == "worker-key-mnemonic";
+                if !bazel_only {
+                    props.insert(name.to_string(), v.clone());
+                }
+            }
+        }
+        props.into_iter().collect()
+    }
+
     /// Opens the configured files (creating parent directories).
     pub fn open(opts: ExecLogOptions, invocation_id: &str) -> Result<Self, String> {
         let open = |p: &Option<String>| -> Result<Option<Box<dyn Write + Send>>, String> {
@@ -763,6 +790,16 @@ impl ExecutionLogWriter {
         if tool_set != 0 {
             sp.set_uint("tool_set_id", tool_set as u64);
         }
+        if !rec.platform.is_empty() {
+            let mut p = Msg::new("tools.protos.Platform");
+            for (k, v) in &rec.platform {
+                let mut pr = Msg::new("tools.protos.Platform.Property");
+                pr.set_str("name", k.clone());
+                pr.set_str("value", v.clone());
+                p.set_msg("properties", pr);
+            }
+            sp.set_msg("platform", p);
+        }
         let mut outs = rec.actual_outputs.clone();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for o in &outs {
@@ -921,6 +958,7 @@ mod tests {
             include_spawn_metrics: true,
             sort: true,
             hash_function_name: "SHA256".into(),
+            ..Default::default()
         };
         let w = ExecutionLogWriter::open(opts.clone(), "inv-1").unwrap();
         w.log(&rec("//p:a", "11"));
@@ -1210,6 +1248,49 @@ mod tests {
             paths,
             ["tool.runfiles/my_ws/e", "tool.runfiles/my_ws/pkg/f"]
         );
+    }
+
+    #[test]
+    fn platform_comes_from_exec_properties_and_defaults() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("pl.zst")),
+            hash_function_name: "SHA256".into(),
+            default_exec_properties: vec![("pool".into(), "default".into())],
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-pl").unwrap();
+        let mut info = std::collections::BTreeMap::new();
+        assert_eq!(
+            w.platform_for(&info),
+            [("pool".to_string(), "default".to_string())]
+        );
+        info.insert("exec-property:pool".to_string(), "big".to_string());
+        info.insert("exec-property:OSFamily".to_string(), "linux".to_string());
+        info.insert("exec-property:no-remote".to_string(), "1".to_string());
+        info.insert("timeout".to_string(), "5".to_string());
+        let platform = w.platform_for(&info);
+        assert_eq!(
+            platform,
+            [
+                ("OSFamily".to_string(), "linux".to_string()),
+                ("pool".to_string(), "big".to_string())
+            ]
+        );
+        let mut r = rec("//p:t", "aa");
+        r.platform = platform;
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let mut f = std::fs::File::open(tmp("pl.zst")).unwrap();
+        let recs = zel_proto::exec_log::read_compact(&mut f).unwrap();
+        let props = recs
+            .last()
+            .unwrap()
+            .get_msg("platform")
+            .unwrap()
+            .get_msgs("properties");
+        assert_eq!(props.len(), 2);
+        assert_eq!(props[1].get_str("name"), "pool");
+        assert_eq!(props[1].get_str("value"), "big");
     }
 
     #[test]
