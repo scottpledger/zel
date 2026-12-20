@@ -35,10 +35,11 @@ pub fn find_project_file(
     pkg: &PackageIdentifier,
 ) -> Result<Option<Label>, String> {
     let lookup = &loader.config().lookup;
-    let root = lookup
-        .resolver
-        .repo_root(pkg.repository())
-        .ok_or_else(|| format!("Cannot find repository for {}", pkg.repository()))?;
+    // A repository that is not materialized yet (it is fetched during loading) has no project
+    // file we can read; its targets are not subject to project flags.
+    let Some(root) = lookup.resolver.repo_root(pkg.repository()) else {
+        return Ok(None);
+    };
     let mut dir = Some(pkg.package_fragment().clone());
     while let Some(path) = dir {
         let package_dir = root.get_relative(&path);
