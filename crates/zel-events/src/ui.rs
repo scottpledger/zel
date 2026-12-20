@@ -309,7 +309,7 @@ pub trait OutErr: Send + Sync {
     fn flush(&self) {}
 }
 
-/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`take_out`].
+/// Buffers output in memory; drain with [`BufferOutErr::take_err`]/[`BufferOutErr::take_out`].
 #[derive(Default)]
 pub struct BufferOutErr {
     out: Mutex<Vec<u8>>,
