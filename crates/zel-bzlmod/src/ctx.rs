@@ -1523,6 +1523,12 @@ fn log_workspace_event(
             .unwrap_or_default(),
         None => String::new(),
     };
+    // `output` defaults to the context's directory when omitted or empty.
+    let out_path = || match kwr.get("output") {
+        Some(Value::String(o)) if o.is_empty() => data.dir.display().to_string(),
+        Some(_) => path("output"),
+        None => data.dir.display().to_string(),
+    };
     let flag = |name: &str, default: bool| match kwr.get(name) {
         Some(v) => v.is_truthy(),
         None => default,
@@ -1611,7 +1617,7 @@ fn log_workspace_event(
             for u in strs("url") {
                 m.set_str("url", u);
             }
-            m.set_str("output", path("output"));
+            m.set_str("output", out_path());
             m.set_str("sha256", s("sha256"));
             m.set_bool("executable", flag("executable", false));
             m.set_str("integrity", s("integrity"));
@@ -1622,7 +1628,7 @@ fn log_workspace_event(
             for u in strs("url") {
                 m.set_str("url", u);
             }
-            m.set_str("output", path("output"));
+            m.set_str("output", out_path());
             m.set_str("sha256", s("sha256"));
             m.set_str("type", s("type"));
             let strip = if s("strip_prefix").is_empty() {
@@ -1640,7 +1646,7 @@ fn log_workspace_event(
         "extract" => {
             let mut m = Msg::new("workspace_log.ExtractEvent");
             m.set_str("archive", path("archive"));
-            m.set_str("output", path("output"));
+            m.set_str("output", out_path());
             let strip = if s("strip_prefix").is_empty() {
                 s("stripPrefix")
             } else {
