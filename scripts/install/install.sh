@@ -54,14 +54,20 @@ if [ -z "$VERSION" ]; then
   VERSION="$(sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$TMP/latest.json" | head -n 1)"
   [ -n "$VERSION" ] || die "could not determine the latest release; set ZEL_VERSION"
 fi
-TAG="$VERSION"
 NUM="${VERSION#v}"
 
 ASSET="zel-${NUM}-${OS}-${ARCH}"
-URL="${BASE}/download/${TAG}"
+# Release tags may or may not carry a leading "v"; GitHub does not redirect between them.
+TAG=""
+for candidate in "$VERSION" "$NUM" "v${NUM}"; do
+  if fetch "${BASE}/download/${candidate}/${ASSET}.sha256" "$TMP/${ASSET}.sha256" 2>/dev/null; then
+    TAG="$candidate"
+    break
+  fi
+done
+[ -n "$TAG" ] || die "no release asset ${ASSET} found for ${VERSION}"
 echo "Downloading ${ASSET} (${TAG})..."
-fetch "${URL}/${ASSET}" "$TMP/${ASSET}"
-fetch "${URL}/${ASSET}.sha256" "$TMP/${ASSET}.sha256"
+fetch "${BASE}/download/${TAG}/${ASSET}" "$TMP/${ASSET}"
 
 WANT="$(awk '{print $1}' "$TMP/${ASSET}.sha256" | tr -d '\r' | tr 'A-F' 'a-f')"
 GOT="$(sha256_of "$TMP/${ASSET}")"
