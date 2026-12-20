@@ -182,6 +182,8 @@ pub struct FlagSetRequest<'a> {
     pub build_option_names: &'a BTreeSet<String>,
     /// Every native option the parser recognizes, in `name` form.
     pub all_option_names: &'a BTreeSet<String>,
+    /// Options that are boolean (and so accept `--noX`).
+    pub boolean_option_names: &'a BTreeSet<String>,
     /// User-set options, canonical form -> the `--config` they were expanded from (or empty).
     pub user_options: &'a BTreeMap<String, String>,
     pub enforce: bool,
@@ -200,14 +202,23 @@ pub fn is_global_rc_file(path: &str) -> bool {
 
 /// The option name a `--flag[=value]` setting refers to, with a boolean `--noflag` folded onto
 /// `flag` when only the latter is a defined option.
-fn base_option_name(setting: &str, names: &BTreeSet<String>) -> String {
+fn base_option_name(
+    setting: &str,
+    names: &BTreeSet<String>,
+    booleans: &BTreeSet<String>,
+) -> String {
     let raw = setting.strip_prefix("--").unwrap_or(setting);
-    let name = raw.split('=').next().unwrap_or("").replace('\'', "");
+    let (head, value) = match raw.split_once('=') {
+        Some((h, v)) => (h, Some(v)),
+        None => (raw, None),
+    };
+    let name = head.replace('\'', "");
     if names.contains(&name) {
         return name;
     }
     match name.strip_prefix("no") {
-        Some(rest) if names.contains(rest) => rest.to_string(),
+        // Only valueless `--noX` negates a boolean option.
+        Some(rest) if value.is_none() && booleans.contains(rest) => rest.to_string(),
         _ => name,
     }
 }
@@ -341,16 +352,20 @@ pub fn compute_flagset(
                     .unwrap_or(&raw)
                     .to_string(),
             );
-        } else if base_option_name(setting, req.all_option_names).is_empty()
-            || !req
-                .all_option_names
-                .contains(&base_option_name(setting, req.all_option_names))
+        } else if base_option_name(setting, req.all_option_names, req.boolean_option_names)
+            .is_empty()
+            || !req.all_option_names.contains(&base_option_name(
+                setting,
+                req.all_option_names,
+                req.boolean_option_names,
+            ))
         {
             unrecognized.push(raw);
-        } else if !req
-            .build_option_names
-            .contains(&base_option_name(setting, req.all_option_names))
-        {
+        } else if !req.build_option_names.contains(&base_option_name(
+            setting,
+            req.all_option_names,
+            req.boolean_option_names,
+        )) {
             unsupported.push(raw);
         }
     }
@@ -423,7 +438,7 @@ pub fn compute_flagset(
     // `filterOptions`: keep only BuildOptions flags (and Starlark flags).
     let mut options_to_apply: Vec<String> = Vec::new();
     for setting in &expanded {
-        let name = base_option_name(setting, req.build_option_names);
+        let name = base_option_name(setting, req.build_option_names, req.boolean_option_names);
         let keep = req.build_option_names.contains(&name)
             || STARLARK_SKIPPED_PREFIXES
                 .iter()
@@ -455,7 +470,7 @@ fn validate_no_extra_flags_set(
     let mut overlap: Vec<String> = Vec::new();
     let mut overlap_names: Vec<(String, String)> = Vec::new();
     for (option, expanded_from) in req.user_options {
-        let name = base_option_name(option, req.build_option_names);
+        let name = base_option_name(option, req.build_option_names, req.boolean_option_names);
         if !req.build_option_names.contains(&name)
             || option.starts_with("--scl_config")
             || from_config.contains(option)
@@ -482,7 +497,7 @@ fn validate_no_extra_flags_set(
         EnforcementPolicy::Compatible => {
             let names: BTreeSet<String> = from_config
                 .iter()
-                .map(|f| base_option_name(f, req.build_option_names))
+                .map(|f| base_option_name(f, req.build_option_names, req.boolean_option_names))
                 .collect();
             let mut conflicting: Vec<&String> = Vec::new();
             for (shown, n) in &overlap_names {
@@ -588,6 +603,7 @@ mod tests {
                 scl_config,
                 build_option_names: &build,
                 all_option_names: &all,
+                boolean_option_names: &names(&["stamp"]),
                 user_options: &user,
                 enforce: true,
             },
@@ -754,6 +770,15 @@ mod tests {
     }
 
     #[test]
+    fn no_prefix_only_negates_valueless_booleans() {
+        for bad in ["--nocopt", "--nostamp=false"] {
+            let p = project(vec![unit("u", &[], &[bad], false)], EnforcementPolicy::Warn);
+            let err = run(&p, &[label("//a:a")], "u", &[]).unwrap_err();
+            assert!(err.contains("unrecognized option"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
     fn config_expanded_user_flag_conflicts_by_option_name() {
         let p = project(
             vec![unit("u", &[], &["--compilation_mode=opt"], false)],
@@ -785,6 +810,7 @@ mod tests {
                 scl_config: "u",
                 build_option_names: &build,
                 all_option_names: &build,
+                boolean_option_names: &build,
                 user_options: &BTreeMap::new(),
                 enforce: false,
             },
@@ -818,6 +844,7 @@ mod tests {
                     scl_config: "u",
                     build_option_names: &build,
                     all_option_names: &build,
+                    boolean_option_names: &build,
                     user_options: &BTreeMap::new(),
                     enforce: true,
                 },
