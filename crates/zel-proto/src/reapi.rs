@@ -357,6 +357,18 @@ message!(UpdateActionResultRequest {
     1 instance_name: String, 2 action_digest: Option<Digest>, 3 action_result: Option<ActionResult>,
     4 results_cache_policy: Option<ResultsCachePolicy>, 5 digest_function: i32,
 });
+// build.bazel.remote.asset.v1 (`remote_asset.proto`): the Fetch service used by the remote
+// downloader.
+message!(Qualifier { 1 name: String, 2 value: String });
+message!(FetchBlobRequest {
+    1 instance_name: String, 2 timeout: Option<Duration>, 3 oldest_content_accepted: Option<Timestamp>,
+    4 uris: Vec<String>, 5 qualifiers: Vec<Qualifier>, 6 digest_function: i32,
+});
+message!(FetchBlobResponse {
+    1 status: Option<RpcStatus>, 2 uri: String, 3 qualifiers: Vec<Qualifier>,
+    4 expires_at: Option<Timestamp>, 5 blob_digest: Option<Digest>, 6 digest_function: i32,
+    7 references_blobs: Vec<Digest>, 8 references_directories: Vec<Digest>,
+});
 message!(FindMissingBlobsRequest {
     1 instance_name: String, 2 blob_digests: Vec<Digest>, 3 digest_function: i32,
 });

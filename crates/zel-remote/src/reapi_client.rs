@@ -34,6 +34,7 @@ const AC: &str = "/build.bazel.remote.execution.v2.ActionCache/";
 const EXEC: &str = "/build.bazel.remote.execution.v2.Execution/";
 const CAPS: &str = "/build.bazel.remote.execution.v2.Capabilities/GetCapabilities";
 const BS: &str = "/google.bytestream.ByteStream/";
+const FETCH: &str = "/build.bazel.remote.asset.v1.Fetch/";
 pub const REQUEST_METADATA_HEADER: &str = "build.bazel.remote.execution.v2.requestmetadata-bin";
 
 /// ByteStream chunk size for uploads (64 KiB).
@@ -508,6 +509,94 @@ pub struct ReapiClient {
     query_write_status_disabled: std::sync::atomic::AtomicBool,
 }
 
+/// `Qualifier::name` keys of the Remote Asset API that Bazel's `GrpcRemoteDownloader` sends.
+pub const QUALIFIER_CHECKSUM_SRI: &str = "checksum.sri";
+pub const QUALIFIER_CANONICAL_ID: &str = "bazel.canonical_id";
+/// `:` is not allowed in an HTTP header name, so it delimits the qualifier prefix.
+pub const QUALIFIER_HTTP_HEADER_PREFIX: &str = "http_header:";
+/// Like the above, but only for the URL at the given index (`http_header_url:<index>:<name>`).
+pub const QUALIFIER_HTTP_HEADER_URL_PREFIX: &str = "http_header_url:";
+
+/// What a `FetchBlob` call asks the remote downloader to fetch.
+pub struct FetchBlobSpec<'a> {
+    pub urls: &'a [String],
+    /// Request headers by name, one entry per header (values are joined with a comma).
+    pub headers: &'a [(String, Vec<String>)],
+    /// Per-URL credential metadata (`Credentials.getRequestMetadata`), parallel to `urls`; only
+    /// sent when credentials are propagated.
+    pub url_credentials: &'a [Vec<(String, String)>],
+    /// The expected checksum as a Subresource Integrity string (`sha256-<base64>`), if any.
+    pub checksum_sri: Option<&'a str>,
+    pub canonical_id: &'a str,
+}
+
+/// `GrpcRemoteDownloader.newFetchBlobRequest`. `now` is the current time, used for
+/// `oldest_content_accepted` when there is no checksum.
+pub fn new_fetch_blob_request(
+    instance_name: &str,
+    propagate_credentials: bool,
+    digest_function: i32,
+    spec: &FetchBlobSpec<'_>,
+    now: std::time::SystemTime,
+) -> FetchBlobRequest {
+    let q = |name: String, value: String| Qualifier { name, value };
+    let mut req = FetchBlobRequest {
+        instance_name: instance_name.to_string(),
+        digest_function,
+        ..Default::default()
+    };
+    for (i, url) in spec.urls.iter().enumerate() {
+        req.uris.push(url.clone());
+        if !propagate_credentials {
+            continue;
+        }
+        for (k, v) in spec.url_credentials.get(i).into_iter().flatten() {
+            req.qualifiers.push(q(
+                format!("{QUALIFIER_HTTP_HEADER_URL_PREFIX}{i}:{k}"),
+                v.clone(),
+            ));
+        }
+    }
+    match spec.checksum_sri {
+        Some(sri) => req
+            .qualifiers
+            .push(q(QUALIFIER_CHECKSUM_SRI.to_string(), sri.to_string())),
+        None => {
+            // Without a checksum never accept cached content; offset by an hour for clock skew.
+            let secs = now
+                .checked_add(Duration::from_secs(3600))
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            req.oldest_content_accepted = Some(Timestamp {
+                seconds: secs,
+                nanos: 0,
+            });
+        }
+    }
+    if !spec.canonical_id.is_empty() {
+        req.qualifiers.push(q(
+            QUALIFIER_CANONICAL_ID.to_string(),
+            spec.canonical_id.to_string(),
+        ));
+    }
+    for (name, values) in spec.headers {
+        if !propagate_credentials
+            && ["authorization", "proxy-authorization", "cookie"]
+                .iter()
+                .any(|h| name.eq_ignore_ascii_case(h))
+        {
+            continue;
+        }
+        // RFC 9110 permits merging field values with a comma.
+        req.qualifiers.push(q(
+            format!("{QUALIFIER_HTTP_HEADER_PREFIX}{name}"),
+            values.join(","),
+        ));
+    }
+    req
+}
+
 pub fn base64_encode(data: &[u8]) -> String {
     zel_util::base64_encode(data)
 }
@@ -861,6 +950,25 @@ impl ReapiClient {
                 d.size_bytes
             ),
         }
+    }
+
+    // ------------------------------------------------------------ Remote Asset
+
+    /// `Fetch.FetchBlob` (Remote Asset API): asks the server to download the blob and returns its
+    /// CAS digest. A non-OK `FetchBlobResponse.status` becomes an error.
+    pub fn fetch_blob(
+        &self,
+        req: &FetchBlobRequest,
+        meta: &ActionMeta,
+    ) -> Result<FetchBlobResponse> {
+        let resp: FetchBlobResponse =
+            self.unary(&self.cache, &format!("{FETCH}FetchBlob"), req, meta)?;
+        if let Some(st) = &resp.status {
+            if st.code != 0 {
+                return Err(GrpcStatus::new(st.code, st.message.clone()).into());
+            }
+        }
+        Ok(resp)
     }
 
     // ------------------------------------------------------------------ CAS
@@ -2040,6 +2148,107 @@ mod tests {
             ..Default::default()
         };
         ReapiClient::new(ch.clone(), if exec { Some(ch) } else { None }, cfg)
+    }
+
+    #[test]
+    fn fetch_blob_request_matches_grpc_remote_downloader() {
+        let urls = vec!["https://a/x.tgz".to_string(), "https://b/x.tgz".to_string()];
+        let headers = vec![
+            ("Authorization".to_string(), vec!["Bearer t".to_string()]),
+            ("Accept".to_string(), vec!["a".to_string(), "b".to_string()]),
+        ];
+        let creds = vec![
+            vec![("Authorization".to_string(), "Bearer u".to_string())],
+            vec![],
+        ];
+        let spec = FetchBlobSpec {
+            urls: &urls,
+            headers: &headers,
+            url_credentials: &creds,
+            checksum_sri: Some("sha256-abc="),
+            canonical_id: "cid",
+        };
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1000);
+        let names = |r: &FetchBlobRequest| -> Vec<(String, String)> {
+            r.qualifiers
+                .iter()
+                .map(|q| (q.name.clone(), q.value.clone()))
+                .collect()
+        };
+        let r = new_fetch_blob_request("inst", false, 1, &spec, now);
+        assert_eq!(r.instance_name, "inst");
+        assert_eq!(r.uris, urls);
+        assert_eq!(r.digest_function, 1);
+        assert!(r.oldest_content_accepted.is_none());
+        // Authorization is dropped without credential propagation; others are comma-joined.
+        assert_eq!(
+            names(&r),
+            vec![
+                ("checksum.sri".to_string(), "sha256-abc=".to_string()),
+                ("bazel.canonical_id".to_string(), "cid".to_string()),
+                ("http_header:Accept".to_string(), "a,b".to_string()),
+            ]
+        );
+        let r = new_fetch_blob_request("inst", true, 1, &spec, now);
+        assert_eq!(
+            names(&r),
+            vec![
+                (
+                    "http_header_url:0:Authorization".to_string(),
+                    "Bearer u".to_string()
+                ),
+                ("checksum.sri".to_string(), "sha256-abc=".to_string()),
+                ("bazel.canonical_id".to_string(), "cid".to_string()),
+                (
+                    "http_header:Authorization".to_string(),
+                    "Bearer t".to_string()
+                ),
+                ("http_header:Accept".to_string(), "a,b".to_string()),
+            ]
+        );
+        // No checksum: never accept cached content older than now + 1h.
+        let spec = FetchBlobSpec {
+            checksum_sri: None,
+            canonical_id: "",
+            ..spec
+        };
+        let r = new_fetch_blob_request("", false, 0, &spec, now);
+        assert_eq!(r.oldest_content_accepted.as_ref().unwrap().seconds, 4600);
+        assert!(names(&r)
+            .iter()
+            .all(|(n, _)| n != "checksum.sri" && n != "bazel.canonical_id"));
+    }
+
+    #[test]
+    fn fetch_blob_returns_digest_and_maps_failures() {
+        let s = FakeReapiServer::new();
+        let d = s.put_asset("https://a/x.tgz", b"payload");
+        let c = client_for(&s, false);
+        let urls = vec!["https://a/x.tgz".to_string()];
+        let spec = FetchBlobSpec {
+            urls: &urls,
+            headers: &[],
+            url_credentials: &[],
+            checksum_sri: None,
+            canonical_id: "",
+        };
+        let req = new_fetch_blob_request("", false, 0, &spec, std::time::SystemTime::now());
+        let resp = c.fetch_blob(&req, &meta()).unwrap();
+        assert_eq!(resp.blob_digest, Some(d.clone()));
+        assert_eq!(resp.uri, "https://a/x.tgz");
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"payload");
+        assert_eq!(s.fetch_blob_requests().len(), 1);
+        // A non-OK `FetchBlobResponse.status` is an error (NOT_FOUND maps to `NotFound`).
+        let urls = vec!["https://nope/x".to_string()];
+        let spec = FetchBlobSpec {
+            urls: &urls,
+            ..spec
+        };
+        let req = new_fetch_blob_request("", false, 0, &spec, std::time::SystemTime::now());
+        assert!(matches!(
+            c.fetch_blob(&req, &meta()),
+            Err(RemoteError::NotFound)
+        ));
     }
 
     #[test]

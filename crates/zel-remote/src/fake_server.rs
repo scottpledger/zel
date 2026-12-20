@@ -149,6 +149,9 @@ struct Inner {
     counts: HashMap<String, usize>,
     last_headers: HashMap<String, Vec<Header>>,
     last_get_action_result: Option<GetActionResultRequest>,
+    /// Remote Asset API: digests served for a URI by `Fetch.FetchBlob`.
+    assets: HashMap<String, Digest>,
+    fetch_requests: Vec<FetchBlobRequest>,
     faults: VecDeque<(String, GrpcStatus)>,
     next_op: u64,
     executions: usize,
@@ -331,6 +334,23 @@ impl FakeReapiServer {
 
     pub fn last_get_action_result_request(&self) -> Option<GetActionResultRequest> {
         self.sh.inner.lock().unwrap().last_get_action_result.clone()
+    }
+
+    /// Makes `Fetch.FetchBlob` for `uri` return the blob `data` (stored in the CAS).
+    pub fn put_asset(&self, uri: &str, data: &[u8]) -> Digest {
+        let d = self.put_blob(data);
+        self.sh
+            .inner
+            .lock()
+            .unwrap()
+            .assets
+            .insert(uri.to_string(), d.clone());
+        d
+    }
+
+    /// The `FetchBlobRequest`s received so far, oldest first.
+    pub fn fetch_blob_requests(&self) -> Vec<FetchBlobRequest> {
+        self.sh.inner.lock().unwrap().fetch_requests.clone()
     }
 
     pub fn put_action_result(&self, d: &Digest, r: ActionResult) {
@@ -778,6 +798,32 @@ impl FakeReapiServer {
             }
             Some(_) => return Err(GrpcStatus::new(12, "unknown CAS method")),
             None => {}
+        }
+        if let Some("FetchBlob") = path.strip_prefix("/build.bazel.remote.asset.v1.Fetch/") {
+            let r = FetchBlobRequest::decode(first).map_err(bad)?;
+            let mut g = self.sh.inner.lock().unwrap();
+            let hit = r
+                .uris
+                .iter()
+                .find_map(|u| g.assets.get(u).map(|d| (u.clone(), d.clone())));
+            g.fetch_requests.push(r);
+            let resp = match hit {
+                Some((uri, d)) => FetchBlobResponse {
+                    status: Some(RpcStatus::default()),
+                    uri,
+                    blob_digest: Some(d),
+                    ..Default::default()
+                },
+                None => FetchBlobResponse {
+                    status: Some(RpcStatus {
+                        code: 5,
+                        message: "asset not found".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            };
+            return Ok(vec![resp.encode_to_vec()]);
         }
         match path.strip_prefix(AC) {
             Some("GetActionResult") => {
