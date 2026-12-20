@@ -1069,8 +1069,8 @@ mod tests {
         assert!(o.out().contains("Target: //lib:l"), "{}", o.out());
     }
 
-    /// `--order_output=no` pushes output to the daemon's live sink while formatting; with
-    /// `--output_file` nothing is streamed.
+    /// `--order_output=no` pushes output to the daemon's live sink while formatting; whatever
+    /// the daemon has not drained by the end of the command is prepended to the final response.
     #[test]
     fn order_output_no_streams_through_live_sink() {
         let mut build = String::new();
@@ -1090,7 +1090,8 @@ mod tests {
         crate::live::set_current(None);
 
         assert_eq!(streamed.code, 0, "{}", streamed.stderr);
-        assert!(!live_out.is_empty(), "nothing streamed");
+        // Output nobody drained while the command ran still reaches the final response.
+        assert!(live_out.is_empty());
         let mut all = live_out;
         all.extend_from_slice(&streamed.stdout);
         assert_eq!(all, baseline.stdout);

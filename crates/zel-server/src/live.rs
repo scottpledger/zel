@@ -157,6 +157,15 @@ pub fn push_stdout(chunk: &[u8]) -> bool {
     })
 }
 
+/// Takes stdout pushed by [`push_stdout`] that the daemon has not drained yet, so the command can
+/// prepend it to its final response (it would otherwise be lost, and miss `command.log`).
+pub fn take_pending_stdout() -> Vec<u8> {
+    CURRENT.with(|c| match c.borrow().as_ref() {
+        Some(s) => std::mem::take(&mut *s.raw_out.lock().unwrap_or_else(|e| e.into_inner())),
+        None => Vec::new(),
+    })
+}
+
 /// Whether the current command thread streams output live.
 pub fn is_active() -> bool {
     CURRENT.with(|c| c.borrow().is_some())
