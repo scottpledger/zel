@@ -16,6 +16,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/sandbox` and `worker`.
 
 pub mod cgroups;
+pub mod docker;
 pub mod linux;
 pub mod linux_sandbox;
 pub mod path_mappers;
