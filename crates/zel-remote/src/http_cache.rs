@@ -687,6 +687,8 @@ impl HttpCacheClient {
                         if let Some(creds) = &self.cfg.credentials {
                             refreshed_auth = true;
                             creds.refresh().map_err(|e| {
+                                // The request was sent and failed.
+                                self.cfg.retry.record_call_failure();
                                 if e.is_helper_error() {
                                     RemoteError::Grpc(GrpcStatus::credential_helper(e.to_string()))
                                 } else {
@@ -707,8 +709,12 @@ impl HttpCacheClient {
                             attempt += 1;
                             continue;
                         }
-                    } else {
+                    } else if (200..300).contains(&status) || matches!(status, 304 | 404) {
+                        // Hits and plain cache misses.
                         self.cfg.retry.record_call_success();
+                    } else {
+                        // 400/401/403/... are rejected requests: the callers turn them into errors.
+                        self.cfg.retry.record_call_failure();
                     }
                     return Ok((status, hdrs, resp_body));
                 }
@@ -1123,8 +1129,15 @@ mod tests {
 
     #[test]
     fn open_circuit_breaker_stops_http_requests() {
+        // 503 is a retriable status; 403 is a rejected request. Both count as failed calls.
+        for status in [503, 403] {
+            open_circuit_breaker_stops_http_requests_with(status);
+        }
+    }
+
+    fn open_circuit_breaker_stops_http_requests_with(status: u16) {
         let (tx, rx) = std::sync::mpsc::channel();
-        let accepts = keep_alive_server_status(tx, 503);
+        let accepts = keep_alive_server_status(tx, status);
         let port = rx.recv().unwrap();
         let mut client = keep_alive_client(port);
         client.cfg.retry.max_retries = 0;

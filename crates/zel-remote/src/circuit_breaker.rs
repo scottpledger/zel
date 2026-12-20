@@ -88,7 +88,7 @@ impl FailureCircuitBreaker {
     fn expire(&self, w: &mut Window, now: Instant) {
         let Some(window) = self.window else { return };
         while let Some(&(at, failure)) = w.events.front() {
-            if now.duration_since(at) < window {
+            if now.saturating_duration_since(at) < window {
                 break;
             }
             w.events.pop_front();
@@ -101,8 +101,9 @@ impl FailureCircuitBreaker {
     }
 
     pub fn record_success(&self) {
-        let now = Instant::now();
         let mut w = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        // Sampled under the lock so timestamps in `events` never run backwards.
+        let now = Instant::now();
         self.expire(&mut w, now);
         w.successes += 1;
         if self.window.is_some() {
@@ -111,8 +112,8 @@ impl FailureCircuitBreaker {
     }
 
     pub fn record_failure(&self) {
-        let now = Instant::now();
         let mut w = self.counts.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
         self.expire(&mut w, now);
         w.failures += 1;
         if self.window.is_some() {

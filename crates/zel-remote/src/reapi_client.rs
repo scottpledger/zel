@@ -1089,7 +1089,10 @@ impl ReapiClient {
                     }
                     // Still failing after its own retries: start over on a fresh id so this
                     // attempt is not wasted.
-                    Err(e) if e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled() => {
+                    Err(e)
+                        if (e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled())
+                            || e.circuit_breaker_rejected =>
+                    {
                         return Err(e)
                     }
                     Err(_) => {
@@ -1809,8 +1812,8 @@ impl ReapiClient {
                 .cfg
                 .retry
                 .record_call_error(&GrpcStatus::from_rpc_status(st.clone())),
-            Err(RemoteError::Io(_)) => self.cfg.retry.record_call_failure(),
-            _ => {}
+            // Everything else is a non-gRPC exception, which `RemoteRetrier` classifies as a permanent failure.
+            Err(_) => self.cfg.retry.record_call_failure(),
         }
         res
     }
