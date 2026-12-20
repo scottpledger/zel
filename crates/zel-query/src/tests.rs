@@ -3691,3 +3691,47 @@ fn cquery_fragments_report_defines_looked_up_through_ctx_var() {
     assert!(!out.contains("--define:irrelevant_var"), "{out}");
     assert!(!out.contains("--define:COMPILATION_MODE"), "{out}");
 }
+
+/// `--order_output=no` hands output to the stream sink while formatting (`StreamedFormatter`);
+/// the streamed chunks plus the remaining buffer equal the unstreamed output.
+#[test]
+fn order_output_no_streams_chunks_to_sink() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    let mut build = String::new();
+    for i in 0..400 {
+        build.push_str(&format!(
+            "filegroup(name = \"a_long_target_name_{i:04}\")\n"
+        ));
+    }
+    let ws = Ws::new(&[("pkg/BUILD", &build)]);
+    let baseline = q(&ws, "//pkg:all", |_, f| f.order = OrderOutput::No);
+    assert_eq!(baseline.exit_code, 0);
+
+    let chunks: Rc<RefCell<Vec<Vec<u8>>>> = Rc::default();
+    let sink_chunks = chunks.clone();
+    crate::format::set_stream_sink(Some(Box::new(move |c| {
+        sink_chunks.borrow_mut().push(c.to_vec());
+    })));
+    let streamed = {
+        let _g = crate::format::StreamGuard::enable();
+        q(&ws, "//pkg:all", |_, f| f.order = OrderOutput::No)
+    };
+    // Ordered output is never streamed.
+    let ordered = q(&ws, "//pkg:all", |_, _| {});
+    crate::format::set_stream_sink(None);
+
+    assert_eq!(streamed.exit_code, 0);
+    let chunks = chunks.borrow();
+    assert!(
+        chunks.len() >= 2,
+        "expected several chunks, got {}",
+        chunks.len()
+    );
+    let mut all: Vec<u8> = chunks.concat();
+    all.extend_from_slice(&streamed.stdout);
+    assert_eq!(all, baseline.stdout);
+    assert!(!streamed.stdout.is_empty());
+    assert_eq!(ordered.stdout.len(), baseline.stdout.len());
+    assert!(!ordered.stdout.is_empty());
+}
