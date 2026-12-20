@@ -84,6 +84,28 @@ pub struct SpawnFile {
     pub size: i64,
     pub symlink_target: String,
     pub is_tool: bool,
+    /// For a directory (tree artifact or source directory): the files it contains, with paths
+    /// relative to the directory.
+    pub dir_files: Option<Vec<SpawnFile>>,
+}
+
+impl SpawnFile {
+    /// The file itself, or for a directory every contained file under its full path (the
+    /// expanded `SpawnExec` format lists tree artifacts as individual files).
+    fn expanded(&self) -> Vec<SpawnFile> {
+        match &self.dir_files {
+            None => vec![self.clone()],
+            Some(files) => files
+                .iter()
+                .map(|f| SpawnFile {
+                    path: format!("{}/{}", self.path, f.path),
+                    is_tool: self.is_tool,
+                    dir_files: None,
+                    ..f.clone()
+                })
+                .collect(),
+        }
+    }
 }
 
 /// One executed spawn.
@@ -183,7 +205,7 @@ impl SpawnRecord {
             }
             s.set_msg("platform", p);
         }
-        let mut inputs = self.inputs.clone();
+        let mut inputs: Vec<SpawnFile> = self.inputs.iter().flat_map(|f| f.expanded()).collect();
         inputs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &inputs {
             s.set_msg("inputs", file_msg(f, &opts.hash_function_name));
@@ -199,7 +221,11 @@ impl SpawnRecord {
             s.set_int("timeout_millis", self.timeout_millis);
         }
         s.set_str("mnemonic", self.mnemonic.clone());
-        let mut outs = self.actual_outputs.clone();
+        let mut outs: Vec<SpawnFile> = self
+            .actual_outputs
+            .iter()
+            .flat_map(|f| f.expanded())
+            .collect();
         outs.sort_by(|a, b| a.path.cmp(&b.path));
         for f in &outs {
             s.set_msg("actual_outputs", file_msg(f, &opts.hash_function_name));
@@ -424,9 +450,37 @@ impl ExecutionLogWriter {
     }
 
     fn file_entry(&self, c: &mut Compact, f: &SpawnFile) -> u32 {
-        let key = (f.path.clone(), format!("{}\0{}", f.hash, f.symlink_target));
+        let content = match &f.dir_files {
+            Some(files) => files
+                .iter()
+                .map(|d| format!("{}={}", d.path, d.hash))
+                .collect::<Vec<_>>()
+                .join("\0"),
+            None => format!("{}\0{}", f.hash, f.symlink_target),
+        };
+        let key = (f.path.clone(), content);
         if let Some(id) = c.files.get(&key) {
             return *id;
+        }
+        if let Some(files) = &f.dir_files {
+            let mut dir = Msg::new("tools.protos.ExecLogEntry.Directory");
+            dir.set_str("path", f.path.clone());
+            for d in files {
+                let mut fe = Msg::new("tools.protos.ExecLogEntry.File");
+                fe.set_str("path", d.path.clone());
+                if !d.hash.is_empty() {
+                    fe.set_msg(
+                        "digest",
+                        digest(&d.hash, d.size, &self.opts.hash_function_name),
+                    );
+                }
+                dir.set_msg("files", fe);
+            }
+            let mut e = Msg::new("tools.protos.ExecLogEntry");
+            e.set_msg("directory", dir);
+            let id = Self::push_entry(c, e);
+            c.files.insert(key, id);
+            return id;
         }
         if f.hash.is_empty() && !f.symlink_target.is_empty() {
             let mut sl = Msg::new("tools.protos.ExecLogEntry.UnresolvedSymlink");
@@ -778,6 +832,55 @@ mod tests {
             repetitive.len()
         );
         assert!(zstd_unstore(b"not a zstd frame").is_err());
+    }
+
+    #[test]
+    fn directories_expand_in_json_and_become_directory_entries_in_compact() {
+        let mut r = rec("//p:d", "11");
+        r.inputs.push(SpawnFile {
+            path: "p/tree".into(),
+            dir_files: Some(vec![SpawnFile {
+                path: "sub/a.txt".into(),
+                hash: "ab".into(),
+                size: 2,
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        let opts = ExecLogOptions {
+            json_file: Some(tmp("dir.json")),
+            sort: true,
+            hash_function_name: "SHA256".into(),
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-d").unwrap();
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let json = std::fs::read_to_string(tmp("dir.json")).unwrap();
+        assert!(json.contains("\"path\":\"p/tree/sub/a.txt\""), "{json}");
+
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("dir.zst")),
+            hash_function_name: "SHA256".into(),
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-d").unwrap();
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let raw = zstd_unstore(&std::fs::read(tmp("dir.zst")).unwrap()).unwrap();
+        let mut pos = 0;
+        let mut dirs = 0;
+        while pos < raw.len() {
+            let len = zel_proto::wire::decode_varint(&raw, &mut pos).unwrap() as usize;
+            let m = Msg::decode("tools.protos.ExecLogEntry", &raw[pos..pos + len]).unwrap();
+            pos += len;
+            if let Some(d) = m.get_msg("directory") {
+                dirs += 1;
+                assert_eq!(d.get_str("path"), "p/tree");
+                assert_eq!(d.get_msgs("files")[0].get_str("path"), "sub/a.txt");
+            }
+        }
+        assert_eq!(dirs, 1);
     }
 
     #[test]

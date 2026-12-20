@@ -658,6 +658,10 @@ impl ActionListener for ActionObserver {
                             f.size = m.len() as i64;
                         }
                     }
+                    // A tree artifact or source directory: record every file in it.
+                    Ok(m) if m.is_dir() => {
+                        f.dir_files = walk_exec_log_dir(&full, &digest_fn);
+                    }
                     Err(_) => {
                         if let Ok(t) = std::fs::read_link(&full) {
                             f.symlink_target = t.to_string_lossy().into_owned();
@@ -3506,6 +3510,59 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
     }
 }
 
+/// Lists the regular files below `root` (following symlinks) with digests, sorted by relative
+/// path. A symlink back to a directory that is currently being walked is skipped, but a
+/// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
+/// cannot be read or the tree is implausibly deep (a cycle that could not be identified).
+fn walk_exec_log_dir(
+    root: &std::path::Path,
+    digest_fn: &zel_exec::digest::DigestFunction,
+) -> Option<Vec<SpawnFile>> {
+    const MAX_DEPTH: usize = 128;
+    let mut files = Vec::new();
+    // Each pending directory carries the identities of the directories above it.
+    let mut stack: Vec<(std::path::PathBuf, String, Vec<std::path::PathBuf>)> =
+        vec![(root.to_path_buf(), String::new(), Vec::new())];
+    while let Some((dir, rel, mut ancestors)) = stack.pop() {
+        let identity = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if ancestors.contains(&identity) {
+            continue;
+        }
+        if ancestors.len() >= MAX_DEPTH {
+            return None;
+        }
+        ancestors.push(identity);
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let p = entry.path();
+            match std::fs::metadata(&p) {
+                Ok(fm) if fm.is_dir() => stack.push((p, rel_path, ancestors.clone())),
+                Ok(fm) if fm.is_file() => {
+                    // An unreadable file is still listed, as a top-level input would be.
+                    let (hash, size) = match digest_fn.hex_file(&p) {
+                        Ok(h) => (h, fm.len() as i64),
+                        Err(_) => (String::new(), 0),
+                    };
+                    files.push(SpawnFile {
+                        path: rel_path,
+                        hash,
+                        size,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(files)
+}
+
 fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
     if raw == "~" {
         if let Ok(home) = std::env::var("HOME") {
@@ -3534,6 +3591,34 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_log_dir_walk_terminates_on_symlink_cycles() {
+        let root = std::env::temp_dir().join(format!("zel-dirwalk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f.txt"), "hi").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, "a/b/f.txt");
+        // A non-cyclic alias of an already-listed directory is listed too.
+        std::fs::remove_file(root.join("a/b/loop")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("a/alias")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a/alias/f.txt", "a/b/f.txt"]);
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        assert!(walk_exec_log_dir(
+            &root.join("missing"),
+            &zel_exec::digest::server_digest_function()
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn critical_path_item_is_stripped_from_elapsed_time_lines() {
