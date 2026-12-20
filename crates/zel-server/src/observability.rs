@@ -3513,24 +3513,26 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
 /// Lists the regular files below `root` (following symlinks) with digests, sorted by relative
 /// path. A symlink back to a directory that is currently being walked is skipped, but a
 /// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
-/// cannot be read.
+/// cannot be read or the tree is implausibly deep (a cycle that could not be identified).
 fn walk_exec_log_dir(
     root: &std::path::Path,
     digest_fn: &zel_exec::digest::DigestFunction,
 ) -> Option<Vec<SpawnFile>> {
-    fn walk(
-        dir: &std::path::Path,
-        rel: &str,
-        ancestors: &mut Vec<std::path::PathBuf>,
-        digest_fn: &zel_exec::digest::DigestFunction,
-        files: &mut Vec<SpawnFile>,
-    ) -> Option<()> {
-        let identity = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    const MAX_DEPTH: usize = 128;
+    let mut files = Vec::new();
+    // Each pending directory carries the identities of the directories above it.
+    let mut stack: Vec<(std::path::PathBuf, String, Vec<std::path::PathBuf>)> =
+        vec![(root.to_path_buf(), String::new(), Vec::new())];
+    while let Some((dir, rel, mut ancestors)) = stack.pop() {
+        let identity = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
         if ancestors.contains(&identity) {
-            return Some(());
+            continue;
+        }
+        if ancestors.len() >= MAX_DEPTH {
+            return None;
         }
         ancestors.push(identity);
-        for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             let rel_path = if rel.is_empty() {
                 name
@@ -3539,7 +3541,7 @@ fn walk_exec_log_dir(
             };
             let p = entry.path();
             match std::fs::metadata(&p) {
-                Ok(fm) if fm.is_dir() => walk(&p, &rel_path, ancestors, digest_fn, files)?,
+                Ok(fm) if fm.is_dir() => stack.push((p, rel_path, ancestors.clone())),
                 Ok(fm) if fm.is_file() => {
                     // An unreadable file is still listed, as a top-level input would be.
                     let (hash, size) = match digest_fn.hex_file(&p) {
@@ -3556,11 +3558,7 @@ fn walk_exec_log_dir(
                 _ => {}
             }
         }
-        ancestors.pop();
-        Some(())
     }
-    let mut files = Vec::new();
-    walk(root, "", &mut Vec::new(), digest_fn, &mut files)?;
     files.sort_by(|a, b| a.path.cmp(&b.path));
     Some(files)
 }
