@@ -23,7 +23,9 @@ use std::time::Instant;
 use zel_analysis::ConfiguredTarget;
 use zel_events::bep::{self, ids, BepBuilder, BepOptions};
 use zel_events::bes;
-use zel_events::exec_log::{ExecLogOptions, ExecutionLogWriter, SpawnFile, SpawnRecord};
+use zel_events::exec_log::{
+    ExecLogOptions, ExecutionLogWriter, RunfilesTreeRecord, SpawnFile, SpawnRecord,
+};
 use zel_events::profiler::{self, ProfilePhase, Profiler, ProfilerOptions, ProfilerTask};
 use zel_events::ui::{self, BufferOutErr, UiEventHandler, UiOptions};
 use zel_events::{ActionInfo, ActionListener, ActionResultInfo, Event, Reporter};
@@ -749,7 +751,28 @@ impl ActionListener for ActionObserver {
             let (remotable, cacheable, remote_cacheable) =
                 zel_events::exec_log::execution_flags(&a.execution_info);
             let _ = self.include_label;
+            let runfiles_trees = a
+                .runfiles_trees
+                .iter()
+                .map(|t| {
+                    let mut tree = RunfilesTreeRecord {
+                        path: t.path.clone(),
+                        workspace: t.workspace.clone(),
+                        is_tool: true,
+                        ..Default::default()
+                    };
+                    for (rel, target) in &t.entries {
+                        if target.is_empty() {
+                            tree.empty_files.push(rel.clone());
+                        } else {
+                            tree.files.push((rel.clone(), describe(target, false)));
+                        }
+                    }
+                    tree
+                })
+                .collect();
             log.log(&SpawnRecord {
+                runfiles_trees,
                 args: a.argv.clone(),
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
