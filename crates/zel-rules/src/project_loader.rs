@@ -44,9 +44,11 @@ pub fn find_project_file(
         let package_dir = root.get_relative(&path);
         let mut has_build = false;
         for name in ["BUILD.bazel", "BUILD"] {
+            // A pattern may name something that is not a directory (`--compile_one_dependency`
+            // takes file paths); such a path is simply not a package.
             has_build |= matches!(
-                ProjectInput::read(lookup.fs.as_ref(), &package_dir.get_relative_str(name))?,
-                ProjectInput::File(_)
+                ProjectInput::read(lookup.fs.as_ref(), &package_dir.get_relative_str(name)),
+                Ok(ProjectInput::File(_))
             );
         }
         if has_build {
@@ -146,6 +148,12 @@ pub fn load_project_configs(
                     )?),
                 };
                 let mut found_default = default_config.is_none();
+                if !matches!(
+                    get("configs"),
+                    None | Some(Value::None) | Some(Value::Dict(_))
+                ) {
+                    return Err(format!("{file}: configs must be a dictionary"));
+                }
                 if let Some(Value::Dict(configs)) = get("configs") {
                     for (name, flags) in configs.lock().unwrap().items() {
                         let name = name
@@ -187,6 +195,12 @@ pub fn load_project_configs(
             Value::Struct(s) => {
                 let mut units = Vec::new();
                 let mut names = std::collections::BTreeSet::new();
+                if !matches!(
+                    s.fields.get("buildable_units"),
+                    None | Some(Value::None) | Some(Value::List(_))
+                ) {
+                    return Err(format!("{file}: buildable_units must be a list"));
+                }
                 if let Some(Value::List(l)) = s.fields.get("buildable_units") {
                     for u in &l.lock().unwrap().elements {
                         let Value::Struct(u) = u else {
@@ -275,10 +289,25 @@ pub fn compute_project_flags(
     loader: &Arc<PackageLoader>,
     input: &ProjectFlagsInput<'_>,
 ) -> Result<(Vec<String>, Vec<Message>), String> {
-    let mut by_project: BTreeMap<Option<Label>, Vec<&Label>> = BTreeMap::new();
+    // Targets without a project file contribute nothing; the others are grouped by the file
+    // that defines their configs, after `actual` aliases are followed.
+    let mut by_project: BTreeMap<Label, (Label, ProjectConfigs, Vec<&Label>)> = BTreeMap::new();
+    let mut loaded: BTreeMap<Label, (Label, ProjectConfigs)> = BTreeMap::new();
     for t in input.targets {
-        let p = find_project_file(loader, t.package_identifier())?;
-        by_project.entry(p).or_default().push(t);
+        let Some(found) = find_project_file(loader, t.package_identifier())? else {
+            continue;
+        };
+        if !loaded.contains_key(&found) {
+            let r = load_project_configs(loader, &found)
+                .map_err(|e| format!("Cannot parse options: {e}"))?;
+            loaded.insert(found.clone(), r);
+        }
+        let (actual, configs) = loaded[&found].clone();
+        by_project
+            .entry(actual.clone())
+            .or_insert_with(|| (found.clone(), configs, Vec::new()))
+            .2
+            .push(t);
     }
     if by_project.is_empty() {
         return Ok((Vec::new(), Vec::new()));
@@ -287,16 +316,9 @@ pub fn compute_project_flags(
         let mut msg = String::from("Targets have different project settings:");
         let mut lines = by_project
             .iter()
-            .flat_map(|(p, ts)| {
-                ts.iter().map(move |t| {
-                    format!(
-                        "\n  - {} -> {}",
-                        t.canonical_form(),
-                        p.as_ref()
-                            .map(Label::canonical_form)
-                            .unwrap_or_else(|| "(no project file)".into())
-                    )
-                })
+            .flat_map(|(p, (_, _, ts))| {
+                ts.iter()
+                    .map(move |t| format!("\n  - {} -> {}", t.canonical_form(), p.canonical_form()))
             })
             .collect::<Vec<_>>();
         let extra = lines.len().saturating_sub(5);
@@ -307,16 +329,11 @@ pub fn compute_project_flags(
         }
         return Err(format!("Cannot parse options: {msg}"));
     }
-    let (project, targets) = by_project.into_iter().next().unwrap();
-    let Some(project) = project else {
-        return Ok((Vec::new(), Vec::new()));
-    };
+    let (actual, (project, configs, targets)) = by_project.into_iter().next().unwrap();
     let mut messages = vec![Message::Info(format!(
         "Reading project settings from {}.",
         project.canonical_form()
     ))];
-    let (actual, configs) =
-        load_project_configs(loader, &project).map_err(|e| format!("Cannot parse options: {e}"))?;
     let targets: Vec<Label> = targets.into_iter().cloned().collect();
     let root = loader
         .config()

@@ -471,7 +471,10 @@ fn validate_no_extra_flags_set(
     let mut overlap_names: Vec<(String, String)> = Vec::new();
     for (option, expanded_from) in req.user_options {
         let name = base_option_name(option, req.build_option_names, req.boolean_option_names);
-        if !req.build_option_names.contains(&name)
+        let starlark = STARLARK_SKIPPED_PREFIXES
+            .iter()
+            .any(|p| option.starts_with(p));
+        if !(starlark || req.build_option_names.contains(&name))
             || option.starts_with("--scl_config")
             || from_config.contains(option)
             || project.always_allowed_configs.contains(expanded_from)
@@ -767,6 +770,16 @@ mod tests {
         );
         let (flags, _) = run(&p, &[label("//a:a")], "u", &[]).unwrap();
         assert_eq!(flags, ["--nostamp", "--define=a=b"]);
+    }
+
+    #[test]
+    fn user_starlark_flags_are_enforced() {
+        let p = project(
+            vec![unit("u", &[], &["--compilation_mode=opt"], false)],
+            EnforcementPolicy::Strict,
+        );
+        let err = run(&p, &[label("//a:a")], "u", &[("--//pkg:flag=x", "")]).unwrap_err();
+        assert!(err.contains("'--//pkg:flag=x'"), "{err}");
     }
 
     #[test]

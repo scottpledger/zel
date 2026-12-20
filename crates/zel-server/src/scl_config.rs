@@ -109,6 +109,9 @@ impl BlazeRuntime {
             };
             user_options.insert(flag, String::new());
         }
+        for occ in &parsed.raw_starlark_args {
+            user_options.insert(occ.raw_arg.clone(), String::new());
+        }
         let scl_config = exec_phase::opt_last(parsed, "scl_config").unwrap_or_default();
         let loader = self.make_loader(parsed);
         compute_project_flags(
