@@ -50,8 +50,8 @@ Also honored (`DynamicSpawnStrategy`, `zel-exec/src/dynamic_scheduler.rs`): `--e
 (local branches wait for a `ShrinkableSemaphore`-style permit: `--jobs` of them, or the available CPUs when the factor is
 positive, shrunk by queue length when it is below 1), `--experimental_dynamic_slow_remote_time` (a local branch that waited
 longer than this is scheduled before newer ones) and `--experimental_dynamic_exclude_tools` (spawns of targets built in the
-exec configuration run remotely only). Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and
-finishes in the background.
+exec configuration run remotely only). The remote branch of a cancelled race aborts its in-flight gRPC calls (RST_STREAM `CANCEL`), as `ClientCall.cancel` does; cancelled
+calls are not retried and do not count toward the circuit breaker.
 
 Unhonored flags: none known in this group.
 

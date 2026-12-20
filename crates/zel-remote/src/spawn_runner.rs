@@ -1240,6 +1240,7 @@ impl RemoteSpawnRunner {
                 action_id: action_digest.hash.clone(),
                 mnemonic: spawn.mnemonic.clone(),
                 target_id: spawn.owner_label.clone(),
+                cancel: None,
             },
             command_bytes,
             action_bytes,
@@ -2328,7 +2329,7 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let ra = match self.build_action(spawn, &root) {
+        let mut ra = match self.build_action(spawn, &root) {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2336,6 +2337,9 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
+        // RPCs made for this spawn abort mid-flight when its branch is cancelled (the losing
+        // side of a dynamic-execution race, or the command itself).
+        ra.meta.cancel = mode.hooks.cancel.clone();
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)

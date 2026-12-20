@@ -37,6 +37,9 @@ pub struct GrpcStatus {
     /// The call was rejected by the failure-rate circuit breaker without being sent
     /// (`Retrier.CircuitBreakerException`); never retried.
     pub circuit_breaker_rejected: bool,
+    /// The call was aborted because its caller was cancelled (e.g. the losing branch of a
+    /// dynamic-execution race); never retried and not a remote failure.
+    pub cancelled_by_caller: bool,
 }
 
 impl GrpcStatus {
@@ -47,6 +50,7 @@ impl GrpcStatus {
             details: Vec::new(),
             credential_helper_error: false,
             circuit_breaker_rejected: false,
+            cancelled_by_caller: false,
         }
     }
 
@@ -57,10 +61,18 @@ impl GrpcStatus {
             details,
             credential_helper_error: false,
             circuit_breaker_rejected: false,
+            cancelled_by_caller: false,
         }
     }
 
     /// `Retrier.CircuitBreakerException`.
+    pub fn cancelled_by_caller() -> Self {
+        Self {
+            cancelled_by_caller: true,
+            ..Self::new(code::CANCELLED, "call cancelled by caller")
+        }
+    }
+
     pub fn circuit_breaker_open() -> Self {
         Self {
             code: code::UNAVAILABLE,
@@ -68,6 +80,7 @@ impl GrpcStatus {
             details: Vec::new(),
             credential_helper_error: false,
             circuit_breaker_rejected: true,
+            cancelled_by_caller: false,
         }
     }
 
@@ -78,6 +91,7 @@ impl GrpcStatus {
             details: Vec::new(),
             credential_helper_error: true,
             circuit_breaker_rejected: false,
+            cancelled_by_caller: false,
         }
     }
 
@@ -88,6 +102,7 @@ impl GrpcStatus {
             details: st.details,
             credential_helper_error: false,
             circuit_breaker_rejected: false,
+            cancelled_by_caller: false,
         }
     }
 
@@ -202,6 +217,9 @@ pub struct CallOptions {
     /// exceeding it cancels the stream with `DEADLINE_EXCEEDED`.
     pub idle_timeout: Option<Duration>,
     pub metadata: Vec<Header>,
+    /// Aborts the call (RST_STREAM `CANCEL`) as soon as it is cancelled, even while blocked on the
+    /// response (`ClientCall.cancel`).
+    pub cancel: Option<zel_sandbox::process_wrapper::CancelFlag>,
 }
 
 pub fn percent_encode(s: &str) -> String {
@@ -379,7 +397,7 @@ impl BidiStream {
         deadline: Option<Instant>,
         on_message: &mut dyn FnMut(Vec<u8>) -> Result<(), GrpcStatus>,
     ) -> Result<(), GrpcStatus> {
-        read_response(&self.stream, deadline, None, on_message)
+        read_response(&self.stream, deadline, None, None, on_message)
     }
 }
 
@@ -718,6 +736,13 @@ impl Channel {
         method: &str,
         opts: &CallOptions,
     ) -> Result<(BidiStream, Option<Instant>), GrpcStatus> {
+        if opts
+            .cancel
+            .as_ref()
+            .is_some_and(|c| zel_sandbox::process_wrapper::is_cancelled(Some(c)))
+        {
+            return Err(GrpcStatus::cancelled_by_caller());
+        }
         let deadline = opts.timeout.map(|t| Instant::now() + t);
         let headers = self.build_request_headers(method, opts)?;
         let conn = self.pick_conn(deadline)?;
@@ -827,7 +852,13 @@ impl Channel {
         let _ = send_failed;
         on_started();
 
-        read_response(&stream, deadline, opts.idle_timeout, on_message)
+        read_response(
+            &stream,
+            deadline,
+            opts.idle_timeout,
+            opts.cancel.as_ref(),
+            on_message,
+        )
     }
 
     /// Unary call (refreshes dynamic credentials once on `UNAUTHENTICATED`).
@@ -927,24 +958,49 @@ fn status_from_trailers(h: &[Header]) -> Option<GrpcStatus> {
     Some(GrpcStatus::with_details(code_val, msg, details))
 }
 
+/// How often a cancellable call polls its cancel flag while waiting for the server.
+const CANCEL_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
 fn read_response(
     stream: &Stream,
     deadline: Option<Instant>,
     idle_timeout: Option<Duration>,
+    cancel: Option<&zel_sandbox::process_wrapper::CancelFlag>,
     on_message: &mut dyn FnMut(Vec<u8>) -> Result<(), GrpcStatus>,
 ) -> Result<(), GrpcStatus> {
     let mut parser = MessageParser::default();
     let mut got_headers = false;
     let mut final_status: Option<GrpcStatus> = None;
+    // Sliding read deadline: each received event pushes the idle deadline forward.
+    let mut idle_deadline = idle_timeout.map(|t| Instant::now() + t);
     loop {
-        // Sliding read deadline: each received event pushes the idle deadline forward.
-        let idle_deadline = idle_timeout.map(|t| Instant::now() + t);
-        let recv_deadline = match (deadline, idle_deadline) {
+        if cancel.is_some_and(|c| zel_sandbox::process_wrapper::is_cancelled(Some(c))) {
+            stream.reset(crate::http2::ERR_CANCEL);
+            return Err(GrpcStatus::cancelled_by_caller());
+        }
+        let real_deadline = match (deadline, idle_deadline) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
+        // A cancellable call wakes up regularly to poll its cancel flag.
+        let recv_deadline = if cancel.is_some() {
+            let slice = Instant::now() + CANCEL_POLL_INTERVAL;
+            Some(real_deadline.map_or(slice, |d| d.min(slice)))
+        } else {
+            real_deadline
+        };
         let ev = match stream.recv(recv_deadline) {
-            Ok(ev) => ev,
+            Ok(ev) => {
+                idle_deadline = idle_timeout.map(|t| Instant::now() + t);
+                ev
+            }
+            Err(e)
+                if cancel.is_some()
+                    && e.kind() == std::io::ErrorKind::TimedOut
+                    && real_deadline.is_none_or(|d| Instant::now() < d) =>
+            {
+                continue;
+            }
             Err(e) => {
                 stream.reset(crate::http2::ERR_CANCEL);
                 let overall_expired = deadline.is_some_and(|d| Instant::now() >= d);
@@ -1072,7 +1128,11 @@ impl RetryPolicy {
     }
 
     pub fn is_retriable_with_cancel(status: &GrpcStatus, caller_cancelled: bool) -> bool {
-        if status.credential_helper_error || status.circuit_breaker_rejected || caller_cancelled {
+        if status.credential_helper_error
+            || status.circuit_breaker_rejected
+            || status.cancelled_by_caller
+            || caller_cancelled
+        {
             return false;
         }
         if status.retry_info_delay().is_some() {
@@ -1123,6 +1183,9 @@ impl RetryPolicy {
 
     /// Records a failed call like `Retrier.execute`: `NOT_FOUND` / `ALREADY_EXISTS` are results, not failures.
     pub fn record_call_error(&self, status: &GrpcStatus) {
+        if status.cancelled_by_caller {
+            return;
+        }
         if matches!(status.code, code::NOT_FOUND | code::ALREADY_EXISTS) {
             self.record_call_success();
         } else {
@@ -1265,6 +1328,20 @@ mod tests {
             circuit_breaker: Some(breaker.clone()),
             ..Default::default()
         };
+        // A call aborted by its own caller is neither a success nor a failure, and is not retried.
+        for _ in 0..5 {
+            let mut calls = 0;
+            let r: Result<(), _> = p.run(|| {
+                calls += 1;
+                Err(GrpcStatus::cancelled_by_caller())
+            });
+            assert!(r.unwrap_err().cancelled_by_caller);
+            assert_eq!(calls, 1);
+        }
+        assert_eq!(
+            breaker.state(),
+            crate::circuit_breaker::CircuitState::AcceptCalls
+        );
         // `NOT_FOUND` is a result, not a failure.
         for _ in 0..5 {
             let r: Result<(), _> = p.run(|| Err(GrpcStatus::new(code::NOT_FOUND, "gone")));
