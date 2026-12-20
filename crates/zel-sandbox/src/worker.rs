@@ -154,7 +154,7 @@ pub fn parse_instances_flag_opt(
     }
     let converted = zel_util::resource_converter::IntegerSpec::WORKER_VALUE
         .convert_detected(value)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.clone())?;
     Ok(Some((name, usize::try_from(converted).unwrap_or(0))))
 }
 

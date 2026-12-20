@@ -771,7 +771,7 @@ impl UrlRewriter {
                         format!(
                             "{}: Invalid regex in `rewrite`: {} in `{}`",
                             loc,
-                            e.to_string().replace(" near index ", " at index "),
+                            e.clone().replace(" near index ", " at index "),
                             parts[1]
                         )
                     })?;

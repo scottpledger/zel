@@ -1685,7 +1685,7 @@ impl TargetResolver {
         inputs.exec_platform = Some(self.config.default_exec_platform());
         for a in aspects {
             ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| e.clone())?;
         }
         // Keep what each aspect applied to this root (or to the rule generating it) contributed,
         // for the `Aspect <name> of <label>` result lines. Steps on dependencies are not top-level.
