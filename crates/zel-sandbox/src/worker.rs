@@ -2163,6 +2163,11 @@ impl WorkerPool {
         let mut st = self.state.lock().unwrap();
         for kp in st.values_mut() {
             kp.shrunk = 0;
+            // A pending memory-pressure kill belongs to the command that marked it; a late
+            // return must not shrink the next command's pool.
+            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
+                w.pending_kill.store(false, Ordering::SeqCst);
+            }
         }
         self.cv.notify_all();
     }
@@ -3300,6 +3305,12 @@ mod tests {
         assert_eq!(pool.live_workers(), 1);
         pool.release(b);
         assert_eq!(pool.live_workers(), 0);
+        // `reset` forgets pending kills: a late return after the next command starts is kept.
+        let b = pool.borrow(&key).unwrap();
+        pool.enforce_memory_limits(|_| Some(10_000));
+        pool.reset();
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 1);
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&d);
     }
