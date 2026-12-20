@@ -22,6 +22,7 @@
 //!   raw (stored) blocks: a valid zstd stream that any decoder accepts, without compression.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::Mutex;
 use zel_proto::dynamic::{Msg, Value};
@@ -645,13 +646,10 @@ impl ExecutionLogWriter {
         let key = {
             let mut k = format!("{}\0{}", tree.workspace, tree.path);
             for (rel, f) in &tree.files {
-                k.push_str(&format!(
-                    "\0{rel}={}={}={}",
-                    f.path, f.hash, f.symlink_target
-                ));
+                let _ = write!(k, "\0{rel}={}={}={}", f.path, f.hash, f.symlink_target);
             }
             for e in &tree.empty_files {
-                k.push_str(&format!("\0empty:{e}"));
+                let _ = write!(k, "\0empty:{e}");
             }
             (tree.path.clone(), k)
         };

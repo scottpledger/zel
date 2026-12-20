@@ -20,6 +20,7 @@
 //! `zel_proto::dynamic`), so every payload type of `build_event_stream.proto` is representable.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use zel_proto::dynamic::{Msg, Value};
@@ -2434,7 +2435,9 @@ pub(crate) fn file_uri_for_os(path: &str, windows: bool) -> String {
             | b'$'
             | b','
             | b';' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out

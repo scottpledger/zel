@@ -16,6 +16,7 @@
 
 use crate::{writeln_bytes, BlazeRuntime};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_analysis::ActionAnalysisMetadata;
 use zel_options::ParsedCommandOptions;
@@ -375,7 +376,7 @@ impl BlazeRuntime {
             );
         let mut rel = String::new();
         if !repo.is_main() && !sibling {
-            rel.push_str(&format!("external/{}/", repo.name()));
+            let _ = write!(rel, "external/{}/", repo.name());
         }
         rel.push_str(
             label
