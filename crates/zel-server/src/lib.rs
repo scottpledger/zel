@@ -6370,21 +6370,7 @@ fn handle_client_stream(
             write_grpc_frame(&mut writer, &init_resp.encode_to_vec())?;
 
             // Execute command and send final response
-            // `--order_output=no` query output is streamed to the client as extra
-            // `RunResponse` frames while the command runs (`StreamedFormatter`).
-            if let Ok(mut sink_stream) = writer.get_ref().try_clone() {
-                let cookie = response_cookie.to_string();
-                zel_query::format::set_stream_sink(Some(Box::new(move |chunk: &[u8]| {
-                    let resp = RunResponse {
-                        cookie: cookie.clone(),
-                        standard_output: chunk.to_vec(),
-                        ..Default::default()
-                    };
-                    let _ = write_grpc_frame(&mut sink_stream, &resp.encode_to_vec());
-                })));
-            }
             let final_resp = runtime.dispatch_command(&req, response_cookie);
-            zel_query::format::set_stream_sink(None);
             write_grpc_frame(&mut writer, &final_resp.encode_to_vec())?;
         }
     }

@@ -29,6 +29,8 @@ pub struct LiveSink {
     history: Mutex<(Vec<u8>, Vec<u8>)>,
     /// `<output_base>/command.log` while the command runs (`CommandLogModule` live tee).
     command_log: Mutex<CommandLog>,
+    /// Stdout pushed directly by streaming formatters (`--order_output=no`), drained first.
+    raw_out: Mutex<Vec<u8>>,
 }
 
 /// State of the live `command.log` tee. The file is only created (truncated) once the command
@@ -63,6 +65,9 @@ impl LiveSink {
         // Hold the log lock across take + write so `finish_command_log` can never close the log
         // between the two and lose the bytes.
         let mut log = self.command_log.lock().unwrap_or_else(|e| e.into_inner());
+        out.extend(std::mem::take(
+            &mut *self.raw_out.lock().unwrap_or_else(|e| e.into_inner()),
+        ));
         for b in self
             .buffers
             .lock()
@@ -135,6 +140,26 @@ thread_local! {
 /// Installs (or clears) the sink for the calling thread.
 pub fn set_current(sink: Option<Arc<LiveSink>>) {
     CURRENT.with(|c| *c.borrow_mut() = sink);
+}
+
+/// Queues stdout for the daemon's streaming loop (it also lands in `command.log` and the
+/// command history). Returns `false` when the current thread has no live sink.
+pub fn push_stdout(chunk: &[u8]) -> bool {
+    CURRENT.with(|c| match c.borrow().as_ref() {
+        Some(s) => {
+            s.raw_out
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .extend_from_slice(chunk);
+            true
+        }
+        None => false,
+    })
+}
+
+/// Whether the current command thread streams output live.
+pub fn is_active() -> bool {
+    CURRENT.with(|c| c.borrow().is_some())
 }
 
 /// Truncates `path` and tees everything the current command streams into it from now on.
