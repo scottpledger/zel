@@ -3598,3 +3598,67 @@ fn cquery_fragments_report_defines_expanded_by_starlark_rule() {
     assert!(out.contains("--define:myvar"), "{out}");
     assert!(!out.contains("--define:other"), "{out}");
 }
+
+fn transition_fragments_ws() -> Ws {
+    Ws::new(&[
+        ("BUILD", ""),
+        (
+            "a/defs.bzl",
+            "def _noop(settings, attr):\n    return {}\n\
+def _write(settings, attr):\n    return {'//command_line_option:javacopt': ['-g']}\n\
+cpp_read_transition = transition(implementation = _noop, inputs = ['//command_line_option:copt'], outputs = [])\n\
+tuple_transition = transition(implementation = _noop, inputs = ('@//command_line_option:copt', ':flag'), outputs = ())\n\
+java_write_transition = transition(implementation = _write, inputs = [], outputs = ['//command_line_option:javacopt'])\n\
+def _impl(ctx):\n    pass\n\
+has_cpp_aware_rule_transition = rule(implementation = _impl, cfg = cpp_read_transition)\n\
+has_java_aware_rule_transition = rule(implementation = _impl, cfg = java_write_transition)\n\
+has_tuple_transition = rule(implementation = _impl, cfg = tuple_transition)\n\
+string_setting = rule(implementation = _impl, build_setting = config.string(flag = True))\n\
+has_java_aware_attr_transition = rule(implementation = _impl, attrs = {'deps': attr.label_list(cfg = java_write_transition)})\n",
+        ),
+        (
+            "a/BUILD",
+            "load('//a:defs.bzl', 'has_cpp_aware_rule_transition', 'has_java_aware_rule_transition', 'has_java_aware_attr_transition', 'has_tuple_transition', 'string_setting')\n\
+string_setting(name = 'flag', build_setting_default = 'x')\n\
+has_cpp_aware_rule_transition(name = 'cctarget')\n\
+has_tuple_transition(name = 'tupletarget')\n\
+has_java_aware_rule_transition(name = 'javatarget')\n\
+has_java_aware_attr_transition(name = 'javaparent', deps = [':cctarget'])\n",
+        ),
+    ])
+}
+
+fn direct_fragments_output(ws: &Ws, target: &str) -> String {
+    let o = ws.post(target, |_, _, popts| {
+        popts.show_config_fragments = "direct".into();
+    });
+    assert_eq!(o.exit_code, 0, "{:?}", o.stderr);
+    String::from_utf8_lossy(&o.stdout).to_string()
+}
+
+/// `RequiredConfigFragmentsTest.starlarkRuleTransitionReadsFragment` / `...WritesFragment`.
+#[test]
+fn cquery_fragments_include_starlark_rule_transition_options() {
+    let ws = transition_fragments_ws();
+    let cc = direct_fragments_output(&ws, "//a:cctarget");
+    assert!(cc.contains("CppOptions"), "{cc}");
+    assert!(!cc.contains("JavaOptions"), "{cc}");
+    // Tuple settings, `@//command_line_option:` spelling and relative labels are resolved.
+    let tuple = direct_fragments_output(&ws, "//a:tupletarget");
+    assert!(tuple.contains("CppOptions"), "{tuple}");
+    assert!(tuple.contains("//a:flag"), "{tuple}");
+    assert!(!tuple.contains("@//command_line_option"), "{tuple}");
+    let java = direct_fragments_output(&ws, "//a:javatarget");
+    assert!(java.contains("JavaOptions"), "{java}");
+    assert!(!java.contains("CppOptions"), "{java}");
+}
+
+/// `RequiredConfigFragmentsTest.starlarkAttrTransition`: the attribute transition is a property
+/// of the parent; the child's rule transition is not.
+#[test]
+fn cquery_fragments_include_starlark_attribute_transition_options() {
+    let ws = transition_fragments_ws();
+    let out = direct_fragments_output(&ws, "//a:javaparent");
+    assert!(out.contains("JavaOptions"), "{out}");
+    assert!(!out.contains("CppOptions"), "{out}");
+}
