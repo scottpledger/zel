@@ -660,38 +660,7 @@ impl ActionListener for ActionObserver {
                     }
                     // A tree artifact or source directory: record every file in it.
                     Ok(m) if m.is_dir() => {
-                        let mut files = Vec::new();
-                        let mut stack = vec![(full.clone(), String::new())];
-                        while let Some((dir, rel)) = stack.pop() {
-                            let Ok(rd) = std::fs::read_dir(&dir) else {
-                                continue;
-                            };
-                            for entry in rd.flatten() {
-                                let name = entry.file_name().to_string_lossy().into_owned();
-                                let rel_path = if rel.is_empty() {
-                                    name
-                                } else {
-                                    format!("{rel}/{name}")
-                                };
-                                let p = entry.path();
-                                match std::fs::metadata(&p) {
-                                    Ok(fm) if fm.is_dir() => stack.push((p, rel_path)),
-                                    Ok(fm) if fm.is_file() => {
-                                        if let Ok(h) = digest_fn.hex_file(&p) {
-                                            files.push(SpawnFile {
-                                                path: rel_path,
-                                                hash: h,
-                                                size: fm.len() as i64,
-                                                ..Default::default()
-                                            });
-                                        }
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        files.sort_by(|a, b| a.path.cmp(&b.path));
-                        f.dir_files = Some(files);
+                        f.dir_files = walk_exec_log_dir(&full, &digest_fn);
                     }
                     Err(_) => {
                         if let Ok(t) = std::fs::read_link(&full) {
@@ -3541,6 +3510,51 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
     }
 }
 
+/// Lists the regular files below `root` (following symlinks, each directory once) with digests,
+/// sorted by relative path. `None` when a directory cannot be read.
+fn walk_exec_log_dir(
+    root: &std::path::Path,
+    digest_fn: &zel_exec::digest::DigestFunction,
+) -> Option<Vec<SpawnFile>> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut stack = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, rel)) = stack.pop() {
+        // A symlink to an ancestor would otherwise be walked forever.
+        if !seen.insert(std::fs::canonicalize(&dir).ok()?) {
+            continue;
+        }
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let p = entry.path();
+            match std::fs::metadata(&p) {
+                Ok(fm) if fm.is_dir() => stack.push((p, rel_path)),
+                Ok(fm) if fm.is_file() => {
+                    // An unreadable file is still listed, as a top-level input would be.
+                    let (hash, size) = match digest_fn.hex_file(&p) {
+                        Ok(h) => (h, fm.len() as i64),
+                        Err(_) => (String::new(), 0),
+                    };
+                    files.push(SpawnFile {
+                        path: rel_path,
+                        hash,
+                        size,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(files)
+}
+
 fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
     if raw == "~" {
         if let Ok(home) = std::env::var("HOME") {
@@ -3569,6 +3583,26 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn exec_log_dir_walk_terminates_on_symlink_cycles() {
+        let root = std::env::temp_dir().join(format!("zel-dirwalk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f.txt"), "hi").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, "a/b/f.txt");
+        assert!(walk_exec_log_dir(
+            &root.join("missing"),
+            &zel_exec::digest::server_digest_function()
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn critical_path_item_is_stripped_from_elapsed_time_lines() {
