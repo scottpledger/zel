@@ -2647,7 +2647,7 @@ mod tests {
             tree_before.clone(),
             tree_fmt.clone(),
             tree_pos.clone(),
-            tree_short.clone(),
+            tree_short,
         ];
         ungrouped.outputs.push(art("a/ungrouped.out"));
         let lowered_ungrouped = ungrouped.expand_command_line(&list_dir).unwrap().lower();

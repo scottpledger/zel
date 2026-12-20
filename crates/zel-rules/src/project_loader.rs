@@ -58,7 +58,7 @@ pub fn find_project_file(
             let file = package_dir.get_relative_str("PROJECT.scl");
             match ProjectInput::read(lookup.fs.as_ref(), &file)? {
                 ProjectInput::File(_) => {
-                    let p = PackageIdentifier::create(pkg.repository().clone(), path.clone())
+                    let p = PackageIdentifier::create(pkg.repository().clone(), path)
                         .map_err(|e| e.to_string())?;
                     return Ok(Some(
                         Label::create(p, "PROJECT.scl").map_err(|e| e.to_string())?,
@@ -184,7 +184,7 @@ pub fn load_project_configs(
                     );
                 }
                 return Ok((
-                    label.clone(),
+                    label,
                     ProjectConfigs {
                         enforcement_policy: parse_enforcement(get("enforcement_policy"), &file)?,
                         buildable_units: units,
@@ -250,7 +250,7 @@ pub fn load_project_configs(
                     }
                 }
                 return Ok((
-                    label.clone(),
+                    label,
                     ProjectConfigs {
                         enforcement_policy: parse_enforcement(
                             s.fields.get("enforcement_policy"),

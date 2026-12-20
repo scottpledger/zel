@@ -1175,7 +1175,7 @@ mod tests {
     fn framing_and_parser_handle_split_chunks() {
         let a = frame_message(b"hello");
         let b = frame_message(b"");
-        let mut all = a.clone();
+        let mut all = a;
         all.extend(&b);
         let mut p = MessageParser::default();
         for ch in all.chunks(3) {
@@ -1230,7 +1230,7 @@ mod tests {
         assert_eq!(parsed.message, "missing input");
 
         // Adding an unexpected sibling detail disqualifies is_missing_blobs_error.
-        let mut mixed = parsed.clone();
+        let mut mixed = parsed;
         mixed.details.push(AnyMsg {
             type_url: "type.googleapis.com/google.rpc.QuotaFailure".into(),
             value: vec![],
@@ -1437,7 +1437,7 @@ mod tests {
             release_rx: Mutex::new(Some(release_rx)),
         });
         let ch = Arc::new(Channel::with_config(
-            connector.clone(),
+            connector,
             ChannelConfig {
                 max_connections: 2,
                 max_concurrency_per_connection: 1,

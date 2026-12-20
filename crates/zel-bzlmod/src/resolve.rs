@@ -542,7 +542,7 @@ impl Ctx<'_> {
                     ));
                 }
             };
-            let dir2 = dir.clone();
+            let dir2 = dir;
             let opts = ModuleFileOptions {
                 key: key.clone(),
                 ignore_dev_deps: true,
@@ -783,7 +783,7 @@ fn eval_root(
             Some(i) => r.module.extension_usages.remove(i),
             None => ExtensionUsage {
                 bzl_file: "//:MODULE.bazel".into(),
-                extension_name: ext.clone(),
+                extension_name: ext,
                 isolation_key: None,
                 proxies: vec![],
                 tags: vec![],

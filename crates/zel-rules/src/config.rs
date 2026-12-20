@@ -1271,7 +1271,7 @@ pub(crate) fn toolchain(n: &Nctx) -> Result<ConfiguredTarget, String> {
     };
     let resolved_ty = match tt_fields.get("type_label") {
         Some(Value::Label(l)) => l.clone(),
-        _ => ty.clone(),
+        _ => ty,
     };
     let check_constraints = |attr_key: &str,
                              desc: &str,

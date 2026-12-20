@@ -337,7 +337,7 @@ fn action_key_covers_command_env_and_inputs() {
     );
     assert!(!run(&c, &w, &cache, &opts).cache_hit);
     // Env change.
-    let mut d = c.clone();
+    let mut d = c;
     if let ActionAnalysisMetadata::SpawnAction { env, .. } = &mut d {
         env.insert("X".into(), "1".into());
     }
@@ -927,7 +927,7 @@ fn run_java_compile_script(
         *java_compile = Some(Box::new(zel_analysis::JavaCompileSpec {
             classpath_mode: "BAZEL".into(),
             classpath_arg_index: 1,
-            classpath_params_path: params.clone(),
+            classpath_params_path: params,
             transitive_inputs: vec!["pkg/a.jar".into(), "pkg/b.jar".into()],
             direct_jars: vec!["pkg/a.jar".into()],
             dependency_artifacts: vec!["bazel-out/k8-fastbuild/bin/pkg/a.jdeps".into()],
@@ -1450,7 +1450,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         lcov_merger: None,
         coverage_manifest: None,
         zip_undeclared_outputs: false,
-        setup_script: setup.clone(),
+        setup_script: setup,
         kill_delay_ms: Some(200),
         test_tmpdir: None,
         check_sharding_support: false,
@@ -1683,7 +1683,7 @@ exit 0
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
-        xml_generator: Some(gen.clone()),
+        xml_generator: Some(gen),
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();
@@ -1854,7 +1854,7 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
     let spec = TestSpec {
         label: "//pkg:flaky".into(),
         exe_runfiles_path: "pkg/flaky.sh".into(),
-        exe_path: bin.clone(),
+        exe_path: bin,
         runfiles_dir: er.join("pkg/flaky.runfiles"),
         exec_root: er.to_path_buf(),
         workspace_name: "_main".into(),

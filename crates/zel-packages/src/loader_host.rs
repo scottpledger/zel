@@ -959,7 +959,7 @@ impl PackageLoader {
                 ))));
             }
             "exec_group" => {
-                let mut f = kw.clone();
+                let mut f = kw;
                 f.insert("_exec_group".into(), Value::Bool(true));
                 return Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "exec_group"))));
             }
@@ -1785,7 +1785,7 @@ impl PackageLoader {
             }
         };
         let mut visibility = explicit_vis
-            .clone()
+            
             .unwrap_or_else(|| vec![Label::parse_canonical("//visibility:public").unwrap()]);
         if let Some((_, def_pkg, _)) = s.macro_stack.last() {
             visibility = crate::pkg_spec::concat_visibility_with_package(&visibility, def_pkg);
@@ -2815,7 +2815,7 @@ impl PackageLoader {
         }
         s.targets.insert(name.clone(), Target::Rule(rule));
         s.rule_order.push(name.clone());
-        s.target_locations.insert(name, rule_loc.clone());
+        s.target_locations.insert(name, rule_loc);
         s.any_target_declared = true;
         for e in soft_errors {
             s.error(Some(loc.clone()), e);
@@ -4935,7 +4935,7 @@ impl PackageLoader {
                 };
                 let site = Label::create(loc_pkg, "__pkg__").unwrap();
                 let mut out: Vec<Label> = if parsed.contains(&public) {
-                    vec![public.clone()]
+                    vec![public]
                 } else {
                     let mut o: Vec<Label> =
                         parsed.iter().filter(|l| **l != private).cloned().collect();

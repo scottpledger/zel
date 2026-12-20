@@ -1692,7 +1692,7 @@ tree_writer = rule(implementation = _impl)
     .unwrap();
 
     let lc = LoaderConfig::new(
-        fs.clone() as Arc<dyn FileSystem>,
+        fs as Arc<dyn FileSystem>,
         Arc::new(SimpleRepoResolver::new(ws)),
     );
     let resolver = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
@@ -1832,7 +1832,7 @@ tree_flag_rule = rule(implementation = _impl)
     .unwrap();
 
     let lc = LoaderConfig::new(
-        fs.clone() as Arc<dyn FileSystem>,
+        fs as Arc<dyn FileSystem>,
         Arc::new(SimpleRepoResolver::new(ws)),
     );
     let resolver = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());

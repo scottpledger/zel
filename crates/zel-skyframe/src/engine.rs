@@ -1474,7 +1474,7 @@ impl InMemoryMemoizingEvaluator {
                     n.dirty = Dirty::NeedsRebuild;
                     return Some(true);
                 }
-                Self::wait_on(core, key, waiting, HashSet::new(), groups.clone());
+                Self::wait_on(core, key, waiting, HashSet::new(), groups);
                 return Some(false);
             }
             // Verified clean: nothing changed, keep the value (no function call).

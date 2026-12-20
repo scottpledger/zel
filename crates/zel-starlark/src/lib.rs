@@ -2207,7 +2207,7 @@ impl EvalContext {
                         )))
                     }
                     "same_package_label" | "relative" => {
-                        Ok(self.bound_method(Value::Label(l.clone()), attr, loc))
+                        Ok(self.bound_method(Value::Label(l), attr, loc))
                     }
                     _ => Err(StarlarkError(format!(
                         "{loc}: Label has no attribute '{attr}'"
@@ -2223,7 +2223,7 @@ impl EvalContext {
                 match found {
                     Some(v) => Ok(v),
                     None if eval::builtins::DICT_METHODS.contains(&attr) => {
-                        Ok(self.bound_method(Value::Dict(d.clone()), attr, loc))
+                        Ok(self.bound_method(Value::Dict(d), attr, loc))
                     }
                     None => Err(StarlarkError(format!(
                         "{loc}: 'dict' value has no field or method '{attr}'"

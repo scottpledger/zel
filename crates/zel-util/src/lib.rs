@@ -743,8 +743,8 @@ mod exit_code_tests {
         assert_eq!(DetailedExitCode::priority(None), 0);
         assert_eq!(DetailedExitCode::priority(Some(&infra)), 4);
         assert_eq!(DetailedExitCode::priority(Some(&plain)), 3);
-        let c = DetailedExitCode::choose_more_important(Some(plain.clone()), Some(infra.clone()));
-        assert_eq!(c, Some(infra.clone()));
+        let c = DetailedExitCode::choose_more_important(Some(plain), Some(infra.clone()));
+        assert_eq!(c, Some(infra));
         // Ties keep the first.
         let a = DetailedExitCode::from_exit_code(ExitCode::BUILD_FAILURE);
         let b = DetailedExitCode::from_exit_code(ExitCode::TESTS_FAILED);

@@ -872,7 +872,7 @@ fn bzl_load_visibility_and_extension_checks() {
         "load('@repo//lib:bar.bzl', 'Y')\n",
     );
 
-    let mut resolver = SimpleRepoResolver::new(root.clone());
+    let mut resolver = SimpleRepoResolver::new(root);
     resolver.external.insert("repo+".into(), ext);
     resolver
         .apparent
@@ -1321,8 +1321,8 @@ make_analysis_test(name = "my_check", dep = ":c")
 "#,
     );
 
-    let resolver = SimpleRepoResolver::new(root.clone());
-    let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+    let resolver = SimpleRepoResolver::new(root);
+    let mut cfg = LoaderConfig::new(fs, Arc::new(resolver));
     cfg.use_prelude = false;
     let loader = PackageLoader::new(cfg);
     let pkg = loader
@@ -1699,7 +1699,7 @@ fn bazel9_removed_bzl_symbols_and_autoload_externally() {
     );
 
     // 7. Unknown symbol in --incompatible_autoload_externally fails package load.
-    let mut cfg = LoaderConfig::new(fs.clone(), make_resolver());
+    let mut cfg = LoaderConfig::new(fs, make_resolver());
     cfg.use_prelude = false;
     cfg.incompatible_autoload_externally = vec!["+nonexistent_symbol".to_string()];
     let loader = PackageLoader::new(cfg);

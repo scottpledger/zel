@@ -1129,7 +1129,7 @@ impl Rt {
             let mut st = self.state.lock().unwrap();
             if st.loading.contains(&key) {
                 let mut chain = st.loading.clone();
-                chain.push(key.clone());
+                chain.push(key);
                 return Err(format!("cycle in load graph: {}", chain.join(" -> ")));
             }
             st.loading.push(key.clone());
@@ -2224,7 +2224,7 @@ impl Rt {
                     name: name.clone(),
                     bzl_file: def.bzl_file.clone(),
                     rule_name: def.name.clone(),
-                    attr_defs: def.attrs.clone(),
+                    attr_defs: def.attrs,
                     kw: attrs,
                 };
                 let call_loc = _ctx.call_location.clone();

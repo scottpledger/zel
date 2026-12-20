@@ -3526,7 +3526,7 @@ mod tests {
         // The sandbox directory is named by the process-wide spawn execution id (not necessarily 1
         // when other tests ran first).
         let cmd = res.executed_command.unwrap();
-        let cwd = cmd.cwd.clone();
+        let cwd = cmd.cwd;
         assert!(
             cwd.contains("processwrapper-sandbox/") && cwd.ends_with("/execroot/ws"),
             "{cwd}"
@@ -3616,7 +3616,7 @@ mod tests {
         assert!(w.contains(&tmpd.to_string_lossy().to_string()));
         assert!(w.contains(&extra.to_string_lossy().to_string()));
         // A TEST_TMPDIR that does not exist outside the exec root is an error.
-        let mut env2 = env.clone();
+        let mut env2 = env;
         env2.insert("TEST_TMPDIR".into(), "/definitely/not/here".into());
         let e = r.writable_dirs(&er, &env2).unwrap_err();
         assert!(e
@@ -3963,7 +3963,7 @@ mod tests {
         let r = darwin_runner(&root, &er, opts);
         let res = r.exec(&spawn("echo hi > o", &[], &["o"])).unwrap();
         assert!(res.is_ok());
-        let cwd = res.executed_command.unwrap().cwd.clone();
+        let cwd = res.executed_command.unwrap().cwd;
         // `<sandbox>/darwin-sandbox/<id>/execroot/ws` -> the profile sits next to `execroot`.
         let profile = Path::new(&cwd)
             .parent()

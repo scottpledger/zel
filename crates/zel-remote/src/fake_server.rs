@@ -467,7 +467,7 @@ impl FakeReapiServer {
         let fault = {
             let mut g = self.sh.inner.lock().unwrap();
             *g.counts.entry(path.clone()).or_insert(0) += 1;
-            g.last_headers.insert(path.clone(), headers.clone());
+            g.last_headers.insert(path.clone(), headers);
             match g.faults.iter().position(|(m, _)| path.contains(m.as_str())) {
                 Some(i) => g.faults.remove(i).map(|f| f.1),
                 None => None,
@@ -889,8 +889,7 @@ impl FakeReapiServer {
                     let mut g = self.sh.inner.lock().unwrap();
                     if let Some(n) = g.fail_next_write_after.take() {
                         let keep = n.min(data.len());
-                        g.partial_writes
-                            .insert(resource.clone(), data[..keep].to_vec());
+                        g.partial_writes.insert(resource, data[..keep].to_vec());
                         return Err(GrpcStatus::new(14, "injected mid-stream failure"));
                     }
                     g.partial_writes.remove(&resource);
@@ -1251,7 +1250,7 @@ fn respond(st: &Stream, res: Result<Vec<Vec<u8>>, GrpcStatus>) -> io::Result<()>
                 let rpc_st = RpcStatus {
                     code: e.code,
                     message: e.message.clone(),
-                    details: e.details.clone(),
+                    details: e.details,
                 };
                 hdrs.push((
                     "grpc-status-details-bin".into(),

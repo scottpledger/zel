@@ -1167,7 +1167,7 @@ fn java_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
             None => format!("{rel}-class"),
         };
         output = st.derived(PathFragment::create(&new_rel));
-        let mut rjars = resource_jars.clone();
+        let mut rjars = resource_jars;
         rjars.push(output.clone());
         let mut res_pairs: Vec<(String, Artifact)> = Vec::new();
         for r in &resources {
@@ -1615,7 +1615,7 @@ fn java_resource_jar_action(
     inputs.extend(additional_inputs.iter().cloned());
     inputs.extend(classpath_resources.iter().cloned());
     add_files_to_run_inputs(fields, &mut inputs);
-    a.tools = vec![exe.clone()];
+    a.tools = vec![exe];
     a.inputs = dedup(inputs);
     a.outputs = vec![output.clone()];
     a.use_default_shell_env = true;
@@ -1835,7 +1835,7 @@ mod java_compile_lowering_tests {
         let pre = &compile.outputs[0];
         assert_eq!(pre.root_relative_path.path_string(), "pkg/lib-pre-optimization.jar");
         let opt = actions.iter().find(|a| a.mnemonic == "Proguard").unwrap();
-        assert_eq!(opt.outputs, vec![output.clone()]);
+        assert_eq!(opt.outputs, vec![output]);
         assert!(opt.inputs.contains(pre) && opt.inputs.contains(&config));
         let ActionKind::Spawn { executable, arguments, .. } = &opt.kind else { panic!("expected spawn") };
         assert_eq!(executable, "tools/proguard");
@@ -1991,7 +1991,7 @@ mod java_compile_lowering_tests {
         let lib_lbl = Label::parse_canonical("//pkg:multi_lib").unwrap();
         let jar_a = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/a.jar"), lib_lbl.clone());
         let jar_b = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/b.jar"), lib_lbl.clone());
-        let mut multi_lib = ConfiguredTarget::new(lib_lbl.clone(), cfg.clone(), "java_library".into());
+        let mut multi_lib = ConfiguredTarget::new(lib_lbl, cfg.clone(), "java_library".into());
         multi_lib.default_info = crate::DefaultInfo {
             files: vec![jar_a.clone(), jar_b.clone()],
             executable: None,
@@ -2005,9 +2005,9 @@ mod java_compile_lowering_tests {
         let bin_lbl = Label::parse_canonical("//pkg:helper_bin").unwrap();
         let bin_jar = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/helper_bin.jar"), bin_lbl.clone());
         let bin_exe = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/helper_bin"), bin_lbl.clone());
-        let mut helper_bin = ConfiguredTarget::new(bin_lbl.clone(), cfg.clone(), "java_binary".into());
+        let mut helper_bin = ConfiguredTarget::new(bin_lbl, cfg.clone(), "java_binary".into());
         helper_bin.default_info = crate::DefaultInfo {
-            files: vec![bin_jar.clone(), bin_exe.clone()],
+            files: vec![bin_jar, bin_exe.clone()],
             executable: Some(bin_exe.clone()),
             ..Default::default()
         };
@@ -2015,10 +2015,10 @@ mod java_compile_lowering_tests {
         let impl_bin_lbl = Label::parse_canonical("//pkg:impl_bin").unwrap();
         let impl_jar = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/impl_bin.jar"), impl_bin_lbl.clone());
         let impl_exe = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/impl_bin"), impl_bin_lbl.clone());
-        let mut impl_bin = ConfiguredTarget::new(impl_bin_lbl.clone(), cfg.clone(), "java_binary".into());
+        let mut impl_bin = ConfiguredTarget::new(impl_bin_lbl, cfg.clone(), "java_binary".into());
         impl_bin.default_info = crate::DefaultInfo {
             files: vec![impl_jar, impl_exe.clone()],
-            executable: Some(impl_exe.clone()),
+            executable: Some(impl_exe),
             ..Default::default()
         };
 
@@ -2027,8 +2027,8 @@ mod java_compile_lowering_tests {
         let src_bin_exe = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/src_bin"), src_bin_lbl.clone());
         let mut src_bin = ConfiguredTarget::new(src_bin_lbl, cfg.clone(), "java_binary".into());
         src_bin.default_info = crate::DefaultInfo {
-            files: vec![src_bin_jar.clone(), src_bin_exe.clone()],
-            executable: Some(src_bin_exe.clone()),
+            files: vec![src_bin_jar, src_bin_exe.clone()],
+            executable: Some(src_bin_exe),
             ..Default::default()
         };
 
@@ -2038,7 +2038,7 @@ mod java_compile_lowering_tests {
         let mut data_bin = ConfiguredTarget::new(data_bin_lbl, cfg.clone(), "java_binary".into());
         data_bin.default_info = crate::DefaultInfo {
             files: vec![data_jar, data_exe.clone()],
-            executable: Some(data_exe.clone()),
+            executable: Some(data_exe),
             ..Default::default()
         };
 
@@ -2061,7 +2061,7 @@ mod java_compile_lowering_tests {
             ("data".to_string(), vec![Arc::new(data_bin)]),
             ("resources".to_string(), vec![Arc::new(res_ct)]),
         ]);
-        st_inner.predeclared = vec![out_art.clone()];
+        st_inner.predeclared = vec![out_art];
         st_inner.attr_struct = Value::Struct(Arc::new(StructValue::new(BTreeMap::from([
             (
                 "javacopts".to_string(),

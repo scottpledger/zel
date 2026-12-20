@@ -429,7 +429,7 @@ fn executable_actions(
                 executable: format!("{tools_prefix}/tools/test/test-setup.sh"),
                 arguments: vec![zel_analysis::CommandLineArgs {
                     deferred: None,
-                    args: vec![short.clone()],
+                    args: vec![short],
                     param_file: None,
                 }],
                 shell_command: None,

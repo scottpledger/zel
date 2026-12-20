@@ -240,7 +240,7 @@ mod py_native_tests {
         let tool = target("tool", &["pkg/tool.data", "pkg/tool with space"], Some("pkg/tool with space"));
         let extra = target("extra", &["pkg/extra.data", "pkg/extra"], Some("pkg/extra"));
         state.make_vars.insert("VAR".into(), "value".into());
-        state.deps.insert("tools".into(), vec![tool.clone()]);
+        state.deps.insert("tools".into(), vec![tool]);
         for attr in ["srcs", "deps", "implementation_deps", "data"] {
             state.deps.insert(attr.into(), vec![target(attr, &[&format!("pkg/{attr}.txt")], None)]);
         }

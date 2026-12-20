@@ -2484,7 +2484,7 @@ impl crate::MapDirectoryExpander for StarlarkMapDirectoryExpander {
             .location
             .clone()
             .unwrap_or_else(|| "BUILD".to_string());
-        let tcall2 = tcall.clone();
+        let tcall2 = tcall;
         ectx.host = Some(Arc::new(move |c, name, mut pos, kw| {
             if let Some(rest) = name.strip_prefix("method:") {
                 let (kind, method) = rest.split_once('.').unwrap_or((rest, ""));
@@ -3099,7 +3099,7 @@ fn eval_template_ctx_method(
                 is_constant_metadata: false,
                 exec_path: dir.exec_path.get_relative_str(&norm),
                 root_relative_path: dir.root_relative_path.get_relative_str(&norm),
-                owner_label: dir.owner_label.clone(),
+                owner_label: dir.owner_label,
             };
             st.declared_files
                 .lock()

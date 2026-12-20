@@ -1319,7 +1319,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         )
     };
     let rule_dir = if pkg.path_string().is_empty() {
-        repo_bin_dir.clone()
+        repo_bin_dir
     } else {
         format!("{repo_bin_dir}/{}", pkg.path_string())
     };
@@ -1516,7 +1516,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
             } else {
                 (
                     "powershell.exe".to_string(),
-                    vec!["-Command".to_string(), expanded_cmd.clone()],
+                    vec!["-Command".to_string(), expanded_cmd],
                     None,
                     false,
                 )
@@ -1554,7 +1554,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
                         "/V:ON".to_string(),
                         "/D".to_string(),
                         "/C".to_string(),
-                        expanded_cmd.clone(),
+                        expanded_cmd,
                     ],
                     None,
                     false,
