@@ -1553,16 +1553,50 @@ fn log_workspace_event(
     let (kind, details) = match member {
         "execute" => {
             let mut m = Msg::new("workspace_log.ExecuteEvent");
-            for a in strs("arguments") {
-                m.set_str("arguments", a);
+            // Paths and labels are logged as the resolved paths that actually run.
+            if let Some(v) = kwr.get("arguments") {
+                for item in zel_starlark::eval::builtins::value_to_sequence(v).unwrap_or_default() {
+                    match item {
+                        Value::String(a) => {
+                            m.set_str("arguments", a);
+                        }
+                        Value::Host(k, p) if k == "path" => {
+                            m.set_str("arguments", p);
+                        }
+                        Value::Label(l) => {
+                            if let Ok(p) = data.resolve(rt, &Value::Label(l)) {
+                                m.set_str("arguments", p.display().to_string());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
             }
             let timeout = match kwr.get("timeout") {
                 Some(Value::Int(i)) => i.to_i64().unwrap_or(600),
                 _ => 600,
             };
             m.set_int("timeout_seconds", timeout);
-            for (k, v) in dict("environment") {
-                put(&mut m, "environment", &k, &v);
+            // The environment the process runs with: the client environment plus overrides,
+            // where `None` removes a variable.
+            let mut env = rt.opts.client_env.clone();
+            if let Some(Value::Dict(d)) = kwr.get("environment") {
+                for (k, v) in &d.lock().unwrap().entries {
+                    if let Value::String(ks) = k {
+                        match v {
+                            Value::None => {
+                                env.remove(ks);
+                            }
+                            Value::String(vs) => {
+                                env.insert(ks.clone(), vs.clone());
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for (k, v) in &env {
+                put(&mut m, "environment", k, v);
             }
             m.set_bool("quiet", flag("quiet", true));
             let wd = match kwr.get("working_directory") {
@@ -1943,7 +1977,7 @@ fn dispatch_object_inner(
             "os" => {
                 if crate::workspace_log::enabled() {
                     crate::workspace_log::write(&crate::workspace_log::event(
-                        &ctx.last_call_loc.to_string(),
+                        &ctx.call_location,
                         &match (&data.kind, &data.extension_id) {
                             (CtxKind::Module, Some(id)) => {
                                 format!("module extension {} in {id}", data.name)
