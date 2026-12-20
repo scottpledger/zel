@@ -1222,7 +1222,10 @@ impl BuildObserver {
                 } else {
                     path
                 };
-                let deps = match get("experimental_execution_graph_log_dep_type").as_deref() {
+                let deps = match get("experimental_execution_graph_log_dep_type")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
                     Some("all") => ExecutionGraphDeps::All,
                     Some("runfiles") => ExecutionGraphDeps::Runfiles,
                     _ => ExecutionGraphDeps::None,
