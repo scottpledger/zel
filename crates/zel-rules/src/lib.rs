@@ -26,6 +26,7 @@ pub mod failure;
 mod legacy;
 mod native;
 pub mod platform_mapping;
+pub mod project_flags;
 pub mod resolver;
 pub mod starlark_options;
 pub mod toolchain;
