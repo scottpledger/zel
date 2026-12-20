@@ -33,6 +33,8 @@ pub struct ExecLogOptions {
     pub binary_file: Option<String>,
     pub compact_file: Option<String>,
     pub include_spawn_metrics: bool,
+    /// `--execution_log_sort` (default true): sort the JSON/binary logs with `StableSort`.
+    pub sort: bool,
     pub hash_function_name: String,
 }
 
@@ -51,6 +53,10 @@ impl ExecLogOptions {
                 .or_else(|| ne("experimental_execution_log_compact_file")),
             include_spawn_metrics: !matches!(
                 get("experimental_execution_log_spawn_metrics").as_deref(),
+                Some("false") | Some("0") | Some("no")
+            ),
+            sort: !matches!(
+                get("execution_log_sort").as_deref(),
                 Some("false") | Some("0") | Some("no")
             ),
             hash_function_name: get("digest_function")
@@ -206,6 +212,84 @@ impl SpawnRecord {
     }
 }
 
+fn str_values(m: &Msg, name: &str) -> Vec<String> {
+    m.values(name)
+        .iter()
+        .filter_map(|v| match v {
+            zel_proto::dynamic::Value::Str(s) => Some(s.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `StableSort.stableSort`: a producer of an input sorts before its consumer; otherwise spawns
+/// sort by their first listed output (`1_<path>`), or by their stable content (`2_<text>`).
+pub fn stable_sort(inputs: Vec<Msg>) -> Vec<Msg> {
+    use std::cmp::Reverse;
+    use std::collections::{BTreeSet, BinaryHeap};
+    let key = |m: &Msg| -> String {
+        if let Some(first) = str_values(m, "listed_outputs").into_iter().next() {
+            return format!("1_{first}");
+        }
+        let mut stripped = Msg::new("tools.protos.SpawnExec");
+        for a in str_values(m, "command_args") {
+            stripped.set_str("command_args", a);
+        }
+        for e in m.get_msgs("environment_variables") {
+            stripped.set_msg("environment_variables", e.clone());
+        }
+        if let Some(p) = m.get_msg("platform") {
+            stripped.set_msg("platform", p.clone());
+        }
+        for i in m.get_msgs("inputs") {
+            stripped.set_msg("inputs", i.clone());
+        }
+        stripped.set_str("mnemonic", m.get_str("mnemonic"));
+        format!("2_{}", stripped.to_text())
+    };
+    let mut producers: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, m) in inputs.iter().enumerate() {
+        for o in m.get_msgs("actual_outputs") {
+            producers
+                .entry(o.get_str("path").to_string())
+                .or_default()
+                .push(i);
+        }
+    }
+    let keys: Vec<String> = inputs.iter().map(key).collect();
+    let mut blocked_by: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); inputs.len()];
+    let mut blocking: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); inputs.len()];
+    let mut queue: BinaryHeap<Reverse<(String, usize)>> = BinaryHeap::new();
+    for (i, m) in inputs.iter().enumerate() {
+        let mut blocked = false;
+        for f in m.get_msgs("inputs") {
+            for &b in producers.get(f.get_str("path")).into_iter().flatten() {
+                blocked_by[i].insert(b);
+                blocking[b].insert(i);
+                blocked = true;
+            }
+        }
+        if !blocked {
+            queue.push(Reverse((keys[i].clone(), i)));
+        }
+    }
+    let mut order = Vec::with_capacity(inputs.len());
+    while let Some(Reverse((_, cur))) = queue.pop() {
+        order.push(cur);
+        for &b in &blocking[cur].clone() {
+            blocked_by[b].remove(&cur);
+            if blocked_by[b].is_empty() {
+                queue.push(Reverse((keys[b].clone(), b)));
+            }
+        }
+    }
+    // Spawns caught in a dependency cycle are never unblocked; keep them rather than drop them.
+    let emitted: std::collections::HashSet<usize> = order.iter().copied().collect();
+    order.extend((0..inputs.len()).filter(|i| !emitted.contains(i)));
+    let mut slots: Vec<Option<Msg>> = inputs.into_iter().map(Some).collect();
+    order.into_iter().filter_map(|i| slots[i].take()).collect()
+}
+
 fn delimited(m: &Msg) -> Vec<u8> {
     let body = m.encode_to_vec();
     let mut out = Vec::with_capacity(body.len() + 5);
@@ -245,6 +329,8 @@ pub struct ExecutionLogWriter {
     binary: Mutex<Option<Box<dyn Write + Send>>>,
     compact: Mutex<Compact>,
     compact_path: Option<String>,
+    /// Spawns held back for `StableSort` when `--execution_log_sort` is on.
+    pending: Mutex<Vec<Msg>>,
     invocation_id: String,
     errors: Mutex<Vec<String>>,
 }
@@ -269,6 +355,7 @@ impl ExecutionLogWriter {
             json: Mutex::new(open(&opts.json_file)?),
             binary: Mutex::new(open(&opts.binary_file)?),
             compact_path: opts.compact_file.clone(),
+            pending: Mutex::new(Vec::new()),
             compact: Mutex::new(Compact {
                 entries: Vec::new(),
                 next_id: 1,
@@ -288,6 +375,17 @@ impl ExecutionLogWriter {
     /// Logs one spawn to every enabled format.
     pub fn log(&self, rec: &SpawnRecord) {
         let exec = rec.to_spawn_exec(&self.opts);
+        if self.opts.sort && (self.opts.json_file.is_some() || self.opts.binary_file.is_some()) {
+            self.pending.lock().unwrap().push(exec);
+        } else {
+            self.write_expanded(&exec);
+        }
+        if self.compact_path.is_some() {
+            self.log_compact(rec);
+        }
+    }
+
+    fn write_expanded(&self, exec: &Msg) {
         if let Some(w) = self.json.lock().unwrap().as_mut() {
             let mut line = exec.to_json();
             line.push('\n');
@@ -296,12 +394,9 @@ impl ExecutionLogWriter {
             }
         }
         if let Some(w) = self.binary.lock().unwrap().as_mut() {
-            if let Err(e) = w.write_all(&delimited(&exec)).and_then(|_| w.flush()) {
+            if let Err(e) = w.write_all(&delimited(exec)).and_then(|_| w.flush()) {
                 self.err(e);
             }
-        }
-        if self.compact_path.is_some() {
-            self.log_compact(rec);
         }
     }
 
@@ -442,6 +537,7 @@ impl ExecutionLogWriter {
     pub fn discard(&self) {
         *self.json.lock().unwrap() = None;
         *self.binary.lock().unwrap() = None;
+        self.pending.lock().unwrap().clear();
         for p in [
             &self.opts.json_file,
             &self.opts.binary_file,
@@ -456,6 +552,10 @@ impl ExecutionLogWriter {
 
     /// Flushes everything; the compact log is written (zstd framed) on close. Returns errors.
     pub fn close(&self) -> Vec<String> {
+        let pending = std::mem::take(&mut *self.pending.lock().unwrap());
+        for exec in stable_sort(pending) {
+            self.write_expanded(&exec);
+        }
         if let Some(p) = &self.compact_path {
             let c = self.compact.lock().unwrap();
             if let Err(e) = std::fs::write(p, zstd_store(&c.entries)) {
@@ -518,12 +618,41 @@ mod tests {
     }
 
     #[test]
+    fn stable_sort_orders_producers_first_then_by_first_output() {
+        let spawn = |out: &str, input: Option<&str>, produces: &str| {
+            let mut m = Msg::new("tools.protos.SpawnExec");
+            m.set_str("listed_outputs", out);
+            if let Some(i) = input {
+                let mut f = Msg::new("tools.protos.File");
+                f.set_str("path", i);
+                m.set_msg("inputs", f);
+            }
+            let mut f = Msg::new("tools.protos.File");
+            f.set_str("path", produces);
+            m.set_msg("actual_outputs", f);
+            m
+        };
+        let sorted = stable_sort(vec![
+            spawn("b", Some("z"), "b"),
+            spawn("z", None, "z"),
+            spawn("a", None, "a"),
+        ]);
+        let order: Vec<String> = sorted
+            .iter()
+            .map(|m| str_values(m, "listed_outputs")[0].clone())
+            .collect();
+        // `b` consumes `z`, so it follows it even though it sorts before it.
+        assert_eq!(order, ["a", "z", "b"]);
+    }
+
+    #[test]
     fn json_binary_and_compact_logs() {
         let opts = ExecLogOptions {
             json_file: Some(tmp("l.json")),
             binary_file: Some(tmp("l.bin")),
             compact_file: Some(tmp("l.zst")),
             include_spawn_metrics: true,
+            sort: true,
             hash_function_name: "SHA256".into(),
         };
         let w = ExecutionLogWriter::open(opts.clone(), "inv-1").unwrap();

@@ -968,7 +968,7 @@ impl BuildObserver {
         .count();
         if exec_formats > 1 {
             setup_errors.push(
-                "--execution_log_binary_file, --execution_log_json_file and --execution_log_compact_file are mutually exclusive"
+                "Must specify at most one of --execution_log_binary_file, --execution_log_json_file and --execution_log_compact_file"
                     .to_string(),
             );
             exec_opts.json_file = None;
@@ -988,8 +988,14 @@ impl BuildObserver {
         ] {
             if let Some(p) = f.as_mut() {
                 // Bazel does no `~` expansion here: relative paths are plain client-cwd paths.
+                // `SpawnLogModule.getAbsolutePath`: `%workspace%` is the workspace root.
+                let raw = if workspace_dir.is_empty() {
+                    p.clone()
+                } else {
+                    p.replace("%workspace%", workspace_dir)
+                };
                 *p = std::path::Path::new(exec_base)
-                    .join(&*p)
+                    .join(raw)
                     .to_string_lossy()
                     .into_owned();
             }
@@ -4227,7 +4233,7 @@ mod tests {
         assert!(obs_both
             .take_setup_errors()
             .iter()
-            .any(|e| e.contains("mutually exclusive")));
+            .any(|e| e.contains("Must specify at most one of")));
         let one = ParsedCommandOptions::parse_for_command(
             "build",
             &["--execution_log_json_file=zel_el_cwd_test.json".to_string()],
@@ -4246,6 +4252,23 @@ mod tests {
         assert!(obs_one.actions.exec_log.is_some());
         assert!(cwd.join("zel_el_cwd_test.json").exists());
         let _ = std::fs::remove_file(cwd.join("zel_el_cwd_test.json"));
+        let ws = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=%workspace%/zel_el_ws_test.json".to_string()],
+        )
+        .unwrap();
+        let obs_ws = BuildObserver::new_with_fallback_invocation_id(
+            Some(&ws),
+            "build",
+            &ob,
+            cwd.to_str().unwrap(),
+            "/nonexistent-cwd",
+            None,
+            &env,
+        );
+        assert!(obs_ws.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_ws_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_ws_test.json"));
         assert_eq!(obs_auto.reporter.invocation_id(), obs_auto.invocation_id());
         assert!(is_valid_uuid_v4(obs_auto.build_request_id()));
         assert_eq!(
