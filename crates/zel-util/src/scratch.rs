@@ -32,9 +32,10 @@ pub struct ScratchPath {
 impl ScratchPath {
     /// Guards `path`: it is removed (file, symlink or directory tree) on drop.
     pub fn new(path: impl Into<PathBuf>) -> Self {
-        Self {
-            path: Some(path.into()),
-        }
+        // Normalize away trailing separators: `link/` resolves through a directory symlink, so
+        // classifying it would delete the link's target tree instead of the link.
+        let path: PathBuf = path.into().components().collect();
+        Self { path: Some(path) }
     }
 
     pub fn path(&self) -> &Path {
@@ -128,6 +129,11 @@ mod tests {
         std::os::unix::fs::symlink(&target, &link).unwrap();
         drop(ScratchPath::new(&link));
         assert!(!link.exists() && target.is_dir());
+        // A trailing separator must not make the guard follow the link.
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        std::fs::write(target.join("keep"), "x").unwrap();
+        drop(ScratchPath::new(format!("{}/", link.display())));
+        assert!(!link.exists() && target.join("keep").is_file());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }
