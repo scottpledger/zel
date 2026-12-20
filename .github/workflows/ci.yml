@@ -494,10 +494,13 @@ jobs:
           restore-keys: |
             bazel-rules-rs-${{ runner.os }}-
 
+      # Run test binaries unsandboxed: Seatbelt strips setuid/setgid bits that the archive and patch
+      # mode tests assert on.
       - name: Build and test //crates/... with Bazel
         run: |
           bazel test \
             --test_output=errors \
             --repository_cache=~/.cache/bazel-repo \
             --disk_cache=~/.cache/bazel-disk \
+            --strategy=TestRunner=local \
             //crates/...
