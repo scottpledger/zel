@@ -226,7 +226,10 @@ fn split_list(input: &str, sep: char) -> Vec<String> {
     if input.is_empty() {
         Vec::new()
     } else {
-        input.split(sep).map(|s| s.to_string()).collect()
+        input
+            .split(sep)
+            .map(std::string::ToString::to_string)
+            .collect()
     }
 }
 
@@ -237,7 +240,7 @@ fn split_list_non_empty(
     description: &str,
 ) -> Result<Vec<String>, OptionsParsingError> {
     let result = split_list(input, sep);
-    if result.iter().any(|s| s.is_empty()) {
+    if result.iter().any(std::string::String::is_empty) {
         if result.len() == 1 {
             return Ok(Vec::new());
         }

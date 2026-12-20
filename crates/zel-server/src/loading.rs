@@ -81,7 +81,7 @@ pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String>
             zel_options::OptionValue::String(s) | zel_options::OptionValue::Label(s) => out.extend(
                 s.split(',')
                     .filter(|p| !p.is_empty())
-                    .map(|p| p.to_string()),
+                    .map(std::string::ToString::to_string),
             ),
             _ => {}
         }
@@ -94,7 +94,7 @@ pub(crate) fn opt_list(parsed: &ParsedCommandOptions, name: &str) -> Vec<String>
                 out.extend(
                     rv.split(',')
                         .filter(|p| !p.is_empty())
-                        .map(|p| p.to_string()),
+                        .map(std::string::ToString::to_string),
                 );
             }
         }

@@ -208,7 +208,7 @@ impl Ws {
                 zel_bzlmod::file_url_for_path(common::local_registry())
             ));
         }
-        args.extend(argv[1..].iter().map(|s| s.to_string()));
+        args.extend(argv[1..].iter().map(std::string::ToString::to_string));
         let arg: Vec<Vec<u8>> = args.into_iter().map(String::into_bytes).collect();
         let req = RunRequest {
             cookie: "c".into(),
@@ -2070,7 +2070,7 @@ emit(name = "app", src = "@scan//:names.txt")
     assert_eq!(line_count(&fetch_log), 1, "repo fetched once cold");
     let has_convenience_link = std::fs::read_dir(&w.ws)
         .unwrap()
-        .filter_map(|e| e.ok())
+        .filter_map(std::result::Result::ok)
         .any(|e| {
             e.file_name().to_string_lossy().starts_with("bazel-")
                 && e.file_type().map(|t| t.is_symlink()).unwrap_or(false)

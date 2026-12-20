@@ -130,8 +130,10 @@ fn cache_invalidating_options(
     let mut out = Vec::new();
     // `getNativeCacheInvalidatingDifferences(configuration, diff)`: `options` is the *old*
     // configuration's options.
-    let old_trims =
-        old.get("trim_test_configuration").map(|v| v.display()) != Some("false".to_string());
+    let old_trims = old
+        .get("trim_test_configuration")
+        .map(zel_analysis::build_options::ConfigValue::display)
+        != Some("false".to_string());
     for (cls, opts) in &new.fragments {
         let Some(old_opts) = old.fragments.get(cls) else {
             continue;
@@ -438,7 +440,7 @@ impl BlazeRuntime {
         let mut guard = self
             .last_build_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut result = Ok(());
         let mut cache_discarded = false;
         let mut env_changed = false;
@@ -493,13 +495,16 @@ impl BlazeRuntime {
             }
         }
         if result.is_ok() {
-            let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
+            let mut m = self
+                .eval_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if cache_discarded {
                 self.bump_state_generation();
                 // The discarded configured targets no longer count towards `dump --rules`.
                 self.rule_action_counts
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clear();
                 if let Some(r) = self.last_resolver.lock().unwrap().as_ref() {
                     r.retain_exec_only();
@@ -790,7 +795,7 @@ impl BlazeRuntime {
         acfg.shell_executable = parsed
             .get_str("shell_executable")
             .filter(|h| !h.is_empty())
-            .map(|h| h.to_string());
+            .map(std::string::ToString::to_string);
         acfg.check_visibility = parsed.get_bool("check_visibility").unwrap_or(true);
         acfg.allow_unresolved_symlinks =
             parsed.get_bool("allow_unresolved_symlinks").unwrap_or(true);
@@ -1262,7 +1267,7 @@ impl BlazeRuntime {
         for r in roots {
             // `TargetPatternPhaseFunction`: under `test`/`coverage` every test is merged back
             // into the build set, whatever `--build_tag_filters` says.
-            let test_cmd = TEST_COMMAND.with(|c| c.get());
+            let test_cmd = TEST_COMMAND.with(std::cell::Cell::get);
             if !build_tag_filters.is_empty() {
                 if let zel_packages::Target::Rule(ref rule) = r {
                     if test_cmd && rule.is_test_rule() {
@@ -1354,7 +1359,7 @@ impl BlazeRuntime {
                     if let Err(msg) = pkg.get_target(tc_label.name(), &*loader.config().lookup.fs) {
                         let on = root_labels
                             .first()
-                            .map(|l| l.canonical_form())
+                            .map(zel_cmdline::Label::canonical_form)
                             .unwrap_or_default();
                         writeln_bytes(stderr, &format!("Target {on} failed to build"));
                         writeln_bytes(stderr, "Use --verbose_failures to see the command lines of failed build steps.");
@@ -1429,7 +1434,10 @@ impl BlazeRuntime {
             }
         }
         if let Some(h) = hook.as_deref_mut() {
-            let labels: Vec<String> = root_labels.iter().map(|l| l.canonical_form()).collect();
+            let labels: Vec<String> = root_labels
+                .iter()
+                .map(zel_cmdline::Label::canonical_form)
+                .collect();
             h.begin(&labels);
         }
         for label in &root_labels {
@@ -1547,7 +1555,7 @@ impl BlazeRuntime {
                                     "s [{}]",
                                     inc.constraints
                                         .iter()
-                                        .map(|c| c.canonical_form())
+                                        .map(zel_cmdline::Label::canonical_form)
                                         .collect::<Vec<_>>()
                                         .join(", ")
                                 )
@@ -1734,7 +1742,10 @@ impl BlazeRuntime {
                             let _ = cache_guard
                                 .save_to_disk(self.fs.as_ref(), &self.dirs.action_cache_file());
                             stderr.extend_from_slice(&action_stderr);
-                            let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut m = self
+                                .eval_memo
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
                             build_out.proc = crate::exec_phase::compute_build_proc(
                                 &build_out,
                                 &early_cts,
@@ -2114,7 +2125,7 @@ impl BlazeRuntime {
             let mut counts = self
                 .rule_action_counts
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for ct in &configured {
                 counts.insert(
                     format!("{}@{}", ct.label, ct.configuration.checksum()),
@@ -2734,7 +2745,7 @@ pub(crate) fn select_actions(
             continue;
         }
         let default_on = selected_group(parsed, "default");
-        let test_command = TEST_COMMAND.with(|c| c.get());
+        let test_command = TEST_COMMAND.with(std::cell::Cell::get);
         let require_test_files =
             ct.is_test && (test_command || selected_group(parsed, "_hidden_top_level_INTERNAL_"));
         let explicit_non_modifying_groups = opt_list(parsed, "output_groups")
@@ -3043,7 +3054,7 @@ mod analysis_cache_tests {
         );
         let four: Vec<String> = ["--a", "--b", "--c", "--d"]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         assert_eq!(
             describe_config_difference(&four, 3),

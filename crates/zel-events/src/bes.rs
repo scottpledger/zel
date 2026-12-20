@@ -2302,7 +2302,9 @@ mod tests {
 
     #[test]
     fn fully_async_close_never_hangs_on_lifecycle_or_open_stream_failure() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let run_case = |srv: FakeBes| {
             let channel = Arc::new(Channel::new(Arc::new(Conn2(srv)), 1, vec![]));
             let mut c = cfg();
@@ -2679,7 +2681,9 @@ mod tests {
 
     #[test]
     fn drain_previous_uploads_surfaces_async_upload_errors_and_timeouts_as_warnings() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. `nowait_for_upload_complete` failing with PERMISSION_DENIED surfaces Bazel's warning
@@ -2961,7 +2965,9 @@ mod tests {
             }
         }
 
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. Non-shutdown drain (`is_shutdown = false`) after half-close retains the still-running

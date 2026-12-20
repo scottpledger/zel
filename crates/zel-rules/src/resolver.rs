@@ -558,7 +558,7 @@ impl LoaderExpander {
                 .events
                 .iter()
                 .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                .map(|ev| ev.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             if lines.is_empty() {
                 return Err(summary);
@@ -797,7 +797,7 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                .map(|ev| ev.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             lines.push(e.message);
             lines.join("\n")
@@ -807,7 +807,7 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|e| e.kind == zel_packages::lookup::EventKind::Error)
-                .map(|e| e.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             return Err(format!(
                 "error loading package '{}': {}",
@@ -844,7 +844,7 @@ impl TargetResolver {
                     .events
                     .iter()
                     .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                    .map(|event| event.render())
+                    .map(zel_packages::PackageEvent::render)
                     .collect();
                 lines.push(error.message);
                 lines.join("\n")
@@ -854,7 +854,7 @@ impl TargetResolver {
                 .events
                 .iter()
                 .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
-                .map(|event| event.render())
+                .map(zel_packages::PackageEvent::render)
                 .collect();
             return Err(format!(
                 "error loading package '{}': {}",
@@ -1434,7 +1434,9 @@ impl TargetResolver {
                     if is_pkg_group(&st[i].0) {
                         "null".to_string()
                     } else {
-                        cfgs.get(i).map(|c| c.checksum()).unwrap_or_default()
+                        cfgs.get(i)
+                            .map(zel_analysis::BuildConfigurationKey::checksum)
+                            .unwrap_or_default()
                     }
                 };
                 // `CycleInfo` printing (`SkyframeErrorProcessor`/`CycleUtils`): the path from the
@@ -2167,7 +2169,7 @@ impl TargetResolver {
                 let src: Vec<String> = pkg
                     .exported_files
                     .get(label.name())
-                    .map(|v| v.iter().map(|l| l.canonical_form()).collect())
+                    .map(|v| v.iter().map(zel_cmdline::Label::canonical_form).collect())
                     .unwrap_or_default();
                 if pkg.exported_files.contains_key(label.name()) {
                     pkg.exported_files[label.name()].clone()
@@ -2228,7 +2230,10 @@ impl TargetResolver {
         top: bool,
     ) -> Result<(), String> {
         if let Some(pos) = visiting.iter().position(|x| x == label) {
-            let mut cyc: Vec<String> = visiting[pos..].iter().map(|l| l.canonical_form()).collect();
+            let mut cyc: Vec<String> = visiting[pos..]
+                .iter()
+                .map(zel_cmdline::Label::canonical_form)
+                .collect();
             cyc.push(label.canonical_form());
             return Err(format!(
                 "cycles detected during target parsing: in test_suite rule {}: cycle in dependency graph: {}",
@@ -3340,7 +3345,7 @@ impl DepResolver for TargetResolver {
                 } else if !visible {
                     let reported_from = def_label
                         .as_ref()
-                        .map(|l| l.canonical_form())
+                        .map(zel_cmdline::Label::canonical_form)
                         .unwrap_or_else(|| consumer.label.canonical_form());
                     let mut msg = format!(
                         "Visibility error:\n{} is not visible from\ntarget '{reported_from}'\nRecommendation: modify the visibility declaration if you think the dependency is legitimate. For more info see https://bazel.build/concepts/visibility",

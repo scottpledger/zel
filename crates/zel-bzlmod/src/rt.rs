@@ -1188,7 +1188,10 @@ impl Rt {
                 .to_string(),
         );
         ctx.static_names = true;
-        ctx.static_universe = BZL_BUILTIN_NAMES.iter().map(|s| s.to_string()).collect();
+        ctx.static_universe = BZL_BUILTIN_NAMES
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         // `--incompatible_stop_exporting_language_modules`: `android_common` is only available to
         // `.bzl` files of `@rules_android` (same guard as the package loader).
         if self.opts.incompatible_stop_exporting_language_modules
@@ -1903,7 +1906,7 @@ impl Rt {
                 mandatory: s
                     .fields
                     .get("mandatory")
-                    .map(|x| x.is_truthy())
+                    .map(zel_starlark::Value::is_truthy)
                     .unwrap_or(false),
                 values: s
                     .fields
@@ -1916,7 +1919,7 @@ impl Rt {
                 allow_empty: s
                     .fields
                     .get("allow_empty")
-                    .map(|x| x.is_truthy())
+                    .map(zel_starlark::Value::is_truthy)
                     .unwrap_or(true),
             };
             out.push((k.clone(), def));
@@ -2049,7 +2052,7 @@ impl Rt {
             local,
             environ: kw
                 .get("environ")
-                .map(|v| v.to_string_list())
+                .map(zel_starlark::Value::to_string_list)
                 .unwrap_or_default(),
             configure,
             bzl_file: String::new(),
@@ -2155,7 +2158,7 @@ impl Rt {
             tag_classes,
             environ: kw
                 .get("environ")
-                .map(|v| v.to_string_list())
+                .map(zel_starlark::Value::to_string_list)
                 .unwrap_or_default(),
             os_dependent,
             arch_dependent,
@@ -2200,7 +2203,7 @@ impl Rt {
                 let name = match kw.get("name") {
                     Some(Value::String(s)) => s.clone(),
                     other => {
-                        let t = other.map(|v| v.type_name()).unwrap_or("NoneType");
+                        let t = other.map(zel_starlark::Value::type_name).unwrap_or("NoneType");
                         return builtin_err(_ctx, format!("expected string for attribute 'name', got '{t}'"));
                     }
                 };

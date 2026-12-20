@@ -1128,7 +1128,11 @@ impl BuildEventStreamer {
             f.remove(&key(id));
         }
         Self::register(st, &node.children);
-        let last = st.frontier.as_ref().map(|f| f.is_empty()).unwrap_or(false);
+        let last = st
+            .frontier
+            .as_ref()
+            .map(std::collections::HashSet::is_empty)
+            .unwrap_or(false);
         for l in &link {
             self.send_all(&l.to_proto(false));
         }
@@ -3372,7 +3376,9 @@ mod tests {
             aborted.len(),
             1,
             "{:?}",
-            evs.iter().map(|e| e.to_json()).collect::<Vec<_>>()
+            evs.iter()
+                .map(zel_proto::dynamic::Msg::to_json)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             aborted[0]
@@ -3619,13 +3625,16 @@ mod tests {
             [("build_event_json_file_path_conversion", "false")]
                 .into_iter()
                 .collect();
-        let opts = BepOptions::from_flags(&|k| flags.get(k).map(|v| v.to_string()), &|k| {
-            if k == "experimental_build_event_output_group_mode" {
-                vec!["default=inline_only".into(), "default=both".into()]
-            } else {
-                vec![]
-            }
-        });
+        let opts = BepOptions::from_flags(
+            &|k| flags.get(k).map(std::string::ToString::to_string),
+            &|k| {
+                if k == "experimental_build_event_output_group_mode" {
+                    vec!["default=inline_only".into(), "default=both".into()]
+                } else {
+                    vec![]
+                }
+            },
+        );
         assert!(!opts.json_path_conversion);
         assert_eq!(opts.output_group_mode("default"), OutputGroupMode::Both);
         assert_eq!(
@@ -3669,8 +3678,10 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let opts =
-            BepOptions::from_flags(&|k| remote_flags.get(k).map(|v| v.to_string()), &|_| vec![]);
+        let opts = BepOptions::from_flags(
+            &|k| remote_flags.get(k).map(std::string::ToString::to_string),
+            &|_| vec![],
+        );
         assert_eq!(
             opts.remote_bytestream_uri_prefix.as_deref(),
             Some("cas.example.com:9092/main")

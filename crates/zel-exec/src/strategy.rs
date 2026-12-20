@@ -276,7 +276,7 @@ impl Default for StrategyOptions {
 }
 
 fn split_commas(v: &str) -> Vec<String> {
-    v.split(',').map(|s| s.to_string()).collect()
+    v.split(',').map(std::string::ToString::to_string).collect()
 }
 
 /// `Converters.StringToStringListConverter` (`[name=]v1[,v2...]`, empty names allowed).
@@ -366,7 +366,7 @@ impl RegexFilter {
             }
         }
         pieces.push(cur);
-        while pieces.len() > 1 && pieces.last().is_some_and(|p| p.is_empty()) {
+        while pieces.len() > 1 && pieces.last().is_some_and(std::string::String::is_empty) {
             pieces.pop();
         }
         for p in pieces {
@@ -724,7 +724,7 @@ impl SpawnStrategyRegistry {
     ) -> &'a [StrategyKind] {
         map.get(mnemonic)
             .or_else(|| map.get(""))
-            .map(|v| v.as_slice())
+            .map(std::vec::Vec::as_slice)
             .unwrap_or(&[])
     }
 
@@ -1149,12 +1149,15 @@ mod tests {
 
     fn mp(default: &[&str], per: &[(&str, &[&str])]) -> zel_options::MnemonicPolicy {
         zel_options::MnemonicPolicy {
-            default_allowlist: default.iter().map(|s| s.to_string()).collect(),
+            default_allowlist: default
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             strategy_allowlist: per
                 .iter()
                 .map(|(m, ss)| zel_options::StrategiesForMnemonic {
                     mnemonic: m.to_string(),
-                    strategies: ss.iter().map(|s| s.to_string()).collect(),
+                    strategies: ss.iter().map(std::string::ToString::to_string).collect(),
                 })
                 .collect(),
         }
@@ -1284,7 +1287,7 @@ mod tests {
         // Known Java iteration order for these keys (hash & 15): "local"=..., verified by formula.
         let keys: Vec<String> = ["worker", "standalone", "local", "sandboxed"]
             .iter()
-            .map(|s| s.to_string())
+            .map(std::string::ToString::to_string)
             .collect();
         let o = java_hashmap_order(&keys);
         assert_eq!(o.len(), 4);

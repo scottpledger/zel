@@ -151,7 +151,7 @@ pub fn hashmap_order_cap(entries: &[(i32, usize)], init_cap: usize) -> Vec<usize
 
 pub fn parallelism() -> usize {
     std::thread::available_parallelism()
-        .map(|n| n.get())
+        .map(std::num::NonZero::get)
         .unwrap_or(1)
 }
 

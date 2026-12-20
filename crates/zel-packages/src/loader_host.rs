@@ -2045,14 +2045,14 @@ impl PackageLoader {
         let mut ordered_names: Vec<String> = Vec::new();
         if let Some(rc) = rc {
             for an in &rc.attr_order {
-                if an != "name" && an.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false) {
+                if an != "name" && an.chars().next().map(char::is_alphabetic).unwrap_or(false) {
                     ordered_names.push(an.clone());
                 }
             }
         }
         for an in r.extra.attr_values.keys() {
             if an != "name"
-                && an.chars().next().map(|c| c.is_alphabetic()).unwrap_or(false)
+                && an.chars().next().map(char::is_alphabetic).unwrap_or(false)
                 && !ordered_names.contains(an)
             {
                 ordered_names.push(an.clone());
@@ -2343,7 +2343,7 @@ impl PackageLoader {
                     values.get(&param.name).cloned().unwrap_or_else(|| dep.default_value())
                 };
                 let ty = if param.name == "name" { AttrType::String } else { rc.attr(&param.name).unwrap().ty };
-                let default = rc.attr(&param.name).map(|a| a.default_value()).unwrap_or_else(|| AttrValue::Str(String::new()));
+                let default = rc.attr(&param.name).map(super::attr::Attribute::default_value).unwrap_or_else(|| AttrValue::Str(String::new()));
                 let choices = crate::attr::possible_values(&param_value, ty, &default).map_err(|e| herr(ctx, e))?;
                 if combinations.len().saturating_mul(choices.len()) > 64 {
                     return Err(herr(ctx, format!("computed default of attribute '{attr_name}' exceeds the maximum of 64 combinations")));
@@ -2388,7 +2388,7 @@ impl PackageLoader {
         // Non-fatal validations.
         let mut soft_errors: Vec<String> = Vec::new();
         if rc.attr("size").is_some() {
-            let size = match values.get("size").cloned().or_else(|| rc.attr("size").map(|a| a.default_value())) {
+            let size = match values.get("size").cloned().or_else(|| rc.attr("size").map(super::attr::Attribute::default_value)) {
                 Some(AttrValue::Str(v)) => v,
                 _ => "medium".to_string(),
             };
@@ -2768,7 +2768,7 @@ impl PackageLoader {
             outs,
             tools,
             data,
-            visibility: effective_vis.iter().map(|l| l.canonical_form()).collect(),
+            visibility: effective_vis.iter().map(zel_cmdline::Label::canonical_form).collect(),
             cmd,
             executable,
             testonly,
@@ -5563,7 +5563,7 @@ fn expand_implicit_outputs(
             let av = values
                 .get(ph)
                 .cloned()
-                .or_else(|| rc.attr_or_implicit(ph).map(|a| a.default_value()));
+                .or_else(|| rc.attr_or_implicit(ph).map(super::attr::Attribute::default_value));
             let Some(av) = av else {
                 return Ok(Vec::new());
             };

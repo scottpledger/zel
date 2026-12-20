@@ -276,7 +276,10 @@ struct CloseOnDrop<'a, A> {
 
 impl<A> Drop for CloseOnDrop<'_, A> {
     fn drop(&mut self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = true;
         self.cv.notify_all();
     }
 }

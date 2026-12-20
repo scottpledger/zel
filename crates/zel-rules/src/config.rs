@@ -437,7 +437,7 @@ pub(crate) fn config_setting(n: &Nctx) -> Result<ConfiguredTarget, String> {
                     continue;
                 };
                 settings.push(format!("values:define={v}"));
-                if n.cfg.user_defines.get(dk).map(|x| x.as_str()) != Some(dv) {
+                if n.cfg.user_defines.get(dk).map(std::string::String::as_str) != Some(dv) {
                     matches = false;
                 }
                 continue;

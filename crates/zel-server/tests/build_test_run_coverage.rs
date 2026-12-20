@@ -1139,7 +1139,10 @@ fn test_run_test_env_vars() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
     assert!(env.contains_key("TEST_TMPDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_SRCDIR"), "{:?}", env);
     assert!(env.contains_key("TEST_WORKSPACE"), "{:?}", env);
@@ -1504,8 +1507,14 @@ fn test_run_test_target_full_env_and_setup_script() {
             )
         })
         .collect();
-    assert_eq!(env.get("TEST_TARGET").map(|s| s.as_str()), Some("//pkg:t"));
-    assert_eq!(env.get("TEST_BINARY").map(|s| s.as_str()), Some("pkg/t"));
+    assert_eq!(
+        env.get("TEST_TARGET").map(std::string::String::as_str),
+        Some("//pkg:t")
+    );
+    assert_eq!(
+        env.get("TEST_BINARY").map(std::string::String::as_str),
+        Some("pkg/t")
+    );
     assert!(
         env.get("TEST_TMPDIR").unwrap().contains("_tmp"),
         "{:?}",
@@ -1900,7 +1909,7 @@ fn top_level_aspect_bep_events() {
             .unwrap()
             .lines()
             .filter(|l| l.contains(filter))
-            .map(|l| l.to_string())
+            .map(std::string::ToString::to_string)
             .collect()
     };
 

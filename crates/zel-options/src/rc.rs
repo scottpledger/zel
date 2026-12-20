@@ -33,13 +33,17 @@ static CLIENT_LOG: std::sync::Mutex<Vec<(&'static str, String)>> =
 fn client_log(location: &'static str, msg: String) {
     CLIENT_LOG
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .push((location, msg));
 }
 
 /// Drains the buffered client INFO log (`("src/main/cpp/rc_file.cc:94", "Parsing the RcFile X")`, ...).
 pub fn take_client_log() -> Vec<(&'static str, String)> {
-    std::mem::take(&mut *CLIENT_LOG.lock().unwrap_or_else(|e| e.into_inner()))
+    std::mem::take(
+        &mut *CLIENT_LOG
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
 }
 
 /// Formats an I/O error like the C++ client does (`(error: 2): No such file or directory`).

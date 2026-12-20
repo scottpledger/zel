@@ -150,7 +150,7 @@ fn list_marker(l: &str) -> Option<(bool, char, u32, usize, String)> {
     let (ordered, delim, start, mlen) = if matches!(c, '-' | '+' | '*') {
         (false, c, 0, 1)
     } else if c.is_ascii_digit() {
-        let digits: String = t.chars().take_while(|x| x.is_ascii_digit()).collect();
+        let digits: String = t.chars().take_while(char::is_ascii_digit).collect();
         if digits.len() > 9 {
             return None;
         }
@@ -268,7 +268,10 @@ fn parse_blocks(lines: &[String]) -> (Vec<Block>, Vec<bool>) {
                 code.push('\n');
                 i += 1;
             }
-            let lang = info.split_whitespace().next().map(|s| s.to_string());
+            let lang = info
+                .split_whitespace()
+                .next()
+                .map(std::string::ToString::to_string);
             block = Block::Code(lang, code);
         } else if let Some((n, text)) = atx_heading(l) {
             i += 1;
@@ -339,8 +342,8 @@ fn parse_blocks(lines: &[String]) -> (Vec<Block>, Vec<bool>) {
                     }
                 }
                 let trailing_blank =
-                    item_lines.last().is_some_and(|x| x.is_empty()) && i < lines.len();
-                while item_lines.last().is_some_and(|x| x.is_empty()) {
+                    item_lines.last().is_some_and(std::string::String::is_empty) && i < lines.len();
+                while item_lines.last().is_some_and(std::string::String::is_empty) {
                     item_lines.pop();
                 }
                 let (sub, gaps) = parse_blocks(&item_lines);
@@ -1022,8 +1025,8 @@ fn percent_encode_url(s: &str) -> String {
         let keep = b.is_ascii_alphanumeric() || b"-_.!~*'();:@&=+$,/?#[]%".contains(&b);
         if b == b'%'
             && !(i + 2 < bytes.len()
-                && bytes.get(i + 1).is_some_and(|x| x.is_ascii_hexdigit())
-                && bytes.get(i + 2).is_some_and(|x| x.is_ascii_hexdigit()))
+                && bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
         {
             out.push_str("%25");
         } else if keep {

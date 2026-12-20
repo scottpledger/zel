@@ -1407,7 +1407,7 @@ impl RemoteSpawnRunner {
         let optional: HashSet<&str> = spawn
             .optional_outputs
             .iter()
-            .map(|p| p.path_string())
+            .map(zel_vfs::PathFragment::path_string)
             .collect();
         for o in &spawn.outputs {
             let p = o.path_string();
@@ -2799,7 +2799,7 @@ fn expand_dir(
         return Ok(());
     };
     let mut entries: Vec<_> = rd.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
     if entries.is_empty() {
         out.push(MerkleInput::empty_dir(rel));
     }

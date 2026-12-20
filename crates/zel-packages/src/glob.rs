@@ -209,7 +209,10 @@ pub struct GlobCost {
 
 impl GlobCost {
     fn stat(&self, path: &PathFragment) {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if seen.0.insert(path.path_string().to_string()) {
             self.total
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -217,7 +220,10 @@ impl GlobCost {
     }
 
     fn readdir(&self, path: &PathFragment, dirents: usize) {
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        let mut seen = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if seen.1.insert(path.path_string().to_string()) {
             self.total
                 .fetch_add(1 + dirents as u64, std::sync::atomic::Ordering::Relaxed);
@@ -657,8 +663,8 @@ mod tests {
             skip_convenience_symlinks: false,
             lookup: None,
         };
-        let inc: Vec<String> = inc.iter().map(|s| s.to_string()).collect();
-        let exc: Vec<String> = exc.iter().map(|s| s.to_string()).collect();
+        let inc: Vec<String> = inc.iter().map(std::string::ToString::to_string).collect();
+        let exc: Vec<String> = exc.iter().map(std::string::ToString::to_string).collect();
         evaluate_checked(&ctx, &inc, &exc, op).unwrap().matches
     }
 

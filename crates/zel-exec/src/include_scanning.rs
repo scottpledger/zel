@@ -908,7 +908,7 @@ impl IncludeHints {
                 kind,
                 pattern,
                 find_root,
-                find_filter: tokens.get(3).map(|filter| filter.to_string()),
+                find_filter: tokens.get(3).map(std::string::ToString::to_string),
             });
         }
         Ok(Self {

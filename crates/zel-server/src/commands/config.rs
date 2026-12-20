@@ -170,7 +170,7 @@ impl BlazeRuntime {
         if let Some(prev) = self
             .last_build_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
         {
             if !prev.was_discarded {
@@ -215,7 +215,7 @@ impl BlazeRuntime {
             );
             let mode = nc
                 .get("compilation_mode")
-                .map(|v| v.display())
+                .map(zel_analysis::build_options::ConfigValue::display)
                 .unwrap_or_default();
             out.push(for_output(format!("{mode}-noconfig"), false, &nc));
         }

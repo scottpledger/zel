@@ -499,7 +499,11 @@ impl EvalContext {
             }
         }
         if !parsed.errors.is_empty() {
-            let mut errs: Vec<String> = parsed.errors.iter().map(|e| e.to_string()).collect();
+            let mut errs: Vec<String> = parsed
+                .errors
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect();
             // `Program.compileFile` runs the resolver on the recovered tree of a `.bzl` file: its errors
             // (including "contains syntax errors" for every error expression) follow the parse errors.
             if self.static_names && self.file_name.ends_with(".bzl") {
@@ -515,7 +519,7 @@ impl EvalContext {
             let errors: Vec<String> = parsed
                 .dot_bazel_errors(&self.file_name, where_, can_load)
                 .iter()
-                .map(|e| e.to_string())
+                .map(std::string::ToString::to_string)
                 .collect();
             if !errors.is_empty() {
                 return Err(errors);
@@ -570,7 +574,7 @@ impl EvalContext {
         if type_checking_enabled(&self.semantics) {
             let errors: Vec<String> = typecheck::check_module(&stmts)
                 .iter()
-                .map(|e| e.to_string())
+                .map(std::string::ToString::to_string)
                 .collect();
             if !errors.is_empty() {
                 return Err(errors);
@@ -579,7 +583,7 @@ impl EvalContext {
         if let (Some((where_, can_load)), true) = (dot_bazel, module_file) {
             let errors: Vec<String> = check_dot_bazel_file_syntax(&stmts, where_, can_load, true)
                 .iter()
-                .map(|e| e.to_string())
+                .map(std::string::ToString::to_string)
                 .collect();
             if !errors.is_empty() {
                 return Err(errors);
@@ -787,7 +791,7 @@ impl EvalContext {
                                 exports
                                     .keys()
                                     .filter(|k| !k.starts_with('_'))
-                                    .map(|s| s.as_str()),
+                                    .map(std::string::String::as_str),
                             );
                             let what = format!(
                                 "file '{shown}' does not contain symbol '{exported_name}'{dym}"
@@ -2176,7 +2180,7 @@ impl EvalContext {
                 };
                 let avail: Vec<&str> = fields
                     .keys()
-                    .map(|k| k.as_str())
+                    .map(std::string::String::as_str)
                     .filter(|k| !platforms_api_guarded(&provider_name, k, &self.semantics))
                     .collect();
                 StarlarkError(format!(
@@ -3165,12 +3169,12 @@ impl EvalContext {
                 let include = eval_pos
                     .first()
                     .or_else(|| eval_kw.get("include"))
-                    .map(|v| v.to_string_list())
+                    .map(types::value::Value::to_string_list)
                     .unwrap_or_default();
                 let exclude = eval_pos
                     .get(1)
                     .or_else(|| eval_kw.get("exclude"))
-                    .map(|v| v.to_string_list())
+                    .map(types::value::Value::to_string_list)
                     .unwrap_or_default();
                 let exclude_dirs = eval_kw
                     .get("exclude_directories")
@@ -3215,9 +3219,12 @@ impl EvalContext {
             "rule" | "repository_rule" | "module_extension" | "aspect" | "tag_class" => {
                 let executable = eval_kw
                     .get("executable")
-                    .map(|v| v.is_truthy())
+                    .map(types::value::Value::is_truthy)
                     .unwrap_or(false);
-                let test = eval_kw.get("test").map(|v| v.is_truthy()).unwrap_or(false);
+                let test = eval_kw
+                    .get("test")
+                    .map(types::value::Value::is_truthy)
+                    .unwrap_or(false);
                 return Ok(Ok(Value::RuleCallable {
                     rule_class: "custom_rule".to_string(),
                     executable,

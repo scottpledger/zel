@@ -382,7 +382,7 @@ impl BlazeRuntime {
         for (rule_class, n) in self
             .rule_action_counts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
         {
             if let Some(e) = counts.get_mut(rule_class) {
@@ -426,7 +426,7 @@ impl BlazeRuntime {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
         let mut keys: Vec<SkyKey> = ev.keys_by_function(SKY_FUNCTIONS);
-        keys.sort_by_key(|k| k.to_string());
+        keys.sort_by_key(std::string::ToString::to_string);
         let name = |k: &SkyKey| k.to_string();
         // The enum converter is case-insensitive, so dispatch on the lowercased mode.
         match mode.to_ascii_lowercase().as_str() {
@@ -473,7 +473,7 @@ impl BlazeRuntime {
                         ev.reverse_deps(k)
                     }
                     .iter()
-                    .map(|d| d.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect();
                     deps.sort();
                     for d in deps {

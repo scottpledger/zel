@@ -381,7 +381,7 @@ pub(crate) fn genquery(n: &Nctx) -> Result<ConfiguredTarget, String> {
     let scope: Vec<String> = n
         .labels("scope")?
         .iter()
-        .map(|l| l.canonical_form())
+        .map(zel_cmdline::Label::canonical_form)
         .collect();
     let out_label = n.rule.label.clone();
     let out = n.out_artifact(&out_label);
@@ -852,7 +852,7 @@ pub(crate) fn cc_libc_top_alias(n: &Nctx) -> Result<ConfiguredTarget, String> {
         .cfg
         .build_options()
         .get("grte_top")
-        .map(|v| v.display())
+        .map(zel_analysis::build_options::ConfigValue::display)
         .filter(|s| !s.is_empty() && s != "null")
         .or_else(|| n.cfg.options.get("grte_top").cloned())
         .unwrap_or_default();
@@ -3123,10 +3123,13 @@ fn normalize_docstring(raw: &str) -> String {
             normalized.push(trimmed_end.chars().skip(min_indent).collect());
         }
     }
-    while normalized.first().is_some_and(|l| l.is_empty()) {
+    while normalized
+        .first()
+        .is_some_and(std::string::String::is_empty)
+    {
         normalized.remove(0);
     }
-    while normalized.last().is_some_and(|l| l.is_empty()) {
+    while normalized.last().is_some_and(std::string::String::is_empty) {
         normalized.pop();
     }
     normalized.join("\n")

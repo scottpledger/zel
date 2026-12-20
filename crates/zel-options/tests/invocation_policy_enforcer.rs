@@ -3,7 +3,7 @@
 use zel_options::{InvocationPolicy, ParsedCommandOptions};
 
 fn enforce(command: &str, args: &[&str], policy: &str) -> Result<ParsedCommandOptions, String> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     let mut parsed = ParsedCommandOptions::parse_for_command(command, &args).unwrap();
     let policy = InvocationPolicy::parse(policy).map_err(|e| e.message)?;
     parsed

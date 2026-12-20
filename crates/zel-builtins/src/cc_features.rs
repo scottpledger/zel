@@ -59,7 +59,9 @@ fn opt_str(v: Option<Value>) -> Option<String> {
 }
 
 fn truthy(v: &Option<Value>) -> bool {
-    v.as_ref().map(|v| v.is_truthy()).unwrap_or(false)
+    v.as_ref()
+        .map(zel_starlark::Value::is_truthy)
+        .unwrap_or(false)
 }
 
 // ---------------------------------------------------------------------------------------------

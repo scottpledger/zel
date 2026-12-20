@@ -1218,13 +1218,13 @@ pub fn apply_transition_split_with_exec_ctx(
     )));
     let mut ctx = EvalContext::default();
     let sibling_layout = resolver
-        .and_then(|r| r.package_loader())
+        .and_then(super::starlark_rule::DepResolver::package_loader)
         .map(|l| l.config().sibling_repository_layout)
         .unwrap_or(false);
     ctx.semantics.experimental_sibling_repository_layout = sibling_layout;
     ctx.thread.semantics.experimental_sibling_repository_layout = sibling_layout;
     let deprecated_label_apis = resolver
-        .and_then(|r| r.package_loader())
+        .and_then(super::starlark_rule::DepResolver::package_loader)
         .map(|l| l.config().incompatible_enable_deprecated_label_apis)
         .unwrap_or(true);
     ctx.semantics.incompatible_enable_deprecated_label_apis = deprecated_label_apis;

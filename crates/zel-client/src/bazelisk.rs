@@ -366,7 +366,7 @@ pub fn normalize_version(version: &str) -> &str {
         .strip_prefix('v')
         .or_else(|| trimmed.strip_prefix('V'))
     {
-        if rest.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) {
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             return rest;
         }
     }

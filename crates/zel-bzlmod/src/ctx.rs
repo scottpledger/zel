@@ -313,8 +313,12 @@ fn parse_auth(
             .iter()
             .map(|(k, v)| (k.to_string(), v.clone()))
             .collect();
-        let sget = |n: &str| map.get(n).map(|v| v.to_string());
-        match map.get("type").map(|v| v.to_string()).as_deref() {
+        let sget = |n: &str| map.get(n).map(std::string::ToString::to_string);
+        match map
+            .get("type")
+            .map(std::string::ToString::to_string)
+            .as_deref()
+        {
             Some("basic") => {
                 if !map.contains_key("login") || !map.contains_key("password") {
                     return err(format!("Found request to do basic auth for {url} without 'login' and 'password' being provided."));
@@ -977,7 +981,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "string",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -996,7 +1000,7 @@ fn check_type(rule: &str, n: &str, d: &AttrDef, v: &Value) -> Result<(), Starlar
                 return err(format!(
                     "{rule}: expected value of type '{}' for attribute '{n}' to be one of [{}], but got {}",
                     "int",
-                    d.values.iter().map(|x| x.repr()).collect::<Vec<_>>().join(", "),
+                    d.values.iter().map(super::model::AttrVal::repr).collect::<Vec<_>>().join(", "),
                     a.repr()
                 ));
             }
@@ -1359,7 +1363,7 @@ fn bool_arg(
     default: bool,
 ) -> bool {
     arg(pos, kw, i, name)
-        .map(|v| v.is_truthy())
+        .map(zel_starlark::Value::is_truthy)
         .unwrap_or(default)
 }
 
@@ -1677,7 +1681,7 @@ fn dispatch_object_inner(
                             errno_text(&e)
                         ))
                     })?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 // Bazel's Unix native directory stream exposes these entries in reverse lexical
@@ -1754,7 +1758,7 @@ fn dispatch_object_inner(
         .unwrap()
         .ctxs
         .get(idx)
-        .and_then(|c| c.clone());
+        .and_then(std::clone::Clone::clone);
     let Some(data) = data else {
         return err("the context object is no longer valid");
     };
@@ -2460,7 +2464,7 @@ fn dispatch_object_inner(
                         .unwrap_or_else(|| {
                             s.fields
                                 .get("_dev_dependency")
-                                .map(|v| v.is_truthy())
+                                .map(zel_starlark::Value::is_truthy)
                                 .unwrap_or(false)
                         });
                     Ok(Value::Bool(is_dev))
@@ -2550,7 +2554,7 @@ fn dispatch_object_inner(
                 anc.push(src.to_path_buf());
                 let mut names: Vec<String> = std::fs::read_dir(src)
                     .map_err(|e| (true, format!("{} ({})", src.display(), errno_text(&e))))?
-                    .filter_map(|e| e.ok())
+                    .filter_map(std::result::Result::ok)
                     .map(|e| e.file_name().to_string_lossy().into_owned())
                     .collect();
                 names.sort();

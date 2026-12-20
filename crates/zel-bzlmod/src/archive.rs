@@ -764,7 +764,7 @@ fn prefix_not_found(prefix: &str, available: &BTreeSet<String>) -> String {
         );
     } else {
         msg.push_str("Here are possible prefixes for this archive: ");
-        let v: Vec<&str> = available.iter().map(|s| s.as_str()).collect();
+        let v: Vec<&str> = available.iter().map(std::string::String::as_str).collect();
         msg.push_str(&format!("\"{}\".", v.join("\", \"")));
     }
     msg
