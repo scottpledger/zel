@@ -873,8 +873,10 @@ mod tests {
         );
         assert_eq!(o.code, 0, "{}", o.stderr);
         assert!(
-            o.stderr
-                .contains(&format!("INFO: Writing aquery dump to {}", dump.display())),
+            o.stderr.replace('\\', "/").contains(&format!(
+                "INFO: Writing aquery dump to {}",
+                dump.display().to_string().replace('\\', "/")
+            )),
             "{}",
             o.stderr
         );
