@@ -51,14 +51,10 @@ impl ExecLogOptions {
                 .or_else(|| ne("experimental_execution_log_binary_file")),
             compact_file: ne("execution_log_compact_file")
                 .or_else(|| ne("experimental_execution_log_compact_file")),
-            include_spawn_metrics: !matches!(
+            include_spawn_metrics: !is_false(
                 get("experimental_execution_log_spawn_metrics").as_deref(),
-                Some("false") | Some("0") | Some("no")
             ),
-            sort: !matches!(
-                get("execution_log_sort").as_deref(),
-                Some("false") | Some("0") | Some("no")
-            ),
+            sort: !is_false(get("execution_log_sort").as_deref()),
             hash_function_name: get("digest_function")
                 .unwrap_or_else(|| "SHA256".to_string())
                 .to_ascii_uppercase(),
@@ -68,6 +64,16 @@ impl ExecLogOptions {
     pub fn enabled(&self) -> bool {
         self.json_file.is_some() || self.binary_file.is_some() || self.compact_file.is_some()
     }
+}
+
+/// Whether a boolean option value is one of the spellings Bazel's converter reads as false.
+fn is_false(v: Option<&str>) -> bool {
+    v.is_some_and(|v| {
+        matches!(
+            v.to_ascii_lowercase().as_str(),
+            "false" | "f" | "0" | "no" | "n"
+        )
+    })
 }
 
 /// One input or output file of a spawn.
@@ -763,6 +769,16 @@ mod tests {
             repetitive.len()
         );
         assert!(zstd_unstore(b"not a zstd frame").is_err());
+    }
+
+    #[test]
+    fn boolean_false_spellings() {
+        for v in ["False", "f", "N", "0", "no", "FALSE"] {
+            let o =
+                ExecLogOptions::from_flags(&|n| (n == "execution_log_sort").then(|| v.to_string()));
+            assert!(!o.sort, "{v}");
+        }
+        assert!(ExecLogOptions::from_flags(&|_| None).sort);
     }
 
     #[test]
