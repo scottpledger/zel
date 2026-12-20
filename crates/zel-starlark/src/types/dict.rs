@@ -17,6 +17,16 @@ use crate::types::mutability::Mutability;
 use crate::types::value::Value;
 use std::sync::Arc;
 
+/// Callback told about every key looked up with `get`/`in` (`ImmutableKeyTrackingDict`).
+#[derive(Clone)]
+pub struct KeyObserver(pub Arc<dyn Fn(&Value) + Send + Sync>);
+
+impl std::fmt::Debug for KeyObserver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyObserver")
+    }
+}
+
 /// Insertion-ordered dictionary supporting any hashable key.
 #[derive(Debug, Clone)]
 pub struct StarlarkDict {
@@ -24,6 +34,8 @@ pub struct StarlarkDict {
     pub frozen: bool,
     pub iter_count: usize,
     pub mutability: Arc<Mutability>,
+    /// Tracks looked-up keys (`ctx.var` when required config fragments are reported).
+    pub observer: Option<KeyObserver>,
 }
 
 impl PartialEq for StarlarkDict {
@@ -32,7 +44,12 @@ impl PartialEq for StarlarkDict {
             return false;
         }
         for (k, v) in &self.entries {
-            match other.get(k) {
+            match other
+                .entries
+                .iter()
+                .find(|(k2, _)| k2 == k)
+                .map(|(_, v2)| v2)
+            {
                 Some(v2) if v2 == v => {}
                 _ => return false,
             }
@@ -56,6 +73,7 @@ impl StarlarkDict {
             frozen: false,
             iter_count: 0,
             mutability: Mutability::create(),
+            observer: None,
         }
     }
 
@@ -65,6 +83,7 @@ impl StarlarkDict {
             frozen: false,
             iter_count: 0,
             mutability,
+            observer: None,
         }
     }
 
@@ -74,6 +93,7 @@ impl StarlarkDict {
             frozen: true,
             iter_count: 0,
             mutability: Mutability::immutable(),
+            observer: None,
         }
     }
 
@@ -145,6 +165,9 @@ impl StarlarkDict {
     }
 
     pub fn get(&self, key: &Value) -> Option<&Value> {
+        if let Some(o) = &self.observer {
+            (o.0)(key);
+        }
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
     }
 
@@ -159,6 +182,9 @@ impl StarlarkDict {
     }
 
     pub fn contains_key(&self, key: &Value) -> bool {
+        if let Some(o) = &self.observer {
+            (o.0)(key);
+        }
         self.entries.iter().any(|(k, _)| k == key)
     }
 

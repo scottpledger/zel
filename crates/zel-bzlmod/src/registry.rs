@@ -1131,7 +1131,7 @@ impl Registry {
                 // treated as having no metadata. (The cause text is the JSON parser's, not Gson's.)
                 let cause = match gson_lenient_error(&txt) {
                     Some(g) => format!("com.google.gson.stream.MalformedJsonException: {g}\nSee https://github.com/google/gson/blob/main/Troubleshooting.md#malformed-json"),
-                    None => e.to_string(),
+                    None => e.clone(),
                 };
                 REGISTRY_WARNINGS.with(|w| {
                     w.borrow_mut().push(format!(

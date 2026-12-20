@@ -33,6 +33,11 @@ pub struct PackageLoadMetrics {
     pub computation_steps: u64,
     /// Number of transitive Starlark `load()`ed modules.
     pub num_transitive_loads: u64,
+    /// Estimated memory/accounting cost of the package. `None` like Bazel's default
+    /// `PackageOverheadEstimator.NOOP_ESTIMATOR`.
+    pub package_overhead: Option<u64>,
+    /// Cost of the filesystem operations of all `glob` calls (`stat` = 1, `readdir` = 1 + D).
+    pub glob_filesystem_operation_cost: u64,
 }
 
 /// Receives the metrics of every loaded package.

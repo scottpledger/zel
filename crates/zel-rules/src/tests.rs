@@ -1750,6 +1750,14 @@ fn input_files_and_environment_groups_use_null_configuration() {
 }
 
 #[test]
+fn self_edge_cycle_is_labeled() {
+    let ws = Ws::new(&[("BUILD", "filegroup(name = \"a\", srcs = [\":a\"])\n")]);
+    let e = ws.analyze("//:a").unwrap_err();
+    assert!(e.contains("[self-edge]\n`--"), "{e}");
+    assert!(!e.contains("`-- //"), "{e}");
+}
+
+#[test]
 fn dependency_cycle_is_detected() {
     let ws = Ws::new(&[(
         "BUILD",
@@ -2679,6 +2687,210 @@ bin = rule(implementation = _bin, fragments = ["cpp", "platform"], attrs = {"src
 }
 
 #[test]
+fn expect_failure_matches_the_whole_failure_message() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _failing(ctx):
+    fail("boom happened")
+def _fine(ctx):
+    return [DefaultInfo()]
+failing = rule(implementation = _failing)
+fine = rule(implementation = _fine)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"load(":defs.bzl", "failing", "fine")
+failing(name = "caught", expect_failure = ".*boom.*")
+failing(name = "partial", expect_failure = "boom")
+fine(name = "unexpected_ok", expect_failure = "boom")
+"#,
+        ),
+    ]);
+    let r = ws.analyze("//:caught");
+    assert!(r.is_ok(), "{:?}", r.err());
+    // `String.matches` needs the pattern to cover the whole message.
+    assert!(ws.analyze("//:partial").is_err());
+    let e = ws.analyze("//:unexpected_ok").unwrap_err();
+    assert!(e.contains("Expected failure not found: boom"), "{e}");
+}
+
+#[test]
+fn expect_failure_handles_select_multiline_and_no_stack_trace() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _multi(ctx):
+    fail("first\nError in second")
+def _nostack(ctx):
+    fail("plain message", stack_trace = False)
+multi = rule(implementation = _multi)
+nostack = rule(implementation = _nostack)
+"##,
+        ),
+        (
+            "BUILD",
+            r#"load(":defs.bzl", "multi", "nostack")
+multi(name = "multi", expect_failure = "first\nError in second")
+nostack(name = "nostack", expect_failure = "plain message")
+nostack(name = "selected", expect_failure = select({"//conditions:default": "plain message"}))
+"#,
+        ),
+    ]);
+    for t in ["//:multi", "//:nostack", "//:selected"] {
+        let r = ws.analyze(t);
+        assert!(r.is_ok(), "{t}: {:?}", r.err());
+    }
+}
+
+#[test]
+fn analysis_testing_deps_limit_bounds_transitive_labels() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _leaf(ctx):
+    return [DefaultInfo()]
+leaf = rule(implementation = _leaf, attrs = {"deps": attr.label_list()})
+def _check(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+check_test = rule(
+    implementation = _check,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"leaf\", \"check_test\")\nleaf(name = \"c\")\nleaf(name = \"b\", deps = [\":c\"])\nleaf(name = \"a\", deps = [\":b\"])\ncheck_test(name = \"t\", dep = \":a\")\n",
+        ),
+    ]);
+    // t, a, b and c.
+    assert!(ws.analyze("//:t").is_ok());
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "3".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let e = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        e.contains(
+            "analysis test rule exceeded maximum dependency edge count. Count: 4. Limit is 3."
+        ),
+        "{e}"
+    );
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "4".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    assert!(r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .is_ok());
+}
+
+#[test]
+fn analysis_testing_deps_limit_follows_generated_files_to_their_rule() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _gen(ctx):
+    ctx.actions.write(ctx.outputs.out, "x")
+    return [DefaultInfo()]
+gen = rule(implementation = _gen, outputs = {"out": "%{name}.txt"}, attrs = {"deps": attr.label_list(allow_files = True)})
+def _check(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+check_test = rule(
+    implementation = _check,
+    analysis_test = True,
+    attrs = {"dep": attr.label(allow_files = True, cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"gen\", \"check_test\")\ngen(name = \"c\")\ngen(name = \"b\", deps = [\"c.txt\"])\ncheck_test(name = \"t\", dep = \":b\")\n",
+        ),
+    ]);
+    // t, b and c: the generated files stand for their rules.
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "2".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    let e = r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(e.contains("Count: 3. Limit is 2."), "{e}");
+    let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    cfg.options
+        .insert("analysis_testing_deps_limit".into(), "3".into());
+    let (r, cfg) = ws.resolver_with(cfg, AnalysisConfig::new());
+    assert!(r
+        .analyze(&Label::parse_canonical("//:t").unwrap(), &cfg)
+        .is_ok());
+}
+
+#[test]
+fn analysis_test_cannot_depend_on_another_analysis_test() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _leaf_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _leaf_impl, analysis_test = True)
+def _outer_impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+outer_test = rule(
+    implementation = _outer_impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "opt"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:inner").is_ok());
+    let e = ws.analyze("//:outer").unwrap_err();
+    assert!(
+        e.contains("analysis_test rule '//:inner' cannot be transitively depended on by another analysis test rule"),
+        "{e}"
+    );
+}
+
+#[test]
+fn noop_analysis_test_transition_does_not_mark_dependencies() {
+    let ws = Ws::new(&[
+        (
+            "defs.bzl",
+            r##"
+def _impl(ctx):
+    return [AnalysisTestResultInfo(success = True, message = "")]
+inner_test = rule(implementation = _impl, analysis_test = True)
+outer_test = rule(
+    implementation = _impl,
+    analysis_test = True,
+    attrs = {"dep": attr.label(cfg = analysis_test_transition(settings = {"//command_line_option:compilation_mode": "fastbuild"}))},
+)
+"##,
+        ),
+        (
+            "BUILD",
+            "load(\":defs.bzl\", \"inner_test\", \"outer_test\")\ninner_test(name = \"inner\")\nouter_test(name = \"outer\", dep = \":inner\")\n",
+        ),
+    ]);
+    assert!(ws.analyze("//:outer").is_ok());
+}
+
+#[test]
 fn analysis_test_rules_late_bound_defaults_and_config_exec() {
     let ws = Ws::new(&[
         (
@@ -2738,7 +2950,12 @@ use = rule(implementation = _use, attrs = {"tool": attr.label(cfg = config.exec(
         panic!()
     };
     assert!(is_executable);
-    assert_eq!(content.render(), b"#!/bin/sh\nexit 0\n");
+    // Bazel echoes the backslash-escaped message even on success, then exits 0
+    // (`AnalysisTestActionBuilder`).
+    assert_eq!(
+        String::from_utf8(content.render()).unwrap(),
+        "#!/bin/sh\necho \\b\\a\\d\\ \\p\\a\\t\\h\\:\\ \\b\\a\\z\\e\\l\\-\\o\\u\\t\\/\\k\\8\\-\\o\\p\\t\\/\\b\\i\\n\\/\\l\\.\\t\\x\\t\nexit 0"
+    );
     // Late-bound default from the configuration option.
     let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
     cfg.options
@@ -2930,7 +3147,7 @@ bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
     let e = r
         .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
         .unwrap_err();
-    assert!(e.to_string().contains("declared by the subrule"), "{e}");
+    assert!(e.clone().contains("declared by the subrule"), "{e}");
 }
 
 #[test]
@@ -4408,11 +4625,15 @@ fn builtin_cc_common_create_library_to_link_unix_and_windows() {
     let ws = LocalWs::new(
         "ltl",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 LibResultInfo = provider(fields = [
     "dyn_short",
@@ -4601,11 +4822,15 @@ fn builtin_cc_common_create_library_to_link_rejects_solib_interface_library() {
     let ws = LocalWs::new(
         "solib-iface",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 def _make_tc_and_fc(ctx):
     tc = make_cc_toolchain(
@@ -4718,7 +4943,12 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
     let ws = LocalWs::new(
         "win-dll",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             ("hellolib.cc", "int greet() { return 42; }\n"),
             ("hellolib.h", "int greet();\n"),
             (
@@ -4726,9 +4956,9 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
                 "#include \"hellolib.h\"\nint main() { return greet(); }\n",
             ),
             (
-                "windows_dll_defs.bzl",
+                "third_party/bazel_rules/rules_cc/windows_dll_defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 CustomCcInfo = provider(fields = ["compilation_context", "linking_context"])
 
@@ -4990,7 +5220,7 @@ def windows_dll_library(name, srcs = [], hdrs = []):
             (
                 "BUILD",
                 r#"
-load(":windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
+load("//third_party/bazel_rules/rules_cc:windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
 
 windows_dll_library(
     name = "hellolib",
@@ -5128,8 +5358,9 @@ fn cc_internal_is_tree_artifact_analysis_time_parity() {
     let ws = LocalWs::new(
         "is-tree-artifact",
         &[
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             (
-                "defs.bzl",
+                "third_party/bazel_rules/rules_cc/defs.bzl",
                 r#"
 ProbeInfo = provider(fields = ["is_tree", "is_reg"])
 
@@ -5171,7 +5402,7 @@ probe_bad_unknown_kw = rule(implementation = _bad_unknown_kw_impl)
             (
                 "BUILD",
                 r#"
-load(":defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
+load("//third_party/bazel_rules/rules_cc:defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
 
 probe_ok(name = "ok")
 probe_bad_named_artifact(name = "bad_named_artifact")
@@ -5183,7 +5414,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
 
     let ok_ct = ws.analyze("//:ok").unwrap();
     let zel_starlark::Value::ProviderInstance { fields, .. } =
-        &ok_ct.providers["//:defs.bzl%ProbeInfo"]
+        &ok_ct.providers["//third_party/bazel_rules/rules_cc:defs.bzl%ProbeInfo"]
     else {
         panic!("expected ProbeInfo provider");
     };
@@ -5199,7 +5430,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_named = ws
         .analyze("//:bad_named_artifact")
         .expect_err("named `artifact = ...` must be rejected as positional-only");
-    let msg_named = err_named.to_string();
+    let msg_named = err_named.clone();
     assert!(
         msg_named.contains(
             "is_tree_artifact() got named argument for positional-only parameter 'artifact'"
@@ -5210,7 +5441,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_unknown = ws
         .analyze("//:bad_unknown_kw")
         .expect_err("unknown keyword `file = ...` must be rejected");
-    let msg_unknown = err_unknown.to_string();
+    let msg_unknown = err_unknown.clone();
     assert!(
         msg_unknown.contains("is_tree_artifact() got unexpected keyword argument 'file'"),
         "unexpected error for unknown keyword `file`: {msg_unknown}"
@@ -5639,12 +5870,19 @@ fn external_repo_cc_compile_and_genrule_paths_agree_under_sibling_repository_lay
         "#!/bin/bash\n",
     )
     .unwrap();
-    std::fs::write(ext_dir.join("tc_helpers.bzl"), CC_COMMON_TEST_HELPERS_BZL).unwrap();
+    // Private `cc_common` APIs may only be used from allowlisted packages of the main repository.
+    std::fs::create_dir_all(main_dir.join("bazel_internal/test_rules/cc")).unwrap();
+    std::fs::write(main_dir.join("bazel_internal/test_rules/cc/BUILD"), "").unwrap();
+    std::fs::write(
+        main_dir.join("bazel_internal/test_rules/cc/tc_helpers.bzl"),
+        CC_COMMON_TEST_HELPERS_BZL,
+    )
+    .unwrap();
     std::fs::write(ext_dir.join("BUILD"), "").unwrap();
     std::fs::write(
         ext_dir.join("defs.bzl"),
         r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("@@//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 ProbeCcInfo = provider(fields = [
     "is_sibling",
@@ -6846,7 +7084,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "/usr/bin/strip|no-remote|/usr/bin/clang"
     );
 
-    let err = ws.analyze("//:bad_unconfigured").unwrap_err().to_string();
+    let err = ws.analyze("//:bad_unconfigured").unwrap_err().clone();
     assert!(
         err.contains(
             "Action unregistered-action does not have an enabled configuration in the toolchain."
@@ -6854,7 +7092,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "unexpected error: {err}"
     );
 
-    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().to_string();
+    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().clone();
     assert!(
         no_tool_err.contains(
             "Matching tool for action empty-tool not found for given feature configuration"
@@ -7047,7 +7285,7 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
-    let err = ws.analyze("//inc:bad").unwrap_err().to_string();
+    let err = ws.analyze("//inc:bad").unwrap_err().clone();
     assert!(
         err.contains("want 'Target or NoneType'"),
         "unexpected error: {err}"
@@ -7120,25 +7358,25 @@ r(name = "bad_param", mode = "bad_param")
         .iter()
         .any(|a| a.mnemonic == "StarlarkMapActionTemplate"));
 
-    let orphan_err = ws.analyze("//:orphan").unwrap_err().to_string();
+    let orphan_err = ws.analyze("//:orphan").unwrap_err().clone();
     assert!(
         orphan_err.contains("have no generating action"),
         "unexpected error: {orphan_err}"
     );
 
-    let in_err = ws.analyze("//:empty_in").unwrap_err().to_string();
+    let in_err = ws.analyze("//:empty_in").unwrap_err().clone();
     assert!(
         in_err.contains("requires at least one input"),
         "unexpected error: {in_err}"
     );
 
-    let out_err = ws.analyze("//:empty_out").unwrap_err().to_string();
+    let out_err = ws.analyze("//:empty_out").unwrap_err().clone();
     assert!(
         out_err.contains("requires at least one output"),
         "unexpected error: {out_err}"
     );
 
-    let param_err = ws.analyze("//:bad_param").unwrap_err().to_string();
+    let param_err = ws.analyze("//:bad_param").unwrap_err().clone();
     assert!(
         param_err.contains("Expected one of [bool, int, string]"),
         "unexpected error: {param_err}"
@@ -7152,7 +7390,7 @@ r(name = "bad_param", mode = "bad_param")
     let flag_err = res
         .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
         .unwrap_err()
-        .to_string();
+        .clone();
     assert!(
         flag_err.contains("--experimental_allow_map_directory"),
         "unexpected error: {flag_err}"

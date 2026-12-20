@@ -18,6 +18,7 @@
 pub mod cgroups;
 pub mod linux;
 pub mod linux_sandbox;
+pub mod path_mappers;
 pub mod process_wrapper;
 pub mod sandbox;
 pub mod tree_deleter;
@@ -194,6 +195,12 @@ pub enum PathMapper {
         to: PathFragment,
     },
     Custom(Arc<dyn Fn(&PathFragment) -> PathFragment + Send + Sync>),
+    /// `StrippingPathMapper`: replaces the configuration segment of output paths
+    /// (`bazel-out/<cfg>/bin/x` -> `bazel-out/cfg/bin/x`), see [`path_mappers`].
+    Stripping {
+        /// Root segment of output paths, always `bazel-out`.
+        output_root: PathFragment,
+    },
 }
 
 impl std::fmt::Debug for PathMapper {
@@ -206,6 +213,10 @@ impl std::fmt::Debug for PathMapper {
                 .field("to", to)
                 .finish(),
             Self::Custom(_) => write!(f, "PathMapper::Custom(..)"),
+            Self::Stripping { output_root } => f
+                .debug_struct("PathMapper::Stripping")
+                .field("output_root", output_root)
+                .finish(),
         }
     }
 }
@@ -218,6 +229,7 @@ impl PartialEq for PathMapper {
                 f1 == f2 && t1 == t2
             }
             (Self::Custom(a), Self::Custom(b)) => Arc::ptr_eq(a, b),
+            (Self::Stripping { output_root: a }, Self::Stripping { output_root: b }) => a == b,
             _ => false,
         }
     }
@@ -241,6 +253,19 @@ impl PathMapper {
                 }
             }
             Self::Custom(f) => f(path),
+            Self::Stripping { output_root } => {
+                path_mappers::strip_if_output_path(path, output_root)
+            }
+        }
+    }
+
+    /// `PathMapper.mapHeuristically`: maps output paths embedded anywhere in an argument string.
+    pub fn map_heuristically(&self, arg: &str) -> String {
+        match self {
+            Self::Stripping { output_root } => {
+                path_mappers::strip_string(arg, output_root.path_string())
+            }
+            _ => arg.to_string(),
         }
     }
 }
@@ -832,13 +857,36 @@ pub fn map_for_runfiles(
     path_mapper.map(exec_path)
 }
 
+/// `ResourceSet.getResources()` of a spawn: resource name (`cpu` in cores, `memory` in MB, plus extras) to
+/// amount. Compared bit-for-bit so [`Spawn`] stays `Eq`.
+#[derive(Debug, Clone, Default)]
+pub struct LocalResources(pub BTreeMap<String, f64>);
+
+impl PartialEq for LocalResources {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.len() == other.0.len()
+            && self
+                .0
+                .iter()
+                .zip(other.0.iter())
+                .all(|((ka, a), (kb, b))| ka == kb && a.to_bits() == b.to_bits())
+    }
+}
+
+impl Eq for LocalResources {}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Spawn {
+    /// `Spawn.getLocalResources().getResources()`: what the action asked for, enforced as per-spawn cgroup
+    /// limits by the Linux sandbox when the mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+    pub local_resources: LocalResources,
     /// Label of the execution platform (`Spawn.getExecutionPlatformLabel`); `None` is the host
     /// platform, the only one actions run on here.
     pub execution_platform: Option<String>,
     pub mnemonic: String,
     pub owner_label: String,
+    /// `ActionOwner.isBuildConfigurationForTool`: the owner is built in a tool (exec) configuration.
+    pub owner_is_tool: bool,
     pub argv: Vec<String>,
     pub env: BTreeMap<String, String>,
     pub inputs: Vec<PathFragment>,
@@ -1029,7 +1077,7 @@ impl Spawn {
             for (name, target) in &fs_in.symlinks {
                 add(
                     &mut out,
-                    fs_in.exec_path.get_relative(name),
+                    self.path_mapper.map(&fs_in.exec_path).get_relative(name),
                     ExpandedInput::File {
                         exec_path: target.clone(),
                         is_symlink: false,
@@ -1125,6 +1173,25 @@ pub enum SpawnStatus {
     MissingOutputs,
 }
 
+impl SpawnStatus {
+    /// Name of the corresponding Bazel `SpawnResult.Status` constant (empty for success).
+    pub fn bazel_name(self, catastrophic: bool) -> &'static str {
+        match self {
+            SpawnStatus::Success => "",
+            SpawnStatus::NonZeroExit => "NON_ZERO_EXIT",
+            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => "TIMEOUT",
+            SpawnStatus::OutOfMemory => "OUT_OF_MEMORY",
+            SpawnStatus::ExecutionDenied if catastrophic => "EXECUTION_DENIED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionDenied => "EXECUTION_DENIED",
+            SpawnStatus::RemoteCacheEvicted => "REMOTE_CACHE_FAILED",
+            SpawnStatus::ExecutionFailed if catastrophic => "EXECUTION_FAILED_CATASTROPHICALLY",
+            SpawnStatus::ExecutionFailed
+            | SpawnStatus::MissingInputs
+            | SpawnStatus::MissingOutputs => "EXECUTION_FAILED",
+        }
+    }
+}
+
 /// The command line/environment/cwd actually used (shown in failure messages; differs from the
 /// spawn's own with `--sandbox_debug`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1149,6 +1216,10 @@ pub struct SpawnResult {
     pub executed_command: Option<ExecutedCommand>,
     pub failure_message: Option<String>,
     pub catastrophic: bool,
+    /// Digest of the remote action (`SpawnResult.getDigest`): `(hash, size)`.
+    pub digest: Option<(String, i64)>,
+    /// Host that executed the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl SpawnResult {
@@ -1684,5 +1755,21 @@ mod tests {
             "{out}"
         );
         assert!(root_p.join("_bin/helper").exists());
+    }
+
+    #[test]
+    fn spawn_status_names_match_bazel() {
+        assert_eq!(SpawnStatus::Success.bazel_name(false), "");
+        assert_eq!(SpawnStatus::NonZeroExit.bazel_name(false), "NON_ZERO_EXIT");
+        assert_eq!(SpawnStatus::Timeout.bazel_name(false), "TIMEOUT");
+        assert_eq!(SpawnStatus::OutOfMemory.bazel_name(false), "OUT_OF_MEMORY");
+        assert_eq!(
+            SpawnStatus::MissingOutputs.bazel_name(false),
+            "EXECUTION_FAILED"
+        );
+        assert_eq!(
+            SpawnStatus::ExecutionFailed.bazel_name(true),
+            "EXECUTION_FAILED_CATASTROPHICALLY"
+        );
     }
 }

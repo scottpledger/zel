@@ -323,6 +323,8 @@ pub struct Action {
     pub owner_kind: String,
     /// Configuration checksum string of the owner (`ActionOwner.getConfigurationChecksum`).
     pub owner_config: String,
+    /// The owner is built in a tool (exec) configuration (`ActionOwner.isBuildConfigurationForTool`).
+    pub owner_is_tool: bool,
     pub mnemonic: String,
     /// `progress_message` (already `%{label}`/`%{input}`/`%{output}`-substituted).
     pub progress_message: Option<String>,
@@ -334,6 +336,8 @@ pub struct Action {
     pub tools: Vec<Artifact>,
     pub outputs: Vec<Artifact>,
     pub resource_set: ResourceSet,
+    /// `Action.executeUnconditionally()`: the action always runs (never an action-cache hit).
+    pub execute_unconditionally: bool,
     pub use_default_shell_env: bool,
     /// The complete environment of the action (`SpawnAction.createActionEnvironment`) once the
     /// configuration is known (`apply_configuration_env`); `None` means just `env`.
@@ -551,6 +555,7 @@ impl Action {
             owner,
             owner_kind: String::new(),
             owner_config: String::new(),
+            owner_is_tool: false,
             mnemonic: mnemonic.to_string(),
             progress_message: None,
             env: BTreeMap::new(),
@@ -559,6 +564,7 @@ impl Action {
             tools: Vec::new(),
             outputs: Vec::new(),
             resource_set: ResourceSet::default(),
+            execute_unconditionally: false,
             use_default_shell_env: false,
             action_env: None,
             exec_group: None,
@@ -1248,6 +1254,7 @@ impl Action {
                         .or_insert_with(|| v.clone());
                 }
                 out.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: self.exec_platform.clone(),
                     owner: self.owner.clone(),
                     mnemonic: self.mnemonic.clone(),
                     progress_message: self.progress_message.clone().unwrap_or_else(|| {
@@ -1285,6 +1292,8 @@ impl Action {
                     java_compile: java_compile.map(Box::new),
                     deferred_command_line: deferred.then(|| Box::new(self.clone())),
                     resource_set: self.resource_set.clone(),
+                    execute_unconditionally: self.execute_unconditionally,
+                    owner_is_tool: self.owner_is_tool,
                 });
             }
             ActionKind::FileWrite {

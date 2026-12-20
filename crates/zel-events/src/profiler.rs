@@ -234,9 +234,13 @@ impl SlimProfile {
     pub fn has_size_limit(&self) -> bool {
         self.enabled && self.size_limit > 0
     }
+}
+
+impl std::str::FromStr for SlimProfile {
+    type Err = String;
 
     /// Parses `true`/`false`/`yes`/`no`/`1`/`0` or `<n>[k|m|g]`/`<n>` byte size.
-    pub fn parse(s: &str) -> Result<Self, String> {
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "true" | "yes" | "1" | "always" => return Ok(Self::ALWAYS),
             "false" | "no" | "0" | "never" | "" => return Ok(Self::DISABLED),
@@ -346,7 +350,7 @@ impl ProfilerOptions {
         o.profiled_tasks = Self::default_tasks(&additional, record_full);
         let slim = get("slim_profile").or_else(|| get("experimental_slim_json_profile"));
         o.slim = match slim {
-            Some(s) => SlimProfile::parse(&s)?,
+            Some(s) => str::parse::<SlimProfile>(&s)?,
             None => SlimProfile::ALWAYS,
         };
         o.include_primary_output = b("experimental_profile_include_primary_output", false);
@@ -1959,13 +1963,13 @@ mod tests {
             Some(("/ob/command.profile.gz".into(), true))
         );
         assert_eq!(
-            SlimProfile::parse("5m").unwrap(),
+            str::parse::<SlimProfile>("5m").unwrap(),
             SlimProfile {
                 enabled: true,
                 size_limit: 5 * 1024 * 1024
             }
         );
-        assert!(SlimProfile::parse("zzz").is_err());
+        assert!(str::parse::<SlimProfile>("zzz").is_err());
         let m: std::collections::HashMap<&str, &str> =
             [("slim_profile", "false"), ("profile", "/p.json")]
                 .into_iter()

@@ -3031,3 +3031,171 @@ bfp(name = "b", visibility = ["//visibility:public"])
         assert_eq!(code, 0, "build with {flag} failed: {err}");
     }
 }
+
+#[test]
+fn scl_config_applies_project_buildable_unit_flags() {
+    let w = Ws::new("scl-config-flags");
+    w.write(
+        "BUILD",
+        "genrule(name = 'g', outs = ['mode.txt'], cmd = 'echo $(COMPILATION_MODE) > $@')\n",
+    );
+    w.write(
+        "PROJECT.scl",
+        "project = {'default_config': 'dbg', 'configs': {'dbg': ['--compilation_mode=dbg'], 'opt': ['--compilation_mode=opt']}}\n",
+    );
+    let mode = |dir: &str| {
+        let bin = w
+            .bin_dir()
+            .to_string_lossy()
+            .replace("-fastbuild", &format!("-{dir}"));
+        std::fs::read_to_string(std::path::Path::new(&bin).join("mode.txt"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let shell = shell_flag();
+    let (code, _, err, _) = w.run(&["build", &shell, "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("dbg"), "dbg");
+    assert!(
+        err.contains("Applying flags from the config 'dbg'"),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&["build", &shell, "--scl_config=opt", "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("opt"), "opt");
+
+    let (code, _, err, _) = w.run(&["build", &shell, "--scl_config=nope", "//:g"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("--scl_config=nope is not a valid configuration for this project."),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--noenforce_project_configs",
+        "--scl_config=opt",
+        "//:g",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("fastbuild"), "fastbuild");
+    assert!(
+        err.contains("Ignoring --scl_config=opt because --enforce_project_configs is not set"),
+        "{err}"
+    );
+}
+
+const MATERIALIZER_DEFS: &str = r#"
+ComponentInfo = provider(fields = ["output"])
+
+def _component_impl(ctx):
+    f = ctx.actions.declare_file(ctx.label.name + ".txt")
+    ctx.actions.write(f, ctx.label.name)
+    return ComponentInfo(output = f)
+
+component = rule(implementation = _component_impl, provides = [ComponentInfo])
+
+def _selector_impl(ctx):
+    selected = []
+    for c in ctx.attr.all_components:
+        if "yes" in str(c.label):
+            selected.append(c)
+    return MaterializedDepsInfo(deps = selected)
+
+selector = materializer_rule(
+    implementation = _selector_impl,
+    attrs = {"all_components": attr.dormant_label_list()},
+)
+
+def _bad_impl(ctx):
+    return DefaultInfo()
+
+bad_selector = materializer_rule(
+    implementation = _bad_impl,
+    attrs = {"all_components": attr.dormant_label_list()},
+)
+
+def _chain_impl(ctx):
+    return MaterializedDepsInfo(deps = ctx.attr.next)
+
+chain_selector = materializer_rule(
+    implementation = _chain_impl,
+    attrs = {"next": attr.dormant_label_list()},
+)
+
+def _binary_impl(ctx):
+    files = [dep[ComponentInfo].output for dep in ctx.attr.deps]
+    return DefaultInfo(files = depset(direct = files))
+
+binary = rule(implementation = _binary_impl, attrs = {"deps": attr.label_list(providers = [ComponentInfo])})
+
+def _single_impl(ctx):
+    return DefaultInfo()
+
+single = rule(implementation = _single_impl, attrs = {"dep": attr.label()})
+"#;
+
+#[test]
+fn materializer_rules_replace_themselves_with_their_dormant_deps() {
+    let w = Ws::new("materializer-rules");
+    w.write("defs.bzl", MATERIALIZER_DEFS);
+    w.write(
+        "BUILD",
+        r#"
+load(":defs.bzl", "component", "selector", "bad_selector", "chain_selector", "binary", "single")
+binary(name = "bin", deps = [":aaa", ":sel", ":zzz"])
+selector(name = "sel", all_components = [":a_yes", ":b_yes", ":a_no", ":b_no"])
+component(name = "aaa")
+component(name = "a_yes")
+component(name = "b_yes")
+component(name = "a_no")
+component(name = "b_no")
+component(name = "zzz")
+single(name = "one", dep = ":sel")
+binary(name = "bad_bin", deps = [":bad"])
+bad_selector(name = "bad", all_components = [":a_yes"])
+binary(name = "chain_bin", deps = [":chain"])
+chain_selector(name = "chain", next = [":sel"])
+"#,
+    );
+    let shell = shell_flag();
+    let flag = "--experimental_dormant_deps";
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:bin"]);
+    assert_eq!(code, 0, "{err}");
+    let bin = w.bin_dir();
+    for f in ["aaa.txt", "a_yes.txt", "b_yes.txt", "zzz.txt"] {
+        assert!(bin.join(f).exists(), "{f} missing: {err}");
+    }
+    // Dormant dependencies are not analyzed unless a materializer returns them.
+    for f in ["a_no.txt", "b_no.txt"] {
+        assert!(!bin.join(f).exists(), "{f} should not be built");
+    }
+
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:one"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("Target //:sel is a materializer target but attribute 'dep' is a label, not a label list"),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:bad_bin"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("Materializer rules must return exactly one MaterializedDepsInfo provider, but got [DefaultInfo]"),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&["build", &shell, flag, "//:chain_bin"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("Materializer target //:chain depends on another materializer target //:sel, which is not supported."),
+        "{err}"
+    );
+
+    // Without the flag the API does not exist.
+    let (code, _, _, _) = w.run(&["build", &shell, "//:bin"]);
+    assert_ne!(code, 0);
+}

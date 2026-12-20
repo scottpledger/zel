@@ -55,6 +55,10 @@ pub struct SandboxOptions {
     /// overlaid with the `--experimental_sandbox_limits` assignments (`cpu` in cores, `memory`
     /// in MB). Applied to Linux sandboxes through cgroups.
     pub limits: BTreeMap<String, f64>,
+    /// `--experimental_sandbox_enforce_resources_regexp`: spawns whose mnemonic fully matches have their
+    /// requested resources enforced as cgroup limits, overriding `limits` (Java regex; empty matches nothing
+    /// useful, as in Bazel).
+    pub enforce_resources_regexp: String,
     /// `--incompatible_use_new_cgroup_implementation` (default true).
     pub use_new_cgroup_implementation: bool,
     pub fake_hostname: bool,
@@ -89,6 +93,7 @@ impl Default for SandboxOptions {
             force_allow_network: false,
             async_tree_delete_idle_threads: 0,
             limits: BTreeMap::new(),
+            enforce_resources_regexp: String::new(),
             use_new_cgroup_implementation: true,
             fake_hostname: false,
             fake_username: false,
@@ -1955,6 +1960,8 @@ pub struct SandboxRunner {
     tree_deleter: Option<Arc<crate::tree_deleter::AsyncTreeDeleter>>,
     /// `VirtualCgroupFactory` of the Linux runner (None when no cgroup limits apply).
     cgroup_factory: Option<crate::cgroups::VirtualCgroupFactory>,
+    /// Compiled `--experimental_sandbox_enforce_resources_regexp`.
+    enforce_resources: Option<zel_util::java_regex::Regex>,
 }
 
 impl SandboxRunner {
@@ -1999,15 +2006,24 @@ impl SandboxRunner {
                 .map(|m| BTreeMap::from([("memory".to_string(), *m)]))
                 .unwrap_or_default()
         };
-        let cgroup_factory =
-            (kind == SandboxKind::Linux && cgroup_limits.values().any(|v| *v > 0.0)).then(|| {
-                crate::cgroups::VirtualCgroupFactory::new(
-                    "sandbox_",
-                    crate::cgroups::instance(),
-                    cgroup_limits,
-                    false,
-                )
-            });
+        // `sandboxOptions.enforceResources.matcher().test(mnemonic)`: a full match of the (DOTALL-less) regex.
+        // The legacy cgroup implementation (`CgroupsInfo`) only supports a memory limit and never enforces
+        // per-spawn resources.
+        let enforce_resources = (options.use_new_cgroup_implementation
+            && !options.enforce_resources_regexp.is_empty())
+        .then(|| zel_util::java_regex::Regex::new(&options.enforce_resources_regexp).ok())
+        .flatten();
+        let enforcing = enforce_resources.is_some();
+        let cgroup_factory = (kind == SandboxKind::Linux
+            && (enforcing || cgroup_limits.values().any(|v| *v > 0.0)))
+        .then(|| {
+            crate::cgroups::VirtualCgroupFactory::new(
+                "sandbox_",
+                crate::cgroups::instance(),
+                cgroup_limits,
+                false,
+            )
+        });
         Self {
             kind,
             exec_root: exec_root.to_path_buf(),
@@ -2024,6 +2040,7 @@ impl SandboxRunner {
             stashes: Mutex::new(HashMap::new()),
             tree_deleter,
             cgroup_factory,
+            enforce_resources,
         }
     }
 
@@ -2513,6 +2530,15 @@ impl SandboxRunner {
             || requires_network(spawn, self.options.default_allow_network)
     }
 
+    /// Per-spawn cgroup limits: the spawn's requested resources when its mnemonic fully matches
+    /// `--experimental_sandbox_enforce_resources_regexp`, otherwise none (the factory defaults apply).
+    pub fn spawn_cgroup_limits(&self, spawn: &Spawn) -> BTreeMap<String, f64> {
+        match &self.enforce_resources {
+            Some(re) if re.full_match(&spawn.mnemonic) => spawn.local_resources.0.clone(),
+            _ => BTreeMap::new(),
+        }
+    }
+
     pub fn exec(&self, spawn: &Spawn) -> io::Result<SpawnResult> {
         self.exec_with(spawn, &crate::ExecHooks::default())
     }
@@ -2819,8 +2845,11 @@ impl SandboxRunner {
                 }
                 b.statistics_path = Some(stats_path.to_string_lossy().into_owned());
                 if let Some(f) = &self.cgroup_factory {
+                    // `LinuxSandboxedSpawnRunner`: the spawn's own resource request is enforced as its cgroup
+                    // limits when its mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+                    let spawn_limits = self.spawn_cgroup_limits(spawn);
                     let cg = io_context(
-                        f.create(id, &BTreeMap::new()),
+                        f.create(id, &spawn_limits),
                         "creating sandbox cgroup",
                         &layout.sandbox_path,
                     )?;
@@ -3270,6 +3299,48 @@ mod tests {
     }
 
     #[test]
+    fn enforce_resources_regexp_selects_per_spawn_limits() {
+        let runner = |re: &str, new_impl: bool| {
+            let d = tmp("enforce-res");
+            SandboxRunner::new(
+                SandboxKind::Linux,
+                &d,
+                &d.join("base"),
+                SandboxOptions {
+                    enforce_resources_regexp: re.to_string(),
+                    use_new_cgroup_implementation: new_impl,
+                    ..Default::default()
+                },
+                BTreeMap::new(),
+                None,
+            )
+        };
+        let mut sp = spawn("true", &[], &[]);
+        sp.mnemonic = "TestRunner".into();
+        sp.local_resources = crate::LocalResources(BTreeMap::from([
+            ("cpu".to_string(), 3.0),
+            ("memory".to_string(), 10.0),
+        ]));
+        // The regex must match the whole mnemonic (`Matcher.matches`).
+        let r = runner("Test.*", true);
+        assert_eq!(r.spawn_cgroup_limits(&sp), sp.local_resources.0);
+        assert!(r.cgroup_factory.is_some());
+        assert!(runner("Test", true).spawn_cgroup_limits(&sp).is_empty());
+        sp.mnemonic = "Genrule".into();
+        assert!(runner("Test.*", true).spawn_cgroup_limits(&sp).is_empty());
+        // Unset: nothing enforced, and no factory is needed without default limits.
+        let none = runner("", true);
+        sp.mnemonic = "TestRunner".into();
+        assert!(none.spawn_cgroup_limits(&sp).is_empty());
+        assert!(none.cgroup_factory.is_none());
+        // The legacy cgroup implementation never enforces per-spawn resources.
+        assert!(runner("Test.*", false).cgroup_factory.is_none());
+        let mut legacy = runner("Test.*", false);
+        legacy.options.limits.insert("memory".into(), 64.0);
+        assert!(legacy.spawn_cgroup_limits(&sp).is_empty());
+    }
+
+    #[test]
     fn mount_pair_converter() {
         assert_eq!(parse_mount_pair("/a").unwrap(), ("/a".into(), "/a".into()));
         assert_eq!(
@@ -3455,7 +3526,7 @@ mod tests {
         // The sandbox directory is named by the process-wide spawn execution id (not necessarily 1
         // when other tests ran first).
         let cmd = res.executed_command.unwrap();
-        let cwd = cmd.cwd.to_string();
+        let cwd = cmd.cwd.clone();
         assert!(
             cwd.contains("processwrapper-sandbox/") && cwd.ends_with("/execroot/ws"),
             "{cwd}"
@@ -3760,6 +3831,154 @@ mod tests {
             "blocked"
         );
         assert!(!forbidden.exists());
+    }
+
+    fn darwin_runner(root: &Path, er: &Path, opts: SandboxOptions) -> SandboxRunner {
+        SandboxRunner::new(
+            SandboxKind::Darwin,
+            er,
+            &root.join("sb"),
+            opts,
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn darwin_config_edge_cases() {
+        // Backslashes and quotes are escaped; sets are emitted in sorted order, deduplicated.
+        let w: BTreeSet<String> = [
+            "/w/z".to_string(),
+            "/w/a\\b".to_string(),
+            "/w/z".to_string(),
+        ]
+        .into();
+        let b: BTreeSet<String> = ["/b/2".to_string(), "/b/1\"".to_string()].into();
+        let cfg = darwin_sandbox_config(&w, &b, true, None);
+        assert!(
+            cfg.contains("    (subpath \"/w/a\\\\b\")\n    (subpath \"/w/z\")\n)\n"),
+            "{cfg}"
+        );
+        assert!(
+            cfg.contains(
+                "(deny file-read*\n    (subpath \"/b/1\\\"\")\n    (subpath \"/b/2\")\n)\n"
+            ),
+            "{cfg}"
+        );
+        // Network stays allowed (no `deny network*`), and the write allowlist always follows
+        // the blanket write deny because the last matching rule wins.
+        assert!(!cfg.contains("network"), "{cfg}");
+        assert!(cfg.find("(deny file-write*)").unwrap() < cfg.find("(allow file-write*").unwrap());
+        // Block rules come last so they beat any earlier allow.
+        assert!(cfg.find("(allow file-write*").unwrap() < cfg.find("(deny file-read*").unwrap());
+        // With nothing writable the allowlist is still well-formed.
+        let empty = darwin_sandbox_config(&BTreeSet::new(), &BTreeSet::new(), false, None);
+        assert!(
+            empty.contains("(deny file-write*)\n(allow file-write*\n)\n"),
+            "{empty}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn darwin_prepare_includes_sandbox_writable_paths() {
+        let root = tmp("dar-wp");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let opts = SandboxOptions {
+            writable_paths: vec![extra.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let (layout, _env) = r.prepare(&spawn("true", &[], &["o"]), 4242).unwrap();
+        assert!(
+            layout
+                .writable_dirs
+                .contains(&extra.to_string_lossy().into_owned()),
+            "{:?}",
+            layout.writable_dirs
+        );
+    }
+
+    #[test]
+    fn darwin_sandbox_block_path_and_writable_path_when_supported() {
+        if !darwin_sandbox_supported() {
+            eprintln!("sandbox-exec unavailable here; skipping");
+            return;
+        }
+        let root = tmp("dar-bw");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let blocked = root.join("blocked");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(blocked.join("secret"), "s").unwrap();
+        let opts = SandboxOptions {
+            block_paths: vec![blocked.to_string_lossy().into()],
+            writable_paths: vec![extra.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let script = format!(
+            "cat {b}/secret >/dev/null 2>&1 && echo read > o || echo denied > o; \
+             echo w > {e}/f 2>/dev/null && echo wrote > o2 || echo nowrite > o2",
+            b = blocked.display(),
+            e = extra.display()
+        );
+        let res = r.exec(&spawn(&script, &[], &["o", "o2"])).unwrap();
+        assert_eq!(
+            res.status,
+            SpawnStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("o")).unwrap().trim(),
+            "denied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("o2")).unwrap().trim(),
+            "wrote"
+        );
+        assert!(extra.join("f").exists());
+    }
+
+    #[test]
+    fn darwin_sandbox_debug_retains_profile_when_supported() {
+        if !darwin_sandbox_supported() {
+            eprintln!("sandbox-exec unavailable here; skipping");
+            return;
+        }
+        let root = tmp("dar-dbg");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let opts = SandboxOptions {
+            debug: true,
+            default_allow_network: false,
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let res = r.exec(&spawn("echo hi > o", &[], &["o"])).unwrap();
+        assert!(res.is_ok());
+        let cwd = res.executed_command.unwrap().cwd.clone();
+        // `<sandbox>/darwin-sandbox/<id>/execroot/ws` -> the profile sits next to `execroot`.
+        let profile = Path::new(&cwd)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("sandbox.sb");
+        let text = std::fs::read_to_string(&profile).unwrap();
+        assert!(
+            text.starts_with("(version 1)\n(debug deny)\n(allow default)\n"),
+            "{text}"
+        );
+        assert!(text.contains("(deny network*)"), "{text}");
+        r.cleanup_sandbox_base().unwrap();
+        assert!(!root.join("sb/darwin-sandbox").exists());
     }
 
     #[cfg(unix)]

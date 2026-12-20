@@ -320,6 +320,20 @@ pub struct ActionInfo {
     pub is_spawn: bool,
     pub execution_info: std::collections::BTreeMap<String, String>,
     pub tool_inputs: std::collections::BTreeSet<String>,
+    /// For a `SymlinkAction`: `(input path, output path)`, as logged by the compact execution log.
+    pub symlink: Option<(String, String)>,
+    /// The runfiles trees (`<executable>.runfiles`) of the tools of a spawn.
+    pub runfiles_trees: Vec<RunfilesTreeInfo>,
+}
+
+/// The mapping of a tool's runfiles tree, as logged by the compact execution log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunfilesTreeInfo {
+    /// Exec path of the tree (`<executable>.runfiles`).
+    pub path: String,
+    pub workspace: String,
+    /// `(path relative to the tree root, exec path of the target)`; an empty target is an empty file.
+    pub entries: Vec<(String, String)>,
 }
 
 /// Outcome of an executed action.
@@ -334,6 +348,12 @@ pub struct ActionResultInfo {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
+    /// Bazel `SpawnResult.Status` name of the spawn (empty when it succeeded or none ran).
+    pub spawn_status: String,
+    /// Digest of the remote action of the spawn, if it ran or hit the cache remotely.
+    pub spawn_digest: Option<(String, i64)>,
+    /// Host that ran the spawn remotely.
+    pub executor_hostname: Option<String>,
 }
 
 /// Observes action execution (UI progress, BEP `ActionExecuted`, execution logs, profiling).

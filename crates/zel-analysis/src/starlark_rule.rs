@@ -31,8 +31,8 @@ use crate::location::{
 use crate::objects::*;
 use crate::{
     Action, ActionConflict, ActionGraph, ActionKind, Artifact, ArtifactRoot, BuildConfigurationKey,
-    CommandLineArgs, ConfiguredTarget, DefaultInfo, FileContent, OutputGroupInfo, ParamFileFormat,
-    ResourceSet, Runfiles,
+    CommandLineArgs, ConfiguredTarget, DefaultInfo, FileContent, NestedArtifacts, OutputGroupInfo,
+    ParamFileFormat, ResourceSet, Runfiles,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -75,6 +75,12 @@ pub trait DepResolver: Send + Sync {
         Ok(BTreeMap::new())
     }
 
+    /// `RuleConfiguredTargetBuilder`'s `AllowlistChecker`s for a Starlark rule target: `Err` is a
+    /// rule error (reported like any other analysis failure of the rule).
+    fn check_rule_allowlists(&self, _rule: &RuleInstance) -> Result<(), String> {
+        Ok(())
+    }
+
     /// The package loader behind this resolver (`genquery` evaluates its query against it).
     fn package_loader(&self) -> Option<Arc<zel_packages::PackageLoader>> {
         None
@@ -87,6 +93,17 @@ pub trait DepResolver: Send + Sync {
         _cfg: &BuildConfigurationKey,
     ) -> Vec<(String, Arc<ConfiguredTarget>)> {
         Vec::new()
+    }
+
+    /// The number of distinct labels reachable from `label` through attribute dependencies that
+    /// were analyzed with `--evaluating_for_analysis_test` (Bazel's `TransitiveLabelsInfo`),
+    /// including `label` itself. `None` when the resolver does not record dependency edges.
+    fn transitive_analysis_test_label_count(
+        &self,
+        _label: &Label,
+        _cfg: &BuildConfigurationKey,
+    ) -> Option<usize> {
+        None
     }
 
     /// Returns the configured target for `label` analysed in `cfg`.
@@ -386,6 +403,49 @@ fn files_in(v: &Value, what: &str) -> Result<Vec<Artifact>, StarlarkError> {
         .collect()
 }
 
+/// The node graph of a depset of files, as Bazel's `NestedSet` exposes it: direct files (singleton
+/// children are hoisted into them) and the other non-empty children, each identified by the
+/// depset's id. `None` if some member is not a file.
+pub fn nested_artifacts(v: &Value) -> Option<Arc<NestedArtifacts>> {
+    fn node(
+        d: &zel_starlark::types::depset::Depset,
+        memo: &mut std::collections::HashMap<u64, Option<Arc<NestedArtifacts>>>,
+    ) -> Option<Arc<NestedArtifacts>> {
+        if let Some(done) = memo.get(&d.id) {
+            return done.clone();
+        }
+        let mut direct = Vec::new();
+        for v in &d.direct {
+            direct.push(artifact_of(v)?);
+        }
+        let mut transitive = Vec::new();
+        for t in &d.transitive {
+            match t.depth() {
+                0 => {}
+                1 => {
+                    // One leaf per file, as `NestedSetBuilder` keeps.
+                    let a = artifact_of(t.singleton()?)?;
+                    if !direct.contains(&a) {
+                        direct.push(a);
+                    }
+                }
+                _ => transitive.push(node(t, memo)?),
+            }
+        }
+        let n = Some(Arc::new(NestedArtifacts {
+            id: d.id,
+            direct,
+            transitive,
+        }));
+        memo.insert(d.id, n.clone());
+        n
+    }
+    match v {
+        Value::Depset(d) if d.depth() >= 2 => node(d, &mut Default::default()),
+        _ => None,
+    }
+}
+
 fn dedup(files: Vec<Artifact>) -> Vec<Artifact> {
     let mut seen = BTreeSet::new();
     files
@@ -428,6 +488,8 @@ struct CtxState {
     declared_artifacts: Mutex<Vec<Artifact>>,
     artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
+    /// `RuleContext.getRequiredConfigFragments`: user-defined Make variables looked up so far.
+    required_defines: Arc<Mutex<Vec<String>>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
     /// Unique identity of this context, carried by `Host("ctx", id)` values so a context
@@ -450,6 +512,9 @@ struct CtxState {
     split_attr: Value,
     /// True while executing a `subrule(...)` implementation (`SubruleContext`: always `ArtifactRoot::Bin`).
     in_subrule: std::sync::atomic::AtomicBool,
+    /// Configurations other than the rule's own that Starlark holds `configuration` values for
+    /// (`Host("configuration", "<n>")` is `configurations[n - 1]`; `"0"` is `cfg`).
+    configurations: Mutex<Vec<BuildConfigurationKey>>,
     /// Active `subrule_ctx` scopes (innermost last): `(ctx id, subrule definition)`. A
     /// `subrule_ctx` is locked (inaccessible) once its subrule returns and is popped.
     subrule_scopes: Mutex<Vec<(u64, Arc<zel_packages::aspect::SubruleDef>)>>,
@@ -470,6 +535,17 @@ struct SuperState {
 }
 
 impl CtxState {
+    /// `RuleContext.getRequiredConfigFragments`: a looked-up Make variable that `--define` sets is
+    /// a required define (built-in variables such as `COMPILATION_MODE` are not).
+    fn note_make_variable(&self, name: &str) {
+        if self.cfg.user_defines.contains_key(name) {
+            let mut defines = self.required_defines.lock().unwrap();
+            if !defines.iter().any(|d| d == name) {
+                defines.push(name.to_string());
+            }
+        }
+    }
+
     /// `RepositoryMapping` for the package of this target (used for label parsing in
     /// `expand_location`, `package_relative_label`, `toolchains[...]`, etc.).
     pub fn repo_mapping(&self) -> zel_cmdline::RepositoryMapping {
@@ -506,6 +582,58 @@ impl CtxState {
         )
     }
 
+    /// A `BuildConfigurationValue` as seen by Starlark. A configuration with the rule's own
+    /// output directory is the rule's `ctx.configuration`.
+    fn configuration_value(&self, cfg: &BuildConfigurationKey) -> Value {
+        if *cfg == self.cfg {
+            return Value::Host("configuration".into(), "0".into());
+        }
+        let mut others = self.configurations.lock().unwrap();
+        let idx = match others.iter().position(|c| c == cfg) {
+            Some(i) => i,
+            None => {
+                others.push(cfg.clone());
+                others.len() - 1
+            }
+        };
+        Value::Host("configuration".into(), (idx + 1).to_string())
+    }
+    /// The configuration a `configuration` value stands for.
+    fn configuration_of(&self, v: &Value) -> Option<BuildConfigurationKey> {
+        match v {
+            Value::Host(k, id) if k == "configuration" => match id.parse::<usize>().ok()? {
+                0 => Some(self.cfg.clone()),
+                n => self.configurations.lock().unwrap().get(n - 1).cloned(),
+            },
+            _ => None,
+        }
+    }
+    fn bin_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::bin_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
+    fn genfiles_dir_in(&self, cfg: &BuildConfigurationKey) -> String {
+        Artifact::output_dir_for_repo(
+            &cfg.mnemonic(),
+            self.label.package_identifier().repository(),
+            self.inputs.sibling_repository_layout,
+            cfg.genfiles_root(),
+        )
+    }
+    /// Declares an artifact under `cfg`'s output directory (`RuleContext.getDerivedArtifact`
+    /// with that configuration's root).
+    fn derived_in(&self, cfg: &BuildConfigurationKey, rel: PathFragment) -> Artifact {
+        Artifact::derived_in_root_with_layout(
+            &cfg.mnemonic(),
+            ArtifactRoot::Bin,
+            rel,
+            self.label.clone(),
+            self.inputs.sibling_repository_layout,
+        )
+    }
     fn bin_dir(&self) -> String {
         Artifact::bin_dir_for_repo(
             &self.cfg.mnemonic(),
@@ -561,6 +689,7 @@ impl CtxState {
     fn register(&self, mut a: Action) -> Result<(), StarlarkError> {
         a.owner_kind = self.rule.rule_class.clone();
         a.owner_config = self.cfg.short_hash();
+        a.owner_is_tool = self.cfg.is_exec;
         if a.exec_platform.is_none() {
             a.exec_platform = a
                 .exec_group
@@ -1075,6 +1204,7 @@ def _bad_kwargs_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {
@@ -1257,6 +1387,7 @@ def _cross_sib(ctx):
                         definition_stack: Vec::new(),
                         initializers: Vec::new(),
                         build_setting_flag: false,
+                        allowlist_checkers: Vec::new(),
                     })),
                 });
                 let mut attr_vals = BTreeMap::new();
@@ -1455,6 +1586,7 @@ def _rule_impl(ctx):
                     definition_stack: Vec::new(),
                     initializers: Vec::new(),
                     build_setting_flag: false,
+                    allowlist_checkers: Vec::new(),
                 })),
             });
             RuleInstance {

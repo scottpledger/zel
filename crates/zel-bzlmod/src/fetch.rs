@@ -904,7 +904,7 @@ impl Rt {
         }
         let ctx = self
             .eval_bzl_fresh(&key, &repo, &pkg, &name)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.clone())?;
         let meta = match ctx.globals.get(&spec.rule_name) {
             Some(Value::Host(k, id)) if k == "repository_rule" => {
                 let st = self.state.lock().unwrap();
@@ -1952,7 +1952,7 @@ impl Rt {
                 // Runtime failure of the extension .bzl's top-level code.
                 let m = format!("initialization of module '{file}' failed");
                 let body = if msg.starts_with("Traceback (most recent call last)") {
-                    msg.to_string()
+                    msg.clone()
                 } else {
                     let src = std::fs::read_to_string(&at.file)
                         .ok()

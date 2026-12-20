@@ -194,6 +194,7 @@ fn rewinds_evicted_remote_executable_symlink_target() {
     );
     let link = Artifact::derived("k8-fastbuild", PathFragment::create("link"), owner.clone());
     let producer = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "Gen".into(),
         progress_message: "Gen".into(),
@@ -208,6 +209,8 @@ fn rewinds_evicted_remote_executable_symlink_target() {
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
     let symlink = ActionAnalysisMetadata::SymlinkAction {
@@ -272,6 +275,7 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         owner.clone(),
     );
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "Gen".into(),
         progress_message: "Gen".into(),
@@ -286,6 +290,8 @@ fn reports_lost_top_level_output_without_a_scheduled_producer() {
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
     let opts = ExecOptions {
@@ -397,6 +403,7 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             owner.clone(),
         );
         let action = ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner,
             mnemonic: "Gen".into(),
             progress_message: "Gen".into(),
@@ -411,6 +418,8 @@ fn rewinds_evicted_remote_outputs_during_and_after_execution() {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
+            owner_is_tool: false,
             unused_inputs_list: None,
         };
         let reporter = Reporter::new();
@@ -507,6 +516,7 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
     );
     let action = |mnemonic: &str, script: String, inputs: Vec<Artifact>, outputs: Vec<Artifact>| {
         ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: owner.clone(),
             mnemonic: mnemonic.into(),
             progress_message: mnemonic.into(),
@@ -521,6 +531,8 @@ fn check_rewinds_remote_producer(remote_consumer: bool, rewind: bool) {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
+            owner_is_tool: false,
             unused_inputs_list: None,
         }
     };
@@ -693,6 +705,8 @@ fn coverage_artifacts_are_materialized_in_minimal_download_mode() {
         announce_subcommands: false,
         config_checksum: "deadbeef".into(),
         cache_results: false,
+        exclusive: false,
+        xml_generator: None,
         streamed_out: None,
     };
 
@@ -835,6 +849,39 @@ fn dynamic_local_wins_and_remote_never_writes_outputs() {
     // Let the abandoned remote branch finish: it must not touch the exec root.
     std::thread::sleep(Duration::from_millis(1500));
     assert_eq!(read(&root, "out/a.txt"), "from-local\n");
+}
+
+#[test]
+fn dynamic_exclude_tools_runs_tool_spawns_remotely_only() {
+    for (exclude_tools, tool, want_runner, want_out) in [
+        (true, true, "remote", "from-remote"),
+        // Not a tool, or the flag is off: the instant local branch wins the race.
+        (true, false, "processwrapper-sandbox", "from-local\n"),
+        (false, true, "processwrapper-sandbox", "from-local\n"),
+    ] {
+        let root = tmp("dynexcludetools");
+        let server = FakeReapiServer::new();
+        install_executor(&server, "from-remote", 700);
+        let rt = runtime(
+            &root,
+            &server,
+            true,
+            &["--remote_download_outputs=all"],
+            dynamic_opts(),
+            DynamicOptions {
+                exclude_tools,
+                ..DynamicOptions::default()
+            },
+        );
+        let mut s = spawn("echo from-local > out/a.txt", &[], &["out/a.txt"], &[]);
+        s.owner_is_tool = tool;
+        let r = run(&rt, &root, &s).unwrap();
+        assert_eq!(
+            r.runner_name, want_runner,
+            "exclude={exclude_tools} tool={tool}"
+        );
+        assert_eq!(read(&root, "out/a.txt"), want_out);
+    }
 }
 
 #[test]
@@ -1333,6 +1380,7 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         owner.clone(),
     );
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "Gen".into(),
         progress_message: "Doing Gen //t:t".into(),
@@ -1351,6 +1399,8 @@ fn bwob_zero_remote_cache_ttl_succeeds_post_execution_and_reexecutes_next_invoca
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
 
@@ -1604,6 +1654,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
     let tree_disk = root.join("ob/execroot/_main").join(&tree_rel);
 
     let action = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenTree".into(),
         progress_message: "Doing GenTree //t:tree".into(),
@@ -1618,6 +1669,8 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
 
@@ -1628,6 +1681,7 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         owner.clone(),
     );
     let consumer = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "ConsumeTree".into(),
         progress_message: "Doing ConsumeTree //t:tree".into(),
@@ -1646,6 +1700,8 @@ fn hybrid_tree_artifact_digest_matches_materialized_path_digest_and_invalidates_
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
 
@@ -1986,6 +2042,7 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
     my_tree.is_tree_artifact = true;
 
     let act_ext_file = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenExtFile".into(),
         progress_message: "Doing GenExtFile //t:ext_sym".into(),
@@ -2000,9 +2057,12 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
     let act_ext_tree = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: owner.clone(),
         mnemonic: "GenExtTree".into(),
         progress_message: "Doing GenExtTree //t:ext_sym".into(),
@@ -2017,9 +2077,12 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
     let act_my_tree = ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner,
         mnemonic: "GenMyTree".into(),
         progress_message: "Doing GenMyTree //t:ext_sym".into(),
@@ -2034,6 +2097,8 @@ fn tree_symlink_to_external_lazy_artifact_stays_consistent_across_partial_and_fu
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
         unused_inputs_list: None,
     };
 

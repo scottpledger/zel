@@ -40,9 +40,59 @@ pub(crate) const SKY_FUNCTIONS: &[SkyFunctionName] = &[
 /// `RegexFilterConverter`: the `--skykey_filter` regex. Only the constructs commonly used in
 /// filters are supported (`.*`, literal text, `^`, `$`, `.`, `|`, `[...]` classes via a small
 /// backtracking matcher); anything else is rejected with Bazel's message.
-fn compile_filter(src: &str) -> Result<Regex, String> {
-    Regex::new(src)
-        .map_err(|e| format!("Illegal regular expression syntax in --skykey_filter: {e}"))
+fn compile_filter(src: &str) -> Result<RegexFilter, String> {
+    RegexFilter::parse(src)
+}
+
+/// `RegexFilter`: a comma-separated list of regexes where a leading `-` makes an exclusion. A key
+/// passes when it matches some inclusion (or there are none) and no exclusion (`find` semantics).
+pub struct RegexFilter {
+    included: Vec<Regex>,
+    excluded: Vec<Regex>,
+}
+
+impl RegexFilter {
+    fn parse(src: &str) -> Result<RegexFilter, String> {
+        let mut included = Vec::new();
+        let mut excluded = Vec::new();
+        // Split on commas not preceded by a backslash; `\,` is a literal comma.
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut prev_backslash = false;
+        for c in src.chars() {
+            if c == ',' && !prev_backslash {
+                parts.push(std::mem::take(&mut cur));
+                prev_backslash = false;
+                continue;
+            }
+            prev_backslash = c == '\\';
+            cur.push(c);
+        }
+        parts.push(cur);
+        for part in parts {
+            let part = part.replace("\\,", ",");
+            let (neg, pat) = if let Some(rest) = part.strip_prefix('-') {
+                (true, rest)
+            } else if let Some(rest) = part.strip_prefix('+') {
+                (false, rest)
+            } else {
+                (false, part.as_str())
+            };
+            if pat.is_empty() {
+                continue;
+            }
+            let re = Regex::new(pat).map_err(|e| {
+                format!("Illegal regular expression syntax in --skykey_filter: {e}")
+            })?;
+            if neg { &mut excluded } else { &mut included }.push(re);
+        }
+        Ok(RegexFilter { included, excluded })
+    }
+
+    fn find(&self, s: &str) -> bool {
+        (self.included.is_empty() || self.included.iter().any(|r| r.find(s)))
+            && !self.excluded.iter().any(|r| r.find(s))
+    }
 }
 
 /// Tiny regex engine (`java.util.regex.Pattern.find`-style semantics) — literals, `.`, `*`, `+`,
@@ -329,6 +379,16 @@ impl BlazeRuntime {
                 }
             }
         }
+        for (rule_class, n) in self
+            .rule_action_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+        {
+            if let Some(e) = counts.get_mut(rule_class) {
+                e.1 += n;
+            }
+        }
         if counts.is_empty() {
             let _ = write!(
                 out,
@@ -362,7 +422,7 @@ impl BlazeRuntime {
         }
     }
 
-    fn sky_dump(&self, mode: &str, filter: &Regex, out: &mut Vec<u8>) -> Result<(), String> {
+    fn sky_dump(&self, mode: &str, filter: &RegexFilter, out: &mut Vec<u8>) -> Result<(), String> {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
         let mut keys: Vec<SkyKey> = ev.keys_by_function(SKY_FUNCTIONS);
@@ -636,4 +696,27 @@ fn skyframe_enum_error(value: &str) -> String {
     skyframe_enum_check(value)
         .err()
         .unwrap_or_else(|| format!("unsupported skyframe mode '{value}'"))
+}
+
+#[cfg(test)]
+mod regex_filter_tests {
+    use super::RegexFilter;
+
+    #[test]
+    fn comma_and_negative_patterns() {
+        let f = RegexFilter::parse("PACKAGE,FILE,-FILE:foo").unwrap();
+        assert!(f.find("PACKAGE:x"));
+        assert!(f.find("FILE:bar"));
+        assert!(!f.find("FILE:foo"));
+        assert!(!f.find("OTHER"));
+        let only_neg = RegexFilter::parse("-foo").unwrap();
+        assert!(only_neg.find("bar"));
+        assert!(!only_neg.find("foo"));
+        // `+` inclusion marker, empty pieces ignored, escaped commas are literal.
+        let plus = RegexFilter::parse("+foo,,").unwrap();
+        assert!(plus.find("foo") && !plus.find("bar"));
+        assert!(RegexFilter::parse("-").unwrap().find("anything"));
+        let esc = RegexFilter::parse("a\\,b").unwrap();
+        assert!(esc.find("a,b") && !esc.find("a"));
+    }
 }

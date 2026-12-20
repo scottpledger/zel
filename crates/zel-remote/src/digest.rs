@@ -31,29 +31,12 @@ pub enum DigestFn {
     Sha384,
     Sha512,
     Blake3,
+    /// Bazel's `GITSHA1`: SHA-1 of a git blob. REAPI has no value for it, so requests carry
+    /// `UNKNOWN` (`DigestUtil.getDigestFunctionFromHashFunction`).
+    GitSha1,
 }
 
 impl DigestFn {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        let normalized: String = s
-            .chars()
-            .filter(|c| *c != '-' && *c != '_')
-            .collect::<String>()
-            .to_ascii_uppercase();
-        match normalized.as_str() {
-            "SHA256" | "" => Ok(Self::Sha256),
-            "SHA1" => Ok(Self::Sha1),
-            "MD5" => Ok(Self::Md5),
-            "VSO" => Ok(Self::Vso),
-            "MURMUR3" => Ok(Self::Murmur3),
-            "SHA256TREE" => Ok(Self::Sha256Tree),
-            "SHA384" => Ok(Self::Sha384),
-            "SHA512" => Ok(Self::Sha512),
-            "BLAKE3" => Ok(Self::Blake3),
-            _ => Err(format!("Unknown digest function: {s}")),
-        }
-    }
-
     pub fn from_proto(val: i32) -> Option<Self> {
         match val {
             digest_function::UNKNOWN | digest_function::SHA256 => Some(Self::Sha256),
@@ -80,6 +63,11 @@ impl DigestFn {
             Self::Sha384 => sha512::hex_digest384(data),
             Self::Sha512 => sha512::hex_digest(data),
             Self::Blake3 => blake3::hex_digest(data),
+            Self::GitSha1 => {
+                let mut buf = format!("blob {}\0", data.len()).into_bytes();
+                buf.extend_from_slice(data);
+                sha1::hex_digest(&buf)
+            }
         }
     }
 
@@ -94,7 +82,7 @@ impl DigestFn {
     pub fn hex_len(&self) -> usize {
         match self {
             Self::Sha256 => 64,
-            Self::Sha1 => 40,
+            Self::Sha1 | Self::GitSha1 => 40,
             Self::Md5 => 32,
             Self::Vso => 66,
             Self::Murmur3 => 32,
@@ -123,6 +111,7 @@ impl DigestFn {
             Self::Sha384 => digest_function::SHA384,
             Self::Sha512 => digest_function::SHA512,
             Self::Blake3 => digest_function::BLAKE3,
+            Self::GitSha1 => digest_function::UNKNOWN,
         }
     }
 
@@ -131,7 +120,7 @@ impl DigestFn {
     /// `{digest_function}/` segment in ByteStream resource names and `DiskCache` paths.
     pub fn is_old_style(&self) -> bool {
         let v = self.enum_value();
-        (1..=7).contains(&v)
+        (0..=7).contains(&v)
     }
 
     /// Lowercased name inserted into ByteStream resource names and `DiskCache` subdirectories
@@ -231,6 +220,31 @@ impl DigestFn {
     }
 }
 
+impl std::str::FromStr for DigestFn {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let normalized: String = s
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        match normalized.as_str() {
+            "SHA256" | "" => Ok(Self::Sha256),
+            "SHA1" => Ok(Self::Sha1),
+            "MD5" => Ok(Self::Md5),
+            "VSO" => Ok(Self::Vso),
+            "MURMUR3" => Ok(Self::Murmur3),
+            "SHA256TREE" => Ok(Self::Sha256Tree),
+            "SHA384" => Ok(Self::Sha384),
+            "SHA512" => Ok(Self::Sha512),
+            "BLAKE3" => Ok(Self::Blake3),
+            "GITSHA1" => Ok(Self::GitSha1),
+            _ => Err(format!("Unknown digest function: {s}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -247,7 +261,7 @@ mod tests {
                 64,
             ),
         ] {
-            assert_eq!(DigestFn::parse(name).unwrap(), function);
+            assert_eq!(str::parse::<DigestFn>(name).unwrap(), function);
             assert_eq!(DigestFn::from_proto(value), Some(function));
             assert_eq!(function.enum_value(), value);
             assert_eq!(function.hex_len(), length);
@@ -380,13 +394,22 @@ mod tests {
 
     #[test]
     fn parse_all_supported_digest_functions() {
-        assert_eq!(DigestFn::parse("sha256").unwrap(), DigestFn::Sha256);
-        assert_eq!(DigestFn::parse("SHA-256").unwrap(), DigestFn::Sha256);
-        assert_eq!(DigestFn::parse("MD5").unwrap(), DigestFn::Md5);
-        assert_eq!(DigestFn::parse("sha1").unwrap(), DigestFn::Sha1);
-        assert_eq!(DigestFn::parse("sha384").unwrap(), DigestFn::Sha384);
-        assert_eq!(DigestFn::parse("sha512").unwrap(), DigestFn::Sha512);
-        assert_eq!(DigestFn::parse("blake3").unwrap(), DigestFn::Blake3);
-        assert!(DigestFn::parse("nope").is_err());
+        assert_eq!(str::parse::<DigestFn>("sha256").unwrap(), DigestFn::Sha256);
+        assert_eq!(str::parse::<DigestFn>("SHA-256").unwrap(), DigestFn::Sha256);
+        assert_eq!(str::parse::<DigestFn>("MD5").unwrap(), DigestFn::Md5);
+        assert_eq!(str::parse::<DigestFn>("sha1").unwrap(), DigestFn::Sha1);
+        assert_eq!(str::parse::<DigestFn>("sha384").unwrap(), DigestFn::Sha384);
+        assert_eq!(str::parse::<DigestFn>("sha512").unwrap(), DigestFn::Sha512);
+        assert_eq!(str::parse::<DigestFn>("blake3").unwrap(), DigestFn::Blake3);
+        assert_eq!(
+            str::parse::<DigestFn>("gitsha1").unwrap(),
+            DigestFn::GitSha1
+        );
+        assert_eq!(
+            DigestFn::GitSha1.hash(b""),
+            "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+        );
+        assert!(DigestFn::GitSha1.is_old_style());
+        assert!(str::parse::<DigestFn>("nope").is_err());
     }
 }

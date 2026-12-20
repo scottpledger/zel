@@ -203,6 +203,27 @@ fn is_exec_transition_step(v: &Value) -> bool {
     )
 }
 
+const FUNCTION_TRANSITION_ALLOWLIST_ATTR: &str = "_allowlist_function_transition";
+
+/// Whether `cfg` is (or composes) a transition whose logic is a Starlark function
+/// (`StarlarkDefinedConfigTransition`), as opposed to `config.exec()`/`config.target()`/`"exec"`.
+fn is_starlark_defined_transition(v: &Value) -> bool {
+    match v {
+        Value::Struct(s) => {
+            if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
+                return chain
+                    .lock()
+                    .unwrap()
+                    .elements
+                    .iter()
+                    .any(is_starlark_defined_transition);
+            }
+            s.fields.contains_key("implementation") && !s.fields.contains_key("_build_setting")
+        }
+        _ => false,
+    }
+}
+
 fn is_attr_only_transition_step(v: &Value) -> bool {
     is_exec_transition_step(v)
         || matches!(
@@ -392,6 +413,10 @@ impl PackageLoader {
                 return h(ctx, name, pos, kw);
             }
         }
+        if name == "cc_internal.check_private_api" {
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+                .map_err(|e| herr(ctx, e.0));
+        }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
             return r;
         }
@@ -525,6 +550,7 @@ impl PackageLoader {
         }
         match name {
             "rule" => return self.define_rule(ctx, owner, pos, kw),
+            "materializer_rule" => return self.define_materializer_rule(ctx, owner, pos, kw),
             "macro" => return self.define_macro(ctx, owner, pos, kw),
             "aspect" => return self.define_aspect(ctx, owner, pos, kw),
             "subrule" => return self.define_subrule(ctx, owner, pos, kw),
@@ -807,6 +833,10 @@ impl PackageLoader {
                         definition_stack: r.definition_stack.clone(),
                         initializers: r.initializers.clone(),
                         build_setting_flag: r.build_setting_flag,
+                        allowlist_checkers: crate::allowlist::function_transition_checkers(
+                            r.has_starlark_transition,
+                            owner.repository().name() == "_builtins",
+                        ),
                     }));
                     let arc = Arc::new(rc);
                     r.class = Some(arc.clone());
@@ -1567,15 +1597,17 @@ impl PackageLoader {
         op: GlobOp,
         allow_empty: bool,
     ) -> Result<Vec<String>, StarlarkError> {
-        let (pkg_id, pkg_dir, is_root_pkg) = {
+        let (pkg_id, pkg_dir, is_root_pkg, cost_holder) = {
             let s = st.lock().unwrap();
             (
                 s.id.clone(),
                 s.pkg_dir.clone(),
                 s.id.repository().is_main() && s.id.package_fragment().is_empty(),
+                Arc::clone(&s.glob_cost),
             )
         };
         let gctx = GlobContext {
+            cost: Some(&*cost_holder),
             fs: self.fs(),
             package_dir: &pkg_dir,
             skip_convenience_symlinks: is_root_pkg,
@@ -3117,6 +3149,7 @@ impl PackageLoader {
             other => return Err(format!("unsupported attribute type attr.{other}")),
         };
         let mut a = Attribute::new(name, ty);
+        a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -3789,6 +3822,49 @@ impl PackageLoader {
         Ok(crate::aspect::register_aspect(def))
     }
 
+    /// `materializer_rule(implementation, attrs, doc, allow_real_deps)`: a rule whose targets are
+    /// replaced, in the attributes of the targets that depend on them, by the dependencies their
+    /// implementation returns in `MaterializedDepsInfo`.
+    fn define_materializer_rule(
+        &self,
+        ctx: &mut EvalContext,
+        owner: &PackageIdentifier,
+        pos: Vec<Value>,
+        mut kw: BTreeMap<String, Value>,
+    ) -> HostResult {
+        if !pos.is_empty() {
+            return Err(herr(
+                ctx,
+                format!(
+                    "materializer_rule() accepts no positional arguments, but got {}",
+                    pos.len()
+                ),
+            ));
+        }
+        check_kwargs(
+            "materializer_rule",
+            &kw,
+            &["implementation", "attrs", "doc", "allow_real_deps"],
+        )
+        .map_err(|e| {
+            let trace = ctx.thread.format_stack_trace_at(&ctx.last_call_loc);
+            StarlarkError(format!("{trace}Error in materializer_rule: {e}"))
+        })?;
+        let allow_real_deps = match kw.remove("allow_real_deps") {
+            None | Some(Value::None) => false,
+            Some(Value::Bool(b)) => b,
+            Some(other) => {
+                return Err(herr(
+                    ctx,
+                    type_mismatch("allow_real_deps", &other, "bool", "materializer_rule"),
+                ))
+            }
+        };
+        kw.insert("_materializer_rule".into(), Value::Bool(true));
+        kw.insert("_allow_real_deps".into(), Value::Bool(allow_real_deps));
+        self.define_rule(ctx, owner, Vec::new(), kw)
+    }
+
     fn define_rule(
         &self,
         ctx: &mut EvalContext,
@@ -3830,6 +3906,8 @@ impl PackageLoader {
                 "subrules",
                 "_skylark_testable",
                 "dependency_resolution_rule",
+                "_materializer_rule",
+                "_allow_real_deps",
             ],
         )
         .map_err(|e| {
@@ -4168,6 +4246,55 @@ impl PackageLoader {
                 ),
             ));
         }
+        // `StarlarkRuleClassFunctions.checkAndAddAllowlistIfNecessary` for the function-based
+        // transition allowlist: validate a declared `_allowlist_function_transition` attribute and
+        // reject it when the rule uses no Starlark-defined transition.
+        let has_starlark_transition = {
+            let has_starlark_transition = kw
+                .get("cfg")
+                .into_iter()
+                .chain(parent_kwargs.get("cfg"))
+                .any(is_starlark_defined_transition)
+                || attrs
+                    .iter()
+                    .filter_map(|a| a.cfg_transition.as_ref())
+                    .any(is_starlark_defined_transition);
+            if let Some(a) = attrs.iter().find(|a| a.name == FUNCTION_TRANSITION_ALLOWLIST_ATTR) {
+                if !matches!(a.ty, AttrType::Label) {
+                    return Err(herr(
+                        ctx,
+                        format!("{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute must be a label type"),
+                    ));
+                }
+                let Some(AttrValue::Label(Some(default_label))) = &a.default else {
+                    return Err(herr(
+                        ctx,
+                        format!(
+                            "{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute must have a default value"
+                        ),
+                    ));
+                };
+                let expected = "tools/allowlists/function_transition_allowlist";
+                if default_label.package_identifier().package_fragment().to_string() != expected
+                    || default_label.name() != "function_transition_allowlist"
+                {
+                    return Err(herr(
+                        ctx,
+                        format!(
+                            "{FUNCTION_TRANSITION_ALLOWLIST_ATTR} attribute ({}) does not have the expected value //{expected}:function_transition_allowlist",
+                            default_label.canonical_form()
+                        ),
+                    ));
+                }
+                if !has_starlark_transition {
+                    return Err(herr(
+                        ctx,
+                        "Unused function-based split transition allowlist: rule()",
+                    ));
+                }
+            }
+            has_starlark_transition
+        };
         let build_setting = kw.get("build_setting").map(|v| !matches!(v, Value::None)).unwrap_or(false);
         let mut build_setting_flag = false;
         if build_setting {
@@ -4254,6 +4381,7 @@ impl PackageLoader {
             parent_implementations,
             kwargs: rest_kwargs,
             definition_stack,
+            has_starlark_transition,
         });
         Ok(Value::Host("rule".to_string(), (reg.rules.len() - 1).to_string()))
     }

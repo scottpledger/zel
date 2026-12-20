@@ -227,3 +227,26 @@ impl zel_starlark::gc::HostRegistry for SubruleRegistry {
         drop(taken);
     }
 }
+
+/// Whether `outer` transitively lists the aspect `inner_id` in its `requires`.
+pub fn aspect_requires_other(outer: &AspectDef, inner_id: usize) -> bool {
+    outer.requires.iter().any(|r| {
+        aspect_of(r).is_some_and(|d| d.id == inner_id || aspect_requires_other(&d, inner_id))
+    })
+}
+
+/// Whether `aspect` sees `previous` on the same dependency edge: it requires it, or its
+/// `required_aspect_providers` are all advertised by `previous` (`AspectCollection`).
+pub fn aspect_sees_aspect(aspect: &AspectDef, previous: &AspectDef) -> bool {
+    aspect_requires_other(aspect, previous.id)
+        || (!aspect.required_aspect_providers.is_empty()
+            && aspect.required_aspect_providers.iter().any(|group| {
+                group.iter().all(|provider| {
+                    let key = crate::provider::resolve_provider_ref(provider);
+                    previous
+                        .provides
+                        .iter()
+                        .any(|p| crate::provider::resolve_provider_ref(p) == key)
+                })
+            }))
+}

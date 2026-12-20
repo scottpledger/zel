@@ -446,6 +446,35 @@ fn canonicalize_setting(
         .unwrap_or_else(|_| raw.to_string()))
 }
 
+/// Canonical settings (inputs, then outputs) a Starlark transition reads or writes, including
+/// every step of a composed transition: `//command_line_option:<flag>` for native flags and the
+/// canonical label of a Starlark build setting. Relative and apparent-repository labels are
+/// resolved in the transition's defining package (`StarlarkTransition.getInputs/getOutputs`).
+pub fn transition_setting_names(t: &Value) -> Vec<String> {
+    let Value::Struct(s) = t else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
+        for step in chain.lock().unwrap().elements.iter() {
+            out.extend(transition_setting_names(step));
+        }
+    }
+    let tctx = parse_transition_ctx(&s.fields);
+    for field in ["inputs", "outputs"] {
+        for raw in str_list(s.fields.get(field)) {
+            if let Ok(c) = canonicalize_setting(&raw, tctx.as_ref()) {
+                let native = format!("@@{CLO}");
+                out.push(match c.strip_prefix(&native) {
+                    Some(flag) => format!("{CLO}{flag}"),
+                    None => c,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct BuildSettingSpec {
     resolved_key: String,
@@ -1114,6 +1143,16 @@ pub fn apply_transition_split_with_exec_ctx(
             let ck = canonicalize_setting(&k, tctx.as_ref())?;
             let spec = resolve_build_setting(&ck, &out, resolver)?;
             set_setting_with_spec(&mut out, &ck, &v, spec.as_ref(), tctx.as_ref())?;
+        }
+        // `AnalysisTestTransition`: the dependencies are analyzed only for the sake of the test
+        // (`--evaluating_for_analysis_test`), which forbids nested analysis tests.
+        // As in `FunctionTransitionUtil`, a transition that changes nothing returns the original
+        // options untouched, so the flag is only set when some setting changed.
+        if out != *cfg {
+            out.options.insert(
+                "evaluating_for_analysis_test".to_string(),
+                "true".to_string(),
+            );
         }
         // Like Bazel's `PATCH_TRANSITION_KEY`: a split with a single anonymous entry, so that
         // `ctx.attr.<name>` is a list (`target_under_test[0]`).

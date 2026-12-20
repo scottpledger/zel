@@ -87,8 +87,8 @@ impl fmt::Display for RemoteError {
             Self::Grpc(s) => write!(f, "{s}"),
             Self::Exec(s) => write!(
                 f,
-                "remote execution failed (code {}): {}",
-                s.code, s.message
+                "{}",
+                crate::status_details::format_execution_status(s).trim_end()
             ),
             Self::ActionTimeout(s) => {
                 if s.message.is_empty() {
@@ -444,6 +444,9 @@ pub struct ReapiConfig {
     pub digest_fn: DigestFn,
     /// `--remote_timeout` (applied to every non-execution call).
     pub timeout: Duration,
+    /// `--remote_grpc_download_idle_timeout`: max gap between `ByteStream.Read` responses
+    /// (zero disables).
+    pub download_idle_timeout: Duration,
     pub retry: RetryPolicy,
     pub tool_invocation_id: String,
     pub correlated_invocations_id: String,
@@ -462,6 +465,7 @@ impl Default for ReapiConfig {
             instance_name: String::new(),
             digest_fn: DigestFn::Sha256,
             timeout: Duration::from_secs(60),
+            download_idle_timeout: Duration::from_secs(60),
             retry: RetryPolicy::default(),
             tool_invocation_id: String::new(),
             correlated_invocations_id: String::new(),
@@ -548,6 +552,7 @@ impl ReapiClient {
             } else {
                 None
             },
+            idle_timeout: None,
             metadata: vec![(
                 REQUEST_METADATA_HEADER.into(),
                 base64_encode(&rm.encode_to_vec()),
@@ -1089,7 +1094,10 @@ impl ReapiClient {
                     }
                     // Still failing after its own retries: start over on a fresh id so this
                     // attempt is not wasted.
-                    Err(e) if e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled() => {
+                    Err(e)
+                        if (e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled())
+                            || e.circuit_breaker_rejected =>
+                    {
                         return Err(e)
                     }
                     Err(_) => {
@@ -1437,7 +1445,9 @@ impl ReapiClient {
             return Ok(Vec::new());
         }
         let compress = self.should_compress(d.size_bytes);
-        let opts = self.opts(meta, true);
+        let mut opts = self.opts(meta, true);
+        opts.idle_timeout =
+            (!self.cfg.download_idle_timeout.is_zero()).then_some(self.cfg.download_idle_timeout);
 
         let res = if compress {
             let req = ReadRequest {
@@ -1796,6 +1806,34 @@ impl ReapiClient {
         meta: &ActionMeta,
         on_stage: &mut dyn FnMut(i32),
     ) -> Result<ExecuteResponse> {
+        // `ExecuteRetrier` shares the failure-rate circuit breaker with the cache clients: an open breaker rejects
+        // the call, and the outcome of the whole execute (retries included) counts as one call.
+        if let Some(rejected) = self.cfg.retry.circuit_rejection() {
+            return Err(RemoteError::Grpc(rejected));
+        }
+        let res = self.execute_with_retries(action, skip_cache_lookup, meta, on_stage);
+        match &res {
+            Ok(_) => self.cfg.retry.record_call_success(),
+            Err(RemoteError::Grpc(g)) => self.cfg.retry.record_call_error(g),
+            Err(RemoteError::Exec(st)) => self
+                .cfg
+                .retry
+                .record_call_error(&GrpcStatus::from_rpc_status(st.clone())),
+            // gRPC NOT_FOUND is surfaced as `NotFound`; the retry policy classifies it as a success.
+            Err(RemoteError::NotFound) => self.cfg.retry.record_call_success(),
+            // Everything else is a non-gRPC exception, which `RemoteRetrier` classifies as a permanent failure.
+            Err(_) => self.cfg.retry.record_call_failure(),
+        }
+        res
+    }
+
+    fn execute_with_retries(
+        &self,
+        action: &Digest,
+        skip_cache_lookup: bool,
+        meta: &ActionMeta,
+        on_stage: &mut dyn FnMut(i32),
+    ) -> Result<ExecuteResponse> {
         let ch = self.exec_channel()?.clone();
         let execution_policy = (self.cfg.execution_priority != 0).then_some(ExecutionPolicy {
             priority: self.cfg.execution_priority,
@@ -2002,6 +2040,47 @@ mod tests {
             ..Default::default()
         };
         ReapiClient::new(ch.clone(), if exec { Some(ch) } else { None }, cfg)
+    }
+
+    #[test]
+    fn grpc_log_records_calls_made_through_a_logged_channel() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"logged payload");
+        s.configure(|cfg| cfg.max_batch_total_size_bytes = 1);
+        let path = std::env::temp_dir().join(format!("zel-grpc-log-e2e-{}", std::process::id()));
+        let log = Arc::new(crate::grpc_log::GrpcLog::create(&path).unwrap());
+        let ch = Arc::new(Channel::new(s.connector(), 4, vec![]).with_grpc_log(Some(log)));
+        let c = ReapiClient::new(ch, None, ReapiConfig::default());
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"logged payload");
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Entries are length-delimited and carry the ByteStream method name.
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("google.bytestream.ByteStream/Read"), "{text}");
+    }
+
+    #[test]
+    fn download_idle_timeout_cancels_stalled_reads_and_zero_disables() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"hello world");
+        s.configure(|cfg| {
+            cfg.read_delay = Duration::from_millis(600);
+            cfg.max_batch_total_size_bytes = 1;
+        });
+        let mut c = client_for(&s, false);
+        c.cfg.retry.max_retries = 0;
+        c.cfg.download_idle_timeout = Duration::from_millis(100);
+        let started = std::time::Instant::now();
+        let r = c.download_blob(&d, &meta());
+        let err = r.unwrap_err();
+        assert!(
+            err.to_string().contains("download_idle_timeout"),
+            "unexpected error: {err}"
+        );
+        assert!(started.elapsed() < Duration::from_millis(500));
+        // Zero disables the idle timeout: the slow read completes.
+        c.cfg.download_idle_timeout = Duration::ZERO;
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"hello world");
     }
 
     #[test]

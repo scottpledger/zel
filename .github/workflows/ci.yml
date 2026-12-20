@@ -42,6 +42,8 @@ jobs:
 
       - name: Check parity docs
         run: ./scripts/check_parity_docs.sh
+      - name: No host CLI tools in production code
+        run: ./scripts/check_no_host_cli.py
 
       - name: Check Rust formatting
         run: cargo fmt --all -- --check
@@ -76,6 +78,31 @@ jobs:
 
       - name: Run parity harness
         run: ./parity/run.sh --zel="$PWD/target/debug/zel"
+
+  parity-shell:
+    name: Upstream shell parity
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: parity-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build zel
+        run: cargo build --locked --bin zel
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
+
+      - name: Run upstream shell parity tests
+        run: ./parity/shell/run.sh --zel="$PWD/target/debug/zel"
 
   # Which OSes run, and on which runner. macOS only runs on pushes, manual runs, non-draft
   # PRs, and PRs labeled `macos-compat`. Every OS runs the same independent phases in
@@ -623,4 +650,44 @@ jobs:
             --test_output=errors \
             --repository_cache=~/.cache/bazel-repo \
             --disk_cache=~/.cache/bazel-disk \
+            //crates/...
+
+  # Same Bazel build on macOS, on a GitHub-hosted runner (the self-hosted Macs are reserved
+  # for the cargo job). Gated like `test-macos`: skipped on draft PRs.
+  bazel-rules-rs-macos:
+    name: Build & Test via Bazel (@rules_rs, macos)
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.draft == false ||
+      contains(github.event.pull_request.labels.*.name, 'macos-compat')
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned tools via mise (JDK, Python, Go, Bazelisk)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: java python go bazelisk
+
+      - name: Cache Bazel disk & repository cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/bazel-repo
+            ~/.cache/bazel-disk
+          key: bazel-rules-rs-${{ runner.os }}-${{ hashFiles('MODULE.bazel', 'MODULE.bazel.lock', 'crates/BUILD.bazel') }}
+          restore-keys: |
+            bazel-rules-rs-${{ runner.os }}-
+
+      # Run test binaries unsandboxed: Seatbelt strips setuid/setgid bits that the archive and patch
+      # mode tests assert on.
+      - name: Build and test //crates/... with Bazel
+        run: |
+          bazel test \
+            --test_output=errors \
+            --repository_cache=~/.cache/bazel-repo \
+            --disk_cache=~/.cache/bazel-disk \
+            --strategy=TestRunner=local \
             //crates/...

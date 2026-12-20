@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use zel_proto::wire;
 use zel_proto::worker_protocol::{Input, WorkRequest, WorkResponse};
@@ -60,8 +60,36 @@ pub struct WorkerOptions {
     pub cancellation: bool,
     /// `--experimental_worker_allowlist`: if non-empty, only mnemonics in this list may use workers.
     pub allowlist: Vec<String>,
-    /// Track worker exec root contents in memory across requests (`SandboxedWorker`).
-    pub use_in_memory_tracking: bool,
+    /// `--experimental_worker_sandbox_inmemory_tracking`: mnemonics whose sandboxed worker exec
+    /// root contents are tracked in memory across requests (`SandboxedWorker`).
+    pub in_memory_tracking: Vec<String>,
+    /// `--experimental_total_worker_memory_limit_mb` in KB (`* 1000` as Bazel); 0 disables.
+    pub total_memory_limit_kb: u64,
+    /// `--experimental_worker_memory_limit_mb` in KB (`* 1000` as Bazel); 0 disables.
+    pub memory_limit_kb: u64,
+    /// `--experimental_shrink_worker_pool`.
+    pub shrink_pool: bool,
+    /// `--experimental_worker_metrics_poll_interval`.
+    pub metrics_poll_interval: Duration,
+    /// `--experimental_worker_sandbox_hardening`, resolved (None when off).
+    pub hardening: Option<HardenedSandbox>,
+    /// `--experimental_worker_use_cgroups_on_linux`.
+    pub use_cgroups_on_linux: bool,
+}
+
+impl WorkerOptions {
+    /// The options a pool is built from: `WorkerPoolConfig` (instance limits) and `WorkerFactory`
+    /// (verbosity). Changing any other worker flag keeps the pool and its live workers.
+    pub fn pool_signature(&self) -> String {
+        format!(
+            "{:?}|{:?}|{}|{:?}|{}",
+            self.max_instances,
+            self.max_multiplex_instances,
+            self.verbose,
+            self.hardening,
+            self.use_cgroups_on_linux
+        )
+    }
 }
 
 impl Default for WorkerOptions {
@@ -79,9 +107,32 @@ impl Default for WorkerOptions {
             extra_flags: Vec::new(),
             cancellation: false,
             allowlist: Vec::new(),
-            use_in_memory_tracking: false,
+            in_memory_tracking: Vec::new(),
+            total_memory_limit_kb: 0,
+            memory_limit_kb: 0,
+            shrink_pool: false,
+            metrics_poll_interval: Duration::from_secs(5),
+            hardening: None,
+            use_cgroups_on_linux: false,
         }
     }
+}
+
+/// `SandboxedWorker.WorkerSandboxOptions`: `--experimental_worker_sandbox_hardening` runs
+/// sandboxed singleplex workers under `linux-sandbox`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HardenedSandbox {
+    pub sandbox_binary: String,
+    pub fake_hostname: bool,
+    pub fake_username: bool,
+    pub tmpfs_paths: Vec<String>,
+    pub writable_paths: Vec<String>,
+    /// Paths hidden by `--sandbox_block_path` (bind-mounted over with an inaccessible helper).
+    pub inaccessible_paths: Vec<String>,
+    /// `(source, target)` pairs from `--sandbox_add_mount_pair`.
+    pub additional_mounts: Vec<(String, String)>,
+    /// Cgroup limits (`memory` in MB, `cpu` in cores) applied to each worker's cgroup.
+    pub limits: BTreeMap<String, f64>,
 }
 
 /// `--worker_max_instances` / `--worker_max_multiplex_instances` value `[name=]value`
@@ -103,7 +154,7 @@ pub fn parse_instances_flag_opt(
     }
     let converted = zel_util::resource_converter::IntegerSpec::WORKER_VALUE
         .convert_detected(value)
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.clone())?;
     Ok(Some((name, usize::try_from(converted).unwrap_or(0))))
 }
 
@@ -157,6 +208,9 @@ pub struct WorkerKey {
     pub sandboxed: bool,
     pub multiplex: bool,
     pub cancellable: bool,
+    /// Whether the worker's sandbox contents are tracked in memory
+    /// (`--experimental_worker_sandbox_inmemory_tracking` lists its mnemonic).
+    pub use_in_memory_tracking: bool,
     pub protocol: ProtocolFormat,
 }
 
@@ -169,6 +223,7 @@ impl PartialEq for WorkerKey {
             && self.sandboxed == other.sandboxed
             && self.multiplex == other.multiplex
             && self.cancellable == other.cancellable
+            && self.use_in_memory_tracking == other.use_in_memory_tracking
             && self.protocol == other.protocol
     }
 }
@@ -184,6 +239,7 @@ impl std::hash::Hash for WorkerKey {
         self.sandboxed.hash(state);
         self.multiplex.hash(state);
         self.cancellable.hash(state);
+        self.use_in_memory_tracking.hash(state);
         self.protocol.hash(state);
     }
 }
@@ -351,6 +407,7 @@ pub fn create_worker_key(
     } else {
         (opts.sandboxing, false)
     };
+    let use_in_memory_tracking = opts.in_memory_tracking.contains(&mnemonic);
     WorkerKey {
         args: worker_args,
         env,
@@ -361,6 +418,7 @@ pub fn create_worker_key(
         sandboxed,
         multiplex,
         cancellable: opts.cancellation && supports_worker_cancellation(&spawn.execution_info),
+        use_in_memory_tracking,
         protocol,
     }
 }
@@ -1220,8 +1278,37 @@ pub struct WorkerProcess {
     dead: Arc<AtomicBool>,
     /// Number of `WorkRequest`s this process has served (`WorkerMetrics.actions_executed`).
     actions_executed: AtomicU64,
+    /// Wall-clock time (ms since the epoch) the worker was registered or last acquired
+    /// (`WorkerProcessMetricsCollector` last-call time, `WorkerStats.last_action_start_time_in_ms`).
+    last_action_start_ms: AtomicU64,
     /// Whether `destroy` already counted this process in the pool statistics.
     destroy_counted: AtomicBool,
+    /// `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: destroyed (and its key's pool shrunk) when returned.
+    pending_kill: AtomicBool,
+    /// The factory whose cgroup (keyed by this worker's id) holds this process, if any.
+    cgroup_factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
+}
+
+/// Drops the cgroup of worker `id` when a start fails before the worker takes ownership.
+struct CgroupCleanup {
+    factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
+    id: u64,
+}
+
+impl Drop for CgroupCleanup {
+    fn drop(&mut self) {
+        if let Some(f) = self.factory.take() {
+            f.remove(self.id);
+        }
+    }
+}
+
+/// Per-start options derived from the pool (`WorkerFactory`).
+#[derive(Default)]
+pub struct StartOptions<'a> {
+    pub use_in_memory_tracking: bool,
+    pub hardening: Option<&'a HardenedSandbox>,
+    pub cgroups: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
 }
 
 /// `WorkerPoolStats` counters of one worker key (`WorkerProcessMetricsCollector`).
@@ -1239,6 +1326,133 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// `SandboxedWorker.createProcess` (hardened): `linux-sandbox` command line for a sandboxed
+/// singleplex worker whose exec root is `exec_root` and whose helper files live under `base`.
+fn hardened_command(
+    h: &HardenedSandbox,
+    exec_root: &Path,
+    base: &Path,
+    cgroup: Option<&crate::cgroups::VirtualCgroup>,
+    args: &[String],
+) -> Result<Vec<String>, String> {
+    let sandbox_tmp = SandboxHelpers::get_tmp_dir_path(exec_root);
+    std::fs::create_dir_all(&sandbox_tmp).map_err(|e| e.to_string())?;
+    let path_str = |p: &Path| p.to_string_lossy().into_owned();
+    // `getWritableDirs`: the exec root, user-writable paths (and their symlink targets),
+    // `/dev/shm`, and `/tmp` (bind-mounted to the sandbox tmp below).
+    let mut writable = vec![path_str(exec_root)];
+    for w in &h.writable_paths {
+        writable.push(w.clone());
+        if std::fs::symlink_metadata(w).is_ok_and(|m| m.file_type().is_symlink()) {
+            if let Ok(r) = std::fs::canonicalize(w) {
+                writable.push(path_str(&r));
+            }
+        }
+    }
+    if let Ok(shm) = std::fs::canonicalize("/dev/shm") {
+        writable.push(path_str(&shm));
+    }
+    writable.push("/tmp".to_string());
+    // `getBindMounts`: (target, source) pairs.
+    let mut mounts: Vec<(String, String)> = vec![("/tmp".to_string(), path_str(&sandbox_tmp))];
+    for (source, target) in &h.additional_mounts {
+        mounts.push((target.clone(), source.clone()));
+    }
+    if !h.inaccessible_paths.is_empty() {
+        let file = crate::linux::get_inaccessible_helper_file(base).map_err(|e| e.to_string())?;
+        let dir = crate::linux::get_inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
+        for p in &h.inaccessible_paths {
+            // Follows symlinks: bind-mount validation sees the target's type.
+            let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
+            mounts.push((p.clone(), path_str(if is_dir { &dir } else { &file })));
+        }
+    }
+    crate::linux::validate_bind_mounts(&mounts)?;
+    let mut b = crate::linux::LinuxSandboxCommandLineBuilder::new(&h.sandbox_binary);
+    b.writable_files_and_directories = writable;
+    b.tmpfs_directories = h.tmpfs_paths.clone();
+    b.persistent_process = true;
+    b.bind_mounts = mounts;
+    b.use_fake_hostname = h.fake_hostname;
+    b.use_fake_username = h.fake_username;
+    b.create_network_namespace = crate::linux::NetworkNamespace::Netns;
+    if let Some(c) = cgroup {
+        b.cgroups_dirs = c.paths().iter().map(|p| path_str(p)).collect();
+    }
+    b.build_for_command(args)
+}
+
+/// `WorkerModule.buildStarting`: the cgroup factory for workers (Linux only). With hardening the
+/// sandbox limits apply; `--experimental_worker_use_cgroups_on_linux` forces a cgroup per worker.
+fn worker_cgroup_factory(
+    opts: &WorkerOptions,
+) -> Option<Arc<crate::cgroups::VirtualCgroupFactory>> {
+    if !cfg!(target_os = "linux") {
+        return None;
+    }
+    let limits = opts
+        .hardening
+        .as_ref()
+        .map(|h| h.limits.clone())
+        .unwrap_or_default();
+    if limits.is_empty() && !opts.use_cgroups_on_linux {
+        return None;
+    }
+    Some(Arc::new(crate::cgroups::VirtualCgroupFactory::new(
+        "worker_",
+        crate::cgroups::instance(),
+        limits,
+        opts.use_cgroups_on_linux,
+    )))
+}
+
+/// Memory sample of one live worker process (`WorkerProcessMetrics`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerMemory {
+    pub worker_id: u64,
+    pub pid: u32,
+    pub mnemonic: String,
+    pub used_kb: u64,
+}
+
+/// `WorkerLifecycleManager.getCandidates`: workers with the most memory first, until the rest fit
+/// under `limit_kb`.
+pub fn eviction_candidates(
+    mut metrics: Vec<WorkerMemory>,
+    limit_kb: u64,
+    used_kb: u64,
+) -> Vec<WorkerMemory> {
+    metrics.sort_by(|a, b| {
+        b.used_kb
+            .cmp(&a.used_kb)
+            .then(a.worker_id.cmp(&b.worker_id))
+    });
+    let mut freed = 0;
+    let mut out = Vec::new();
+    for m in metrics {
+        freed += m.used_kb;
+        out.push(m);
+        if used_kb.saturating_sub(freed) <= limit_kb {
+            break;
+        }
+    }
+    out
+}
+
+/// Deletes `*.log` files directly under `workers_dir` (logs of workers from earlier servers).
+pub fn delete_stale_worker_logs(workers_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(workers_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_file && path.extension().is_some_and(|e| e == "log") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Hash identifying a worker key (distinguishes pools with the same mnemonic).
@@ -1261,15 +1475,21 @@ impl WorkerProcess {
         workers_dir: &Path,
         workspace_dir_name: &str,
     ) -> std::io::Result<Arc<WorkerProcess>> {
-        Self::start_with_tracking(key, workers_dir, workspace_dir_name, false)
+        Self::start_with(
+            key,
+            workers_dir,
+            workspace_dir_name,
+            StartOptions::default(),
+        )
     }
 
-    pub fn start_with_tracking(
+    pub fn start_with(
         key: &WorkerKey,
         workers_dir: &Path,
         workspace_dir_name: &str,
-        use_in_memory_tracking: bool,
+        start: StartOptions<'_>,
     ) -> std::io::Result<Arc<WorkerProcess>> {
+        let use_in_memory_tracking = start.use_in_memory_tracking;
         let id = WORKER_IDS.fetch_add(1, Ordering::SeqCst);
         std::fs::create_dir_all(workers_dir)?;
         let log_file = workers_dir.join(format!("worker-{id}-{}.log", key.mnemonic));
@@ -1307,6 +1527,26 @@ impl WorkerProcess {
                 *arg0 = exec_root.join(p).to_string_lossy().into_owned();
             }
         }
+        // `VirtualCgroupFactory.create(workerId)`: one cgroup per worker, only if something is
+        // limited or `--experimental_worker_use_cgroups_on_linux` asks for accounting.
+        let cgroup = start
+            .cgroups
+            .as_ref()
+            .and_then(|f| f.create(id, &BTreeMap::new()).ok())
+            .filter(|c| c.exists());
+        // Removes the registered cgroup if this start fails before a `WorkerProcess` owns it
+        // (`remove` is a no-op for a null cgroup, which is never registered).
+        let mut cgroup_cleanup = CgroupCleanup {
+            factory: start.cgroups.clone(),
+            id,
+        };
+        let cgroup_factory = start.cgroups.clone();
+        if let (true, Some(h)) = (key.sandboxed && !key.multiplex, start.hardening) {
+            // `SandboxedWorker.createProcess`: wrap the worker in linux-sandbox.
+            let base = work_dir_root.clone().unwrap_or_else(|| exec_root.clone());
+            args = hardened_command(h, &exec_root, &base, cgroup.as_deref(), &args)
+                .map_err(std::io::Error::other)?;
+        }
         #[cfg(windows)]
         let prog = crate::process_wrapper::normalize_windows_argv0(&args[0]);
         #[cfg(not(windows))]
@@ -1337,6 +1577,11 @@ impl WorkerProcess {
                 }
             }
         };
+        if let Some(c) = &cgroup {
+            // linux-sandbox moves its own children into the cgroup; the wrapper (or the worker
+            // itself, when unhardened) is moved here.
+            let _ = c.add_process(child.id() as i64);
+        }
         let io = Io {
             stdin: child.stdin.take().unwrap(),
             stdout: BufReader::new(child.stdout.take().unwrap()),
@@ -1367,8 +1612,13 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            pending_kill: AtomicBool::new(false),
+            cgroup_factory: cgroup_factory.clone(),
+            last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
+        // The worker now owns the cgroup; `destroy` removes it.
+        cgroup_cleanup.factory = None;
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
         if key.multiplex {
             // Dedicated FIFO writer thread + reader thread (`WorkerMultiplexer`).
@@ -1705,6 +1955,10 @@ impl WorkerProcess {
         for (_, tx) in p.drain() {
             let _ = tx.send(Err("worker destroyed".to_string()));
         }
+        if let Some(f) = &self.cgroup_factory {
+            // Cgroups must not linger: Linux limits the number of memory controllers.
+            f.remove(self.id);
+        }
         if self.key.sandboxed {
             if let Some(root) = &self.work_dir_root {
                 let _ = delete_tree(root);
@@ -1807,6 +2061,8 @@ pub struct WorkerMetricsRow {
     pub key_hash: u64,
     pub worker_id: u64,
     pub actions_executed: u64,
+    /// Start of the latest action in ms since the epoch, if the worker ran any.
+    pub last_action_start_ms: Option<u64>,
     pub sandboxed: bool,
     pub multiplex: bool,
 }
@@ -1821,6 +2077,12 @@ struct KeyPool {
     shrunk: usize,
     /// Multiplex: the single shared process.
     shared: Option<Arc<WorkerProcess>>,
+    /// FIFO borrowing (`GenericKeyedObjectPool` fairness): the next ticket to hand out, and the
+    /// ticket whose holder may try to borrow.
+    next_ticket: u64,
+    serving: u64,
+    /// Identifies this `KeyPool` instance, so waiters notice when `shutdown` replaced it.
+    epoch: u64,
 }
 
 fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String {
@@ -1855,47 +2117,93 @@ fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String 
 
 /// `WorkerPoolImpl`: per-key pools bounded by `--worker_max_instances`.
 pub struct WorkerPool {
-    opts: WorkerOptions,
+    opts: RwLock<WorkerOptions>,
     workers_dir: PathBuf,
     workspace_dir_name: String,
     state: Mutex<HashMap<WorkerKey, KeyPool>>,
     cv: Condvar,
     pub started: AtomicU64,
+    /// Set by `shutdown` to stop the lifecycle manager thread.
+    stopped: Arc<(Mutex<bool>, Condvar)>,
+    /// Warnings from the lifecycle manager, reported by the next command.
+    warnings: Mutex<Vec<String>>,
+    /// Bumped by `reset`; a memory poll that sampled workers before a reset must not postpone
+    /// evictions into the next command.
+    generation: AtomicU64,
+    /// Source of `KeyPool::epoch`.
+    key_epochs: AtomicU64,
+    /// `VirtualCgroupFactory("worker_", ...)`: Linux only, `None` when cgroups are not in use.
+    cgroups: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
 }
 
 pub struct Borrowed {
     pub worker: Arc<WorkerProcess>,
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Borrowed {
+    /// Hands out `worker`, recording the acquisition as its latest action start. `fetch_max`
+    /// keeps concurrent multiplex acquisitions from moving the time backwards.
+    fn acquire(worker: Arc<WorkerProcess>) -> Self {
+        worker
+            .last_action_start_ms
+            .fetch_max(now_epoch_ms(), Ordering::Relaxed);
+        Borrowed { worker }
+    }
+}
+
 impl WorkerPool {
     pub fn new(opts: WorkerOptions, workers_dir: &Path, workspace_dir_name: &str) -> Self {
+        let opts_for_cgroups = opts.clone();
         Self {
-            opts,
+            opts: RwLock::new(opts),
             workers_dir: workers_dir.to_path_buf(),
             workspace_dir_name: workspace_dir_name.to_string(),
             state: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
             started: AtomicU64::new(0),
+            stopped: Arc::new((Mutex::new(false), Condvar::new())),
+            warnings: Mutex::new(Vec::new()),
+            generation: AtomicU64::new(0),
+            key_epochs: AtomicU64::new(0),
+            cgroups: worker_cgroup_factory(&opts_for_cgroups),
         }
     }
 
-    pub fn options(&self) -> &WorkerOptions {
-        &self.opts
+    /// A snapshot of the pool's current options.
+    pub fn options(&self) -> WorkerOptions {
+        self.opts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the options of a pool that is being kept across commands. Only options outside
+    /// `WorkerOptions::pool_signature` may differ (`WorkerPool` recycles on `WorkerPoolConfig` /
+    /// `WorkerFactory` equality, not on every worker flag).
+    pub fn set_options(&self, opts: WorkerOptions) {
+        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
     }
 
     fn limit(&self, key: &WorkerKey) -> usize {
+        let opts = self.options();
         let n = if key.multiplex {
-            self.opts.max_multiplex_instances_for(&key.mnemonic)
+            opts.max_multiplex_instances_for(&key.mnemonic)
         } else {
-            self.opts.max_instances_for(&key.mnemonic)
+            opts.max_instances_for(&key.mnemonic)
         };
         n.max(1)
     }
 
     /// Blocks until a worker for `key` is available (starting one if under the limit).
     pub fn borrow(&self, key: &WorkerKey) -> std::io::Result<Borrowed> {
+        let opts = self.options();
         let base_limit = self.limit(key);
         let mut st = self.state.lock().unwrap();
+        // (epoch, ticket) of this borrower in the key's FIFO queue.
+        let mut place: Option<(u64, u64)> = None;
         loop {
             let kp = st.entry(key.clone()).or_insert_with(|| KeyPool {
                 idle: Vec::new(),
@@ -1903,16 +2211,31 @@ impl WorkerPool {
                 acquired: 0,
                 shrunk: 0,
                 shared: None,
+                next_ticket: 0,
+                serving: 0,
+                epoch: self.key_epochs.fetch_add(1, Ordering::SeqCst),
             });
+            if place.is_none_or(|(epoch, _)| epoch != kp.epoch) {
+                place = Some((kp.epoch, kp.next_ticket));
+                kp.next_ticket += 1;
+            }
+            let ticket = place.map_or(0, |(_, t)| t);
+            if ticket != kp.serving {
+                st = self.cv.wait(st).unwrap();
+                continue;
+            }
             let limit = base_limit.saturating_sub(kp.shrunk).max(1);
             if key.multiplex {
                 if kp.acquired < limit {
+                    // Head of the FIFO queue: hand the turn on, this borrower returns below.
+                    kp.serving += 1;
+                    self.cv.notify_all();
                     kp.acquired += 1;
                     if let Some(w) = kp.shared.clone() {
                         if w.is_alive() {
                             if w.key.worker_files_hash == key.worker_files_hash {
                                 kp.borrowed.push(w.clone());
-                                return Ok(Borrowed { worker: w });
+                                return Ok(Borrowed::acquire(w));
                             }
                             let diff = format_worker_files_diff(&w.key, key);
                             eprintln!(
@@ -1926,17 +2249,17 @@ impl WorkerPool {
                         }
                     }
                     // Started under the pool lock so concurrent borrowers share one process.
-                    return match WorkerProcess::start_with_tracking(
+                    return match WorkerProcess::start_with(
                         key,
                         &self.workers_dir,
                         &self.workspace_dir_name,
-                        self.opts.use_in_memory_tracking,
+                        self.start_options(key, &opts),
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
                             kp.shared = Some(w.clone());
                             kp.borrowed.push(w.clone());
-                            Ok(Borrowed { worker: w })
+                            Ok(Borrowed::acquire(w))
                         }
                         Err(e) => {
                             kp.acquired = kp.acquired.saturating_sub(1);
@@ -1946,12 +2269,14 @@ impl WorkerPool {
                     };
                 }
             } else if kp.acquired < limit {
+                kp.serving += 1;
+                self.cv.notify_all();
                 while let Some(w) = kp.idle.pop() {
                     if w.is_alive() {
                         if w.key.worker_files_hash == key.worker_files_hash {
                             kp.acquired += 1;
                             kp.borrowed.push(w.clone());
-                            return Ok(Borrowed { worker: w });
+                            return Ok(Borrowed::acquire(w));
                         }
                         let diff = format_worker_files_diff(&w.key, key);
                         eprintln!(
@@ -1962,13 +2287,13 @@ impl WorkerPool {
                     }
                 }
                 kp.acquired += 1;
-                let tracking = self.opts.use_in_memory_tracking;
+                let start_opts = self.start_options(key, &opts);
                 drop(st);
-                return match WorkerProcess::start_with_tracking(
+                return match WorkerProcess::start_with(
                     key,
                     &self.workers_dir,
                     &self.workspace_dir_name,
-                    tracking,
+                    start_opts,
                 ) {
                     Ok(w) => {
                         self.started.fetch_add(1, Ordering::SeqCst);
@@ -1976,7 +2301,7 @@ impl WorkerPool {
                         if let Some(kp2) = st2.get_mut(key) {
                             kp2.borrowed.push(w.clone());
                         }
-                        Ok(Borrowed { worker: w })
+                        Ok(Borrowed::acquire(w))
                     }
                     Err(e) => {
                         let mut st2 = self.state.lock().unwrap();
@@ -1999,7 +2324,11 @@ impl WorkerPool {
                 kp.borrowed.swap_remove(pos);
             }
             kp.acquired = kp.acquired.saturating_sub(1);
-            if !b.worker.key.multiplex {
+            if b.worker.pending_kill.load(Ordering::SeqCst) {
+                // Postponed memory-pressure eviction: kill on return and shrink the key's pool.
+                kp.shrunk = kp.shrunk.saturating_add(1);
+                b.worker.destroy();
+            } else if !b.worker.key.multiplex {
                 if b.worker.is_alive() {
                     kp.idle.push(b.worker);
                 } else {
@@ -2025,7 +2354,7 @@ impl WorkerPool {
                 kp.borrowed.swap_remove(pos);
             }
             kp.acquired = kp.acquired.saturating_sub(1);
-            if should_shrink {
+            if should_shrink || b.worker.pending_kill.load(Ordering::SeqCst) {
                 kp.shrunk = kp.shrunk.saturating_add(1);
             }
             if key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == wid) {
@@ -2038,8 +2367,14 @@ impl WorkerPool {
     /// Clears pool shrink counters (`WorkerPoolImpl.reset`).
     pub fn reset(&self) {
         let mut st = self.state.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
         for kp in st.values_mut() {
             kp.shrunk = 0;
+            // A pending memory-pressure kill belongs to the command that marked it; a late
+            // return must not shrink the next command's pool.
+            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
+                w.pending_kill.store(false, Ordering::SeqCst);
+            }
         }
         self.cv.notify_all();
     }
@@ -2084,6 +2419,8 @@ impl WorkerPool {
                     key_hash: worker_key_hash(key),
                     worker_id: w.id,
                     actions_executed: w.actions_executed.load(Ordering::Relaxed),
+                    last_action_start_ms: Some(w.last_action_start_ms.load(Ordering::Relaxed))
+                        .filter(|&ms| ms != 0),
                     sandboxed: key.sandboxed,
                     multiplex: key.multiplex,
                 });
@@ -2093,8 +2430,196 @@ impl WorkerPool {
         rows
     }
 
+    fn start_options<'a>(&self, key: &WorkerKey, opts: &'a WorkerOptions) -> StartOptions<'a> {
+        StartOptions {
+            use_in_memory_tracking: key.use_in_memory_tracking,
+            hardening: opts.hardening.as_ref(),
+            cgroups: self.cgroups.clone(),
+        }
+    }
+
+    /// Ids of idle (returned, non-multiplex) workers (`WorkerPool.getIdleWorkers`).
+    pub fn idle_worker_ids(&self) -> BTreeSet<u64> {
+        let st = self.state.lock().unwrap();
+        st.values()
+            .flat_map(|kp| kp.idle.iter().map(|w| w.id))
+            .collect()
+    }
+
+    /// Destroys the idle workers among `ids` and returns the ids evicted
+    /// (`WorkerPool.evictWorkers`); borrowed workers are left alone.
+    pub fn evict_idle_workers(&self, ids: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut evicted = BTreeSet::new();
+        let mut st = self.state.lock().unwrap();
+        for kp in st.values_mut() {
+            let mut i = 0;
+            while i < kp.idle.len() {
+                if ids.contains(&kp.idle[i].id) {
+                    let w = kp.idle.swap_remove(i);
+                    evicted.insert(w.id);
+                    w.destroy();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.cv.notify_all();
+        evicted
+    }
+
+    /// Marks workers `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: they are destroyed, and their key's
+    /// pool shrunk, when next returned.
+    fn postpone_eviction(&self, ids: &BTreeSet<u64>, generation: u64) {
+        let st = self.state.lock().unwrap();
+        if self.generation.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        for kp in st.values() {
+            // Multiplex workers are shared by concurrent requests and are not postponed.
+            for w in kp.idle.iter().chain(&kp.borrowed) {
+                if ids.contains(&w.id) && !w.key.multiplex {
+                    w.pending_kill.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Kills live workers whose process id is in `pids` (`killLargeWorkers`).
+    fn kill_workers_by_pid(&self, pids: &BTreeSet<u32>) {
+        let st = self.state.lock().unwrap();
+        for kp in st.values() {
+            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
+                if pids.contains(&w.pid()) {
+                    w.destroy();
+                }
+            }
+        }
+    }
+
+    /// Takes the warnings the lifecycle manager recorded since the last call.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn warn(&self, msg: String) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+    }
+
+    /// Starts the `WorkerLifecycleManager` thread: every poll interval it samples worker memory
+    /// with `rss_kb` and applies the `--experimental_*worker_memory_limit_mb` limits. Options are
+    /// read on every poll. The thread ends when the pool is shut down.
+    pub fn start_lifecycle_manager(self: &Arc<Self>, rss_kb: fn(u32) -> Option<u64>) {
+        let pool = Arc::downgrade(self);
+        let stopped = self.stopped.clone();
+        let _ = std::thread::Builder::new()
+            .name("worker-lifecycle-manager".into())
+            .spawn(move || loop {
+                let Some(p) = pool.upgrade() else { return };
+                let interval = p
+                    .options()
+                    .metrics_poll_interval
+                    .max(Duration::from_secs(1));
+                drop(p);
+                let (lock, cv) = &*stopped;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, interval, |s| !*s)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                drop(guard);
+                let Some(p) = pool.upgrade() else { return };
+                p.enforce_memory_limits(rss_kb);
+            });
+    }
+
+    /// One `WorkerLifecycleManager` poll: `evictWorkers` for the total limit, then
+    /// `killLargeWorkers` for the per-worker limit.
+    pub fn enforce_memory_limits(&self, rss_kb: fn(u32) -> Option<u64>) {
+        let generation = self.generation.load(Ordering::SeqCst);
+        let opts = self.options();
+        if opts.total_memory_limit_kb == 0 && opts.memory_limit_kb == 0 {
+            return;
+        }
+        let metrics: Vec<WorkerMemory> = self
+            .live_worker_metrics()
+            .into_iter()
+            .filter_map(|r| {
+                Some(WorkerMemory {
+                    worker_id: r.worker_id,
+                    pid: r.pid,
+                    mnemonic: r.mnemonic,
+                    used_kb: rss_kb(r.pid)?,
+                })
+            })
+            .collect();
+        if opts.total_memory_limit_kb > 0 {
+            self.evict_workers_over_total(&metrics, &opts, generation);
+        }
+        if opts.memory_limit_kb > 0 {
+            let large: Vec<&WorkerMemory> = metrics
+                .iter()
+                .filter(|m| m.used_kb > opts.memory_limit_kb)
+                .collect();
+            for m in &large {
+                self.warn(format!(
+                    "Killing {} worker {} (pid {}) because it is using more memory than the limit ({} KB > {} KB)",
+                    m.mnemonic, m.worker_id, m.pid, m.used_kb, opts.memory_limit_kb
+                ));
+            }
+            self.kill_workers_by_pid(&large.iter().map(|m| m.pid).collect());
+        }
+    }
+
+    fn evict_workers_over_total(
+        &self,
+        metrics: &[WorkerMemory],
+        opts: &WorkerOptions,
+        generation: u64,
+    ) {
+        let limit = opts.total_memory_limit_kb;
+        let used: u64 = metrics.iter().map(|m| m.used_kb).sum();
+        if used <= limit {
+            return;
+        }
+        let idle = self.idle_worker_ids();
+        let idle_metrics: Vec<WorkerMemory> = metrics
+            .iter()
+            .filter(|m| idle.contains(&m.worker_id))
+            .cloned()
+            .collect();
+        let candidates = eviction_candidates(idle_metrics, limit, used);
+        let ids: BTreeSet<u64> = candidates.iter().map(|m| m.worker_id).collect();
+        let evicted = self.evict_idle_workers(&ids);
+        if opts.shrink_pool {
+            let remaining: Vec<WorkerMemory> = metrics
+                .iter()
+                .filter(|m| !evicted.contains(&m.worker_id))
+                .cloned()
+                .collect();
+            let remaining_used: u64 = remaining.iter().map(|m| m.used_kb).sum();
+            if remaining_used > limit {
+                let postponed: BTreeSet<u64> =
+                    eviction_candidates(remaining, limit, remaining_used)
+                        .iter()
+                        .map(|m| m.worker_id)
+                        .collect();
+                self.postpone_eviction(&postponed, generation);
+            }
+        }
+    }
+
     /// Stops all idle and active workers (`--worker_quit_after_build` / `clean` / shutdown).
     pub fn shutdown(&self) {
+        {
+            let (lock, cv) = &*self.stopped;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
         let mut st = self.state.lock().unwrap();
         let mut destroyed = BTreeSet::new();
         for (_, kp) in st.drain() {
@@ -2242,7 +2767,8 @@ impl WorkerSpawnRunner {
         {
             return false;
         }
-        let allowlist = &self.pool.options().allowlist;
+        let options = self.pool.options();
+        let allowlist = &options.allowlist;
         if !allowlist.is_empty() && !allowlist.contains(&worker_key_mnemonic(spawn)) {
             return false;
         }
@@ -2454,7 +2980,7 @@ impl WorkerSpawnRunner {
             ));
         }
         let opts = self.pool.options();
-        let (worker_args, flag_files) = match split_spawn_args(spawn, opts) {
+        let (worker_args, flag_files) = match split_spawn_args(spawn, &opts) {
             Ok(x) => x,
             Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
         };
@@ -2513,7 +3039,7 @@ impl WorkerSpawnRunner {
             env.clone(),
             &self.exec_root.to_string_lossy(),
             hash,
-            opts,
+            &opts,
             is_dynamic,
             protocol,
         );
@@ -2866,6 +3392,340 @@ mod tests {
     }
 
     #[test]
+    fn pool_signature_only_covers_pool_config_and_factory() {
+        let base = WorkerOptions::default();
+        let mut other = base.clone();
+        other.allowlist = vec!["Javac".into()];
+        other.cancellation = true;
+        other.strict_flagfiles = true;
+        other.extra_flags = vec![("Javac".into(), "-x".into())];
+        other.in_memory_tracking = vec!["Javac".into()];
+        assert_eq!(base.pool_signature(), other.pool_signature());
+        other.max_instances = vec![(String::new(), 2)];
+        assert_ne!(base.pool_signature(), other.pool_signature());
+        let mut verbose = base.clone();
+        verbose.verbose = true;
+        assert_ne!(base.pool_signature(), verbose.pool_signature());
+
+        let d = std::env::temp_dir().join(format!("zel-pool-sig-{}", std::process::id()));
+        let pool = WorkerPool::new(base, &d, "ws");
+        assert!(pool.options().allowlist.is_empty());
+        pool.set_options(other);
+        assert_eq!(pool.options().allowlist, ["Javac"]);
+    }
+
+    #[test]
+    fn eviction_candidates_take_largest_until_under_limit() {
+        let m = |id: u64, kb: u64| WorkerMemory {
+            worker_id: id,
+            pid: id as u32,
+            mnemonic: "Javac".into(),
+            used_kb: kb,
+        };
+        let metrics = vec![m(1, 100), m(2, 700), m(3, 300), m(4, 50)];
+        // 1150 used, limit 400: evicting 700 leaves 450 (> 400), then 300 leaves 150.
+        let ids: Vec<u64> = eviction_candidates(metrics.clone(), 400, 1150)
+            .iter()
+            .map(|c| c.worker_id)
+            .collect();
+        assert_eq!(ids, [2, 3]);
+        // One eviction is enough when it brings usage under the limit.
+        let ids: Vec<u64> = eviction_candidates(metrics, 500, 1150)
+            .iter()
+            .map(|c| c.worker_id)
+            .collect();
+        assert_eq!(ids, [2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_manager_evicts_idle_workers_over_total_limit_and_kills_large_ones() {
+        let d = std::env::temp_dir().join(format!("zel-wklife-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = |n: &str| WorkerKey {
+            args: vec![script.to_string_lossy().into_owned(), n.into()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = WorkerPool::new(WorkerOptions::default(), &d.join("workers"), "ws");
+        let (a, b) = (
+            pool.borrow(&key("a")).unwrap(),
+            pool.borrow(&key("b")).unwrap(),
+        );
+        pool.release(a);
+        assert_eq!(pool.live_workers(), 2);
+        // No limits: nothing happens.
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 2);
+        // Total limit: only the idle worker is evicted; the borrowed one survives.
+        pool.set_options(WorkerOptions {
+            total_memory_limit_kb: 15_000,
+            ..Default::default()
+        });
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 1);
+        // Per-worker limit: the remaining (borrowed) worker is killed and a warning recorded.
+        pool.set_options(WorkerOptions {
+            memory_limit_kb: 5_000,
+            ..Default::default()
+        });
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 0);
+        let warnings = pool.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Killing Javac worker"), "{warnings:?}");
+        assert!(pool.take_warnings().is_empty());
+        pool.release(b);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shrink_postpones_eviction_of_borrowed_workers_until_returned() {
+        let d = std::env::temp_dir().join(format!("zel-wkshrink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = WorkerKey {
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = WorkerPool::new(
+            WorkerOptions {
+                total_memory_limit_kb: 5_000,
+                shrink_pool: true,
+                ..Default::default()
+            },
+            &d.join("workers"),
+            "ws",
+        );
+        let b = pool.borrow(&key).unwrap();
+        // Borrowed (not idle): nothing is evicted now, the worker is marked for the return.
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 1);
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 0);
+        // `reset` forgets pending kills: a late return after the next command starts is kept.
+        let b = pool.borrow(&key).unwrap();
+        pool.enforce_memory_limits(|_| Some(10_000));
+        pool.reset();
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 1);
+        // A poll that sampled before a reset cannot postpone evictions afterwards.
+        let b = pool.borrow(&key).unwrap();
+        let stale = pool.generation.load(Ordering::SeqCst);
+        pool.reset();
+        pool.postpone_eviction(&BTreeSet::from([b.worker.id]), stale);
+        pool.release(b);
+        assert_eq!(pool.live_workers(), 1);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn borrowing_is_fifo_per_key() {
+        let d = std::env::temp_dir().join(format!("zel-wkfifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = WorkerKey {
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = Arc::new(WorkerPool::new(
+            WorkerOptions {
+                max_instances: vec![(String::new(), 1)],
+                ..Default::default()
+            },
+            &d.join("workers"),
+            "ws",
+        ));
+        let first = pool.borrow(&key).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for n in 0..4 {
+            let (pool, key, order) = (pool.clone(), key.clone(), order.clone());
+            handles.push(std::thread::spawn(move || {
+                let b = pool.borrow(&key).unwrap();
+                order.lock().unwrap().push(n);
+                pool.release(b);
+            }));
+            // Waiters queue up in spawn order.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        pool.release(first);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardened_command_wraps_worker_in_linux_sandbox() {
+        let d = std::env::temp_dir().join(format!("zel-wkhard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let base = d.join("worker-1-Javac");
+        let exec_root = base.join("execroot").join("ws");
+        std::fs::create_dir_all(&exec_root).unwrap();
+        let blocked_dir = d.join("secret-dir");
+        let blocked_file = d.join("secret-file");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::write(&blocked_file, "x").unwrap();
+        // A symlink to a directory is classified by its target.
+        let blocked_link = d.join("secret-link");
+        std::os::unix::fs::symlink(&blocked_dir, &blocked_link).unwrap();
+        let h = HardenedSandbox {
+            sandbox_binary: "/bin/linux-sandbox".into(),
+            fake_hostname: true,
+            fake_username: true,
+            tmpfs_paths: vec!["/scratch".into()],
+            writable_paths: vec!["/extra".into()],
+            inaccessible_paths: vec![
+                blocked_dir.to_string_lossy().into_owned(),
+                blocked_file.to_string_lossy().into_owned(),
+                blocked_link.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let args = vec!["/tool/javac".to_string(), "@flags".to_string()];
+        let cmd = hardened_command(&h, &exec_root, &base, None, &args).unwrap();
+        assert_eq!(cmd[0], "/bin/linux-sandbox");
+        let tmp = SandboxHelpers::get_tmp_dir_path(&exec_root);
+        let has = |flag: &str, value: &str| cmd.windows(2).any(|w| w[0] == flag && w[1] == value);
+        assert!(has("-w", &exec_root.to_string_lossy()), "{cmd:?}");
+        assert!(has("-w", "/extra") && has("-w", "/tmp"), "{cmd:?}");
+        assert!(has("-e", "/scratch"), "{cmd:?}");
+        // `/tmp` is bind-mounted from the sandbox tmp dir.
+        assert!(
+            has("-M", &tmp.to_string_lossy()) && has("-m", "/tmp"),
+            "{cmd:?}"
+        );
+        // Blocked paths are covered by the inaccessible helpers.
+        let helper_dir = base.join("inaccessibleHelperDir");
+        let helper_file = base.join("inaccessibleHelperFile");
+        assert!(has("-M", &helper_dir.to_string_lossy()), "{cmd:?}");
+        assert!(has("-M", &helper_file.to_string_lossy()), "{cmd:?}");
+        let link_mount = cmd
+            .iter()
+            .position(|a| *a == blocked_link.to_string_lossy())
+            .unwrap();
+        assert_eq!(cmd[link_mount - 3], "-M", "{cmd:?}");
+        assert_eq!(cmd[link_mount - 2], helper_dir.to_string_lossy(), "{cmd:?}");
+        for flag in ["-p", "-n", "-H", "-U"] {
+            assert!(cmd.iter().any(|a| a == flag), "missing {flag}: {cmd:?}");
+        }
+        assert_eq!(&cmd[cmd.len() - 3..], ["--", "/tool/javac", "@flags"]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn pool_signature_covers_hardening_and_cgroups() {
+        let base = WorkerOptions::default();
+        let hardened = WorkerOptions {
+            hardening: Some(HardenedSandbox::default()),
+            ..base.clone()
+        };
+        let cgroups = WorkerOptions {
+            use_cgroups_on_linux: true,
+            ..base.clone()
+        };
+        assert_ne!(base.pool_signature(), hardened.pool_signature());
+        assert_ne!(base.pool_signature(), cgroups.pool_signature());
+    }
+
+    #[test]
+    fn stale_worker_logs_are_deleted() {
+        let d = std::env::temp_dir().join(format!("zel-stale-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("worker-3-Javac")).unwrap();
+        std::fs::write(d.join("worker-1-Javac.log"), "x").unwrap();
+        std::fs::write(d.join("worker-2-Turbine.log"), "x").unwrap();
+        std::fs::write(d.join("keep.txt"), "x").unwrap();
+        std::fs::write(d.join("worker-3-Javac/nested.log"), "x").unwrap();
+        delete_stale_worker_logs(&d);
+        assert!(!d.join("worker-1-Javac.log").exists());
+        assert!(!d.join("worker-2-Turbine.log").exists());
+        assert!(d.join("keep.txt").exists());
+        assert!(d.join("worker-3-Javac/nested.log").exists());
+        delete_stale_worker_logs(&d.join("missing"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn key_in_memory_tracking_is_per_mnemonic_and_part_of_identity() {
+        let mut s = sp(&["t", "@p"]);
+        s.execution_info
+            .insert("worker-key-mnemonic".into(), "Javac".into());
+        let mut o = WorkerOptions::default();
+        let k = |s: &Spawn, o: &WorkerOptions| {
+            create_worker_key(
+                s,
+                vec![],
+                BTreeMap::new(),
+                "/er",
+                "h".into(),
+                o,
+                false,
+                ProtocolFormat::Proto,
+            )
+        };
+        let untracked = k(&s, &o);
+        assert!(!untracked.use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into()];
+        assert!(!k(&s, &o).use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into(), "Javac".into()];
+        let tracked = k(&s, &o);
+        assert!(tracked.use_in_memory_tracking);
+        assert_ne!(tracked, untracked);
+        let hash = |key: &WorkerKey| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&tracked), hash(&untracked));
+    }
+
+    #[test]
     fn instances_flag_parsing() {
         assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
         assert_eq!(
@@ -2994,6 +3854,7 @@ mod tests {
             sandboxed: false,
             multiplex: false,
             cancellable: false,
+            use_in_memory_tracking: false,
             protocol: ProtocolFormat::Proto,
         };
         let w = WorkerProcess::start(&key, &d.join("workers"), "ws").unwrap();

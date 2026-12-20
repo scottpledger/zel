@@ -803,9 +803,20 @@ fn bzl_load_errors() {
     ]);
     let e = load_errors(&ws, "").join("\n");
     assert!(
-        e.contains("Starlark load cycle detected: //:a.bzl -> //:b.bzl -> //:a.bzl"),
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
         "{e}"
     );
+    // A cached cycle failure is not replayed with another package's BUILD path.
+    let ws = Ws::new(&[
+        ("BUILD", "load(':a.bzl', 'x')"),
+        ("p/BUILD", "load('//:a.bzl', 'x')"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
+    assert!(e.contains("    p/BUILD\n.-> //:a.bzl"), "{e}");
     // external repo that is not defined: surfaces, no scraper fallback
     let ws = Ws::new(&[(
         "BUILD",
@@ -3755,6 +3766,40 @@ fn package_load_metrics_report_targets_steps_and_transitive_loads() {
     assert_eq!(m.num_transitive_loads, 3);
     assert!(m.num_targets >= 2, "{m:?}");
     assert!(m.computation_steps > 0, "{m:?}");
+}
+
+#[test]
+fn package_load_metrics_report_unique_glob_filesystem_operation_cost() {
+    let _guard = METRICS_LISTENER_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        (
+            "glob_cost_pkg/BUILD",
+            "filegroup(name = \"a\", srcs = glob([\"*.txt\"]))\n\
+             filegroup(name = \"b\", srcs = glob([\"*.txt\"]))\n\
+             filegroup(name = \"c\", srcs = glob([\"x.txt\"]))\n",
+        ),
+        ("glob_cost_pkg/x.txt", ""),
+        ("glob_cost_pkg/y.txt", ""),
+    ]);
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    crate::metrics::set_listener(Some(Arc::new(move |m| {
+        if m.name == "//glob_cost_pkg" {
+            sink.lock().unwrap().push(m.clone());
+        }
+    })));
+    let pkg = ws.load("glob_cost_pkg");
+    crate::metrics::set_listener(None);
+    assert!(!pkg.contains_errors, "{:?}", errors(&pkg));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    // The `stat` of the package directory costs 1; one `readdir` of the 3 entries (BUILD, x.txt,
+    // y.txt) costs 1 + 3; repeating either is free; the `stat` of `x.txt` costs 1.
+    assert_eq!(seen[0].glob_filesystem_operation_cost, 6, "{:?}", seen[0]);
+    assert_eq!(seen[0].package_overhead, None);
 }
 
 #[test]
