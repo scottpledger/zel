@@ -1289,6 +1289,20 @@ pub struct WorkerProcess {
     cgroup_factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
 }
 
+/// Drops the cgroup of worker `id` when a start fails before the worker takes ownership.
+struct CgroupCleanup {
+    factory: Option<Arc<crate::cgroups::VirtualCgroupFactory>>,
+    id: u64,
+}
+
+impl Drop for CgroupCleanup {
+    fn drop(&mut self) {
+        if let Some(f) = self.factory.take() {
+            f.remove(self.id);
+        }
+    }
+}
+
 /// Per-start options derived from the pool (`WorkerFactory`).
 #[derive(Default)]
 pub struct StartOptions<'a> {
@@ -1350,7 +1364,8 @@ fn hardened_command(
         let file = crate::linux::get_inaccessible_helper_file(base).map_err(|e| e.to_string())?;
         let dir = crate::linux::get_inaccessible_helper_dir(base).map_err(|e| e.to_string())?;
         for p in &h.inaccessible_paths {
-            let is_dir = std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+            // Follows symlinks: bind-mount validation sees the target's type.
+            let is_dir = std::fs::metadata(p).is_ok_and(|m| m.is_dir());
             mounts.push((p.clone(), path_str(if is_dir { &dir } else { &file })));
         }
     }
@@ -1519,7 +1534,13 @@ impl WorkerProcess {
             .as_ref()
             .and_then(|f| f.create(id, &BTreeMap::new()).ok())
             .filter(|c| c.exists());
-        let cgroup_factory = cgroup.as_ref().and(start.cgroups.clone());
+        // Removes the registered cgroup if this start fails before a `WorkerProcess` owns it
+        // (`remove` is a no-op for a null cgroup, which is never registered).
+        let mut cgroup_cleanup = CgroupCleanup {
+            factory: start.cgroups.clone(),
+            id,
+        };
+        let cgroup_factory = start.cgroups.clone();
         if let (true, Some(h)) = (key.sandboxed && !key.multiplex, start.hardening) {
             // `SandboxedWorker.createProcess`: wrap the worker in linux-sandbox.
             let base = work_dir_root.clone().unwrap_or_else(|| exec_root.clone());
@@ -1596,6 +1617,8 @@ impl WorkerProcess {
             last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
+        // The worker now owns the cgroup; `destroy` removes it.
+        cgroup_cleanup.factory = None;
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
         if key.multiplex {
             // Dedicated FIFO writer thread + reader thread (`WorkerMultiplexer`).
@@ -3587,6 +3610,9 @@ mod tests {
         let blocked_file = d.join("secret-file");
         std::fs::create_dir_all(&blocked_dir).unwrap();
         std::fs::write(&blocked_file, "x").unwrap();
+        // A symlink to a directory is classified by its target.
+        let blocked_link = d.join("secret-link");
+        std::os::unix::fs::symlink(&blocked_dir, &blocked_link).unwrap();
         let h = HardenedSandbox {
             sandbox_binary: "/bin/linux-sandbox".into(),
             fake_hostname: true,
@@ -3596,6 +3622,7 @@ mod tests {
             inaccessible_paths: vec![
                 blocked_dir.to_string_lossy().into_owned(),
                 blocked_file.to_string_lossy().into_owned(),
+                blocked_link.to_string_lossy().into_owned(),
             ],
             ..Default::default()
         };
@@ -3617,6 +3644,12 @@ mod tests {
         let helper_file = base.join("inaccessibleHelperFile");
         assert!(has("-M", &helper_dir.to_string_lossy()), "{cmd:?}");
         assert!(has("-M", &helper_file.to_string_lossy()), "{cmd:?}");
+        let link_mount = cmd
+            .iter()
+            .position(|a| *a == blocked_link.to_string_lossy())
+            .unwrap();
+        assert_eq!(cmd[link_mount - 3], "-M", "{cmd:?}");
+        assert_eq!(cmd[link_mount - 2], helper_dir.to_string_lossy(), "{cmd:?}");
         for flag in ["-p", "-n", "-H", "-U"] {
             assert!(cmd.iter().any(|a| a == flag), "missing {flag}: {cmd:?}");
         }
