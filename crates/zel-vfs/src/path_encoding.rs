@@ -20,10 +20,10 @@ pub fn latin1_to_bytes(s: &str) -> Option<Vec<u8>> {
 
 /// Converts an OS string to Bazel's internal representation without loss.
 ///
-/// On Unix every byte of the name maps to one `char` (raw-byte string), so this always
-/// succeeds. On other platforms names are Unicode and the internal form is the string itself;
-/// `None` is returned for names that are not valid Unicode (e.g. unpaired surrogates on
-/// Windows), which cannot be represented without loss.
+/// Every byte of the name maps to one `char` (raw-byte string). On Unix those are the on-disk
+/// bytes, so this always succeeds. On other platforms names are Unicode and, like Bazel, the
+/// internal form is the UTF-8 bytes as Latin-1; `None` is returned for names that are not
+/// valid Unicode (e.g. unpaired surrogates on Windows), which cannot be represented.
 #[cfg(unix)]
 pub fn os_str_to_internal(s: &OsStr) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
@@ -32,11 +32,11 @@ pub fn os_str_to_internal(s: &OsStr) -> Option<String> {
 
 #[cfg(not(unix))]
 pub fn os_str_to_internal(s: &OsStr) -> Option<String> {
-    s.to_str().map(str::to_owned)
+    s.to_str().map(|u| latin1_from_bytes(u.as_bytes()))
 }
 
-/// Inverse of [`os_str_to_internal`]. On Unix returns `None` if `s` is not a raw-byte string;
-/// elsewhere it always succeeds.
+/// Inverse of [`os_str_to_internal`]. Returns `None` if `s` is not a raw-byte
+/// string (or, on non-Unix platforms, not valid UTF-8 once decoded).
 #[cfg(unix)]
 pub fn internal_to_os_string(s: &str) -> Option<OsString> {
     use std::os::unix::ffi::OsStringExt;
@@ -45,7 +45,7 @@ pub fn internal_to_os_string(s: &str) -> Option<OsString> {
 
 #[cfg(not(unix))]
 pub fn internal_to_os_string(s: &str) -> Option<OsString> {
-    Some(OsString::from(s))
+    String::from_utf8(latin1_to_bytes(s)?).ok().map(OsString::from)
 }
 
 #[cfg(test)]
