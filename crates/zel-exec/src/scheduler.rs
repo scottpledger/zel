@@ -1839,6 +1839,7 @@ mod tests {
             crate::ToolRunfilesSpec {
                 workspace_name: "_main".into(),
                 enable_runfiles: true,
+                unresolved_symlink_paths: ["pkg/f".to_string()].into(),
                 entries: BTreeMap::from([
                     ("_main/pkg/f".to_string(), "pkg/f".to_string()),
                     ("_main/pkg/empty".to_string(), String::new()),
@@ -1852,6 +1853,7 @@ mod tests {
         assert_eq!(t.path, format!("{tool_path}.runfiles"));
         assert_eq!(t.workspace, "_main");
         assert_eq!(t.entries.len(), 2);
+        assert!(info.unresolved_symlinks.contains("pkg/f"));
         assert!(action_info(&a, &ExecOptions::default())
             .runfiles_trees
             .is_empty());
@@ -1955,6 +1957,9 @@ fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::Ac
                 .get(t.exec_path.path_string())
                 .filter(|spec| spec.enable_runfiles)
             {
+                // Unresolved symlinks that are only runfiles targets are logged as links too.
+                info.unresolved_symlinks
+                    .extend(spec.unresolved_symlink_paths.iter().cloned());
                 info.runfiles_trees.push(zel_events::RunfilesTreeInfo {
                     path: format!("{}.runfiles", t.exec_path.path_string()),
                     workspace: spec.workspace_name.clone(),
