@@ -60,7 +60,9 @@ done
 echo "ok: ${checked} checksums verified"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/zel-smoke.XXXXXX")"
-trap 'rm -rf "${TMP}"' EXIT
+# Leave the scratch workspace before deleting it (Windows cannot remove the cwd), and never let
+# cleanup trouble turn a passing smoke test into a failure.
+trap 'cd "${DIR}" && rm -rf "${TMP}" || true' EXIT
 
 for name in zel bazel; do
   BIN="${DIR}/${name}-${SUFFIX}"
