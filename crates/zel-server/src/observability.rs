@@ -3990,7 +3990,7 @@ mod tests {
         std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
         std::fs::write(
             ws.join("p/BUILD"),
-            "genrule(name='ok', outs=['ok.txt'], cmd='sleep 1; echo hi > $@')\n",
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\n",
         )
         .unwrap();
         let rt = runtime(&root, &ws);
