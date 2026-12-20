@@ -2089,13 +2089,10 @@ mod tests {
             cancel: Some(cancel.clone()),
             ..meta()
         };
-        let canceller = {
-            let cancel = cancel.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(150));
-                cancel.cancel();
-            })
-        };
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            cancel.cancel();
+        });
         let started = std::time::Instant::now();
         let err = c.download_blob(&d, &m).unwrap_err();
         canceller.join().unwrap();
