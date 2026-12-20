@@ -3833,6 +3833,154 @@ mod tests {
         assert!(!forbidden.exists());
     }
 
+    fn darwin_runner(root: &Path, er: &Path, opts: SandboxOptions) -> SandboxRunner {
+        SandboxRunner::new(
+            SandboxKind::Darwin,
+            er,
+            &root.join("sb"),
+            opts,
+            BTreeMap::new(),
+            None,
+        )
+    }
+
+    #[test]
+    fn darwin_config_edge_cases() {
+        // Backslashes and quotes are escaped; sets are emitted in sorted order, deduplicated.
+        let w: BTreeSet<String> = [
+            "/w/z".to_string(),
+            "/w/a\\b".to_string(),
+            "/w/z".to_string(),
+        ]
+        .into();
+        let b: BTreeSet<String> = ["/b/2".to_string(), "/b/1\"".to_string()].into();
+        let cfg = darwin_sandbox_config(&w, &b, true, None);
+        assert!(
+            cfg.contains("    (subpath \"/w/a\\\\b\")\n    (subpath \"/w/z\")\n)\n"),
+            "{cfg}"
+        );
+        assert!(
+            cfg.contains(
+                "(deny file-read*\n    (subpath \"/b/1\\\"\")\n    (subpath \"/b/2\")\n)\n"
+            ),
+            "{cfg}"
+        );
+        // Network stays allowed (no `deny network*`), and the write allowlist always follows
+        // the blanket write deny because the last matching rule wins.
+        assert!(!cfg.contains("network"), "{cfg}");
+        assert!(cfg.find("(deny file-write*)").unwrap() < cfg.find("(allow file-write*").unwrap());
+        // Block rules come last so they beat any earlier allow.
+        assert!(cfg.find("(allow file-write*").unwrap() < cfg.find("(deny file-read*").unwrap());
+        // With nothing writable the allowlist is still well-formed.
+        let empty = darwin_sandbox_config(&BTreeSet::new(), &BTreeSet::new(), false, None);
+        assert!(
+            empty.contains("(deny file-write*)\n(allow file-write*\n)\n"),
+            "{empty}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn darwin_prepare_includes_sandbox_writable_paths() {
+        let root = tmp("dar-wp");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let opts = SandboxOptions {
+            writable_paths: vec![extra.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let (layout, _env) = r.prepare(&spawn("true", &[], &["o"]), 4242).unwrap();
+        assert!(
+            layout
+                .writable_dirs
+                .contains(&extra.to_string_lossy().into_owned()),
+            "{:?}",
+            layout.writable_dirs
+        );
+    }
+
+    #[test]
+    fn darwin_sandbox_block_path_and_writable_path_when_supported() {
+        if !darwin_sandbox_supported() {
+            eprintln!("sandbox-exec unavailable here; skipping");
+            return;
+        }
+        let root = tmp("dar-bw");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let blocked = root.join("blocked");
+        let extra = root.join("extra");
+        std::fs::create_dir_all(&blocked).unwrap();
+        std::fs::create_dir_all(&extra).unwrap();
+        std::fs::write(blocked.join("secret"), "s").unwrap();
+        let opts = SandboxOptions {
+            block_paths: vec![blocked.to_string_lossy().into()],
+            writable_paths: vec![extra.to_string_lossy().into()],
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let script = format!(
+            "cat {b}/secret >/dev/null 2>&1 && echo read > o || echo denied > o; \
+             echo w > {e}/f 2>/dev/null && echo wrote > o2 || echo nowrite > o2",
+            b = blocked.display(),
+            e = extra.display()
+        );
+        let res = r.exec(&spawn(&script, &[], &["o", "o2"])).unwrap();
+        assert_eq!(
+            res.status,
+            SpawnStatus::Success,
+            "{}",
+            String::from_utf8_lossy(&res.stderr)
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("o")).unwrap().trim(),
+            "denied"
+        );
+        assert_eq!(
+            std::fs::read_to_string(er.join("o2")).unwrap().trim(),
+            "wrote"
+        );
+        assert!(extra.join("f").exists());
+    }
+
+    #[test]
+    fn darwin_sandbox_debug_retains_profile_when_supported() {
+        if !darwin_sandbox_supported() {
+            eprintln!("sandbox-exec unavailable here; skipping");
+            return;
+        }
+        let root = tmp("dar-dbg");
+        let er = root.join("execroot/ws");
+        std::fs::create_dir_all(&er).unwrap();
+        let opts = SandboxOptions {
+            debug: true,
+            default_allow_network: false,
+            ..Default::default()
+        };
+        let r = darwin_runner(&root, &er, opts);
+        let res = r.exec(&spawn("echo hi > o", &[], &["o"])).unwrap();
+        assert!(res.is_ok());
+        let cwd = res.executed_command.unwrap().cwd.to_string();
+        // `<sandbox>/darwin-sandbox/<id>/execroot/ws` -> the profile sits next to `execroot`.
+        let profile = Path::new(&cwd)
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("sandbox.sb");
+        let text = std::fs::read_to_string(&profile).unwrap();
+        assert!(
+            text.starts_with("(version 1)\n(debug deny)\n(allow default)\n"),
+            "{text}"
+        );
+        assert!(text.contains("(deny network*)"), "{text}");
+        r.cleanup_sandbox_base().unwrap();
+        assert!(!root.join("sb/darwin-sandbox").exists());
+    }
+
     #[cfg(unix)]
     #[test]
     fn darwin_sandbox_resolves_symlinked_sandbox_base_paths() {

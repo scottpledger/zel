@@ -286,10 +286,9 @@ pub(crate) fn exec_config_with_env(
     strategy_opts.remote_local_fallback_strategy =
         opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
     // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
-    if let Some(p) = parsed
-        .get_str("invocation_policy")
+    if let Some(p) = Some(zel_options::dispatch_policy())
         .filter(|p| !p.is_empty())
-        .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
+        .and_then(|p| zel_options::InvocationPolicy::parse(&p).ok())
     {
         strategy_opts.policy = p.strategy_policy;
     }
@@ -521,6 +520,51 @@ pub(crate) fn exec_config_with_env(
         in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
+    // `WorkerLifecycleManager`: the MB limits are compared against KB usage as `limit * 1000`.
+    for (flag, slot) in [
+        (
+            "experimental_total_worker_memory_limit_mb",
+            &mut wopts.total_memory_limit_kb,
+        ),
+        (
+            "experimental_worker_memory_limit_mb",
+            &mut wopts.memory_limit_kb,
+        ),
+    ] {
+        if let Some(v) = opt_last(parsed, flag) {
+            let mb = zel_util::resource_converter::IntegerSpec::RAM
+                .convert(&v, &|| host)
+                .map_err(|e| flag_err(flag, &v, e))?;
+            *slot = mb.max(0) as u64 * 1000;
+        }
+    }
+    wopts.use_cgroups_on_linux =
+        opt_bool(parsed, "experimental_worker_use_cgroups_on_linux", false);
+    if opt_bool(parsed, "experimental_worker_sandbox_hardening", false) {
+        // `WorkerModule.buildStarting`: the linux-sandbox binary is located per exec root in
+        // `build_runtime`; everything else comes from the sandbox options.
+        wopts.hardening = Some(worker::HardenedSandbox {
+            sandbox_binary: String::new(),
+            fake_hostname: sandbox_opts.fake_hostname,
+            fake_username: sandbox_opts.fake_username,
+            tmpfs_paths: sandbox_opts.tmpfs_paths.clone(),
+            writable_paths: sandbox_opts.writable_paths.clone(),
+            inaccessible_paths: sandbox_opts.block_paths.clone(),
+            additional_mounts: sandbox_opts.mount_pairs.clone(),
+            limits: sandbox_opts.limits.clone(),
+        });
+    }
+    wopts.shrink_pool = opt_bool(parsed, "experimental_shrink_worker_pool", false);
+    if let Some(v) = opt_last(parsed, "experimental_worker_metrics_poll_interval") {
+        wopts.metrics_poll_interval =
+            zel_options::converters::convert_duration(&v).map_err(|e| {
+                flag_err(
+                    "experimental_worker_metrics_poll_interval",
+                    &v,
+                    e.to_string(),
+                )
+            })?;
+    }
     for v in opt_all(parsed, "worker_max_instances") {
         if let Some(entry) = worker::parse_instances_flag_opt(&v, 4)
             .map_err(|e| flag_err("worker_max_instances", &v, e))?
@@ -764,6 +808,16 @@ static WORKER_POOLS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, (String, Arc<WorkerPool>)>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Warnings recorded by the worker lifecycle manager of `output_base` since the last call.
+fn take_worker_warnings(output_base: &str) -> Vec<String> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.take_warnings())
+        .unwrap_or_default()
+}
+
 /// Shuts down and removes the persistent worker pool for `output_base` during server shutdown.
 pub(crate) fn shutdown_worker_pools(output_base: &str) {
     if let Ok(mut pools) = WORKER_POOLS.lock() {
@@ -936,12 +990,24 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
+    // Hardened workers need linux-sandbox; without it (or off Linux) workers run unhardened.
+    if let Some(h) = cfg.worker.hardening.as_mut() {
+        match cfg!(target_os = "linux")
+            .then(|| sandbox::find_linux_sandbox_binary(&exec_root))
+            .flatten()
+        {
+            Some(bin) => h.sandbox_binary = bin,
+            None => cfg.worker.hardening = None,
+        }
+    }
     let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
             Some((s, p)) if *s == sig => {
+                // `WorkerPoolImpl.reset`: shrinking from memory pressure lasts one command.
+                p.reset();
                 p.set_options(cfg.worker.clone());
                 p.clone()
             }
@@ -958,6 +1024,9 @@ pub(crate) fn build_runtime(
                     zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
+                p.start_lifecycle_manager(|pid| {
+                    crate::sys::process_resident_bytes(pid).map(|bytes| bytes / 1024)
+                });
                 pools.insert(key, (sig, p.clone()));
                 p
             }
@@ -1386,6 +1455,15 @@ pub(crate) fn prepare_execution(
             }
         }
     }
+    // Worker lifecycle manager kills since the previous command are always reported.
+    if let Some(ob) = std::path::Path::new(execroot.path_string())
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        for w in take_worker_warnings(&ob.to_string_lossy()) {
+            reporter.handle(zel_events::Event::warning(None, w));
+        }
+    }
     if let Some(r) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
         for w in r.take_warnings() {
             writeln(stderr, &format!("WARNING: {w}"));
@@ -1702,6 +1780,17 @@ pub(crate) fn finish_execution(
             writeln(stderr, &format!("ERROR: {msg}"));
             if fatal.is_none() {
                 fatal = Some(34);
+            }
+        }
+    }
+    // Lifecycle manager kills during this build, before `--worker_quit_after_build` drops the pool.
+    if runtime.is_some() {
+        if let Some(ob) = std::path::Path::new(execroot.path_string())
+            .parent()
+            .and_then(|p| p.parent())
+        {
+            for w in take_worker_warnings(&ob.to_string_lossy()) {
+                writeln(stderr, &format!("WARNING: {w}"));
             }
         }
     }
@@ -6615,6 +6704,34 @@ mod remote_setup_error_tests {
         .unwrap();
         assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
         assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
+        assert!(cfg.worker.hardening.is_none() && !cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_sandbox_hardening",
+            "--experimental_worker_use_cgroups_on_linux",
+            "--sandbox_fake_hostname",
+            "--sandbox_tmpfs_path=/scratch",
+            "--sandbox_writable_path=/extra",
+        ]))
+        .unwrap();
+        let h = cfg.worker.hardening.as_ref().expect("hardening requested");
+        assert!(h.fake_hostname && !h.fake_username);
+        assert_eq!(h.tmpfs_paths, ["/scratch"]);
+        assert_eq!(h.writable_paths, ["/extra"]);
+        assert!(cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_total_worker_memory_limit_mb=2048",
+            "--experimental_worker_memory_limit_mb=512",
+            "--experimental_shrink_worker_pool",
+            "--experimental_worker_metrics_poll_interval=2s",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.total_memory_limit_kb, 2_048_000);
+        assert_eq!(cfg.worker.memory_limit_kb, 512_000);
+        assert!(cfg.worker.shrink_pool);
+        assert_eq!(
+            cfg.worker.metrics_poll_interval,
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[test]

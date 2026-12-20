@@ -1515,12 +1515,34 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
                 st.rule.extra.location.as_deref(),
             ))
         }
-        "var" => mk_dict(
-            st.make_vars
-                .iter()
-                .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
-                .collect(),
-        ),
+        "var" => {
+            let var = mk_dict(
+                st.make_vars
+                    .iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            );
+            // `StarlarkRuleContext.getMakeVariables`: a key-tracking dict, so looked-up `--define`
+            // variables become required config fragments.
+            if let Value::Dict(d) = &var {
+                let defines: std::collections::HashSet<String> =
+                    st.cfg.user_defines.keys().cloned().collect();
+                let sink = Arc::clone(&st.required_defines);
+                d.lock().unwrap().observer = Some(zel_starlark::KeyObserver(Arc::new(
+                    move |key: &Value| {
+                        if let Value::String(name) = key {
+                            if defines.contains(name) {
+                                let mut seen = sink.lock().unwrap();
+                                if !seen.iter().any(|d| d == name) {
+                                    seen.push(name.clone());
+                                }
+                            }
+                        }
+                    },
+                )));
+            }
+            var
+        }
         "fragments" => Value::Host("fragments".into(), "0".into()),
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the

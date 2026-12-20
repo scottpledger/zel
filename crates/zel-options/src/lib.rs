@@ -54,9 +54,10 @@ pub use flag_tables::{
     COMMAND_OPTION_CLASSES, COMMON_OPTION_CLASSES, FRAGMENT_OPTION_CLASSES,
 };
 pub use invocation_policy::{
-    base64_decode, base64_decode_strict, AllowValues, DisallowValues, FlagPolicy, InvocationPolicy,
-    MnemonicPolicy, PolicyOperation, ReplacementValue, SetValue, SetValueBehavior,
-    StrategiesForMnemonic, StrategyPolicy, UseDefault,
+    base64_decode, base64_decode_strict, dispatch_policy, scoped_dispatch_policy, AllowValues,
+    DisallowValues, DispatchPolicyGuard, FlagPolicy, InvocationPolicy, MnemonicPolicy,
+    PolicyOperation, ReplacementValue, SetValue, SetValueBehavior, StrategiesForMnemonic,
+    StrategyPolicy, UseDefault,
 };
 pub use parser::{
     command_analyzes, split_unsupported_common_args, ParsedCommandOptions, StarlarkOccurrence,

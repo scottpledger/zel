@@ -266,7 +266,12 @@ fn build_language_proto() -> Vec<u8> {
         }
         let mut rule = Vec::new();
         field_bytes(&mut rule, 1, name.as_bytes());
-        for (aname, attr) in &rc.attrs {
+        // `RuleClass.getAttributeProvider().getAttributes()` sorted by name: the implicit `$`/`:`
+        // attributes are part of it.
+        let mut all: Vec<(&String, &zel_packages::attr::Attribute)> =
+            rc.attrs.iter().chain(rc.implicit.iter()).collect();
+        all.sort_by(|a, b| a.0.cmp(b.0));
+        for (aname, attr) in all {
             let mut a = Vec::new();
             field_bytes(&mut a, 1, aname.as_bytes());
             let disc: u64 = match attr.ty {
@@ -911,5 +916,29 @@ impl BlazeRuntime {
         }
         let _ = not_in_workspace_message;
         ExitCode::SUCCESS
+    }
+}
+
+#[cfg(test)]
+mod build_language_tests {
+    use super::build_language_proto;
+
+    fn find(hay: &[u8], needle: &[u8], from: usize) -> Option<usize> {
+        hay[from..]
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|i| i + from)
+    }
+
+    /// `BuildLanguageInfoItem` lists every attribute of the rule class sorted by name, including the
+    /// implicit `$`/`:` ones (`$genrule_setup`, `:action_listener`).
+    #[test]
+    fn build_language_includes_implicit_attributes_in_name_order() {
+        let bytes = build_language_proto();
+        let genrule = find(&bytes, b"genrule", 0).expect("genrule rule");
+        let setup = find(&bytes, b"$genrule_setup", genrule).expect("$genrule_setup");
+        let listener = find(&bytes, b":action_listener", genrule).expect(":action_listener");
+        let aspect_hints = find(&bytes, b"aspect_hints", genrule).expect("aspect_hints");
+        assert!(setup < listener && listener < aspect_hints);
     }
 }

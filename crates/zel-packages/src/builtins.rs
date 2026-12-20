@@ -180,9 +180,13 @@ pub(crate) fn materialize() -> Result<PathFragment, String> {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        zel_bazel_tools::materialize_builtins(&tmp)?;
-        if std::fs::rename(&tmp, &dir).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp);
+        // Removes the partial or losing copy on every exit path (`?`, failed rename).
+        let tmp = zel_util::scratch::ScratchPath::new(tmp);
+        zel_bazel_tools::materialize_builtins(tmp.path())?;
+        if std::fs::rename(tmp.path(), &dir).is_ok() {
+            tmp.persist();
+        } else {
+            drop(tmp);
             if !dir.join("exports.bzl").exists() {
                 return Err(format!(
                     "failed to materialize builtins at {}",
