@@ -29,6 +29,58 @@ pass	src/test/shell/integration/loading_phase_test.sh	test_target_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_directory_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_missing_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_matching_BUILD
+# Added with #75 follow-up; xfail rows are known zel divergences.
+pass	src/test/shell/integration/output_filter_test.sh	test_output_filter_java
+pass	src/test/shell/integration/output_filter_test.sh	test_workspace_status_command_error_output_printed
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_terminal_columns_honored
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_options_override
+# BEP OptionsParsed/StructuredCommandLine omits option source (#99)
+xfail	src/test/shell/integration/rc_options_test.sh	test_bep_option_source
+pass	src/test/shell/integration/test_test.sh	test_passing_test_is_reported_correctly
+pass	src/test/shell/integration/test_test.sh	test_failing_test_is_reported_correctly
+# terse test summary lacks the "were skipped" note
+xfail	src/test/shell/integration/test_test.sh	test_build_fail_terse_summary
+pass	src/test/shell/integration/test_test.sh	test_process_spawned_by_test_doesnt_block_test_from_completing
+# test_suite expansion with tests=[] / non-expansion
+xfail	src/test/shell/integration/test_test.sh	test_test_suite_non_expansion
+pass	src/test/shell/integration/test_test.sh	test_print_relative_test_log_paths
+pass	src/test/shell/integration/test_test.sh	test_a_test_rule_with_input_from_stdin
+pass	src/test/shell/integration/test_test.sh	test_env_attribute
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateful_runfiles
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateless_runfiles
+pass	src/test/shell/integration/run_test.sh	test_run_py_binary
+pass	src/test/shell/integration/run_test.sh	test_run_py_test
+pass	src/test/shell/integration/run_test.sh	test_runfiles_present_cc_binary
+pass	src/test/shell/integration/run_test.sh	test_runfiles_updated_correctly_with_nobuild_runfile_links
+pass	src/test/shell/integration/run_test.sh	test_run_with_no_build_runfile_manifests
+pass	src/test/shell/integration/run_test.sh	test_script_file_generation
+pass	src/test/shell/integration/run_test.sh	test_consistent_command_line_encoding
+pass	src/test/shell/integration/run_test.sh	test_consistent_env_var_encoding
+pass	src/test/shell/integration/run_test.sh	test_no_color_on_failed_run
+pass	src/test/shell/integration/run_test.sh	test_no_ansi_stripping_in_stdout_or_stderr
+pass	src/test/shell/integration/run_test.sh	test_location_in_args
+pass	src/test/shell/integration/run_test.sh	test_run_for_alias
+pass	src/test/shell/integration/run_test.sh	test_run_for_custom_executable
+pass	src/test/shell/integration/run_test.sh	test_run_a_test_and_a_binary_rule_with_input_from_stdin
+pass	src/test/shell/integration/run_test.sh	test_default_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_blaze_run_with_custom_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_run_binary_with_env_attribute
+pass	src/test/shell/integration/run_test.sh	test_run_under_script
+pass	src/test/shell/integration/run_test.sh	test_run_under_script_script_path
+pass	src/test/shell/integration/run_test.sh	test_run_under_label
+pass	src/test/shell/integration/run_test.sh	test_build_id_env_var
+pass	src/test/shell/integration/run_test.sh	test_execroot_env_var
+# --cache_computed_file_digests digest cache behavior
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_behavior
+# --cache_computed_file_digests default / UI
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_ui
+pass	src/test/shell/integration/execution_phase_tests.sh	test_max_open_file_descriptors
+pass	src/test/shell/integration/execution_phase_tests.sh	test_action_symlink_output_change_detected
+pass	src/test/shell/integration/execution_phase_tests.sh	test_resource_flags_syntax
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_move_detected_as_change
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_source_file
 # client_test.sh / startup_options_test.sh. Omitted: test_noblock_for_lock_new_server and test_sigquit (hang
 # on a fifo/signal zel does not yet handle) and test_nonwritable_output_base and test_readonly_install_base (outcome depends on running as root).
 xfail	src/test/shell/integration/startup_options_test.sh	test_different_startup_options
