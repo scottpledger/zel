@@ -270,7 +270,15 @@ impl BlazeRuntime {
                 } else {
                     None
                 };
+                // Streaming prints straight to the client: not with `--output_file` or the
+                // `--experimental_ui_debug_all_events` wrapper, which need the whole output.
+                let _stream = (opened_file.is_none()
+                    && !parsed
+                        .get_bool("experimental_ui_debug_all_events")
+                        .unwrap_or(false))
+                .then(zel_query::format::StreamGuard::enable);
                 let outcome = zel_query::run_query(&resolver, &expr_str, &opts, &fmt);
+                drop(_stream);
                 if outcome.exit_code != 0 {
                     classify_query_failure(cmd_kind, &expr_str, &outcome.stderr);
                 }
