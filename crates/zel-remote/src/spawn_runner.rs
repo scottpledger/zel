@@ -1240,6 +1240,7 @@ impl RemoteSpawnRunner {
                 action_id: action_digest.hash.clone(),
                 mnemonic: spawn.mnemonic.clone(),
                 target_id: spawn.owner_label.clone(),
+                cancel: None,
             },
             command_bytes,
             action_bytes,
@@ -2328,7 +2329,7 @@ impl RemoteSpawnRunner {
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let ra = match self.build_action(spawn, &root) {
+        let mut ra = match self.build_action(spawn, &root) {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2336,6 +2337,9 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
+        // RPCs made for this spawn abort mid-flight when its branch is cancelled (the losing
+        // side of a dynamic-execution race, or the command itself).
+        ra.meta.cancel = mode.hooks.cancel.clone();
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
@@ -2463,6 +2467,9 @@ impl RemoteSpawnRunner {
                                 ..Default::default()
                             });
                         }
+                        Err(e) if e.is_cancelled_by_caller() => {
+                            return Err(zel_sandbox::cancelled_error())
+                        }
                         Err(e) if e.is_credential_helper_error() => {
                             return Ok(self.failed_with_code(
                                 format!("Credential helper failed: {e}"),
@@ -2501,6 +2508,7 @@ impl RemoteSpawnRunner {
                 }
             }
             Ok(None) => {}
+            Err(e) if e.is_cancelled_by_caller() => return Err(zel_sandbox::cancelled_error()),
             Err(e) if e.is_credential_helper_error() => {
                 return Ok(self.failed_with_code(
                     format!("Credential helper failed: {e}"),
@@ -2656,6 +2664,9 @@ impl RemoteSpawnRunner {
                                     ..Default::default()
                                 });
                             }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
+                            }
                             Err(e)
                                 if cached
                                     && !retried_stale_exec_cache
@@ -2664,6 +2675,9 @@ impl RemoteSpawnRunner {
                                 retried_stale_exec_cache = true;
                                 skip_cache = true;
                                 continue;
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e) => {
                                 if self.opts.local_fallback
@@ -2701,6 +2715,9 @@ impl RemoteSpawnRunner {
                                 return Ok(sr);
                             }
                         }
+                    }
+                    Err(e) if e.is_cancelled_by_caller() => {
+                        return Err(zel_sandbox::cancelled_error())
                     }
                     Err(e) => {
                         if let RemoteError::Exec(status) = &e {

@@ -68,6 +68,11 @@ impl RemoteError {
         matches!(self, Self::Grpc(g) if g.credential_helper_error)
     }
 
+    /// The call was aborted because its caller was cancelled.
+    pub fn is_cancelled_by_caller(&self) -> bool {
+        matches!(self, Self::Grpc(g) if g.cancelled_by_caller)
+    }
+
     pub fn is_capabilities_error(&self) -> bool {
         matches!(self, Self::Capabilities(_))
     }
@@ -486,6 +491,8 @@ pub struct ActionMeta {
     pub action_id: String,
     pub mnemonic: String,
     pub target_id: String,
+    /// Cancels the in-flight RPCs made for this action (the losing branch of a dynamic race).
+    pub cancel: Option<zel_sandbox::process_wrapper::CancelFlag>,
 }
 
 #[derive(Default)]
@@ -557,6 +564,7 @@ impl ReapiClient {
                 REQUEST_METADATA_HEADER.into(),
                 base64_encode(&rm.encode_to_vec()),
             )],
+            cancel: meta.cancel.clone(),
         }
     }
 
@@ -1096,7 +1104,8 @@ impl ReapiClient {
                     // attempt is not wasted.
                     Err(e)
                         if (e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled())
-                            || e.circuit_breaker_rejected =>
+                            || e.circuit_breaker_rejected
+                            || e.cancelled_by_caller =>
                     {
                         return Err(e)
                     }
@@ -1862,6 +1871,13 @@ impl ReapiClient {
                     "Interrupted",
                 )));
             }
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| zel_sandbox::process_wrapper::is_cancelled(Some(c)))
+            {
+                return Err(RemoteError::Grpc(GrpcStatus::cancelled_by_caller()));
+            }
             let mut done: Option<Operation> = None;
             let current = op_name.clone();
             let mut seen_name: Option<String> = None;
@@ -2057,6 +2073,41 @@ mod tests {
         // Entries are length-delimited and carry the ByteStream method name.
         let text = String::from_utf8_lossy(&bytes);
         assert!(text.contains("google.bytestream.ByteStream/Read"), "{text}");
+    }
+
+    #[test]
+    fn cancelling_a_call_aborts_it_mid_rpc_without_retries() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"slow blob");
+        s.configure(|cfg| {
+            cfg.read_delay = Duration::from_secs(5);
+            cfg.max_batch_total_size_bytes = 1;
+        });
+        let c = client_for(&s, false);
+        let cancel = zel_sandbox::process_wrapper::CancelFlag::new();
+        let m = ActionMeta {
+            cancel: Some(cancel.clone()),
+            ..meta()
+        };
+        let canceller = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                cancel.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let err = c.download_blob(&d, &m).unwrap_err();
+        canceller.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&err, RemoteError::Grpc(g) if g.cancelled_by_caller),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]
