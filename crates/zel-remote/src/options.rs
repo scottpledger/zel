@@ -557,7 +557,8 @@ pub struct RemoteOptions {
     /// `--experimental_circuit_breaker_strategy=failure`, shared by every client built from these options.
     pub circuit_breaker: Option<std::sync::Arc<crate::circuit_breaker::FailureCircuitBreaker>>,
     /// Lazily opened `--remote_grpc_log` file, shared by every channel built from these options.
-    pub(crate) grpc_log_sink: std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::grpc_log::GrpcLog>>>,
+    pub(crate) grpc_log_sink:
+        std::sync::Arc<std::sync::OnceLock<std::sync::Arc<crate::grpc_log::GrpcLog>>>,
     /// `0` means unlimited connections (Bazel parity).
     pub max_connections: usize,
     /// `0` means unlimited concurrent streams per connection (Bazel default: 100).
