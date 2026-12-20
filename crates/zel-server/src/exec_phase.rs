@@ -948,6 +948,10 @@ pub(crate) fn build_runtime(
             other => {
                 if let Some((_, old)) = other {
                     old.shutdown();
+                } else {
+                    // `WorkerModule`: the first build of a server removes worker logs left over
+                    // from earlier server processes.
+                    zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
                 pools.insert(key, (sig, p.clone()));
