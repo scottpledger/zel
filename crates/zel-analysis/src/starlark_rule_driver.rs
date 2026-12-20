@@ -207,17 +207,9 @@ fn attr_to_value_in(
             _ => return Err(format!("internal error: unexpected value for dormant attribute '{}'", attr.name)),
         });
     }
-    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
-        let mut ct = inputs.resolver.configured_target(l, dep_cfg)?;
-        if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) && !matches!(av, AttrValue::LabelList(_)) {
-            return Err(format!(
-                "Error while evaluating materializer target in attribute '{}' of target '{}': Target {} is a materializer target but attribute '{}' is a label, not a label list",
-                attr.name,
-                rule.label.canonical_form(),
-                ct.label.canonical_form(),
-                attr.name,
-            ));
-        }
+    // Checks and aspects every direct dependency of this attribute goes through, including
+    // the targets a materializer returns.
+    let finish = |mut ct: Arc<ConfiguredTarget>| -> Result<Arc<ConfiguredTarget>, String> {
         inputs.resolver.check_dependency_with_private_attr_origin(
             rule,
             &attr.name,
@@ -309,6 +301,19 @@ fn attr_to_value_in(
             }
         }
         Ok(ct)
+    };
+    let resolve = |l: &Label| -> Result<Arc<ConfiguredTarget>, String> {
+        let ct = inputs.resolver.configured_target(l, dep_cfg)?;
+        if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) && !matches!(av, AttrValue::LabelList(_)) {
+            return Err(format!(
+                "Error while evaluating materializer target in attribute '{}' of target '{}': Target {} is a materializer target but attribute '{}' is a label, not a label list",
+                attr.name,
+                rule.label.canonical_form(),
+                ct.label.canonical_form(),
+                attr.name,
+            ));
+        }
+        finish(ct)
     };
     let out_art = |l: &Label| {
         Artifact::derived_in_root_with_layout(
@@ -407,7 +412,7 @@ fn attr_to_value_in(
                                 if ct.providers.contains_key(MATERIALIZED_DEPS_INFO) {
                                     return Err(nested(&ct.label));
                                 }
-                                cts.push(ct)
+                                cts.push(finish(ct)?)
                             }
                             MaterializedDep::Dormant(label) => {
                                 let dep = inputs.resolver.configured_target(&label, dep_cfg)?;
