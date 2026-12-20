@@ -45,11 +45,13 @@ pub fn find_project_file(
         let mut has_build = false;
         for name in ["BUILD.bazel", "BUILD"] {
             // A pattern may name something that is not a directory (`--compile_one_dependency`
-            // takes file paths); such a path is simply not a package.
-            has_build |= matches!(
-                ProjectInput::read(lookup.fs.as_ref(), &package_dir.get_relative_str(name)),
-                Ok(ProjectInput::File(_))
-            );
+            // takes file paths); such a path is simply not a package. Other errors surface.
+            match ProjectInput::read(lookup.fs.as_ref(), &package_dir.get_relative_str(name)) {
+                Ok(ProjectInput::File(_)) => has_build = true,
+                Ok(_) => {}
+                Err(e) if e.contains("Not a directory") || e.contains("os error 20") => {}
+                Err(e) => return Err(e),
+            }
         }
         if has_build {
             let file = package_dir.get_relative_str("PROJECT.scl");

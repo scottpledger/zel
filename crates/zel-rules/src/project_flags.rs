@@ -200,6 +200,35 @@ pub fn is_global_rc_file(path: &str) -> bool {
         .any(|g| path.ends_with(g))
 }
 
+/// A Starlark flag setting as (label, value): `--//a:b` is `true`, `--no//a:b` is `false`, and
+/// `true`/`false` values are normalized so equivalent spellings compare equal.
+fn starlark_setting(setting: &str) -> Option<(String, String)> {
+    if !STARLARK_SKIPPED_PREFIXES
+        .iter()
+        .any(|p| setting.starts_with(p))
+    {
+        return None;
+    }
+    let raw = setting.strip_prefix("--")?;
+    let (head, value) = match raw.split_once('=') {
+        Some((h, v)) => (h, Some(v)),
+        None => (raw, None),
+    };
+    let (label, negated) = match head.strip_prefix("no") {
+        Some(r) if r.starts_with("//") || r.starts_with('@') => (r, true),
+        _ => (head, false),
+    };
+    let value = match value {
+        Some(v) => match v.to_lowercase().as_str() {
+            "true" | "1" | "yes" => "true".to_string(),
+            "false" | "0" | "no" => "false".to_string(),
+            _ => v.to_string(),
+        },
+        None => (!negated).to_string(),
+    };
+    Some((label.to_string(), value))
+}
+
 /// The option name a `--flag[=value]` setting refers to, with a boolean `--noflag` folded onto
 /// `flag` when only the latter is a defined option.
 fn base_option_name(
@@ -207,6 +236,9 @@ fn base_option_name(
     names: &BTreeSet<String>,
     booleans: &BTreeSet<String>,
 ) -> String {
+    if let Some((label, _)) = starlark_setting(setting) {
+        return label;
+    }
     let raw = setting.strip_prefix("--").unwrap_or(setting);
     let (head, value) = match raw.split_once('=') {
         Some((h, v)) => (h, Some(v)),
@@ -476,7 +508,11 @@ fn validate_no_extra_flags_set(
             .any(|p| option.starts_with(p));
         if !(starlark || req.build_option_names.contains(&name))
             || option.starts_with("--scl_config")
-            || from_config.contains(option)
+            || from_config.iter().any(|f| {
+                f == option
+                    || (starlark_setting(f).is_some()
+                        && starlark_setting(f) == starlark_setting(option))
+            })
             || project.always_allowed_configs.contains(expanded_from)
         {
             continue;
@@ -780,6 +816,34 @@ mod tests {
         );
         let err = run(&p, &[label("//a:a")], "u", &[("--//pkg:flag=x", "")]).unwrap_err();
         assert!(err.contains("'--//pkg:flag=x'"), "{err}");
+    }
+
+    #[test]
+    fn equivalent_starlark_spellings_match() {
+        let p = project(
+            vec![unit(
+                "u",
+                &[],
+                &["--//pkg:flag=true", "--no//pkg:other"],
+                false,
+            )],
+            EnforcementPolicy::Compatible,
+        );
+        // Same setting spelled differently is not an extra flag.
+        let (_, msgs) = run(
+            &p,
+            &[label("//a:a")],
+            "u",
+            &[("--//pkg:flag", ""), ("--//pkg:other=false", "")],
+        )
+        .unwrap();
+        assert!(
+            !msgs.iter().any(|m| matches!(m, Message::Warn(_))),
+            "{msgs:?}"
+        );
+        // A conflicting negation is caught by name.
+        let err = run(&p, &[label("//a:a")], "u", &[("--no//pkg:flag", "")]).unwrap_err();
+        assert!(err.contains("'--no//pkg:flag'"), "{err}");
     }
 
     #[test]
