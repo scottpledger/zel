@@ -1467,3 +1467,64 @@ fn download_symlink_template_applies_to_lazy_materialization() {
         format!("/cas/{}/{}", d.hash, d.size_bytes)
     );
 }
+
+#[test]
+fn concurrent_path_mapped_spawns_with_one_action_key_are_deduplicated() {
+    let server = FakeReapiServer::new();
+    server.set_executor(|ctx| {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let a = &ctx.command.arguments;
+        let input = read_input(ctx, &a[1]).unwrap();
+        let out = ctx.server.put_blob(&input.to_ascii_uppercase());
+        Ok(ActionResult {
+            output_files: vec![OutputFile {
+                path: a[2].clone(),
+                digest: Some(out),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+    });
+    let ws = tmp("dedup");
+    for cfg in ["k8-fastbuild", "k8-opt"] {
+        std::fs::create_dir_all(ws.join(format!("bazel-out/{cfg}/bin"))).unwrap();
+        std::fs::write(ws.join(format!("bazel-out/{cfg}/bin/in.txt")), "same").unwrap();
+    }
+    let r = runner(
+        &server,
+        true,
+        &["--remote_download_outputs=all"],
+        counting(),
+    );
+    let mapped = |cfg: &str| {
+        let mut s = spawn(
+            &[
+                "upper",
+                "bazel-out/cfg/bin/in.txt",
+                "bazel-out/cfg/bin/out.txt",
+            ],
+            &[&format!("bazel-out/{cfg}/bin/in.txt")],
+            &[&format!("bazel-out/{cfg}/bin/out.txt")],
+        );
+        s.path_mapper = zel_sandbox::PathMapper::Stripping {
+            output_root: PathFragment::create("bazel-out"),
+        };
+        s
+    };
+    let (a, b) = (mapped("k8-fastbuild"), mapped("k8-opt"));
+    let (ra, rb) = std::thread::scope(|sc| {
+        let ha = sc.spawn(|| run(&r, &a, &ws));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let hb = sc.spawn(|| run(&r, &b, &ws));
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(server.executions(), 1, "second spawn must not execute");
+    assert_eq!(ra.runner_name, "remote");
+    assert_eq!(rb.runner_name, "deduplicated");
+    for cfg in ["k8-fastbuild", "k8-opt"] {
+        assert_eq!(
+            std::fs::read_to_string(ws.join(format!("bazel-out/{cfg}/bin/out.txt"))).unwrap(),
+            "SAME"
+        );
+    }
+}
