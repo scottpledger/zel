@@ -1908,6 +1908,12 @@ struct KeyPool {
     shrunk: usize,
     /// Multiplex: the single shared process.
     shared: Option<Arc<WorkerProcess>>,
+    /// FIFO borrowing (`GenericKeyedObjectPool` fairness): the next ticket to hand out, and the
+    /// ticket whose holder may try to borrow.
+    next_ticket: u64,
+    serving: u64,
+    /// Identifies this `KeyPool` instance, so waiters notice when `shutdown` replaced it.
+    epoch: u64,
 }
 
 fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String {
@@ -1955,6 +1961,8 @@ pub struct WorkerPool {
     /// Bumped by `reset`; a memory poll that sampled workers before a reset must not postpone
     /// evictions into the next command.
     generation: AtomicU64,
+    /// Source of `KeyPool::epoch`.
+    key_epochs: AtomicU64,
 }
 
 pub struct Borrowed {
@@ -1990,6 +1998,7 @@ impl WorkerPool {
             stopped: Arc::new((Mutex::new(false), Condvar::new())),
             warnings: Mutex::new(Vec::new()),
             generation: AtomicU64::new(0),
+            key_epochs: AtomicU64::new(0),
         }
     }
 
@@ -2019,6 +2028,8 @@ impl WorkerPool {
     pub fn borrow(&self, key: &WorkerKey) -> std::io::Result<Borrowed> {
         let base_limit = self.limit(key);
         let mut st = self.state.lock().unwrap();
+        // (epoch, ticket) of this borrower in the key's FIFO queue.
+        let mut place: Option<(u64, u64)> = None;
         loop {
             let kp = st.entry(key.clone()).or_insert_with(|| KeyPool {
                 idle: Vec::new(),
@@ -2026,10 +2037,25 @@ impl WorkerPool {
                 acquired: 0,
                 shrunk: 0,
                 shared: None,
+                next_ticket: 0,
+                serving: 0,
+                epoch: self.key_epochs.fetch_add(1, Ordering::SeqCst),
             });
+            if place.is_none_or(|(epoch, _)| epoch != kp.epoch) {
+                place = Some((kp.epoch, kp.next_ticket));
+                kp.next_ticket += 1;
+            }
+            let ticket = place.map_or(0, |(_, t)| t);
+            if ticket != kp.serving {
+                st = self.cv.wait(st).unwrap();
+                continue;
+            }
             let limit = base_limit.saturating_sub(kp.shrunk).max(1);
             if key.multiplex {
                 if kp.acquired < limit {
+                    // Head of the FIFO queue: hand the turn on, this borrower returns below.
+                    kp.serving += 1;
+                    self.cv.notify_all();
                     kp.acquired += 1;
                     if let Some(w) = kp.shared.clone() {
                         if w.is_alive() {
@@ -2069,6 +2095,8 @@ impl WorkerPool {
                     };
                 }
             } else if kp.acquired < limit {
+                kp.serving += 1;
+                self.cv.notify_all();
                 while let Some(w) = kp.idle.pop() {
                     if w.is_alive() {
                         if w.key.worker_files_hash == key.worker_files_hash {
@@ -3332,6 +3360,58 @@ mod tests {
         pool.postpone_eviction(&BTreeSet::from([b.worker.id]), stale);
         pool.release(b);
         assert_eq!(pool.live_workers(), 1);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn borrowing_is_fifo_per_key() {
+        let d = std::env::temp_dir().join(format!("zel-wkfifo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = WorkerKey {
+            args: vec![script.to_string_lossy().into_owned()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = Arc::new(WorkerPool::new(
+            WorkerOptions {
+                max_instances: vec![(String::new(), 1)],
+                ..Default::default()
+            },
+            &d.join("workers"),
+            "ws",
+        ));
+        let first = pool.borrow(&key).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut handles = Vec::new();
+        for n in 0..4 {
+            let (pool, key, order) = (pool.clone(), key.clone(), order.clone());
+            handles.push(std::thread::spawn(move || {
+                let b = pool.borrow(&key).unwrap();
+                order.lock().unwrap().push(n);
+                pool.release(b);
+            }));
+            // Waiters queue up in spawn order.
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        pool.release(first);
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2, 3]);
         pool.shutdown();
         let _ = std::fs::remove_dir_all(&d);
     }
