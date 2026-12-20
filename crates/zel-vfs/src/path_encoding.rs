@@ -1,0 +1,89 @@
+//! Byte-faithful path string encoding, mirroring Bazel's `StringEncoding`.
+//!
+//! Bazel stores paths internally as "raw byte" strings where every `char` is one byte of the
+//! on-disk name (Latin-1). Converting an OS path through [`std::path::Path::to_string_lossy`]
+//! instead replaces non-UTF-8 bytes with U+FFFD, which silently changes artifact paths and
+//! digests. These helpers convert losslessly in both directions.
+
+use std::ffi::{OsStr, OsString};
+
+/// Decodes raw bytes as ISO-8859-1: one `char` per byte (`StringEncoding.platformToInternal`).
+pub fn latin1_from_bytes(bytes: &[u8]) -> String {
+    bytes.iter().map(|&b| char::from(b)).collect()
+}
+
+/// Encodes a Latin-1 internal string back to raw bytes. Returns `None` if any `char` is above
+/// U+00FF, i.e. the string is not a raw-byte string.
+pub fn latin1_to_bytes(s: &str) -> Option<Vec<u8>> {
+    s.chars().map(|c| u8::try_from(u32::from(c)).ok()).collect()
+}
+
+/// Converts an OS string to Bazel's internal raw-byte representation without loss.
+///
+/// On Unix every byte of the name maps to one `char`. On other platforms names are already
+/// Unicode, so the (possibly WTF-8) encoded bytes are used.
+#[cfg(unix)]
+pub fn os_str_to_internal(s: &OsStr) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    latin1_from_bytes(s.as_bytes())
+}
+
+#[cfg(not(unix))]
+pub fn os_str_to_internal(s: &OsStr) -> String {
+    latin1_from_bytes(s.as_encoded_bytes())
+}
+
+/// Inverse of [`os_str_to_internal`]. Returns `None` if `s` is not a raw-byte string.
+#[cfg(unix)]
+pub fn internal_to_os_string(s: &str) -> Option<OsString> {
+    use std::os::unix::ffi::OsStringExt;
+    latin1_to_bytes(s).map(OsString::from_vec)
+}
+
+#[cfg(not(unix))]
+pub fn internal_to_os_string(s: &str) -> Option<OsString> {
+    let bytes = latin1_to_bytes(s)?;
+    String::from_utf8(bytes).ok().map(OsString::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latin1_roundtrips_all_bytes() {
+        let all: Vec<u8> = (0..=255).collect();
+        let s = latin1_from_bytes(&all);
+        assert_eq!(s.chars().count(), 256);
+        assert_eq!(latin1_to_bytes(&s).unwrap(), all);
+    }
+
+    #[test]
+    fn non_latin1_string_is_rejected() {
+        assert_eq!(latin1_to_bytes("\u{20ac}"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_name_is_not_mangled() {
+        use std::os::unix::ffi::OsStrExt;
+        let name = OsStr::from_bytes(b"caf\xe9-\xff.txt");
+        assert!(name.to_str().is_none());
+        assert!(name.to_string_lossy().contains('\u{fffd}'));
+        let internal = os_str_to_internal(name);
+        assert_eq!(internal, "caf\u{e9}-\u{ff}.txt");
+        assert_eq!(internal_to_os_string(&internal).unwrap(), name);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn utf8_name_becomes_one_char_per_byte() {
+        // Bazel's internal form of "é" (UTF-8 C3 A9) is two chars, not one.
+        let internal = os_str_to_internal(OsStr::new("\u{e9}"));
+        assert_eq!(internal, "\u{c3}\u{a9}");
+        assert_eq!(
+            internal_to_os_string(&internal).unwrap(),
+            OsString::from("\u{e9}")
+        );
+    }
+}
