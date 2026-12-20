@@ -1263,6 +1263,20 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
         .unwrap_or_else(|e| e.into_inner())
 }
 
+/// Deletes `*.log` files directly under `workers_dir` (logs of workers from earlier servers).
+pub fn delete_stale_worker_logs(workers_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(workers_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_file && path.extension().is_some_and(|e| e == "log") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Hash identifying a worker key (distinguishes pools with the same mnemonic).
 pub fn worker_key_hash(key: &WorkerKey) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -2940,6 +2954,24 @@ mod tests {
         assert!(pool.options().allowlist.is_empty());
         pool.set_options(other);
         assert_eq!(pool.options().allowlist, ["Javac"]);
+    }
+
+    #[test]
+    fn stale_worker_logs_are_deleted() {
+        let d = std::env::temp_dir().join(format!("zel-stale-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("worker-3-Javac")).unwrap();
+        std::fs::write(d.join("worker-1-Javac.log"), "x").unwrap();
+        std::fs::write(d.join("worker-2-Turbine.log"), "x").unwrap();
+        std::fs::write(d.join("keep.txt"), "x").unwrap();
+        std::fs::write(d.join("worker-3-Javac/nested.log"), "x").unwrap();
+        delete_stale_worker_logs(&d);
+        assert!(!d.join("worker-1-Javac.log").exists());
+        assert!(!d.join("worker-2-Turbine.log").exists());
+        assert!(d.join("keep.txt").exists());
+        assert!(d.join("worker-3-Javac/nested.log").exists());
+        delete_stale_worker_logs(&d.join("missing"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

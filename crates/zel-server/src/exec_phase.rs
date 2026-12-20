@@ -949,6 +949,14 @@ pub(crate) fn build_runtime(
                 if let Some((_, old)) = other {
                     old.shutdown();
                 }
+                // `WorkerModule`: the first build of a server removes worker logs left over from
+                // earlier server processes (pool removal after `clean` or
+                // `--worker_quit_after_build` must not retrigger it).
+                static LOGS_CLEANED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGS_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
+                }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
                 pools.insert(key, (sig, p.clone()));
                 p
