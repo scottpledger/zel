@@ -633,7 +633,7 @@ fn tree_artifact_outputs_are_precreated_in_every_runner() {
             "Genrule",
             "echo A > bazel-out/k8-fastbuild/bin/pkg/d/a.txt",
             vec![],
-            vec![d.clone()],
+            vec![d],
             &[],
         );
         let so = StrategyOptions {

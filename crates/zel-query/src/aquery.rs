@@ -1430,7 +1430,7 @@ fn proto_output(
             id
         });
         let target_id = *target_ids
-            .entry((label.clone(), e.owner_kind.clone()))
+            .entry((label, e.owner_kind.clone()))
             .or_insert_with(|| {
                 let id = targets.len() as u32 + 1;
                 let mut m = Msg::new();

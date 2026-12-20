@@ -855,7 +855,7 @@ fn eval_root(
     for b in builtin_modules() {
         if !overrides.iter().any(|(n, _)| *n == b) {
             overrides.push((
-                b.clone(),
+                b,
                 ModuleOverride::NonRegistry(RepoSpec::new(LOCAL_BZL, "local_repository", vec![])),
             ));
         }
@@ -1780,7 +1780,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         loop {
             let cand = unique_name_candidate(&id, attempt);
             if taken.insert(cand.clone()) {
-                unique.insert(id.clone(), cand);
+                unique.insert(id, cand);
                 break;
             }
             attempt += 1;

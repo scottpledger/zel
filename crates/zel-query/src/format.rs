@@ -1531,7 +1531,7 @@ fn xml_output(
                             }
                             le.children.push(ex);
                             le.children.push(lt_);
-                            le.set("name", a.name.clone());
+                            le.set("name", a.name);
                             el.children.push(le);
                             continue;
                         }
@@ -1539,7 +1539,7 @@ fn xml_output(
                         if a.null_default && ve.name == "string" {
                             ve.attrs.remove("value");
                         }
-                        ve.set("name", a.name.clone());
+                        ve.set("name", a.name);
                         el.children.push(ve);
                     }
                 }
@@ -2361,7 +2361,7 @@ pub fn try_target_proto_ex(
                     };
                     let msg = attribute_proto_with_aspect(&asp_entry, v.as_ref(), None, src_opt);
                     if seen_asp_attr_bytes.insert(msg.encode()) {
-                        asp_msgs.push((asp_entry.name.clone(), msg));
+                        asp_msgs.push((asp_entry.name, msg));
                     }
                 }
                 asp_msgs.sort_by(|a, b| a.0.cmp(&b.0));

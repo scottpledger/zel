@@ -5476,7 +5476,7 @@ impl PackageLoader {
             for env_label in envs {
                 if let Some(cyc) = visit_fulfills(env_label, &direct_fulfillers, &mut state) {
                     env_errors.push((
-                        gloc.clone(),
+                        gloc,
                         format!(
                             "cycle detected in environment_group '{gname}' involving environment {}",
                             cyc.canonical_form()

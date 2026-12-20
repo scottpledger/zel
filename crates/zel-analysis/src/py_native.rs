@@ -301,7 +301,7 @@ mod py_native_tests {
             assert_eq!(bin_artifact.exec_path.path_string(), format!("{}/pkg/metadata.txt", st.bin_dir()));
             assert_eq!(gen_artifact.exec_path == bin_artifact.exec_path, !separate);
             assert_ne!(gen, bin);
-            let mut same_path = bin_artifact.clone();
+            let mut same_path = bin_artifact;
             same_path.root = ArtifactRoot::SeparateGenfiles;
             assert_ne!(file_value(&same_path), bin);
             assert_eq!(artifact_of(&file_value(&same_path)).unwrap().root, ArtifactRoot::SeparateGenfiles);

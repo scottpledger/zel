@@ -638,7 +638,7 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((original, r.label.clone(), raw_ty));
+                        out.push((original, r.label, raw_ty));
                     }
                 }
                 _ if explicit => {

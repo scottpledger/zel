@@ -1865,7 +1865,7 @@ fn same_rule_output_prefix_conflict_is_order_independent() {
         );
         let loader = PackageLoader::new(LoaderConfig::new(
             Arc::clone(&fs) as Arc<dyn FileSystem>,
-            Arc::new(SimpleRepoResolver::new(root.clone())),
+            Arc::new(SimpleRepoResolver::new(root)),
         ));
         let pkg = loader
             .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())

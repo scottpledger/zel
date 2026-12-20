@@ -738,7 +738,7 @@ fn ctx_method(
                 inputs.extend(files_to_build.iter().cloned());
                 let key_label = ct.dependency_label().clone();
                 if let Some(exe) = fields.get("executable").and_then(artifact_of) {
-                    map.entry(key_label).or_default().push(exe.clone());
+                    map.entry(key_label).or_default().push(exe);
                     if let Some(rs) = &ct.runfiles_support {
                         inputs.push(rs.manifest.clone());
                         inputs.extend(rs.runfiles.artifacts.iter().cloned());

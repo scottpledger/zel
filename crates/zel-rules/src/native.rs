@@ -1073,7 +1073,7 @@ pub(crate) fn genrule(n: &Nctx) -> Result<ConfiguredTarget, String> {
         }
         if has_tt {
             tc_types.push(crate::toolchain::ToolchainTypeRequest {
-                toolchain_type: l.clone(),
+                toolchain_type: l,
                 mandatory: true,
             });
         }

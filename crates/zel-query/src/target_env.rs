@@ -2602,7 +2602,7 @@ impl QueryEnv for TargetEnv<'_> {
                         from: n.clone(),
                         dep: node(&l),
                         loc,
-                        msg: msg.clone(),
+                        msg,
                     });
                     diag.closure_error = true;
                     let _ = expr;

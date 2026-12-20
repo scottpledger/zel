@@ -307,7 +307,7 @@ pub fn compute_project_flags(
         }
         let (actual, configs) = loaded[&found].clone();
         by_project
-            .entry(actual.clone())
+            .entry(actual)
             .or_insert_with(|| (found.clone(), configs, Vec::new()))
             .2
             .push(t);

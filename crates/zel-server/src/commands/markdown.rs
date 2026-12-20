@@ -699,19 +699,12 @@ fn parse_inline(text: &str, refs: &HashMap<String, (String, Option<String>)>) ->
                                 match rest.iter().position(|x| *x == ']') {
                                     Some(e) => {
                                         let l: String = rest[1..e].iter().collect();
-                                        (
-                                            if l.trim().is_empty() {
-                                                inner_src.clone()
-                                            } else {
-                                                l
-                                            },
-                                            e + 1,
-                                        )
+                                        (if l.trim().is_empty() { inner_src } else { l }, e + 1)
                                     }
-                                    None => (inner_src.clone(), 0),
+                                    None => (inner_src, 0),
                                 }
                             } else {
-                                (inner_src.clone(), 0)
+                                (inner_src, 0)
                             };
                             if let Some((d, t)) = refs.get(&normalize_label(&label)) {
                                 dest = Some((d.clone(), t.clone()));

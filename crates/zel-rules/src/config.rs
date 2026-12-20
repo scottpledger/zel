@@ -989,7 +989,7 @@ pub(crate) fn platform(n: &Nctx) -> Result<ConfiguredTarget, String> {
             };
             let real_rl = match rf.get("label") {
                 Some(Value::Label(l)) => l.clone(),
-                _ => rl.clone(),
+                _ => rl,
             };
             let Some(Value::ProviderInstance { fields: rsf, .. }) = rf.get("constraint") else {
                 continue;

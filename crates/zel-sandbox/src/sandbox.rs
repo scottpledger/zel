@@ -3166,7 +3166,7 @@ fn stage_runfiles_dir(src_dir: &Path, dest_dir: &Path) -> io::Result<()> {
                 let target = if md.file_type().is_symlink() {
                     std::fs::read_link(&src).unwrap_or_else(|_| src.clone())
                 } else {
-                    src.clone()
+                    src
                 };
                 io_context(
                     std::os::unix::fs::symlink(&target, &dest),
