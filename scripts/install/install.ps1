@@ -16,17 +16,14 @@
     $base = if ($env:ZEL_RELEASE_BASE_URL) { $env:ZEL_RELEASE_BASE_URL } else { "https://github.com/$repo/releases" }
     $dest = if ($env:ZEL_INSTALL_DIR) { $env:ZEL_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'zel\bin' }
 
-    # Use the OS architecture, not the (possibly 32-bit or emulated) PowerShell process architecture.
-    $osArch = $null
-    try { $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { }
-    if (-not $osArch) {
-        $osArch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
-    }
-    $arch = switch ($osArch) {
-        { $_ -in 'X64', 'AMD64' } { 'x86_64' }
-        { $_ -in 'Arm64', 'ARM64' } { 'arm64' }
-        default { throw "unsupported architecture $osArch" }
-    }
+    # Detect the OS architecture, not the (possibly 32-bit or emulated) PowerShell process architecture.
+    # An emulated process can report X64/AMD64 on ARM64 Windows, so any ARM64 signal wins.
+    $signals = @($env:PROCESSOR_ARCHITEW6432, $env:PROCESSOR_ARCHITECTURE)
+    try { $signals += [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString() } catch { }
+    $signals = @($signals | Where-Object { $_ } | ForEach-Object { $_.ToUpperInvariant() })
+    $arch = if ($signals -contains 'ARM64') { 'arm64' }
+            elseif (($signals -contains 'AMD64') -or ($signals -contains 'X64')) { 'x86_64' }
+            else { throw "unsupported architecture $($signals -join ',')" }
 
     $tag = $env:ZEL_VERSION
     if (-not $tag) {
