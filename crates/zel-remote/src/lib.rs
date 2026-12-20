@@ -17,6 +17,7 @@
 
 pub mod action_filesystem;
 pub mod chunking;
+pub mod circuit_breaker;
 pub mod credentials;
 pub mod digest;
 pub mod disk_cache;

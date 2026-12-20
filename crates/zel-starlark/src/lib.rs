@@ -5675,6 +5675,61 @@ fn construct_native_provider(
             out.insert("exec_group".to_string(), exec_group);
             Ok(out)
         }
+        "MaterializedDepsInfo" => {
+            if eval_pos.len() > 1 {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() accepts at most 1 positional argument, got {}",
+                    eval_pos.len()
+                )));
+            }
+            if let Some(k) = eval_kw.keys().find(|k| k.as_str() != "deps") {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() got unexpected keyword argument '{k}'"
+                )));
+            }
+            if !eval_pos.is_empty() && eval_kw.contains_key("deps") {
+                return Err(StarlarkError(
+                    "MaterializedDepsInfo() got multiple values for parameter 'deps'".to_string(),
+                ));
+            }
+            let deps = eval_pos
+                .first()
+                .cloned()
+                .or_else(|| eval_kw.remove("deps"))
+                .ok_or_else(|| {
+                    StarlarkError(
+                        "MaterializedDepsInfo() missing 1 required argument: deps".to_string(),
+                    )
+                })?;
+            let items = match &deps {
+                Value::List(_) | Value::Tuple(_) => crate::eval::builtins::value_to_sequence(&deps)
+                    .map_err(|e| StarlarkError(e.0))?,
+                other => {
+                    return Err(StarlarkError(format!(
+                        "in call to MaterializedDepsInfo(), parameter 'deps' got value of type '{}', want 'sequence'",
+                        other.type_name()
+                    )))
+                }
+            };
+            for (i, item) in items.iter().enumerate() {
+                let ok = match item {
+                    Value::ProviderInstance { provider_name, .. } => {
+                        provider_name == "dormant_dependency"
+                    }
+                    Value::Host(kind, _) => kind == "target",
+                    _ => false,
+                };
+                if !ok {
+                    return Err(StarlarkError(format!(
+                        "MaterializedDepsInfo dependencies must be Target objects (retrieved from ctx.attr) or DormantDependency objects (from attr.dormant_label() or attr.dormant_label_list() attributes), but got {} at index {i}",
+                        item.type_name()
+                    )));
+                }
+            }
+            let mut out = BTreeMap::new();
+            out.insert("deps".to_string(), deps);
+            Ok(out)
+        }
         "AnalysisTestResultInfo" => {
             if eval_pos.len() > 2 {
                 return Err(StarlarkError(format!(

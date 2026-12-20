@@ -677,12 +677,18 @@ impl HttpCacheClient {
                     "Interrupted",
                 )));
             }
+            // `Retrier.execute`: an open circuit breaker rejects the call without sending it.
+            if let Some(rejected) = self.cfg.retry.circuit_rejection() {
+                return Err(RemoteError::Grpc(rejected));
+            }
             match self.send_once(method, path, body, extra_headers) {
                 Ok((status, hdrs, resp_body)) => {
                     if status == 401 && !refreshed_auth {
                         if let Some(creds) = &self.cfg.credentials {
                             refreshed_auth = true;
                             creds.refresh().map_err(|e| {
+                                // The request was sent and failed.
+                                self.cfg.retry.record_call_failure();
                                 if e.is_helper_error() {
                                     RemoteError::Grpc(GrpcStatus::credential_helper(e.to_string()))
                                 } else {
@@ -695,18 +701,34 @@ impl HttpCacheClient {
                             continue;
                         }
                     }
-                    if Self::is_retriable_http_status(status)
-                        && attempt < self.cfg.retry.max_retries
-                    {
-                        std::thread::sleep(self.cfg.retry.delay(attempt));
-                        attempt += 1;
-                        continue;
+                    if Self::is_retriable_http_status(status) {
+                        // A retriable HTTP status is a failed attempt for the circuit breaker.
+                        self.cfg.retry.record_call_failure();
+                        if attempt < self.cfg.retry.max_retries {
+                            std::thread::sleep(self.cfg.retry.delay(attempt));
+                            attempt += 1;
+                            continue;
+                        }
+                    } else if (200..300).contains(&status) || matches!(status, 304 | 404) {
+                        // Hits and plain cache misses.
+                        self.cfg.retry.record_call_success();
+                    } else {
+                        // 400/401/403/... are rejected requests: the callers turn them into errors.
+                        self.cfg.retry.record_call_failure();
                     }
                     return Ok((status, hdrs, resp_body));
                 }
-                Err(HttpAttemptError::Fatal(e)) => return Err(e),
-                Err(HttpAttemptError::UploadTimeout(e)) => return Err(RemoteError::Io(e)),
+                Err(HttpAttemptError::Fatal(e)) => {
+                    // Credential failures are permanent failures that still count for the breaker.
+                    self.cfg.retry.record_call_failure();
+                    return Err(e);
+                }
+                Err(HttpAttemptError::UploadTimeout(e)) => {
+                    self.cfg.retry.record_call_failure();
+                    return Err(RemoteError::Io(e));
+                }
                 Err(HttpAttemptError::Io(e)) => {
+                    self.cfg.retry.record_call_failure();
                     if Self::is_retriable_io_error(&e) && attempt < self.cfg.retry.max_retries {
                         std::thread::sleep(self.cfg.retry.delay(attempt));
                         attempt += 1;
@@ -1021,13 +1043,33 @@ mod tests {
         port_tx: std::sync::mpsc::Sender<u16>,
         close_after_first: bool,
     ) -> Arc<Mutex<u32>> {
+        keep_alive_server_with(port_tx, close_after_first, 200, false)
+    }
+
+    /// Answers every request with `status`; returns the request counter.
+    fn keep_alive_server_status(
+        port_tx: std::sync::mpsc::Sender<u16>,
+        status: u16,
+    ) -> Arc<Mutex<u32>> {
+        keep_alive_server_with(port_tx, false, status, true)
+    }
+
+    fn keep_alive_server_with(
+        port_tx: std::sync::mpsc::Sender<u16>,
+        close_after_first: bool,
+        status: u16,
+        count_requests: bool,
+    ) -> Arc<Mutex<u32>> {
         let accepts = Arc::new(Mutex::new(0u32));
         let counter = accepts.clone();
         std::thread::spawn(move || {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             port_tx.send(listener.local_addr().unwrap().port()).unwrap();
             for stream in listener.incoming().flatten() {
-                *counter.lock().unwrap() += 1;
+                if !count_requests {
+                    *counter.lock().unwrap() += 1;
+                }
+                let counter = counter.clone();
                 std::thread::spawn(move || {
                     let mut br = BufReader::new(&stream);
                     loop {
@@ -1041,8 +1083,14 @@ mod tests {
                                 break;
                             }
                         }
+                        if count_requests {
+                            *counter.lock().unwrap() += 1;
+                        }
                         let mut w = &stream;
-                        let _ = w.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabcd");
+                        let _ = w.write_all(
+                            format!("HTTP/1.1 {status} X\r\nContent-Length: 4\r\n\r\nabcd")
+                                .as_bytes(),
+                        );
                         if close_after_first {
                             return;
                         }
@@ -1077,6 +1125,42 @@ mod tests {
                 verify_downloads: false,
             },
         )
+    }
+
+    #[test]
+    fn open_circuit_breaker_stops_http_requests() {
+        // 503 is a retriable status; 403 is a rejected request. Both count as failed calls.
+        for status in [503, 403] {
+            open_circuit_breaker_stops_http_requests_with(status);
+        }
+    }
+
+    fn open_circuit_breaker_stops_http_requests_with(status: u16) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accepts = keep_alive_server_status(tx, status);
+        let port = rx.recv().unwrap();
+        let mut client = keep_alive_client(port);
+        client.cfg.retry.max_retries = 0;
+        client.cfg.retry.circuit_breaker = Some(Arc::new(
+            crate::circuit_breaker::FailureCircuitBreaker::with_minimums(10, None, 100, 3),
+        ));
+        let d = Digest {
+            hash: format!("{:064x}", 7),
+            size_bytes: 4,
+        };
+        // Every 503 is a failed call: the breaker opens after three.
+        for _ in 0..3 {
+            assert!(client.download_blob(&d).is_err());
+        }
+        let hits_before = *accepts.lock().unwrap();
+        match client.download_blob(&d) {
+            Err(RemoteError::Grpc(st)) => {
+                assert!(st.circuit_breaker_rejected, "{st:?}")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert_eq!(*accepts.lock().unwrap(), hits_before, "nothing was sent");
+        assert_eq!(hits_before, 3);
     }
 
     #[test]

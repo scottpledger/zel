@@ -1448,7 +1448,12 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             }
             st.outputs_struct.clone()
         }
-        "actions" => Value::Host("actions".into(), "0".into()),
+        "actions" => {
+            if is_materializer_rule(&st.rule) {
+                return err("ctx.actions is not available in materializer rules");
+            }
+            Value::Host("actions".into(), "0".into())
+        }
         "toolchains" => {
             let labels: BTreeSet<String> = st
                 .inputs

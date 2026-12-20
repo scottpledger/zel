@@ -1094,7 +1094,10 @@ impl ReapiClient {
                     }
                     // Still failing after its own retries: start over on a fresh id so this
                     // attempt is not wasted.
-                    Err(e) if e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled() => {
+                    Err(e)
+                        if (e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled())
+                            || e.circuit_breaker_rejected =>
+                    {
                         return Err(e)
                     }
                     Err(_) => {
@@ -1797,6 +1800,34 @@ impl ReapiClient {
     /// via fresh `Execute` (matching `GrpcRemoteExecutor` + `ExecuteRetrier`).
     /// `ExecuteResponse.status` with `DEADLINE_EXCEEDED` is an action timeout and is NEVER retried.
     pub fn execute(
+        &self,
+        action: &Digest,
+        skip_cache_lookup: bool,
+        meta: &ActionMeta,
+        on_stage: &mut dyn FnMut(i32),
+    ) -> Result<ExecuteResponse> {
+        // `ExecuteRetrier` shares the failure-rate circuit breaker with the cache clients: an open breaker rejects
+        // the call, and the outcome of the whole execute (retries included) counts as one call.
+        if let Some(rejected) = self.cfg.retry.circuit_rejection() {
+            return Err(RemoteError::Grpc(rejected));
+        }
+        let res = self.execute_with_retries(action, skip_cache_lookup, meta, on_stage);
+        match &res {
+            Ok(_) => self.cfg.retry.record_call_success(),
+            Err(RemoteError::Grpc(g)) => self.cfg.retry.record_call_error(g),
+            Err(RemoteError::Exec(st)) => self
+                .cfg
+                .retry
+                .record_call_error(&GrpcStatus::from_rpc_status(st.clone())),
+            // gRPC NOT_FOUND is surfaced as `NotFound`; the retry policy classifies it as a success.
+            Err(RemoteError::NotFound) => self.cfg.retry.record_call_success(),
+            // Everything else is a non-gRPC exception, which `RemoteRetrier` classifies as a permanent failure.
+            Err(_) => self.cfg.retry.record_call_failure(),
+        }
+        res
+    }
+
+    fn execute_with_retries(
         &self,
         action: &Digest,
         skip_cache_lookup: bool,

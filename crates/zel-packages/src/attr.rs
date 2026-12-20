@@ -121,6 +121,9 @@ pub enum FileTypes {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Attribute {
     pub name: String,
+    /// `attr.dormant_label()` / `attr.dormant_label_list()`: the attribute holds possible
+    /// dependencies (`DormantDependency`), not real ones.
+    pub dormant: bool,
     pub ty: AttrType,
     pub mandatory: bool,
     pub non_empty: bool,
@@ -195,6 +198,7 @@ impl Attribute {
             doc: String::new(),
             executable: false,
             skip_validations: false,
+            dormant: false,
             cfg_exec: false,
             cfg_exec_group: None,
             late_bound: None,
