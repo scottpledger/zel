@@ -271,7 +271,8 @@ pub(crate) fn exec_config_with_env(
         opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
     // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
     if let Some(p) = parsed
-        .get_str("invocation_policy")
+        .server_invocation_policy
+        .as_deref()
         .filter(|p| !p.is_empty())
         .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
     {

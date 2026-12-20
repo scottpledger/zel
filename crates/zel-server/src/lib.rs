@@ -789,7 +789,11 @@ impl BlazeRuntime {
                 augmented_args.push("--ui_event_filters=-info,-debug,-progress".to_string());
             }
             if !req.invocation_policy.is_empty() && command != "canonicalize-flags" {
-                augmented_args.push(format!("--invocation_policy={}", req.invocation_policy));
+                augmented_args.push(format!(
+                    "{}{}",
+                    zel_options::parser::SERVER_INVOCATION_POLICY_ARG,
+                    req.invocation_policy
+                ));
             }
             augmented_args.extend(raw_cmd_args.iter().cloned());
             augmented_args

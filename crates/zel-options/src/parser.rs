@@ -106,6 +106,9 @@ pub fn command_analyzes(command: &str) -> bool {
 /// Parsed command options matching Bazel's command option models.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ParsedCommandOptions {
+    /// `RunRequest.invocation_policy` handed over by the server (see
+    /// [`SERVER_INVOCATION_POLICY_ARG`]); applied after parsing.
+    pub server_invocation_policy: Option<String>,
     // Legacy fields for backward compatibility with zel-server
     pub compilation_mode: String,
     pub jobs: usize,
@@ -180,6 +183,7 @@ fn default_jobs() -> usize {
 impl Default for ParsedCommandOptions {
     fn default() -> Self {
         Self {
+            server_invocation_policy: None,
             compilation_mode: "fastbuild".to_string(),
             jobs: default_jobs(),
             keep_going: false,
@@ -214,6 +218,30 @@ impl Default for ParsedCommandOptions {
             user_home: resolve_user_home(None),
         }
     }
+}
+
+/// The argument the server uses to hand `RunRequest.invocation_policy` to the option parser. It
+/// is not a user-visible flag (Bazel's `--invocation_policy` is a startup option): the parser
+/// removes it before any option is looked up.
+pub const SERVER_INVOCATION_POLICY_ARG: &str = "--zel_server_invocation_policy=";
+
+/// Splits the server's invocation policy argument off `args`.
+fn split_server_invocation_policy(args: &[String]) -> (Option<Vec<String>>, Option<String>) {
+    let Some(i) = args
+        .iter()
+        .take_while(|a| a.as_str() != "--")
+        .position(|a| a.starts_with(SERVER_INVOCATION_POLICY_ARG))
+    else {
+        return (None, None);
+    };
+    let policy = args[i][SERVER_INVOCATION_POLICY_ARG.len()..].to_string();
+    let rest = args
+        .iter()
+        .enumerate()
+        .filter(|(j, _)| *j != i)
+        .map(|(_, a)| a.clone())
+        .collect();
+    (Some(rest), Some(policy))
 }
 
 impl ParsedCommandOptions {
@@ -285,7 +313,12 @@ impl ParsedCommandOptions {
         if let Ok(parsed) = Self::parse_for_command(command, args) {
             return parsed;
         }
-        let mut opts = Self::default();
+        let (stripped, server_policy) = split_server_invocation_policy(args);
+        let args = stripped.as_deref().unwrap_or(args);
+        let mut opts = Self {
+            server_invocation_policy: server_policy,
+            ..Self::default()
+        };
         let mut initial_client_env = Self::extract_client_env(args);
         opts.user_home = resolve_user_home(Some(&initial_client_env));
 
@@ -465,7 +498,12 @@ impl ParsedCommandOptions {
         run_invocation_policy: bool,
         initial_aliases: Option<&BTreeMap<String, String>>,
     ) -> Result<Self, OptionsParsingError> {
-        let mut opts = Self::default();
+        let (stripped, server_policy) = split_server_invocation_policy(args);
+        let args = stripped.as_deref().unwrap_or(args);
+        let mut opts = Self {
+            server_invocation_policy: server_policy,
+            ..Self::default()
+        };
         let mut initial_client_env = Self::extract_client_env(args);
         opts.user_home = resolve_user_home(Some(&initial_client_env));
         if let Some(aliases) = initial_aliases {
@@ -561,9 +599,10 @@ impl ParsedCommandOptions {
         // the flags it canonicalizes, never to its own options.
         if run_invocation_policy {
             if let Some(policy_val) = opts
-                .get_str("invocation_policy")
+                .server_invocation_policy
+                .clone()
+                .or_else(|| opts.get_str("invocation_policy").map(str::to_string))
                 .filter(|_| command != "canonicalize-flags")
-                .map(str::to_string)
             {
                 if !policy_val.is_empty() {
                     let policy = InvocationPolicy::parse(&policy_val).map_err(|_| {

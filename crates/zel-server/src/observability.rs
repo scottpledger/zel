@@ -1282,6 +1282,15 @@ impl BuildObserver {
         if !self.bep_enabled {
             return;
         }
+        // The server's own hand-over of the invocation policy is not part of the command line.
+        let without_policy = |v: &[String]| -> Vec<String> {
+            v.iter()
+                .filter(|a| !a.starts_with(zel_options::parser::SERVER_INVOCATION_POLICY_ARG))
+                .cloned()
+                .collect()
+        };
+        let args = &without_policy(args)[..];
+        let explicit_options = &without_policy(explicit_options)[..];
         if self
             .build_started
             .swap(true, std::sync::atomic::Ordering::SeqCst)
@@ -3808,6 +3817,48 @@ mod tests {
         ] {
             assert!(json.contains(want), "lacks {want}: {json}");
         }
+    }
+
+    #[test]
+    fn dispatch_applies_the_invocation_policy_to_the_command() {
+        let root = std::env::temp_dir().join(format!("zel-obs-ipe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(ws.join("p/BUILD"), "filegroup(name='fg')\n").unwrap();
+        let rt = runtime(&root, &ws);
+        let bep = root.join("bep.json").to_str().unwrap().to_string();
+        let req = zel_proto::command_server::RunRequest {
+            cookie: "c".into(),
+            arg: [
+                "build",
+                &format!("--build_event_json_file={bep}"),
+                "--compilation_mode=opt",
+                "//p:fg",
+            ]
+            .iter()
+            .map(|a| a.as_bytes().to_vec())
+            .collect(),
+            client_description: "t".into(),
+            invocation_policy: "flag_policies { flag_name: \"compilation_mode\" \
+                set_value { flag_value: \"dbg\" behavior: FINAL_VALUE_IGNORE_OVERRIDES } }"
+                .into(),
+            ..Default::default()
+        };
+        let r = rt.dispatch_command(&req, "r");
+        let err = String::from_utf8_lossy(&r.standard_error);
+        assert_eq!(r.exit_code, 0, "{err}");
+        let json = std::fs::read_to_string(&bep).unwrap();
+        // The policy overrode the user's `-c opt`, is reported, and its hand-over is not a flag.
+        assert!(json.contains("-dbg"), "{json}");
+        assert!(!json.contains("zel_server_invocation_policy"), "{json}");
+        let line = json
+            .lines()
+            .find(|l| l.starts_with("{\"id\":{\"optionsParsed\""))
+            .unwrap();
+        assert!(line.contains("\"flagName\":\"compilation_mode\""), "{line}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
