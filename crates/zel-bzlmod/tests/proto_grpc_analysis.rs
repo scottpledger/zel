@@ -222,9 +222,7 @@ alias(name = "cc_toolchain", actual = "@@//toolchains:cc_proto_lang_toolchain")
     )
     .unwrap();
 
-    let repo_resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(
-        session.rt.clone(),
-    ));
+    let repo_resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(session.rt));
     let fs = Arc::new(LocalFileSystem::new(DigestHashFunction::Sha256));
     let loader = PackageLoader::new(LoaderConfig::new(fs, repo_resolver));
     let mut acfg = AnalysisConfig::new();

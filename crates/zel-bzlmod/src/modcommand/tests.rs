@@ -23,7 +23,7 @@ fn aug(k: ModuleKey) -> AB {
         name: k.name.clone(),
         version: k.version.clone(),
         key: k.clone(),
-        repo_name: k.name.clone(),
+        repo_name: k.name,
         dependants: vec![],
         original_dependants: vec![],
         deps: vec![],
@@ -1579,10 +1579,7 @@ fn e2e_show_extension_and_extension_info() {
     assert_eq!(ext_id.bzl_file, "@@b+//:ext.bzl");
     let provider = TestProvider {
         specs: BTreeMap::new(),
-        repos: vec![(
-            ext_id.clone(),
-            vec!["hub".into(), "repo2".into(), "other".into()],
-        )],
+        repos: vec![(ext_id, vec!["hub".into(), "repo2".into(), "other".into()])],
     };
     let o = ModOptions::default();
     let args = vec!["@b//:ext.bzl%myext".to_string()];
@@ -2045,7 +2042,7 @@ fn show_repo_overlapping_unique_prefix_falls_back_to_shorter_owner_and_provider_
     let provider_both = TestProvider {
         specs: specs.clone(),
         repos: vec![
-            (long_id.clone(), vec!["other".into()]),
+            (long_id, vec!["other".into()]),
             (short_id.clone(), vec!["++iso_ext+from_short".into()]),
         ],
     };

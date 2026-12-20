@@ -458,7 +458,7 @@ fn apply_aspect_path(
         if let Some(pred) = &def.propagation_predicate {
             let mut pctx = propagation_eval_context(def, inputs)?;
             let keep = pctx
-                .call_value(pred.clone(), vec![prop_ctx.clone()], BTreeMap::new())
+                .call_value(pred.clone(), vec![prop_ctx], BTreeMap::new())
                 .map_err(|e| e.0)?;
             match keep {
                 Value::Bool(false) => continue,
@@ -856,7 +856,7 @@ fn apply_aspect_path(
             base_toolchains: base_aspect_toolchains,
             base_exec_groups,
             base_exec_group_toolchains: base_aspect_group_toolchains,
-            base_exec_group_platforms: base_inputs.exec_group_platforms.clone(),
+            base_exec_group_platforms: base_inputs.exec_group_platforms,
             split_attr: Value::None,
             in_subrule: std::sync::atomic::AtomicBool::new(false),
             configurations: Default::default(),
@@ -869,7 +869,7 @@ fn apply_aspect_path(
             .map_err(wrap)?;
 
         // 4. Run the implementation: `impl(target, ctx)`.
-        let mut ectx = EvalContext::new(pkg_dir.clone(), None);
+        let mut ectx = EvalContext::new(pkg_dir, None);
         ectx.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
         ectx.thread.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
         ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;

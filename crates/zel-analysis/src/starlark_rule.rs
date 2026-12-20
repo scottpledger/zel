@@ -1847,10 +1847,9 @@ mod transition_attr_wrapping_tests {
             "t1_ll".into(),
             AttrValue::LabelList(vec![l1.clone(), l2.clone()]),
         );
-        rule.extra.attr_values.insert(
-            "t2_ll".into(),
-            AttrValue::LabelList(vec![l1.clone(), l2.clone()]),
-        );
+        rule.extra
+            .attr_values
+            .insert("t2_ll".into(), AttrValue::LabelList(vec![l1.clone(), l2]));
         rule.extra
             .attr_values
             .insert("exec_set".into(), AttrValue::Label(Some(l1.clone())));

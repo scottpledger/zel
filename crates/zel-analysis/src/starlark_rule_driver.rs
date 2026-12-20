@@ -1148,7 +1148,7 @@ pub fn analyze_starlark_rule(
     }
 
     // 3. Run the implementation function.
-    let mut ectx = EvalContext::new(pkg_dir.clone(), None);
+    let mut ectx = EvalContext::new(pkg_dir, None);
     ectx.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
     ectx.thread.semantics.nested_set_depth_limit = st.inputs.nested_set_depth_limit;
     ectx.semantics.experimental_sibling_repository_layout = st.inputs.sibling_repository_layout;
@@ -1540,7 +1540,7 @@ fn finish_target(
         None => None,
     };
     if executable.is_none() {
-        executable = analysis_test_exe.clone();
+        executable = analysis_test_exe;
     }
     if let Some(e) = &executable {
         if e.owner_label != *label || e.is_source {
@@ -1827,8 +1827,8 @@ fn finish_target(
     let mut ct = ConfiguredTarget::new(label.clone(), cfg.clone(), rule.rule_class.clone());
     ct.default_info = DefaultInfo {
         files: files_to_build,
-        data_runfiles: data_runfiles.artifacts.clone(),
-        default_runfiles: default_runfiles.artifacts.clone(),
+        data_runfiles: data_runfiles.artifacts,
+        default_runfiles: default_runfiles.artifacts,
         executable,
     };
     ct.output_groups = OutputGroupInfo {

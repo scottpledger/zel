@@ -1453,7 +1453,7 @@ fn exchange_oauth_token(
 
     let mut transport = if tls_scheme {
         TlsConnector {
-            host: host.clone(),
+            host,
             port,
             connect_timeout: Duration::from_secs(10),
             alpn: None,
@@ -1462,7 +1462,7 @@ fn exchange_oauth_token(
         }
         .connect()
     } else {
-        TcpConnector::new(host.clone(), port, Duration::from_secs(10)).connect()
+        TcpConnector::new(host, port, Duration::from_secs(10)).connect()
     }
     .map_err(|e| CredentialError::Auth(format!("Failed connecting to {token_uri}: {e}")))?;
 

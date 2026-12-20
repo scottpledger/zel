@@ -431,7 +431,7 @@ pub fn format_targets(
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
                 if opts.output == "label_kind" {
-                    let info = env.info(&n.label).map_err(|e| e.clone())?;
+                    let info = env.info(&n.label)?;
                     out.push_str(&kind_of(&info, opts));
                     out.push(' ');
                 }
@@ -444,7 +444,7 @@ pub fn format_targets(
         "location" => {
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let loc = if let Some(ref_pkg) = env.fake_load_targets.borrow().get(&n.label) {
                     crate::target_env::fake_load_target_location(ref_pkg, opts.relative_locations)
                 } else {
@@ -480,7 +480,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut printed: BTreeSet<Label> = BTreeSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 if let Target::PackageGroup { label, packages } = &info.target {
                     if !printed.insert(label.clone()) {
                         continue;
@@ -568,7 +568,7 @@ pub fn format_targets(
             let mut qr = Msg::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 qr.rmsg(1, "target", tp);
             }
@@ -578,7 +578,7 @@ pub fn format_targets(
             let mut out = Vec::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.extend(tp.encode_delimited());
             }
@@ -588,7 +588,7 @@ pub fn format_targets(
             let mut out = String::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.clone())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.push_str(&tp.to_json_compact());
                 out.push('\n');
@@ -1483,7 +1483,7 @@ fn xml_output(
 ) -> Result<String, String> {
     let mut root = XmlEl::new("query").attr("version", "2");
     for n in order_nodes(env, nodes, opts, false) {
-        let info = env.info(&n.label).map_err(|e| e.clone())?;
+        let info = env.info(&n.label)?;
         let mut el = match &info.target {
             Target::Rule(r) => {
                 let class = r.rule_class.clone();
@@ -1531,7 +1531,7 @@ fn xml_output(
                             }
                             le.children.push(ex);
                             le.children.push(lt_);
-                            le.set("name", a.name.clone());
+                            le.set("name", a.name);
                             el.children.push(le);
                             continue;
                         }
@@ -1539,7 +1539,7 @@ fn xml_output(
                         if a.null_default && ve.name == "string" {
                             ve.attrs.remove("value");
                         }
-                        ve.set("name", a.name.clone());
+                        ve.set("name", a.name);
                         el.children.push(ve);
                     }
                 }
@@ -2361,7 +2361,7 @@ pub fn try_target_proto_ex(
                     };
                     let msg = attribute_proto_with_aspect(&asp_entry, v.as_ref(), None, src_opt);
                     if seen_asp_attr_bytes.insert(msg.encode()) {
-                        asp_msgs.push((asp_entry.name.clone(), msg));
+                        asp_msgs.push((asp_entry.name, msg));
                     }
                 }
                 asp_msgs.sort_by(|a, b| a.0.cmp(&b.0));

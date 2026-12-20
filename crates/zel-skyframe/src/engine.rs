@@ -1173,11 +1173,11 @@ impl InMemoryMemoizingEvaluator {
                 result.catastrophic = true;
             }
             if let Some(e) = &info.error {
-                result.errors.insert(k.clone(), e.clone());
+                result.errors.insert(k, e.clone());
             } else if !info.cycles.is_empty() {
                 result
                     .errors
-                    .insert(k.clone(), SkyFunctionError::persistent(info.message()));
+                    .insert(k, SkyFunctionError::persistent(info.message()));
             }
         }
         for r in &unique_roots {
@@ -1474,7 +1474,7 @@ impl InMemoryMemoizingEvaluator {
                     n.dirty = Dirty::NeedsRebuild;
                     return Some(true);
                 }
-                Self::wait_on(core, key, waiting, HashSet::new(), groups.clone());
+                Self::wait_on(core, key, waiting, HashSet::new(), groups);
                 return Some(false);
             }
             // Verified clean: nothing changed, keep the value (no function call).

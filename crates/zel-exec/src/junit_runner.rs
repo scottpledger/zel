@@ -1561,7 +1561,7 @@ impl BazelTestRunner {
         let opts = JUnit4Options::parse(raw_args, env)?;
         let cfg = JUnit4Config::new(
             opts.test_include_filter.clone(),
-            opts.test_exclude_filter.clone(),
+            opts.test_exclude_filter,
             None,
             api_version_prop,
             env,
@@ -1906,7 +1906,7 @@ mod tests {
 
         let t1 = TestDescription::leaf("pkg.SampleTest", "testA");
         let t2 = TestDescription::leaf("pkg.SampleTest", "testB");
-        let root = TestDescription::suite("pkg.SampleTest", vec![t1.clone(), t2.clone()]);
+        let root = TestDescription::suite("pkg.SampleTest", vec![t1, t2]);
 
         // 1. Missing suite -> exit 2.
         assert_eq!(
@@ -2036,7 +2036,7 @@ mod tests {
         // emits one `<testsuite name='pkg.SampleTest'>` containing both `<testcase>` elements.
         let t1 = TestDescription::leaf("pkg.SampleTest", "testA");
         let t2 = TestDescription::leaf("pkg.SampleTest", "testB");
-        let class_desc = TestDescription::suite("pkg.SampleTest", vec![t1.clone(), t2.clone()]);
+        let class_desc = TestDescription::suite("pkg.SampleTest", vec![t1.clone(), t2]);
         let sharding_env = ShardingEnvironment::from_map(&BTreeMap::new(), None);
         let sharding_filters = ShardingFilters::default();
         let mut model = TestSuiteModel::build(

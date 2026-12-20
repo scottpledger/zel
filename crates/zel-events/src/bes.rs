@@ -2113,7 +2113,7 @@ mod tests {
         std::fs::write(&tlog, b"test-log-bytes").unwrap();
 
         let uploader_all = ByteStreamBuildEventArtifactUploader::new(
-            Some(client.clone()),
+            Some(client),
             None,
             DigestFn::Sha256,
             BuildEventUploadMode::All,
