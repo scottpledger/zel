@@ -58,7 +58,11 @@ fetch_upstream
 RUNFILES_BASH="$(ls "${ROOT}"/third_party/bcr/rules_shell/*/shell/runfiles/runfiles.bash | tail -1)"
 unset USE_ZEL_VERSION USE_BAZEL_VERSION ZEL_SKIP_WRAPPER BAZELISK_SKIP_WRAPPER
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/zel-parity-sh.XXXXXX")"
+# Not under /tmp: the upstream test bazelrc passes --sandbox_tmpfs_path=/tmp, and
+# (like Bazel) a sandbox below a tmpfs path cannot work.
+WORK_ROOT="${PARITY_WORK_ROOT:-${HOME}/.cache/zel-parity/work}"
+mkdir -p "${WORK_ROOT}"
+WORK="$(mktemp -d "${WORK_ROOT}/run.XXXXXX")"
 cleanup() {
   chmod -R u+w "${WORK}" 2>/dev/null
   rm -rf "${WORK}"
