@@ -3031,3 +3031,59 @@ bfp(name = "b", visibility = ["//visibility:public"])
         assert_eq!(code, 0, "build with {flag} failed: {err}");
     }
 }
+
+#[test]
+fn scl_config_applies_project_buildable_unit_flags() {
+    let w = Ws::new("scl-config-flags");
+    w.write(
+        "BUILD",
+        "genrule(name = 'g', outs = ['mode.txt'], cmd = 'echo $(COMPILATION_MODE) > $@')\n",
+    );
+    w.write(
+        "PROJECT.scl",
+        "project = {'default_config': 'dbg', 'configs': {'dbg': ['--compilation_mode=dbg'], 'opt': ['--compilation_mode=opt']}}\n",
+    );
+    let mode = |dir: &str| {
+        let bin = w
+            .bin_dir()
+            .to_string_lossy()
+            .replace("-fastbuild", &format!("-{dir}"));
+        std::fs::read_to_string(std::path::Path::new(&bin).join("mode.txt"))
+            .unwrap()
+            .trim()
+            .to_string()
+    };
+    let shell = shell_flag();
+    let (code, _, err, _) = w.run(&["build", &shell, "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("dbg"), "dbg");
+    assert!(
+        err.contains("Applying flags from the config 'dbg'"),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&["build", &shell, "--scl_config=opt", "//:g"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("opt"), "opt");
+
+    let (code, _, err, _) = w.run(&["build", &shell, "--scl_config=nope", "//:g"]);
+    assert_ne!(code, 0);
+    assert!(
+        err.contains("--scl_config=nope is not a valid configuration for this project."),
+        "{err}"
+    );
+
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell,
+        "--noenforce_project_configs",
+        "--scl_config=opt",
+        "//:g",
+    ]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(mode("fastbuild"), "fastbuild");
+    assert!(
+        err.contains("Ignoring --scl_config=opt because --enforce_project_configs is not set"),
+        "{err}"
+    );
+}
