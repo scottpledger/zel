@@ -63,6 +63,14 @@ pub struct WorkerOptions {
     /// `--experimental_worker_sandbox_inmemory_tracking`: mnemonics whose sandboxed worker exec
     /// root contents are tracked in memory across requests (`SandboxedWorker`).
     pub in_memory_tracking: Vec<String>,
+    /// `--experimental_total_worker_memory_limit_mb` in KB (`* 1000` as Bazel); 0 disables.
+    pub total_memory_limit_kb: u64,
+    /// `--experimental_worker_memory_limit_mb` in KB (`* 1000` as Bazel); 0 disables.
+    pub memory_limit_kb: u64,
+    /// `--experimental_shrink_worker_pool`.
+    pub shrink_pool: bool,
+    /// `--experimental_worker_metrics_poll_interval`.
+    pub metrics_poll_interval: Duration,
 }
 
 impl WorkerOptions {
@@ -92,6 +100,10 @@ impl Default for WorkerOptions {
             cancellation: false,
             allowlist: Vec::new(),
             in_memory_tracking: Vec::new(),
+            total_memory_limit_kb: 0,
+            memory_limit_kb: 0,
+            shrink_pool: false,
+            metrics_poll_interval: Duration::from_secs(5),
         }
     }
 }
@@ -1244,6 +1256,8 @@ pub struct WorkerProcess {
     last_action_start_ms: AtomicU64,
     /// Whether `destroy` already counted this process in the pool statistics.
     destroy_counted: AtomicBool,
+    /// `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: destroyed (and its key's pool shrunk) when returned.
+    pending_kill: AtomicBool,
 }
 
 /// `WorkerPoolStats` counters of one worker key (`WorkerProcessMetricsCollector`).
@@ -1261,6 +1275,39 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Memory sample of one live worker process (`WorkerProcessMetrics`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerMemory {
+    pub worker_id: u64,
+    pub pid: u32,
+    pub mnemonic: String,
+    pub used_kb: u64,
+}
+
+/// `WorkerLifecycleManager.getCandidates`: workers with the most memory first, until the rest fit
+/// under `limit_kb`.
+pub fn eviction_candidates(
+    mut metrics: Vec<WorkerMemory>,
+    limit_kb: u64,
+    used_kb: u64,
+) -> Vec<WorkerMemory> {
+    metrics.sort_by(|a, b| {
+        b.used_kb
+            .cmp(&a.used_kb)
+            .then(a.worker_id.cmp(&b.worker_id))
+    });
+    let mut freed = 0;
+    let mut out = Vec::new();
+    for m in metrics {
+        freed += m.used_kb;
+        out.push(m);
+        if used_kb.saturating_sub(freed) <= limit_kb {
+            break;
+        }
+    }
+    out
 }
 
 /// Deletes `*.log` files directly under `workers_dir` (logs of workers from earlier servers).
@@ -1403,6 +1450,7 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            pending_kill: AtomicBool::new(false),
             last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
@@ -1900,6 +1948,10 @@ pub struct WorkerPool {
     state: Mutex<HashMap<WorkerKey, KeyPool>>,
     cv: Condvar,
     pub started: AtomicU64,
+    /// Set by `shutdown` to stop the lifecycle manager thread.
+    stopped: Arc<(Mutex<bool>, Condvar)>,
+    /// Warnings from the lifecycle manager, reported by the next command.
+    warnings: Mutex<Vec<String>>,
 }
 
 pub struct Borrowed {
@@ -1932,6 +1984,8 @@ impl WorkerPool {
             state: Mutex::new(HashMap::new()),
             cv: Condvar::new(),
             started: AtomicU64::new(0),
+            stopped: Arc::new((Mutex::new(false), Condvar::new())),
+            warnings: Mutex::new(Vec::new()),
         }
     }
 
@@ -2064,7 +2118,15 @@ impl WorkerPool {
                 kp.borrowed.swap_remove(pos);
             }
             kp.acquired = kp.acquired.saturating_sub(1);
-            if !b.worker.key.multiplex {
+            if b.worker.pending_kill.load(Ordering::SeqCst) {
+                // Postponed memory-pressure eviction: kill on return and shrink the key's pool.
+                kp.shrunk = kp.shrunk.saturating_add(1);
+                if b.worker.key.multiplex && kp.shared.as_ref().is_some_and(|s| s.id == b.worker.id)
+                {
+                    kp.shared = None;
+                }
+                b.worker.destroy();
+            } else if !b.worker.key.multiplex {
                 if b.worker.is_alive() {
                     kp.idle.push(b.worker);
                 } else {
@@ -2160,8 +2222,178 @@ impl WorkerPool {
         rows
     }
 
+    /// Ids of idle (returned, non-multiplex) workers (`WorkerPool.getIdleWorkers`).
+    pub fn idle_worker_ids(&self) -> BTreeSet<u64> {
+        let st = self.state.lock().unwrap();
+        st.values()
+            .flat_map(|kp| kp.idle.iter().map(|w| w.id))
+            .collect()
+    }
+
+    /// Destroys the idle workers among `ids` and returns the ids evicted
+    /// (`WorkerPool.evictWorkers`); borrowed workers are left alone.
+    pub fn evict_idle_workers(&self, ids: &BTreeSet<u64>) -> BTreeSet<u64> {
+        let mut evicted = BTreeSet::new();
+        let mut st = self.state.lock().unwrap();
+        for kp in st.values_mut() {
+            let mut i = 0;
+            while i < kp.idle.len() {
+                if ids.contains(&kp.idle[i].id) {
+                    let w = kp.idle.swap_remove(i);
+                    evicted.insert(w.id);
+                    w.destroy();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        self.cv.notify_all();
+        evicted
+    }
+
+    /// Marks workers `PENDING_KILL_DUE_TO_MEMORY_PRESSURE`: they are destroyed, and their key's
+    /// pool shrunk, when next returned.
+    pub fn postpone_eviction(&self, ids: &BTreeSet<u64>) {
+        let st = self.state.lock().unwrap();
+        for kp in st.values() {
+            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
+                if ids.contains(&w.id) {
+                    w.pending_kill.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+    }
+
+    /// Kills live workers whose process id is in `pids` (`killLargeWorkers`).
+    fn kill_workers_by_pid(&self, pids: &BTreeSet<u32>) {
+        let st = self.state.lock().unwrap();
+        for kp in st.values() {
+            for w in kp.idle.iter().chain(&kp.borrowed).chain(&kp.shared) {
+                if pids.contains(&w.pid()) {
+                    w.destroy();
+                }
+            }
+        }
+    }
+
+    /// Takes the warnings the lifecycle manager recorded since the last call.
+    pub fn take_warnings(&self) -> Vec<String> {
+        std::mem::take(&mut *self.warnings.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
+    fn warn(&self, msg: String) {
+        self.warnings
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(msg);
+    }
+
+    /// Starts the `WorkerLifecycleManager` thread: every poll interval it samples worker memory
+    /// with `rss_kb` and applies the `--experimental_*worker_memory_limit_mb` limits. Options are
+    /// read on every poll. The thread ends when the pool is shut down.
+    pub fn start_lifecycle_manager(self: &Arc<Self>, rss_kb: fn(u32) -> Option<u64>) {
+        let pool = Arc::downgrade(self);
+        let stopped = self.stopped.clone();
+        let _ = std::thread::Builder::new()
+            .name("worker-lifecycle-manager".into())
+            .spawn(move || loop {
+                let Some(p) = pool.upgrade() else { return };
+                let interval = p
+                    .options()
+                    .metrics_poll_interval
+                    .max(Duration::from_millis(1));
+                drop(p);
+                let (lock, cv) = &*stopped;
+                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (guard, _) = cv
+                    .wait_timeout_while(guard, interval, |s| !*s)
+                    .unwrap_or_else(|e| e.into_inner());
+                if *guard {
+                    return;
+                }
+                drop(guard);
+                let Some(p) = pool.upgrade() else { return };
+                p.enforce_memory_limits(rss_kb);
+            });
+    }
+
+    /// One `WorkerLifecycleManager` poll: `evictWorkers` for the total limit, then
+    /// `killLargeWorkers` for the per-worker limit.
+    pub fn enforce_memory_limits(&self, rss_kb: fn(u32) -> Option<u64>) {
+        let opts = self.options();
+        if opts.total_memory_limit_kb == 0 && opts.memory_limit_kb == 0 {
+            return;
+        }
+        let metrics: Vec<WorkerMemory> = self
+            .live_worker_metrics()
+            .into_iter()
+            .filter_map(|r| {
+                Some(WorkerMemory {
+                    worker_id: r.worker_id,
+                    pid: r.pid,
+                    mnemonic: r.mnemonic,
+                    used_kb: rss_kb(r.pid)?,
+                })
+            })
+            .collect();
+        if opts.total_memory_limit_kb > 0 {
+            self.evict_workers_over_total(&metrics, &opts);
+        }
+        if opts.memory_limit_kb > 0 {
+            let large: Vec<&WorkerMemory> = metrics
+                .iter()
+                .filter(|m| m.used_kb > opts.memory_limit_kb)
+                .collect();
+            for m in &large {
+                self.warn(format!(
+                    "Killing {} worker {} (pid {}) because it is using more memory than the limit ({} KB > {} KB)",
+                    m.mnemonic, m.worker_id, m.pid, m.used_kb, opts.memory_limit_kb
+                ));
+            }
+            self.kill_workers_by_pid(&large.iter().map(|m| m.pid).collect());
+        }
+    }
+
+    fn evict_workers_over_total(&self, metrics: &[WorkerMemory], opts: &WorkerOptions) {
+        let limit = opts.total_memory_limit_kb;
+        let used: u64 = metrics.iter().map(|m| m.used_kb).sum();
+        if used <= limit {
+            return;
+        }
+        let idle = self.idle_worker_ids();
+        let idle_metrics: Vec<WorkerMemory> = metrics
+            .iter()
+            .filter(|m| idle.contains(&m.worker_id))
+            .cloned()
+            .collect();
+        let candidates = eviction_candidates(idle_metrics, limit, used);
+        let ids: BTreeSet<u64> = candidates.iter().map(|m| m.worker_id).collect();
+        let evicted = self.evict_idle_workers(&ids);
+        if opts.shrink_pool {
+            let remaining: Vec<WorkerMemory> = metrics
+                .iter()
+                .filter(|m| !evicted.contains(&m.worker_id))
+                .cloned()
+                .collect();
+            let remaining_used: u64 = remaining.iter().map(|m| m.used_kb).sum();
+            if remaining_used > limit {
+                let postponed: BTreeSet<u64> =
+                    eviction_candidates(remaining, limit, remaining_used)
+                        .iter()
+                        .map(|m| m.worker_id)
+                        .collect();
+                self.postpone_eviction(&postponed);
+            }
+        }
+    }
+
     /// Stops all idle and active workers (`--worker_quit_after_build` / `clean` / shutdown).
     pub fn shutdown(&self) {
+        {
+            let (lock, cv) = &*self.stopped;
+            *lock.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            cv.notify_all();
+        }
         let mut st = self.state.lock().unwrap();
         let mut destroyed = BTreeSet::new();
         for (_, kp) in st.drain() {
@@ -2954,6 +3186,84 @@ mod tests {
         assert!(pool.options().allowlist.is_empty());
         pool.set_options(other);
         assert_eq!(pool.options().allowlist, ["Javac"]);
+    }
+
+    #[test]
+    fn eviction_candidates_take_largest_until_under_limit() {
+        let m = |id: u64, kb: u64| WorkerMemory {
+            worker_id: id,
+            pid: id as u32,
+            mnemonic: "Javac".into(),
+            used_kb: kb,
+        };
+        let metrics = vec![m(1, 100), m(2, 700), m(3, 300), m(4, 50)];
+        // 1150 used, limit 400: evicting 700 leaves 450 (> 400), then 300 leaves 150.
+        let ids: Vec<u64> = eviction_candidates(metrics.clone(), 400, 1150)
+            .iter()
+            .map(|c| c.worker_id)
+            .collect();
+        assert_eq!(ids, [2, 3]);
+        // One eviction is enough when it brings usage under the limit.
+        let ids: Vec<u64> = eviction_candidates(metrics, 500, 1150)
+            .iter()
+            .map(|c| c.worker_id)
+            .collect();
+        assert_eq!(ids, [2]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lifecycle_manager_evicts_idle_workers_over_total_limit_and_kills_large_ones() {
+        let d = std::env::temp_dir().join(format!("zel-wklife-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("er")).unwrap();
+        let script = d.join("idle.sh");
+        std::fs::write(&script, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::set_executable_mode(&script).unwrap();
+        let key = |n: &str| WorkerKey {
+            args: vec![script.to_string_lossy().into_owned(), n.into()],
+            env: BTreeMap::new(),
+            exec_root: d.join("er").to_string_lossy().into_owned(),
+            mnemonic: "Javac".into(),
+            worker_files_hash: "h".into(),
+            worker_files_with_digests: BTreeMap::new(),
+            sandboxed: false,
+            multiplex: false,
+            cancellable: false,
+            use_in_memory_tracking: false,
+            protocol: ProtocolFormat::Proto,
+        };
+        let pool = WorkerPool::new(WorkerOptions::default(), &d.join("workers"), "ws");
+        let (a, b) = (
+            pool.borrow(&key("a")).unwrap(),
+            pool.borrow(&key("b")).unwrap(),
+        );
+        pool.release(a);
+        assert_eq!(pool.live_workers(), 2);
+        // No limits: nothing happens.
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 2);
+        // Total limit: only the idle worker is evicted; the borrowed one survives.
+        pool.set_options(WorkerOptions {
+            total_memory_limit_kb: 15_000,
+            ..Default::default()
+        });
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 1);
+        // Per-worker limit: the remaining (borrowed) worker is killed and a warning recorded.
+        pool.set_options(WorkerOptions {
+            memory_limit_kb: 5_000,
+            ..Default::default()
+        });
+        pool.enforce_memory_limits(|_| Some(10_000));
+        assert_eq!(pool.live_workers(), 0);
+        let warnings = pool.take_warnings();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("Killing Javac worker"), "{warnings:?}");
+        assert!(pool.take_warnings().is_empty());
+        pool.release(b);
+        pool.shutdown();
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

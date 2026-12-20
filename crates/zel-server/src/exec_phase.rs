@@ -521,6 +521,35 @@ pub(crate) fn exec_config_with_env(
         in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
+    // `WorkerLifecycleManager`: the MB limits are compared against KB usage as `limit * 1000`.
+    for (flag, slot) in [
+        (
+            "experimental_total_worker_memory_limit_mb",
+            &mut wopts.total_memory_limit_kb,
+        ),
+        (
+            "experimental_worker_memory_limit_mb",
+            &mut wopts.memory_limit_kb,
+        ),
+    ] {
+        if let Some(v) = opt_last(parsed, flag) {
+            let mb = zel_util::resource_converter::IntegerSpec::RAM
+                .convert(&v, &|| host)
+                .map_err(|e| flag_err(flag, &v, e))?;
+            *slot = mb.max(0) as u64 * 1000;
+        }
+    }
+    wopts.shrink_pool = opt_bool(parsed, "experimental_shrink_worker_pool", false);
+    if let Some(v) = opt_last(parsed, "experimental_worker_metrics_poll_interval") {
+        wopts.metrics_poll_interval =
+            zel_options::converters::convert_duration(&v).map_err(|e| {
+                flag_err(
+                    "experimental_worker_metrics_poll_interval",
+                    &v,
+                    e.to_string(),
+                )
+            })?;
+    }
     for v in opt_all(parsed, "worker_max_instances") {
         if let Some(entry) = worker::parse_instances_flag_opt(&v, 4)
             .map_err(|e| flag_err("worker_max_instances", &v, e))?
@@ -764,6 +793,16 @@ static WORKER_POOLS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, (String, Arc<WorkerPool>)>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Warnings recorded by the worker lifecycle manager of `output_base` since the last call.
+fn take_worker_warnings(output_base: &str) -> Vec<String> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.take_warnings())
+        .unwrap_or_default()
+}
+
 /// Shuts down and removes the persistent worker pool for `output_base` during server shutdown.
 pub(crate) fn shutdown_worker_pools(output_base: &str) {
     if let Ok(mut pools) = WORKER_POOLS.lock() {
@@ -958,6 +997,9 @@ pub(crate) fn build_runtime(
                     zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
+                p.start_lifecycle_manager(|pid| {
+                    crate::sys::process_resident_bytes(pid).map(|bytes| bytes / 1024)
+                });
                 pools.insert(key, (sig, p.clone()));
                 p
             }
@@ -1384,6 +1426,15 @@ pub(crate) fn prepare_execution(
             if let Some(w) = &r.init_warning {
                 reporter.handle(zel_events::Event::warning(None, w.clone()));
             }
+        }
+    }
+    // Worker lifecycle manager kills since the previous command are always reported.
+    if let Some(ob) = std::path::Path::new(execroot.path_string())
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        for w in take_worker_warnings(&ob.to_string_lossy()) {
+            reporter.handle(zel_events::Event::warning(None, w));
         }
     }
     if let Some(r) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
@@ -6615,6 +6666,20 @@ mod remote_setup_error_tests {
         .unwrap();
         assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
         assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
+        let cfg = exec_config(&parse(&[
+            "--experimental_total_worker_memory_limit_mb=2048",
+            "--experimental_worker_memory_limit_mb=512",
+            "--experimental_shrink_worker_pool",
+            "--experimental_worker_metrics_poll_interval=2s",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.total_memory_limit_kb, 2_048_000);
+        assert_eq!(cfg.worker.memory_limit_kb, 512_000);
+        assert!(cfg.worker.shrink_pool);
+        assert_eq!(
+            cfg.worker.metrics_poll_interval,
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[test]
