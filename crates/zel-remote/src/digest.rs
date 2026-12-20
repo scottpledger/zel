@@ -37,27 +37,6 @@ pub enum DigestFn {
 }
 
 impl DigestFn {
-    pub fn parse(s: &str) -> Result<Self, String> {
-        let normalized: String = s
-            .chars()
-            .filter(|c| *c != '-' && *c != '_')
-            .collect::<String>()
-            .to_ascii_uppercase();
-        match normalized.as_str() {
-            "SHA256" | "" => Ok(Self::Sha256),
-            "SHA1" => Ok(Self::Sha1),
-            "MD5" => Ok(Self::Md5),
-            "VSO" => Ok(Self::Vso),
-            "MURMUR3" => Ok(Self::Murmur3),
-            "SHA256TREE" => Ok(Self::Sha256Tree),
-            "SHA384" => Ok(Self::Sha384),
-            "SHA512" => Ok(Self::Sha512),
-            "BLAKE3" => Ok(Self::Blake3),
-            "GITSHA1" => Ok(Self::GitSha1),
-            _ => Err(format!("Unknown digest function: {s}")),
-        }
-    }
-
     pub fn from_proto(val: i32) -> Option<Self> {
         match val {
             digest_function::UNKNOWN | digest_function::SHA256 => Some(Self::Sha256),
@@ -241,6 +220,31 @@ impl DigestFn {
     }
 }
 
+impl std::str::FromStr for DigestFn {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
+        let normalized: String = s
+            .chars()
+            .filter(|c| *c != '-' && *c != '_')
+            .collect::<String>()
+            .to_ascii_uppercase();
+        match normalized.as_str() {
+            "SHA256" | "" => Ok(Self::Sha256),
+            "SHA1" => Ok(Self::Sha1),
+            "MD5" => Ok(Self::Md5),
+            "VSO" => Ok(Self::Vso),
+            "MURMUR3" => Ok(Self::Murmur3),
+            "SHA256TREE" => Ok(Self::Sha256Tree),
+            "SHA384" => Ok(Self::Sha384),
+            "SHA512" => Ok(Self::Sha512),
+            "BLAKE3" => Ok(Self::Blake3),
+            "GITSHA1" => Ok(Self::GitSha1),
+            _ => Err(format!("Unknown digest function: {s}")),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,7 +261,7 @@ mod tests {
                 64,
             ),
         ] {
-            assert_eq!(DigestFn::parse(name).unwrap(), function);
+            assert_eq!(str::parse::<DigestFn>(name).unwrap(), function);
             assert_eq!(DigestFn::from_proto(value), Some(function));
             assert_eq!(function.enum_value(), value);
             assert_eq!(function.hex_len(), length);
@@ -390,19 +394,22 @@ mod tests {
 
     #[test]
     fn parse_all_supported_digest_functions() {
-        assert_eq!(DigestFn::parse("sha256").unwrap(), DigestFn::Sha256);
-        assert_eq!(DigestFn::parse("SHA-256").unwrap(), DigestFn::Sha256);
-        assert_eq!(DigestFn::parse("MD5").unwrap(), DigestFn::Md5);
-        assert_eq!(DigestFn::parse("sha1").unwrap(), DigestFn::Sha1);
-        assert_eq!(DigestFn::parse("sha384").unwrap(), DigestFn::Sha384);
-        assert_eq!(DigestFn::parse("sha512").unwrap(), DigestFn::Sha512);
-        assert_eq!(DigestFn::parse("blake3").unwrap(), DigestFn::Blake3);
-        assert_eq!(DigestFn::parse("gitsha1").unwrap(), DigestFn::GitSha1);
+        assert_eq!(str::parse::<DigestFn>("sha256").unwrap(), DigestFn::Sha256);
+        assert_eq!(str::parse::<DigestFn>("SHA-256").unwrap(), DigestFn::Sha256);
+        assert_eq!(str::parse::<DigestFn>("MD5").unwrap(), DigestFn::Md5);
+        assert_eq!(str::parse::<DigestFn>("sha1").unwrap(), DigestFn::Sha1);
+        assert_eq!(str::parse::<DigestFn>("sha384").unwrap(), DigestFn::Sha384);
+        assert_eq!(str::parse::<DigestFn>("sha512").unwrap(), DigestFn::Sha512);
+        assert_eq!(str::parse::<DigestFn>("blake3").unwrap(), DigestFn::Blake3);
+        assert_eq!(
+            str::parse::<DigestFn>("gitsha1").unwrap(),
+            DigestFn::GitSha1
+        );
         assert_eq!(
             DigestFn::GitSha1.hash(b""),
             "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
         );
         assert!(DigestFn::GitSha1.is_old_style());
-        assert!(DigestFn::parse("nope").is_err());
+        assert!(str::parse::<DigestFn>("nope").is_err());
     }
 }

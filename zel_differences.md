@@ -108,13 +108,13 @@ Rows link to the tracking issue; closed issues are removed from this list when t
 | Sandbox | Docker sandbox strategy | [#116](https://github.com/scottpledger/zel/issues/116) |
 | Workers | allowlist, in-memory tracking, lifecycle eviction, hardened sandboxing | [#139](https://github.com/scottpledger/zel/issues/139) |
 | Remote | REAPI client, cache, transport gaps | [#141](https://github.com/scottpledger/zel/issues/141) |
-| Remote | mid-RPC cancellation, leases, circuit breaker, gRPC log | [#64](https://github.com/scottpledger/zel/issues/64) |
+| Remote | mid-RPC cancellation, persisted-action-cache lease extension | [#64](https://github.com/scottpledger/zel/issues/64) |
 | Events / BEP | BuildToolLogs, OptionsParsed, TestSummary, NamedSetOfFiles and related event fidelity | [#99](https://github.com/scottpledger/zel/issues/99) |
 | Events / UI | terminal UI progress/title/flags, BEP file transport edge cases | [#152](https://github.com/scottpledger/zel/issues/152) |
 | Profiler / metrics | JSON trace profiler schema and collectors | [#151](https://github.com/scottpledger/zel/issues/151) |
 | Profiler / metrics | `BuildMetrics`, critical path, `--progress_report_interval` | [#125](https://github.com/scottpledger/zel/issues/125) |
 | Execution log | compact and expanded exec-log fidelity | [#124](https://github.com/scottpledger/zel/issues/124) |
-| Observability | workspace rules log, execution graph log, `--experimental_stats_summary` | [#136](https://github.com/scottpledger/zel/issues/136) |
+| Observability | workspace rules log, execution graph log | [#136](https://github.com/scottpledger/zel/issues/136) |
 | Test infrastructure | upstream shell integration tests and examples as a harness | [#75](https://github.com/scottpledger/zel/issues/75) |
 
 Performance and robustness issues that are not parity gaps: [#54](https://github.com/scottpledger/zel/issues/54) (daemon memory growth),

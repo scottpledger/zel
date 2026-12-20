@@ -446,6 +446,35 @@ fn canonicalize_setting(
         .unwrap_or_else(|_| raw.to_string()))
 }
 
+/// Canonical settings (inputs, then outputs) a Starlark transition reads or writes, including
+/// every step of a composed transition: `//command_line_option:<flag>` for native flags and the
+/// canonical label of a Starlark build setting. Relative and apparent-repository labels are
+/// resolved in the transition's defining package (`StarlarkTransition.getInputs/getOutputs`).
+pub fn transition_setting_names(t: &Value) -> Vec<String> {
+    let Value::Struct(s) = t else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(Value::List(chain)) = s.fields.get("_composed_transitions") {
+        for step in chain.lock().unwrap().elements.iter() {
+            out.extend(transition_setting_names(step));
+        }
+    }
+    let tctx = parse_transition_ctx(&s.fields);
+    for field in ["inputs", "outputs"] {
+        for raw in str_list(s.fields.get(field)) {
+            if let Ok(c) = canonicalize_setting(&raw, tctx.as_ref()) {
+                let native = format!("@@{CLO}");
+                out.push(match c.strip_prefix(&native) {
+                    Some(flag) => format!("{CLO}{flag}"),
+                    None => c,
+                });
+            }
+        }
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 struct BuildSettingSpec {
     resolved_key: String,

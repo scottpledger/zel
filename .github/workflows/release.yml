@@ -94,6 +94,17 @@ jobs:
             --target "${{ matrix.rust_target }}" \
             --output-dir dist/release
 
+      # Run the packaged artifacts (not the cargo output) on the native runner. `publish` needs
+      # this job, so a failing smoke test blocks the GitHub Release.
+      - name: Smoke-test packaged artifacts
+        shell: bash
+        run: |
+          ./scripts/smoke_release.sh \
+            --dir dist/release \
+            --version "${{ steps.version.outputs.version }}" \
+            --os "${{ matrix.bazel_os }}" \
+            --arch "${{ matrix.bazel_arch }}"
+
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2
         with:

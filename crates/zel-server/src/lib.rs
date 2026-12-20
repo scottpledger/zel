@@ -734,6 +734,7 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
         let _module_gc = ModuleGcGuard::start();
@@ -794,7 +795,9 @@ impl BlazeRuntime {
                 augmented_args.push("--noshow_progress".to_string());
                 augmented_args.push("--ui_event_filters=-info,-debug,-progress".to_string());
             }
-            if !req.invocation_policy.is_empty() && command != "canonicalize-flags" {
+            // `canonicalize-flags` declares `--invocation_policy` as its own option; every other
+            // command gets the policy enforced on its parsed options instead (`scoped_dispatch_policy`).
+            if !req.invocation_policy.is_empty() && command == "canonicalize-flags" {
                 augmented_args.push(format!("--invocation_policy={}", req.invocation_policy));
             }
             augmented_args.extend(raw_cmd_args.iter().cloned());
@@ -4200,6 +4203,11 @@ impl BlazeRuntime {
                 analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             }
         } else {
+            if let Err(msg) = self.dump_aquery_after_build(&parsed, stderr) {
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
             if !test_keep_going && any_test_failed && !parsed.keep_going {
                 writeln_bytes(stderr, "ERROR: Test failed, aborting");
             }

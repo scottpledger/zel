@@ -27,3 +27,5 @@ The shell harness keeps its scratch directories under `~/.cache/zel-parity/work`
 (override with `PARITY_WORK_ROOT`), not `/tmp`: the upstream test bazelrc passes
 `--sandbox_tmpfs_path=/tmp`, and a sandbox below a tmpfs path cannot work (Bazel
 rejects it too).
+
+The harness preloads the Bash runfiles library via `BASH_ENV` (as Bazel's test runner does), so tests like `client_test.sh` that do not source it themselves work. Currently covered files: `info_test.sh`, `loading_phase_test.sh`, `startup_options_test.sh`, `client_test.sh`, `output_filter_test.sh`, `rc_options_test.sh`, `test_test.sh`, `run_test.sh`, `execution_phase_tests.sh`. Known-diverging tests are `xfail`.

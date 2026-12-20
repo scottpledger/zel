@@ -2480,6 +2480,11 @@ impl ActionAnalysisMetadata {
             Self::SpawnAction { mnemonic, .. } => mnemonic.as_str(),
             Self::FileWriteAction { .. } => "FileWrite",
             Self::SourceSymlinkManifestAction { .. } => "SourceSymlinkManifest",
+            // `SymlinkAction.getMnemonic`.
+            Self::SymlinkAction {
+                target_type: SymlinkTargetType::Executable,
+                ..
+            } => "ExecutableSymlink",
             Self::SymlinkAction { .. } => "Symlink",
             Self::TemplateExpansionAction { .. } => "TemplateExpand",
             Self::BuildInfoTranslateAction { .. } => "TranslateBuildInfo",

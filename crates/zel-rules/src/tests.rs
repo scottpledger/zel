@@ -3147,7 +3147,7 @@ bad = rule(implementation = _bad, subrules = [other], toolchains = ["//:tt"])
     let e = r
         .analyze(&Label::parse_canonical("//:bad").unwrap(), &cfg)
         .unwrap_err();
-    assert!(e.to_string().contains("declared by the subrule"), "{e}");
+    assert!(e.clone().contains("declared by the subrule"), "{e}");
 }
 
 #[test]
@@ -4625,11 +4625,15 @@ fn builtin_cc_common_create_library_to_link_unix_and_windows() {
     let ws = LocalWs::new(
         "ltl",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 LibResultInfo = provider(fields = [
     "dyn_short",
@@ -4818,11 +4822,15 @@ fn builtin_cc_common_create_library_to_link_rejects_solib_interface_library() {
     let ws = LocalWs::new(
         "solib-iface",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
             (
                 "defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 def _make_tc_and_fc(ctx):
     tc = make_cc_toolchain(
@@ -4935,7 +4943,12 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
     let ws = LocalWs::new(
         "win-dll",
         &[
-            ("tc_helpers.bzl", CC_COMMON_TEST_HELPERS_BZL),
+            ("bazel_internal/test_rules/cc/BUILD", ""),
+            (
+                "bazel_internal/test_rules/cc/tc_helpers.bzl",
+                CC_COMMON_TEST_HELPERS_BZL,
+            ),
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             ("hellolib.cc", "int greet() { return 42; }\n"),
             ("hellolib.h", "int greet();\n"),
             (
@@ -4943,9 +4956,9 @@ fn builtin_cc_common_link_windows_dll_and_interface_library_workflow_body() {
                 "#include \"hellolib.h\"\nint main() { return greet(); }\n",
             ),
             (
-                "windows_dll_defs.bzl",
+                "third_party/bazel_rules/rules_cc/windows_dll_defs.bzl",
                 r#"
-load(":tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
+load("//bazel_internal/test_rules/cc:tc_helpers.bzl", "WINDOWS_ARTIFACT_PATTERNS", "make_cc_toolchain")
 
 CustomCcInfo = provider(fields = ["compilation_context", "linking_context"])
 
@@ -5207,7 +5220,7 @@ def windows_dll_library(name, srcs = [], hdrs = []):
             (
                 "BUILD",
                 r#"
-load(":windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
+load("//third_party/bazel_rules/rules_cc:windows_dll_defs.bzl", "win_dll", "win_exe", "windows_dll_library")
 
 windows_dll_library(
     name = "hellolib",
@@ -5345,8 +5358,9 @@ fn cc_internal_is_tree_artifact_analysis_time_parity() {
     let ws = LocalWs::new(
         "is-tree-artifact",
         &[
+            ("third_party/bazel_rules/rules_cc/BUILD", ""),
             (
-                "defs.bzl",
+                "third_party/bazel_rules/rules_cc/defs.bzl",
                 r#"
 ProbeInfo = provider(fields = ["is_tree", "is_reg"])
 
@@ -5388,7 +5402,7 @@ probe_bad_unknown_kw = rule(implementation = _bad_unknown_kw_impl)
             (
                 "BUILD",
                 r#"
-load(":defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
+load("//third_party/bazel_rules/rules_cc:defs.bzl", "probe_ok", "probe_bad_named_artifact", "probe_bad_unknown_kw")
 
 probe_ok(name = "ok")
 probe_bad_named_artifact(name = "bad_named_artifact")
@@ -5400,7 +5414,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
 
     let ok_ct = ws.analyze("//:ok").unwrap();
     let zel_starlark::Value::ProviderInstance { fields, .. } =
-        &ok_ct.providers["//:defs.bzl%ProbeInfo"]
+        &ok_ct.providers["//third_party/bazel_rules/rules_cc:defs.bzl%ProbeInfo"]
     else {
         panic!("expected ProbeInfo provider");
     };
@@ -5416,7 +5430,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_named = ws
         .analyze("//:bad_named_artifact")
         .expect_err("named `artifact = ...` must be rejected as positional-only");
-    let msg_named = err_named.to_string();
+    let msg_named = err_named.clone();
     assert!(
         msg_named.contains(
             "is_tree_artifact() got named argument for positional-only parameter 'artifact'"
@@ -5427,7 +5441,7 @@ probe_bad_unknown_kw(name = "bad_unknown_kw")
     let err_unknown = ws
         .analyze("//:bad_unknown_kw")
         .expect_err("unknown keyword `file = ...` must be rejected");
-    let msg_unknown = err_unknown.to_string();
+    let msg_unknown = err_unknown.clone();
     assert!(
         msg_unknown.contains("is_tree_artifact() got unexpected keyword argument 'file'"),
         "unexpected error for unknown keyword `file`: {msg_unknown}"
@@ -5856,12 +5870,19 @@ fn external_repo_cc_compile_and_genrule_paths_agree_under_sibling_repository_lay
         "#!/bin/bash\n",
     )
     .unwrap();
-    std::fs::write(ext_dir.join("tc_helpers.bzl"), CC_COMMON_TEST_HELPERS_BZL).unwrap();
+    // Private `cc_common` APIs may only be used from allowlisted packages of the main repository.
+    std::fs::create_dir_all(main_dir.join("bazel_internal/test_rules/cc")).unwrap();
+    std::fs::write(main_dir.join("bazel_internal/test_rules/cc/BUILD"), "").unwrap();
+    std::fs::write(
+        main_dir.join("bazel_internal/test_rules/cc/tc_helpers.bzl"),
+        CC_COMMON_TEST_HELPERS_BZL,
+    )
+    .unwrap();
     std::fs::write(ext_dir.join("BUILD"), "").unwrap();
     std::fs::write(
         ext_dir.join("defs.bzl"),
         r#"
-load(":tc_helpers.bzl", "make_cc_toolchain")
+load("@@//bazel_internal/test_rules/cc:tc_helpers.bzl", "make_cc_toolchain")
 
 ProbeCcInfo = provider(fields = [
     "is_sibling",
@@ -7063,7 +7084,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "/usr/bin/strip|no-remote|/usr/bin/clang"
     );
 
-    let err = ws.analyze("//:bad_unconfigured").unwrap_err().to_string();
+    let err = ws.analyze("//:bad_unconfigured").unwrap_err().clone();
     assert!(
         err.contains(
             "Action unregistered-action does not have an enabled configuration in the toolchain."
@@ -7071,7 +7092,7 @@ probe(name = "bad_no_tool", mode = "no_tool")
         "unexpected error: {err}"
     );
 
-    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().to_string();
+    let no_tool_err = ws.analyze("//:bad_no_tool").unwrap_err().clone();
     assert!(
         no_tool_err.contains(
             "Matching tool for action empty-tool not found for given feature configuration"
@@ -7264,7 +7285,7 @@ alias(name = "chain_to_inc_test", actual = ":alias_to_inc_test", testonly = True
     );
 
     // Invalid target type fails eagerly even when coverage is disabled.
-    let err = ws.analyze("//inc:bad").unwrap_err().to_string();
+    let err = ws.analyze("//inc:bad").unwrap_err().clone();
     assert!(
         err.contains("want 'Target or NoneType'"),
         "unexpected error: {err}"
@@ -7337,25 +7358,25 @@ r(name = "bad_param", mode = "bad_param")
         .iter()
         .any(|a| a.mnemonic == "StarlarkMapActionTemplate"));
 
-    let orphan_err = ws.analyze("//:orphan").unwrap_err().to_string();
+    let orphan_err = ws.analyze("//:orphan").unwrap_err().clone();
     assert!(
         orphan_err.contains("have no generating action"),
         "unexpected error: {orphan_err}"
     );
 
-    let in_err = ws.analyze("//:empty_in").unwrap_err().to_string();
+    let in_err = ws.analyze("//:empty_in").unwrap_err().clone();
     assert!(
         in_err.contains("requires at least one input"),
         "unexpected error: {in_err}"
     );
 
-    let out_err = ws.analyze("//:empty_out").unwrap_err().to_string();
+    let out_err = ws.analyze("//:empty_out").unwrap_err().clone();
     assert!(
         out_err.contains("requires at least one output"),
         "unexpected error: {out_err}"
     );
 
-    let param_err = ws.analyze("//:bad_param").unwrap_err().to_string();
+    let param_err = ws.analyze("//:bad_param").unwrap_err().clone();
     assert!(
         param_err.contains("Expected one of [bool, int, string]"),
         "unexpected error: {param_err}"
@@ -7369,7 +7390,7 @@ r(name = "bad_param", mode = "bad_param")
     let flag_err = res
         .analyze(&Label::parse_canonical("//:ok").unwrap(), &cfg)
         .unwrap_err()
-        .to_string();
+        .clone();
     assert!(
         flag_err.contains("--experimental_allow_map_directory"),
         "unexpected error: {flag_err}"

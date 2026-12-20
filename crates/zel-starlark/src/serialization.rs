@@ -355,6 +355,7 @@ impl Decode for Value {
                     entries: Vec::<(Value, Value)>::decode(r)?,
                     iter_count: 0,
                     mutability: Mutability::create(),
+                    observer: None,
                 }))
             })?),
             tag::SET => Value::Set(r.read_arc(|r| {

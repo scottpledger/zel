@@ -2342,6 +2342,11 @@ impl UiEventHandler {
         self.with_state(|st| st.tracker.set_total_actions(n));
     }
 
+    /// `--experimental_stats_summary`: "Build completed" no longer lists the action count.
+    pub fn set_new_stats_summary(&self, b: bool) {
+        self.with_state(|st| st.tracker.set_new_stats_summary(b));
+    }
+
     pub fn test_filtering_complete(&self, num_tests: u64) {
         self.with_state(|st| st.tracker.test_filtering_complete(num_tests));
     }

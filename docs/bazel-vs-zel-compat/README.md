@@ -64,3 +64,7 @@ With all prior blockers cleared, **4 of 7 repositories (`xml.bzl`, `rules_auto_d
 4. **One-time warm-build cache miss right after a cold build updates `MODULE.bazel.lock` (`rules_auto_dotnet/e2e/smoke`, `rules_pylyglot/e2e/smoke`)**
    - **Symptom**: Immediately after a cold build that writes `MODULE.bazel.lock` (default `--lockfile_mode=update`), the first warm `build //...` re-evaluates module extensions (`32.1s` on `rules_auto_dotnet/e2e/smoke`, `26.0s` on `rules_pylyglot/e2e/smoke`), whereas a subsequent warm build completes in `0.36s` / `0.48s`.
    - **Suspected area**: `crates/zel-bzlmod/src/resolver.rs:562-578` (`finish()` watched-file snapshot vs lockfile write) and `crates/zel-server/src/loading.rs:313` (`refresh_loading_signature_after_finish`).
+
+## Automated regression coverage
+
+The `Real-world compat` workflow (`.github/workflows/compat.yml`) runs nightly and on `workflow_dispatch`. It builds a release `zel` and runs the pinned smoke checks in `scripts/compat/manifest.tsv` (the seven repositories above plus `rules_go`, `rules_rust`, `rules_cc`, `rules_python`, `aspect_rules_js`, and `protobuf`) through `scripts/compat/run.sh`, publishing a results table to the job summary. Rows start as `expect=any` (informational); flip a row to `pass` once it is fixed so it cannot regress silently. Run it locally with `scripts/compat/run.sh --zel=target/release/zel --only=xml.bzl`.

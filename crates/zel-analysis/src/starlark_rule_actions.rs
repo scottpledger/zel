@@ -1630,7 +1630,7 @@ fn run_action(
                 // `StarlarkActionFactory.runShell`: the sequence is the whole command line
                 // (`SpawnAction.Builder.setShellCommand(List<String>)`).
                 let items = match cmd {
-                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
+                    Value::List(l) => l.lock().unwrap().elements.clone(),
                     Value::Tuple(t) => t.clone(),
                     _ => unreachable!(),
                 };
@@ -2552,7 +2552,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(Vec::new()),
-        required_defines: Mutex::new(Vec::new()),
+        required_defines: Arc::new(Mutex::new(Vec::new())),
         make_vars: b.make_vars.clone(),
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
