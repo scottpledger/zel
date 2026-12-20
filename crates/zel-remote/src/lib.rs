@@ -33,6 +33,7 @@ pub mod reapi_client;
 pub mod spawn_runner;
 #[cfg(test)]
 mod spawn_runner_tests;
+pub mod status_details;
 pub mod transport;
 
 use std::io;
