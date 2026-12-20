@@ -1820,6 +1820,29 @@ mod tests {
         assert_eq!(res.actions[1].state, ActionState::NotRun);
         assert!(res.cycle.is_none(), "{:?}", res.cycle);
     }
+
+    #[test]
+    fn symlink_actions_expose_their_paths_and_bazel_mnemonic() {
+        let link = |target_type| ActionAnalysisMetadata::SymlinkAction {
+            owner: Label::parse_canonical("//pkg:t").unwrap(),
+            input_path: zel_vfs::PathFragment::create("pkg/in"),
+            output: out("bazel-out/k8-fastbuild/bin/pkg/link"),
+            is_executable: false,
+            progress_message: None,
+            target_type,
+        };
+        let plain = action_info(&link(zel_analysis::SymlinkTargetType::File));
+        assert_eq!(plain.mnemonic, "Symlink");
+        assert_eq!(
+            plain.symlink,
+            Some((
+                "pkg/in".to_string(),
+                "bazel-out/k8-fastbuild/bin/pkg/link".to_string()
+            ))
+        );
+        let exe = action_info(&link(zel_analysis::SymlinkTargetType::Executable));
+        assert_eq!(exe.mnemonic, "ExecutableSymlink");
+    }
 }
 
 /// Plain-data view of an action for [`zel_events::ActionListener`]s.
