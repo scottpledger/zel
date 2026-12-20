@@ -564,6 +564,40 @@ pub struct MaterializeError {
     pub lost_path: Option<String>,
 }
 
+/// An in-flight execution of an action key; later concurrent spawns with the same key wait for
+/// it to finish (and upload its result) instead of executing again.
+struct InFlight {
+    /// Set once the first spawn missed the cache and is really executing (its result will be
+    /// uploaded); waiters only count as `deduplicated` in that case.
+    executed: std::sync::atomic::AtomicBool,
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+/// Registers the first execution of an action key; dropping it (after the result was uploaded
+/// or the execution failed) wakes up the deduplicated waiters.
+struct InFlightGuard<'a> {
+    runner: &'a RemoteSpawnRunner,
+    key: String,
+    entry: Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self.runner.in_flight.lock().unwrap();
+            if map
+                .get(&self.key)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.entry))
+            {
+                map.remove(&self.key);
+            }
+        }
+        *self.entry.done.lock().unwrap() = true;
+        self.entry.cv.notify_all();
+    }
+}
+
 struct RemoteAction {
     command_bytes: Vec<u8>,
     action_bytes: Vec<u8>,
@@ -612,6 +646,8 @@ pub struct RemoteSpawnRunner {
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
+    /// Action keys whose first execution is still running (`RemoteSpawnCache.inFlightExecutions`).
+    in_flight: Mutex<HashMap<String, Arc<InFlight>>>,
     command_mode: Mutex<Option<String>>,
     warnings: Mutex<Vec<String>>,
     pub stats: RemoteStats,
@@ -697,6 +733,7 @@ impl RemoteSpawnRunner {
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             command_mode: Mutex::new(None),
             warnings: Mutex::new(warnings),
             stats: RemoteStats::default(),
@@ -2190,6 +2227,89 @@ impl RemoteSpawnRunner {
         fs: &dyn FileSystem,
         mode: &ExecMode,
     ) -> io::Result<SpawnResult> {
+        let deduplicated = std::cell::Cell::new(false);
+        let in_flight = std::cell::RefCell::new(None);
+        let mut result =
+            self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight)?;
+        // The spawn really executed (and uploads its result) unless it was served from a
+        // cache; only then may waiters reuse it as `deduplicated`.
+        if let Some(g) = in_flight.borrow_mut().take() {
+            if !result.runner_name.contains("cache hit") {
+                g.entry.executed.store(true, Ordering::SeqCst);
+            }
+        }
+        // A spawn that waited for an identical in-flight execution and then hit the result it
+        // uploaded reports `deduplicated` (`RemoteSpawnCache`).
+        if deduplicated.get()
+            && result.status == SpawnStatus::Success
+            && result.runner_name.contains("cache hit")
+        {
+            result.runner_name = "deduplicated".into();
+        }
+        Ok(result)
+    }
+
+    /// Waits for an identical in-flight execution, or registers this spawn as the in-flight one.
+    /// Only spawns with path mapping can share an action key (`LocalExecution.createIfDeduplicatable`).
+    fn begin_in_flight<'a>(
+        &'a self,
+        spawn: &Spawn,
+        ra: &RemoteAction,
+        mode: &ExecMode,
+        waited: &std::cell::Cell<bool>,
+    ) -> Option<InFlightGuard<'a>> {
+        let (remote_write, disk_write) = self.write_policy(spawn);
+        if spawn.path_mapper.is_noop() || !self.opts.accept_cached || !(remote_write || disk_write)
+        {
+            return None;
+        }
+        let key = ra.action_digest.hash.clone();
+        loop {
+            let existing = {
+                let mut map = self.in_flight.lock().unwrap();
+                match map.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let entry = Arc::new(InFlight {
+                            executed: std::sync::atomic::AtomicBool::new(false),
+                            done: Mutex::new(false),
+                            cv: std::sync::Condvar::new(),
+                        });
+                        map.insert(key.clone(), entry.clone());
+                        return Some(InFlightGuard {
+                            runner: self,
+                            key,
+                            entry,
+                        });
+                    }
+                }
+            };
+            let mut done = existing.done.lock().unwrap();
+            while !*done {
+                if mode.hooks.is_cancelled() {
+                    return None;
+                }
+                done = existing
+                    .cv
+                    .wait_timeout(done, std::time::Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            if existing.executed.load(Ordering::SeqCst) {
+                waited.set(true);
+            }
+        }
+    }
+
+    fn exec_ext_impl<'a>(
+        &'a self,
+        spawn: &Spawn,
+        execroot: &PathFragment,
+        fs: &dyn FileSystem,
+        mode: &ExecMode,
+        deduplicated: &std::cell::Cell<bool>,
+        in_flight_slot: &std::cell::RefCell<Option<InFlightGuard<'a>>>,
+    ) -> io::Result<SpawnResult> {
         let start = Instant::now();
         let root = PathBuf::from(execroot.path_string());
         if !self.has_cache() {
@@ -2207,6 +2327,11 @@ impl RemoteSpawnRunner {
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
             && !ra.scrubbed;
+        // `RemoteSpawnCache` (local execution + cache) deduplicates; remote execution leaves
+        // that to the executor.
+        if !will_exec_remotely {
+            *in_flight_slot.borrow_mut() = self.begin_in_flight(spawn, &ra, mode, deduplicated);
+        }
 
         if ra.scrubbed
             && mode.allow_remote_exec
