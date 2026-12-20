@@ -10833,7 +10833,7 @@ Reviews are appended below in queue order. Each section is one Bazel file, writt
 - Zel counterpart: `none`
 - Verdict: missing
 - Differences:
-  - [P2] There is no `WorkspaceEvent` type, builder, or writer. The nearest code is the unused flag `experimental_workspace_rules_log_file`. Repository methods perform download, extract, file, read, execute, which, and wasm work and never build this record.
+  - [P2] Resolved: `zel_bzlmod::workspace_log` builds and writes `WorkspaceEvent` records from the repository/module-extension ctx dispatch (wasm events are not emitted).
   - [P2] Setting that flag produces no delimited `WorkspaceEvent` log. Bazel opens the path before the command and fails the command on init (`WORKSPACES_LOG_INITIALIZATION_FAILURE`) or on close or write (`WORKSPACES_LOG_WRITE_FAILURE`).
   - [P2] None of the 15 oneof payloads are recorded, including the execute environment merge (common then custom, so custom keys overwrite), download URL strings, symlink target and path assignment, the empty `OsEvent`, or wasm input bytes. `logMessage()` protobuf text is not produced.
   - [P3] There is no Rust path where Java null omission, integer or boolean unboxing, or hash-map overwrite order could diverge, because the event is never constructed.
@@ -10855,7 +10855,7 @@ Reviews are appended below in queue order. Each section is one Bazel file, writt
 - Zel counterpart: `none`
 - Verdict: missing
 - Differences:
-  - [P2] Bazel writes length-delimited `WorkspaceEvent` protos when `--experimental_workspace_rules_log_file` is set. Zel registers the same flag and help text, and nothing opens that path or emits a delimited record, so a Bazel workspace-log parser sees an empty log.
+  - [P2] Resolved: Zel opens the flag's path (relative paths resolve against the working directory) and writes length-delimited `WorkspaceEvent` records, so a Bazel workspace-log parser can read it.
   - [P2] Every message is absent: execute (arguments field 2, timeout, merged environment map, quiet, output directory), download, download-and-extract, extract, file, read, delete, patch, the empty os event, rename, symlink, template, which, load-wasm, and execute-wasm (input bytes and memory limit), plus the `WorkspaceEvent` oneof (fields 3–17), `location`, and `context` (`repository @foo` or `module extension …`).
   - [P2] Those repository operations still run, but they do not record caller location, context, or the per-event fields (URLs as strings, sha256 versus integrity, strip prefix, rename map, executable bit, patch strip count, wasm module path, allocate function, timeout). `os` returns a host value and does not produce the empty `OsEvent` arm Bazel uses to mark an `os` access.
   - [P3] Proto3 defaults would matter only if a Rust encoder were added: omitted strings are empty, bools false, ints 0, and an empty `OsEvent` still selects that oneof arm. `ExecuteEvent.arguments` is field 2 with no field 1, so a 1-based Rust field number would not parse as Bazel's `arguments`. Map wire order is not significant. A 32-bit timeout truncates the same way as Java `Integer.intValue()` past 2^31−1. None of that encoding exists in Zel today.
