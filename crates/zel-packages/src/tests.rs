@@ -803,7 +803,9 @@ fn bzl_load_errors() {
     ]);
     let e = load_errors(&ws, "").join("\n");
     assert!(
-        e.contains("Starlark load cycle detected: //:a.bzl -> //:b.bzl -> //:a.bzl"),
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
         "{e}"
     );
     // external repo that is not defined: surfaces, no scraper fallback
