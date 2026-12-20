@@ -2442,6 +2442,11 @@ impl RemoteSpawnRunner {
                                 stderr,
                                 wall_time_ms: start.elapsed().as_millis() as u64,
                                 runner_name: runner.to_string(),
+                                digest: Some((
+                                    ra.action_digest.hash.clone(),
+                                    ra.action_digest.size_bytes,
+                                )),
+                                executor_hostname: executor_hostname(&r),
                                 ..Default::default()
                             });
                         }
@@ -2630,6 +2635,11 @@ impl RemoteSpawnRunner {
                                     } else {
                                         "remote".to_string()
                                     },
+                                    digest: Some((
+                                        ra.action_digest.hash.clone(),
+                                        ra.action_digest.size_bytes,
+                                    )),
+                                    executor_hostname: executor_hostname(&r),
                                     ..Default::default()
                                 });
                             }
@@ -3075,4 +3085,12 @@ mod path_mapping_tests {
         let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
         assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
+}
+
+/// The worker that produced an action result (`ExecutedActionMetadata.worker`).
+fn executor_hostname(r: &ActionResult) -> Option<String> {
+    r.execution_metadata
+        .as_ref()
+        .map(|m| m.worker.clone())
+        .filter(|w| !w.is_empty())
 }

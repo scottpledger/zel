@@ -811,7 +811,8 @@ impl ActionListener for ActionObserver {
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
-                ..Default::default()
+                action_digest: r.spawn_digest.clone(),
+                executor_hostname: r.executor_hostname.clone().unwrap_or_default(),
             });
         }
     }

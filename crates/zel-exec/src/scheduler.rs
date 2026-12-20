@@ -1975,6 +1975,8 @@ fn action_result_info(
             stderr: o.stderr.clone(),
             error: None,
             spawn_status: o.spawn_status.unwrap_or_default().to_string(),
+            spawn_digest: o.spawn_digest.clone(),
+            executor_hostname: o.executor_hostname.clone(),
         },
         Err(e) => zel_events::ActionResultInfo {
             success: false,

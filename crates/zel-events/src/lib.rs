@@ -350,6 +350,10 @@ pub struct ActionResultInfo {
     pub error: Option<String>,
     /// Bazel `SpawnResult.Status` name of the spawn (empty when it succeeded or none ran).
     pub spawn_status: String,
+    /// Digest of the remote action of the spawn, if it ran or hit the cache remotely.
+    pub spawn_digest: Option<(String, i64)>,
+    /// Host that ran the spawn remotely.
+    pub executor_hostname: Option<String>,
 }
 
 /// Observes action execution (UI progress, BEP `ActionExecuted`, execution logs, profiling).
