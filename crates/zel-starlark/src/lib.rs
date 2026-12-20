@@ -83,6 +83,9 @@ pub(crate) fn platforms_api_guarded(
     attr: &str,
     semantics: &StarlarkSemantics,
 ) -> bool {
+    if types::value::is_hidden_provider_field(provider_name, attr) {
+        return true;
+    }
     if semantics.experimental_platforms_api {
         return false;
     }
@@ -1407,6 +1410,33 @@ impl EvalContext {
         self.current_module_env().label_ctx.lock().unwrap().clone()
     }
 
+    /// `StarlarkThread.getInnermostEnclosingStarlarkFunction(depth)`: the package and label of the
+    /// `.bzl` that defines the Starlark function `depth` calls above the innermost one (0 is the
+    /// function making the current native call). `None` when the stack is not that deep or the
+    /// function is not from a `.bzl` file.
+    pub fn enclosing_function_bzl(
+        &self,
+        depth: usize,
+    ) -> Option<(zel_cmdline::PackageIdentifier, String)> {
+        let frame = self
+            .thread
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| f.function_name != "<comprehension>")
+            .nth(depth)?;
+        let module = frame.module.as_ref().unwrap_or(&self.module_env);
+        let (pkg, _) = module.label_ctx.lock().unwrap().clone()?;
+        let label = module
+            .bzl_label
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| module.label_string.lock().unwrap().clone())
+            .unwrap_or_else(|| pkg.to_string());
+        Some((pkg, label))
+    }
+
     /// `hasattr` / `getattr` on a host object (`repository_ctx`, `ctx`, ...): the host resolves
     /// the attribute; a failing lookup means it does not exist.
     fn probe_host_attr(
@@ -1908,9 +1938,15 @@ impl EvalContext {
                             provider_name,
                         },
                         Value::String(n),
-                    ) => fields.get(&n).cloned().ok_or_else(|| {
-                        StarlarkError(format!("{loc}: key \"{n}\" not found in {provider_name}"))
-                    }),
+                    ) => fields
+                        .get(&n)
+                        .filter(|_| !types::value::is_hidden_provider_field(&provider_name, &n))
+                        .cloned()
+                        .ok_or_else(|| {
+                            StarlarkError(format!(
+                                "{loc}: key \"{n}\" not found in {provider_name}"
+                            ))
+                        }),
                     (other, idx) => Err(StarlarkError(format!(
                         "{loc}: type '{}' is not indexable with '{}'",
                         other.type_name(),
@@ -2106,6 +2142,23 @@ impl EvalContext {
                     }
                     _ => r,
                 })
+            }
+            Value::ProviderInstance {
+                provider_name,
+                fields,
+            } if provider_name == "FeatureFlagInfo"
+                && attr == "is_valid_value"
+                && !fields.contains_key(attr) =>
+            {
+                // A method of the builtin provider, readable without calling it.
+                Ok(self.bound_method(
+                    Value::ProviderInstance {
+                        provider_name,
+                        fields,
+                    },
+                    attr,
+                    loc,
+                ))
             }
             Value::ProviderInstance {
                 provider_name,
@@ -2558,9 +2611,12 @@ impl EvalContext {
             Value::Set(s) => s.lock().unwrap().contains_checked(item),
             Value::Dict(d) => d.lock().unwrap().contains_key_checked(item),
             // `"group" in target[OutputGroupInfo]`: membership of a field name.
-            Value::ProviderInstance { fields, .. } => {
-                Ok(item.as_str().is_some_and(|n| fields.contains_key(n)))
-            }
+            Value::ProviderInstance {
+                fields,
+                provider_name,
+            } => Ok(item.as_str().is_some_and(|n| {
+                fields.contains_key(n) && !types::value::is_hidden_provider_field(provider_name, n)
+            })),
             Value::Range(r) => {
                 if let Some(i) = item.as_i64() {
                     if r.step > 0 && i >= r.start && i < r.stop && (i - r.start) % r.step == 0 {
@@ -2794,7 +2850,23 @@ impl EvalContext {
             self.arg_eval_loc = self.cur_call_loc.clone();
             self.cur_call_loc = loc.clone();
             self.attr_loc = attr_loc.clone();
-            return self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            // Only methods of core value types are builtins; struct fields, providers and host
+            // objects may dispatch to Starlark functions, which have frames of their own.
+            let builtin_recv = matches!(
+                recv,
+                Value::String(_)
+                    | Value::List(_)
+                    | Value::Tuple(_)
+                    | Value::Dict(_)
+                    | Value::Set(_)
+                    | Value::Range(_)
+                    | Value::Depset(_)
+            );
+            let result = self.eval_method_call(recv, attr, &eval_pos, &eval_kw, loc);
+            if builtin_recv {
+                crate::profiler::record_builtin_sample(&self.thread, attr, loc);
+            }
+            return result;
         }
 
         // Evaluate callee BEFORE arguments (matching Starlark's left-to-right call evaluation).
@@ -2847,7 +2919,10 @@ impl EvalContext {
             PreCallee::Bound(bound_val) => self.call_callable(bound_val, eval_pos, eval_kw, loc),
             PreCallee::Builtin(func_name) => {
                 match self.try_call_builtin(func_name, eval_pos, eval_kw, loc)? {
-                    Ok(res) => Ok(res),
+                    Ok(res) => {
+                        crate::profiler::record_builtin_sample(&self.thread, func_name, loc);
+                        Ok(res)
+                    }
                     Err((ep, ek)) => {
                         let callee_val = self.eval_expr(callee)?;
                         self.call_callable(callee_val, ep, ek, loc)
@@ -3479,6 +3554,14 @@ impl EvalContext {
                             eval::builtins::label_attr_enabled(&name, &self.semantics)
                                 && eval::builtins::LABEL_METHODS.contains(&name.as_str())
                         }
+                        Value::ProviderInstance {
+                            provider_name,
+                            fields,
+                        } => {
+                            provider_name == "FeatureFlagInfo"
+                                && name == "is_valid_value"
+                                && !fields.contains_key(&name)
+                        }
                         _ => false,
                     };
                     if is_method {
@@ -3836,7 +3919,7 @@ impl EvalContext {
                         "{loc}: {bf}() got multiple values for argument '{d}'"
                     )));
                 }
-                match bf.as_str() {
+                let result = match bf.as_str() {
                     "json.encode" | "json.decode" | "json.indent" | "json.encode_indent" => {
                         self.eval_json_builtin(bf.as_str(), &eval_pos, &eval_kw, loc)
                     }
@@ -3848,7 +3931,9 @@ impl EvalContext {
                         Ok(v) => Ok(v),
                         Err(_) => Err(StarlarkError(format!("{loc}: unknown builtin '{bf}'"))),
                     },
-                }
+                };
+                crate::profiler::record_builtin_sample(&self.thread, &bf, loc);
+                result
             }
             Value::Provider { name } => {
                 if let Some(d) = &pending_dup {
@@ -5615,6 +5700,61 @@ fn construct_native_provider(
             let mut out = BTreeMap::new();
             out.insert("requirements".to_string(), reqs);
             out.insert("exec_group".to_string(), exec_group);
+            Ok(out)
+        }
+        "MaterializedDepsInfo" => {
+            if eval_pos.len() > 1 {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() accepts at most 1 positional argument, got {}",
+                    eval_pos.len()
+                )));
+            }
+            if let Some(k) = eval_kw.keys().find(|k| k.as_str() != "deps") {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() got unexpected keyword argument '{k}'"
+                )));
+            }
+            if !eval_pos.is_empty() && eval_kw.contains_key("deps") {
+                return Err(StarlarkError(
+                    "MaterializedDepsInfo() got multiple values for parameter 'deps'".to_string(),
+                ));
+            }
+            let deps = eval_pos
+                .first()
+                .cloned()
+                .or_else(|| eval_kw.remove("deps"))
+                .ok_or_else(|| {
+                    StarlarkError(
+                        "MaterializedDepsInfo() missing 1 required argument: deps".to_string(),
+                    )
+                })?;
+            let items = match &deps {
+                Value::List(_) | Value::Tuple(_) => crate::eval::builtins::value_to_sequence(&deps)
+                    .map_err(|e| StarlarkError(e.0))?,
+                other => {
+                    return Err(StarlarkError(format!(
+                        "in call to MaterializedDepsInfo(), parameter 'deps' got value of type '{}', want 'sequence'",
+                        other.type_name()
+                    )))
+                }
+            };
+            for (i, item) in items.iter().enumerate() {
+                let ok = match item {
+                    Value::ProviderInstance { provider_name, .. } => {
+                        provider_name == "dormant_dependency"
+                    }
+                    Value::Host(kind, _) => kind == "target",
+                    _ => false,
+                };
+                if !ok {
+                    return Err(StarlarkError(format!(
+                        "MaterializedDepsInfo dependencies must be Target objects (retrieved from ctx.attr) or DormantDependency objects (from attr.dormant_label() or attr.dormant_label_list() attributes), but got {} at index {i}",
+                        item.type_name()
+                    )));
+                }
+            }
+            let mut out = BTreeMap::new();
+            out.insert("deps".to_string(), deps);
             Ok(out)
         }
         "AnalysisTestResultInfo" => {

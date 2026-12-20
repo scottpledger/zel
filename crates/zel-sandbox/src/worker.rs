@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 use zel_proto::wire;
 use zel_proto::worker_protocol::{Input, WorkRequest, WorkResponse};
@@ -60,8 +60,20 @@ pub struct WorkerOptions {
     pub cancellation: bool,
     /// `--experimental_worker_allowlist`: if non-empty, only mnemonics in this list may use workers.
     pub allowlist: Vec<String>,
-    /// Track worker exec root contents in memory across requests (`SandboxedWorker`).
-    pub use_in_memory_tracking: bool,
+    /// `--experimental_worker_sandbox_inmemory_tracking`: mnemonics whose sandboxed worker exec
+    /// root contents are tracked in memory across requests (`SandboxedWorker`).
+    pub in_memory_tracking: Vec<String>,
+}
+
+impl WorkerOptions {
+    /// The options a pool is built from: `WorkerPoolConfig` (instance limits) and `WorkerFactory`
+    /// (verbosity). Changing any other worker flag keeps the pool and its live workers.
+    pub fn pool_signature(&self) -> String {
+        format!(
+            "{:?}|{:?}|{}",
+            self.max_instances, self.max_multiplex_instances, self.verbose
+        )
+    }
 }
 
 impl Default for WorkerOptions {
@@ -79,7 +91,7 @@ impl Default for WorkerOptions {
             extra_flags: Vec::new(),
             cancellation: false,
             allowlist: Vec::new(),
-            use_in_memory_tracking: false,
+            in_memory_tracking: Vec::new(),
         }
     }
 }
@@ -157,6 +169,9 @@ pub struct WorkerKey {
     pub sandboxed: bool,
     pub multiplex: bool,
     pub cancellable: bool,
+    /// Whether the worker's sandbox contents are tracked in memory
+    /// (`--experimental_worker_sandbox_inmemory_tracking` lists its mnemonic).
+    pub use_in_memory_tracking: bool,
     pub protocol: ProtocolFormat,
 }
 
@@ -169,6 +184,7 @@ impl PartialEq for WorkerKey {
             && self.sandboxed == other.sandboxed
             && self.multiplex == other.multiplex
             && self.cancellable == other.cancellable
+            && self.use_in_memory_tracking == other.use_in_memory_tracking
             && self.protocol == other.protocol
     }
 }
@@ -184,6 +200,7 @@ impl std::hash::Hash for WorkerKey {
         self.sandboxed.hash(state);
         self.multiplex.hash(state);
         self.cancellable.hash(state);
+        self.use_in_memory_tracking.hash(state);
         self.protocol.hash(state);
     }
 }
@@ -351,6 +368,7 @@ pub fn create_worker_key(
     } else {
         (opts.sandboxing, false)
     };
+    let use_in_memory_tracking = opts.in_memory_tracking.contains(&mnemonic);
     WorkerKey {
         args: worker_args,
         env,
@@ -361,6 +379,7 @@ pub fn create_worker_key(
         sandboxed,
         multiplex,
         cancellable: opts.cancellation && supports_worker_cancellation(&spawn.execution_info),
+        use_in_memory_tracking,
         protocol,
     }
 }
@@ -1220,6 +1239,9 @@ pub struct WorkerProcess {
     dead: Arc<AtomicBool>,
     /// Number of `WorkRequest`s this process has served (`WorkerMetrics.actions_executed`).
     actions_executed: AtomicU64,
+    /// Wall-clock time (ms since the epoch) the worker was registered or last acquired
+    /// (`WorkerProcessMetricsCollector` last-call time, `WorkerStats.last_action_start_time_in_ms`).
+    last_action_start_ms: AtomicU64,
     /// Whether `destroy` already counted this process in the pool statistics.
     destroy_counted: AtomicBool,
 }
@@ -1239,6 +1261,20 @@ fn pool_counters() -> std::sync::MutexGuard<'static, HashMap<u64, WorkerPoolCoun
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|e| e.into_inner())
+}
+
+/// Deletes `*.log` files directly under `workers_dir` (logs of workers from earlier servers).
+pub fn delete_stale_worker_logs(workers_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(workers_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let is_file = entry.file_type().is_ok_and(|t| t.is_file());
+        if is_file && path.extension().is_some_and(|e| e == "log") {
+            let _ = std::fs::remove_file(path);
+        }
+    }
 }
 
 /// Hash identifying a worker key (distinguishes pools with the same mnemonic).
@@ -1367,6 +1403,7 @@ impl WorkerProcess {
             cancelled_receivers: Mutex::new(HashMap::new()),
             dead: Arc::new(AtomicBool::new(false)),
             actions_executed: AtomicU64::new(0),
+            last_action_start_ms: AtomicU64::new(now_epoch_ms()),
             destroy_counted: AtomicBool::new(false),
         });
         live_worker_set().lock().unwrap().push(Arc::downgrade(&w));
@@ -1807,6 +1844,8 @@ pub struct WorkerMetricsRow {
     pub key_hash: u64,
     pub worker_id: u64,
     pub actions_executed: u64,
+    /// Start of the latest action in ms since the epoch, if the worker ran any.
+    pub last_action_start_ms: Option<u64>,
     pub sandboxed: bool,
     pub multiplex: bool,
 }
@@ -1855,7 +1894,7 @@ fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String 
 
 /// `WorkerPoolImpl`: per-key pools bounded by `--worker_max_instances`.
 pub struct WorkerPool {
-    opts: WorkerOptions,
+    opts: RwLock<WorkerOptions>,
     workers_dir: PathBuf,
     workspace_dir_name: String,
     state: Mutex<HashMap<WorkerKey, KeyPool>>,
@@ -1867,10 +1906,27 @@ pub struct Borrowed {
     pub worker: Arc<WorkerProcess>,
 }
 
+fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Borrowed {
+    /// Hands out `worker`, recording the acquisition as its latest action start. `fetch_max`
+    /// keeps concurrent multiplex acquisitions from moving the time backwards.
+    fn acquire(worker: Arc<WorkerProcess>) -> Self {
+        worker
+            .last_action_start_ms
+            .fetch_max(now_epoch_ms(), Ordering::Relaxed);
+        Borrowed { worker }
+    }
+}
+
 impl WorkerPool {
     pub fn new(opts: WorkerOptions, workers_dir: &Path, workspace_dir_name: &str) -> Self {
         Self {
-            opts,
+            opts: RwLock::new(opts),
             workers_dir: workers_dir.to_path_buf(),
             workspace_dir_name: workspace_dir_name.to_string(),
             state: Mutex::new(HashMap::new()),
@@ -1879,15 +1935,24 @@ impl WorkerPool {
         }
     }
 
-    pub fn options(&self) -> &WorkerOptions {
-        &self.opts
+    /// A snapshot of the pool's current options.
+    pub fn options(&self) -> WorkerOptions {
+        self.opts.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Replaces the options of a pool that is being kept across commands. Only options outside
+    /// `WorkerOptions::pool_signature` may differ (`WorkerPool` recycles on `WorkerPoolConfig` /
+    /// `WorkerFactory` equality, not on every worker flag).
+    pub fn set_options(&self, opts: WorkerOptions) {
+        *self.opts.write().unwrap_or_else(|e| e.into_inner()) = opts;
     }
 
     fn limit(&self, key: &WorkerKey) -> usize {
+        let opts = self.options();
         let n = if key.multiplex {
-            self.opts.max_multiplex_instances_for(&key.mnemonic)
+            opts.max_multiplex_instances_for(&key.mnemonic)
         } else {
-            self.opts.max_instances_for(&key.mnemonic)
+            opts.max_instances_for(&key.mnemonic)
         };
         n.max(1)
     }
@@ -1912,7 +1977,7 @@ impl WorkerPool {
                         if w.is_alive() {
                             if w.key.worker_files_hash == key.worker_files_hash {
                                 kp.borrowed.push(w.clone());
-                                return Ok(Borrowed { worker: w });
+                                return Ok(Borrowed::acquire(w));
                             }
                             let diff = format_worker_files_diff(&w.key, key);
                             eprintln!(
@@ -1930,13 +1995,13 @@ impl WorkerPool {
                         key,
                         &self.workers_dir,
                         &self.workspace_dir_name,
-                        self.opts.use_in_memory_tracking,
+                        key.use_in_memory_tracking,
                     ) {
                         Ok(w) => {
                             self.started.fetch_add(1, Ordering::SeqCst);
                             kp.shared = Some(w.clone());
                             kp.borrowed.push(w.clone());
-                            Ok(Borrowed { worker: w })
+                            Ok(Borrowed::acquire(w))
                         }
                         Err(e) => {
                             kp.acquired = kp.acquired.saturating_sub(1);
@@ -1951,7 +2016,7 @@ impl WorkerPool {
                         if w.key.worker_files_hash == key.worker_files_hash {
                             kp.acquired += 1;
                             kp.borrowed.push(w.clone());
-                            return Ok(Borrowed { worker: w });
+                            return Ok(Borrowed::acquire(w));
                         }
                         let diff = format_worker_files_diff(&w.key, key);
                         eprintln!(
@@ -1962,7 +2027,7 @@ impl WorkerPool {
                     }
                 }
                 kp.acquired += 1;
-                let tracking = self.opts.use_in_memory_tracking;
+                let tracking = key.use_in_memory_tracking;
                 drop(st);
                 return match WorkerProcess::start_with_tracking(
                     key,
@@ -1976,7 +2041,7 @@ impl WorkerPool {
                         if let Some(kp2) = st2.get_mut(key) {
                             kp2.borrowed.push(w.clone());
                         }
-                        Ok(Borrowed { worker: w })
+                        Ok(Borrowed::acquire(w))
                     }
                     Err(e) => {
                         let mut st2 = self.state.lock().unwrap();
@@ -2084,6 +2149,8 @@ impl WorkerPool {
                     key_hash: worker_key_hash(key),
                     worker_id: w.id,
                     actions_executed: w.actions_executed.load(Ordering::Relaxed),
+                    last_action_start_ms: Some(w.last_action_start_ms.load(Ordering::Relaxed))
+                        .filter(|&ms| ms != 0),
                     sandboxed: key.sandboxed,
                     multiplex: key.multiplex,
                 });
@@ -2242,7 +2309,8 @@ impl WorkerSpawnRunner {
         {
             return false;
         }
-        let allowlist = &self.pool.options().allowlist;
+        let options = self.pool.options();
+        let allowlist = &options.allowlist;
         if !allowlist.is_empty() && !allowlist.contains(&worker_key_mnemonic(spawn)) {
             return false;
         }
@@ -2454,7 +2522,7 @@ impl WorkerSpawnRunner {
             ));
         }
         let opts = self.pool.options();
-        let (worker_args, flag_files) = match split_spawn_args(spawn, opts) {
+        let (worker_args, flag_files) = match split_spawn_args(spawn, &opts) {
             Ok(x) => x,
             Err(m) => return Ok(fail(SpawnStatus::ExecutionFailed, 1, m + "\n")),
         };
@@ -2513,7 +2581,7 @@ impl WorkerSpawnRunner {
             env.clone(),
             &self.exec_root.to_string_lossy(),
             hash,
-            opts,
+            &opts,
             is_dynamic,
             protocol,
         );
@@ -2866,6 +2934,82 @@ mod tests {
     }
 
     #[test]
+    fn pool_signature_only_covers_pool_config_and_factory() {
+        let base = WorkerOptions::default();
+        let mut other = base.clone();
+        other.allowlist = vec!["Javac".into()];
+        other.cancellation = true;
+        other.strict_flagfiles = true;
+        other.extra_flags = vec![("Javac".into(), "-x".into())];
+        other.in_memory_tracking = vec!["Javac".into()];
+        assert_eq!(base.pool_signature(), other.pool_signature());
+        other.max_instances = vec![(String::new(), 2)];
+        assert_ne!(base.pool_signature(), other.pool_signature());
+        let mut verbose = base.clone();
+        verbose.verbose = true;
+        assert_ne!(base.pool_signature(), verbose.pool_signature());
+
+        let d = std::env::temp_dir().join(format!("zel-pool-sig-{}", std::process::id()));
+        let pool = WorkerPool::new(base, &d, "ws");
+        assert!(pool.options().allowlist.is_empty());
+        pool.set_options(other);
+        assert_eq!(pool.options().allowlist, ["Javac"]);
+    }
+
+    #[test]
+    fn stale_worker_logs_are_deleted() {
+        let d = std::env::temp_dir().join(format!("zel-stale-logs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("worker-3-Javac")).unwrap();
+        std::fs::write(d.join("worker-1-Javac.log"), "x").unwrap();
+        std::fs::write(d.join("worker-2-Turbine.log"), "x").unwrap();
+        std::fs::write(d.join("keep.txt"), "x").unwrap();
+        std::fs::write(d.join("worker-3-Javac/nested.log"), "x").unwrap();
+        delete_stale_worker_logs(&d);
+        assert!(!d.join("worker-1-Javac.log").exists());
+        assert!(!d.join("worker-2-Turbine.log").exists());
+        assert!(d.join("keep.txt").exists());
+        assert!(d.join("worker-3-Javac/nested.log").exists());
+        delete_stale_worker_logs(&d.join("missing"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn key_in_memory_tracking_is_per_mnemonic_and_part_of_identity() {
+        let mut s = sp(&["t", "@p"]);
+        s.execution_info
+            .insert("worker-key-mnemonic".into(), "Javac".into());
+        let mut o = WorkerOptions::default();
+        let k = |s: &Spawn, o: &WorkerOptions| {
+            create_worker_key(
+                s,
+                vec![],
+                BTreeMap::new(),
+                "/er",
+                "h".into(),
+                o,
+                false,
+                ProtocolFormat::Proto,
+            )
+        };
+        let untracked = k(&s, &o);
+        assert!(!untracked.use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into()];
+        assert!(!k(&s, &o).use_in_memory_tracking);
+        o.in_memory_tracking = vec!["Other".into(), "Javac".into()];
+        let tracked = k(&s, &o);
+        assert!(tracked.use_in_memory_tracking);
+        assert_ne!(tracked, untracked);
+        let hash = |key: &WorkerKey| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            key.hash(&mut h);
+            h.finish()
+        };
+        assert_ne!(hash(&tracked), hash(&untracked));
+    }
+
+    #[test]
     fn instances_flag_parsing() {
         assert_eq!(parse_instances_flag("3").unwrap(), ("".to_string(), 3));
         assert_eq!(
@@ -2994,6 +3138,7 @@ mod tests {
             sandboxed: false,
             multiplex: false,
             cancellable: false,
+            use_in_memory_tracking: false,
             protocol: ProtocolFormat::Proto,
         };
         let w = WorkerProcess::start(&key, &d.join("workers"), "ws").unwrap();

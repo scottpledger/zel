@@ -442,6 +442,11 @@ pub struct TargetResolver {
     /// Direct dependency edges with their attribute names for environment refinement.
     #[allow(clippy::type_complexity)]
     constraint_edges: Mutex<HashMap<(String, String), Vec<(String, Label, BuildConfigurationKey)>>>,
+    /// Attribute prerequisites of each analyzed target, excluding pseudo attributes
+    /// (`$toolchains`, `[toolchain dependency: ...]`, ...) and edges added by aspects. Used for
+    /// `--analysis_testing_deps_limit`.
+    #[allow(clippy::type_complexity)]
+    prerequisite_edges: Mutex<HashMap<(String, String), Vec<(Label, BuildConfigurationKey)>>>,
     /// All analysis dependency edges recorded across `analyze()` calls (including toolchains,
     /// output files, aliases, transitions, and aspect targets) for root-scoped graph queries.
     #[allow(clippy::type_complexity)]
@@ -488,6 +493,23 @@ impl ProjectInput {
             Self::Other => bytes.push(2),
         }
         zel_util::sha256::digest(&bytes).to_vec()
+    }
+}
+
+/// Key under which a target's `TransitiveVisibilityProvider` (a list of package group labels) is
+/// stored in [`ConfiguredTarget::providers`].
+const TRANSITIVE_VISIBILITY_PROVIDER: &str = "TransitiveVisibilityProvider";
+
+fn transitive_visibility_groups(ct: &ConfiguredTarget) -> Vec<String> {
+    match ct.providers.get(TRANSITIVE_VISIBILITY_PROVIDER) {
+        Some(zel_starlark::Value::List(l)) => l
+            .lock()
+            .unwrap()
+            .elements
+            .iter()
+            .filter_map(|v| v.as_str().map(str::to_string))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
@@ -758,6 +780,7 @@ impl TargetResolver {
             aspect_owners: Mutex::new(Vec::new()),
             edges: Mutex::new(HashMap::new()),
             constraint_edges: Mutex::new(HashMap::new()),
+            prerequisite_edges: Mutex::new(HashMap::new()),
             all_deps: Mutex::new(HashMap::new()),
             warnings: Mutex::new(Vec::new()),
             me: me.clone(),
@@ -1485,11 +1508,17 @@ impl TargetResolver {
                     .unwrap_or_else(|| "in cycle: ".to_string());
                 let mut lines = vec![format!("{head}cycle in dependency graph:")];
                 lines.extend(path);
-                lines.push(format!(".-> {first}"));
-                for c in cyc.iter().skip(1) {
-                    lines.push(format!("|   {c}"));
+                if cyc.len() == 1 {
+                    // `AbstractLabelCycleReporter.printCycle`: a one-node cycle is a self-edge.
+                    lines.push(format!(".-> {first} [self-edge]"));
+                    lines.push("`--".to_string());
+                } else {
+                    lines.push(format!(".-> {first}"));
+                    for c in cyc.iter().skip(1) {
+                        lines.push(format!("|   {c}"));
+                    }
+                    lines.push(format!("`-- {first}"));
                 }
-                lines.push(format!("`-- {first}"));
                 return Err(lines.join("\n"));
             }
             st.push(k.clone());
@@ -1878,6 +1907,10 @@ impl TargetResolver {
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
+        self.prerequisite_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
         self.all_deps
             .lock()
             .unwrap()
@@ -1909,6 +1942,10 @@ impl TargetResolver {
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
         self.constraint_edges
+            .lock()
+            .unwrap()
+            .retain(|k, _| kept_keys.contains(k));
+        self.prerequisite_edges
             .lock()
             .unwrap()
             .retain(|k, _| kept_keys.contains(k));
@@ -2044,6 +2081,20 @@ impl TargetResolver {
             self.me() as Arc<dyn DepResolver>,
             &self.config,
         )?;
+        match &target {
+            Target::Rule(_) => self.attach_transitive_visibility(label, cfg, &pkg, &mut ct)?,
+            // A generated file carries its generating rule's requirement.
+            Target::OutputFile {
+                generating_rule, ..
+            } if cfg.bool_option("experimental_enforce_transitive_visibility", false) => {
+                let gen = self.analyze(generating_rule, cfg)?;
+                if let Some(v) = gen.providers.get(TRANSITIVE_VISIBILITY_PROVIDER) {
+                    ct.providers
+                        .insert(TRANSITIVE_VISIBILITY_PROVIDER.to_string(), v.clone());
+                }
+            }
+            _ => {}
+        }
         if !ct.warnings.is_empty() {
             self.warnings
                 .lock()
@@ -2328,6 +2379,174 @@ impl TargetResolver {
         Ok(self.package_group_contents(spec)?.contains(from))
     }
 
+    /// `RuleConfiguredTargetBuilder` / `ConfiguredTargetFactory`: with
+    /// `--experimental_enforce_transitive_visibility`, gathers the package's `transitive_visibility`
+    /// group and those of the dependencies into a `TransitiveVisibilityProvider` (stored as the
+    /// list of package group labels under [`TRANSITIVE_VISIBILITY_PROVIDER`]).
+    fn attach_transitive_visibility(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+        pkg: &Package,
+        ct: &mut ConfiguredTarget,
+    ) -> Result<(), String> {
+        if !cfg.bool_option("experimental_enforce_transitive_visibility", false) {
+            return Ok(());
+        }
+        let mut groups: Vec<String> = Vec::new();
+        if let Some(tv) = &pkg.args.transitive_visibility {
+            let is_group = matches!(
+                self.package(tv.package_identifier())?
+                    .targets
+                    .get(tv.name()),
+                Some(Target::PackageGroup { .. })
+            );
+            if !is_group {
+                return Err(format!(
+                    "Label '{}' in transitive_visibility does not refer to a package group",
+                    tv.canonical_form()
+                ));
+            }
+            groups.push(tv.canonical_form());
+        }
+        let dep_edges = self
+            .edges
+            .lock()
+            .unwrap()
+            .get(&key(label, cfg))
+            .cloned()
+            .unwrap_or_default();
+        {
+            let cache = self.cache.lock().unwrap();
+            for (dl, dc) in dep_edges {
+                if let Some(dct) = cache.get(&key(&dl, &dc)) {
+                    for g in transitive_visibility_groups(dct) {
+                        if !groups.contains(&g) {
+                            groups.push(g);
+                        }
+                    }
+                }
+            }
+        }
+        if !groups.is_empty() {
+            ct.providers.insert(
+                TRANSITIVE_VISIBILITY_PROVIDER.to_string(),
+                zel_starlark::Value::List(Arc::new(Mutex::new(zel_starlark::StarlarkList::new(
+                    groups
+                        .into_iter()
+                        .map(zel_starlark::Value::String)
+                        .collect(),
+                )))),
+            );
+        }
+        Ok(())
+    }
+
+    /// `CommonPrerequisiteValidator.validateTransitiveVisibility`.
+    fn validate_transitive_visibility(
+        &self,
+        consumer: &RuleInstance,
+        dep: &ConfiguredTarget,
+    ) -> Result<bool, String> {
+        for group in transitive_visibility_groups(dep) {
+            let group = Label::parse_canonical(&group)
+                .map_err(|e| format!("invalid transitive visibility group '{group}': {e}"))?;
+            if !self
+                .package_group_contents(&group)?
+                .contains(consumer.label.package_identifier())
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// `RuleConfiguredTargetBuilder`: evaluates the rule class's `AllowlistChecker`s against the
+    /// allowlist package groups (`$allowlist_<name>` / `$whitelist_<name>` attribute defaults).
+    fn evaluate_rule_allowlists(&self, r: &zel_packages::RuleInstance) -> Result<(), String> {
+        let Some(rc) = r.extra.rule_class.as_ref() else {
+            return Ok(());
+        };
+        let Some(spec) = rc.starlark.as_ref() else {
+            return Ok(());
+        };
+        if spec.allowlist_checkers.is_empty() {
+            return Ok(());
+        }
+        // Analysis tests are defined in their `BUILD` file, which has no `.bzl` label.
+        let definition =
+            Label::parse_canonical(&spec.defined_in).unwrap_or_else(|_| r.label.clone());
+        for checker in &spec.allowlist_checkers {
+            let group = zel_packages::allowlist::allowlist_attr_names(&checker.allowlist_attr)
+                .into_iter()
+                .find_map(|n| {
+                    let a = rc.attrs.get(n.replace('$', "_").as_str())?;
+                    match &a.default {
+                        Some(AttrValue::Label(Some(l))) => Some(l.clone()),
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    (checker.allowlist_attr
+                        == zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_NAME)
+                        .then(|| {
+                            Label::parse_canonical(&format!(
+                                "@bazel_tools{}",
+                                zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_LABEL
+                            ))
+                            .ok()
+                        })
+                        .flatten()
+                });
+            // The rule extension allowlists default to groups in `@bazel_tools`.
+            let group = group.or_else(|| {
+                zel_packages::allowlist::rule_extension_allowlist_label(&checker.allowlist_attr)
+                    .and_then(|l| Label::parse_canonical(&format!("@bazel_tools{l}")).ok())
+            });
+            let Some(group) = group else {
+                continue;
+            };
+            let is_function_transition = checker.allowlist_attr
+                == zel_packages::allowlist::FUNCTION_TRANSITION_ALLOWLIST_NAME;
+            let declared = rc
+                .attrs
+                .keys()
+                .any(|k| k.contains("allowlist_function_transition"));
+            let contents = match self.package_group_contents(&group) {
+                Ok(c) => c,
+                // The implicit default lives in `@bazel_tools`; analyses without that repository
+                // (minimal test workspaces) have no allowlist to enforce.
+                Err(_) if is_function_transition && !declared => continue,
+                // Without a bundled group (open-source `@bazel_tools` defines none for the rule
+                // extension allowlists) nothing is allowlisted.
+                Err(_) if !is_function_transition => {
+                    zel_packages::pkg_spec::PackageGroupContents::default()
+                }
+                Err(e) => return Err(e),
+            };
+            checker
+                .check(
+                    &|_| true,
+                    std::slice::from_ref(&contents),
+                    &r.label,
+                    &definition,
+                )
+                .map_err(|msg| {
+                    format!(
+                        "{}in {} rule {}: {msg}",
+                        r.extra
+                            .location
+                            .clone()
+                            .map(|l| format!("{l}: "))
+                            .unwrap_or_default(),
+                        r.rule_class,
+                        r.label.canonical_form()
+                    )
+                })?;
+        }
+        Ok(())
+    }
+
     fn package_group_contents(
         &self,
         group: &Label,
@@ -2420,6 +2639,10 @@ pub(crate) fn validate_execution_property_groups(
 }
 
 impl DepResolver for TargetResolver {
+    fn check_rule_allowlists(&self, rule: &RuleInstance) -> Result<(), String> {
+        self.evaluate_rule_allowlists(rule)
+    }
+
     fn map_platform_configuration(
         &self,
         cfg: &BuildConfigurationKey,
@@ -2530,6 +2753,66 @@ impl DepResolver for TargetResolver {
                     .map(|dependency| (attr.clone(), dependency))
             })
             .collect()
+    }
+
+    fn transitive_analysis_test_label_count(
+        &self,
+        label: &Label,
+        cfg: &BuildConfigurationKey,
+    ) -> Option<usize> {
+        // `RuleConfiguredTargetBuilder.transitiveLabels`: the labels of every attribute
+        // prerequisite that carries a `TransitiveLabelsInfo`, i.e. that was analyzed with
+        // `--evaluating_for_analysis_test`, plus the rule's own label.
+        let edges = self.prerequisite_edges.lock().unwrap();
+        // A rule transition records a target's edges under its pre-transition lookup key, while
+        // the edges to it carry the transitioned configuration: index lookup keys by the
+        // configured target they produced.
+        let mut lookup_keys: HashMap<(String, String), Vec<(String, String)>> = HashMap::new();
+        for (k, ct) in self.cache.lock().unwrap().iter() {
+            lookup_keys
+                .entry(key(&ct.label, &ct.configuration))
+                .or_default()
+                .push(k.clone());
+        }
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut visited: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        seen.insert(label.canonical_form());
+        let mut work = vec![(label.clone(), cfg.clone(), false)];
+        while let Some((l, c, inherited)) = work.pop() {
+            let k = key(&l, &c);
+            if !visited.insert(k.clone()) {
+                continue;
+            }
+            let mut keys = lookup_keys.get(&k).cloned().unwrap_or_default();
+            keys.push(k);
+            for lk in keys {
+                let Some(deps) = edges.get(&lk) else {
+                    continue;
+                };
+                for (dl, dc) in deps {
+                    // Generated files are analyzed in a configuration without the dependencies'
+                    // transitions; they and the rule generating them stand in for the
+                    // prerequisite of the (flagged) consumer.
+                    let generator = match self.generating_rule(dl) {
+                        Ok(Some(rule)) => Some(rule),
+                        _ => None,
+                    };
+                    let flagged = dc.bool_option("evaluating_for_analysis_test", false)
+                        || (inherited && *dc == c)
+                        || generator.is_some()
+                            && (c.bool_option("evaluating_for_analysis_test", false) || inherited);
+                    if !flagged {
+                        continue;
+                    }
+                    let is_file = generator.is_some();
+                    let dl = generator.unwrap_or_else(|| dl.clone());
+                    seen.insert(dl.canonical_form());
+                    work.push((dl, dc.clone(), inherited || is_file));
+                }
+            }
+        }
+        Some(seen.len())
     }
 
     fn repo_mapping_entries(&self, repo: &str) -> Vec<(String, String)> {
@@ -2808,10 +3091,28 @@ impl DepResolver for TargetResolver {
         dep: &ConfiguredTarget,
         private_attr_visibility_origin: Option<&Label>,
     ) -> Result<(), String> {
-        if let Some(owner) = self.stack.lock().unwrap().last().cloned() {
+        let (stack_owner, stack_depth) = {
+            let st = self.stack.lock().unwrap();
+            (st.last().cloned(), st.len())
+        };
+        if let Some(owner) = stack_owner {
             {
                 let mut e = self.edges.lock().unwrap();
                 let v = e.entry(owner.clone()).or_default();
+                if !v
+                    .iter()
+                    .any(|(l, c)| *l == dep.label && *c == dep.configuration)
+                {
+                    v.push((dep.label.clone(), dep.configuration.clone()));
+                }
+            }
+            let in_aspect = {
+                let ao = self.aspect_owners.lock().unwrap();
+                matches!(ao.last(), Some((_, depth)) if stack_depth == *depth)
+            };
+            if !in_aspect && !attr.starts_with('[') && !attr.starts_with('$') {
+                let mut pe = self.prerequisite_edges.lock().unwrap();
+                let v = pe.entry(owner.clone()).or_default();
                 if !v
                     .iter()
                     .any(|(l, c)| *l == dep.label && *c == dep.configuration)
@@ -2911,6 +3212,16 @@ impl DepResolver for TargetResolver {
                     ));
                 }
             }
+        }
+        if !self.validate_transitive_visibility(consumer, dep)? {
+            return Err(format!(
+                "{}Transitive visibility error: {} is not transitively visible from {}. {} inherits a transitive_visibility declaration from its package or one of its dependencies that does not allow {}",
+                prefix(),
+                dep.label.canonical_form(),
+                consumer.label.canonical_form(),
+                dep.label.canonical_form(),
+                consumer.label.canonical_form()
+            ));
         }
         // `package_group` prerequisite check (`CommonPrerequisiteValidator.validateDirectPrerequisiteForLocalFiles`):
         // a `package_group` may only appear in `visibility`, `includes`, or an attribute expecting
@@ -3169,7 +3480,10 @@ pub(crate) fn source_file_target_with_layout(
     );
     let mut groups = BTreeMap::new();
     groups.insert("default".to_string(), vec![art]);
-    ct.output_groups = zel_analysis::OutputGroupInfo { groups };
+    ct.output_groups = zel_analysis::OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     ct
 }
 

@@ -16,12 +16,11 @@ Remote caching / execution client, implemented from scratch with **no external c
 
 ## Not supported (deliberately, with explicit errors)
 
-* **TLS** — `grpcs://`, `https://`, `--tls_enabled`: a TLS stack cannot be written without crates; these are rejected with an
-  explanatory error. Use `grpc://` or `unix:` (e.g. behind a local TLS-terminating proxy).
+* TLS (`grpcs://`, `https://`, `--tls_certificate`) is implemented with `rustls` in `transport`; see its module docs.
 * `--google_credentials` (needs an OAuth2 token exchange over HTTPS) — rejected when a remote cache is configured. Use
   `--remote_header=Authorization=Bearer …` or `--credential_helper`.
 * **Compression** — `--remote_cache_compression` (zstd) and gRPC message compression: no pure-Rust implementation here; the flag
   produces a warning and blobs go uncompressed. Compressed gRPC replies are rejected.
 * HTTP/1.1 REST caches (`--remote_cache=http://…`), SHA-1/BLAKE3 digest functions (`--digest_function` accepts SHA256 and MD5),
-  `--remote_download_regex`, native OAuth, `--remote_grpc_log`, circuit breaker, lease extension, cache eviction retries.
+  native OAuth, `--remote_grpc_log`, lease extension, cache eviction retries.
 * `--watchfs` has no native file-watcher backend; see zel-skyframe.

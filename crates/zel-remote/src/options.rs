@@ -65,6 +65,26 @@ pub fn options_from_args(args: &[&str]) -> HashMap<String, Vec<String>> {
     m
 }
 
+/// `--remote_print_execution_messages` (Bazel's `ExecutionMessagePrintMode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ExecutionMessagePrintMode {
+    /// Print execution messages only on failure.
+    #[default]
+    Failure,
+    /// Print execution messages only on success.
+    Success,
+    /// Always print execution messages.
+    All,
+}
+
+impl ExecutionMessagePrintMode {
+    pub fn should_print_messages(self, success: bool) -> bool {
+        (!success && self == Self::Failure)
+            || (success && self == Self::Success)
+            || self == Self::All
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DownloadMode {
     /// Download all outputs of remotely executed / cached actions.
@@ -518,13 +538,24 @@ pub struct RemoteOptions {
     pub disk_cache_gc_idle_delay: Duration,
     pub upload_local_results: bool,
     pub accept_cached: bool,
+    /// `--experimental_remote_require_cached`: fail actions that are not cached.
+    pub require_cached: bool,
+    /// `--remote_download_symlink_template`: when non-empty, downloaded output files are replaced
+    /// by symlinks to this template (`{hash}` / `{size_bytes}` expanded).
+    pub download_symlink_template: String,
+    /// `--remote_print_execution_messages`.
+    pub print_execution_messages: ExecutionMessagePrintMode,
     pub download_mode: DownloadMode,
     pub headers: Vec<Header>,
     pub cache_headers: Vec<Header>,
     pub exec_headers: Vec<Header>,
     pub timeout: Duration,
+    /// `--remote_grpc_download_idle_timeout` (Bazel default 60s; zero disables).
+    pub grpc_download_idle_timeout: Duration,
     pub retries: u32,
     pub retry_max_delay: Duration,
+    /// `--experimental_circuit_breaker_strategy=failure`, shared by every client built from these options.
+    pub circuit_breaker: Option<std::sync::Arc<crate::circuit_breaker::FailureCircuitBreaker>>,
     /// `0` means unlimited connections (Bazel parity).
     pub max_connections: usize,
     /// `0` means unlimited concurrent streams per connection (Bazel default: 100).
@@ -579,13 +610,18 @@ impl Default for RemoteOptions {
             disk_cache_gc_idle_delay: Duration::from_secs(5 * 60),
             upload_local_results: true,
             accept_cached: true,
+            require_cached: false,
+            download_symlink_template: String::new(),
+            print_execution_messages: ExecutionMessagePrintMode::Failure,
             download_mode: DownloadMode::TopLevel,
             headers: vec![],
             cache_headers: vec![],
             exec_headers: vec![],
             timeout: Duration::from_secs(60),
+            grpc_download_idle_timeout: Duration::from_secs(60),
             retries: 5,
             retry_max_delay: Duration::from_secs(5),
+            circuit_breaker: None,
             max_connections: 100,
             max_concurrency_per_connection: 100,
             local_fallback: false,
@@ -626,9 +662,16 @@ impl Default for RemoteOptions {
     }
 }
 
-/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `1d` (bare numbers are seconds).
+/// Parses a Bazel duration flag value: `60`, `60s`, `5m`, `1h`, `500ms`, `500ns`, `1d` (bare numbers are seconds).
 pub fn parse_duration(s: &str) -> Result<Duration, String> {
     let s = s.trim();
+    if let Some(n) = s.strip_suffix("ns") {
+        let v: u64 = n
+            .trim()
+            .parse()
+            .map_err(|_| format!("Invalid duration: '{s}'"))?;
+        return Ok(Duration::from_nanos(v));
+    }
     let (num, mult_ms): (&str, f64) = if let Some(n) = s.strip_suffix("ms") {
         (n, 1.0)
     } else if let Some(n) = s.strip_suffix('s') {
@@ -779,6 +822,22 @@ impl RemoteOptions {
         };
         o.upload_local_results = b("remote_upload_local_results", true)?;
         o.accept_cached = b("remote_accept_cached", true)?;
+        if let Some(v) = src.last("remote_download_symlink_template") {
+            o.download_symlink_template = v;
+        }
+        o.require_cached = b("experimental_remote_require_cached", false)?;
+        if let Some(v) = src.last("remote_print_execution_messages") {
+            o.print_execution_messages = match v.to_ascii_lowercase().as_str() {
+                "failure" => ExecutionMessagePrintMode::Failure,
+                "success" => ExecutionMessagePrintMode::Success,
+                "all" => ExecutionMessagePrintMode::All,
+                _ => {
+                    return Err(format!(
+                        "While parsing option --remote_print_execution_messages={v}: Not a valid execution message print mode: '{v}' (should be failure, success or all)"
+                    ))
+                }
+            };
+        }
         o.local_fallback = b("remote_local_fallback", false)?;
         o.local_fallback_for_remote_cache =
             b("incompatible_remote_local_fallback_for_remote_cache", false)?;
@@ -875,6 +934,9 @@ impl RemoteOptions {
         for v in src.all("remote_exec_header") {
             o.exec_headers.push(parse_header("remote_exec_header", &v)?);
         }
+        if let Some(v) = src.last("remote_grpc_download_idle_timeout") {
+            o.grpc_download_idle_timeout = parse_duration(&v)?;
+        }
         if let Some(v) = src.last("remote_timeout") {
             o.timeout = parse_duration(&v)?;
         }
@@ -892,6 +954,33 @@ impl RemoteOptions {
         }
         if let Some(v) = src.last("remote_retry_max_delay") {
             o.retry_max_delay = parse_duration(&v)?;
+        }
+        // `CircuitBreakerFactory.createCircuitBreaker`: only strategy `failure` builds a breaker; an invalid value
+        // behaves as if the option was not set.
+        if src
+            .last("experimental_circuit_breaker_strategy")
+            .is_some_and(|v| v.eq_ignore_ascii_case("failure"))
+        {
+            let threshold = match src.last("experimental_remote_failure_rate_threshold") {
+                Some(v) => match v.trim().parse::<i32>() {
+                    Ok(n) if (0..=100).contains(&n) => n,
+                    _ => {
+                        return Err(format!(
+                            "While parsing option --experimental_remote_failure_rate_threshold={v}: '{v}' should be an integer in 0-100 range"
+                        ))
+                    }
+                },
+                None => 10,
+            };
+            // A zero or negative window counts calls for the whole build.
+            let window = match src.last("experimental_remote_failure_window_interval") {
+                Some(v) if v.trim().starts_with('-') => None,
+                Some(v) => Some(parse_duration(&v)?).filter(|d| !d.is_zero()),
+                None => Some(Duration::from_secs(60)),
+            };
+            o.circuit_breaker = Some(std::sync::Arc::new(
+                crate::circuit_breaker::FailureCircuitBreaker::new(threshold, window),
+            ));
         }
         if let Some(v) = src.last("remote_max_connections") {
             let n: i32 = v.parse().map_err(|_| {
@@ -1053,6 +1142,7 @@ impl RemoteOptions {
         RetryPolicy {
             max_retries: self.retries,
             max_delay: self.retry_max_delay,
+            circuit_breaker: self.circuit_breaker.clone(),
             ..Default::default()
         }
     }
@@ -1062,6 +1152,7 @@ impl RemoteOptions {
             instance_name: self.remote_instance_name.clone(),
             digest_fn: self.digest_fn,
             timeout: self.timeout,
+            download_idle_timeout: self.grpc_download_idle_timeout,
             retry: self.retry_policy(),
             tool_invocation_id: tool_invocation_id.to_string(),
             correlated_invocations_id: self
@@ -1466,6 +1557,36 @@ mod tests {
     }
 
     #[test]
+    fn circuit_breaker_flags() {
+        let build = |args: &[&str]| RemoteOptions::from_source(&options_from_args(args));
+        // Unset or an unknown strategy: no breaker.
+        assert!(build(&[]).unwrap().circuit_breaker.is_none());
+        assert!(build(&["--experimental_circuit_breaker_strategy=bogus"])
+            .unwrap()
+            .circuit_breaker
+            .is_none());
+        let o = build(&[
+            "--experimental_circuit_breaker_strategy=failure",
+            "--experimental_remote_failure_rate_threshold=20",
+            "--experimental_remote_failure_window_interval=-1s",
+        ])
+        .unwrap();
+        let b = o.circuit_breaker.clone().expect("breaker");
+        // 12 failures trip a 20% breaker, and the policy handed to clients shares it.
+        let policy = o.retry_policy();
+        for _ in 0..12 {
+            policy.record_call_failure();
+        }
+        assert_eq!(b.state(), crate::circuit_breaker::CircuitState::RejectCalls);
+        assert!(policy.circuit_rejection().is_some());
+        assert!(build(&[
+            "--experimental_circuit_breaker_strategy=failure",
+            "--experimental_remote_failure_rate_threshold=101",
+        ])
+        .is_err());
+    }
+
+    #[test]
     fn full_flag_parse() {
         let src = options_from_args(&[
             "--remote_cache=grpc://c:1",
@@ -1500,6 +1621,63 @@ mod tests {
         assert_eq!(o.digest_fn, DigestFn::Blake3);
         assert_eq!(o.default_exec_properties["OSFamily"], "linux");
         assert_eq!(o.disk_cache.as_deref(), Some("/tmp/dc"));
+    }
+
+    #[test]
+    fn require_cached_and_print_execution_messages() {
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(!o.require_cached);
+        assert_eq!(
+            o.print_execution_messages,
+            ExecutionMessagePrintMode::Failure
+        );
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--experimental_remote_require_cached",
+            "--remote_print_execution_messages=ALL",
+        ]))
+        .unwrap();
+        assert!(o.require_cached);
+        assert_eq!(o.print_execution_messages, ExecutionMessagePrintMode::All);
+        assert!(RemoteOptions::from_source(&options_from_args(&[
+            "--remote_print_execution_messages=never"
+        ]))
+        .is_err());
+        let m = ExecutionMessagePrintMode::Failure;
+        assert!(m.should_print_messages(false) && !m.should_print_messages(true));
+        let m = ExecutionMessagePrintMode::Success;
+        assert!(!m.should_print_messages(false) && m.should_print_messages(true));
+    }
+
+    #[test]
+    fn download_symlink_template_option() {
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_download_symlink_template=/cas/{hash}-{size_bytes}",
+        ]))
+        .unwrap();
+        assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_download_idle_timeout_option() {
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_secs(60));
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=5s",
+        ]))
+        .unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_secs(5));
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=0",
+        ]))
+        .unwrap();
+        assert_eq!(o.reapi_config("i").download_idle_timeout, Duration::ZERO);
+        let o = RemoteOptions::from_source(&options_from_args(&[
+            "--remote_grpc_download_idle_timeout=500ns",
+        ]))
+        .unwrap();
+        assert_eq!(o.grpc_download_idle_timeout, Duration::from_nanos(500));
     }
 
     #[test]

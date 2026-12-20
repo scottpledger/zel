@@ -302,6 +302,7 @@ impl Encode for Action {
         self.owner.encode(w)?;
         self.owner_kind.encode(w)?;
         self.owner_config.encode(w)?;
+        self.owner_is_tool.encode(w)?;
         self.mnemonic.encode(w)?;
         self.progress_message.encode(w)?;
         self.env.encode(w)?;
@@ -310,6 +311,7 @@ impl Encode for Action {
         self.tools.encode(w)?;
         self.outputs.encode(w)?;
         self.resource_set.encode(w)?;
+        self.execute_unconditionally.encode(w)?;
         self.use_default_shell_env.encode(w)?;
         self.action_env.encode(w)?;
         self.exec_group.encode(w)?;
@@ -342,6 +344,7 @@ impl Decode for Action {
             owner: Decode::decode(r)?,
             owner_kind: Decode::decode(r)?,
             owner_config: Decode::decode(r)?,
+            owner_is_tool: Decode::decode(r)?,
             mnemonic: Decode::decode(r)?,
             progress_message: Decode::decode(r)?,
             env: Decode::decode(r)?,
@@ -350,6 +353,7 @@ impl Decode for Action {
             tools: Decode::decode(r)?,
             outputs: Decode::decode(r)?,
             resource_set: Decode::decode(r)?,
+            execute_unconditionally: Decode::decode(r)?,
             use_default_shell_env: Decode::decode(r)?,
             action_env: Decode::decode(r)?,
             exec_group: Decode::decode(r)?,

@@ -564,6 +564,40 @@ pub struct MaterializeError {
     pub lost_path: Option<String>,
 }
 
+/// An in-flight execution of an action key; later concurrent spawns with the same key wait for
+/// it to finish (and upload its result) instead of executing again.
+struct InFlight {
+    /// Set once the first spawn missed the cache and is really executing (its result will be
+    /// uploaded); waiters only count as `deduplicated` in that case.
+    executed: std::sync::atomic::AtomicBool,
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+/// Registers the first execution of an action key; dropping it (after the result was uploaded
+/// or the execution failed) wakes up the deduplicated waiters.
+struct InFlightGuard<'a> {
+    runner: &'a RemoteSpawnRunner,
+    key: String,
+    entry: Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self.runner.in_flight.lock().unwrap();
+            if map
+                .get(&self.key)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.entry))
+            {
+                map.remove(&self.key);
+            }
+        }
+        *self.entry.done.lock().unwrap() = true;
+        self.entry.cv.notify_all();
+    }
+}
+
 struct RemoteAction {
     command_bytes: Vec<u8>,
     action_bytes: Vec<u8>,
@@ -612,6 +646,8 @@ pub struct RemoteSpawnRunner {
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
+    /// Action keys whose first execution is still running (`RemoteSpawnCache.inFlightExecutions`).
+    in_flight: Mutex<HashMap<String, Arc<InFlight>>>,
     command_mode: Mutex<Option<String>>,
     warnings: Mutex<Vec<String>>,
     pub stats: RemoteStats,
@@ -697,6 +733,7 @@ impl RemoteSpawnRunner {
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             command_mode: Mutex::new(None),
             warnings: Mutex::new(warnings),
             stats: RemoteStats::default(),
@@ -1039,11 +1076,38 @@ impl RemoteSpawnRunner {
                 out.push(MerkleInput::empty_dir(&tree_out));
             }
         }
-        if missing.is_empty() {
-            Ok(out)
-        } else {
-            Err(ActionBuildError::MissingInputs(missing))
+        if !missing.is_empty() {
+            return Err(ActionBuildError::MissingInputs(missing));
         }
+        if !spawn.path_mapper.is_noop() {
+            // Config-stripped paths: virtual inputs (rewritten parameter files) are part of the
+            // input tree, and every input is staged at its mapped path. Colliding inputs were
+            // checked to be identical when the mapper was created, so duplicates are dropped.
+            for v in &spawn.virtual_inputs {
+                let data = v.bytes().map_err(ActionBuildError::Io)?;
+                let executable = matches!(
+                    v,
+                    zel_sandbox::VirtualInput::Bytes {
+                        executable: true,
+                        ..
+                    } | zel_sandbox::VirtualInput::Path {
+                        executable: true,
+                        ..
+                    }
+                );
+                out.push(MerkleInput::bytes(
+                    v.exec_path().path_string(),
+                    data,
+                    executable,
+                ));
+            }
+            let mut seen = HashSet::new();
+            out.retain_mut(|i| {
+                i.path = map_exec_path(&spawn.path_mapper, &i.path);
+                seen.insert(i.path.clone())
+            });
+        }
+        Ok(out)
     }
 
     fn build_action(
@@ -1069,12 +1133,13 @@ impl RemoteSpawnRunner {
         for o in &spawn.outputs {
             let p = o.path_string().to_string();
             if out_dir_set.contains(&p) {
-                dirs.push(p)
+                dirs.push(map_exec_path(&spawn.path_mapper, &p))
             } else {
-                files.push(p)
+                files.push(map_exec_path(&spawn.path_mapper, &p))
             }
         }
         for d in out_dir_set {
+            let d = map_exec_path(&spawn.path_mapper, &d);
             if !dirs.contains(&d) {
                 dirs.push(d);
             }
@@ -1352,6 +1417,13 @@ impl RemoteSpawnRunner {
     }
 }
 
+/// Expands `{hash}` and `{size_bytes}` in `--remote_download_symlink_template`.
+pub(crate) fn expand_symlink_template(template: &str, d: &Digest) -> String {
+    template
+        .replace("{hash}", &d.hash)
+        .replace("{size_bytes}", &d.size_bytes.to_string())
+}
+
 struct StagedTreeOutput {
     rel_dir: String,
     subdirs: Vec<String>,
@@ -1451,7 +1523,17 @@ impl RemoteSpawnRunner {
                 files.push((f.path.clone(), f.contents.clone(), f.is_executable));
                 continue;
             }
-            if dl || digest.size_bytes == 0 {
+            if dl && digest.size_bytes > 0 && !self.opts.download_symlink_template.is_empty() {
+                // `--remote_download_symlink_template`: link instead of downloading.
+                unmaterialized_files.push(f.path.clone());
+                symlinks_to_plant.insert(
+                    f.path.clone(),
+                    (
+                        expand_symlink_template(&self.opts.download_symlink_template, &digest),
+                        crate::merkle::SymlinkKindHint::File,
+                    ),
+                );
+            } else if dl || digest.size_bytes == 0 {
                 let b = if digest.size_bytes == 0 {
                     Vec::new()
                 } else {
@@ -1502,7 +1584,18 @@ impl RemoteSpawnRunner {
                             r.exit_code,
                             cached,
                         );
-                        if dl || digest.size_bytes == 0 {
+                        if dl
+                            && digest.size_bytes > 0
+                            && !self.opts.download_symlink_template.is_empty()
+                        {
+                            tree_symlinks.push((
+                                path,
+                                expand_symlink_template(
+                                    &self.opts.download_symlink_template,
+                                    &digest,
+                                ),
+                            ));
+                        } else if dl || digest.size_bytes == 0 {
                             let b = if digest.size_bytes == 0 {
                                 Vec::new()
                             } else {
@@ -1714,6 +1807,7 @@ impl RemoteSpawnRunner {
             self.lazy.clone(),
             &fetch,
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
         .materialize(paths)
     }
 
@@ -1745,6 +1839,7 @@ impl RemoteSpawnRunner {
                     })
             }),
         )
+        .with_symlink_template(self.opts.download_symlink_template.clone())
     }
 
     fn materialize_inputs(&self, spawn: &Spawn, execroot: &Path) -> Result<(), MaterializeError> {
@@ -1829,6 +1924,7 @@ impl RemoteSpawnRunner {
                                     ar.output_directories.push(OutputDirectory {
                                         path: o,
                                         tree_digest: Some(td),
+                                        is_topologically_sorted: true,
                                         ..Default::default()
                                     });
                                 }
@@ -1900,6 +1996,7 @@ impl RemoteSpawnRunner {
                         ar.output_directories.push(OutputDirectory {
                             path: o,
                             tree_digest: Some(td),
+                            is_topologically_sorted: true,
                             ..Default::default()
                         });
                     }
@@ -1944,6 +2041,8 @@ impl RemoteSpawnRunner {
                 }
             }
         }
+        // Config-stripped paths: the cached result names the mapped output paths.
+        let ar = rewrite_result_paths(ar, |p| map_exec_path(&spawn.path_mapper, p));
         if disk {
             let dc = self.disk.as_ref().unwrap();
             let mut disk_ok = true;
@@ -2128,6 +2227,89 @@ impl RemoteSpawnRunner {
         fs: &dyn FileSystem,
         mode: &ExecMode,
     ) -> io::Result<SpawnResult> {
+        let deduplicated = std::cell::Cell::new(false);
+        let in_flight = std::cell::RefCell::new(None);
+        let mut result =
+            self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight)?;
+        // The spawn really executed (and uploads its result) unless it was served from a
+        // cache; only then may waiters reuse it as `deduplicated`.
+        if let Some(g) = in_flight.borrow_mut().take() {
+            if !result.runner_name.contains("cache hit") {
+                g.entry.executed.store(true, Ordering::SeqCst);
+            }
+        }
+        // A spawn that waited for an identical in-flight execution and then hit the result it
+        // uploaded reports `deduplicated` (`RemoteSpawnCache`).
+        if deduplicated.get()
+            && result.status == SpawnStatus::Success
+            && result.runner_name.contains("cache hit")
+        {
+            result.runner_name = "deduplicated".into();
+        }
+        Ok(result)
+    }
+
+    /// Waits for an identical in-flight execution, or registers this spawn as the in-flight one.
+    /// Only spawns with path mapping can share an action key (`LocalExecution.createIfDeduplicatable`).
+    fn begin_in_flight<'a>(
+        &'a self,
+        spawn: &Spawn,
+        ra: &RemoteAction,
+        mode: &ExecMode,
+        waited: &std::cell::Cell<bool>,
+    ) -> Option<InFlightGuard<'a>> {
+        let (remote_write, disk_write) = self.write_policy(spawn);
+        if spawn.path_mapper.is_noop() || !self.opts.accept_cached || !(remote_write || disk_write)
+        {
+            return None;
+        }
+        let key = ra.action_digest.hash.clone();
+        loop {
+            let existing = {
+                let mut map = self.in_flight.lock().unwrap();
+                match map.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let entry = Arc::new(InFlight {
+                            executed: std::sync::atomic::AtomicBool::new(false),
+                            done: Mutex::new(false),
+                            cv: std::sync::Condvar::new(),
+                        });
+                        map.insert(key.clone(), entry.clone());
+                        return Some(InFlightGuard {
+                            runner: self,
+                            key,
+                            entry,
+                        });
+                    }
+                }
+            };
+            let mut done = existing.done.lock().unwrap();
+            while !*done {
+                if mode.hooks.is_cancelled() {
+                    return None;
+                }
+                done = existing
+                    .cv
+                    .wait_timeout(done, std::time::Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            if existing.executed.load(Ordering::SeqCst) {
+                waited.set(true);
+            }
+        }
+    }
+
+    fn exec_ext_impl<'a>(
+        &'a self,
+        spawn: &Spawn,
+        execroot: &PathFragment,
+        fs: &dyn FileSystem,
+        mode: &ExecMode,
+        deduplicated: &std::cell::Cell<bool>,
+        in_flight_slot: &std::cell::RefCell<Option<InFlightGuard<'a>>>,
+    ) -> io::Result<SpawnResult> {
         let start = Instant::now();
         let root = PathBuf::from(execroot.path_string());
         if !self.has_cache() {
@@ -2145,6 +2327,11 @@ impl RemoteSpawnRunner {
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
             && !ra.scrubbed;
+        // `RemoteSpawnCache` (local execution + cache) deduplicates; remote execution leaves
+        // that to the executor.
+        if !will_exec_remotely {
+            *in_flight_slot.borrow_mut() = self.begin_in_flight(spawn, &ra, mode, deduplicated);
+        }
 
         if ra.scrubbed
             && mode.allow_remote_exec
@@ -2166,6 +2353,7 @@ impl RemoteSpawnRunner {
                     CacheHit::Disk(r) => (r, false, "disk cache hit"),
                     CacheHit::Remote(r) => (r, true, "remote cache hit"),
                 };
+                let r = unmap_result_paths(r, spawn);
                 // Cached non-zero exit codes or missing mandatory outputs are silent cache misses!
                 if r.exit_code != 0 || Self::validate_mandatory_outputs(&r, spawn).is_err() {
                     force_skip_cache_lookup = true;
@@ -2178,7 +2366,10 @@ impl RemoteSpawnRunner {
                             if is_remote_hit && staged.all_downloaded && self.write_policy(spawn).1
                             {
                                 if let Some(dc) = &self.disk {
-                                    if let Err(e) = dc.put_action_result(&ra.action_digest, &r) {
+                                    if let Err(e) = dc.put_action_result(
+                                        &ra.action_digest,
+                                        &map_result_paths(&r, spawn),
+                                    ) {
                                         disk_sync_err = Some(RemoteError::Io(e));
                                     }
                                 }
@@ -2307,6 +2498,15 @@ impl RemoteSpawnRunner {
 
         // 2. Remote execution (if enabled and permitted for this spawn).
         if will_exec_remotely {
+            if self.opts.require_cached {
+                return Ok(self.failed_with_code(
+                    "Action must be cached due to --experimental_remote_require_cached but it is not"
+                        .into(),
+                    start,
+                    SpawnStatus::ExecutionDenied,
+                    1,
+                ));
+            }
             let mut skip_cache = force_skip_cache_lookup
                 || !may_be_cached_remotely(spawn)
                 || has(spawn, "zel-rewind");
@@ -2337,9 +2537,12 @@ impl RemoteSpawnRunner {
                                 REMOTE_ERROR_EXIT_CODE,
                             ));
                         };
-                        if !resp.message.is_empty() {
-                            self.warn(resp.message.clone());
-                        }
+                        let r = unmap_result_paths(r, spawn);
+                        let print_message = !resp.message.is_empty()
+                            && self
+                                .opts
+                                .print_execution_messages
+                                .should_print_messages(r.exit_code == 0);
                         let cached = resp.cached_result;
                         // Cached non-zero exit code or missing mandatory output from Execute
                         // (`cached_result == true`) -> re-run once with `skip_cache_lookup = true`.
@@ -2367,7 +2570,7 @@ impl RemoteSpawnRunner {
                                 if mode.hooks.is_cancelled() || !mode.hooks.lock(r.exit_code) {
                                     return Err(zel_sandbox::cancelled_error());
                                 }
-                                let (stdout, stderr, all_downloaded) =
+                                let (stdout, mut stderr, all_downloaded) =
                                     match self.commit_staged_result(staged, spawn, &root) {
                                         Ok(v) => v,
                                         Err(e) => {
@@ -2379,6 +2582,15 @@ impl RemoteSpawnRunner {
                                             ));
                                         }
                                     };
+                                if print_message {
+                                    stderr.extend_from_slice(
+                                        format!(
+                                            "Remote server execution message: {}\n",
+                                            resp.message
+                                        )
+                                        .as_bytes(),
+                                    );
+                                }
                                 if let Some(cb) = &mode.hooks.stream_out {
                                     if !stdout.is_empty() {
                                         cb(&stdout);
@@ -2397,7 +2609,10 @@ impl RemoteSpawnRunner {
                                 if r.exit_code == 0 && all_downloaded && self.write_policy(spawn).1
                                 {
                                     if let Some(dc) = &self.disk {
-                                        let _ = dc.put_action_result(&ra.action_digest, &r);
+                                        let _ = dc.put_action_result(
+                                            &ra.action_digest,
+                                            &map_result_paths(&r, spawn),
+                                        );
                                     }
                                 }
                                 return Ok(SpawnResult {
@@ -2763,5 +2978,101 @@ mod expand_dir_cycle_tests {
         crate::merkle::remove_existing_entry(&s1).unwrap();
         crate::merkle::remove_existing_entry(&s2).unwrap();
         let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+/// Maps an exec-root relative path with `mapper` (identity for a no-op mapper).
+fn map_exec_path(mapper: &zel_sandbox::PathMapper, path: &str) -> String {
+    if mapper.is_noop() {
+        path.to_string()
+    } else {
+        mapper
+            .map(&zel_vfs::PathFragment::create(path))
+            .path_string()
+            .to_string()
+    }
+}
+
+/// `r` (with real output paths) as stored in the caches: with the mapped output paths.
+fn map_result_paths(r: &ActionResult, spawn: &Spawn) -> ActionResult {
+    if spawn.path_mapper.is_noop() {
+        return r.clone();
+    }
+    rewrite_result_paths(r.clone(), |p| map_exec_path(&spawn.path_mapper, p))
+}
+
+/// Applies `f` to every output path of `r`.
+fn rewrite_result_paths(mut r: ActionResult, f: impl Fn(&str) -> String) -> ActionResult {
+    for o in &mut r.output_files {
+        o.path = f(&o.path);
+    }
+    for d in &mut r.output_directories {
+        d.path = f(&d.path);
+    }
+    for s in r
+        .output_symlinks
+        .iter_mut()
+        .chain(r.output_file_symlinks.iter_mut())
+        .chain(r.output_directory_symlinks.iter_mut())
+    {
+        s.path = f(&s.path);
+    }
+    r
+}
+
+/// Inverse of the output mapping done when the action was built: results (cached or executed)
+/// name the mapped output paths, the rest of the runner works with the real ones.
+fn unmap_result_paths(r: ActionResult, spawn: &Spawn) -> ActionResult {
+    if spawn.path_mapper.is_noop() {
+        return r;
+    }
+    let reverse: HashMap<String, String> = spawn
+        .outputs
+        .iter()
+        .map(|o| o.path_string().to_string())
+        .chain(tree_outputs(spawn))
+        .map(|real| (map_exec_path(&spawn.path_mapper, &real), real))
+        .collect();
+    rewrite_result_paths(r, |p| {
+        reverse.get(p).cloned().unwrap_or_else(|| p.to_string())
+    })
+}
+
+#[cfg(test)]
+mod path_mapping_tests {
+    use super::*;
+
+    #[test]
+    fn map_result_paths_is_identity_without_mapper() {
+        let mut r = ActionResult::default();
+        r.output_files.push(OutputFile {
+            path: "bazel-out/k8-opt/bin/p/o.txt".into(),
+            ..Default::default()
+        });
+        let got = map_result_paths(&r, &Spawn::default());
+        assert_eq!(got.output_files[0].path, "bazel-out/k8-opt/bin/p/o.txt");
+    }
+
+    #[test]
+    fn results_round_trip_through_the_output_mapping() {
+        let mapper = zel_sandbox::PathMapper::Stripping {
+            output_root: zel_vfs::PathFragment::create("bazel-out"),
+        };
+        let spawn = Spawn {
+            outputs: vec![zel_vfs::PathFragment::create(
+                "bazel-out/k8-opt/bin/p/o.txt",
+            )],
+            path_mapper: mapper.clone(),
+            ..Default::default()
+        };
+        let mut r = ActionResult::default();
+        r.output_files.push(OutputFile {
+            path: "bazel-out/cfg/bin/p/o.txt".into(),
+            ..Default::default()
+        });
+        let real = unmap_result_paths(r, &spawn);
+        assert_eq!(real.output_files[0].path, "bazel-out/k8-opt/bin/p/o.txt");
+        let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
+        assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
 }

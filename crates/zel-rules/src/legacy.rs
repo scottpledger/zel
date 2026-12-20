@@ -70,6 +70,7 @@ pub(crate) fn analyze_legacy(
             }
             if let (Some(src), Some(dst)) = (src_artifacts.first(), out_artifacts.first()) {
                 actions.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: None,
                     owner: rule.label.clone(),
                     mnemonic: "CopyFile".to_string(),
                     progress_message: format!("Copying {} to {}", src.exec_path, dst.exec_path),
@@ -90,6 +91,8 @@ pub(crate) fn analyze_legacy(
                     java_compile: None,
                     deferred_command_line: None,
                     resource_set: Default::default(),
+                    execute_unconditionally: false,
+                    owner_is_tool: config.is_exec,
                 });
             }
         }
@@ -156,6 +159,7 @@ pub(crate) fn analyze_legacy(
                     }
                 }
                 actions.push(ActionAnalysisMetadata::SpawnAction {
+                    execution_platform: None,
                     owner: rule.label.clone(),
                     mnemonic: "Rustc".to_string(),
                     progress_message: format!("Compiling Rust {} {}", rule.rule_class, rule.label),
@@ -171,6 +175,8 @@ pub(crate) fn analyze_legacy(
                     java_compile: None,
                     deferred_command_line: None,
                     resource_set: Default::default(),
+                    execute_unconditionally: false,
+                    owner_is_tool: config.is_exec,
                 });
             } else {
                 actions.push(ActionAnalysisMetadata::FileWriteAction {
@@ -204,7 +210,10 @@ pub(crate) fn analyze_legacy(
         default_runfiles: Vec::new(),
         executable,
     };
-    ct.output_groups = OutputGroupInfo { groups };
+    ct.output_groups = OutputGroupInfo {
+        groups,
+        ..Default::default()
+    };
     ct.actions = actions;
     ct.is_test = rule.is_test_rule();
     ct.testonly = rule.testonly;

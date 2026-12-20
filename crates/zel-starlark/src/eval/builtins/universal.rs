@@ -439,6 +439,12 @@ pub fn eval_universal_function_with_semantics(
             }
             if let Value::ProviderInstance { provider_name, .. } = x {
                 attrs.retain(|name| !crate::platforms_api_guarded(provider_name, name, semantics));
+                if provider_name == "FeatureFlagInfo"
+                    && !attrs.iter().any(|a| a == "is_valid_value")
+                {
+                    attrs.push("is_valid_value".to_string());
+                    attrs.sort();
+                }
             }
             Ok(Some(Value::List(Arc::new(Mutex::new(
                 StarlarkList::new_in(
@@ -732,8 +738,9 @@ pub fn eval_universal_function_with_semantics(
                     fields,
                     provider_name,
                 } => {
-                    fields.contains_key(name)
-                        && !crate::platforms_api_guarded(provider_name, name, semantics)
+                    (fields.contains_key(name)
+                        && !crate::platforms_api_guarded(provider_name, name, semantics))
+                        || (provider_name == "FeatureFlagInfo" && name == "is_valid_value")
                 }
                 Value::Depset(_) => name == "to_list",
                 Value::Label(_) => {

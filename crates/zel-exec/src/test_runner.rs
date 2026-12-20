@@ -182,6 +182,8 @@ pub struct TestResult {
     pub remotely_cached: bool,
     pub is_remote_strategy: bool,
     pub runs: usize,
+    /// The effective shard count of the test (`TestParams.getShards()`): `0` unless sharded.
+    pub shard_count: u32,
     pub exit_code: i32,
     pub start_time_ms: u64,
     pub has_coverage: bool,
@@ -208,6 +210,29 @@ pub fn install_test_setup(dest: &Path) -> std::io::Result<()> {
         std::fs::create_dir_all(p)?;
     }
     std::fs::write(dest, TEST_SETUP_SH)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dest, std::fs::Permissions::from_mode(0o755))?;
+    }
+    Ok(())
+}
+
+/// Bazel's `tools/test/generate-xml.sh`, embedded verbatim.
+pub const GENERATE_XML_SH: &str = include_str!("../resources/generate-xml.sh");
+
+/// Writes `generate-xml.sh` to `dest` (executable) if it does not already have the right contents.
+pub fn install_xml_generator(dest: &Path) -> std::io::Result<()> {
+    if std::fs::read_to_string(dest)
+        .map(|c| c == GENERATE_XML_SH)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    if let Some(p) = dest.parent() {
+        std::fs::create_dir_all(p)?;
+    }
+    std::fs::write(dest, GENERATE_XML_SH)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -840,8 +865,88 @@ pub struct TestExec<'a> {
     pub cache_results: bool,
     /// An `exclusive` test needs the machine to itself, so its shards run one at a time.
     pub exclusive: bool,
+    /// The XML generator script (`$xml_generator_script`, `generate-xml.sh`) spawned to create a
+    /// `test.xml` when the test did not write one (`StandaloneTestStrategy.createXmlGeneratingSpawn`).
+    /// Without one the report is synthesized in-process.
+    pub xml_generator: Option<PathBuf>,
     /// Live output sink when `--test_output=streamed` is active.
     pub streamed_out: Option<zel_sandbox::StreamOutHook>,
+}
+
+/// Runs the XML generator as a real spawn (`StandaloneTestStrategy.createXmlGeneratingSpawn`):
+/// `generate-xml.sh <test.log> <test.xml> <duration seconds> <exit code>` with the test's
+/// environment plus `TEST_NAME`. Returns whether the spawn succeeded; the caller falls back to
+/// the in-process writer when it did not (e.g. no `bash` for the script).
+#[allow(clippy::too_many_arguments)]
+fn run_xml_generator_spawn(
+    spec: &TestSpec,
+    e: &TestExec,
+    test_env: &BTreeMap<String, String>,
+    dir: &Path,
+    shard: u32,
+    execroot: &PathFragment,
+    exit_code: i32,
+    dur_ms: u64,
+    fs: &dyn zel_vfs::FileSystem,
+) -> bool {
+    let Some(script) = e.xml_generator.as_ref() else {
+        return false;
+    };
+    let rel = |p: &Path| -> String {
+        p.strip_prefix(&spec.exec_root)
+            .map(s)
+            .unwrap_or_else(|_| s(p))
+    };
+    let mut argv = Vec::new();
+    if cfg!(windows) {
+        argv.push(crate::windows_env::resolve_bazel_sh(
+            None,
+            &spec.base_env.client_env,
+        ));
+    }
+    argv.push(s(script));
+    argv.push(rel(&dir.join("test.log")));
+    argv.push(rel(&dir.join("test.xml")));
+    argv.push((dur_ms / 1000).to_string());
+    argv.push(exit_code.to_string());
+    let mut env = test_env.clone();
+    env.insert("TEST_NAME".into(), spec.label.clone());
+    // The test env only carries the shard variables for a sharded action; the generator
+    // defaults them to 0 otherwise (`createXmlGeneratingSpawn`), so it adds no `_shard_` suffix.
+    if spec.shard_count > 1 {
+        env.insert("TEST_SHARD_INDEX".into(), shard.to_string());
+        env.insert("TEST_TOTAL_SHARDS".into(), spec.shard_count.to_string());
+    } else {
+        env.insert("TEST_SHARD_INDEX".into(), "0".into());
+        env.insert("TEST_TOTAL_SHARDS".into(), "0".into());
+    }
+    let mut info = e.execution_info.clone();
+    // The script is referenced by its host path rather than declared as an input, so a cached
+    // result would not notice a changed script: never cache this spawn.
+    info.insert("no-cache".to_string(), String::new());
+    let xml_spawn = Spawn {
+        mnemonic: "TestRunner".into(),
+        owner_label: spec.label.clone(),
+        argv,
+        env,
+        inputs: vec![PathFragment::create(&rel(&dir.join("test.log")))],
+        outputs: vec![PathFragment::create(&rel(&dir.join("test.xml")))],
+        optional_outputs: Vec::new(),
+        execution_info: info,
+        kill_delay: e.runtime.kill_delay,
+        client_env: Some(spec.base_env.client_env.clone()),
+        // `createXmlGeneratingSpawn` uses `SpawnAction.DEFAULT_RESOURCE_SET` (250 MB, 1 CPU), ignoring the
+        // test target's own `cpu:`/`resources:` entries.
+        local_resources: zel_sandbox::LocalResources(
+            crate::resources::ResourceSet::default_action().to_map(),
+        ),
+        ..Default::default()
+    };
+    let desc = format!("Testing {}", spec.label);
+    matches!(
+        e.runtime.execute(&xml_spawn, &desc, execroot, fs, e.reporter),
+        Ok(Ok(r)) if r.status == SpawnStatus::Success
+    )
 }
 
 fn run_attempt(
@@ -1003,6 +1108,11 @@ fn run_attempt(
         execution_info: info,
         kill_delay: exec.and_then(|e| e.runtime.kill_delay),
         client_env: Some(spec.base_env.client_env.clone()),
+        // The test's `cpu:N` / `resources:*` tags, enforced as cgroup limits for `TestRunner` when the
+        // mnemonic matches `--experimental_sandbox_enforce_resources_regexp`.
+        local_resources: zel_sandbox::LocalResources(
+            exec.map(|e| e.resources.to_map()).unwrap_or_default(),
+        ),
         ..Default::default()
     };
     let execroot = PathFragment::create(&s(&spec.exec_root));
@@ -1281,7 +1391,12 @@ fn run_attempt(
                     inputs: logged_test_inputs(spec, dir),
                     outputs: outputs_logged,
                     is_spawn: true,
-                    execution_info: e.execution_info.clone(),
+                    // The effective test timeout is a requirement of the test spawn itself.
+                    execution_info: {
+                        let mut info = e.execution_info.clone();
+                        info.insert("timeout".to_string(), spec.timeout_secs.to_string());
+                        info
+                    },
                     tool_inputs: Default::default(),
                 };
                 let res_info = zel_events::ActionResultInfo {
@@ -1336,10 +1451,19 @@ fn run_attempt(
                 }
             }
             if xml_generated {
-                write_writable_file(
-                    &xml,
-                    synthesize_xml_bytes(&spec.label, exit_code, timed_out, dur, &log).as_bytes(),
-                )?;
+                let spawned = match exec.filter(|e| e.xml_generator.is_some()) {
+                    Some(e) => run_xml_generator_spawn(
+                        spec, e, &sp.env, dir, shard, &execroot, exit_code, dur, &fs,
+                    ),
+                    None => false,
+                };
+                if !spawned || !xml.exists() {
+                    write_writable_file(
+                        &xml,
+                        synthesize_xml_bytes(&spec.label, exit_code, timed_out, dur, &log)
+                            .as_bytes(),
+                    )?;
+                }
             }
             Ok(AttemptResult {
                 exit_code,
@@ -1757,6 +1881,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
+        shard_count: spec.shard_count,
         exit_code: if overall.is_passed() {
             last_exit
         } else {
@@ -1916,6 +2041,7 @@ pub fn read_cache_status(dir: &Path) -> Option<TestResult> {
         remotely_cached: d.remotely_cached.unwrap_or(false),
         is_remote_strategy: d.is_remote_strategy.unwrap_or(false),
         runs: 1,
+        shard_count: 0,
         exit_code: d.exit_code.unwrap_or(0),
         start_time_ms: d.start_time_millis_epoch.unwrap_or(0).max(0) as u64,
         has_coverage: d.has_coverage.unwrap_or(false),

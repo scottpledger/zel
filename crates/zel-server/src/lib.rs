@@ -32,6 +32,7 @@ mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
 mod result_printer;
+mod scl_config;
 mod skymeld;
 pub mod sys;
 pub mod system_monitors;
@@ -306,7 +307,12 @@ pub struct BlazeRuntime {
     client_env: Mutex<Arc<BTreeMap<String, String>>>,
     /// Startup options of the command being dispatched (`OptionsParsed`).
     startup_options: Mutex<Vec<String>>,
+    /// `RunRequest.invocation_policy` of the running command (`GotOptionsEvent.invocationPolicy`).
+    invocation_policy: Mutex<String>,
     pub last_resolver: Mutex<Option<Arc<zel_rules::TargetResolver>>>,
+    /// `label@config` -> (rule class, action count) of every analyzed configured target, for
+    /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
+    pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -336,6 +342,11 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
                 Some("false" | "0" | "no" | "f" | "n")
             )
     }) && command != "clean"
+}
+
+thread_local! {
+    /// Set while a command re-runs with the flags a project file applied.
+    static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl BlazeRuntime {
@@ -593,7 +604,9 @@ impl BlazeRuntime {
             command_lock: Mutex::new(()),
             client_env: Mutex::new(Arc::new(BTreeMap::new())),
             startup_options: Mutex::new(Vec::new()),
+            invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
+            rule_action_counts: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
@@ -607,6 +620,13 @@ impl BlazeRuntime {
     /// The client environment of the running command (`CommandEnvironment.getClientEnv`).
     pub(crate) fn startup_options(&self) -> Vec<String> {
         self.startup_options
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    pub(crate) fn invocation_policy(&self) -> String {
+        self.invocation_policy
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone()
@@ -670,6 +690,10 @@ impl BlazeRuntime {
     pub(crate) fn invalidate_analysis_cache(&self) {
         self.bump_state_generation();
         *self.last_resolver.lock().unwrap() = None;
+        self.rule_action_counts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
     }
 
     /// Configures Skyframe's `DiffAwareness` according to `--watchfs` / `--nowatchfs`.
@@ -821,12 +845,26 @@ impl BlazeRuntime {
             .startup_options
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = startup.clone();
+        *self
+            .invocation_policy
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = req.invocation_policy.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
         }
         match zel_exec::digest::digest_function_from_startup_options(&startup) {
-            Ok(f) => zel_exec::digest::set_server_digest_function(f),
+            Ok(f) => {
+                zel_exec::digest::set_server_digest_function(f);
+                zel_vfs::set_digest_hash_attribute(
+                    startup
+                        .iter()
+                        .rev()
+                        .find_map(|a| a.strip_prefix("--unix_digest_hash_attribute_name="))
+                        .unwrap_or(""),
+                    f.digest_length(),
+                );
+            }
             Err(e) => {
                 let mut stderr = Vec::new();
                 writeln_bytes(&mut stderr, &format!("ERROR: {e}"));
@@ -1124,7 +1162,9 @@ impl BlazeRuntime {
             "dump" => self.cmd_dump(cmd_args, &mut stdout, &mut stderr),
             "config" => self.cmd_config(cmd_args, &mut stdout, &mut stderr),
             "print_action" => self.cmd_print_action(cmd_args, &mut stdout, &mut stderr),
-            "mobile-install" => self.cmd_mobile_install(cmd_args, &mut stdout, &mut stderr),
+            "mobile-install" => {
+                self.cmd_mobile_install(cmd_args, &mut stdout, &mut stderr, &mut exec_request)
+            }
             "clean" => {
                 *self.last_build_options.lock().unwrap() = None;
                 *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
@@ -1552,17 +1592,19 @@ impl BlazeRuntime {
         let has_explicit_inv_id = parsed
             .get_str("invocation_id")
             .is_some_and(|s| !s.is_empty());
+        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         let obs = observability::BuildObserver::new_with_fallback_invocation_id(
             Some(&parsed),
             command,
             &self.dirs.output_base.to_string(),
             self.dirs.workspace_dir.path_string(),
+            &working_dir,
             env_inv_id.as_deref(),
             &self.client_env(),
         );
         obs.set_skyframe_executor(self.skyframe.clone());
         obs.set_startup_options(&self.startup_options());
-        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
+        obs.set_invocation_policy(&self.invocation_policy());
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
             &self.dirs.workspace_dir.to_string(),
@@ -1822,13 +1864,29 @@ impl BlazeRuntime {
         stdout: &mut Vec<u8>,
         stderr: &mut Vec<u8>,
     ) -> ExitCode {
+        self.cmd_build_or_test_with_id(command, args, bep_args, stdout, stderr)
+            .0
+    }
+
+    /// As `cmd_build_or_test_with_bep_args`, also returning the command's invocation id.
+    pub(crate) fn cmd_build_or_test_with_id(
+        &self,
+        command: &str,
+        args: &[String],
+        bep_args: Option<&[String]>,
+        stdout: &mut Vec<u8>,
+        stderr: &mut Vec<u8>,
+    ) -> (ExitCode, String) {
         let (obs, debug_all_events) = self.start_build_observer(command, args, bep_args, stderr);
         let code = self
             .check_early_repo_and_downloader(command, args, stderr)
             .unwrap_or_else(|| {
                 self.cmd_build_or_test_inner(command, args, bep_args, stdout, stderr, &obs)
             });
-        self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr)
+        let id = obs.invocation_id().to_string();
+        let code =
+            self.finish_build_observer(&obs, debug_all_events, command, code, stdout, stderr);
+        (code, id)
     }
 
     fn cmd_build_or_test_inner(
@@ -1849,6 +1907,40 @@ impl BlazeRuntime {
             }
         };
         zel_exec::layout::set_bzlmod_enabled(exec_phase::opt_bool(&parsed, "enable_bzlmod", true));
+        // `Project.applySclConfig`: a `PROJECT.scl` buildable unit contributes flags; the command
+        // is parsed again with them applied.
+        if matches!(command, "build" | "test" | "run" | "coverage")
+            && self.in_workspace()
+            && !PROJECT_FLAGS_APPLIED.with(|c| c.get())
+        {
+            match self.resolve_project_flags(command, &parsed) {
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+                Ok((flags, messages)) => {
+                    for m in messages {
+                        match m {
+                            zel_rules::project_flags::Message::Info(m) => {
+                                writeln_bytes(stderr, &format!("INFO: {m}"))
+                            }
+                            zel_rules::project_flags::Message::Warn(m) => {
+                                writeln_bytes(stderr, &format!("WARNING: {m}"))
+                            }
+                        }
+                    }
+                    if !flags.is_empty() {
+                        let new_args = scl_config::splice_flags(args, &flags);
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(true));
+                        let code = self.cmd_build_or_test_inner(
+                            command, &new_args, bep_args, stdout, stderr, obs,
+                        );
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(false));
+                        return code;
+                    }
+                }
+            }
+        }
         if let Err(e) = exec_phase::validate_exec_options(&parsed) {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
             // `ExecutionTool` fails to set up the executor after analysis: the usual build
@@ -4073,6 +4165,11 @@ impl BlazeRuntime {
             if build_out.success {
                 if pattern_errors {
                     writeln_bytes(stderr, "ERROR: command succeeded, but there were errors parsing the target pattern");
+                } else if analysis_failed && analysis.loading_failed {
+                    writeln_bytes(
+                        stderr,
+                        "ERROR: command succeeded, but there were loading phase errors",
+                    );
                 } else if analysis_failed {
                     writeln_bytes(
                         stderr,

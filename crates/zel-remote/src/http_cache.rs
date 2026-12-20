@@ -356,6 +356,32 @@ pub struct HttpCacheClient {
     warned_plaintext_creds: AtomicBool,
     warnings: Mutex<Vec<String>>,
     present_digests: Mutex<HashSet<Digest>>,
+    /// Idle persistent HTTP/1.1 connections reused across requests.
+    pool: Mutex<Vec<PooledConn>>,
+}
+
+/// Idle connections older than this are closed instead of reused (servers and proxies typically drop
+/// idle keep-alive connections after a few seconds to a minute).
+const POOL_IDLE_LIMIT: Duration = Duration::from_secs(20);
+
+/// Idle connections kept when `max_connections` is unlimited (0).
+const MAX_IDLE_UNLIMITED: usize = 256;
+
+struct PooledConn {
+    reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+    shutdown: Arc<dyn Fn() + Send + Sync>,
+    idle_since: Instant,
+}
+
+impl Drop for HttpCacheClient {
+    fn drop(&mut self) {
+        if let Ok(pool) = self.pool.get_mut() {
+            for c in pool.drain(..) {
+                (c.shutdown)();
+            }
+        }
+    }
 }
 
 impl HttpCacheClient {
@@ -369,6 +395,7 @@ impl HttpCacheClient {
             warned_plaintext_creds: AtomicBool::new(false),
             warnings: Mutex::new(Vec::new()),
             present_digests: Mutex::new(HashSet::new()),
+            pool: Mutex::new(Vec::new()),
         }
     }
 
@@ -454,6 +481,72 @@ impl HttpCacheClient {
         }
     }
 
+    /// Takes an idle keep-alive connection from the pool (dropping ones idle for too long), or dials a
+    /// new one. The flag says whether the connection was reused.
+    fn checkout(
+        &self,
+        allow_pooled: bool,
+    ) -> std::result::Result<(PooledConn, bool), HttpAttemptError> {
+        if allow_pooled {
+            loop {
+                let pooled = self.pool.lock().unwrap().pop();
+                match pooled {
+                    Some(c) if c.idle_since.elapsed() > POOL_IDLE_LIMIT => (c.shutdown)(),
+                    Some(c) => return Ok((c, true)),
+                    None => break,
+                }
+            }
+        }
+        let transport = self
+            .connector
+            .connect_with_timeout(self.cfg.timeout)
+            .map_err(|e| HttpAttemptError::Io(normalize_timeout_io_error(e, false)))?;
+        Ok((
+            PooledConn {
+                reader: transport.reader,
+                writer: transport.writer,
+                shutdown: Arc::from(transport.shutdown),
+                idle_since: Instant::now(),
+            },
+            false,
+        ))
+    }
+
+    /// Returns a healthy connection to the pool (at most `max_connections` are kept idle).
+    fn checkin(&self, mut conn: PooledConn) {
+        conn.idle_since = Instant::now();
+        let mut pool = self.pool.lock().unwrap();
+        // `0` means unlimited (`--remote_max_connections=0`); keep a generous bounded idle set then.
+        let cap = if self.cfg.max_connections == 0 {
+            MAX_IDLE_UNLIMITED
+        } else {
+            self.cfg.max_connections
+        };
+        if pool.len() < cap {
+            pool.push(conn);
+        } else {
+            drop(pool);
+            (conn.shutdown)();
+        }
+    }
+
+    /// Errors that suggest a reused connection died while idle: closed or reset by the peer, or silently
+    /// dropped (blackholed) so the first request on it times out. Only reused connections are retried,
+    /// and only once on a fresh connection, so a genuinely slow server costs at most one extra timeout.
+    fn is_stale_connection_error(e: &HttpAttemptError) -> bool {
+        match e {
+            HttpAttemptError::Io(e) | HttpAttemptError::UploadTimeout(e) => matches!(
+                e.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::TimedOut
+            ),
+            HttpAttemptError::Fatal(_) => false,
+        }
+    }
+
     fn send_once(
         &self,
         method: &str,
@@ -465,13 +558,45 @@ impl HttpCacheClient {
         let hdrs = self
             .collect_headers(extra_headers)
             .map_err(HttpAttemptError::Fatal)?;
-        let is_upload = method.eq_ignore_ascii_case("PUT");
+        // After a stale pooled connection only a freshly dialed one is used, so one request waits out
+        // at most one extra timeout.
+        let mut allow_pooled = true;
+        loop {
+            let (mut conn, reused) = self.checkout(allow_pooled)?;
+            match self.exchange(&mut conn, method, path, body, &hdrs) {
+                Ok((resp, reusable)) => {
+                    if reusable {
+                        self.checkin(conn);
+                    } else {
+                        (conn.shutdown)();
+                    }
+                    return Ok(resp);
+                }
+                Err(e) => {
+                    (conn.shutdown)();
+                    // A pooled connection the server closed while idle fails before any response
+                    // byte: retry on a fresh connection without consuming a retry attempt.
+                    if reused && Self::is_stale_connection_error(&e) {
+                        allow_pooled = false;
+                        continue;
+                    }
+                    return Err(e);
+                }
+            }
+        }
+    }
 
-        let mut transport = self
-            .connector
-            .connect_with_timeout(self.cfg.timeout)
-            .map_err(|e| HttpAttemptError::Io(normalize_timeout_io_error(e, false)))?;
-        let shutdown: Arc<dyn Fn() + Send + Sync> = Arc::from(transport.shutdown);
+    /// One request/response on `conn`. The flag says whether the connection can serve another request.
+    fn exchange(
+        &self,
+        conn: &mut PooledConn,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+        hdrs: &[(String, String)],
+    ) -> std::result::Result<(HttpRawResponse, bool), HttpAttemptError> {
+        let is_upload = method.eq_ignore_ascii_case("PUT");
+        let shutdown = conn.shutdown.clone();
         let watch_guard = if self.cfg.timeout.is_zero() {
             None
         } else {
@@ -480,8 +605,9 @@ impl HttpCacheClient {
         let tracker = watch_guard.as_ref().map(|g| &*g.tracker);
 
         let authority = self.connector.authority();
+        // HTTP/1.1 connections are persistent by default (`HttpClientCodec` + a channel pool in Bazel).
         let mut req_head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nUser-Agent: bazel/zel\r\nConnection: close\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nUser-Agent: bazel/zel\r\n"
         );
         if let Some(b) = body {
             req_head.push_str(&format!(
@@ -489,14 +615,14 @@ impl HttpCacheClient {
                 b.len()
             ));
         }
-        for (k, v) in &hdrs {
+        for (k, v) in hdrs {
             req_head.push_str(&format!("{k}: {v}\r\n"));
         }
         req_head.push_str("\r\n");
 
         let write_res = {
             let mut writer = TimedWriter {
-                inner: &mut *transport.writer,
+                inner: &mut *conn.writer,
                 tracker,
             };
             writer.write_all(req_head.as_bytes()).and_then(|_| {
@@ -510,7 +636,6 @@ impl HttpCacheClient {
             let timed_out = tracker.is_some_and(IdleTracker::is_timed_out)
                 || e.kind() == io::ErrorKind::TimedOut;
             drop(watch_guard);
-            shutdown();
             if timed_out {
                 return Err(self.timeout_error(is_upload, path));
             }
@@ -519,16 +644,15 @@ impl HttpCacheClient {
 
         let read_res = {
             let mut reader = TimedReader {
-                inner: &mut *transport.reader,
+                inner: &mut *conn.reader,
                 tracker,
             };
             read_http_response(&mut reader)
         };
         let watchdog_fired = tracker.is_some_and(IdleTracker::is_timed_out);
         drop(watch_guard);
-        shutdown();
         match read_res {
-            Ok(resp) if !watchdog_fired => Ok(resp),
+            Ok((resp, reusable)) if !watchdog_fired => Ok((resp, reusable)),
             Ok(_) => Err(self.timeout_error(is_upload, path)),
             Err(e) if watchdog_fired || e.kind() == io::ErrorKind::TimedOut => {
                 Err(self.timeout_error(is_upload, path))
@@ -553,12 +677,18 @@ impl HttpCacheClient {
                     "Interrupted",
                 )));
             }
+            // `Retrier.execute`: an open circuit breaker rejects the call without sending it.
+            if let Some(rejected) = self.cfg.retry.circuit_rejection() {
+                return Err(RemoteError::Grpc(rejected));
+            }
             match self.send_once(method, path, body, extra_headers) {
                 Ok((status, hdrs, resp_body)) => {
                     if status == 401 && !refreshed_auth {
                         if let Some(creds) = &self.cfg.credentials {
                             refreshed_auth = true;
                             creds.refresh().map_err(|e| {
+                                // The request was sent and failed.
+                                self.cfg.retry.record_call_failure();
                                 if e.is_helper_error() {
                                     RemoteError::Grpc(GrpcStatus::credential_helper(e.to_string()))
                                 } else {
@@ -571,18 +701,34 @@ impl HttpCacheClient {
                             continue;
                         }
                     }
-                    if Self::is_retriable_http_status(status)
-                        && attempt < self.cfg.retry.max_retries
-                    {
-                        std::thread::sleep(self.cfg.retry.delay(attempt));
-                        attempt += 1;
-                        continue;
+                    if Self::is_retriable_http_status(status) {
+                        // A retriable HTTP status is a failed attempt for the circuit breaker.
+                        self.cfg.retry.record_call_failure();
+                        if attempt < self.cfg.retry.max_retries {
+                            std::thread::sleep(self.cfg.retry.delay(attempt));
+                            attempt += 1;
+                            continue;
+                        }
+                    } else if (200..300).contains(&status) || matches!(status, 304 | 404) {
+                        // Hits and plain cache misses.
+                        self.cfg.retry.record_call_success();
+                    } else {
+                        // 400/401/403/... are rejected requests: the callers turn them into errors.
+                        self.cfg.retry.record_call_failure();
                     }
                     return Ok((status, hdrs, resp_body));
                 }
-                Err(HttpAttemptError::Fatal(e)) => return Err(e),
-                Err(HttpAttemptError::UploadTimeout(e)) => return Err(RemoteError::Io(e)),
+                Err(HttpAttemptError::Fatal(e)) => {
+                    // Credential failures are permanent failures that still count for the breaker.
+                    self.cfg.retry.record_call_failure();
+                    return Err(e);
+                }
+                Err(HttpAttemptError::UploadTimeout(e)) => {
+                    self.cfg.retry.record_call_failure();
+                    return Err(RemoteError::Io(e));
+                }
                 Err(HttpAttemptError::Io(e)) => {
+                    self.cfg.retry.record_call_failure();
                     if Self::is_retriable_io_error(&e) && attempt < self.cfg.retry.max_retries {
                         std::thread::sleep(self.cfg.retry.delay(attempt));
                         attempt += 1;
@@ -763,7 +909,9 @@ fn decode_response_body(
 
 type HttpRawResponse = (u16, Vec<(String, String)>, Vec<u8>);
 
-fn read_http_response(reader: &mut dyn Read) -> io::Result<HttpRawResponse> {
+/// Reads one response. The flag is true when the connection can carry another request: the body was
+/// delimited (no read-to-EOF), nothing extra was buffered, and the server did not ask to close.
+fn read_http_response(reader: &mut dyn Read) -> io::Result<(HttpRawResponse, bool)> {
     let mut br = BufReader::new(reader);
     let mut status_line = String::new();
     let n = br.read_line(&mut status_line)?;
@@ -784,6 +932,9 @@ fn read_http_response(reader: &mut dyn Read) -> io::Result<HttpRawResponse> {
             )
         })?;
 
+    let http10 = status_line.contains("HTTP/1.0");
+    let mut conn_close = false;
+    let mut conn_keep_alive = false;
     let mut headers = Vec::new();
     let mut content_length: Option<usize> = None;
     let mut chunked = false;
@@ -805,6 +956,12 @@ fn read_http_response(reader: &mut dyn Read) -> io::Result<HttpRawResponse> {
             let val = v.trim().to_string();
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = val.parse().ok();
+            } else if key.eq_ignore_ascii_case("connection") {
+                for tok in val.split(',') {
+                    let tok = tok.trim();
+                    conn_close |= tok.eq_ignore_ascii_case("close");
+                    conn_keep_alive |= tok.eq_ignore_ascii_case("keep-alive");
+                }
             } else if key.eq_ignore_ascii_case("transfer-encoding")
                 && val.to_ascii_lowercase().contains("chunked")
             {
@@ -814,9 +971,14 @@ fn read_http_response(reader: &mut dyn Read) -> io::Result<HttpRawResponse> {
         }
     }
 
+    let persistent = !conn_close && (!http10 || conn_keep_alive);
     if status == 204 || status == 304 {
-        return Ok((status, headers, Vec::new()));
+        return Ok((
+            (status, headers, Vec::new()),
+            persistent && br.buffer().is_empty(),
+        ));
     }
+    let delimited = chunked || content_length.is_some();
 
     let body = if chunked {
         let mut out = Vec::new();
@@ -854,7 +1016,8 @@ fn read_http_response(reader: &mut dyn Read) -> io::Result<HttpRawResponse> {
         out
     };
 
-    Ok((status, headers, body))
+    let reusable = persistent && delimited && br.buffer().is_empty();
+    Ok(((status, headers, body), reusable))
 }
 
 #[cfg(test)]
@@ -872,6 +1035,168 @@ mod tests {
         fn refresh(&self) -> std::result::Result<(), CredentialError> {
             Ok(())
         }
+    }
+
+    /// Serves `GET` requests with a 4-byte body on every accepted connection, looping over requests;
+    /// closes after the first response when `close_after_first`. Returns the accept counter.
+    fn keep_alive_server(
+        port_tx: std::sync::mpsc::Sender<u16>,
+        close_after_first: bool,
+    ) -> Arc<Mutex<u32>> {
+        keep_alive_server_with(port_tx, close_after_first, 200, false)
+    }
+
+    /// Answers every request with `status`; returns the request counter.
+    fn keep_alive_server_status(
+        port_tx: std::sync::mpsc::Sender<u16>,
+        status: u16,
+    ) -> Arc<Mutex<u32>> {
+        keep_alive_server_with(port_tx, false, status, true)
+    }
+
+    fn keep_alive_server_with(
+        port_tx: std::sync::mpsc::Sender<u16>,
+        close_after_first: bool,
+        status: u16,
+        count_requests: bool,
+    ) -> Arc<Mutex<u32>> {
+        let accepts = Arc::new(Mutex::new(0u32));
+        let counter = accepts.clone();
+        std::thread::spawn(move || {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            port_tx.send(listener.local_addr().unwrap().port()).unwrap();
+            for stream in listener.incoming().flatten() {
+                if !count_requests {
+                    *counter.lock().unwrap() += 1;
+                }
+                let counter = counter.clone();
+                std::thread::spawn(move || {
+                    let mut br = BufReader::new(&stream);
+                    loop {
+                        let mut line = String::new();
+                        if br.read_line(&mut line).unwrap_or(0) == 0 {
+                            return;
+                        }
+                        loop {
+                            let mut h = String::new();
+                            if br.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                                break;
+                            }
+                        }
+                        if count_requests {
+                            *counter.lock().unwrap() += 1;
+                        }
+                        let mut w = &stream;
+                        let _ = w.write_all(
+                            format!("HTTP/1.1 {status} X\r\nContent-Length: 4\r\n\r\nabcd")
+                                .as_bytes(),
+                        );
+                        if close_after_first {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        accepts
+    }
+
+    fn keep_alive_client(port: u16) -> HttpCacheClient {
+        HttpCacheClient::new(
+            Arc::new(TcpConnector::new(
+                "127.0.0.1".into(),
+                port,
+                Duration::from_secs(5),
+            )),
+            HttpCacheConfig {
+                uri: format!("http://127.0.0.1:{port}"),
+                prefix: String::new(),
+                tls: false,
+                digest_fn: DigestFn::Sha256,
+                timeout: Duration::from_secs(5),
+                // No retries: reconnecting after a stale pooled connection must not need one.
+                retry: RetryPolicy {
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                max_connections: 4,
+                headers: vec![],
+                credentials: None,
+                verify_downloads: false,
+            },
+        )
+    }
+
+    #[test]
+    fn open_circuit_breaker_stops_http_requests() {
+        // 503 is a retriable status; 403 is a rejected request. Both count as failed calls.
+        for status in [503, 403] {
+            open_circuit_breaker_stops_http_requests_with(status);
+        }
+    }
+
+    fn open_circuit_breaker_stops_http_requests_with(status: u16) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accepts = keep_alive_server_status(tx, status);
+        let port = rx.recv().unwrap();
+        let mut client = keep_alive_client(port);
+        client.cfg.retry.max_retries = 0;
+        client.cfg.retry.circuit_breaker = Some(Arc::new(
+            crate::circuit_breaker::FailureCircuitBreaker::with_minimums(10, None, 100, 3),
+        ));
+        let d = Digest {
+            hash: format!("{:064x}", 7),
+            size_bytes: 4,
+        };
+        // Every 503 is a failed call: the breaker opens after three.
+        for _ in 0..3 {
+            assert!(client.download_blob(&d).is_err());
+        }
+        let hits_before = *accepts.lock().unwrap();
+        match client.download_blob(&d) {
+            Err(RemoteError::Grpc(st)) => {
+                assert!(st.circuit_breaker_rejected, "{st:?}")
+            }
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert_eq!(*accepts.lock().unwrap(), hits_before, "nothing was sent");
+        assert_eq!(hits_before, 3);
+    }
+
+    #[test]
+    fn keep_alive_connection_is_reused_across_requests() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accepts = keep_alive_server(tx, false);
+        let client = keep_alive_client(rx.recv().unwrap());
+        for i in 0..5 {
+            let d = Digest {
+                hash: format!("{i:064x}"),
+                size_bytes: 4,
+            };
+            assert_eq!(client.download_blob(&d).unwrap(), b"abcd");
+        }
+        assert_eq!(
+            *accepts.lock().unwrap(),
+            1,
+            "one TCP connection serves every request"
+        );
+    }
+
+    #[test]
+    fn stale_pooled_connection_is_replaced_without_consuming_a_retry() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let accepts = keep_alive_server(tx, true);
+        let client = keep_alive_client(rx.recv().unwrap());
+        for i in 0..3 {
+            let d = Digest {
+                hash: format!("{i:064x}"),
+                size_bytes: 4,
+            };
+            // The server closes after each response without `Connection: close`: the pooled
+            // connection is dead on reuse and a fresh one is dialed transparently (max_retries = 0).
+            assert_eq!(client.download_blob(&d).unwrap(), b"abcd");
+        }
+        assert_eq!(*accepts.lock().unwrap(), 3);
     }
 
     #[test]

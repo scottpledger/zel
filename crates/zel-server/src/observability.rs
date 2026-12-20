@@ -46,6 +46,23 @@ struct ActionSpan {
     outputs: Vec<String>,
 }
 
+/// `AggregatedCriticalPath.toString()`: the total, the `Remote` spawn metrics (zel runs nothing
+/// remotely, so every share is `0.00%`, or `N/A` for a zero total) and one line per component,
+/// the last action first.
+fn aggregated_critical_path_text(total_ns: i64, components: &[String]) -> String {
+    let total_ms = total_ns / 1_000_000;
+    let pct = if total_ms == 0 { "N/A" } else { "0.00%" };
+    let mut sb = format!(
+        "Critical Path: {:.2}s, Remote ({pct} of the time): [queue: {pct}, setup: {pct}, process: {pct}]",
+        total_ms as f64 / 1000.0
+    );
+    for c in components {
+        sb.push_str("\n  ");
+        sb.push_str(c);
+    }
+    sb
+}
+
 /// Removes `, Critical Path: <n>s` from every `INFO: Elapsed time: ...` line of `text`.
 fn strip_critical_path_item(text: &str) -> String {
     text.split_inclusive('\n')
@@ -418,7 +435,9 @@ pub(crate) struct BuildObserver {
     /// `--experimental_record_skyframe_metrics`.
     record_skyframe_metrics: bool,
     /// `PackageMetricsModule` recorder, when `--experimental_publish_package_metrics_in_bep`.
-    package_metrics: Option<crate::package_metrics::SharedRecorder>,
+    package_metrics: crate::package_metrics::SharedRecorder,
+    /// `--experimental_publish_package_metrics_in_bep`.
+    publish_package_metrics: bool,
     /// `NetworkMetricsCollector` for this command (where the platform has counters).
     network: std::sync::Mutex<Option<crate::network_metrics::NetworkUsage>>,
     /// Worker pool counters at command start (`WorkerPoolStats` are per invocation).
@@ -446,6 +465,8 @@ pub(crate) struct BuildObserver {
     initial_args: std::sync::Mutex<Vec<String>>,
     /// Startup options the client sent (`OptionsParsed.startup_options`).
     startup_options: std::sync::Mutex<Vec<String>>,
+    /// `--invocation_policy` the client sent, as given.
+    invocation_policy: std::sync::Mutex<String>,
     initial_workspace_dir: std::sync::Mutex<String>,
     initial_working_dir: std::sync::Mutex<String>,
     initial_server_pid: std::sync::atomic::AtomicU32,
@@ -611,15 +632,45 @@ impl ActionListener for ActionObserver {
                 fd.as_ref(),
             ));
         }
-        if let (Some(log), true) = (&self.exec_log, a.is_spawn) {
+        // An action-cache hit runs no spawn, so it has no log entry.
+        let ran_spawn = !(r.cache_hit && r.runner.is_none());
+        if let (Some(log), true) = (&self.exec_log, a.is_spawn && ran_spawn) {
+            // Digests and symlink targets come from the files as they are on disk now (inputs
+            // were materialized for the spawn, outputs were just produced).
+            let execroot = self.execroot.lock().unwrap().clone();
+            let digest_fn = zel_exec::digest::server_digest_function();
+            let describe = |path: &str, is_tool: bool| -> SpawnFile {
+                let mut f = SpawnFile {
+                    path: path.to_string(),
+                    is_tool,
+                    ..Default::default()
+                };
+                if execroot.is_empty() {
+                    return f;
+                }
+                let full = std::path::Path::new(&execroot).join(path);
+                // Follow symlinks: execroot inputs are usually links to the real files, and
+                // only a link that cannot be resolved is recorded by its target.
+                match std::fs::metadata(&full) {
+                    Ok(m) if m.is_file() => {
+                        if let Ok(h) = digest_fn.hex_file(&full) {
+                            f.hash = h;
+                            f.size = m.len() as i64;
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(t) = std::fs::read_link(&full) {
+                            f.symlink_target = t.to_string_lossy().into_owned();
+                        }
+                    }
+                    _ => {}
+                }
+                f
+            };
             let files = |paths: &[(String, bool)]| -> Vec<SpawnFile> {
                 paths
                     .iter()
-                    .map(|(p, _)| SpawnFile {
-                        path: p.clone(),
-                        is_tool: a.tool_inputs.contains(p),
-                        ..Default::default()
-                    })
+                    .map(|(p, _)| describe(p, a.tool_inputs.contains(p)))
                     .collect()
             };
             let (remotable, cacheable, remote_cacheable) =
@@ -630,29 +681,33 @@ impl ActionListener for ActionObserver {
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
                 listed_outputs: a.outputs.clone(),
-                actual_outputs: if r.success {
-                    a.outputs
-                        .iter()
-                        .map(|p| SpawnFile {
-                            path: p.clone(),
-                            ..Default::default()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                // The outputs that actually exist, whether or not the spawn succeeded.
+                actual_outputs: a
+                    .outputs
+                    .iter()
+                    .filter(|p| {
+                        !execroot.is_empty()
+                            && std::fs::symlink_metadata(std::path::Path::new(&execroot).join(p))
+                                .is_ok()
+                    })
+                    .map(|p| describe(p, false))
+                    .collect(),
                 remotable,
                 cacheable,
                 remote_cacheable,
+                timeout_millis: zel_events::exec_log::timeout_millis(&a.execution_info),
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
-                runner: if r.cache_hit {
-                    "remote cache hit".into()
-                } else {
-                    r.runner.clone().unwrap_or_else(|| "local".into())
+                // The runner is the spawn runner's own name, which already distinguishes
+                // `disk cache hit` from `remote cache hit`.
+                runner: match (&r.runner, r.cache_hit) {
+                    (Some(n), _) if !n.is_empty() => n.clone(),
+                    _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if r.exit_code == 0 {
+                status: if !r.spawn_status.is_empty() {
+                    r.spawn_status.clone()
+                } else if r.exit_code == 0 {
                     String::new()
                 } else {
                     "NON_ZERO_EXIT".into()
@@ -671,6 +726,7 @@ impl BuildObserver {
         command: &str,
         output_base: &str,
         workspace_dir: &str,
+        working_dir: &str,
         fallback_invocation_id: Option<&str>,
         client_env: &std::collections::BTreeMap<String, String>,
     ) -> Self {
@@ -897,7 +953,54 @@ impl BuildObserver {
         profiler.log_simple_task(0, 0, ProfilerTask::PHASE, ProfilePhase::INIT.description);
 
         // Execution logs.
-        let exec_opts = ExecLogOptions::from_flags(&get);
+        let mut exec_opts = ExecLogOptions::from_flags(&get);
+        // Digests are computed with the server's digest function, so label them with it.
+        exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
+            .name()
+            .to_string();
+        // `ExecutionLogModule.beforeCommand`: at most one format may be requested.
+        let exec_formats = [
+            &exec_opts.json_file,
+            &exec_opts.binary_file,
+            &exec_opts.compact_file,
+        ]
+        .iter()
+        .filter(|f| f.is_some())
+        .count();
+        if exec_formats > 1 {
+            setup_errors.push(
+                "Must specify at most one of --execution_log_binary_file, --execution_log_json_file and --execution_log_compact_file"
+                    .to_string(),
+            );
+            exec_opts.json_file = None;
+            exec_opts.binary_file = None;
+            exec_opts.compact_file = None;
+        }
+        // Relative log paths are resolved against the client's working directory.
+        let exec_base = if working_dir.is_empty() {
+            workspace_dir
+        } else {
+            working_dir
+        };
+        for f in [
+            &mut exec_opts.json_file,
+            &mut exec_opts.binary_file,
+            &mut exec_opts.compact_file,
+        ] {
+            if let Some(p) = f.as_mut() {
+                // Bazel does no `~` expansion here: relative paths are plain client-cwd paths.
+                // `SpawnLogModule.getAbsolutePath`: `%workspace%` is the workspace root.
+                let raw = if workspace_dir.is_empty() {
+                    p.clone()
+                } else {
+                    p.replace("%workspace%", workspace_dir)
+                };
+                *p = std::path::Path::new(exec_base)
+                    .join(raw)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
         let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
@@ -953,20 +1056,22 @@ impl BuildObserver {
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
             .clamp(0, 3600);
-        let package_metrics = parse_bool("experimental_publish_package_metrics_in_bep", false)
-            .then(|| {
-                let top_n = get("log_top_n_packages")
-                    .and_then(|v| v.trim().parse::<i64>().ok())
-                    .unwrap_or(10);
-                let recorder = Arc::new(std::sync::Mutex::new(
-                    crate::package_metrics::PackageMetricsRecorder::new(
-                        parse_bool("record_metrics_for_all_packages", false),
-                        top_n,
-                    ),
-                ));
-                crate::package_metrics::install_listener(&recorder);
-                recorder
-            });
+        // `PackageMetricsModule.beforeCommand`: always record (for the INFO log lines).
+        let publish_package_metrics =
+            parse_bool("experimental_publish_package_metrics_in_bep", false);
+        let package_metrics = {
+            let top_n = get("log_top_n_packages")
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .unwrap_or(10);
+            let recorder = Arc::new(std::sync::Mutex::new(
+                crate::package_metrics::PackageMetricsRecorder::new(
+                    parse_bool("record_metrics_for_all_packages", false),
+                    top_n,
+                ),
+            ));
+            crate::package_metrics::install_listener(&recorder);
+            recorder
+        };
         let record_skyframe_metrics = parse_bool("experimental_record_skyframe_metrics", false);
         let memory_profile = get("memory_profile").is_some_and(|s| !s.is_empty());
         // `ActionCache.resetStatistics`: counters only describe this command.
@@ -1007,6 +1112,7 @@ impl BuildObserver {
             record_all_mnemonics,
             record_skyframe_metrics,
             package_metrics,
+            publish_package_metrics,
             network: std::sync::Mutex::new(
                 bep_enabled
                     .then(crate::network_metrics::NetworkUsage::start)
@@ -1032,6 +1138,7 @@ impl BuildObserver {
             exec_request_posted: Default::default(),
             initial_args: Default::default(),
             startup_options: Default::default(),
+            invocation_policy: Default::default(),
             initial_workspace_dir: Default::default(),
             initial_working_dir: Default::default(),
             initial_server_pid: Default::default(),
@@ -1145,6 +1252,10 @@ impl BuildObserver {
             &args,
             &parsed,
         );
+    }
+
+    pub(crate) fn set_invocation_policy(&self, policy: &str) {
+        *self.invocation_policy.lock().unwrap() = policy.to_string();
     }
 
     pub(crate) fn set_startup_options(&self, startup: &[String]) {
@@ -1268,9 +1379,7 @@ impl BuildObserver {
             &parsed_option_args(parsed, false, false),
             &parsed_option_args(parsed, false, true),
             &self.tool_tag,
-            parsed
-                .get_str("invocation_policy")
-                .is_none_or(|p| p.is_empty()),
+            invocation_policy_msg(&self.invocation_policy.lock().unwrap()),
         ));
         let structured = |label: &str| {
             BepBuilder::structured_command_line(
@@ -1520,9 +1629,11 @@ impl BuildObserver {
 
     /// `TargetCompleteEvent.toOutputGroupProtos`: the output groups' files as named file sets
     /// and/or inline files, depending on `--build_event_publish_all_actions`-style file modes.
+    #[allow(clippy::too_many_arguments)]
     fn bep_output_groups(
         &self,
         all: Vec<(String, Vec<&zel_analysis::Artifact>)>,
+        nested: &std::collections::BTreeMap<String, std::sync::Arc<zel_analysis::NestedArtifacts>>,
         execroot: &str,
         max_named_set_entries: Option<usize>,
         directory_outputs: &mut Vec<zel_proto::dynamic::Msg>,
@@ -1542,38 +1653,13 @@ impl BuildObserver {
             let msgs: Vec<_> = dedup_files
                 .iter()
                 .map(|a| {
-                    let p = a.exec_path.path_string().to_string();
-                    let (prefix, rest) = if a.is_source {
-                        split_source_exec_path(&p)
-                    } else {
-                        split_exec_path(&p)
-                    };
-                    let mut full_path = format!("{execroot}/{p}");
-                    if a.is_source {
-                        // The URI of a source file is its real location, not the symlink under
-                        // the execroot.
-                        full_path = resolve_execroot_link(execroot, &p);
-                    }
                     if a.is_tree_artifact {
-                        let dir_msg = BepBuilder::file_without_uri(&rest, &prefix);
+                        let p = a.exec_path.path_string().to_string();
                         if seen_dir.insert(p) {
-                            directory_outputs.push(dir_msg.clone());
+                            directory_outputs.push(artifact_file_msg(execroot, a));
                         }
-                        dir_msg
-                    } else if a.is_unresolved_symlink {
-                        let target = std::fs::read_link(&full_path)
-                            .ok()
-                            .map(|t| t.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        BepBuilder::symlink_file(&rest, &prefix, &target)
-                    } else {
-                        let (len, dig) =
-                            match zel_util::sha256::hash_file(std::path::Path::new(&full_path)) {
-                                Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
-                                Err(_) => (None, None),
-                            };
-                        BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
                     }
+                    artifact_file_msg(execroot, a)
                 })
                 .collect();
             // `getLegacyFilteredImportantArtifacts`: files of the important (non-hidden) groups,
@@ -1596,11 +1682,27 @@ impl BuildObserver {
                 group_mode,
                 bep::OutputGroupMode::NamedSetOfFilesOnly | bep::OutputGroupMode::Both
             ) {
-                let (set_id, nodes) = self
-                    .namer
-                    .lock()
-                    .unwrap()
-                    .maybe_deposit(msgs.clone(), max_named_set_entries);
+                // The group's own depset graph is named by identity, so shared sub-sets are
+                // reported once.
+                let group_paths: HashSet<&str> = dedup_files
+                    .iter()
+                    .map(|a| a.exec_path.path_string())
+                    .collect();
+                let tree = nested
+                    .get(&name)
+                    .and_then(|n| nested_file_msgs(execroot, n, &group_paths));
+                let (set_id, nodes) = match tree {
+                    Some(t) => self
+                        .namer
+                        .lock()
+                        .unwrap()
+                        .maybe_deposit_nested(&t, max_named_set_entries),
+                    None => self
+                        .namer
+                        .lock()
+                        .unwrap()
+                        .maybe_deposit(msgs.clone(), max_named_set_entries),
+                };
                 for n in nodes {
                     self.reporter.post_bep_node(n);
                 }
@@ -1673,6 +1775,7 @@ impl BuildObserver {
                 }
                 groups = self.bep_output_groups(
                     all,
+                    &ct.output_groups.nested,
                     execroot,
                     max_named_set_entries,
                     &mut directory_outputs,
@@ -1736,6 +1839,7 @@ impl BuildObserver {
                         .collect();
                     groups = self.bep_output_groups(
                         all,
+                        &Default::default(),
                         execroot,
                         max_named_set_entries,
                         &mut Vec::new(),
@@ -1885,12 +1989,20 @@ impl BuildObserver {
         if let Some(w) = self.watchdog.lock().unwrap().take() {
             w.stop();
         }
-        if self.package_metrics.is_some() {
-            // Stop collecting once loading is over; the recorder is read for the BEP below.
-            crate::package_metrics::remove_listener();
+        // Stop collecting once loading is over; the recorder is read for the BEP below.
+        crate::package_metrics::remove_listener();
+        // `PackageMetricsModule.afterCommand` -> `ExtremaPackageMetricsRecorder.loadingFinished`.
+        for line in self.package_metrics.lock().unwrap().log_lines() {
+            let _ = zel_exec::layout::append_server_log(
+                std::path::Path::new(&self.output_base),
+                std::process::id(),
+                zel_exec::layout::server_start_secs(),
+                &line,
+            );
         }
         self.profiler.mark_phase(ProfilePhase::FINISH);
         let mut critical_path_ns = 0i64;
+        let mut critical_path_components: Vec<String> = Vec::new();
         {
             // `action count` / `action count (local)` lanes and multi-component critical path.
             let spans = self.actions.spans.lock().unwrap();
@@ -1973,6 +2085,11 @@ impl BuildObserver {
                                 (s.end_ns - s.start_ns).max(0),
                                 &format!("action '{}'", s.description),
                             );
+                            critical_path_components.push(format!(
+                                "{:.2}s action '{}'",
+                                ((s.end_ns - s.start_ns).max(0) / 1_000_000) as f64 / 1000.0,
+                                s.description
+                            ));
                             cur = pred[ci];
                         }
                     }
@@ -2293,6 +2410,7 @@ impl BuildObserver {
                 &text,
                 profile_file.as_ref(),
                 critical_path_ns,
+                &critical_path_components,
                 analysis_ran,
             );
             for (name, path) in self.tool_logs.lock().unwrap().iter() {
@@ -2460,6 +2578,7 @@ impl BuildObserver {
         stderr_text: &str,
         profile_file: Option<&(String, String)>,
         critical_path_ns: i64,
+        critical_path_components: &[String],
         analysis_ran: bool,
     ) -> Vec<bep::BepLogFile> {
         let mut logs = vec![bep::BepLogFile::Contents {
@@ -2470,7 +2589,7 @@ impl BuildObserver {
             let ns = critical_path_ns;
             logs.push(bep::BepLogFile::Contents {
                 name: "critical path".to_string(),
-                contents: format!("Critical Path: {:.2}s", ns as f64 / 1e9).into_bytes(),
+                contents: aggregated_critical_path_text(ns, critical_path_components).into_bytes(),
             });
         }
         // `SpawnStats.convertSummaryToString`, as printed in the `INFO: N processes...` line.
@@ -2845,8 +2964,8 @@ impl BuildObserver {
         // PackageMetrics
         let mut pm = Msg::new("build_event_stream.BuildMetrics.PackageMetrics");
         pm.set_int("packages_loaded", st.packages_loaded);
-        if let Some(recorder) = &self.package_metrics {
-            for m in recorder.lock().unwrap().package_load_metrics() {
+        if self.publish_package_metrics {
+            for m in self.package_metrics.lock().unwrap().package_load_metrics() {
                 pm.set_msg("package_load_metrics", crate::package_metrics::to_msg(&m));
             }
         }
@@ -3060,6 +3179,200 @@ fn resolve_execroot_link(execroot: &str, p: &str) -> String {
         }
     }
     format!("{execroot}/{p}")
+}
+
+/// `GotOptionsEvent.invocationPolicy`: the `--invocation_policy` the command was run with, as the
+/// `InvocationPolicy` proto (every flag policy, whatever command it names). Empty without a
+/// policy. Presence of empty `strategy_policy` sub-messages is not tracked, so those are omitted.
+fn invocation_policy_msg(raw: &str) -> zel_proto::dynamic::Msg {
+    use zel_options::invocation_policy::{
+        InvocationPolicy, MnemonicPolicy, PolicyOperation, ReplacementValue, SetValueBehavior,
+    };
+    use zel_proto::dynamic::Msg;
+    let mut out = Msg::new("blaze.invocation_policy.InvocationPolicy");
+    let Ok(policy) = InvocationPolicy::parse(raw) else {
+        return out;
+    };
+    fn replacement(m: &mut Msg, r: &Option<ReplacementValue>) {
+        match r {
+            Some(ReplacementValue::NewValue(v)) => {
+                m.set_str("new_value", v.clone());
+            }
+            Some(ReplacementValue::UseDefault) => {
+                m.set_empty("use_default");
+            }
+            None => {}
+        }
+    }
+    for f in &policy.flag_policies {
+        let mut fp = out.new_child("flag_policies");
+        fp.set_str("flag_name", f.flag_name.clone());
+        for c in &f.commands {
+            fp.set_str("commands", c.clone());
+        }
+        match &f.operation {
+            Some(PolicyOperation::SetValue(sv)) => {
+                let mut m = fp.new_child("set_value");
+                for v in &sv.flag_values {
+                    m.set_str("flag_value", v.clone());
+                }
+                let behavior = match sv.behavior {
+                    SetValueBehavior::Undefined if sv.behavior_set => Some("UNDEFINED"),
+                    SetValueBehavior::Undefined => None,
+                    SetValueBehavior::AllowOverrides => Some("ALLOW_OVERRIDES"),
+                    SetValueBehavior::Append => Some("APPEND"),
+                    SetValueBehavior::FinalValueIgnoreOverrides => {
+                        Some("FINAL_VALUE_IGNORE_OVERRIDES")
+                    }
+                    SetValueBehavior::FinalValueThrowOnOverride => {
+                        Some("FINAL_VALUE_THROW_ON_OVERRIDE")
+                    }
+                };
+                if let Some(b) = behavior {
+                    m.set_enum("behavior", b);
+                }
+                fp.set_msg("set_value", m);
+            }
+            Some(PolicyOperation::UseDefault(_)) => {
+                fp.set_empty("use_default");
+            }
+            Some(PolicyOperation::DisallowValues(d)) => {
+                let mut m = fp.new_child("disallow_values");
+                for v in &d.disallowed_values {
+                    m.set_str("disallowed_values", v.clone());
+                }
+                replacement(&mut m, &d.replacement);
+                fp.set_msg("disallow_values", m);
+            }
+            Some(PolicyOperation::AllowValues(a)) => {
+                let mut m = fp.new_child("allow_values");
+                for v in &a.allowed_values {
+                    m.set_str("allowed_values", v.clone());
+                }
+                replacement(&mut m, &a.replacement);
+                fp.set_msg("allow_values", m);
+            }
+            None => {}
+        }
+        if let Some(e) = &f.custom_error_message {
+            fp.set_str("custom_error_message", e.clone());
+        }
+        out.set_msg("flag_policies", fp);
+    }
+    let sp = &policy.strategy_policy;
+    if *sp != Default::default() {
+        let mut spm = out.new_child("strategy_policy");
+        for (name, mp) in [
+            ("mnemonic_policy", &sp.mnemonic_policy),
+            ("dynamic_remote_policy", &sp.dynamic_remote_policy),
+            ("dynamic_local_policy", &sp.dynamic_local_policy),
+        ] {
+            if *mp == MnemonicPolicy::default() {
+                continue;
+            }
+            let mut m = spm.new_child(name);
+            for a in &mp.default_allowlist {
+                m.set_str("default_allowlist", a.clone());
+            }
+            for e in &mp.strategy_allowlist {
+                let mut sm = m.new_child("strategy_allowlist");
+                sm.set_str("mnemonic", e.mnemonic.clone());
+                for st in &e.strategies {
+                    sm.set_str("strategy", st.clone());
+                }
+                m.set_msg("strategy_allowlist", sm);
+            }
+            spm.set_msg(name, m);
+        }
+        out.set_msg("strategy_policy", spm);
+    }
+    out
+}
+
+/// `TargetCompleteEvent.newFile` for one output or source artifact.
+fn artifact_file_msg(execroot: &str, a: &zel_analysis::Artifact) -> zel_proto::dynamic::Msg {
+    let p = a.exec_path.path_string().to_string();
+    let (prefix, rest) = if a.is_source {
+        split_source_exec_path(&p)
+    } else {
+        split_exec_path(&p)
+    };
+    let mut full_path = format!("{execroot}/{p}");
+    if a.is_source {
+        // The URI of a source file is its real location, not the symlink under the execroot.
+        full_path = resolve_execroot_link(execroot, &p);
+    }
+    if a.is_tree_artifact {
+        BepBuilder::file_without_uri(&rest, &prefix)
+    } else if a.is_unresolved_symlink {
+        let target = std::fs::read_link(&full_path)
+            .ok()
+            .map(|t| t.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        BepBuilder::symlink_file(&rest, &prefix, &target)
+    } else {
+        let (len, dig) = match zel_util::sha256::hash_file(std::path::Path::new(&full_path)) {
+            Ok((bytes_len, hex)) => (Some(bytes_len as i64), Some(hex)),
+            Err(_) => (None, None),
+        };
+        BepBuilder::file(&rest, &full_path, &prefix, len, dig.as_deref())
+    }
+}
+
+/// The nested set of a group as `File` messages, when the depset the group was declared with holds
+/// exactly the group's files; `None` falls back to one flat set.
+fn nested_file_msgs(
+    execroot: &str,
+    set: &zel_analysis::NestedArtifacts,
+    group_paths: &HashSet<&str>,
+) -> Option<bep::NestedFiles> {
+    fn collect<'a>(
+        n: &'a zel_analysis::NestedArtifacts,
+        out: &mut HashSet<&'a str>,
+        seen: &mut HashSet<u64>,
+    ) {
+        // A shared node is walked once, however many parents reach it.
+        if !seen.insert(n.id) {
+            return;
+        }
+        for a in &n.direct {
+            out.insert(a.exec_path.path_string());
+        }
+        for t in &n.transitive {
+            collect(t, out, seen);
+        }
+    }
+    fn build(
+        execroot: &str,
+        n: &zel_analysis::NestedArtifacts,
+        memo: &mut std::collections::HashMap<u64, std::sync::Arc<bep::NestedFiles>>,
+    ) -> std::sync::Arc<bep::NestedFiles> {
+        if let Some(done) = memo.get(&n.id) {
+            return done.clone();
+        }
+        let node = std::sync::Arc::new(bep::NestedFiles {
+            id: n.id,
+            direct: n
+                .direct
+                .iter()
+                .map(|a| artifact_file_msg(execroot, a))
+                .collect(),
+            transitive: n
+                .transitive
+                .iter()
+                .map(|t| build(execroot, t, memo))
+                .collect(),
+        });
+        memo.insert(n.id, node.clone());
+        node
+    }
+    let mut paths = HashSet::new();
+    collect(set, &mut paths, &mut HashSet::new());
+    if &paths != group_paths {
+        return None;
+    }
+    let root = build(execroot, set, &mut Default::default());
+    Some((*root).clone())
 }
 
 /// Parsed options as `OptionsUtils` renders them: the canonical form of every non-hidden option
@@ -3380,6 +3693,21 @@ mod tests {
     }
 
     #[test]
+    fn critical_path_log_text_lists_components() {
+        assert_eq!(
+            aggregated_critical_path_text(0, &[]),
+            "Critical Path: 0.00s, Remote (N/A of the time): [queue: N/A, setup: N/A, process: N/A]"
+        );
+        assert_eq!(
+            aggregated_critical_path_text(
+                1_500_000_000,
+                &["1.00s action 'b'".to_string(), "0.50s action 'a'".to_string()]
+            ),
+            "Critical Path: 1.50s, Remote (0.00% of the time): [queue: 0.00%, setup: 0.00%, process: 0.00%]\n  1.00s action 'b'\n  0.50s action 'a'"
+        );
+    }
+
+    #[test]
     fn build_started_reports_options_description() {
         let root = std::env::temp_dir().join(format!("zel-obs-od-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3459,6 +3787,31 @@ mod tests {
     }
 
     #[test]
+    fn invocation_policy_converts_to_the_proto() {
+        assert_eq!(invocation_policy_msg("").to_json(), "{}");
+        let policy = "flag_policies { flag_name: \"keep_going\" commands: \"test\" \
+            set_value { flag_value: \"true\" behavior: FINAL_VALUE_IGNORE_OVERRIDES } } \
+            flag_policies { flag_name: \"compilation_mode\" \
+            allow_values { allowed_values: \"opt\" allowed_values: \"dbg\" new_value: \"dbg\" } \
+            custom_error_message: \"no fastbuild\" } \
+            flag_policies { flag_name: \"jobs\" use_default {} } \
+            strategy_policy { mnemonic_policy { default_allowlist: \"local\" \
+            strategy_allowlist { mnemonic: \"CppCompile\" strategy: \"sandboxed\" } } }";
+        let json = invocation_policy_msg(policy).to_json();
+        for want in [
+            "\"flagName\":\"keep_going\"",
+            "\"commands\":[\"test\"]",
+            "\"setValue\":{\"flagValue\":[\"true\"],\"behavior\":\"FINAL_VALUE_IGNORE_OVERRIDES\"}",
+            "\"allowValues\":{\"allowedValues\":[\"opt\",\"dbg\"],\"newValue\":\"dbg\"}",
+            "\"customErrorMessage\":\"no fastbuild\"",
+            "\"flagName\":\"jobs\",\"useDefault\":{}",
+            "\"strategyPolicy\":{\"mnemonicPolicy\":{\"defaultAllowlist\":[\"local\"],\"strategyAllowlist\":[{\"mnemonic\":\"CppCompile\",\"strategy\":[\"sandboxed\"]}]}}",
+        ] {
+            assert!(json.contains(want), "lacks {want}: {json}");
+        }
+    }
+
+    #[test]
     fn build_produces_ui_bep_profile_and_analysis() {
         let root = std::env::temp_dir().join(format!("zel-obs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -3483,7 +3836,6 @@ mod tests {
                 &format!("--build_event_text_file={}", r("bep.txt")),
                 &format!("--profile={}", r("prof.gz")),
                 "--build_event_publish_all_actions",
-                &format!("--execution_log_json_file={}", r("exec.json")),
                 &format!("--execution_log_compact_file={}", r("exec.zst")),
                 "//p:ok",
             ],
@@ -3534,14 +3886,7 @@ mod tests {
                 && json.contains("\"type\":\"Genrule\""),
             "{json}"
         );
-        // Execution logs: JSON lines and a zstd-framed compact log.
-        let exec = std::fs::read_to_string(root.join("exec.json")).unwrap();
-        assert_eq!(exec.lines().count(), 1, "{exec}");
-        assert!(
-            exec.contains("\"mnemonic\":\"Genrule\"")
-                && exec.contains("\"targetLabel\":\"//p:ok\""),
-            "{exec}"
-        );
+        // Execution log: a zstd-framed compact log.
         let z = std::fs::read(root.join("exec.zst")).unwrap();
         let raw = zel_events::exec_log::zstd_unstore(&z).unwrap();
         assert!(!raw.is_empty());
@@ -3634,6 +3979,68 @@ mod tests {
             bad.contains("\"spawn\":{\"code\":\"NON_ZERO_EXIT\"}"),
             "{bad}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_counter_lanes_follow_collection_flags() {
+        let root = std::env::temp_dir().join(format!("zel-obs-prof-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let prof = root.join("prof.gz");
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                "--curses=no",
+                &format!("--profile={}", prof.to_str().unwrap()),
+                "--noexperimental_collect_load_average_in_profiler",
+                "--noexperimental_collect_system_network_usage",
+                "--noexperimental_collect_worker_data_in_profiler",
+                "--experimental_collect_skyframe_counts_in_profiler",
+                "--experimental_collect_resource_estimation",
+                "//p:ok",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let trace =
+            String::from_utf8(zel_util::deflate::gunzip(&std::fs::read(&prof).unwrap()).unwrap())
+                .unwrap();
+        for lane in [
+            "CPU usage (Bazel)",
+            "Memory usage (Bazel)",
+            "CPU usage estimation",
+            "Memory usage estimation",
+        ] {
+            assert!(
+                trace.contains(&format!("\"name\":\"{lane}\"")),
+                "missing counter lane {lane}"
+            );
+        }
+        assert!(
+            trace.contains("\"name\":\"SkyFunction ("),
+            "missing Skyframe lanes"
+        );
+        // Disabled collectors emit no lanes at all.
+        for lane in [
+            "System load average",
+            "Network Down usage (total)",
+            "Network Up usage (total)",
+            "Total worker memory usage",
+        ] {
+            assert!(
+                !trace.contains(&format!("\"name\":\"{lane}\"")),
+                "unexpected counter lane {lane}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -3823,6 +4230,7 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             Some("99999999-9999-4999-8999-999999999999"),
             &env,
         );
@@ -3840,6 +4248,7 @@ mod tests {
             Some(&parsed_empty),
             "build",
             &ob,
+            "",
             "",
             Some(env_inv),
             &env,
@@ -3859,10 +4268,70 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             None,
             &env,
         );
         assert!(is_valid_uuid_v4(obs_auto.invocation_id()));
+
+        // Execution log formats are mutually exclusive and relative paths use the client cwd.
+        let both = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[
+                "--execution_log_json_file=a.json".to_string(),
+                "--execution_log_compact_file=a.zst".to_string(),
+            ],
+        )
+        .unwrap();
+        let obs_both = BuildObserver::new_with_fallback_invocation_id(
+            Some(&both),
+            "build",
+            &ob,
+            "",
+            "/tmp",
+            None,
+            &env,
+        );
+        assert!(obs_both.actions.exec_log.is_none());
+        assert!(obs_both
+            .take_setup_errors()
+            .iter()
+            .any(|e| e.contains("Must specify at most one of")));
+        let one = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=zel_el_cwd_test.json".to_string()],
+        )
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let obs_one = BuildObserver::new_with_fallback_invocation_id(
+            Some(&one),
+            "build",
+            &ob,
+            "",
+            cwd.to_str().unwrap(),
+            None,
+            &env,
+        );
+        assert!(obs_one.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_cwd_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_cwd_test.json"));
+        let ws = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=%workspace%/zel_el_ws_test.json".to_string()],
+        )
+        .unwrap();
+        let obs_ws = BuildObserver::new_with_fallback_invocation_id(
+            Some(&ws),
+            "build",
+            &ob,
+            cwd.to_str().unwrap(),
+            "/nonexistent-cwd",
+            None,
+            &env,
+        );
+        assert!(obs_ws.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_ws_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_ws_test.json"));
         assert_eq!(obs_auto.reporter.invocation_id(), obs_auto.invocation_id());
         assert!(is_valid_uuid_v4(obs_auto.build_request_id()));
         assert_eq!(
@@ -4823,6 +5292,7 @@ mod tests {
                 "--mobile_install_aspect=//p:mi.bzl",
                 "--mobile_install_supported_rules=filegroup",
                 "--nobuild",
+                "--run_in_client",
                 "//p:app",
             ],
         );

@@ -94,6 +94,75 @@ impl AllowlistChecker {
     }
 }
 
+/// `FunctionSplitTransitionAllowlist.NAME` and the error message of its checker.
+pub const FUNCTION_TRANSITION_ALLOWLIST_NAME: &str = "function_transition";
+pub const FUNCTION_TRANSITION_ERROR: &str = "Non-allowlisted use of Starlark transition";
+/// `FunctionSplitTransitionAllowlist.LABEL_STR`.
+pub const FUNCTION_TRANSITION_ALLOWLIST_LABEL: &str =
+    "//tools/allowlists/function_transition_allowlist";
+
+/// `FUNCTION_TRANSITION_ALLOWLIST_CHECKER`, added to a rule class that uses a Starlark-defined
+/// transition unless it is defined in `@_builtins`.
+pub fn function_transition_checkers(
+    uses_starlark_transition: bool,
+    defined_in_builtins: bool,
+) -> Vec<AllowlistChecker> {
+    if uses_starlark_transition && !defined_in_builtins {
+        vec![AllowlistChecker::new(
+            FUNCTION_TRANSITION_ALLOWLIST_NAME,
+            FUNCTION_TRANSITION_ERROR,
+            LocationCheck::InstanceOrDefinition,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Checkers of `StarlarkRuleClassFunctions.createRule` for the rule extension API
+/// (`initializer`, `subrules` and `parent`), added only without
+/// `--experimental_rule_extension_api` and outside the `@_builtins` repository.
+pub fn rule_extension_checkers(
+    rule_extension_api: bool,
+    defined_in_builtins: bool,
+    has_initializer: bool,
+    has_subrules: bool,
+    has_parent: bool,
+) -> Vec<AllowlistChecker> {
+    let mut out = Vec::new();
+    if rule_extension_api || defined_in_builtins {
+        return out;
+    }
+    let mut add = |name: &str, msg: &str| {
+        out.push(AllowlistChecker::new(name, msg, LocationCheck::Definition));
+    };
+    if has_parent {
+        add(
+            "extend_rule_api",
+            "Non-allowlisted attempt to use extend rule APIs.",
+        );
+    }
+    if has_initializer {
+        add("initializer", "Non-allowlisted attempt to use initializer.");
+    }
+    if has_subrules {
+        add("subrules", "Non-allowlisted attempt to use subrules.");
+    }
+    out
+}
+
+/// The default `$allowlist_<name>` label (relative to `@bazel_tools`) of the rule extension
+/// checkers, as set up in `createRule`.
+pub fn rule_extension_allowlist_label(name: &str) -> Option<&'static str> {
+    match name {
+        "extend_rule_api" => {
+            Some("//tools/allowlists/extend_rule_allowlist:extend_rule_api_allowlist")
+        }
+        "initializer" => Some("//tools/allowlists/initializer_allowlist"),
+        "subrules" => Some("//tools/allowlists/subrules_allowlist"),
+        _ => None,
+    }
+}
+
 /// `Allowlist.getAttributeNameFromAllowlistName`: the attribute names an allowlist may be
 /// declared under, in lookup order.
 pub fn allowlist_attr_names(allowlist_name: &str) -> [String; 2] {

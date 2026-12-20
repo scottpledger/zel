@@ -1954,6 +1954,14 @@ def _leaf_impl(ctx):
             config_common.FeatureFlagInfo(value = "x").is_valid_value("anything"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("configured"),
             ctx.attr.ff[config_common.FeatureFlagInfo].is_valid_value("nope"),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "is_valid_value")("configured"),
+            "is_valid_value" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in dir(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            hasattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values"),
+            getattr(ctx.attr.ff[config_common.FeatureFlagInfo], "valid_values", None),
+            "valid_values" in repr(ctx.attr.ff[config_common.FeatureFlagInfo]),
+            "valid_values" in ctx.attr.ff[config_common.FeatureFlagInfo],
         ]),
         plat = str([
             hasattr(ctx.attr._plat[platform_common.PlatformInfo], "label"),
@@ -2055,7 +2063,10 @@ bfp_exec_consumer(name = "bfp_exec", tool = "//pkg_bazel:bfp_bazel")
         fields["sym"].as_str(),
         Some("[\"SymlinkEntry\", \"p/q\", \"sym.txt\", True, True, True, False]")
     );
-    assert_eq!(fields["ffi"].as_str(), Some("[\"x\", True, True, False]"));
+    assert_eq!(
+        fields["ffi"].as_str(),
+        Some("[\"x\", True, True, False, True, True, True, False, False, None, False, False]")
+    );
     // PlatformInfo.label needs --experimental_platforms_api.
     assert_eq!(
         fields["plat"].as_str(),
@@ -3042,4 +3053,243 @@ cc_win_only_probe(
         };
         assert_eq!(get_exec_os(&host_fallback_ct), expected_host);
     }
+}
+
+#[test]
+fn function_transition_allowlist_is_enforced_at_analysis() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tools/allowlists/function_transition_allowlist/BUILD",
+        "package_group(name = 'function_transition_allowlist', packages = ['//allowed/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+def _transition(settings, attr):
+    return {"//command_line_option:compilation_mode": "opt"}
+trans = transition(implementation = _transition, inputs = [], outputs = ["//command_line_option:compilation_mode"])
+parent = rule(implementation = _impl, attrs = {
+    "dep": attr.label(cfg = trans),
+    "_allowlist_function_transition": attr.label(default = "//tools/allowlists/function_transition_allowlist"),
+})
+plain = rule(implementation = _impl)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "allowed/BUILD",
+        "load('//:defs.bzl', 'parent', 'plain')\nplain(name = 'leaf')\nparent(name = 'p', dep = ':leaf')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad/BUILD",
+        "load('//:defs.bzl', 'parent', 'plain')\nplain(name = 'leaf')\nparent(name = 'p', dep = ':leaf')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver
+        .analyze(&Label::parse_canonical("//allowed:p").unwrap(), &cfg)
+        .unwrap();
+    resolver
+        .analyze(&Label::parse_canonical("//bad:leaf").unwrap(), &cfg)
+        .unwrap();
+    let err = resolver
+        .analyze(&Label::parse_canonical("//bad:p").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted use of Starlark transition"),
+        "{err}"
+    );
+    // With `--allow_analysis_failures` the failure is reported through `AnalysisFailureInfo`.
+    let mut failing_cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    failing_cfg
+        .options
+        .insert("allow_analysis_failures".into(), "true".into());
+    let ct = resolver
+        .analyze(&Label::parse_canonical("//bad:p").unwrap(), &failing_cfg)
+        .unwrap();
+    assert!(ct.providers.contains_key("AnalysisFailureInfo"));
+}
+
+#[test]
+fn transitive_visibility_is_enforced_when_flag_is_set() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tvgroup/BUILD",
+        "package_group(name = 'g', packages = ['//ok/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+r = rule(implementation = _impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "lib/BUILD",
+        "load('//:defs.bzl', 'r')\npackage(default_visibility = ['//visibility:public'], transitive_visibility = '//tvgroup:g')\nr(name = 'lib')\n",
+    );
+    for pkg in ["ok", "bad"] {
+        write(
+            &fs,
+            &root,
+            &format!("{pkg}/BUILD"),
+            "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:lib')\n",
+        );
+    }
+    // A target that depends on the restricted package picks up its requirement transitively.
+    write(
+        &fs,
+        &root,
+        "ok/mid/BUILD",
+        "load('//:defs.bzl', 'r')\npackage(default_visibility = ['//visibility:public'])\nr(name = 'mid', dep = '//lib:lib')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad2/BUILD",
+        "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//ok/mid:mid')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let off = BuildConfigurationKey::target("k8", "fastbuild");
+    resolver
+        .analyze(&Label::parse_canonical("//bad:user").unwrap(), &off)
+        .unwrap();
+    let mut on = BuildConfigurationKey::target("k8", "fastbuild");
+    on.options.insert(
+        "experimental_enforce_transitive_visibility".into(),
+        "true".into(),
+    );
+    resolver
+        .analyze(&Label::parse_canonical("//ok:user").unwrap(), &on)
+        .unwrap();
+    for bad in ["//bad:user", "//bad2:user"] {
+        let err = resolver
+            .analyze(&Label::parse_canonical(bad).unwrap(), &on)
+            .unwrap_err();
+        assert!(err.contains("Transitive visibility error"), "{bad}: {err}");
+    }
+}
+
+#[test]
+fn transitive_visibility_propagates_through_generated_files() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "tvgroup/BUILD",
+        "package_group(name = 'g', packages = ['//ok/...'])",
+    );
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+r = rule(implementation = _impl, attrs = {"dep": attr.label()})
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "lib/BUILD",
+        "package(default_visibility = ['//visibility:public'], transitive_visibility = '//tvgroup:g')\ngenrule(name = 'gen', outs = ['out.txt'], cmd = 'true')\n",
+    );
+    write(
+        &fs,
+        &root,
+        "bad/BUILD",
+        "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:out.txt')\n",
+    );
+    let resolver = resolver_for(fs.clone(), root.clone());
+    let mut on = BuildConfigurationKey::target("k8", "fastbuild");
+    on.options.insert(
+        "experimental_enforce_transitive_visibility".into(),
+        "true".into(),
+    );
+    let err = resolver
+        .analyze(&Label::parse_canonical("//bad:user").unwrap(), &on)
+        .unwrap_err();
+    assert!(err.contains("Transitive visibility error"), "{err}");
+}
+
+#[test]
+fn rule_extension_allowlists_apply_without_rule_extension_api() {
+    let fs = Arc::new(InMemoryFileSystem::default());
+    let root = PathFragment::create("/ws");
+    write(&fs, &root, "BUILD", "");
+    write(
+        &fs,
+        &root,
+        "defs.bzl",
+        r#"
+def _impl(ctx):
+    return [DefaultInfo()]
+def _init(**kwargs):
+    return kwargs
+init_rule = rule(implementation = _impl, initializer = _init)
+def _child_impl(ctx):
+    return ctx.super()
+plain = rule(implementation = _impl, extendable = True)
+child = rule(implementation = _child_impl, parent = plain)
+"#,
+    );
+    write(
+        &fs,
+        &root,
+        "BUILD",
+        "load('//:defs.bzl', 'init_rule', 'child')\ninit_rule(name = 'i')\nchild(name = 'c')\n",
+    );
+    let cfg = BuildConfigurationKey::target("k8", "fastbuild");
+    // Enabled by default: no allowlist is consulted.
+    let resolver = resolver_for(fs.clone(), root.clone());
+    resolver
+        .analyze(&Label::parse_canonical("//:i").unwrap(), &cfg)
+        .unwrap();
+    resolver
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap();
+    // Disabled: both are rejected as the bundled allowlists are missing.
+    let mut lc = LoaderConfig::new(
+        fs.clone() as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root.clone())),
+    );
+    lc.experimental_rule_extension_api = false;
+    let resolver = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:i").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted attempt to use initializer."),
+        "{err}"
+    );
+    let err = resolver
+        .analyze(&Label::parse_canonical("//:c").unwrap(), &cfg)
+        .unwrap_err();
+    assert!(
+        err.contains("Non-allowlisted attempt to use extend rule APIs."),
+        "{err}"
+    );
 }

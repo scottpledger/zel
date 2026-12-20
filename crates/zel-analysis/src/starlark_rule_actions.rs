@@ -24,6 +24,11 @@ fn host_method(
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
+            if !st.cfg.bool_option("experimental_platforms_api", false) {
+                return err(format!(
+                    "'ConstraintCollection.{method}' is experimental and thus unavailable with the current flags. It may be enabled by setting --experimental_platforms_api"
+                ));
+            }
             match method {
                 "get" => {
                     check_kwargs("get", pos, kw, &["constraint"])?;
@@ -160,28 +165,31 @@ fn host_method(
             }
         }
         "template_ctx" => template_ctx_method(st, ctx, method, pos, kw),
-        "configuration" => match method {
-            "is_tool_configuration" => Ok(Value::Bool(st.cfg.is_exec)),
+        "configuration" => {
+            let cfg = st.configuration_of(recv).ok_or_else(|| StarlarkError("invalid configuration".into()))?;
+            match method {
+            "is_tool_configuration" => Ok(Value::Bool(cfg.is_exec)),
             "is_sibling_repository_layout" => {
                 check_kwargs("is_sibling_repository_layout", pos, kw, &[])?;
                 Ok(Value::Bool(st.inputs.sibling_repository_layout))
             }
             // `--stamp` defaults to false for `bazel build`.
             "stamp_binaries" => Ok(Value::Bool(
-                st.cfg
+                cfg
                     .options
                     .get("stamp")
                     .is_some_and(|v| parse_bazel_bool(v) == Some(true)),
             )),
-            "runfiles_enabled" => Ok(Value::Bool(st.cfg.env.runfiles_enabled)),
-            "has_separate_genfiles_directory" => Ok(Value::Bool(st.cfg.has_separate_genfiles_directory())),
+            "runfiles_enabled" => Ok(Value::Bool(cfg.env.runfiles_enabled)),
+            "has_separate_genfiles_directory" => Ok(Value::Bool(cfg.has_separate_genfiles_directory())),
             "disabled_features" => {
                 check_kwargs("disabled_features", pos, kw, &[])?;
-                let fs = FeatureSet::parse(&st.cfg.global_features());
+                let fs = FeatureSet::parse(&cfg.global_features());
                 Ok(mk_list(fs.off.into_iter().map(Value::String).collect()))
             }
             other => err(format!("'configuration' value has no field or method '{other}'")),
-        },
+        }
+        }
         "toolchains" => match method {
             "toolchain_types" => {
                 check_kwargs("toolchain_types", pos, kw, &[])?;
@@ -662,7 +670,12 @@ fn ctx_method(
                 Some(v) => str_dict(v, "additional_substitutions")?,
                 None => BTreeMap::new(),
             };
-            let lookup = |n: &str| extra.get(n).cloned().or_else(|| st.make_vars.get(n).cloned());
+            let lookup = |n: &str| {
+                extra.get(n).cloned().or_else(|| {
+                    st.note_make_variable(n);
+                    st.make_vars.get(n).cloned()
+                })
+            };
             match expand_make_variables(&command, &lookup) {
                 Ok(s) => Ok(Value::String(s)),
                 Err(e) => {
@@ -746,7 +759,12 @@ fn ctx_method(
             }
             if let Some(extra) = make_vars {
                 let attr_s = attr_name.as_deref().unwrap_or("command");
-                let lookup = |n: &str| extra.get(n).cloned().or_else(|| st.make_vars.get(n).cloned());
+                let lookup = |n: &str| {
+                    extra.get(n).cloned().or_else(|| {
+                        st.note_make_variable(n);
+                        st.make_vars.get(n).cloned()
+                    })
+                };
                 cmd = expand_make_variables(&cmd, &lookup).map_err(|e| StarlarkError(format!("attribute {attr_s}: {e}")))?;
             }
             let exec_req: BTreeMap<String, String> = match arg(pos, kw, 6, "execution_requirements") {
@@ -912,10 +930,19 @@ fn starts_with_dir(frag: &str, dir: &str) -> bool {
     dir.is_empty() || frag == dir || frag.starts_with(&format!("{dir}/"))
 }
 
-fn declare(st: &Arc<CtxState>, what: &str, pos: &[Value], kw: &BTreeMap<String, Value>, tree: bool, symlink: bool) -> HostResult {
-    declare_ext(st, what, pos, kw, tree, symlink, false)
+fn declare(
+    st: &Arc<CtxState>,
+    what: &str,
+    pos: &[Value],
+    kw: &BTreeMap<String, Value>,
+    tree: bool,
+    symlink: bool,
+    cfg: Option<&BuildConfigurationKey>,
+) -> HostResult {
+    declare_ext(st, what, pos, kw, tree, symlink, false, cfg)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn declare_ext(
     st: &Arc<CtxState>,
     what: &str,
@@ -924,6 +951,7 @@ fn declare_ext(
     tree: bool,
     symlink: bool,
     constant_metadata: bool,
+    cfg: Option<&BuildConfigurationKey>,
 ) -> HostResult {
     let func = format!("declare_{what}");
     st.check_mutable(&format!("actions.{func}"))?;
@@ -970,7 +998,10 @@ fn declare_ext(
             st.label.canonical_form()
         ));
     }
-    let mut a = st.derived(frag);
+    let mut a = match cfg {
+        Some(cfg) => st.derived_in(cfg, frag),
+        None => st.derived(frag),
+    };
     if tree {
         a.is_tree_artifact = true;
         if st.declared_files.lock().unwrap().contains(a.exec_path.path_string()) {
@@ -1091,11 +1122,23 @@ fn actions_method(
 ) -> HostResult {
     // `cc_internal.wrap_link_actions` (`WrappedStarlarkActionFactory`): non-shareable link
     // artifacts must live under the package directory (`RuleContext.getDerivedArtifact`).
-    let wrapped_unshareable = matches!(recv, Value::Host(k, id) if k == "actions" && id == "link:0");
+    // The id is `[link:]<n>`: `link:` marks non-shareable artifacts, `<n>` the configuration the
+    // artifacts are rooted in (`WrappedStarlarkActionFactory`'s `build_configuration`).
+    let wrapped_unshareable = matches!(recv, Value::Host(k, id) if k == "actions" && id.starts_with("link:"));
+    let wrapped_cfg: Option<BuildConfigurationKey> = match recv {
+        Value::Host(k, id) if k == "actions" => {
+            match id.strip_prefix("link:").unwrap_or(id).parse::<usize>() {
+                Ok(n) if n > 0 => st.configuration_of(&Value::Host("configuration".into(), n.to_string())),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let wrapped_cfg = wrapped_cfg.as_ref();
     match method {
-        "declare_file" => declare(st, "file", pos, kw, false, false),
-        "declare_directory" => declare(st, "directory", pos, kw, true, false),
-        "declare_symlink" => declare(st, "symlink", pos, kw, false, true),
+        "declare_file" => declare(st, "file", pos, kw, false, false, wrapped_cfg),
+        "declare_directory" => declare(st, "directory", pos, kw, true, false, wrapped_cfg),
+        "declare_symlink" => declare(st, "symlink", pos, kw, false, true, wrapped_cfg),
         // `declare_shareable_artifact(path)`: an output at an arbitrary root-relative path of the
         // configuration's bin directory (used for solib symlinks, linkstamps, ...).
         "declare_shareable_artifact" | "declare_shareable_directory" => {
@@ -1117,7 +1160,10 @@ fn actions_method(
                     ));
                 }
             }
-            let mut a = st.derived(PathFragment::create(&path));
+            let mut a = match wrapped_cfg {
+                Some(cfg) => st.derived_in(cfg, PathFragment::create(&path)),
+                None => st.derived(PathFragment::create(&path)),
+            };
             if method == "declare_shareable_directory" {
                 a.is_tree_artifact = true;
                 st.declared_trees.lock().unwrap().insert(a.exec_path.path_string().to_string());
@@ -1290,6 +1336,7 @@ fn actions_method(
                 false,
                 false,
                 is_volatile,
+                None,
             )?;
             let out = want_file(&out_v, method, "output_file_name")?;
             let func_key = format!("{}:{method}:{func:?}", st.rule.rule_class);
@@ -2505,6 +2552,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(Vec::new()),
+        required_defines: Mutex::new(Vec::new()),
         make_vars: b.make_vars.clone(),
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -2518,6 +2566,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         base_exec_group_platforms: BTreeMap::new(),
         split_attr: Value::None,
         in_subrule: std::sync::atomic::AtomicBool::new(false),
+        configurations: Default::default(),
         subrule_scopes: Default::default(),
         aspect_subrules: Vec::new(),
         super_state: Default::default(),

@@ -16,6 +16,7 @@
 //! [`Package`]s, mirroring `PackageFunction`, `PackageFactory`, `BzlLoadFunction`,
 //! `StarlarkNativeModule`, `RuleFactory` and `TargetRecorder`.
 
+use crate::allowlist::function_transition_checkers;
 use crate::attr::{
     convert_label, convert_plain, convert_value, convert_value_opt, infer_attribute, AttrType,
     AttrValue, Attribute, ConvertCtx, SelectPart,
@@ -51,6 +52,8 @@ pub struct LoaderConfig {
     pub incompatible_use_cc_configure_from_rules_cc: bool,
     /// Whether `--experimental_dormant_deps` is enabled.
     pub experimental_dormant_deps: bool,
+    /// Whether `--experimental_rule_extension_api` is enabled (the default).
+    pub experimental_rule_extension_api: bool,
     /// Whether `--incompatible_no_attr_license` is enabled (default true).
     pub incompatible_no_attr_license: bool,
     /// Config-setting visibility compatibility flags.
@@ -136,6 +139,7 @@ impl LoaderConfig {
             allow_empty_glob: true,
             incompatible_use_cc_configure_from_rules_cc: false,
             experimental_dormant_deps: false,
+            experimental_rule_extension_api: true,
             incompatible_no_attr_license: true,
             incompatible_enforce_config_setting_visibility: true,
             incompatible_config_setting_private_default_visibility: false,
@@ -276,6 +280,9 @@ struct RuleDef {
     parent_implementations: Vec<Value>,
     kwargs: BTreeMap<String, Value>,
     definition_stack: Vec<(String, String)>,
+    /// The rule (or its parent chain) uses a Starlark-defined transition
+    /// (`hasStarlarkDefinedTransition`).
+    has_starlark_transition: bool,
 }
 
 #[derive(Clone)]
@@ -351,6 +358,9 @@ pub struct PackageLoader {
     autoload_values: Mutex<AutoloadValues>,
     /// Notifies concurrent threads waiting on an in-flight `autoload_values` load.
     autoload_values_cv: std::sync::Condvar,
+    /// Canonical labels of the autoloaded modules and their transitive loads (counted in
+    /// `PackageLoadMetrics.num_transitive_loads` for packages that use autoloads).
+    autoload_modules: Mutex<std::collections::BTreeSet<String>>,
 }
 
 /// Key under which `exported_rules` are stored in the builtins map (not a valid identifier).
@@ -402,6 +412,8 @@ struct PackageState {
     /// Set when a target-scoped load dropped macro calls it did not need (a partial package).
     lazy_skipped_macros: bool,
     glob_io_error: Option<String>,
+    /// Filesystem-operation cost of every `glob()` of this package (`GlobCache`).
+    glob_cost: Arc<crate::glob::GlobCost>,
     macro_queue: std::collections::VecDeque<MacroCall>,
     finalizer_queue: std::collections::VecDeque<MacroCall>,
     in_finalizer_phase: bool,
@@ -716,6 +728,7 @@ impl PackageLoader {
             autoload_symbols,
             autoload_values: Mutex::new(AutoloadValues::Unloaded),
             autoload_values_cv: std::sync::Condvar::new(),
+            autoload_modules: Mutex::new(Default::default()),
             cfg,
             rule_classes: native_rule_classes(),
             registry: Mutex::new(Registry::default()),
@@ -758,12 +771,24 @@ impl PackageLoader {
         self: &Arc<Self>,
         label: &Label,
     ) -> Result<BTreeMap<String, Value>, String> {
+        self.load_bzl_exports_and_modules(label)
+            .map(|(exports, _)| exports)
+    }
+
+    /// Like [`Self::load_bzl_exports`], also returning the module itself and its transitive
+    /// loads (canonical labels).
+    fn load_bzl_exports_and_modules(
+        self: &Arc<Self>,
+        label: &Label,
+    ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
             lines.push(e.message.clone());
             lines.join("\n")
         })?;
-        Ok(m.exports.clone())
+        let mut modules = vec![label.canonical_form()];
+        modules.extend(m.transitive_loads.iter().cloned());
+        Ok((m.exports.clone(), modules))
     }
 
     pub fn invalidate_bzl_cache(&self) {
@@ -1052,6 +1077,7 @@ impl PackageLoader {
             lazy_target: lazy_target.map(str::to_string),
             lazy_skipped_macros: false,
             glob_io_error: None,
+            glob_cost: Default::default(),
             macro_queue: Default::default(),
             finalizer_queue: Default::default(),
             in_finalizer_phase: false,
@@ -1206,6 +1232,21 @@ impl PackageLoader {
             None,
             Arc::clone(&loaded_modules),
         );
+        // Autoloaded modules are transitive loads of every package that uses them
+        // (`AutoloadSymbols.getLoadKeys` are loaded alongside the BUILD file's own `load()`s).
+        if self
+            .autoload_symbols
+            .as_ref()
+            .is_ok_and(|a| a.is_enabled() && !a.disabled_in_build_for_repo(id.repository()))
+        {
+            loaded_modules.lock().unwrap().extend(
+                self.autoload_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .iter()
+                    .cloned(),
+            );
+        }
         let build_label_display = Label::create(id.clone(), bf_name)
             .map(|l| l.canonical_form())
             .unwrap_or_else(|_| format!("{}:{bf_name}", id.canonical_form()));
@@ -1390,6 +1431,9 @@ impl PackageLoader {
                 num_targets: package.targets.len() as u64,
                 computation_steps: ctx.thread.steps,
                 num_transitive_loads: loaded_modules.lock().unwrap().len() as u64,
+                // Open-source Bazel uses `PackageOverheadEstimator.NOOP_ESTIMATOR`.
+                package_overhead: None,
+                glob_filesystem_operation_cost: s.glob_cost.total(),
             });
         }
         (package, fatal)
@@ -1519,6 +1563,16 @@ impl PackageLoader {
             });
         }
         install_analysis_modules(ctx);
+        if self.cfg.experimental_dormant_deps {
+            ctx.globals.insert(
+                "materializer_rule".into(),
+                Value::BuiltinFunction("host:materializer_rule".into()),
+            );
+            ctx.globals.insert(
+                "MaterializedDepsInfo".into(),
+                provider("MaterializedDepsInfo"),
+            );
+        }
         // Natives that Bazel's builtins reference through `_builtins.toplevel`.
         let mut pcdnu = BTreeMap::new();
         pcdnu.insert(
@@ -2132,6 +2186,7 @@ impl PackageLoader {
                 autoload_symbols: Ok(crate::autoload::AutoloadSymbols::empty()),
                 autoload_values: Mutex::new(AutoloadValues::Unloaded),
                 autoload_values_cv: std::sync::Condvar::new(),
+                autoload_modules: Mutex::new(Default::default()),
                 cfg,
                 rule_classes: native_rule_classes(),
                 registry: Mutex::new(Registry::default()),
@@ -2419,6 +2474,7 @@ impl PackageLoader {
             armed: true,
         };
         let mut loaded: BTreeMap<String, Value> = BTreeMap::new();
+        let mut autoload_modules = std::collections::BTreeSet::new();
         let mut err: Option<String> = None;
         for sym in autoloads.autoloaded_symbols() {
             let Some(redirect) = crate::autoload::lookup(sym) else {
@@ -2443,8 +2499,9 @@ impl PackageLoader {
                             break;
                         }
                     };
-                    match self.load_bzl_exports(&label) {
-                        Ok(exports) => {
+                    match self.load_bzl_exports_and_modules(&label) {
+                        Ok((exports, modules)) => {
+                            autoload_modules.extend(modules);
                             let export_name = redirect.exported_name();
                             if let Some(val) = exports.get(export_name) {
                                 loaded.insert(sym.clone(), val.clone());
@@ -2480,6 +2537,10 @@ impl PackageLoader {
                 Err(e)
             }
             None => {
+                *self
+                    .autoload_modules
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = autoload_modules;
                 *st = AutoloadValues::Ready(loaded.clone());
                 Ok(loaded)
             }
@@ -2689,6 +2750,7 @@ impl PackageLoader {
                 .resolver
                 .mapping(label.package_identifier().repository()),
         ));
+        *ctx.module_env.bzl_label.lock().unwrap() = Some(label.canonical_form());
         if is_scl {
             // `.scl` files predeclare only `visibility` and `struct` + Starlark universe.
             ctx.globals.remove("json");
@@ -3117,6 +3179,24 @@ impl PackageLoader {
                             definition_stack: r.definition_stack.clone(),
                             initializers: r.initializers.clone(),
                             build_setting_flag: r.build_setting_flag,
+                            allowlist_checkers: {
+                                let in_builtins = label.repository().name() == "_builtins";
+                                let mut c = function_transition_checkers(
+                                    r.has_starlark_transition,
+                                    in_builtins,
+                                );
+                                c.extend(crate::allowlist::rule_extension_checkers(
+                                    self.cfg.experimental_rule_extension_api,
+                                    in_builtins,
+                                    !r.initializers.is_empty(),
+                                    r.kwargs.get("subrules").is_some_and(|v| {
+                                        zel_starlark::eval::builtins::value_to_sequence(v)
+                                            .is_ok_and(|s| !s.is_empty())
+                                    }),
+                                    !r.parent_implementations.is_empty(),
+                                ));
+                                c
+                            },
                         }));
                         r.class = Some(Arc::new(rc));
                     }

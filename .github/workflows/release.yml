@@ -62,7 +62,10 @@ jobs:
 
       - name: Add release target
         shell: bash
-        run: mise exec -- rustup target add "${{ matrix.rust_target }}"
+        # setup-deps already put the pinned rust on PATH and exported RUSTUP_TOOLCHAIN. Do not use
+        # `mise exec` here: it resolves every tool in mise.toml, and temurin-17 has no
+        # windows-arm64 metadata, which fails the whole job.
+        run: rustup target add "${{ matrix.rust_target }}"
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
@@ -90,6 +93,17 @@ jobs:
             --arch "${{ matrix.bazel_arch }}" \
             --target "${{ matrix.rust_target }}" \
             --output-dir dist/release
+
+      # Run the packaged artifacts (not the cargo output) on the native runner. `publish` needs
+      # this job, so a failing smoke test blocks the GitHub Release.
+      - name: Smoke-test packaged artifacts
+        shell: bash
+        run: |
+          ./scripts/smoke_release.sh \
+            --dir dist/release \
+            --version "${{ steps.version.outputs.version }}" \
+            --os "${{ matrix.bazel_os }}" \
+            --arch "${{ matrix.bazel_arch }}"
 
       - name: Generate build provenance attestation
         uses: actions/attest-build-provenance@v2

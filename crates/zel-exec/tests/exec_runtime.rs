@@ -55,6 +55,7 @@ fn spawn(
     info: &[(&str, &str)],
 ) -> ActionAnalysisMetadata {
     ActionAnalysisMetadata::SpawnAction {
+        execution_platform: None,
         owner: Label::parse_canonical("//pkg:t").unwrap(),
         mnemonic: mnemonic.into(),
         progress_message: format!("Doing {mnemonic} //pkg:t"),
@@ -73,6 +74,8 @@ fn spawn(
         java_compile: None,
         deferred_command_line: None,
         resource_set: Default::default(),
+        execute_unconditionally: false,
+        owner_is_tool: false,
     }
 }
 
@@ -1059,6 +1062,60 @@ fn strategy_regexp_exemptions_salt_timeout_and_catastrophic_file_write() {
         f_neg.messages
     );
 
+    // Verbose failures: Timeout uses the same indented command block and footers as other failures.
+    let verbose = ExecOptions {
+        verbose_failures: true,
+        ..ExecOptions::default()
+    };
+    let r_vneg = run(&neg_to, &w, &cache, &verbose);
+    let m = &r_vneg.failure.unwrap().messages[0];
+    assert!(
+        m.contains(" \n  (cd ")
+            && m.ends_with("\n# Execution platform: @@platforms//host:host")
+            && m.contains("(timed out after "),
+        "{m}"
+    );
+
+    // The footer reports the action's real execution platform.
+    let mut plat = spawn(
+        "Genrule",
+        "exit 3",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/plat")],
+        &[],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        execution_platform, ..
+    } = &mut plat
+    {
+        *execution_platform = Some("//plat:linux_x64".into());
+    }
+    let mut plat_to = spawn(
+        "Genrule",
+        "touch bazel-out/k8-fastbuild/bin/pkg/plat_to",
+        vec![],
+        vec![out("bazel-out/k8-fastbuild/bin/pkg/plat_to")],
+        &[("timeout", "-1")],
+    );
+    if let ActionAnalysisMetadata::SpawnAction {
+        execution_platform, ..
+    } = &mut plat_to
+    {
+        *execution_platform = Some("//plat:linux_x64".into());
+    }
+    let r_plat_to = run(&plat_to, &w, &cache, &verbose);
+    let m = &r_plat_to.failure.unwrap().messages[0];
+    assert!(
+        m.ends_with("\n# Execution platform: //plat:linux_x64"),
+        "{m}"
+    );
+    let r_plat = run(&plat, &w, &cache, &verbose);
+    let m = &r_plat.failure.unwrap().messages[0];
+    assert!(
+        m.ends_with("\n# Execution platform: //plat:linux_x64"),
+        "{m}"
+    );
+
     // Strategy regexp: TestRunner and None description are exempt; lookahead works.
     let so = StrategyOptions::from_raw(
         &["sandboxed".into()],
@@ -1282,6 +1339,7 @@ fn streamed_test_output_emits_live_chunks_before_child_exits_and_posts_progress(
                 config_checksum: "deadbeef".into(),
                 cache_results: false,
                 exclusive: false,
+                xml_generator: None,
                 streamed_out: Some(Arc::new(move |chunk: &[u8]| {
                     live_buf_sink.lock().unwrap().extend_from_slice(chunk);
                 })),
@@ -1411,6 +1469,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
+        xml_generator: None,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed1_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1443,6 +1502,7 @@ fn streamed_test_output_emits_full_trailers_after_setup_line_cleaning() {
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
+        xml_generator: None,
         streamed_out: Some(Arc::new(move |chunk: &[u8]| {
             streamed2_sink.lock().unwrap().extend_from_slice(chunk);
         })),
@@ -1531,6 +1591,7 @@ fn shards_of_one_test_run_concurrently() {
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
+        xml_generator: None,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();
@@ -1542,6 +1603,93 @@ fn shards_of_one_test_run_concurrently() {
     assert!(er
         .join("testlogs/pkg/rendezvous/shard_2_of_2/test.log")
         .exists());
+}
+
+#[test]
+fn missing_test_xml_is_produced_by_spawned_generator() {
+    use std::os::unix::fs::PermissionsExt;
+    use zel_exec::test_runner::{
+        install_test_setup, run_test_in, TestBaseEnv, TestExec, TestSpec, TestStatus,
+    };
+
+    let w = ws("xml-generator-spawn");
+    let er = std::path::Path::new(w.execroot.path_string());
+    std::fs::create_dir_all(er.join("bin/nox.runfiles/_main")).unwrap();
+    let exe = er.join("bin/nox");
+
+    let script = "#!/bin/sh
+echo hello
+exit 0
+"
+    .to_string();
+    std::fs::write(&exe, script).unwrap();
+    std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let setup = er.join("test-setup.sh");
+    install_test_setup(&setup).unwrap();
+    let gen = er.join("fake-generate-xml.sh");
+    std::fs::write(
+        &gen,
+        "#!/bin/sh\nprintf 'GENERATED-BY-SPAWN %s %s %s' \"$3\" \"$4\" \"$TEST_NAME\" > \"$2\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gen, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let rt = runtime(
+        &w,
+        StrategyOptions::from_raw(&["local".into()], &[], &[], &[]).unwrap(),
+        4.0,
+    );
+    let spec = TestSpec {
+        label: "//pkg:nox".into(),
+        exe_runfiles_path: exe.to_string_lossy().into_owned(),
+        exe_path: exe,
+        runfiles_dir: er.join("bin/nox.runfiles"),
+        exec_root: er.to_path_buf(),
+        workspace_name: "_main".into(),
+        test_log_dir: er.join("testlogs/pkg/nox"),
+        size: "small".into(),
+        timeout_secs: 30,
+        shard_count: 0,
+        runs_per_test: 1,
+        flaky_attempts: 1,
+        runs_per_test_detects_flakes: false,
+        cancel_concurrent_tests: zel_exec::test_runner::CancelConcurrentTests::Never,
+        run_under: None,
+        args: vec![],
+        env: BTreeMap::new(),
+        base_env: TestBaseEnv {
+            action_env: zel_util::action_env::EnvConfig::default().action_environment(false),
+            ..Default::default()
+        },
+        test_filter: None,
+        coverage: false,
+        coverage_script: None,
+        lcov_merger: None,
+        coverage_manifest: None,
+        zip_undeclared_outputs: false,
+        setup_script: setup,
+        kill_delay_ms: Some(200),
+        test_tmpdir: None,
+        check_sharding_support: false,
+        test_runner_fail_fast: false,
+    };
+    let rep = Reporter::new();
+    let te = TestExec {
+        runtime: &rt,
+        reporter: &rep,
+        inputs: vec![],
+        execution_info: BTreeMap::new(),
+        resources: zel_exec::resources::ResourceSet::default(),
+        announce_subcommands: false,
+        config_checksum: "deadbeef".into(),
+        cache_results: false,
+        exclusive: false,
+        xml_generator: Some(gen.clone()),
+        streamed_out: None,
+    };
+    let res = run_test_in(&spec, Some(&te)).unwrap();
+    assert_eq!(res.status, TestStatus::Passed);
+    let xml = std::fs::read_to_string(er.join("testlogs/pkg/nox/test.xml")).unwrap();
+    assert_eq!(xml, "GENERATED-BY-SPAWN 0 0 //pkg:nox");
 }
 
 #[test]
@@ -1559,6 +1707,7 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             owner_lbl.clone(),
         );
         ActionAnalysisMetadata::SpawnAction {
+            execution_platform: None,
             owner: owner_lbl,
             mnemonic: mnemonic.into(),
             progress_message: format!("Doing {mnemonic} {owner}"),
@@ -1581,6 +1730,8 @@ fn output_filter_compiled_once_and_applied_across_multiple_actions() {
             java_compile: None,
             deferred_command_line: None,
             resource_set: Default::default(),
+            execute_unconditionally: false,
+            owner_is_tool: false,
         }
     };
 
@@ -1745,6 +1896,7 @@ fn sandboxed_flaky_retry_cleans_failed_attempt_extras() {
         config_checksum: "deadbeef".into(),
         cache_results: false,
         exclusive: false,
+        xml_generator: None,
         streamed_out: None,
     };
     let res = run_test_in(&spec, Some(&te)).unwrap();

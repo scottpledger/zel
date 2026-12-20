@@ -18,6 +18,7 @@
 use crate::eval::thread::StarlarkThread;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -26,6 +27,13 @@ struct ProfilerState {
     period: Duration,
     last_sample: Instant,
     samples: HashMap<Vec<(String, String, u32)>, u64>,
+}
+
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Whether a CPU profile is being collected (cheap check for hot paths).
+pub fn is_active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
 }
 
 fn global_profiler() -> &'static Mutex<Option<ProfilerState>> {
@@ -52,11 +60,31 @@ pub fn start_cpu_profile(output_path: impl AsRef<Path>, period: Duration) -> boo
         last_sample: now.checked_sub(period).unwrap_or(now),
         samples: HashMap::new(),
     });
+    ACTIVE.store(true, Ordering::Relaxed);
     true
 }
 
 /// Records a sample for `thread` if profiling is active and at least `period` has elapsed.
 pub fn record_sample(thread: &StarlarkThread) {
+    record_sample_with_leaf(thread, None);
+}
+
+/// Records a sample attributed to the builtin function `name` called at `loc` (Bazel's
+/// profiler shows native functions such as `sorted` as their own stack frames). Samples are only
+/// taken between statements, so a builtin that runs for a long time is credited when it returns,
+/// when the time since the last sample covers it.
+pub fn record_builtin_sample(thread: &StarlarkThread, name: &str, loc: &crate::Location) {
+    if !is_active() {
+        return;
+    }
+    let short = name.rsplit(['.', ':']).next().unwrap_or(name);
+    record_sample_with_leaf(
+        thread,
+        Some((short.to_string(), loc.file.clone(), loc.line as u32)),
+    );
+}
+
+fn record_sample_with_leaf(thread: &StarlarkThread, leaf: Option<(String, String, u32)>) {
     let mut guard = global_profiler().lock().unwrap();
     let Some(ref mut state) = *guard else {
         return;
@@ -68,7 +96,8 @@ pub fn record_sample(thread: &StarlarkThread) {
     state.last_sample = now;
 
     // pprof expects leaf-first (innermost frame first, outermost frame last).
-    let mut stack = Vec::with_capacity(thread.frames.len() + 1);
+    let mut stack = Vec::with_capacity(thread.frames.len() + 2);
+    stack.extend(leaf);
     for frame in thread.frames.iter().rev() {
         stack.push((
             frame.function_name.clone(),
@@ -86,6 +115,7 @@ pub fn record_sample(thread: &StarlarkThread) {
 pub fn stop_cpu_profile() -> std::io::Result<()> {
     let state = {
         let mut guard = global_profiler().lock().unwrap();
+        ACTIVE.store(false, Ordering::Relaxed);
         guard.take()
     };
     let Some(state) = state else {

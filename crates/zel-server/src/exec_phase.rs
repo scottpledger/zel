@@ -47,8 +47,32 @@ pub(crate) fn opt_list(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
     opt_all(p, name)
 }
 
+/// `CommaSeparatedOptionSetConverter`: every occurrence is split on commas; a later occurrence
+/// replaces earlier ones.
+fn opt_csv_set(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in opt_last(p, name)
+        .iter()
+        .flat_map(|v| v.split(','))
+        .filter(|v| !v.is_empty())
+    {
+        if !out.iter().any(|o| o == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
+}
+
 pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
     opt_all(p, name).pop()
+}
+
+/// `--experimental_cpu_load_scheduling_window_size` (default 5s).
+fn cpu_load_window_size(p: &ParsedCommandOptions) -> std::time::Duration {
+    opt_last(p, "experimental_cpu_load_scheduling_window_size")
+        .and_then(|v| zel_options::converters::convert_duration(&v).ok())
+        .filter(|d| !d.is_zero())
+        .unwrap_or(std::time::Duration::from_secs(5))
 }
 
 pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> bool {
@@ -59,6 +83,15 @@ pub(crate) fn opt_bool(p: &ParsedCommandOptions, name: &str, default: bool) -> b
             "0" | "false" | "f" | "no" | "n"
         ),
     }
+}
+
+/// `--experimental_output_paths` (`CoreOptions.outputPathsMode`).
+pub(crate) fn output_paths_mode(
+    p: &ParsedCommandOptions,
+) -> zel_sandbox::path_mappers::OutputPathsMode {
+    opt_last(p, "experimental_output_paths")
+        .and_then(|v| zel_sandbox::path_mappers::OutputPathsMode::parse(&v))
+        .unwrap_or_default()
 }
 
 pub(crate) fn runfiles_enabled(p: &ParsedCommandOptions) -> bool {
@@ -94,6 +127,7 @@ pub(crate) struct ExecConfig {
     #[allow(dead_code)]
     pub digest: DigestFunction,
     pub experimental_cpu_load_scheduling: bool,
+    pub experimental_cpu_load_scheduling_window_size: std::time::Duration,
     pub experimental_memory_load_scheduling: bool,
     /// `--allow_one_action_on_resource_unavailable`.
     pub allow_one_action_on_resource_unavailable: bool,
@@ -287,6 +321,7 @@ pub(crate) fn exec_config_with_env(
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
     // true) is set; `--experimental_spawn_scheduler` expands to it.
     av.dynamic = opt_bool(parsed, "internal_spawn_scheduler", true);
+    av.worker_allowlist = opt_csv_set(parsed, "experimental_worker_allowlist");
     // `RemoteModule`: the executor makes `remote` usable and part of the default strategy list.
     av.remote_exec = remote.remote_executor.is_some();
     // Without a client environment (flag validation only) the binary cannot be located.
@@ -337,6 +372,26 @@ pub(crate) fn exec_config_with_env(
     );
     dynamic.local_lockfree_output = opt_bool(parsed, "experimental_local_lockfree_output", false);
     dynamic.debug = opt_bool(parsed, "debug_spawn_scheduler", false);
+    if let Some(v) = opt_last(parsed, "experimental_dynamic_slow_remote_time") {
+        dynamic.slow_remote_time_ms = zel_options::converters::convert_duration(&v)
+            .map_err(|e| flag_err("experimental_dynamic_slow_remote_time", &v, e.to_string()))?
+            .as_millis() as u64;
+    }
+    if let Some(v) = opt_last(parsed, "experimental_dynamic_local_load_factor") {
+        dynamic.local_load_factor = v.parse::<f64>().map_err(|_| {
+            flag_err(
+                "experimental_dynamic_local_load_factor",
+                &v,
+                format!("'{v}' is not a double"),
+            )
+        })?;
+    }
+    dynamic.exclude_tools = opt_bool(parsed, "experimental_dynamic_exclude_tools", true);
+    dynamic.jobs = jobs;
+    dynamic.num_cpus =
+        resources::ResourceManager::from_options(&local_resources, local_test_jobs, &host)?
+            .available_cpu
+            .max(1.0) as usize;
     zel_sandbox::set_local_retries_on_crash(
         opt_last(parsed, "experimental_local_retries_on_crash")
             .and_then(|v| v.parse::<i32>().ok())
@@ -410,6 +465,8 @@ pub(crate) fn exec_config_with_env(
             }
             limits
         },
+        enforce_resources_regexp: opt_last(parsed, "experimental_sandbox_enforce_resources_regexp")
+            .unwrap_or_default(),
         use_new_cgroup_implementation: opt_bool(
             parsed,
             "incompatible_use_new_cgroup_implementation",
@@ -460,6 +517,8 @@ pub(crate) fn exec_config_with_env(
         multiplex_sandboxing: opt_bool(parsed, "experimental_worker_multiplex_sandboxing", false),
         strict_flagfiles: opt_bool(parsed, "experimental_worker_strict_flagfiles", false),
         cancellation: opt_bool(parsed, "experimental_worker_cancellation", false),
+        allowlist: opt_csv_set(parsed, "experimental_worker_allowlist"),
+        in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
     for v in opt_all(parsed, "worker_max_instances") {
@@ -521,6 +580,7 @@ pub(crate) fn exec_config_with_env(
             "experimental_cpu_load_scheduling",
             false,
         ),
+        experimental_cpu_load_scheduling_window_size: cpu_load_window_size(parsed),
         experimental_memory_load_scheduling: opt_bool(
             parsed,
             "experimental_memory_load_scheduling",
@@ -649,6 +709,18 @@ pub(crate) fn live_worker_rows(output_base: &str) -> Vec<zel_sandbox::worker::Wo
         .unwrap_or_default()
 }
 
+/// The `<N>MB, last action <m>m <s>s ago, ` segment of `WorkerMetricsInfoItem`.
+fn format_worker_memory_and_recency(memory_kb: u64, now_ms: u64, last_start_ms: u64) -> String {
+    let diff_seconds = now_ms.saturating_sub(last_start_ms) / 1000;
+    let minutes = diff_seconds / 60;
+    let mut s = format!("{}MB, last action ", memory_kb / 1024);
+    if minutes > 0 {
+        s.push_str(&format!("{minutes}m "));
+    }
+    s.push_str(&format!("{}s ago, ", diff_seconds - 60 * minutes));
+    s
+}
+
 /// `WorkerMetricsInfoItem.get`: one line per live persistent worker of `output_base`, or the "none" message.
 pub fn worker_metrics_text(output_base: &str) -> String {
     let rows: Vec<_> = WORKER_POOLS
@@ -660,12 +732,20 @@ pub fn worker_metrics_text(output_base: &str) -> String {
     if rows.is_empty() {
         return "No persistent workers active.".to_string();
     }
+    let now_ms = zel_events::now_millis().max(0) as u64;
     let mut out = String::new();
     for r in rows {
         out.push_str(&format!(
-            "- pid {}, {} (hash: {:x}), executed {} actions, ",
-            r.pid, r.mnemonic, r.key_hash, r.actions_executed
+            "- pid {}, {} (hash: {:x}), ",
+            r.pid, r.mnemonic, r.key_hash
         ));
+        if let (Some(rss), Some(start)) = (
+            crate::sys::process_resident_bytes(r.pid),
+            r.last_action_start_ms,
+        ) {
+            out.push_str(&format_worker_memory_and_recency(rss / 1024, now_ms, start));
+        }
+        out.push_str(&format!("executed {} actions, ", r.actions_executed));
         if r.sandboxed {
             out.push_str("sandboxed, ");
         }
@@ -856,15 +936,26 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
-    let sig = format!("{:?}|{}", cfg.worker, exec_root.display());
+    let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
-            Some((s, p)) if *s == sig => p.clone(),
+            Some((s, p)) if *s == sig => {
+                p.set_options(cfg.worker.clone());
+                p.clone()
+            }
             other => {
                 if let Some((_, old)) = other {
                     old.shutdown();
+                }
+                // `WorkerModule`: the first build of a server removes worker logs left over from
+                // earlier server processes (pool removal after `clean` or
+                // `--worker_quit_after_build` must not retrigger it).
+                static LOGS_CLEANED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGS_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
                 pools.insert(key, (sig, p.clone()));
@@ -935,6 +1026,7 @@ pub(crate) fn build_runtime(
     };
     let mut resources = resources;
     resources.cpu_load_scheduling = cfg.experimental_cpu_load_scheduling;
+    resources.cpu_load_window = cfg.experimental_cpu_load_scheduling_window_size;
     resources.memory_load_scheduling = cfg.experimental_memory_load_scheduling;
     resources.allow_one_when_unavailable = cfg.allow_one_action_on_resource_unavailable;
     Ok(Arc::new(ExecRuntime {
@@ -1455,6 +1547,7 @@ pub(crate) fn prepare_execution(
             false,
         ),
         writable_outputs: opt_bool(parsed, "experimental_writable_outputs", false),
+        output_paths_mode: output_paths_mode(parsed),
         tool_runfiles: Default::default(),
         action_execution_salt: action_execution_salt(parsed),
         file_cache: Some(Arc::new(
@@ -3011,6 +3104,7 @@ fn run_coverage_actions(
         cache_computed_file_digests: 50000,
         tool_runfiles: tool_runfiles.into(),
         action_execution_salt: action_execution_salt(parsed),
+        output_paths_mode: output_paths_mode(parsed),
         file_cache: Some(Arc::new(
             zel_exec::file_cache::SingleBuildFileCache::new_owned(
                 input.execroot.clone(),
@@ -3177,6 +3271,8 @@ pub(crate) fn run_tests(
     let setup = PathBuf::from(input.output_base.path_string())
         .join("install/embedded_tools/tools/test/test-setup.sh");
     let _ = install_test_setup(&setup);
+    let xml_generator = setup.with_file_name("generate-xml.sh");
+    let _ = zel_exec::test_runner::install_xml_generator(&xml_generator);
     // Coverage mode: Bazel's collect_coverage.sh (verbatim) and the LCOV merger, overridden by flags if set.
     let coverage_tools = if input.coverage {
         let custom_support = opt_last(parsed, "coverage_support").and_then(|s| {
@@ -4322,6 +4418,7 @@ pub(crate) fn run_tests(
                     config_checksum: j.config_checksum.clone(),
                     cache_results,
                     exclusive: j.exclusive,
+                    xml_generator: Some(xml_generator.clone()),
                     streamed_out,
                 }),
             ),
@@ -4695,6 +4792,7 @@ pub(crate) fn run_tests(
                             )
                         };
                         registered.push(zel_analysis::ActionAnalysisMetadata::SpawnAction {
+                            execution_platform: None,
                             owner: owner_label.clone(),
                             mnemonic: "CoverageReport".to_string(),
                             progress_message: "Coverage report generation".to_string(),
@@ -4722,6 +4820,8 @@ pub(crate) fn run_tests(
                             java_compile: None,
                             deferred_command_line: None,
                             resource_set: Default::default(),
+                            execute_unconditionally: false,
+                            owner_is_tool: false,
                         });
                     }
                     plans.push(ReportPlan {
@@ -5417,6 +5517,14 @@ fn reaggregate_runs_per_test_detects_flakes(spec: &TestSpec, r: &mut TestResult)
 #[cfg(test)]
 mod tests {
     #[test]
+    fn worker_memory_and_recency_segment() {
+        let f = super::format_worker_memory_and_recency;
+        assert_eq!(f(300 * 1024 + 5, 59_999, 0), "300MB, last action 59s ago, ");
+        assert_eq!(f(2048, 61_000, 0), "2MB, last action 1m 1s ago, ");
+        assert_eq!(f(0, 10_000, 20_000), "0MB, last action 0s ago, ");
+    }
+
+    #[test]
     fn log_time_utc_format() {
         // 2026-11-06 16:42:11 UTC
         assert_eq!(
@@ -6028,7 +6136,9 @@ fn post_test_bep_events(
         // `TestSummary.totalRuns`: one result per run and shard.
         runs as i32 * shards.max(1) as i32,
         runs as i32,
-        if shards > 1 { shards as i32 } else { 0 },
+        // `TestSummary.shard_count`: `TestParams.getShards()`, so an explicit `shard_count = 1`
+        // is reported as 1.
+        r.shard_count as i32,
         attempt_count,
         &passed,
         &failed,
@@ -6484,6 +6594,27 @@ mod remote_setup_error_tests {
             format_remote_setup_error("unix:/tmp/remote.sock", unix_err),
             unix_err
         );
+    }
+
+    #[test]
+    fn worker_allowlist_and_in_memory_tracking_flags_are_plumbed() {
+        use super::exec_config;
+        use zel_options::ParsedCommandOptions;
+        let parse = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            ParsedCommandOptions::parse_for_command("build", &a).unwrap()
+        };
+        let cfg = exec_config(&parse(&[])).unwrap();
+        assert!(cfg.worker.allowlist.is_empty());
+        assert!(cfg.worker.in_memory_tracking.is_empty());
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_allowlist=Javac,Turbine",
+            "--experimental_worker_sandbox_inmemory_tracking=Javac",
+            "--experimental_worker_sandbox_inmemory_tracking=Turbine",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
+        assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
     }
 
     #[test]
