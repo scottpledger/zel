@@ -170,6 +170,8 @@ pub struct SpawnRecord {
     pub exit_code: i32,
     pub action_digest: Option<(String, i64)>,
     pub total_time_ms: Option<i64>,
+    /// Host that executed the spawn (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: String,
 }
 
 /// Derives `(remotable, cacheable, remote_cacheable)` from spawn execution requirements,
@@ -278,6 +280,9 @@ impl SpawnRecord {
         s.set_str("target_label", self.target_label.clone());
         if let Some((h, sz)) = &self.action_digest {
             s.set_msg("digest", digest(h, *sz, &opts.hash_function_name));
+        }
+        if !self.executor_hostname.is_empty() {
+            s.set_str("executor_hostname", self.executor_hostname.clone());
         }
         if opts.include_spawn_metrics {
             if let Some(ms) = self.total_time_ms {
@@ -825,10 +830,24 @@ impl ExecutionLogWriter {
         sp.set_bool("cacheable", rec.cacheable);
         sp.set_bool("remote_cacheable", rec.remote_cacheable);
         if let Some((h, sz)) = &rec.action_digest {
-            sp.set_msg("digest", digest(h, *sz, &self.opts.hash_function_name));
+            // `CompactSpawnLogContext` clears the hash function name of the action digest.
+            sp.set_msg("digest", digest(h, *sz, ""));
         }
         if rec.timeout_millis != 0 {
             sp.set_int("timeout_millis", rec.timeout_millis);
+        }
+        if self.opts.include_spawn_metrics {
+            if let Some(ms) = rec.total_time_ms {
+                let mut m = Msg::new("tools.protos.SpawnMetrics");
+                let mut d = m.new_child("total_time");
+                d.set_int("seconds", ms.div_euclid(1000));
+                d.set_int("nanos", ms.rem_euclid(1000) * 1_000_000);
+                m.set_msg("total_time", d);
+                sp.set_msg("metrics", m);
+            }
+        }
+        if !rec.executor_hostname.is_empty() {
+            sp.set_str("executor_hostname", rec.executor_hostname.clone());
         }
         let mut e = Msg::new("tools.protos.ExecLogEntry");
         e.set_msg("spawn", sp);
@@ -1291,6 +1310,41 @@ mod tests {
         assert_eq!(props.len(), 2);
         assert_eq!(props[1].get_str("name"), "pool");
         assert_eq!(props[1].get_str("value"), "big");
+    }
+
+    #[test]
+    fn compact_spawns_carry_digest_hostname_and_metrics() {
+        let opts = ExecLogOptions {
+            compact_file: Some(tmp("dg.zst")),
+            hash_function_name: "SHA256".into(),
+            include_spawn_metrics: true,
+            ..Default::default()
+        };
+        let w = ExecutionLogWriter::open(opts, "inv-dg").unwrap();
+        let mut r = rec("//p:t", "aa");
+        r.action_digest = Some(("abc".into(), 42));
+        r.executor_hostname = "worker1".into();
+        r.total_time_ms = Some(1500);
+        w.log(&r);
+        assert!(w.close().is_empty());
+        let raw = zstd_unstore(&std::fs::read(tmp("dg.zst")).unwrap()).unwrap();
+        let mut pos = 0;
+        let mut spawn = None;
+        while pos < raw.len() {
+            let len = zel_proto::wire::decode_varint(&raw, &mut pos).unwrap() as usize;
+            let m = Msg::decode("tools.protos.ExecLogEntry", &raw[pos..pos + len]).unwrap();
+            pos += len;
+            if let Some(s) = m.get_msg("spawn") {
+                spawn = Some(s.clone());
+            }
+        }
+        let s = spawn.unwrap();
+        assert_eq!(s.get_str("executor_hostname"), "worker1");
+        let d = s.get_msg("digest").unwrap();
+        assert_eq!(d.get_str("hash"), "abc");
+        assert_eq!(d.get_str("hash_function_name"), "");
+        let t = s.get_msg("metrics").unwrap().get_msg("total_time").unwrap();
+        assert_eq!((t.get_i64("seconds"), t.get_i64("nanos")), (1, 500_000_000));
     }
 
     #[test]
