@@ -52,7 +52,12 @@ impl ModuleKey {
             format!("{}+", self.name)
         }
     }
-    pub fn parse(s: &str) -> Result<Self, String> {
+}
+
+impl std::str::FromStr for ModuleKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         if s == "<root>" {
             return Ok(Self::root());
         }

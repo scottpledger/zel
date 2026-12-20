@@ -2489,8 +2489,12 @@ pub enum BesUploadMode {
     FullyAsync,
 }
 
-impl BesUploadMode {
-    pub fn parse(s: &str) -> Result<Self, String> {
+impl BesUploadMode {}
+
+impl std::str::FromStr for BesUploadMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "wait_for_upload_complete" => Ok(Self::WaitForUploadComplete),
             "nowait_for_upload_complete" => Ok(Self::NoWaitForUploadComplete),
@@ -2782,7 +2786,7 @@ impl BepOptions {
                 .unwrap_or_default()
         };
         let (bes_upload_mode, bes_upload_mode_error) = match get("bes_upload_mode") {
-            Some(s) => match BesUploadMode::parse(&s) {
+            Some(s) => match str::parse::<BesUploadMode>(&s) {
                 Ok(m) => (m, None),
                 Err(e) => (BesUploadMode::WaitForUploadComplete, Some(e)),
             },

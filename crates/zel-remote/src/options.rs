@@ -1059,7 +1059,7 @@ impl RemoteOptions {
         o.netrc = nonempty(src.last("netrc")).and_then(|v| normalize_path_option(&v));
 
         if let Some(v) = src.last("digest_function") {
-            o.digest_fn = DigestFn::parse(&v)?;
+            o.digest_fn = str::parse::<DigestFn>(&v)?;
         }
         for v in src.all("remote_default_exec_properties") {
             let (k, val) = v.split_once('=').ok_or_else(|| {
