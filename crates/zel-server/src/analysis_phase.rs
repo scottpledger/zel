@@ -1002,17 +1002,7 @@ impl BlazeRuntime {
         }
         let roots = &transformed_roots;
 
-        // `--toolchain_resolution_debug`: a comma-separated list of regexes (`-` excludes) matched
-        // against toolchain type labels.
-        zel_rules::toolchain::set_resolution_debug(
-            crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug")
-                .filter(|pattern| !pattern.is_empty())
-                .and_then(|pattern| zel_exec::strategy::RegexFilter::convert(&pattern).ok())
-                .map(|filter| {
-                    Box::new(move |ty: &str| filter.is_included(ty))
-                        as zel_rules::toolchain::ResolutionDebugFilter
-                }),
-        );
+        configure_toolchain_resolution_debug(parsed);
 
         let acfg = match self.analysis_config(parsed, loader) {
             Ok(a) => a,
@@ -1475,9 +1465,7 @@ impl BlazeRuntime {
             };
             let analyzed =
                 resolver.analyze_with_aspects(&effective_label, key, &aspects, &aspect_params);
-            for event in zel_rules::toolchain::take_resolution_debug_events() {
-                writeln_bytes(stderr, &format!("INFO: {event}"));
-            }
+            flush_toolchain_resolution_debug(stderr);
             match analyzed {
                 Ok(ct) => {
                     if parsed.get_bool("enforce_constraints").unwrap_or(true)
@@ -3022,6 +3010,27 @@ impl zel_analysis::ExecConfigHook for StarlarkExecConfigHook {
             None,
             Some(self.resolver.as_ref()),
         )
+    }
+}
+
+/// `--toolchain_resolution_debug`: a comma-separated list of regexes (`-` excludes) matched
+/// against toolchain type labels and target labels.
+pub(crate) fn configure_toolchain_resolution_debug(parsed: &ParsedCommandOptions) {
+    zel_rules::toolchain::set_resolution_debug(
+        crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug")
+            .filter(|pattern| !pattern.is_empty())
+            .and_then(|pattern| zel_exec::strategy::RegexFilter::convert(&pattern).ok())
+            .map(|filter| {
+                Box::new(move |label: &str| filter.is_included(label))
+                    as zel_rules::toolchain::ResolutionDebugFilter
+            }),
+    );
+}
+
+/// Prints the toolchain resolution debug events produced since the last call.
+pub(crate) fn flush_toolchain_resolution_debug(stderr: &mut Vec<u8>) {
+    for event in zel_rules::toolchain::take_resolution_debug_events() {
+        writeln_bytes(stderr, &format!("INFO: {event}"));
     }
 }
 

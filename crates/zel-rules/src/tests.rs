@@ -10433,7 +10433,7 @@ use_tc = rule(implementation = _use, toolchains = ["//dbgtc:tt"])
         Label::parse_canonical("//dbgtc:accepted").unwrap(),
     ];
     let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), acfg);
-    crate::toolchain::set_resolution_debug(Some(Box::new(|ty| ty.contains("dbgtc"))));
+    crate::toolchain::set_resolution_debug(Some(Box::new(|label| label.ends_with("dbgtc:tt"))));
     r.analyze(&Label::parse_canonical("//dbgtc:u").unwrap(), &cfg)
         .unwrap();
     let events = crate::toolchain::take_resolution_debug_events();

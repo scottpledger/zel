@@ -539,13 +539,27 @@ pub fn take_resolution_debug_events() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// `PlatformConfiguration.debugToolchainResolution`.
-fn resolution_debug_wanted<'a>(types: impl IntoIterator<Item = &'a Label>) -> bool {
-    let guard = RESOLUTION_DEBUG.lock().unwrap_or_else(|e| e.into_inner());
-    match guard.as_ref() {
-        Some(d) => types.into_iter().any(|t| (d.filter)(&t.canonical_form())),
-        None => false,
-    }
+/// `PlatformConfiguration.debugToolchainResolution`: whether the filter selects `label`, which
+/// may be a toolchain type or a specific target.
+fn resolution_debug_matches(label: &str) -> bool {
+    RESOLUTION_DEBUG
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|d| (d.filter)(label))
+}
+
+/// `debugToolchainResolution(Collection<Label>)` for a resolution of `types` for `owner`; an
+/// empty collection checks the empty string, in case the filter is `.*`.
+fn resolution_debug_wanted(owner: &Label, types: &[ToolchainTypeRequest]) -> bool {
+    resolution_debug_matches(&owner.canonical_form())
+        || if types.is_empty() {
+            resolution_debug_matches("")
+        } else {
+            types
+                .iter()
+                .any(|t| resolution_debug_matches(&t.toolchain_type.canonical_form()))
+        }
 }
 
 /// Records `key` as reported; false when it already was.
@@ -646,7 +660,9 @@ fn trace_single_resolution(
         if !seen.insert(tc.label.clone()) {
             continue;
         }
-        let ct = resolver.configured_target(&tc.label, cfg)?;
+        let Ok(ct) = resolver.configured_target(&tc.label, cfg) else {
+            continue;
+        };
         let Some(Value::ProviderInstance { fields: f, .. }) =
             ct.providers.get("DeclaredToolchainInfo")
         else {
@@ -659,8 +675,22 @@ fn trace_single_resolution(
             continue;
         }
         let mut non_matching: Vec<String> = Vec::new();
+        let mut unresolvable = false;
         for setting in list_labels(f.get("target_settings")) {
-            let st = resolver.configured_target(&setting, cfg)?;
+            let Ok(st) = resolver.configured_target(&setting, cfg) else {
+                unresolvable = true;
+                break;
+            };
+            if let Some(Value::ProviderInstance { fields, .. }) =
+                st.providers.get("ConfigMatchingProvider")
+            {
+                if matches!(fields.get("errors"), Some(Value::List(e)) if !e.lock().unwrap().elements.is_empty())
+                {
+                    // Selection fails on this `config_setting`; there is nothing to trace.
+                    unresolvable = true;
+                    break;
+                }
+            }
             let matched = st
                 .providers
                 .get("ConfigMatchingProvider")
@@ -670,6 +700,9 @@ fn trace_single_resolution(
             if !matched && !non_matching.iter().any(|n| n == setting.name()) {
                 non_matching.push(setting.name().to_string());
             }
+        }
+        if unresolvable {
+            continue;
         }
         if !non_matching.is_empty() {
             trace.add(
@@ -688,14 +721,20 @@ fn trace_single_resolution(
                 .map(|l| resolver.configured_target(l, cfg))
                 .collect()
         };
+        let (Ok(target_cvs), Ok(exec_cvs)) = (
+            configured("target_compatible_with"),
+            configured("exec_compatible_with"),
+        ) else {
+            continue;
+        };
         declared.push(Declared {
             label: tc.label.clone(),
             resolved: match f.get("toolchain") {
                 Some(Value::Label(l)) => l.clone(),
                 _ => tc.label.clone(),
             },
-            target_cvs: configured("target_compatible_with")?,
-            exec_cvs: configured("exec_compatible_with")?,
+            target_cvs,
+            exec_cvs,
             use_target_constraints: matches!(
                 f.get("use_target_platform_constraints"),
                 Some(Value::Bool(true))
@@ -973,12 +1012,16 @@ pub(crate) fn resolve_toolchains_lazy(
     acfg: &crate::AnalysisConfig,
 ) -> Result<ResolvedToolchains, String> {
     // `ToolchainResolutionFunction`: debugging is decided per resolution key and reported once.
-    let trace = resolution_debug_wanted(types.iter().map(|t| &t.toolchain_type))
+    let trace = resolution_debug_wanted(owner, types)
         && resolution_debug_first(format!(
             "{}|{}|{}|{}",
             types
                 .iter()
-                .map(|t| t.toolchain_type.canonical_form())
+                .map(|t| format!(
+                    "{}{}",
+                    t.toolchain_type.canonical_form(),
+                    if t.mandatory { "" } else { "?" }
+                ))
                 .collect::<Vec<_>>()
                 .join(","),
             exec_compatible_with
@@ -1134,11 +1177,19 @@ fn resolve_toolchains_lazy_impl(
         let mut all_candidates = explicit_candidates.clone();
         if !has_exclusions {
             for pat in &acfg.toolchain_patterns {
-                all_candidates.extend(acfg.expand_toolchain_pattern(pat)?.iter().cloned());
+                if let Ok(expanded) = acfg.expand_toolchain_pattern(pat) {
+                    all_candidates.extend(expanded.iter().cloned());
+                }
             }
         }
+        let owner_selected = resolution_debug_matches(&owner.canonical_form());
         for t in types {
-            trace_single_resolution(
+            if !owner_selected && !resolution_debug_matches(&t.toolchain_type.canonical_form()) {
+                continue;
+            }
+            // Tracing is best-effort: a candidate that fails to analyze must not fail a build
+            // that succeeds without `--toolchain_resolution_debug`.
+            let _ = trace_single_resolution(
                 &t.toolchain_type,
                 &target,
                 &available,
@@ -1147,7 +1198,7 @@ fn resolve_toolchains_lazy_impl(
                 &core_cfg,
                 resolver,
                 acfg,
-            )?;
+            );
         }
     }
 

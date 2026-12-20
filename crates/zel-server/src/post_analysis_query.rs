@@ -331,7 +331,9 @@ impl BlazeRuntime {
             }
             None => None,
         };
+        crate::analysis_phase::configure_toolchain_resolution_debug(parsed);
         let outcome = run_post_analysis(&resolver, tr, config, expr, &qopts, &fopts, &popts);
+        crate::analysis_phase::flush_toolchain_resolution_debug(stderr);
         if outcome.exit_code != 0 {
             crate::query_cmd::classify_query_failure(cmd_kind, expr, &outcome.stderr);
         }
