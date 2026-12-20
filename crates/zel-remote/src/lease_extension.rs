@@ -81,9 +81,10 @@ fn run(outputs: &RemoteOutputs, client: &ReapiClient, ttl: Duration, stop: &Stop
             return;
         }
         let delay = match extend_leases(outputs, client, ttl) {
-            // Renew a little before the new expiry (Bazel waits for the expiry itself, which leaves
-            // the outputs untrusted until the round finishes), but never in a tight loop.
-            Some(_) => (ttl - ttl / 10).max(MIN_DELAY),
+            // Renew halfway through the lease so failed rounds can be retried before the expiry
+            // (Bazel waits for the expiry itself, which leaves the outputs untrusted until the
+            // round finishes), but never in a tight loop.
+            Some(_) => (ttl / 2).max(MIN_DELAY),
             // The call failed, so the old leases were not extended: retry well before they lapse.
             None => (ttl / 10).clamp(MIN_DELAY, MAX_RETRY_DELAY),
         };
