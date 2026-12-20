@@ -200,9 +200,9 @@ pub fn is_global_rc_file(path: &str) -> bool {
         .any(|g| path.ends_with(g))
 }
 
-/// A Starlark flag setting as (label, value): `--//a:b` is `true`, `--no//a:b` is `false`, and
-/// `true`/`false` values are normalized so equivalent spellings compare equal.
-fn starlark_setting(setting: &str) -> Option<(String, String)> {
+/// A Starlark flag setting: its label, its value (`--//a:b` is `true`, `--no//a:b` is `false`)
+/// and whether the bare/negated form was used, which only boolean flags allow.
+fn starlark_setting(setting: &str) -> Option<(String, String, bool)> {
     if !STARLARK_SKIPPED_PREFIXES
         .iter()
         .any(|p| setting.starts_with(p))
@@ -218,15 +218,37 @@ fn starlark_setting(setting: &str) -> Option<(String, String)> {
         Some(r) if r.starts_with("//") || r.starts_with('@') => (r, true),
         _ => (head, false),
     };
-    let value = match value {
-        Some(v) => match v.to_lowercase().as_str() {
-            "true" | "1" | "yes" => "true".to_string(),
-            "false" | "0" | "no" => "false".to_string(),
-            _ => v.to_string(),
-        },
-        None => (!negated).to_string(),
+    let bare = value.is_none();
+    let value = value
+        .map(str::to_string)
+        .unwrap_or_else(|| (!negated).to_string());
+    Some((label.to_string(), value, bare))
+}
+
+/// The value as a boolean, in the spellings Bazel's boolean converter accepts.
+fn bool_spelling(v: &str) -> Option<bool> {
+    match v.to_lowercase().as_str() {
+        "true" | "1" | "yes" | "t" | "y" => Some(true),
+        "false" | "0" | "no" | "f" | "n" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether two settings set the same Starlark flag to the same value. Values are only read as
+/// booleans when one side used the bare form (valid for boolean flags alone); two explicit
+/// values compare textually, since the flag's type is not known here.
+fn same_starlark_setting(a: &str, b: &str) -> bool {
+    let (Some((la, va, ba)), Some((lb, vb, bb))) = (starlark_setting(a), starlark_setting(b))
+    else {
+        return false;
     };
-    Some((label.to_string(), value))
+    if la != lb {
+        return false;
+    }
+    if va == vb {
+        return true;
+    }
+    (ba || bb) && bool_spelling(&va).is_some() && bool_spelling(&va) == bool_spelling(&vb)
 }
 
 /// The option name a `--flag[=value]` setting refers to, with a boolean `--noflag` folded onto
@@ -236,7 +258,7 @@ fn base_option_name(
     names: &BTreeSet<String>,
     booleans: &BTreeSet<String>,
 ) -> String {
-    if let Some((label, _)) = starlark_setting(setting) {
+    if let Some((label, _, _)) = starlark_setting(setting) {
         return label;
     }
     let raw = setting.strip_prefix("--").unwrap_or(setting);
@@ -508,11 +530,9 @@ fn validate_no_extra_flags_set(
             .any(|p| option.starts_with(p));
         if !(starlark || req.build_option_names.contains(&name))
             || option.starts_with("--scl_config")
-            || from_config.iter().any(|f| {
-                f == option
-                    || (starlark_setting(f).is_some()
-                        && starlark_setting(f) == starlark_setting(option))
-            })
+            || from_config
+                .iter()
+                .any(|f| f == option || same_starlark_setting(f, option))
             || project.always_allowed_configs.contains(expanded_from)
         {
             continue;
@@ -844,6 +864,16 @@ mod tests {
         // A conflicting negation is caught by name.
         let err = run(&p, &[label("//a:a")], "u", &[("--no//pkg:flag", "")]).unwrap_err();
         assert!(err.contains("'--no//pkg:flag'"), "{err}");
+    }
+
+    #[test]
+    fn starlark_values_fold_only_for_boolean_forms() {
+        assert!(same_starlark_setting("--//p:f=true", "--//p:f"));
+        assert!(same_starlark_setting("--//p:f=t", "--//p:f"));
+        assert!(same_starlark_setting("--no//p:f", "--//p:f=0"));
+        // Two explicit values may be strings: `no` and `false` differ.
+        assert!(!same_starlark_setting("--//p:f=no", "--//p:f=false"));
+        assert!(!same_starlark_setting("--//p:f=a", "--//p:g=a"));
     }
 
     #[test]
