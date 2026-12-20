@@ -285,12 +285,7 @@ pub fn build_runfiles_tree(
         std::fs::write(&input_manifest, &manifest_bytes)?;
     }
     let out_manifest = dir.join("MANIFEST");
-    let helper = SymlinkTreeHelper::new(
-        input_manifest.clone(),
-        out_manifest,
-        dir.clone(),
-        workspace_name,
-    );
+    let helper = SymlinkTreeHelper::new(input_manifest, out_manifest, dir.clone(), workspace_name);
     if !opts.enable_runfiles {
         // Minimal runfiles directory (`SymlinkTreeHelper.createMinimalRunfilesDirectory`):
         // keep the `.runfiles` root, delete trees below it, symlink `MANIFEST` -> input_manifest,

@@ -2627,7 +2627,7 @@ mod tests {
         let l = format_summary_line("//pkg:t", &r);
         assert_eq!(l.find("PASSED"), Some(78 - 6 + 1));
         assert!(l.starts_with("//pkg:t   ") && l.ends_with(" PASSED in 0.1s"));
-        let mut c = r.clone();
+        let mut c = r;
         c.cached = true;
         assert!(format_summary_line("//a:b", &c).contains("(cached) PASSED in 0.1s"));
         assert_eq!(

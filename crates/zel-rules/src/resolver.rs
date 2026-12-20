@@ -638,7 +638,7 @@ impl LoaderExpander {
                         } else {
                             None
                         };
-                        out.push((original, r.label.clone(), raw_ty));
+                        out.push((original, r.label, raw_ty));
                     }
                 }
                 _ if explicit => {
@@ -799,7 +799,7 @@ impl TargetResolver {
                 .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
                 .map(|ev| ev.render())
                 .collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         if pkg.contains_errors {
@@ -846,7 +846,7 @@ impl TargetResolver {
                     .filter(|event| event.kind == zel_packages::lookup::EventKind::Error)
                     .map(|event| event.render())
                     .collect();
-                lines.push(error.message.clone());
+                lines.push(error.message);
                 lines.join("\n")
             })?;
         if package.contains_errors {
@@ -998,7 +998,7 @@ impl TargetResolver {
                 return Err(format!("{file} is not a file"));
             }
             if has_build && matches!(project_file, ProjectInput::File(_)) {
-                let pkg = PackageIdentifier::create(package.repository().clone(), path.clone())
+                let pkg = PackageIdentifier::create(package.repository().clone(), path)
                     .map_err(|e| e.to_string())?;
                 project = Some(Label::create(pkg, "PROJECT.scl").map_err(|e| e.to_string())?);
                 break;
@@ -1684,8 +1684,7 @@ impl TargetResolver {
             self.config.sibling_repository_layout || self.loader.config().sibling_repository_layout;
         inputs.exec_platform = Some(self.config.default_exec_platform());
         for a in aspects {
-            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)
-                .map_err(|e| e.clone())?;
+            ct = zel_analysis::starlark_rule::apply_aspect_cli(&inputs, ct, a, params)?;
         }
         // Keep what each aspect applied to this root (or to the rule generating it) contributed,
         // for the `Aspect <name> of <label>` result lines. Steps on dependencies are not top-level.
@@ -3510,7 +3509,7 @@ mod visibility_tests {
         let group =
             PackageIdentifier::create(repository.clone(), PathFragment::create("kythe/cxx/tools"))
                 .unwrap();
-        let subpackages = Label::create(group.clone(), "__subpackages__").unwrap();
+        let subpackages = Label::create(group, "__subpackages__").unwrap();
         let descendant =
             PackageIdentifier::create(repository, PathFragment::create("kythe/cxx/tools/compiler"))
                 .unwrap();

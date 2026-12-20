@@ -2823,7 +2823,7 @@ fn execute_action_with_rewind(
         _ => BTreeMap::new(),
     };
     let env_digest = action_cache.client_env_digest(&used_client_env);
-    let declared_inputs: Vec<String> = parts.input_paths.clone();
+    let declared_inputs: Vec<String> = parts.input_paths;
     let mut tool_rf_entries: Vec<(String, Option<String>)> = Vec::new();
     let action_tools: &[Artifact] = match action {
         ActionAnalysisMetadata::SpawnAction { tools, .. } => tools,
@@ -5463,7 +5463,7 @@ mod tests {
             argv,
             mnemonic: "CppCompile".into(),
             inputs: inputs.iter().map(|input| input.exec_path.clone()).collect(),
-            tool_inputs: vec![tool.exec_path.clone()],
+            tool_inputs: vec![tool.exec_path],
             ..Default::default()
         };
         prune_scanned_include_inputs(&mut spawn, Some(&reachable));
@@ -5722,7 +5722,7 @@ mod tests {
 
         let placeholder = format!("{}\u{1}\u{1}{tree_exec}", zel_analysis::TREE_MARKER);
         let mut typed = zel_analysis::Action::new(
-            lbl.clone(),
+            lbl,
             "FileWrite",
             zel_analysis::ActionKind::FileWrite {
                 content: zel_analysis::FileContent::Args {
@@ -6173,7 +6173,7 @@ mod tests {
                 expanded_mnemonic: "MapSub".to_string(),
                 expander: std::sync::Arc::new(TestMapExpander {
                     owner,
-                    out_dir: out_dir.clone(),
+                    out_dir,
                     mapper_bin,
                     log_file: log_file.clone(),
                 }),

@@ -245,7 +245,7 @@ fn version_changes_make_entries_unreachable() {
     let consumer = session(&dir);
     let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
     let other = SkyValueRetriever::new(
-        store.clone(),
+        store,
         FrontierNodeVersion::new("different-config", vec![1], 1, "test", false, None),
         Arc::new(FileSystemStateProvider::new(fs, relocator(&consumer.ws))),
     );

@@ -170,7 +170,7 @@ pub fn analyze_target_with(
                             .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
                             .map(|ev| ev.render())
                             .collect();
-                        lines.push(e.message.clone());
+                        lines.push(e.message);
                         lines.join("\n")
                     })?;
                 if pkg.contains_errors {

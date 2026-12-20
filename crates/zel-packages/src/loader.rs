@@ -748,7 +748,7 @@ impl PackageLoader {
     pub fn load_bzl_export(self: &Arc<Self>, label: &Label, name: &str) -> Result<Value, String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         m.exports.get(name).cloned().ok_or_else(|| {
@@ -777,7 +777,7 @@ impl PackageLoader {
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         let mut modules = vec![label.canonical_form()];
@@ -1161,7 +1161,7 @@ impl PackageLoader {
         st.events.extend(repo_file_warnings);
         let state = Arc::new(Mutex::new(st));
 
-        let mut ctx = EvalContext::new(pkg_dir.clone(), Some(Arc::clone(&self.cfg.lookup.fs)));
+        let mut ctx = EvalContext::new(pkg_dir, Some(Arc::clone(&self.cfg.lookup.fs)));
         ctx.semantics = self.cfg.semantics.clone();
         ctx.thread.semantics = ctx.semantics.clone();
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
@@ -1798,7 +1798,7 @@ impl PackageLoader {
                     sink.lock().unwrap().extend(e.events.clone());
                     let msg = match &call_loc {
                         Some(loc) => format!("at {loc}: {}", e.message),
-                        None => e.message.clone(),
+                        None => e.message,
                     };
                     *fatal_override.lock().unwrap() = Some(msg.clone());
                     Err(msg)

@@ -1190,7 +1190,7 @@ impl ReapiClient {
                     let uuid2 = zel_util::uuid_v4();
                     let resource2 = self.write_resource_name_ext(&uuid2, d, compress);
                     // Later retries must query the upload that is actually in flight.
-                    uuid = uuid2.clone();
+                    uuid = uuid2;
                     chunker.reset();
                     let mut msgs2 = Vec::new();
                     let mut total_wire2: i64 = 0;

@@ -857,7 +857,7 @@ impl BlazeRuntime {
                     .get_target(referrer)
                     .ok()
                     .and_then(|t| match t {
-                        PkgTarget::Rule(r) => r.extra.location.clone(),
+                        PkgTarget::Rule(r) => r.extra.location,
                         _ => None,
                     })
                     .map(|l| format!("{l}: "))

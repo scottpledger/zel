@@ -30,7 +30,7 @@ fn loader() -> Option<Arc<PackageLoader>> {
             canon.clone(),
             PathFragment::create(&std::fs::canonicalize(v).unwrap().to_string_lossy()),
         );
-        apparent.insert(name.clone(), RepositoryName::create(&canon).unwrap());
+        apparent.insert(name, RepositoryName::create(&canon).unwrap());
     }
     // Apparent names that differ from module names.
     apparent.insert(

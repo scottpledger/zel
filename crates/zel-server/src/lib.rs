@@ -1135,10 +1135,7 @@ impl BlazeRuntime {
                 crate::query_cmd::emit_deprecation_warnings(command, cmd_args, &mut stderr);
                 writeln_bytes(
                     &mut stderr,
-                    &format!(
-                        "ERROR: {}",
-                        downloader_config_error.clone().unwrap_or_default()
-                    ),
+                    &format!("ERROR: {}", downloader_config_error.unwrap_or_default()),
                 );
                 ExitCode::COMMAND_LINE_ERROR
             }

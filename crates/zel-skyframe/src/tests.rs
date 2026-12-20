@@ -1069,7 +1069,7 @@ fn error_info_child_merging_walkable_graph_and_modified_file_set() {
     let k2 = SkyKey::Precomputed("b".into());
     assert_eq!(
         ModifiedFileSet::Keys(vec![k2.clone(), k1.clone(), k1.clone()]),
-        ModifiedFileSet::Keys(vec![k1.clone(), k2.clone()])
+        ModifiedFileSet::Keys(vec![k1, k2])
     );
     assert!(ModifiedFileSet::EverythingModified
         .union(ModifiedFileSet::EverythingDeleted)
@@ -1130,8 +1130,8 @@ fn package_lookup_and_load_preserve_repo_did_you_mean_suggestion() {
     slot.set(Some(Arc::clone(&rr_arc)));
 
     let exec = SkyframeExecutor::with_functions_and_resolver(
-        fs.clone() as Arc<dyn FileSystem>,
-        ws.clone(),
+        fs as Arc<dyn FileSystem>,
+        ws,
         Vec::new(),
         slot,
     );
@@ -1662,7 +1662,7 @@ fn watchfs_newly_created_subdirectory_and_file_inside_it_are_detected() {
     let k_sub_dir = SkyKey::DirectoryListingState(rooted(&ws, "sub"));
     let r1 = exec
         .evaluator
-        .evaluate(&[k_root_dir.clone(), k_sub_dir.clone(), k_sub_file.clone()]);
+        .evaluate(&[k_root_dir, k_sub_dir, k_sub_file.clone()]);
     assert!(matches!(
         r1.get::<FileStateValue>(&k_sub_file),
         Some(FileStateValue::RegularFile { size: 2, .. })
@@ -1881,7 +1881,7 @@ fn watchfs_overflow_and_fallback_trigger_safe_full_stat_reconciliation() {
     std::fs::write(dir.join("a.txt"), "v3-incremental-again").unwrap();
     counting.reset_stats();
     let diff2 = watcher.get_diff(&exec.evaluator, fs.as_ref());
-    assert_eq!(diff2, ModifiedFileSet::Keys(vec![ka.clone()]));
+    assert_eq!(diff2, ModifiedFileSet::Keys(vec![ka]));
     #[cfg(target_os = "linux")]
     {
         assert_eq!(counting.stat_count(), 0);
@@ -2176,7 +2176,7 @@ fn watchfs_reconciles_preexisting_nodes_when_attached_late_and_upgrades_missing_
 
     // FSEvents can still deliver the earlier `a.txt` edit and the `late_dir` creation. Let those
     // settle (applying and re-evaluating after each report) before the edit under test.
-    let all = [k_a.clone(), k_b.clone(), k_missing.clone()];
+    let all = [k_a, k_b, k_missing.clone()];
     let mut settled = false;
     for _ in 0..40 {
         let diff = watcher.get_diff(&exec.evaluator, fs.as_ref());
@@ -2382,7 +2382,7 @@ fn watchfs_absolute_root_keys_never_watch_workspace_parent_directory() {
     exec_bounded.set_diff_awareness(Arc::clone(&watcher_bounded) as Arc<dyn DiffAwareness>);
     let _ = exec_bounded
         .evaluator
-        .evaluate(&[k_module.clone(), k_build.clone()]);
+        .evaluate(&[k_module.clone(), k_build]);
     assert!(watcher_bounded.is_directory_watched(&ws_pf));
     assert!(watcher_bounded.is_directory_watched(&sub_pf));
     assert!(

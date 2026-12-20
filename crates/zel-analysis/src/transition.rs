@@ -313,8 +313,8 @@ pub fn set_setting(
     let new_java = render_java(value, native_list)?;
     if let Some(name) = name {
         match name {
-            "compilation_mode" => cfg.compilation_mode = s.clone(),
-            "cpu" => cfg.cpu = s.clone(),
+            "compilation_mode" => cfg.compilation_mode = s,
+            "cpu" => cfg.cpu = s,
             "platforms" => {
                 cfg.platforms = s
                     .split(',')
@@ -338,7 +338,7 @@ pub fn set_setting(
                         let items = stringify_list_items(value)?;
                         crate::build_options::encode_unsplit_list(&items)
                     }
-                    _ => s.clone(),
+                    _ => s,
                 };
                 cfg.options.insert(other.to_string(), stored.clone());
                 if cfg.is_exec {
@@ -349,7 +349,7 @@ pub fn set_setting(
         }
     } else {
         cfg.flag_list_values.remove(key);
-        cfg.flag_values.insert(key.to_string(), s.clone());
+        cfg.flag_values.insert(key.to_string(), s);
     }
     // `FunctionTransitionUtil.updateAffectedByStarlarkTransition` (legacy naming scheme only).
     if before_java.as_deref() != Some(new_java.as_str())

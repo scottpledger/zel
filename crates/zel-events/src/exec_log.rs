@@ -979,7 +979,7 @@ mod tests {
             hash_function_name: "SHA256".into(),
             ..Default::default()
         };
-        let w = ExecutionLogWriter::open(opts.clone(), "inv-1").unwrap();
+        let w = ExecutionLogWriter::open(opts, "inv-1").unwrap();
         w.log(&rec("//p:a", "11"));
         w.log(&rec("//p:b", "11"));
         assert!(w.close().is_empty());

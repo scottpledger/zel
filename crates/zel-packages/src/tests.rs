@@ -1118,7 +1118,7 @@ make = macro(
     assert!(!package.contains_errors, "{:?}", errors(&package));
     assert!(package.targets.contains_key("wanted_child"));
     assert!(!package.targets.contains_key("unused_child"));
-    let outcome = PatternResolver::new(loader.clone(), PathFragment::empty())
+    let outcome = PatternResolver::new(loader, PathFragment::empty())
         .resolve_patterns(&["//:root".to_string()]);
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert!(outcome
@@ -1246,7 +1246,7 @@ genrule(name = "g", outs = select({"//conditions:default": ["o"]}), cmd = "")
         .iter()
         .map(|l| l.canonical_form())
         .collect();
-    let mut sorted = labels.clone();
+    let mut sorted = labels;
     sorted.sort();
     assert_eq!(sorted, vec!["//:cond", "//:x", "//:y", "//:z"]);
 }

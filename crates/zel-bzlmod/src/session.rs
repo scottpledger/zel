@@ -1712,8 +1712,7 @@ fn fetch_targets(
 
     // 2. Package loader and pattern resolver for target dependency closure analysis
     let loader = rt.package_loader();
-    let resolver =
-        zel_packages::resolve::PatternResolver::new(loader.clone(), working_dir_rel.clone());
+    let resolver = zel_packages::resolve::PatternResolver::new(loader, working_dir_rel.clone());
     // Negative patterns naming external repos must not make the resolver load (and so fetch) them.
     let resolve_inputs: Vec<String> = targets
         .iter()

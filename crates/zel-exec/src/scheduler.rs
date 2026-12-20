@@ -1077,13 +1077,13 @@ mod tests {
         let a = sh("exit 2", vec![], vec![a_out.clone()]);
         let b = sh(
             "echo B > bazel-out/k8-fastbuild/bin/pkg/b",
-            vec![a_out.clone()],
-            vec![b_out.clone()],
+            vec![a_out],
+            vec![b_out],
         );
         let c = sh(
             "echo C > bazel-out/k8-fastbuild/bin/pkg/c",
             vec![],
-            vec![c_out.clone()],
+            vec![c_out],
         );
         let r2 = root("deps2");
         let res = run(&[a, b, c], 1, true, &r2);
@@ -1529,7 +1529,7 @@ mod tests {
         let link = out("bazel-out/k8-fastbuild/bin/pkg/link");
         let consumer = ActionAnalysisMetadata::SymlinkAction {
             owner: Label::parse_canonical("//pkg:t").unwrap(),
-            input_path: intermediate.exec_path.clone(),
+            input_path: intermediate.exec_path,
             output: link.clone(),
             is_executable: false,
             progress_message: None,

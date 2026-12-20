@@ -1842,7 +1842,7 @@ impl<'a> TargetEnv<'a> {
         if !seen.insert(label.clone()) {
             return Ok(PackageGroupContents::default());
         }
-        let info = self.info(label).map_err(|e| e.clone())?;
+        let info = self.info(label)?;
         let Target::PackageGroup { packages, .. } = &info.target else {
             return Err(format!(
                 "target '{}' does not refer to a package group",
@@ -2602,7 +2602,7 @@ impl QueryEnv for TargetEnv<'_> {
                         from: n.clone(),
                         dep: node(&l),
                         loc,
-                        msg: msg.clone(),
+                        msg,
                     });
                     diag.closure_error = true;
                     let _ = expr;

@@ -265,7 +265,7 @@ mod tests {
         assert_ne!(x.identity(), rev.identity());
 
         // normalize_cycle trims overlapping path_to_cycle and rotates cycle to entry.
-        let norm = CycleInfo::normalize_cycle(vec![k("top"), k("b")], c.clone()).unwrap();
+        let norm = CycleInfo::normalize_cycle(vec![k("top"), k("b")], c).unwrap();
         assert_eq!(norm.path_to_cycle, vec![k("top")]);
         assert_eq!(norm.cycle, vec![k("b"), k("c"), k("a")]);
         assert!(CycleInfo::normalize_cycle(vec![k("top")], vec![]).is_none());
