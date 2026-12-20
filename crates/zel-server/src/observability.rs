@@ -3689,6 +3689,7 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             None,
             &env,
         );
