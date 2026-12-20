@@ -26,7 +26,11 @@ use crate::{exec_phase, BlazeRuntime};
 
 /// Targets the patterns name, as far as they can be told without loading packages: an exact
 /// `//pkg:name` is itself; `//pkg`, `//pkg:all` and `//pkg/...` stand for the package.
-fn pattern_targets(patterns: &[String], cwd_rel: &str) -> Vec<Label> {
+fn pattern_targets(
+    patterns: &[String],
+    cwd_rel: &str,
+    parse: &dyn Fn(&str) -> Option<Label>,
+) -> Vec<Label> {
     let mut out = Vec::new();
     for p in patterns {
         if p.starts_with('-') {
@@ -57,7 +61,7 @@ fn pattern_targets(patterns: &[String], cwd_rel: &str) -> Vec<Label> {
             }
             _ => "all".to_string(),
         };
-        if let Ok(l) = Label::parse_canonical(&format!("{pkg}:{name}")) {
+        if let Some(l) = parse(&format!("{pkg}:{name}")) {
             out.push(l);
         }
     }
@@ -73,7 +77,18 @@ impl BlazeRuntime {
     ) -> Result<(Vec<String>, Vec<Message>), String> {
         let patterns = self.command_patterns(parsed).unwrap_or_default();
         let rel = self.command_relative_dir(parsed).to_string();
-        let targets = pattern_targets(&patterns, &rel);
+        let loader = self.make_loader(parsed);
+        // Patterns use the main repository's apparent repo names.
+        let mapping = loader
+            .config()
+            .lookup
+            .resolver
+            .mapping(&zel_cmdline::RepositoryName::main());
+        let main_pkg =
+            zel_cmdline::PackageIdentifier::create_in_main_repo("").map_err(|e| e.to_string())?;
+        let targets = pattern_targets(&patterns, &rel, &|s| {
+            Label::parse_with_package_context(s, &main_pkg, &mapping).ok()
+        });
         if targets.is_empty() {
             return Ok((Vec::new(), Vec::new()));
         }
@@ -113,7 +128,6 @@ impl BlazeRuntime {
             user_options.insert(occ.raw_arg.clone(), String::new());
         }
         let scl_config = exec_phase::opt_last(parsed, "scl_config").unwrap_or_default();
-        let loader = self.make_loader(parsed);
         compute_project_flags(
             &loader,
             &ProjectFlagsInput {
@@ -164,6 +178,7 @@ mod tests {
                 "//...".into(),
             ],
             "",
+            &|s| Label::parse_canonical(s).ok(),
         );
         assert_eq!(
             t,
@@ -176,7 +191,10 @@ mod tests {
                 l("//:all")
             ]
         );
-        assert_eq!(pattern_targets(&["x:y".into()], "sub"), [l("//sub/x:y")]);
+        assert_eq!(
+            pattern_targets(&["x:y".into()], "sub", &|s| Label::parse_canonical(s).ok()),
+            [l("//sub/x:y")]
+        );
     }
 
     #[test]
