@@ -2058,6 +2058,9 @@ impl PackageLoader {
             .err()
             .is_some_and(|e| e.message.contains(BZL_LOAD_CYCLE_HEADER))
         {
+            // Drop any earlier entry so a stale success is not left cached after a failed reload.
+            self.bzl_cache.lock().unwrap().remove(&key);
+            self.bzl_validated.lock().unwrap().remove(&key);
             return result;
         }
         self.bzl_cache
