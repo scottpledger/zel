@@ -17,6 +17,7 @@
 
 use crate::glob;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::{Label, PackageIdentifier, RepositoryMapping, RepositoryName};
 use zel_vfs::{FileSystem, PathFragment};
@@ -608,13 +609,14 @@ impl PackageLookupConfig {
         let sub_root = self.package_root_of(&PackageIdentifier::create(repo.clone(), sub).ok()?);
         if pkg_root == sub_root {
             let colon_prefix = if repo.is_main() { "//" } else { "" };
-            message.push_str(&format!(
+            let _ =
+                write!(message,
                 "; perhaps you meant to put the colon here: '{colon_prefix}{sub_display}:{rest}'?"
-            ));
+            );
         } else {
-            message.push_str(&format!(
+            let _ = write!(message,
                 "; have you deleted {sub_display}/BUILD? If so, use the --deleted_packages={sub_display} option"
-            ));
+            );
         }
         Some(message)
     }

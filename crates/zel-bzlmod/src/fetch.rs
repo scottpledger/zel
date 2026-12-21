@@ -6,6 +6,7 @@ use crate::model::*;
 use crate::resolve::ExtensionId;
 use crate::rt::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_starlark::Value;
@@ -859,7 +860,7 @@ impl Rt {
                 Some(s) => crate::ctx::escape_input(s),
                 None => "\\0".to_string(),
             };
-            marker_text.push_str(&format!("{k} {val}\n"));
+            let _ = writeln!(marker_text, "{k} {val}");
         }
         std::fs::write(&marker, &marker_text).map_err(|e| e.to_string())?;
 
@@ -1227,11 +1228,11 @@ impl Rt {
                     crate::ctx::CTX_CACHE_HITS.with(|h| std::mem::take(&mut *h.borrow_mut()));
                 if !hits.is_empty() {
                     let ctx = format!("repository @@{canonical}");
-                    pre.push_str(&format!("INFO: {ctx}' used the following cache hits instead of downloading the corresponding file.\n"));
+                    let _ = writeln!(pre, "INFO: {ctx}' used the following cache hits instead of downloading the corresponding file.");
                     for (hash, url) in &hits {
-                        pre.push_str(&format!(" * Hash '{hash}' for {url}\n"));
+                        let _ = writeln!(pre, " * Hash '{hash}' for {url}");
                     }
-                    pre.push_str(&format!("If the definition of '{ctx}' was updated, verify that the hashes were also updated.\n"));
+                    let _ = writeln!(pre, "If the definition of '{ctx}' was updated, verify that the hashes were also updated.");
                 }
                 pre
             };
@@ -1399,7 +1400,7 @@ impl Rt {
             let (r, p, f) = parse_bzl_label(&id.bzl_file);
             let mut ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
             if let Some((module, usage)) = &id.isolation_key {
-                ext_id.push_str(&format!("%{module}+{usage}"));
+                let _ = write!(ext_id, "%{module}+{usage}");
             }
             let overrides_for_ext = res.repo_overrides.get(id);
             for (mk, u) in &usages {

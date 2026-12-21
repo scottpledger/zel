@@ -997,6 +997,7 @@ pub fn memory_pair() -> (Transport, Transport) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     use std::net::IpAddr;
 
     // Static Ed25519 test keypairs (seed + corresponding 32-byte public key) so TLS unit tests
@@ -1110,7 +1111,7 @@ mod tests {
             pem.push_str(std::str::from_utf8(chunk).unwrap());
             pem.push('\n');
         }
-        pem.push_str(&format!("-----END {label}-----\n"));
+        let _ = writeln!(pem, "-----END {label}-----");
         pem
     }
 

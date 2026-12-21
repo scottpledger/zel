@@ -21,6 +21,7 @@ use crate::hpack::Header;
 use crate::http2::{Conn, Event, LocalSettings, Stream};
 use crate::transport::Connector;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -228,7 +229,7 @@ pub fn percent_encode(s: &str) -> String {
         if (0x20..=0x7e).contains(&b) && b != b'%' {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out

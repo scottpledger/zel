@@ -4,6 +4,7 @@
 
 use crate::hash::{base64_encode, Algorithm, Checksum};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -591,7 +592,7 @@ fn percent_encode_segment(s: &str) -> String {
         if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{:02X}", b));
+            let _ = write!(out, "%{:02X}", b);
         }
     }
     out
@@ -2408,13 +2409,13 @@ fn http_single_hop_direct_or_http_proxy(
     }
     reqs.push_str("Accept: */*\r\nConnection: close\r\n");
     if let Some(pa) = proxy_auth {
-        reqs.push_str(&format!("Proxy-Authorization: {}\r\n", pa));
+        let _ = write!(reqs, "Proxy-Authorization: {}\r\n", pa);
     }
     for (k, v) in headers {
         if k.contains(['\r', '\n']) || v.contains(['\r', '\n']) {
             return Err(fe("Invalid header containing newline", false));
         }
-        reqs.push_str(&format!("{}: {}\r\n", k, v));
+        let _ = write!(reqs, "{}: {}\r\n", k, v);
     }
     reqs.push_str("\r\n");
     w.write_all(reqs.as_bytes())

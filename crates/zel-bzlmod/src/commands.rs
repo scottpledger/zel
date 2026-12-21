@@ -8,6 +8,7 @@ use crate::resolve::ExtensionId;
 use crate::rt::Rt;
 use crate::session::{run_fetch, run_vendor, BzlmodConfig, CmdOutput, Session};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use zel_options::parser::ParsedCommandOptions;
@@ -188,16 +189,16 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
         Err(e) => {
             let mut s = String::new();
             for w in &e.warnings {
-                s.push_str(&if w.starts_with("ERROR:") || w.starts_with("WARNING:") {
-                    format!("{w}\n")
+                let _ = if w.starts_with("ERROR:") || w.starts_with("WARNING:") {
+                    writeln!(s, "{w}")
                 } else {
-                    format!("WARNING: {w}\n")
-                });
+                    writeln!(s, "WARNING: {w}")
+                };
             }
             if e.message.starts_with("ERROR:") || e.message.starts_with("INFO:") {
-                s.push_str(&format!("{}\n", e.message));
+                let _ = writeln!(s, "{}", e.message);
             } else {
-                s.push_str(&format!("ERROR: {}\n", e.message));
+                let _ = writeln!(s, "ERROR: {}", e.message);
             }
             return CmdOutput {
                 exit_code: e.exit_code,
@@ -208,11 +209,11 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
     };
     let mut stderr = String::new();
     for w in &session.warnings {
-        stderr.push_str(&if w.starts_with("WARNING:") {
-            format!("{w}\n")
+        let _ = if w.starts_with("WARNING:") {
+            writeln!(stderr, "{w}")
         } else {
-            format!("WARNING: {w}\n")
-        });
+            writeln!(stderr, "WARNING: {w}")
+        };
     }
     let lower = sub.to_ascii_lowercase();
     let mut invisible_override: Option<(String, usize)> = None;
@@ -274,13 +275,13 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
         r
     };
     for l in session.rt.take_log() {
-        stderr.push_str(&format!("{l}\n"));
+        let _ = writeln!(stderr, "{l}");
     }
     let _ = session.finish();
     if let (Some((name, count)), Ok(s)) = (&invisible_override, &out) {
-        stderr.push_str(&format!(
+        let _ = write!(stderr,
             "ERROR: no repository visible as '@{name}' from the main repository, but overridden with --override_repository. Use --inject_repository to add new repositories.\nERROR: Results may be incomplete as {count} extensions failed.\n"
-        ));
+        );
         return CmdOutput {
             exit_code: 2,
             stdout: s.clone(),
@@ -298,20 +299,22 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
             let mut seen = std::collections::HashSet::new();
             inspector_errors.retain(|e| seen.insert(e.clone()));
             for e in &inspector_errors {
-                stderr.push_str(&format!(
-                    "{}\n",
+                let _ = writeln!(
+                    stderr,
+                    "{}",
                     if e.starts_with("ERROR:") {
                         e.clone()
                     } else {
                         format!("ERROR: {e}")
                     }
-                ));
+                );
             }
             let n = inspector_errors.len();
-            stderr.push_str(&format!(
-                "ERROR: Results may be incomplete as {n} extension{} failed.\n",
+            let _ = writeln!(
+                stderr,
+                "ERROR: Results may be incomplete as {n} extension{} failed.",
                 if n == 1 { "" } else { "s" }
-            ));
+            );
             CmdOutput {
                 exit_code: 2,
                 stdout: s,
@@ -319,7 +322,7 @@ fn run_mod_command(cfg: BzlmodConfig, parsed: &ParsedCommandOptions) -> CmdOutpu
             }
         }
         Err((code, msg)) => {
-            stderr.push_str(&format!("ERROR: {msg}\n"));
+            let _ = writeln!(stderr, "ERROR: {msg}");
             CmdOutput {
                 exit_code: code,
                 stdout: String::new(),

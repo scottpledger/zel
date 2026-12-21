@@ -3,6 +3,7 @@
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use zel_exec::test_runner::*;
 use zel_exec::test_status::TestResultData;
@@ -27,16 +28,16 @@ fn lcov(
 ) -> String {
     let mut s = format!("SF:{sf}\n");
     for (n, l, _) in fn_ {
-        s.push_str(&format!("FN:{l},{n}\n"));
+        let _ = writeln!(s, "FN:{l},{n}");
     }
     for (n, _, c) in fn_ {
-        s.push_str(&format!("FNDA:{c},{n}\n"));
+        let _ = writeln!(s, "FNDA:{c},{n}");
     }
     for (l, b, n, t) in br {
-        s.push_str(&format!("BRDA:{l},{b},{n},{t}\n"));
+        let _ = writeln!(s, "BRDA:{l},{b},{n},{t}");
     }
     for (l, c) in da {
-        s.push_str(&format!("DA:{l},{c}\n"));
+        let _ = writeln!(s, "DA:{l},{c}");
     }
     s.push_str("end_of_record\n");
     s

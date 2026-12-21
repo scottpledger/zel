@@ -21,6 +21,7 @@ use crate::priority::{OptionPriority, PriorityCategory};
 use crate::startup::{absolute_path_from_flag, parse_startup_flag_token, StartupOptions};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::io;
 use zel_util::Os;
 use zel_vfs::{FileSystem, PathFragment};
@@ -125,10 +126,11 @@ impl BazelrcConfig {
                             let ignored =
                                 crate::parser::split_unsupported_common_args(command, &args).1;
                             if !ignored.is_empty() {
-                                note.push_str(&format!(
+                                let _ = write!(
+                                    note,
                                     "\n  Ignored as unsupported by '{command}': {}",
                                     ignored.join(" ")
-                                ));
+                                );
                             }
                         }
                         notes.push(note);
@@ -377,9 +379,9 @@ impl BazelrcConfig {
                 if import_stack.iter().any(|p| p == &stack_entry) {
                     let mut loop_str = String::from("Import loop detected:\n");
                     for p in import_stack.iter() {
-                        loop_str.push_str(&format!("  {p}\n"));
+                        let _ = writeln!(loop_str, "  {p}");
                     }
-                    loop_str.push_str(&format!("  {stack_entry}\n"));
+                    let _ = writeln!(loop_str, "  {stack_entry}");
                     return Err(RcLoadError::ParseFailure(OptionsParsingError::new(
                         loop_str,
                     )));

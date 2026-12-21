@@ -15,6 +15,7 @@
 // Host-function half of `loader.rs` (included textually): native functions available to
 // BUILD/.bzl files, rule instantiation, symbolic macros.
 
+use std::fmt::Write as _;
 type HostResult = Result<Value, StarlarkError>;
 
 fn herr(ctx: &EvalContext, msg: impl AsRef<str>) -> StarlarkError {
@@ -1785,7 +1786,7 @@ impl PackageLoader {
             }
         };
         let mut visibility = explicit_vis
-            
+
             .unwrap_or_else(|| vec![Label::parse_canonical("//visibility:public").unwrap()]);
         if let Some((_, def_pkg, _)) = s.macro_stack.last() {
             visibility = crate::pkg_spec::concat_visibility_with_package(&visibility, def_pkg);
@@ -4802,10 +4803,10 @@ impl PackageLoader {
                     "macro '{inst_name}' is {kind_phrase} recursive call of '{anc_name}'. Macro instantiation traceback (most recent call last):"
                 );
                 for (_, f_inst, f_pkg, f_type) in &s.active_macro_ids {
-                    tb.push_str(&format!(
+                    let _ = write!(tb,
                         "\n\tPackage {}, macro '{f_inst}' of type {f_type}",
                         Self::fmt_pkg_display(f_pkg)
-                    ));
+                    );
                 }
                 return Err(herr(ctx, tb));
             }

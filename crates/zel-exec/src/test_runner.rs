@@ -5,6 +5,7 @@
 
 use crate::test_status::{self, TestResultData};
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use zel_sandbox::{Spawn, SpawnStatus};
 use zel_vfs::PathFragment;
@@ -668,20 +669,20 @@ pub fn synthesize_xml(
         format!("{}", duration_ms as f64 / 1000.0)
     };
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    x.push_str(&format!(
+    let _ = write!(x,
         "<testsuites>\n  <testsuite name=\"{0}\" tests=\"1\" failures=\"0\" errors=\"{1}\">\n    <testcase name=\"{0}\" classname=\"\" status=\"run\" duration=\"{2}\" time=\"{2}\">",
         esc(target_name),
         if failed { 1 } else { 0 },
         secs,
-    ));
+    );
     if failed {
-        x.push_str(&format!("<error message=\"{}\"></error>", esc(&msg)));
+        let _ = write!(x, "<error message=\"{}\"></error>", esc(&msg));
     }
     let trimmed_log = log.strip_suffix('\n').unwrap_or(log);
-    x.push_str(&format!(
+    let _ = write!(x,
         "</testcase>\n      <system-out>\nGenerated test.log (if the file is not UTF-8, then this may be unreadable):\n<![CDATA[{}]]>\n      </system-out>\n    </testsuite>\n</testsuites>\n",
         crate::junit_runner::XmlEscapers::sanitize_cdata(trimmed_log)
-    ));
+    );
     x
 }
 
@@ -704,19 +705,19 @@ pub fn synthesize_xml_bytes(
     let target_name = label.rsplit_once(':').map(|x| x.1).unwrap_or(label);
     let secs = duration_ms / 1000;
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
-    x.push_str(&format!(
+    let _ = write!(x,
         "<testsuites>\n  <testsuite name=\"{0}\" tests=\"1\" failures=\"0\" errors=\"{1}\">\n    <testcase name=\"{0}\" classname=\"\" status=\"run\" duration=\"{2}\" time=\"{2}\">",
         esc(target_name),
         if failed { 1 } else { 0 },
         secs,
-    ));
+    );
     if failed {
-        x.push_str(&format!("<error message=\"{}\"></error>", esc(&msg)));
+        let _ = write!(x, "<error message=\"{}\"></error>", esc(&msg));
     }
     let encoded_log = encode_xml_log_bytes(log);
-    x.push_str(&format!(
+    let _ = write!(x,
         "</testcase>\n      <system-out>\nGenerated test.log (if the file is not UTF-8, then this may be unreadable):\n<![CDATA[{encoded_log}]]>\n      </system-out>\n    </testsuite>\n</testsuites>\n"
-    ));
+    );
     x
 }
 
@@ -1277,9 +1278,10 @@ fn run_attempt(
                 for l in text.lines() {
                     if let Some((_, rest)) = l.split_once("tools/test/test-setup.sh: line ") {
                         if let Some((_, tail)) = rest.split_once(": ") {
-                            cleaned.push_str(&format!(
-                                "external/bazel_tools/tools/test/test-setup.sh: line 270: {tail}\n"
-                            ));
+                            let _ =
+                                writeln!(cleaned,
+                                "external/bazel_tools/tools/test/test-setup.sh: line 270: {tail}"
+                            );
                             continue;
                         }
                     }
@@ -2092,12 +2094,15 @@ pub fn format_summary_line_marked(label: &str, r: &TestResult, verbose: bool) ->
     };
     if attempts > 1 {
         match r.status {
-            TestStatus::Flaky => line.push_str(&format!(
-                ", failed in {} out of {}",
-                r.failed_attempts, attempts
-            )),
+            TestStatus::Flaky => {
+                let _ = write!(
+                    line,
+                    ", failed in {} out of {}",
+                    r.failed_attempts, attempts
+                );
+            }
             TestStatus::Timeout | TestStatus::Failed => {
-                line.push_str(&format!(" in {} out of {}", r.failed_attempts, attempts))
+                let _ = write!(line, " in {} out of {}", r.failed_attempts, attempts);
             }
             _ => {}
         }
@@ -2106,7 +2111,7 @@ pub fn format_summary_line_marked(label: &str, r: &TestResult, verbose: bool) ->
         && !r.times_ms.is_empty()
     {
         if r.times_ms.len() == 1 {
-            line.push_str(&format!(" in {}", time_in_sec(r.times_ms[0])));
+            let _ = write!(line, " in {}", time_in_sec(r.times_ms[0]));
         } else {
             let n = r.times_ms.len() as f64;
             let min = *r.times_ms.iter().min().unwrap();
@@ -2115,14 +2120,15 @@ pub fn format_summary_line_marked(label: &str, r: &TestResult, verbose: bool) ->
             let sumsq: f64 = r.times_ms.iter().map(|&v| (v as f64) * (v as f64)).sum();
             let mean = sum as f64 / n;
             let dev = ((sumsq - sum as f64 * mean) / n).max(0.0).sqrt();
-            line.push_str(&format!(
+            let _ = write!(
+                line,
                 " in {0}\n  Stats over {1} runs: max = {0}, min = {2}, avg = {3}, dev = {4}",
                 time_in_sec(max),
                 r.times_ms.len(),
                 time_in_sec(min),
                 time_in_sec(mean as u64),
                 time_in_sec(dev as u64)
-            ));
+            );
         }
     }
     line

@@ -16,6 +16,7 @@
 //! `BUILD` / `.bzl` / `MODULE.bazel` evaluation).
 //! Mirrors `src/main/java/net/starlark/java` and `build/lib/packages`.
 
+use std::fmt::Write as _;
 pub mod bigint;
 pub mod debug;
 pub mod eval;
@@ -807,9 +808,9 @@ impl EvalContext {
                                         "{f}:{l}:{c}: Traceback (most recent call last):\n\tFile \"{f}\", line {l}, column {c}, in <toplevel>\n"
                                     );
                                     if let Some(src) = source_line(f, *l) {
-                                        m.push_str(&format!("\t\t{src}\n"));
+                                        let _ = writeln!(m, "\t\t{src}");
                                     }
-                                    m.push_str(&format!("Error: {what}"));
+                                    let _ = write!(m, "Error: {what}");
                                     StarlarkError(m)
                                 }
                                 None => StarlarkError(format!("{loc}: {what}")),

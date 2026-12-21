@@ -16,6 +16,7 @@
 
 use crate::classfile::strip_class;
 use crate::deflate::{crc32, inflate};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
@@ -266,7 +267,7 @@ pub fn process_jar_bytes(
             }
             if is_verbatim_strip_entry(name) {
                 if verbose {
-                    log.push_str(&format!("copy: {name}\n"));
+                    let _ = writeln!(log, "copy: {name}");
                 }
                 out_entries.push(JarEntry {
                     name: entry.name,
@@ -275,7 +276,7 @@ pub fn process_jar_bytes(
                 });
             } else if name.ends_with(".class") {
                 if verbose {
-                    log.push_str(&format!("strip: {name}\n"));
+                    let _ = writeln!(log, "strip: {name}");
                 }
                 if let Some(stripped) =
                     strip_class(&entry.data).map_err(|e| format!("{name}: {e}"))?
@@ -324,7 +325,7 @@ pub fn process_jar_bytes(
                 continue;
             }
             if verbose {
-                log.push_str(&format!("copy: {}\n", entry.name));
+                let _ = writeln!(log, "copy: {}", entry.name);
             }
             let is_dir = entry.is_dir();
             let attr = if is_dir {
@@ -354,11 +355,12 @@ pub fn process_jar_bytes(
     let out_bytes = write_stored_jar(&out_entries)?;
     if verbose && !input_bytes.is_empty() {
         let pct = (out_bytes.len() as f64 * 100.0) / (input_bytes.len() as f64);
-        log.push_str(&format!(
-            "ijar: {} -> {} bytes ({pct:.1}%)\n",
+        let _ = writeln!(
+            log,
+            "ijar: {} -> {} bytes ({pct:.1}%)",
             input_bytes.len(),
             out_bytes.len()
-        ));
+        );
     }
     Ok((out_bytes, log.into_bytes()))
 }
