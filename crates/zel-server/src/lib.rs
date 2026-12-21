@@ -6242,14 +6242,16 @@ pub enum RpcMethod {
     UpdateTerminalSize = 4,
 }
 
-impl RpcMethod {
-    pub fn from_u8(v: u8) -> Option<Self> {
+impl TryFrom<u8> for RpcMethod {
+    type Error = zel_util::invalid_value::InvalidValue;
+
+    fn try_from(v: u8) -> Result<Self, Self::Error> {
         match v {
-            1 => Some(Self::Run),
-            2 => Some(Self::Cancel),
-            3 => Some(Self::Ping),
-            4 => Some(Self::UpdateTerminalSize),
-            _ => None,
+            1 => Ok(Self::Run),
+            2 => Ok(Self::Cancel),
+            3 => Ok(Self::Ping),
+            4 => Ok(Self::UpdateTerminalSize),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -6359,7 +6361,7 @@ fn handle_client_stream(
         return Ok(());
     }
 
-    let method = RpcMethod::from_u8(frame[0]).unwrap_or(RpcMethod::Run);
+    let method = RpcMethod::try_from(frame[0]).unwrap_or(RpcMethod::Run);
     let payload = &frame[1..];
 
     match method {
