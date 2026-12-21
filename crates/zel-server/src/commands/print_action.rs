@@ -105,11 +105,12 @@ impl BlazeRuntime {
         }
 
         let mut is_genrule = false;
+        // Read once: the count is cleared when taken.
+        let packages_loaded = self.skyframe.take_successful_package_loads();
         for ct in &analysis.configured {
             let rc = &ct.rule_class;
             if rc == "genrule" || ct.actions.is_empty() {
                 is_genrule = true;
-                let packages_loaded = self.skyframe.take_successful_package_loads();
                 writeln_bytes(
                     stderr,
                     &format!(

@@ -1611,7 +1611,8 @@ impl SkyFunction for PackageLoadFunction {
         let out = load_with_recording(&self.pending, key, env, || {
             ctx.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
-            if value.0.is_ok() {
+            // `PackageFunction` only counts packages without errors (`containsErrors`).
+            if value.0.as_ref().is_ok_and(|pkg| !pkg.contains_errors) {
                 ctx.successful_loads
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
