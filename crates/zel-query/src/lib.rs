@@ -251,13 +251,27 @@ pub fn run_genquery(
     strict: bool,
     opts: &[String],
 ) -> Result<Vec<u8>, String> {
-    fn parse_bool_opt(raw: &str, val: &str) -> Result<bool, String> {
+    #[derive(Debug, thiserror::Error)]
+    #[error("error while parsing query options: '{raw}': Not a valid boolean: '{val}'")]
+    struct BoolOptError {
+        raw: String,
+        val: String,
+    }
+
+    impl From<BoolOptError> for String {
+        fn from(e: BoolOptError) -> Self {
+            e.to_string()
+        }
+    }
+
+    fn parse_bool_opt(raw: &str, val: &str) -> Result<bool, BoolOptError> {
         match val {
             "true" | "1" | "yes" => Ok(true),
             "false" | "0" | "no" => Ok(false),
-            _ => Err(format!(
-                "error while parsing query options: '{raw}': Not a valid boolean: '{val}'"
-            )),
+            _ => Err(BoolOptError {
+                raw: raw.to_string(),
+                val: val.to_string(),
+            }),
         }
     }
 
