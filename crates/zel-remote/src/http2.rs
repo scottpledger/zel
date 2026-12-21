@@ -737,8 +737,14 @@ fn keepalive_loop(weak: std::sync::Weak<Shared>, ka: Keepalive) {
         sh.send_control(encode_frame(T_PING, 0, 0, &[0; 8]));
         // The timeout runs from when the PING actually left (grpc-java starts it on write
         // completion), not while the writer is still busy with other frames.
+        // A writer stuck for a full timeout means the peer is not draining the socket either.
+        let flush_deadline = sent + ka.timeout;
         while !sh.pending.lock().unwrap().is_empty() {
             if sh.state.lock().unwrap().closed.is_some() {
+                return;
+            }
+            if Instant::now() >= flush_deadline {
+                sh.fail("keepalive watchdog timeout".into());
                 return;
             }
             sh.flush_control();
