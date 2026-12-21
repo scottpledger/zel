@@ -19,6 +19,9 @@ pub struct ExternalOptions {
     pub distdirs: Vec<PathBuf>,
     pub repository_cache: Option<PathBuf>,
     pub repo_contents_cache: Option<PathBuf>,
+    /// `--experimental_remote_repo_contents_cache`.
+    pub remote_repo_contents_cache:
+        Option<std::sync::Arc<dyn crate::remote_repo_cache::RemoteRepoContentsCache>>,
     pub disable_download: bool,
     /// `--override_repository=name=path` (apparent or canonical name -> local path).
     pub override_repository: BTreeMap<String, PathBuf>,
@@ -55,6 +58,7 @@ impl Default for ExternalOptions {
             distdirs: Vec::new(),
             repository_cache: None,
             repo_contents_cache: None,
+            remote_repo_contents_cache: None,
             disable_download: false,
             override_repository: BTreeMap::new(),
             downloader_rewriter: None,
