@@ -96,7 +96,10 @@ rust_library(
     srcs = glob(["zel-vfs/src/**/*.rs"]),
     crate_name = "zel_vfs",
     edition = "2021",
-    deps = [":zel_util"],
+    deps = [
+        ":zel_util",
+        "@crates//:thiserror",
+    ],
 )
 
 rust_test(
