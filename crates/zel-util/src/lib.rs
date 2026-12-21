@@ -47,6 +47,7 @@ pub mod resource_converter;
 pub mod scratch;
 pub mod serialization;
 pub mod singlejar;
+pub mod spawn_status;
 pub mod terminal;
 pub mod zip;
 pub mod zstd;

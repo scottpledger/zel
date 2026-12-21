@@ -119,7 +119,7 @@ pub trait PatternExpander: Send + Sync + std::fmt::Debug {
         Ok(groups)
     }
 
-    /// True only for the default [`LoaderExpander`] installed automatically by
+    /// True only for the default `LoaderExpander` installed automatically by
     /// [`TargetResolver::new`] when `AnalysisConfig::expander` is `None`.
     fn is_default_loader_expander(&self) -> bool {
         false

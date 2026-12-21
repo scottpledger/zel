@@ -87,7 +87,7 @@ impl Root {
         }
         match self {
             Self::AbsoluteRoot => Ok(path.clone()),
-            Self::PathRoot(base) => path.relative_to(base),
+            Self::PathRoot(base) => path.relative_to(base).map_err(String::from),
         }
     }
 
@@ -234,7 +234,9 @@ impl VfsPath {
         if self.fs.id != base.fs.id {
             return Err("Paths reside on different filesystems".to_string());
         }
-        self.fragment.relative_to(&base.fragment)
+        self.fragment
+            .relative_to(&base.fragment)
+            .map_err(String::from)
     }
 
     pub fn stat(&self, follow_symlinks: bool) -> io::Result<FileStatus> {

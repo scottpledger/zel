@@ -866,12 +866,12 @@ impl ActionListener for ActionObserver {
                     _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if !r.spawn_status.is_empty() {
-                    r.spawn_status.clone()
+                status: if r.spawn_status.is_some() {
+                    r.spawn_status
                 } else if r.exit_code == 0 {
-                    String::new()
+                    None
                 } else {
-                    "NON_ZERO_EXIT".into()
+                    Some(zel_util::spawn_status::SpawnFailureStatus::NonZeroExit)
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
