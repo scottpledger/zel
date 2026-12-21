@@ -1208,10 +1208,12 @@ fn resolve_toolchains_lazy_impl(
             if !owner_selected && !resolution_debug_matches(&t.toolchain_type.canonical_form()) {
                 continue;
             }
-            // `SingleToolchainResolutionFunction` is memoized per type, target platform and
-            // available execution platforms, so a type is traced once however it is requested.
+            // `SingleToolchainResolutionFunction` is memoized per type, target platform,
+            // available execution platforms and whether the requesting target is a debug target
+            // (`SingleToolchainResolutionKey.debugTarget`), so a type is traced once however it is
+            // requested.
             let single_key = format!(
-                "single|{}|{}|{}|{}",
+                "single|{owner_selected}|{}|{}|{}|{}",
                 t.toolchain_type.canonical_form(),
                 platform_label(&target).canonical_form(),
                 available
