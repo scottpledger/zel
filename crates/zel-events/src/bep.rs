@@ -2856,13 +2856,18 @@ impl BepOptions {
             tls_client_key: nonempty(get("tls_client_key")),
             tls_authority_override: nonempty(get("tls_authority_override")),
             grpc_keepalive: {
-                let secs = |n: &str, d: u64| {
+                // Values below one second are rejected for REAPI; here they fall back to the
+                // defaults rather than configuring an aggressive ping schedule.
+                let secs = |n: &str, d: u64, zero_ok: bool| {
                     get(n)
                         .and_then(|v| parse_bes_duration(&v))
+                        .filter(|t| {
+                            (zero_ok && t.is_zero()) || *t >= std::time::Duration::from_secs(1)
+                        })
                         .unwrap_or(std::time::Duration::from_secs(d))
                 };
-                let time = secs("grpc_keepalive_time", 60);
-                let timeout = secs("grpc_keepalive_timeout", 20);
+                let time = secs("grpc_keepalive_time", 60, true);
+                let timeout = secs("grpc_keepalive_timeout", 20, false);
                 (!time.is_zero()).then_some(zel_remote::http2::Keepalive { time, timeout })
             },
             tcp_keepalive: b("grpc_tcp_keepalive", true).then(|| {
@@ -2981,6 +2986,33 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_keepalive_flags_for_bes() {
+        let opts = |pairs: &[(&'static str, &'static str)]| {
+            let m: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+            BepOptions::from_flags(&|k| m.get(k).map(ToString::to_string), &|_| vec![])
+        };
+        let ka = |time, timeout| {
+            Some(zel_remote::http2::Keepalive {
+                time: std::time::Duration::from_secs(time),
+                timeout: std::time::Duration::from_secs(timeout),
+            })
+        };
+        assert_eq!(opts(&[]).grpc_keepalive, ka(60, 20));
+        let o = opts(&[
+            ("grpc_keepalive_time", "5s"),
+            ("grpc_keepalive_timeout", "2s"),
+        ]);
+        assert_eq!(o.grpc_keepalive, ka(5, 2));
+        assert_eq!(opts(&[("grpc_keepalive_time", "0")]).grpc_keepalive, None);
+        // Sub-second values fall back to the defaults.
+        let o = opts(&[
+            ("grpc_keepalive_time", "10ms"),
+            ("grpc_keepalive_timeout", "1ms"),
+        ]);
+        assert_eq!(o.grpc_keepalive, ka(60, 20));
+    }
 
     #[test]
     fn legacy_important_outputs_are_added_to_target_complete() {

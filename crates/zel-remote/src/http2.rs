@@ -731,9 +731,20 @@ fn keepalive_loop(weak: std::sync::Weak<Shared>, ka: Keepalive) {
             std::thread::sleep(wait.max(Duration::from_millis(1)));
             continue;
         }
-        sh.send_control(encode_frame(T_PING, 0, 0, &[0; 8]));
+        // Any frame read after the PING was queued proves liveness, even an ack that races
+        // ahead of this thread's bookkeeping.
         let sent = Instant::now();
-        let deadline = sent + ka.timeout;
+        sh.send_control(encode_frame(T_PING, 0, 0, &[0; 8]));
+        // The timeout runs from when the PING actually left (grpc-java starts it on write
+        // completion), not while the writer is still busy with other frames.
+        while !sh.pending.lock().unwrap().is_empty() {
+            if sh.state.lock().unwrap().closed.is_some() {
+                return;
+            }
+            sh.flush_control();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let deadline = Instant::now() + ka.timeout;
         loop {
             if *sh.last_read.lock().unwrap() > sent {
                 break;
