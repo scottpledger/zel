@@ -784,6 +784,13 @@ impl ActionListener for ActionObserver {
                     return f;
                 }
                 let full = std::path::Path::new(&execroot).join(path);
+                // An unresolved symlink is logged as the link itself, never as its target.
+                if a.unresolved_symlinks.contains(path) {
+                    if let Ok(t) = std::fs::read_link(&full) {
+                        f.symlink_target = t.to_string_lossy().into_owned();
+                    }
+                    return f;
+                }
                 // Follow symlinks: execroot inputs are usually links to the real files, and
                 // only a link that cannot be resolved is recorded by its target.
                 match std::fs::metadata(&full) {
