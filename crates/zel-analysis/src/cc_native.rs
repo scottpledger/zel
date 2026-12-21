@@ -721,11 +721,7 @@ fn cc_create_compile_action(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<Str
     // `--experimental_inmemory_dotd_files` (default true) a remote strategy must hand back its
     // contents in memory (`ExecutionRequirements.REMOTE_EXECUTION_INLINE_OUTPUTS`).
     if let Some(dotd) = cc_kw(pos, kw, 100, "dotd_file").and_then(artifact_of) {
-        let inmemory = st
-            .cfg
-            .options
-            .get("experimental_inmemory_dotd_files")
-            .is_none_or(|v| v == "true" || v == "1");
+        let inmemory = st.cfg.bool_option("experimental_inmemory_dotd_files", true);
         if inmemory {
             exec_reqs
                 .entry("internal-inline-outputs".to_string())
@@ -2753,11 +2749,17 @@ mod cc_native_tests {
         let object = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/a.o"), label.clone());
         let dotd = Artifact::derived("k8-fastbuild", PathFragment::create("pkg/a.d"), label.clone());
 
+        // `option` is set the way a command-line flag arrives: in `native`, not `options`.
         let requirements = |option: Option<&str>, with_dotd: bool| {
             let mut cfg = BuildConfigurationKey::target("k8", "fastbuild");
             if let Some(value) = option {
-                cfg.options
-                    .insert("experimental_inmemory_dotd_files".into(), value.into());
+                cfg.native.insert(
+                    "experimental_inmemory_dotd_files".into(),
+                    crate::NativeSetting {
+                        raw: value.into(),
+                        value: crate::build_options::ConfigValue::Scalar(value.into()),
+                    },
+                );
             }
             let mut st_inner = Arc::try_unwrap(cc_test_ctx_state(&label)).ok().unwrap();
             st_inner.cfg = cfg;
