@@ -579,6 +579,8 @@ pub struct RemoteOptions {
     pub default_exec_properties: BTreeMap<String, String>,
     pub tls_enabled: bool,
     pub tls_config: TlsConfig,
+    /// `--grpc_keepalive_time` / `--grpc_keepalive_timeout` (`None` when the time is zero).
+    pub grpc_keepalive: Option<crate::http2::Keepalive>,
     pub verify_downloads: bool,
     pub download_regex: Vec<String>,
     pub credential_helper: Option<String>,
@@ -646,6 +648,10 @@ impl Default for RemoteOptions {
             default_exec_properties: BTreeMap::new(),
             tls_enabled: true,
             tls_config: TlsConfig::default(),
+            grpc_keepalive: Some(crate::http2::Keepalive {
+                time: Duration::from_secs(60),
+                timeout: Duration::from_secs(20),
+            }),
             verify_downloads: true,
             download_regex: vec![],
             credential_helper: None,
@@ -1062,6 +1068,25 @@ impl RemoteOptions {
             },
         };
 
+        {
+            let mut time = Duration::from_secs(60);
+            let mut timeout = Duration::from_secs(20);
+            if let Some(v) = src.last("grpc_keepalive_time") {
+                time = parse_duration(&v)?;
+                if !time.is_zero() && time < Duration::from_secs(1) {
+                    return Err("--grpc_keepalive_time must be at least one second".into());
+                }
+            }
+            if let Some(v) = src.last("grpc_keepalive_timeout") {
+                timeout = parse_duration(&v)?;
+                if timeout < Duration::from_secs(1) {
+                    return Err("--grpc_keepalive_timeout must be at least one second".into());
+                }
+            }
+            o.grpc_keepalive =
+                (!time.is_zero()).then_some(crate::http2::Keepalive { time, timeout });
+        }
+
         o.remote_proxy =
             nonempty(src.last("remote_proxy")).or_else(|| nonempty(src.last("remote_cache_proxy")));
 
@@ -1354,6 +1379,7 @@ impl RemoteOptions {
                     auth_uri,
                 },
             )
+            .with_keepalive(self.grpc_keepalive)
             .with_grpc_log(grpc_log),
         ))
     }
@@ -1706,6 +1732,33 @@ mod tests {
         assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_keepalive_options() {
+        let parse = |a: &[&str]| RemoteOptions::from_source(&options_from_args(a));
+        let o = parse(&[]).unwrap();
+        assert_eq!(
+            o.grpc_keepalive,
+            Some(crate::http2::Keepalive {
+                time: Duration::from_secs(60),
+                timeout: Duration::from_secs(20)
+            })
+        );
+        let o = parse(&["--grpc_keepalive_time=5s", "--grpc_keepalive_timeout=2s"]).unwrap();
+        assert_eq!(
+            o.grpc_keepalive,
+            Some(crate::http2::Keepalive {
+                time: Duration::from_secs(5),
+                timeout: Duration::from_secs(2)
+            })
+        );
+        assert_eq!(
+            parse(&["--grpc_keepalive_time=0"]).unwrap().grpc_keepalive,
+            None
+        );
+        assert!(parse(&["--grpc_keepalive_timeout=500ms"]).is_err());
+        assert!(parse(&["--grpc_keepalive_time=500ms"]).is_err());
     }
 
     #[test]
