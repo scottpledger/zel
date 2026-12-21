@@ -49,6 +49,7 @@ pub struct BzlmodConfig {
     pub bazel_version: String,
     pub experimental_repository_ctx_execute_wasm: bool,
     pub experimental_sibling_repository_layout: bool,
+    pub experimental_repo_remote_exec: bool,
     pub incompatible_enable_deprecated_label_apis: bool,
     pub incompatible_stop_exporting_language_modules: bool,
     pub incompatible_enable_proto_toolchain_resolution: bool,
@@ -376,6 +377,7 @@ impl BzlmodConfig {
             .unwrap_or_else(|| workspace.to_path_buf());
         crate::remote_repo_cache::configure(output_base, parsed);
         crate::remote_downloader::configure(output_base, parsed);
+        crate::repo_remote_exec::configure(output_base, parsed);
         let user_home = resolve_user_home(&client_env);
         let windows_mode = cfg!(windows);
         let abs = |p: &str| -> PathBuf {
@@ -651,6 +653,9 @@ impl BzlmodConfig {
             experimental_sibling_repository_layout: parsed
                 .get_bool("experimental_sibling_repository_layout")
                 .unwrap_or(false),
+            experimental_repo_remote_exec: parsed
+                .get_bool("experimental_repo_remote_exec")
+                .unwrap_or(false),
             incompatible_enable_deprecated_label_apis: parsed
                 .get_bool("incompatible_enable_deprecated_label_apis")
                 .unwrap_or(true),
@@ -715,6 +720,7 @@ impl BzlmodConfig {
             bazel_version,
             experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout,
+            experimental_repo_remote_exec,
             incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules,
             incompatible_enable_proto_toolchain_resolution,
@@ -756,6 +762,7 @@ impl BzlmodConfig {
             bazel_version: o_bazel_version,
             experimental_repository_ctx_execute_wasm: o_experimental_repository_ctx_execute_wasm,
             experimental_sibling_repository_layout: o_experimental_sibling_repository_layout,
+            experimental_repo_remote_exec: o_experimental_repo_remote_exec,
             incompatible_enable_deprecated_label_apis: o_incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules:
                 o_incompatible_stop_exporting_language_modules,
@@ -801,6 +808,7 @@ impl BzlmodConfig {
             && experimental_repository_ctx_execute_wasm
                 == o_experimental_repository_ctx_execute_wasm
             && experimental_sibling_repository_layout == o_experimental_sibling_repository_layout
+            && experimental_repo_remote_exec == o_experimental_repo_remote_exec
             && incompatible_enable_deprecated_label_apis
                 == o_incompatible_enable_deprecated_label_apis
             && incompatible_stop_exporting_language_modules
@@ -842,6 +850,8 @@ impl BzlmodConfig {
             experimental_repository_ctx_execute_wasm: self.experimental_repository_ctx_execute_wasm,
             isolated_extension_usages: self.isolated_extension_usages,
             experimental_sibling_repository_layout: self.experimental_sibling_repository_layout,
+            experimental_repo_remote_exec: self.experimental_repo_remote_exec,
+            repo_remote_executor: crate::repo_remote_exec::get(&self.output_base),
             incompatible_enable_deprecated_label_apis: self
                 .incompatible_enable_deprecated_label_apis,
             incompatible_stop_exporting_language_modules: self
