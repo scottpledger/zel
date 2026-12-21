@@ -882,6 +882,11 @@ impl ActionListener for ActionObserver {
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
+                // Only runners that execute here measure the process wall time themselves.
+                execution_wall_time_ms: (!r.cache_hit
+                    && r.runner.as_deref().is_some_and(is_local_runner))
+                .then_some(r.wall_time_ms as i64),
+                start_millis: Some(r.start_millis),
                 action_digest: r.spawn_digest.clone(),
                 // Remote runners report their worker; local runners (`LocalSpawnRunner`, the
                 // sandboxed runners) report this machine's short host name.
