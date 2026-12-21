@@ -3199,3 +3199,75 @@ chain_selector(name = "chain", next = [":sel"])
     let (code, _, _, _) = w.run(&["build", &shell, "//:bin"]);
     assert_ne!(code, 0);
 }
+
+/// Builds a one-rule workspace whose `rule()` definition is `rule_def` and returns the error output.
+fn dormant_rule_definition_error(name: &str, rule_def: &str) -> String {
+    let w = Ws::new(name);
+    w.write(
+        "defs.bzl",
+        &format!("def _impl(ctx):\n    return [DefaultInfo()]\n\ndef _mat(*args, **kwargs):\n    return []\n\n{rule_def}\n"),
+    );
+    w.write("BUILD", "load(\":defs.bzl\", \"r\")\nr(name = \"r\")\n");
+    let (code, _, err, _) = w.run(&[
+        "build",
+        &shell_flag(),
+        "--experimental_dormant_deps",
+        "//:r",
+    ]);
+    assert_ne!(code, 0, "{err}");
+    err
+}
+
+#[test]
+fn dormant_dependency_rule_definition_checks() {
+    let err = dormant_rule_definition_error(
+        "dormant-unmarked",
+        "r = rule(implementation = _impl, attrs = {\"dep\": attr.dormant_label()})",
+    );
+    assert!(
+        err.contains(
+            "Has dormant attributes ('dep') but is not marked as allowed in materializers"
+        ),
+        "{err}"
+    );
+
+    let err = dormant_rule_definition_error(
+        "dormant-not-for-resolution",
+        "r = rule(implementation = _impl, dependency_resolution_rule = True, attrs = {\"dep\": attr.label(for_dependency_resolution = False)})",
+    );
+    assert!(
+        err.contains("attribute 'dep' is explicitly marked as not for dependency resolution, which is disallowed on rules for dependency resolution"),
+        "{err}"
+    );
+
+    let err = dormant_rule_definition_error(
+        "dormant-materializer-public",
+        "r = rule(implementation = _impl, attrs = {\"materialized\": attr.label(materializer = _mat)})",
+    );
+    assert!(err.contains("attribute must be private"), "{err}");
+
+    for (name, extra) in [
+        ("default", "default = Label(\"//:x\")"),
+        ("mandatory", "mandatory = True"),
+    ] {
+        let err = dormant_rule_definition_error(
+            &format!("dormant-materializer-{name}"),
+            &format!("r = rule(implementation = _impl, attrs = {{\"_m\": attr.label(materializer = _mat, {extra})}})"),
+        );
+        assert!(
+            err.contains(&format!(
+                "The 'materializer' and '{name}' parameters are incompatible"
+            )),
+            "{err}"
+        );
+    }
+
+    let err = dormant_rule_definition_error(
+        "dormant-resolution-materializer",
+        "r = rule(implementation = _impl, dependency_resolution_rule = True, attrs = {\"_m\": attr.label(materializer = _mat)})",
+    );
+    assert!(
+        err.contains("attribute '_m' has a materializer which is not allowed on rules for dependency resolution"),
+        "{err}"
+    );
+}
