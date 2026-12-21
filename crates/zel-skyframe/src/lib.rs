@@ -1549,6 +1549,18 @@ pub struct PackageLoadContext {
     pub loader: std::sync::Mutex<Option<std::sync::Weak<zel_packages::PackageLoader>>>,
     /// Number of times the loader actually ran (as opposed to being served from the graph).
     pub loads: std::sync::atomic::AtomicUsize,
+    /// Packages loaded without errors since the last [`PackageLoadContext::take_successful_loads`]
+    /// (`SkyframeExecutor.numPackagesSuccessfullyLoaded`, which Bazel reports as "N packages
+    /// loaded").
+    pub successful_loads: std::sync::atomic::AtomicUsize,
+}
+
+impl PackageLoadContext {
+    /// `SkyframePackageManager.getAndClearStatistics`.
+    pub fn take_successful_loads(&self) -> usize {
+        self.successful_loads
+            .swap(0, std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// `PACKAGE_LOAD`: runs the server's `PackageLoader` under the recording file system and records
@@ -1598,7 +1610,12 @@ impl SkyFunction for PackageLoadFunction {
         let ctx = &self.ctx;
         let out = load_with_recording(&self.pending, key, env, || {
             ctx.loads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            PackageLoadValue(loader.load_package_uncached(pkg_id))
+            let value = PackageLoadValue(loader.load_package_uncached(pkg_id));
+            if value.0.is_ok() {
+                ctx.successful_loads
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            value
         });
         Ok(out.map(|v| Arc::new(v) as Arc<dyn SkyValue>))
     }

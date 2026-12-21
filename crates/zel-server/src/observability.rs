@@ -4321,7 +4321,7 @@ mod tests {
             ],
         );
         assert_eq!(code, 0, "{err}");
-        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (1 packages loaded, 1 target configured)."), "{err:?}");
+        assert!(err.contains("\x1b[32mINFO: \x1b[0mAnalyzed target //p:ok (6 packages loaded, 1 target configured)."), "{err:?}");
         assert!(
             err.contains("Build completed successfully, 2 total actions"),
             "{err}"

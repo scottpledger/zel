@@ -1100,6 +1100,9 @@ impl BlazeRuntime {
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
 
+        // `SkyframeExecutor.sync` resets the loaded-package counter at the start of each command.
+        let _ = self.skyframe.take_successful_package_loads();
+
         // Bazel computes the main repository mapping (resolving the module graph) before any
         // loading/analysis: a failure there aborts the command with its own exit code.
         // For build-family commands inside a workspace, defer these checks until `BuildObserver`
@@ -2990,10 +2993,7 @@ impl BlazeRuntime {
         let analyzed_info_line;
         {
             // `UiStateTracker.analysisComplete`: "Analyzed N targets (X packages loaded, Y targets configured)."
-            let packages: std::collections::HashSet<String> = topo_targets
-                .iter()
-                .map(|t| t.label().package_name().to_string())
-                .collect();
+            let packages_loaded = self.skyframe.take_successful_package_loads();
             // With --keep_going and failed roots the loading-phase label count is reported
             // (failed roots included) and the line lands before the per-root WARNINGs; after a
             // dependency cycle bazel never completes the analysis phase, so there is no line.
@@ -3015,7 +3015,7 @@ impl BlazeRuntime {
             };
             let line = format!(
                 "INFO: Analyzed {what} ({} packages loaded, {} {} configured).",
-                zel_events::ui::format_count(packages.len() as u64),
+                zel_events::ui::format_count(packages_loaded as u64),
                 zel_events::ui::format_count(analysis.configured.len() as u64),
                 if analysis.configured.len() == 1 {
                     "target"
