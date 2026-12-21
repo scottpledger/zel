@@ -410,6 +410,38 @@ pub(crate) fn resolve_ctx_toolchains(
         resolver,
         acfg,
     )?;
+    if toolchain::debug_toolchain_resolution(
+        acfg,
+        &resolved_requests
+            .iter()
+            .map(|r| &r.toolchain_type)
+            .collect::<Vec<_>>(),
+    ) || toolchain::debug_toolchain_resolution(acfg, &[owner])
+    {
+        let platform_label = |ct: &ConfiguredTarget| match ct.providers.get("PlatformInfo") {
+            Some(Value::ProviderInstance { fields, .. }) => match fields.get("label") {
+                Some(Value::Label(l)) => l.canonical_form(),
+                _ => ct.label.canonical_form(),
+            },
+            _ => ct.label.canonical_form(),
+        };
+        let target = toolchain::target_platform(cfg, resolver, acfg)?;
+        let selected: Vec<(String, String)> = type_aliases
+            .iter()
+            .filter_map(|(_, real, _)| {
+                resolved
+                    .toolchains
+                    .get(&real.canonical_form())
+                    .and_then(|o| o.as_ref())
+                    .map(|tc| (real.canonical_form(), tc.canonical_form()))
+            })
+            .collect();
+        toolchain::report_selected_toolchains(
+            &target.as_deref().map(platform_label).unwrap_or_default(),
+            &platform_label(&resolved.execution_platform),
+            &selected,
+        );
+    }
     // The platform's own label (an `alias` such as `@bazel_tools//tools:host_platform` reports
     // the aliased platform's, like `PlatformInfo.label`).
     let exec_label = match resolved.execution_platform.providers.get("PlatformInfo") {

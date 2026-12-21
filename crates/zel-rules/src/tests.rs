@@ -1486,6 +1486,28 @@ use_tc = rule(implementation = _use, toolchains = ["//tc:t"])
         b"<toolchain_context.resolved_labels: [//tc:impl]>|mytool"
     );
 
+    // `--toolchain_resolution_debug` traces the selection of matching types and targets only.
+    let _ = crate::toolchain::take_toolchain_resolution_info();
+    let mut dbg = AnalysisConfig::new();
+    dbg.registered_toolchains = vec![Label::parse_canonical("//tc:tc").unwrap()];
+    dbg.toolchain_resolution_debug =
+        Some(zel_util::regex_filter::RegexFilter::convert("//tc:t$,-//other").unwrap());
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), dbg);
+    r.analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
+        .unwrap();
+    assert_eq!(
+        crate::toolchain::take_toolchain_resolution_info(),
+        vec!["ToolchainResolution: Target platform @@platforms//host:host: Selected execution platform @@platforms//host:host, type //tc:t -> toolchain //tc:impl".to_string()]
+    );
+    let mut off = AnalysisConfig::new();
+    off.registered_toolchains = vec![Label::parse_canonical("//tc:tc").unwrap()];
+    off.toolchain_resolution_debug =
+        Some(zel_util::regex_filter::RegexFilter::convert("-.*").unwrap());
+    let (r, cfg) = ws.resolver_with(BuildConfigurationKey::target("k8", "fastbuild"), off);
+    r.analyze(&Label::parse_canonical("//:u").unwrap(), &cfg)
+        .unwrap();
+    assert!(crate::toolchain::take_toolchain_resolution_info().is_empty());
+
     // No registered toolchains → Bazel's error text.
     let (r, cfg) = ws.resolver_with(
         BuildConfigurationKey::target("k8", "fastbuild"),

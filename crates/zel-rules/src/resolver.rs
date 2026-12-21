@@ -68,6 +68,8 @@ pub struct AnalysisConfig {
     pub check_visibility: bool,
     /// `--host_platform` (default: the auto-detected host platform).
     pub host_platform: Option<Label>,
+    /// `--toolchain_resolution_debug`: toolchain types / targets whose resolution is traced.
+    pub toolchain_resolution_debug: Option<zel_util::regex_filter::RegexFilter>,
     /// Canonical name of the `platforms` repository as resolved by Bzlmod (default `platforms`).
     pub platforms_repo: String,
     /// `--shell_executable` (`ShellConfiguration`): the shell genrules run under.
@@ -313,6 +315,8 @@ impl AnalysisConfig {
             workspace_name,
             expansion_cache: _,
             lazy_macro_expansion_packages,
+            // Diagnostics only: does not change what analysis produces.
+            toolchain_resolution_debug: _,
         } = self;
         let text = format!(
             "{registered_toolchains:?}|{extra_execution_platforms:?}|{toolchain_patterns:?}|\
@@ -350,6 +354,7 @@ impl AnalysisConfig {
             lazy_macro_expansion_packages,
             // Derived memoization cache invalidated via `state_generation` whenever inputs change.
             expansion_cache: _,
+            toolchain_resolution_debug,
         } = self;
         let Self {
             registered_toolchains: o_registered_toolchains,
@@ -369,6 +374,7 @@ impl AnalysisConfig {
             workspace_name: o_workspace_name,
             lazy_macro_expansion_packages: o_lazy_macro_expansion_packages,
             expansion_cache: _,
+            toolchain_resolution_debug: o_toolchain_resolution_debug,
         } = other;
         let expander_matches = match (expander, o_expander) {
             (None, None) => true,
@@ -395,6 +401,8 @@ impl AnalysisConfig {
             && sibling_repository_layout == o_sibling_repository_layout
             && workspace_name == o_workspace_name
             && lazy_macro_expansion_packages == o_lazy_macro_expansion_packages
+            // The trace is only produced while resolving, so a changed filter needs a fresh resolver.
+            && toolchain_resolution_debug == o_toolchain_resolution_debug
     }
 }
 

@@ -27,7 +27,6 @@
 use std::collections::BTreeMap;
 use zel_options::StrategyPolicy;
 use zel_sandbox::{sandbox, Spawn};
-use zel_util::java_regex::Regex;
 
 /// A registered strategy implementation (what `toString()` prints in Bazel).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -334,91 +333,7 @@ impl StrategyOptions {
     }
 }
 
-/// `RegexFilter`: inclusion/exclusion regexes matched with `java.util.regex.Matcher.find()`
-/// over an atomic-group union `(?:(?>pat_a)|(?>pat_b)|...)`.
-#[derive(Debug, Clone)]
-pub struct RegexFilter {
-    inclusion: Option<Regex>,
-    exclusion: Option<Regex>,
-    pub original: String,
-    /// Canonical identity (sorted, deduped patterns) used for filter equality.
-    identity: (Vec<String>, Vec<String>),
-}
-
-impl RegexFilter {
-    /// `RegexFilterConverter.convert`.
-    pub fn convert(input: &str) -> Result<Self, String> {
-        if input.starts_with("--") {
-            return Err(format!(
-                "Failed to build filter: value looks like another flag ({input}). Either escape the value with \"\\-\\-\", or pass an explicit value to the flag."
-            ));
-        }
-        let (mut inc, mut exc) = (Vec::new(), Vec::new());
-        // `input.split("(?<!\\\\),")`: split on ',' not preceded by '\', dropping trailing empty strings.
-        let mut pieces = Vec::new();
-        let mut cur = String::new();
-        let chars: Vec<char> = input.chars().collect();
-        for (i, &c) in chars.iter().enumerate() {
-            if c == ',' && !(i > 0 && chars[i - 1] == '\\') {
-                pieces.push(std::mem::take(&mut cur));
-            } else {
-                cur.push(c);
-            }
-        }
-        pieces.push(cur);
-        while pieces.len() > 1 && pieces.last().is_some_and(std::string::String::is_empty) {
-            pieces.pop();
-        }
-        for p in pieces {
-            let mut p = p.replace("\\,", ",");
-            let excluded = p.starts_with('-');
-            if excluded || p.starts_with('+') {
-                p.remove(0);
-            }
-            if !p.is_empty() {
-                (if excluded { &mut exc } else { &mut inc }).push(p);
-            }
-        }
-        let compile_union = |mut v: Vec<String>| -> Result<(Vec<String>, Option<Regex>), String> {
-            v.sort();
-            v.dedup();
-            if v.is_empty() {
-                return Ok((v, None));
-            }
-            let combined = format!("(?:(?>{}))", v.join(")|(?>"));
-            let r = Regex::new(&combined)
-                .map_err(|e| format!("Failed to build valid regular expression: {e}"))?;
-            Ok((v, Some(r)))
-        };
-        let (inc_id, inclusion) = compile_union(inc)?;
-        let (exc_id, exclusion) = compile_union(exc)?;
-        Ok(Self {
-            inclusion,
-            exclusion,
-            original: input.to_string(),
-            identity: (inc_id, exc_id),
-        })
-    }
-
-    /// `isIncluded`: not matching any exclusion and matching some inclusion (if any).
-    pub fn is_included(&self, value: &str) -> bool {
-        if let Some(ex) = &self.exclusion {
-            if ex.find(value).is_some() {
-                return false;
-            }
-        }
-        match &self.inclusion {
-            None => true,
-            Some(inc) => inc.find(value).is_some(),
-        }
-    }
-}
-
-impl PartialEq for RegexFilter {
-    fn eq(&self, o: &Self) -> bool {
-        self.identity == o.identity
-    }
-}
+pub use zel_util::regex_filter::RegexFilter;
 
 /// `String.hashCode()`.
 fn java_hash(s: &str) -> i32 {

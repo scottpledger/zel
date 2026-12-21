@@ -497,6 +497,51 @@ fn toolchain_debug(msg: impl FnOnce() -> String) {
     }
 }
 
+/// `INFO:` messages of `--toolchain_resolution_debug`, drained by the server after analysis.
+static TOOLCHAIN_RESOLUTION_INFO: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// Drains the `ToolchainResolution:` messages reported so far.
+pub fn take_toolchain_resolution_info() -> Vec<String> {
+    std::mem::take(
+        &mut *TOOLCHAIN_RESOLUTION_INFO
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    )
+}
+
+/// `PlatformConfiguration.debugToolchainResolution(labels)`: any label matches the
+/// `--toolchain_resolution_debug` filter (the empty set is tested as the empty string).
+pub(crate) fn debug_toolchain_resolution(acfg: &crate::AnalysisConfig, labels: &[&Label]) -> bool {
+    let Some(filter) = &acfg.toolchain_resolution_debug else {
+        return false;
+    };
+    if labels.is_empty() {
+        return filter.is_included("");
+    }
+    labels
+        .iter()
+        .any(|l| filter.is_included(&l.canonical_form()))
+}
+
+/// `ToolchainResolutionDebugPrinter.reportSelectedToolchains`.
+pub(crate) fn report_selected_toolchains(
+    target_platform: &str,
+    execution_platform: &str,
+    selected: &[(String, String)],
+) {
+    let selected = selected
+        .iter()
+        .map(|(ty, tc)| format!("type {ty} -> toolchain {tc}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    TOOLCHAIN_RESOLUTION_INFO
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(format!(
+            "ToolchainResolution: Target platform {target_platform}: Selected execution platform {execution_platform}, {selected}"
+        ));
+}
+
 fn constraint_summary(ct: &ConfiguredTarget) -> String {
     platform_constraints(ct)
         .iter()

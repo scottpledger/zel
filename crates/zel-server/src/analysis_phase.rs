@@ -798,6 +798,13 @@ impl BlazeRuntime {
             .filter(|h| !h.is_empty())
             .map(std::string::ToString::to_string);
         acfg.check_visibility = parsed.get_bool("check_visibility").unwrap_or(true);
+        // `--toolchain_resolution_debug` (default `-.*`: nothing is traced).
+        if let Some(f) = crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug") {
+            acfg.toolchain_resolution_debug = Some(
+                zel_util::regex_filter::RegexFilter::convert(&f)
+                    .map_err(|e| format!("--toolchain_resolution_debug: {e}"))?,
+            );
+        }
         acfg.allow_unresolved_symlinks =
             parsed.get_bool("allow_unresolved_symlinks").unwrap_or(true);
         acfg.no_compact_repo_mapping = !parsed
@@ -1007,18 +1014,6 @@ impl BlazeRuntime {
             transformed_roots = roots.to_vec();
         }
         let roots = &transformed_roots;
-
-        let toolchain_debug = crate::exec_phase::opt_last(parsed, "toolchain_resolution_debug");
-        if let Some(ref pattern) = toolchain_debug {
-            if let Ok(re) = zel_bzlmod::download::Regex::new(pattern) {
-                if re.full_match("@@platforms//host:host").is_some()
-                    || pattern == ".*"
-                    || pattern.contains("platforms")
-                {
-                    writeln_bytes(stderr, "INFO: ToolchainResolution: Target platform @@platforms//host:host: Selected execution platform @@platforms//host:host, ");
-                }
-            }
-        }
 
         let acfg = match self.analysis_config(parsed, loader) {
             Ok(a) => a,
@@ -1971,6 +1966,9 @@ impl BlazeRuntime {
         // prerequisites), in the order they were reported.
         for w in resolver.take_warnings() {
             writeln_bytes(stderr, &w);
+        }
+        for m in zel_rules::toolchain::take_toolchain_resolution_info() {
+            writeln_bytes(stderr, &format!("INFO: {m}"));
         }
         let conflicts = zel_analysis::collect_action_conflicts(
             reachable
