@@ -138,6 +138,10 @@ impl DockerCommandLineBuilder {
         }
         docker.push(self.image_name.clone());
         docker.extend(self.command_arguments.iter().cloned());
+        if self.process_wrapper.is_empty() {
+            // No external process-wrapper: the caller enforces the timeout itself.
+            return docker;
+        }
         ProcessWrapperCommandLine {
             wrapper: self.process_wrapper.clone(),
             args: docker,
