@@ -36,6 +36,7 @@ mod semantics_keys;
 pub mod spellcheck;
 pub mod startup;
 pub mod tags;
+pub mod typed;
 pub mod types;
 
 pub use canonicalize::{canonicalize_flags, CanonicalizeCommandOptions};

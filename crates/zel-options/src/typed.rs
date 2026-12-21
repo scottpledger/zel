@@ -1,0 +1,172 @@
+// Copyright 2026 The Bazel Authors. All rights reserved.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//    http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Typed per-command option structs (part of #343).
+//!
+//! Each struct is read from [`ParsedCommandOptions`] exactly once, so the flag-name strings live in
+//! this module (and are checked against the flag tables by the tests below) instead of being
+//! scattered through command implementations as `get_str("...")` calls. Defaults mirror the
+//! `unwrap_or` fallbacks previously applied at each call site.
+
+use crate::parser::ParsedCommandOptions;
+
+/// Options read by the `clean` command (`CleanCommand.CleanOptions` plus remote output service).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CleanOptions {
+    /// `--expunge`.
+    pub expunge: bool,
+    /// `--async`.
+    pub r#async: bool,
+    /// `--symlink_prefix`, if given.
+    pub symlink_prefix: Option<String>,
+    /// `--experimental_remote_output_service`, empty when unset.
+    pub remote_output_service: String,
+}
+
+impl CleanOptions {
+    /// Flag names read by [`CleanOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "expunge",
+        "async",
+        "symlink_prefix",
+        "experimental_remote_output_service",
+    ];
+
+    /// Extracts the typed options; `expunge_async` implies both `expunge` and `async`.
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            expunge: p.expunge || p.expunge_async || p.get_bool("expunge").unwrap_or(false),
+            r#async: p.get_bool("async").unwrap_or(false) || p.expunge_async,
+            symlink_prefix: p.get_str("symlink_prefix").map(str::to_string),
+            remote_output_service: p
+                .get_str("experimental_remote_output_service")
+                .unwrap_or("")
+                .to_string(),
+        }
+    }
+}
+
+/// Options read by the `version` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VersionOptions {
+    /// `--gnu_format`.
+    pub gnu_format: bool,
+}
+
+impl VersionOptions {
+    /// Flag names read by [`VersionOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["gnu_format"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            gnu_format: p.get_bool("gnu_format").unwrap_or(false),
+        }
+    }
+}
+
+/// Options read by the `shutdown` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ShutdownOptions {
+    /// `--iff_heap_size_greater_than` in MB; `0` means shut down unconditionally.
+    pub iff_heap_size_greater_than: i64,
+}
+
+impl ShutdownOptions {
+    /// Flag names read by [`ShutdownOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &["iff_heap_size_greater_than"];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            iff_heap_size_greater_than: p.get_int("iff_heap_size_greater_than").unwrap_or(0) as i64,
+        }
+    }
+}
+
+/// Options read by the `canonicalize-flags` command.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CanonicalizeFlagsOptions {
+    /// `--for_command`.
+    pub for_command: String,
+    /// `--invocation_policy`.
+    pub invocation_policy: String,
+    /// `--canonicalize_policy`.
+    pub canonicalize_policy: bool,
+    /// `--experimental_include_default_values`.
+    pub include_default_values: bool,
+}
+
+impl CanonicalizeFlagsOptions {
+    /// Flag names read by [`CanonicalizeFlagsOptions::from_parsed`], for schema checks.
+    pub const FLAGS: &'static [&'static str] = &[
+        "for_command",
+        "invocation_policy",
+        "canonicalize_policy",
+        "experimental_include_default_values",
+    ];
+
+    pub fn from_parsed(p: &ParsedCommandOptions) -> Self {
+        Self {
+            for_command: p.get_str("for_command").unwrap_or("build").to_string(),
+            invocation_policy: p.get_str("invocation_policy").unwrap_or("").to_string(),
+            canonicalize_policy: p.get_bool("canonicalize_policy").unwrap_or(false),
+            include_default_values: p
+                .get_bool("experimental_include_default_values")
+                .unwrap_or(true),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flag_tables::{is_command_allowed, ALL_COMMAND_OPTIONS};
+
+    fn assert_flags_exist(command: &str, flags: &[&str]) {
+        for flag in flags {
+            let def = ALL_COMMAND_OPTIONS
+                .iter()
+                .find(|d| d.name == *flag && is_command_allowed(command, d))
+                .unwrap_or_else(|| panic!("`{command}` has no flag --{flag}"));
+            assert_eq!(def.name, *flag);
+        }
+    }
+
+    #[test]
+    fn typed_option_flags_exist_in_flag_tables() {
+        assert_flags_exist("clean", CleanOptions::FLAGS);
+        assert_flags_exist("version", VersionOptions::FLAGS);
+        assert_flags_exist("shutdown", ShutdownOptions::FLAGS);
+        assert_flags_exist("canonicalize-flags", CanonicalizeFlagsOptions::FLAGS);
+    }
+
+    #[test]
+    fn clean_options_follow_expunge_async() {
+        let p = ParsedCommandOptions::parse_for_command("clean", &["--expunge_async".to_string()])
+            .unwrap();
+        let o = CleanOptions::from_parsed(&p);
+        assert!(o.expunge && o.r#async);
+        let p = ParsedCommandOptions::parse_for_command("clean", &[]).unwrap();
+        let o = CleanOptions::from_parsed(&p);
+        assert!(!o.expunge && !o.r#async);
+        assert_eq!(o.symlink_prefix, None);
+    }
+
+    #[test]
+    fn canonicalize_defaults() {
+        let p = ParsedCommandOptions::parse_for_command("canonicalize-flags", &[]).unwrap();
+        let o = CanonicalizeFlagsOptions::from_parsed(&p);
+        assert_eq!(o.for_command, "build");
+        assert!(o.include_default_values && !o.canonicalize_policy);
+    }
+}
