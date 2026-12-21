@@ -37,7 +37,9 @@ use std::io;
 use std::sync::Mutex;
 use zel_vfs::{FileSystem, PathFragment};
 
-const MAGIC: &[u8; 8] = b"ZELACv1\0";
+const MAGIC: &[u8; 8] = b"ZELACv2\0";
+/// The previous format, without remote output metadata; still readable.
+const MAGIC_V1: &[u8; 8] = b"ZELACv1\0";
 
 /// `ActionCacheStatistics.MissReason` in proto enum order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,6 +141,9 @@ pub struct ActionCacheEntry {
     pub md_digest: String,
     pub files: BTreeMap<String, String>,
     pub discovered_inputs: Vec<String>,
+    /// Outputs known only by digest (`--remote_download_outputs=minimal`/`toplevel`) with the time
+    /// their remote lease is trusted until (`ActionCache.Entry`'s remote file metadata).
+    pub remote_outputs: BTreeMap<String, zel_remote::spawn_runner::PersistedRemoteOutput>,
 }
 
 /// Why `ActionCacheChecker.mustExecute` decided to run an action.
@@ -303,7 +308,8 @@ impl CompactPersistentActionCache {
         b: &[u8],
         digest: DigestFunction,
     ) -> Result<BTreeMap<String, ActionCacheEntry>, String> {
-        if b.len() < MAGIC.len() || &b[..MAGIC.len()] != MAGIC {
+        let v2 = b.len() >= MAGIC.len() && &b[..MAGIC.len()] == MAGIC;
+        if !v2 && (b.len() < MAGIC_V1.len() || &b[..MAGIC_V1.len()] != MAGIC_V1) {
             return Err("bad magic / unsupported action cache version".into());
         }
         let mut pos = MAGIC.len();
@@ -354,6 +360,25 @@ impl CompactPersistentActionCache {
                 e.discovered_inputs
                     .push(s(get_varint(b, &mut pos).ok_or_else(trunc)?)?);
             }
+            if v2 {
+                let nr = get_varint(b, &mut pos).ok_or_else(trunc)?;
+                for _ in 0..nr {
+                    let p = s(get_varint(b, &mut pos).ok_or_else(trunc)?)?;
+                    let hash = s(get_varint(b, &mut pos).ok_or_else(trunc)?)?;
+                    let size_bytes = get_varint(b, &mut pos).ok_or_else(trunc)? as i64;
+                    let executable = get_varint(b, &mut pos).ok_or_else(trunc)? != 0;
+                    let expires_at_ms = get_varint(b, &mut pos).ok_or_else(trunc)?;
+                    e.remote_outputs.insert(
+                        p,
+                        zel_remote::spawn_runner::PersistedRemoteOutput {
+                            hash,
+                            size_bytes,
+                            executable,
+                            expires_at_ms,
+                        },
+                    );
+                }
+            }
             map.insert(key, e);
         }
         // Trailing checksum guards against partial writes.
@@ -387,6 +412,14 @@ impl CompactPersistentActionCache {
             put_varint(&mut body, e.discovered_inputs.len() as u64);
             for d in &e.discovered_inputs {
                 put_varint(&mut body, ix.id(d));
+            }
+            put_varint(&mut body, e.remote_outputs.len() as u64);
+            for (p, o) in &e.remote_outputs {
+                put_varint(&mut body, ix.id(p));
+                put_varint(&mut body, ix.id(&o.hash));
+                put_varint(&mut body, o.size_bytes.max(0) as u64);
+                put_varint(&mut body, o.executable as u64);
+                put_varint(&mut body, o.expires_at_ms);
             }
         }
         let mut out = MAGIC.to_vec();
@@ -789,6 +822,7 @@ mod tests {
                 md_digest: "a.h".into(),
                 files: [("a.o".to_string(), "od".to_string())].into(),
                 discovered_inputs: vec!["a.h".into()],
+                ..Default::default()
             },
         );
         assert_eq!(
@@ -840,6 +874,16 @@ mod tests {
                 ]
                 .into(),
                 discovered_inputs: vec!["x.h".into(), "y.h".into()],
+                remote_outputs: [(
+                    "bazel-out/x/bin/a.o".to_string(),
+                    zel_remote::spawn_runner::PersistedRemoteOutput {
+                        hash: "abc".into(),
+                        size_bytes: 12,
+                        executable: true,
+                        expires_at_ms: 1_700_000_000_000,
+                    },
+                )]
+                .into(),
             },
         );
         c.save_to_disk(&fs, &file).unwrap();
