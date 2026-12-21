@@ -4065,7 +4065,7 @@ mod tests {
     fn runtime(root: &std::path::Path, ws: &std::path::Path) -> crate::BlazeRuntime {
         use zel_vfs::LocalFileSystem;
         let fs: Arc<dyn FileSystem> = Arc::new(LocalFileSystem::default());
-        let dirs = crate::BlazeDirectories {
+        let dirs = crate::ServerDirectories {
             workspace_dir: PathFragment::create(ws.to_str().unwrap()),
             output_base: PathFragment::create(root.join("ob").to_str().unwrap()),
             install_base: PathFragment::create(root.join("ib").to_str().unwrap()),
