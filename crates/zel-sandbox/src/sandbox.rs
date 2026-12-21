@@ -160,6 +160,12 @@ pub enum SandboxKind {
     Windows,
 }
 
+impl std::fmt::Display for SandboxKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl SandboxKind {
     pub fn name(self) -> &'static str {
         match self {
