@@ -50,8 +50,8 @@ Also honored (`DynamicSpawnStrategy`, `zel-exec/src/dynamic_scheduler.rs`): `--e
 (local branches wait for a `ShrinkableSemaphore`-style permit: `--jobs` of them, or the available CPUs when the factor is
 positive, shrunk by queue length when it is below 1), `--experimental_dynamic_slow_remote_time` (a local branch that waited
 longer than this is scheduled before newer ones) and `--experimental_dynamic_exclude_tools` (spawns of targets built in the
-exec configuration run remotely only). Note: dynamic's remote branch cannot be interrupted mid-RPC; it is flagged and
-finishes in the background.
+exec configuration run remotely only). The remote branch of a cancelled race aborts its in-flight gRPC calls (RST_STREAM `CANCEL`), as `ClientCall.cancel` does; cancelled
+calls are not retried and do not count toward the circuit breaker.
 
 Unhonored flags: none known in this group.
 
@@ -88,7 +88,7 @@ Unhonored (rejected with an explicit error or warning, see `crates/zel-remote/RE
 - TLS (`--tls_certificate`, `--tls_enabled`, `grpcs://`) is implemented in `zel-remote/src/transport.rs` and is no longer listed.
 - `--google_credentials`: needs an OAuth token exchange over TLS (rejected when a remote cache is configured).
 - `--remote_cache_compression`: warning, blobs are uncompressed.
-- HTTP/1.1 caches, circuit breaker, lease extension, `--remote_grpc_log`.
+- Lease extension of the persisted action cache (`--experimental_remote_cache_lease_extension` extends the in-memory remote output metadata only, via periodic `FindMissingBlobs`; `--rewind_lost_inputs` does not suppress it). (`--remote_grpc_log` is honored: REAPI and ByteStream calls on the cache and execution channels are logged as delimited `LogEntry` messages. The failure-rate circuit breaker, `--experimental_circuit_breaker_strategy=failure`, is honored for cache and execution calls; the execution call counts as one call including its retries.)
 - Tests keep absolute paths: test spawns are never executed remotely (`no-remote-exec`) but use the caches.
 
 ---

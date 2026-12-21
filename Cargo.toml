@@ -30,6 +30,14 @@ edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/scottpledger/zel"
 
+[workspace.lints.clippy]
+# Idiom lints that currently pass cleanly; ratchet more in over time (see #342).
+unnecessary_unwrap = "warn"
+inefficient_to_string = "warn"
+match_bool = "warn"
+implicit_clone = "warn"
+redundant_clone = "warn"
+
 [workspace.dependencies]
 zel-proto = { path = "crates/zel-proto" }
 zel-util = { path = "crates/zel-util" }
@@ -65,6 +73,7 @@ sha1 = "0.10"
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots", "socks-proxy"] }
 webpki-roots = "1"
 libc = "0.2"
+thiserror = "2"
 
 # Optimize pure-Rust codecs, hashing, Starlark, Bzlmod, package loading, and analysis in dev/test
 # builds while preserving debug assertions and overflow checks from `profile.dev`.

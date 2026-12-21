@@ -53,7 +53,7 @@ fn eval_file() {
         pre.push_str(&format!("{n} = struct()\n"));
     }
     let mut c = EvalContext {
-        file_name: path.clone(),
+        file_name: path,
         ..Default::default()
     };
     match c.eval_str(&format!("{pre}{out}")) {

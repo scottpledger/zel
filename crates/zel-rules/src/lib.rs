@@ -26,6 +26,8 @@ pub mod failure;
 mod legacy;
 mod native;
 pub mod platform_mapping;
+pub mod project_flags;
+pub mod project_loader;
 pub mod resolver;
 pub mod starlark_options;
 pub mod toolchain;
@@ -168,7 +170,7 @@ pub fn analyze_target_with(
                             .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
                             .map(|ev| ev.render())
                             .collect();
-                        lines.push(e.message.clone());
+                        lines.push(e.message);
                         lines.join("\n")
                     })?;
                 if pkg.contains_errors {

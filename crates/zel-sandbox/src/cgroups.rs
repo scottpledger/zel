@@ -520,7 +520,11 @@ impl VirtualCgroup {
     }
 
     pub fn exists(&self) -> bool {
-        self.memory.as_ref().is_some_and(|m| m.exists())
+        // At least one controller, and every controller we have must have its directory, since
+        // all of `paths` are handed to the process.
+        (self.memory.is_some() || self.cpu.is_some())
+            && self.memory.as_ref().is_none_or(|m| m.exists())
+            && self.cpu.as_ref().is_none_or(|c| c.exists())
     }
 
     /// `VirtualCgroup.destroy`: removes the (empty) cgroup directories, children first.

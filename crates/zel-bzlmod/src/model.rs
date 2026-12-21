@@ -52,7 +52,12 @@ impl ModuleKey {
             format!("{}+", self.name)
         }
     }
-    pub fn parse(s: &str) -> Result<Self, String> {
+}
+
+impl std::str::FromStr for ModuleKey {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         if s == "<root>" {
             return Ok(Self::root());
         }
@@ -648,7 +653,7 @@ mod tests {
             AttrVal::Str("@@//:x".into()),
             AttrVal::Str("'q'".into()),
             AttrVal::Label("@@r+//p:t".into()),
-            AttrVal::BigInt(big.clone()),
+            AttrVal::BigInt(big),
             AttrVal::Float(1.0),
             AttrVal::Dict(vec![("@@k".into(), AttrVal::Str("@@v".into()))]),
             AttrVal::LabelDict(vec![("@@//:lbl".into(), AttrVal::Str("val".into()))]),

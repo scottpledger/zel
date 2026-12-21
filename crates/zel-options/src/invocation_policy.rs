@@ -1213,3 +1213,35 @@ mod strict_text_tests {
         }
     }
 }
+
+thread_local! {
+    static DISPATCH_POLICY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// Restores the calling thread's dispatch-level invocation policy on drop.
+pub struct DispatchPolicyGuard {
+    prev: String,
+}
+
+impl Drop for DispatchPolicyGuard {
+    fn drop(&mut self) {
+        let prev = std::mem::take(&mut self.prev);
+        DISPATCH_POLICY.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+/// Makes `policy` (`RunRequest.invocation_policy`) the dispatch-level policy of the calling thread
+/// until the guard is dropped. Bazel parses it once and enforces it on the options of the command
+/// (`BlazeCommandDispatcher`: `InvocationPolicyEnforcer`); it is not a command-line option, so
+/// commands never see it in their arguments.
+pub fn scoped_dispatch_policy(policy: &str) -> DispatchPolicyGuard {
+    let prev =
+        DISPATCH_POLICY.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), policy.to_string()));
+    DispatchPolicyGuard { prev }
+}
+
+/// The calling thread's dispatch-level invocation policy (`RunRequest.invocation_policy`), or the
+/// empty string.
+pub fn dispatch_policy() -> String {
+    DISPATCH_POLICY.with(|slot| slot.borrow().clone())
+}

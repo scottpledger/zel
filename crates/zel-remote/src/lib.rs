@@ -17,14 +17,17 @@
 
 pub mod action_filesystem;
 pub mod chunking;
+pub mod circuit_breaker;
 pub mod credentials;
 pub mod digest;
 pub mod disk_cache;
 pub mod fake_server;
 pub mod grpc;
+pub mod grpc_log;
 pub mod hpack;
 pub mod http2;
 pub mod http_cache;
+mod lease_extension;
 pub mod merkle;
 pub mod options;
 pub mod output_service;
@@ -32,6 +35,7 @@ pub mod reapi_client;
 pub mod spawn_runner;
 #[cfg(test)]
 mod spawn_runner_tests;
+pub mod status_details;
 pub mod transport;
 
 use std::io;

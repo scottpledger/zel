@@ -16,7 +16,7 @@
 //! `google.bytestream`, `google.longrunning` and `google.rpc` messages used by Bazel's remote
 //! client. Field numbers follow `remote_execution.proto` in `third_party/remoteapis`.
 //!
-//! Messages are declared with the [`message!`] macro, which derives a proto3 encoder/decoder
+//! Messages are declared with the `message!` macro, which derives a proto3 encoder/decoder
 //! from a `number name: type` field list. Default-valued scalar fields are omitted on encode
 //! (canonical proto3 serialization, which is what Bazel's Java protobuf emits and therefore what
 //! Action/Command digests are computed over). Unknown fields are skipped on decode.
@@ -51,7 +51,7 @@ pub trait Message: Default + Sized {
     }
 }
 
-/// A protobuf field type usable inside [`message!`].
+/// A protobuf field type usable inside `message!`.
 pub trait Field {
     fn encode_field(&self, num: u32, buf: &mut Vec<u8>);
     fn decode_field(
@@ -444,6 +444,46 @@ message!(
 message!(
     /// `google.rpc.PreconditionFailure`.
     PreconditionFailure { 1 violations: Vec<PreconditionViolation> }
+);
+message!(
+    /// `google.rpc.DebugInfo`.
+    DebugInfo { 1 stack_entries: Vec<String>, 2 detail: String }
+);
+message!(
+    /// `google.rpc.QuotaFailure.Violation`.
+    QuotaViolation { 1 subject: String, 2 description: String }
+);
+message!(
+    /// `google.rpc.QuotaFailure`.
+    QuotaFailure { 1 violations: Vec<QuotaViolation> }
+);
+message!(
+    /// `google.rpc.BadRequest.FieldViolation`.
+    FieldViolation { 1 field: String, 2 description: String }
+);
+message!(
+    /// `google.rpc.BadRequest`.
+    BadRequest { 1 field_violations: Vec<FieldViolation> }
+);
+message!(
+    /// `google.rpc.RequestInfo`.
+    RequestInfo { 1 request_id: String, 2 serving_data: String }
+);
+message!(
+    /// `google.rpc.ResourceInfo`.
+    ResourceInfo { 1 resource_type: String, 2 resource_name: String, 3 owner: String, 4 description: String }
+);
+message!(
+    /// `google.rpc.Help.Link`.
+    HelpLink { 1 description: String, 2 url: String }
+);
+message!(
+    /// `google.rpc.Help`.
+    Help { 1 links: Vec<HelpLink> }
+);
+message!(
+    /// `google.rpc.LocalizedMessage`.
+    LocalizedMessage { 1 locale: String, 2 message: String }
 );
 message!(
     /// `google.rpc.RetryInfo`.

@@ -56,7 +56,7 @@ pub use syntax::parser::Parser;
 pub use syntax::resolver::Resolver;
 pub use syntax::token::{Token, TokenKind};
 pub use types::depset::{Depset, DepsetOrder};
-pub use types::dict::StarlarkDict;
+pub use types::dict::{KeyObserver, StarlarkDict};
 pub use types::list::{StarlarkError, StarlarkList};
 pub use types::mutability::Mutability;
 pub use types::range::RangeList;
@@ -1410,6 +1410,33 @@ impl EvalContext {
         self.current_module_env().label_ctx.lock().unwrap().clone()
     }
 
+    /// `StarlarkThread.getInnermostEnclosingStarlarkFunction(depth)`: the package and label of the
+    /// `.bzl` that defines the Starlark function `depth` calls above the innermost one (0 is the
+    /// function making the current native call). `None` when the stack is not that deep or the
+    /// function is not from a `.bzl` file.
+    pub fn enclosing_function_bzl(
+        &self,
+        depth: usize,
+    ) -> Option<(zel_cmdline::PackageIdentifier, String)> {
+        let frame = self
+            .thread
+            .frames
+            .iter()
+            .rev()
+            .filter(|f| f.function_name != "<comprehension>")
+            .nth(depth)?;
+        let module = frame.module.as_ref().unwrap_or(&self.module_env);
+        let (pkg, _) = module.label_ctx.lock().unwrap().clone()?;
+        let label = module
+            .bzl_label
+            .lock()
+            .unwrap()
+            .clone()
+            .or_else(|| module.label_string.lock().unwrap().clone())
+            .unwrap_or_else(|| pkg.to_string());
+        Some((pkg, label))
+    }
+
     /// `hasattr` / `getattr` on a host object (`repository_ctx`, `ctx`, ...): the host resolves
     /// the attribute; a failing lookup means it does not exist.
     fn probe_host_attr(
@@ -2180,7 +2207,7 @@ impl EvalContext {
                         )))
                     }
                     "same_package_label" | "relative" => {
-                        Ok(self.bound_method(Value::Label(l.clone()), attr, loc))
+                        Ok(self.bound_method(Value::Label(l), attr, loc))
                     }
                     _ => Err(StarlarkError(format!(
                         "{loc}: Label has no attribute '{attr}'"
@@ -2196,7 +2223,7 @@ impl EvalContext {
                 match found {
                     Some(v) => Ok(v),
                     None if eval::builtins::DICT_METHODS.contains(&attr) => {
-                        Ok(self.bound_method(Value::Dict(d.clone()), attr, loc))
+                        Ok(self.bound_method(Value::Dict(d), attr, loc))
                     }
                     None => Err(StarlarkError(format!(
                         "{loc}: 'dict' value has no field or method '{attr}'"
@@ -5673,6 +5700,61 @@ fn construct_native_provider(
             let mut out = BTreeMap::new();
             out.insert("requirements".to_string(), reqs);
             out.insert("exec_group".to_string(), exec_group);
+            Ok(out)
+        }
+        "MaterializedDepsInfo" => {
+            if eval_pos.len() > 1 {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() accepts at most 1 positional argument, got {}",
+                    eval_pos.len()
+                )));
+            }
+            if let Some(k) = eval_kw.keys().find(|k| k.as_str() != "deps") {
+                return Err(StarlarkError(format!(
+                    "MaterializedDepsInfo() got unexpected keyword argument '{k}'"
+                )));
+            }
+            if !eval_pos.is_empty() && eval_kw.contains_key("deps") {
+                return Err(StarlarkError(
+                    "MaterializedDepsInfo() got multiple values for parameter 'deps'".to_string(),
+                ));
+            }
+            let deps = eval_pos
+                .first()
+                .cloned()
+                .or_else(|| eval_kw.remove("deps"))
+                .ok_or_else(|| {
+                    StarlarkError(
+                        "MaterializedDepsInfo() missing 1 required argument: deps".to_string(),
+                    )
+                })?;
+            let items = match &deps {
+                Value::List(_) | Value::Tuple(_) => crate::eval::builtins::value_to_sequence(&deps)
+                    .map_err(|e| StarlarkError(e.0))?,
+                other => {
+                    return Err(StarlarkError(format!(
+                        "in call to MaterializedDepsInfo(), parameter 'deps' got value of type '{}', want 'sequence'",
+                        other.type_name()
+                    )))
+                }
+            };
+            for (i, item) in items.iter().enumerate() {
+                let ok = match item {
+                    Value::ProviderInstance { provider_name, .. } => {
+                        provider_name == "dormant_dependency"
+                    }
+                    Value::Host(kind, _) => kind == "target",
+                    _ => false,
+                };
+                if !ok {
+                    return Err(StarlarkError(format!(
+                        "MaterializedDepsInfo dependencies must be Target objects (retrieved from ctx.attr) or DormantDependency objects (from attr.dormant_label() or attr.dormant_label_list() attributes), but got {} at index {i}",
+                        item.type_name()
+                    )));
+                }
+            }
+            let mut out = BTreeMap::new();
+            out.insert("deps".to_string(), deps);
             Ok(out)
         }
         "AnalysisTestResultInfo" => {

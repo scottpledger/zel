@@ -1046,7 +1046,7 @@ Category rule: `src/tools/` standalone utilities such as remote, launcher, execu
 - Verdict: partial
 - Differences:
   - Zel parses Bazel's delimited `WorkspaceEvent` stream and emits text with the same delimiter, including filtering by event context. Error diagnostics are not identical.
-  - [P2] Zel accepts `experimental_workspace_rules_log_file` but does not yet write workspace event logs.
+  - [P2] Zel writes length-delimited `WorkspaceEvent` records to `--experimental_workspace_rules_log_file` for repository and module-extension context operations (execute, download, extract, file, read, delete, patch, rename, symlink, template, which, os). Resolved; remaining gaps are limited to wasm and `rctx.watch` style events.
 
 ### `src/tools/workspacelog/src/main/java/com/google/devtools/build/workspacelog/WorkspaceLogParserOptions.java`
 - Bazel lines: 52

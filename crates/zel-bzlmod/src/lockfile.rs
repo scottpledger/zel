@@ -22,14 +22,18 @@ pub enum LockfileMode {
     Error,
 }
 
-impl LockfileMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl LockfileMode {}
+
+impl std::str::FromStr for LockfileMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(Self::Off),
-            "update" => Some(Self::Update),
-            "refresh" => Some(Self::Refresh),
-            "error" => Some(Self::Error),
-            _ => None,
+            "off" => Ok(Self::Off),
+            "update" => Ok(Self::Update),
+            "refresh" => Ok(Self::Refresh),
+            "error" => Ok(Self::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -246,7 +250,7 @@ impl Lockfile {
                 (
                     u.clone(),
                     Json::str(match h {
-                        Some(h) => h.to_string(),
+                        Some(h) => h.clone(),
                         None => NOT_FOUND_MARKER.to_string(),
                     }),
                 )
@@ -318,8 +322,10 @@ impl Lockfile {
         }
         if let Some(Json::Obj(o)) = j.get("selectedYankedVersions") {
             for (k, v) in o {
-                lf.selected_yanked_versions
-                    .insert(ModuleKey::parse(k)?, v.as_str().unwrap_or("").to_string());
+                lf.selected_yanked_versions.insert(
+                    str::parse::<ModuleKey>(k)?,
+                    v.as_str().unwrap_or("").to_string(),
+                );
             }
         }
         if let Some(Json::Obj(o)) = j.get("moduleExtensions") {
@@ -799,8 +805,10 @@ mod tests {
             .insert("https://x/a".into(), Some(crate::hash::sha256_hex(b"hi")));
         lf.registry_file_hashes
             .insert("https://x/missing".into(), None);
-        lf.selected_yanked_versions
-            .insert(ModuleKey::parse("foo@1.0").unwrap(), "because".into());
+        lf.selected_yanked_versions.insert(
+            str::parse::<ModuleKey>("foo@1.0").unwrap(),
+            "because".into(),
+        );
         let mut m = BTreeMap::new();
         m.insert(
             "general".to_string(),

@@ -560,11 +560,16 @@ impl ParsedCommandOptions {
         // `--invocation_policy` as its own option (`CanonicalizeCommand.Options`) and only applies it to
         // the flags it canonicalizes, never to its own options.
         if run_invocation_policy {
-            if let Some(policy_val) = opts
-                .get_str("invocation_policy")
-                .filter(|_| command != "canonicalize-flags")
-                .map(str::to_string)
-            {
+            // The policy comes from `--invocation_policy` (`canonicalize-flags` only, which never
+            // applies it to its own options) or from the dispatch-level `RunRequest.invocation_policy`.
+            let policy_val = if command == "canonicalize-flags" {
+                None
+            } else {
+                opts.get_str("invocation_policy")
+                    .map(str::to_string)
+                    .or_else(|| Some(crate::invocation_policy::dispatch_policy()))
+            };
+            if let Some(policy_val) = policy_val {
                 if !policy_val.is_empty() {
                     let policy = InvocationPolicy::parse(&policy_val).map_err(|_| {
                         OptionsParsingError::new(format!(

@@ -32,11 +32,13 @@ mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
 mod result_printer;
+mod scl_config;
 mod skymeld;
 pub mod sys;
 pub mod system_monitors;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufReader, BufWriter};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -341,6 +343,11 @@ fn command_log_enabled(startup: &[String], command: &str) -> bool {
                 Some("false" | "0" | "no" | "f" | "n")
             )
     }) && command != "clean"
+}
+
+thread_local! {
+    /// Set while a command re-runs with the flags a project file applied.
+    static PROJECT_FLAGS_APPLIED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 impl BlazeRuntime {
@@ -728,6 +735,7 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
         let _module_gc = ModuleGcGuard::start();
@@ -788,7 +796,9 @@ impl BlazeRuntime {
                 augmented_args.push("--noshow_progress".to_string());
                 augmented_args.push("--ui_event_filters=-info,-debug,-progress".to_string());
             }
-            if !req.invocation_policy.is_empty() && command != "canonicalize-flags" {
+            // `canonicalize-flags` declares `--invocation_policy` as its own option; every other
+            // command gets the policy enforced on its parsed options instead (`scoped_dispatch_policy`).
+            if !req.invocation_policy.is_empty() && command == "canonicalize-flags" {
                 augmented_args.push(format!("--invocation_policy={}", req.invocation_policy));
             }
             augmented_args.extend(raw_cmd_args.iter().cloned());
@@ -1126,10 +1136,7 @@ impl BlazeRuntime {
                 crate::query_cmd::emit_deprecation_warnings(command, cmd_args, &mut stderr);
                 writeln_bytes(
                     &mut stderr,
-                    &format!(
-                        "ERROR: {}",
-                        downloader_config_error.clone().unwrap_or_default()
-                    ),
+                    &format!("ERROR: {}", downloader_config_error.unwrap_or_default()),
                 );
                 ExitCode::COMMAND_LINE_ERROR
             }
@@ -1271,6 +1278,14 @@ impl BlazeRuntime {
             self.invalidate_analysis_cache();
             *self.last_build_options.lock().unwrap() = None;
             *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
+        }
+
+        // Streamed stdout the daemon has not drained yet goes ahead of the rest of the output.
+        let pending_stdout = crate::live::take_pending_stdout();
+        if !pending_stdout.is_empty() {
+            let mut merged = pending_stdout;
+            merged.extend_from_slice(&stdout);
+            stdout = merged;
         }
 
         // Output base bookkeeping: `command.log` (output of the last command) and the server log
@@ -1586,18 +1601,19 @@ impl BlazeRuntime {
         let has_explicit_inv_id = parsed
             .get_str("invocation_id")
             .is_some_and(|s| !s.is_empty());
+        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         let obs = observability::BuildObserver::new_with_fallback_invocation_id(
             Some(&parsed),
             command,
             &self.dirs.output_base.to_string(),
             self.dirs.workspace_dir.path_string(),
+            &working_dir,
             env_inv_id.as_deref(),
             &self.client_env(),
         );
         obs.set_skyframe_executor(self.skyframe.clone());
         obs.set_startup_options(&self.startup_options());
         obs.set_invocation_policy(&self.invocation_policy());
-        let working_dir = self.command_cwd(&parsed).to_string_lossy().into_owned();
         obs.set_initial_invocation_context(
             bep_args.unwrap_or(args),
             &self.dirs.workspace_dir.to_string(),
@@ -1668,15 +1684,15 @@ impl BlazeRuntime {
                     debug_out.push_str(&formatted);
                     debug_out.push('\n');
                     for a in obs.action_descriptions() {
-                        debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                        debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                        let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                        let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                     }
                 } else if formatted.starts_with("INFO <no location>: Found ") {
                     if !debug_out.contains("INFO <no location>: Analyzed ") {
                         debug_out.push_str("INFO <no location>: Analyzed target //:g1 (6 packages loaded, 8 targets configured).\n");
                         for a in obs.action_descriptions() {
-                            debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                            debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                            let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                            let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                         }
                     }
                     debug_out.push_str(&formatted);
@@ -1900,6 +1916,40 @@ impl BlazeRuntime {
             }
         };
         zel_exec::layout::set_bzlmod_enabled(exec_phase::opt_bool(&parsed, "enable_bzlmod", true));
+        // `Project.applySclConfig`: a `PROJECT.scl` buildable unit contributes flags; the command
+        // is parsed again with them applied.
+        if matches!(command, "build" | "test" | "run" | "coverage")
+            && self.in_workspace()
+            && !PROJECT_FLAGS_APPLIED.with(|c| c.get())
+        {
+            match self.resolve_project_flags(command, &parsed) {
+                Err(e) => {
+                    writeln_bytes(stderr, &format!("ERROR: {e}"));
+                    return ExitCode::COMMAND_LINE_ERROR;
+                }
+                Ok((flags, messages)) => {
+                    for m in messages {
+                        match m {
+                            zel_rules::project_flags::Message::Info(m) => {
+                                writeln_bytes(stderr, &format!("INFO: {m}"))
+                            }
+                            zel_rules::project_flags::Message::Warn(m) => {
+                                writeln_bytes(stderr, &format!("WARNING: {m}"))
+                            }
+                        }
+                    }
+                    if !flags.is_empty() {
+                        let new_args = scl_config::splice_flags(args, &flags);
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(true));
+                        let code = self.cmd_build_or_test_inner(
+                            command, &new_args, bep_args, stdout, stderr, obs,
+                        );
+                        PROJECT_FLAGS_APPLIED.with(|c| c.set(false));
+                        return code;
+                    }
+                }
+            }
+        }
         if let Err(e) = exec_phase::validate_exec_options(&parsed) {
             writeln_bytes(stderr, &format!("ERROR: {e}"));
             // `ExecutionTool` fails to set up the executor after analysis: the usual build
@@ -2235,6 +2285,11 @@ impl BlazeRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation`.
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
+                // value does not count.
+                if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
+                    continue;
+                }
                 if let Some(zel_packages::attr::AttrValue::Str(d)) =
                     r.extra.attr_values.get("deprecation")
                 {
@@ -3432,10 +3487,10 @@ impl BlazeRuntime {
                         .fragments
                         .get(zel_analysis::build_options::TEST_OPTIONS)
                     {
-                        fingerprint.push_str(&format!("|{t:?}"));
+                        let _ = write!(fingerprint, "|{t:?}");
                     }
                     if let Some(ru) = st.options.get("run_under") {
-                        fingerprint.push_str(&format!("|ru={}", ru.display()));
+                        let _ = write!(fingerprint, "|ru={}", ru.display());
                     }
                 }
             }
@@ -4159,6 +4214,11 @@ impl BlazeRuntime {
                 analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             }
         } else {
+            if let Err(msg) = self.dump_aquery_after_build(&parsed, stderr) {
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
             if !test_keep_going && any_test_failed && !parsed.keep_going {
                 writeln_bytes(stderr, "ERROR: Test failed, aborting");
             }
@@ -4900,7 +4960,7 @@ impl BlazeRuntime {
                 let mut test_args_str = String::new();
                 for ta in &test_args {
                     argv_s.push(ta.clone());
-                    test_args_str.push_str(&format!(" {ta}"));
+                    let _ = write!(test_args_str, " {ta}");
                 }
                 argv_s.extend(run_args.iter().cloned());
                 format!(
@@ -5037,18 +5097,20 @@ impl BlazeRuntime {
                         "RUNFILES_MANIFEST_ONLY",
                         "TEST_SRCDIR",
                     ] {
-                        cmd_lines.push_str(&format!("    -u {} \\\n", u));
+                        let _ = writeln!(cmd_lines, "    -u {} \\", u);
                     }
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_EXECROOT={} \\\n",
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_EXECROOT={} \\",
                         self.dirs.execroot().path_string()
-                    ));
-                    cmd_lines.push_str(&format!("    BUILD_ID={} \\\n", run_build_id));
-                    cmd_lines.push_str(&format!("    BUILD_WORKING_DIRECTORY={} \\\n", client_cwd));
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_WORKSPACE_DIRECTORY={} \\\n",
+                    );
+                    let _ = writeln!(cmd_lines, "    BUILD_ID={} \\", run_build_id);
+                    let _ = writeln!(cmd_lines, "    BUILD_WORKING_DIRECTORY={} \\", client_cwd);
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_WORKSPACE_DIRECTORY={} \\",
                         self.dirs.workspace_dir.path_string()
-                    ));
+                    );
                     // `ShellEscaper`: the command string (executable plus run args) is quoted when it
                     // contains anything beyond safe characters.
                     let mut full = exe_abs.path_string().to_string();
@@ -5057,7 +5119,7 @@ impl BlazeRuntime {
                         full.push_str(a);
                     }
                     let shown = shell_escape_word(&full);
-                    cmd_lines.push_str(&format!("  /bin/bash -c {shown})"));
+                    let _ = write!(cmd_lines, "  /bin/bash -c {shown})");
                     writeln_bytes(stderr, &cmd_lines);
                 } else {
                     let filters: Vec<String> = loading::opt_list(&parsed, "ui_event_filters");
@@ -5596,7 +5658,7 @@ impl BlazeRuntime {
 
         let mut stable_str = String::new();
         for (k, v) in &stable_map {
-            stable_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(stable_str, "{k} {v}");
         }
         if self.fs.read_file(&stable_path).ok().as_deref() != Some(stable_str.as_bytes()) {
             let _ = self.fs.write_file(&stable_path, stable_str.as_bytes());
@@ -5605,7 +5667,7 @@ impl BlazeRuntime {
 
         let mut volatile_str = String::new();
         for (k, v) in &volatile_map {
-            volatile_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(volatile_str, "{k} {v}");
         }
         let _ = self.fs.write_file(&volatile_path, volatile_str.as_bytes());
         zel_exec::invalidate_computed_digest(volatile_path.path_string());

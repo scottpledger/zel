@@ -1275,7 +1275,7 @@ impl BuildConfigurationKey {
                     || self.platform_allowed_in_output_dir(&self.target_platform_label()))
         };
         let cpu_part = if use_platform {
-            self.platform_output_dir_segment(override_name.clone())
+            self.platform_output_dir_segment(override_name)
         } else {
             self.cpu.clone()
         };
@@ -2480,6 +2480,11 @@ impl ActionAnalysisMetadata {
             Self::SpawnAction { mnemonic, .. } => mnemonic.as_str(),
             Self::FileWriteAction { .. } => "FileWrite",
             Self::SourceSymlinkManifestAction { .. } => "SourceSymlinkManifest",
+            // `SymlinkAction.getMnemonic`.
+            Self::SymlinkAction {
+                target_type: SymlinkTargetType::Executable,
+                ..
+            } => "ExecutableSymlink",
             Self::SymlinkAction { .. } => "Symlink",
             Self::TemplateExpansionAction { .. } => "TemplateExpand",
             Self::BuildInfoTranslateAction { .. } => "TranslateBuildInfo",
@@ -3933,8 +3938,8 @@ mod tests {
             lbl.clone(),
         );
         let act1 = ActionAnalysisMetadata::FileWriteAction {
-            owner: lbl.clone(),
-            output: out_art.clone(),
+            owner: lbl,
+            output: out_art,
             content: b"#!/bin/sh\necho hi\n".to_vec(),
             is_executable: true,
             inputs: Vec::new(),
@@ -4169,7 +4174,7 @@ mod tests {
             &zel_starlark::Value::String("remotejdk_25".into()),
         )
         .unwrap();
-        let mut pre_exec_prop = target.clone();
+        let mut pre_exec_prop = target;
         transition::set_setting(
             &mut pre_exec_prop,
             "//command_line_option:protocopt",
@@ -4229,7 +4234,7 @@ mod tests {
         assert!(core_cfg.bool_option("incompatible_stop_exporting_build_file_path", false));
         assert_eq!(core_cfg.checksum(), default_cfg.to_core_only().checksum());
 
-        let mut disabled_cfg = default_cfg.clone();
+        let mut disabled_cfg = default_cfg;
         disabled_cfg.options.insert(
             "incompatible_stop_exporting_build_file_path".to_string(),
             "false".to_string(),

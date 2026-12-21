@@ -46,6 +46,7 @@ pub mod usages_digest;
 pub mod vendor;
 pub mod version;
 pub mod wasm;
+pub mod workspace_log;
 
 pub use model::*;
 pub use version::Version;

@@ -1262,7 +1262,7 @@ use_a(name = "u2")
     // though an earlier pattern already provides the requested type (Bazel evaluates
     // `RegisteredToolchainsFunction` as a whole); a target that needs no toolchain is unaffected.
     let mut bad = AnalysisConfig::new();
-    bad.expander = Some(expander.clone());
+    bad.expander = Some(expander);
     bad.toolchain_patterns = vec![
         "//:all".to_string(),
         "@@no_such_toolchain_repo//:all".to_string(),
@@ -2403,7 +2403,7 @@ no_files_rule(name = "bad_src", deps = [":src.cc"])
     // Non-test rule resolving a `testonly = True` toolchain fails.
     let mut acfg_to = AnalysisConfig::new();
     acfg_to.toolchain_patterns = vec!["//tc_reg:tc_testonly".into()];
-    let r_to = TargetResolver::new(loader.clone(), acfg_to);
+    let r_to = TargetResolver::new(loader, acfg_to);
     let to_err = r_to
         .analyze(&Label::parse_canonical("//a:chk").unwrap(), &cfg1)
         .unwrap_err();
@@ -3095,7 +3095,7 @@ plain = rule(implementation = _impl)
         "bad/BUILD",
         "load('//:defs.bzl', 'parent', 'plain')\nplain(name = 'leaf')\nparent(name = 'p', dep = ':leaf')\n",
     );
-    let resolver = resolver_for(fs.clone(), root.clone());
+    let resolver = resolver_for(fs, root);
     let cfg = BuildConfigurationKey::target("k8", "fastbuild");
     resolver
         .analyze(&Label::parse_canonical("//allowed:p").unwrap(), &cfg)
@@ -3169,7 +3169,7 @@ r = rule(implementation = _impl, attrs = {"dep": attr.label()})
         "bad2/BUILD",
         "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//ok/mid:mid')\n",
     );
-    let resolver = resolver_for(fs.clone(), root.clone());
+    let resolver = resolver_for(fs, root);
     let off = BuildConfigurationKey::target("k8", "fastbuild");
     resolver
         .analyze(&Label::parse_canonical("//bad:user").unwrap(), &off)
@@ -3223,7 +3223,7 @@ r = rule(implementation = _impl, attrs = {"dep": attr.label()})
         "bad/BUILD",
         "load('//:defs.bzl', 'r')\nr(name = 'user', dep = '//lib:out.txt')\n",
     );
-    let resolver = resolver_for(fs.clone(), root.clone());
+    let resolver = resolver_for(fs, root);
     let mut on = BuildConfigurationKey::target("k8", "fastbuild");
     on.options.insert(
         "experimental_enforce_transitive_visibility".into(),
@@ -3273,8 +3273,8 @@ child = rule(implementation = _child_impl, parent = plain)
         .unwrap();
     // Disabled: both are rejected as the bundled allowlists are missing.
     let mut lc = LoaderConfig::new(
-        fs.clone() as Arc<dyn FileSystem>,
-        Arc::new(SimpleRepoResolver::new(root.clone())),
+        fs as Arc<dyn FileSystem>,
+        Arc::new(SimpleRepoResolver::new(root)),
     );
     lc.experimental_rule_extension_api = false;
     let resolver = TargetResolver::new(PackageLoader::new(lc), AnalysisConfig::new());

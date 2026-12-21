@@ -79,6 +79,8 @@ pub struct FakeConfig {
     pub symlink_absolute_path_strategy: i32,
     /// When set, Execute returns an `ExecuteResponse` with `result: None` and OK status.
     pub omit_action_result: bool,
+    /// Delay before answering `ByteStream.Read` (to exercise idle timeouts).
+    pub read_delay: std::time::Duration,
     /// `ExecuteResponse.message` attached to executed (non-cached) responses.
     pub execute_message: String,
     pub fast_cdc_2020_params: Option<FastCdc2020Params>,
@@ -128,6 +130,7 @@ impl Default for FakeConfig {
             supported_compressors: vec![0, 1], // IDENTITY, ZSTD
             symlink_absolute_path_strategy: 0,
             omit_action_result: false,
+            read_delay: std::time::Duration::ZERO,
             execute_message: String::new(),
             fast_cdc_2020_params: None,
             rep_max_cdc_params: None,
@@ -322,6 +325,11 @@ impl FakeReapiServer {
         self.sh.inner.lock().unwrap().ac.len()
     }
 
+    /// All stored action results.
+    pub fn action_results(&self) -> Vec<ActionResult> {
+        self.sh.inner.lock().unwrap().ac.values().cloned().collect()
+    }
+
     pub fn get_action_result(&self, d: &Digest) -> Option<ActionResult> {
         self.sh.inner.lock().unwrap().ac.get(&d.hash).cloned()
     }
@@ -464,7 +472,7 @@ impl FakeReapiServer {
         let fault = {
             let mut g = self.sh.inner.lock().unwrap();
             *g.counts.entry(path.clone()).or_insert(0) += 1;
-            g.last_headers.insert(path.clone(), headers.clone());
+            g.last_headers.insert(path.clone(), headers);
             match g.faults.iter().position(|(m, _)| path.contains(m.as_str())) {
                 Some(i) => g.faults.remove(i).map(|f| f.1),
                 None => None,
@@ -824,6 +832,10 @@ impl FakeReapiServer {
                 } else {
                     blob
                 };
+                drop(g);
+                if !cfg.read_delay.is_zero() {
+                    std::thread::sleep(cfg.read_delay);
+                }
                 let off = r.read_offset.max(0) as usize;
                 if off > wire_bytes.len() {
                     return Err(GrpcStatus::new(11, "offset out of range"));
@@ -882,8 +894,7 @@ impl FakeReapiServer {
                     let mut g = self.sh.inner.lock().unwrap();
                     if let Some(n) = g.fail_next_write_after.take() {
                         let keep = n.min(data.len());
-                        g.partial_writes
-                            .insert(resource.clone(), data[..keep].to_vec());
+                        g.partial_writes.insert(resource, data[..keep].to_vec());
                         return Err(GrpcStatus::new(14, "injected mid-stream failure"));
                     }
                     g.partial_writes.remove(&resource);
@@ -1244,7 +1255,7 @@ fn respond(st: &Stream, res: Result<Vec<Vec<u8>>, GrpcStatus>) -> io::Result<()>
                 let rpc_st = RpcStatus {
                     code: e.code,
                     message: e.message.clone(),
-                    details: e.details.clone(),
+                    details: e.details,
                 };
                 hdrs.push((
                     "grpc-status-details-bin".into(),

@@ -182,6 +182,8 @@ pub struct TestResult {
     pub remotely_cached: bool,
     pub is_remote_strategy: bool,
     pub runs: usize,
+    /// The effective shard count of the test (`TestParams.getShards()`): `0` unless sharded.
+    pub shard_count: u32,
     pub exit_code: i32,
     pub start_time_ms: u64,
     pub has_coverage: bool,
@@ -1389,8 +1391,16 @@ fn run_attempt(
                     inputs: logged_test_inputs(spec, dir),
                     outputs: outputs_logged,
                     is_spawn: true,
-                    execution_info: e.execution_info.clone(),
+                    // The effective test timeout is a requirement of the test spawn itself.
+                    execution_info: {
+                        let mut info = e.execution_info.clone();
+                        info.insert("timeout".to_string(), spec.timeout_secs.to_string());
+                        info
+                    },
                     tool_inputs: Default::default(),
+                    symlink: None,
+                    runfiles_trees: Vec::new(),
+                    unresolved_symlinks: Default::default(),
                 };
                 let res_info = zel_events::ActionResultInfo {
                     cache_hit: false,
@@ -1874,6 +1884,7 @@ pub fn run_test_in(spec: &TestSpec, exec: Option<&TestExec>) -> std::io::Result<
         remotely_cached,
         is_remote_strategy,
         runs: runs as usize,
+        shard_count: spec.shard_count,
         exit_code: if overall.is_passed() {
             last_exit
         } else {
@@ -2033,6 +2044,7 @@ pub fn read_cache_status(dir: &Path) -> Option<TestResult> {
         remotely_cached: d.remotely_cached.unwrap_or(false),
         is_remote_strategy: d.is_remote_strategy.unwrap_or(false),
         runs: 1,
+        shard_count: 0,
         exit_code: d.exit_code.unwrap_or(0),
         start_time_ms: d.start_time_millis_epoch.unwrap_or(0).max(0) as u64,
         has_coverage: d.has_coverage.unwrap_or(false),
@@ -2616,7 +2628,7 @@ mod tests {
         let l = format_summary_line("//pkg:t", &r);
         assert_eq!(l.find("PASSED"), Some(78 - 6 + 1));
         assert!(l.starts_with("//pkg:t   ") && l.ends_with(" PASSED in 0.1s"));
-        let mut c = r.clone();
+        let mut c = r;
         c.cached = true;
         assert!(format_summary_line("//a:b", &c).contains("(cached) PASSED in 0.1s"));
         assert_eq!(

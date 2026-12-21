@@ -564,6 +564,40 @@ pub struct MaterializeError {
     pub lost_path: Option<String>,
 }
 
+/// An in-flight execution of an action key; later concurrent spawns with the same key wait for
+/// it to finish (and upload its result) instead of executing again.
+struct InFlight {
+    /// Set once the first spawn missed the cache and is really executing (its result will be
+    /// uploaded); waiters only count as `deduplicated` in that case.
+    executed: std::sync::atomic::AtomicBool,
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+/// Registers the first execution of an action key; dropping it (after the result was uploaded
+/// or the execution failed) wakes up the deduplicated waiters.
+struct InFlightGuard<'a> {
+    runner: &'a RemoteSpawnRunner,
+    key: String,
+    entry: Arc<InFlight>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        {
+            let mut map = self.runner.in_flight.lock().unwrap();
+            if map
+                .get(&self.key)
+                .is_some_and(|e| Arc::ptr_eq(e, &self.entry))
+            {
+                map.remove(&self.key);
+            }
+        }
+        *self.entry.done.lock().unwrap() = true;
+        self.entry.cv.notify_all();
+    }
+}
+
 struct RemoteAction {
     command_bytes: Vec<u8>,
     action_bytes: Vec<u8>,
@@ -609,9 +643,12 @@ pub struct RemoteSpawnRunner {
     download_regexes: Vec<Regex>,
     fallback: Arc<dyn SpawnRunner>,
     lazy: Arc<Mutex<HashMap<String, RemoteOutput>>>,
+    lease_extension: crate::lease_extension::LeaseExtension,
     output_service: std::sync::OnceLock<crate::output_service::OutputServiceSession>,
     toplevel_paths: Mutex<HashSet<String>>,
     skip_download: Mutex<HashSet<String>>,
+    /// Action keys whose first execution is still running (`RemoteSpawnCache.inFlightExecutions`).
+    in_flight: Mutex<HashMap<String, Arc<InFlight>>>,
     command_mode: Mutex<Option<String>>,
     warnings: Mutex<Vec<String>>,
     pub stats: RemoteStats,
@@ -694,9 +731,11 @@ impl RemoteSpawnRunner {
             download_regexes,
             fallback,
             lazy: Arc::new(Mutex::new(HashMap::new())),
+            lease_extension: Default::default(),
             output_service: std::sync::OnceLock::new(),
             toplevel_paths: Mutex::new(HashSet::new()),
             skip_download: Mutex::new(HashSet::new()),
+            in_flight: Mutex::new(HashMap::new()),
             command_mode: Mutex::new(None),
             warnings: Mutex::new(warnings),
             stats: RemoteStats::default(),
@@ -1201,6 +1240,7 @@ impl RemoteSpawnRunner {
                 action_id: action_digest.hash.clone(),
                 mnemonic: spawn.mnemonic.clone(),
                 target_id: spawn.owner_label.clone(),
+                cancel: None,
             },
             command_bytes,
             action_bytes,
@@ -1712,6 +1752,17 @@ impl RemoteSpawnRunner {
         for (k, v) in staged.lazy_updates {
             lazy.insert(k, v);
         }
+        drop(lazy);
+        // `LeaseService.finalizeAction`: the first finished action starts the lease extension.
+        if self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
         Ok((staged.stdout, staged.stderr, staged.all_downloaded))
     }
 
@@ -1828,7 +1879,14 @@ impl RemoteSpawnRunner {
 
     /// Uploads a locally produced result (`exit_code == 0`) to the disk and/or remote cache
     /// (`UploadManifest` + `CombinedCache`).
-    fn upload_result(&self, ra: &RemoteAction, spawn: &Spawn, execroot: &Path, res: &SpawnResult) {
+    fn upload_result(
+        &self,
+        ra: &RemoteAction,
+        spawn: &Spawn,
+        execroot: &Path,
+        res: &SpawnResult,
+        finished_at: std::time::SystemTime,
+    ) {
         if res.exit_code != 0 || res.status != SpawnStatus::Success {
             return;
         }
@@ -1853,6 +1911,29 @@ impl RemoteSpawnRunner {
             exit_code: res.exit_code,
             ..Default::default()
         };
+        // `UploadManifest.create`: when the wall time is known, the local execution window is
+        // recorded as the worker/execution start and completion timestamps. The window ends when
+        // the execution returned and spans the reported wall time, so sandbox setup or retries
+        // before the measured run don't push the completion into the past.
+        if res.wall_time_ms != 0 {
+            let to_ts = |t: std::time::SystemTime| {
+                let d = t.duration_since(UNIX_EPOCH).unwrap_or_default();
+                Timestamp {
+                    seconds: d.as_secs() as i64,
+                    nanos: d.subsec_nanos() as i32,
+                }
+            };
+            let wall = std::time::Duration::from_millis(res.wall_time_ms);
+            let start = to_ts(finished_at.checked_sub(wall).unwrap_or(finished_at));
+            let done = to_ts(finished_at);
+            ar.execution_metadata = Some(ExecutedActionMetadata {
+                worker_start_timestamp: Some(start.clone()),
+                execution_start_timestamp: Some(start),
+                execution_completed_timestamp: Some(done.clone()),
+                worker_completed_timestamp: Some(done),
+                ..Default::default()
+            });
+        }
         let f = self.opts.digest_fn;
         let allow_abs = self.allows_absolute_symlinks();
         let trees = tree_outputs(spawn);
@@ -2147,7 +2228,13 @@ impl RemoteSpawnRunner {
                 }
             }
             if let Some(ra) = ra {
-                self.upload_result(ra, spawn, Path::new(execroot.path_string()), &res);
+                self.upload_result(
+                    ra,
+                    spawn,
+                    Path::new(execroot.path_string()),
+                    &res,
+                    std::time::SystemTime::now(),
+                );
             }
         }
         Ok(res)
@@ -2190,12 +2277,95 @@ impl RemoteSpawnRunner {
         fs: &dyn FileSystem,
         mode: &ExecMode,
     ) -> io::Result<SpawnResult> {
+        let deduplicated = std::cell::Cell::new(false);
+        let in_flight = std::cell::RefCell::new(None);
+        let mut result =
+            self.exec_ext_impl(spawn, execroot, fs, mode, &deduplicated, &in_flight)?;
+        // The spawn really executed (and uploads its result) unless it was served from a
+        // cache; only then may waiters reuse it as `deduplicated`.
+        if let Some(g) = in_flight.borrow_mut().take() {
+            if !result.runner_name.contains("cache hit") {
+                g.entry.executed.store(true, Ordering::SeqCst);
+            }
+        }
+        // A spawn that waited for an identical in-flight execution and then hit the result it
+        // uploaded reports `deduplicated` (`RemoteSpawnCache`).
+        if deduplicated.get()
+            && result.status == SpawnStatus::Success
+            && result.runner_name.contains("cache hit")
+        {
+            result.runner_name = "deduplicated".into();
+        }
+        Ok(result)
+    }
+
+    /// Waits for an identical in-flight execution, or registers this spawn as the in-flight one.
+    /// Only spawns with path mapping can share an action key (`LocalExecution.createIfDeduplicatable`).
+    fn begin_in_flight<'a>(
+        &'a self,
+        spawn: &Spawn,
+        ra: &RemoteAction,
+        mode: &ExecMode,
+        waited: &std::cell::Cell<bool>,
+    ) -> Option<InFlightGuard<'a>> {
+        let (remote_write, disk_write) = self.write_policy(spawn);
+        if spawn.path_mapper.is_noop() || !self.opts.accept_cached || !(remote_write || disk_write)
+        {
+            return None;
+        }
+        let key = ra.action_digest.hash.clone();
+        loop {
+            let existing = {
+                let mut map = self.in_flight.lock().unwrap();
+                match map.get(&key) {
+                    Some(e) => e.clone(),
+                    None => {
+                        let entry = Arc::new(InFlight {
+                            executed: std::sync::atomic::AtomicBool::new(false),
+                            done: Mutex::new(false),
+                            cv: std::sync::Condvar::new(),
+                        });
+                        map.insert(key.clone(), entry.clone());
+                        return Some(InFlightGuard {
+                            runner: self,
+                            key,
+                            entry,
+                        });
+                    }
+                }
+            };
+            let mut done = existing.done.lock().unwrap();
+            while !*done {
+                if mode.hooks.is_cancelled() {
+                    return None;
+                }
+                done = existing
+                    .cv
+                    .wait_timeout(done, std::time::Duration::from_millis(100))
+                    .unwrap()
+                    .0;
+            }
+            if existing.executed.load(Ordering::SeqCst) {
+                waited.set(true);
+            }
+        }
+    }
+
+    fn exec_ext_impl<'a>(
+        &'a self,
+        spawn: &Spawn,
+        execroot: &PathFragment,
+        fs: &dyn FileSystem,
+        mode: &ExecMode,
+        deduplicated: &std::cell::Cell<bool>,
+        in_flight_slot: &std::cell::RefCell<Option<InFlightGuard<'a>>>,
+    ) -> io::Result<SpawnResult> {
         let start = Instant::now();
         let root = PathBuf::from(execroot.path_string());
         if !self.has_cache() {
             return self.run_local(spawn, execroot, fs, None, mode);
         }
-        let ra = match self.build_action(spawn, &root) {
+        let mut ra = match self.build_action(spawn, &root) {
             Ok(ra) => ra,
             Err(ActionBuildError::MissingInputs(_missing)) => {
                 // Let the local runner produce the canonical missing-inputs diagnostics.
@@ -2203,10 +2373,18 @@ impl RemoteSpawnRunner {
             }
             Err(ActionBuildError::Io(e)) => return Err(e),
         };
+        // RPCs made for this spawn abort mid-flight when its branch is cancelled (the losing
+        // side of a dynamic-execution race, or the command itself).
+        ra.meta.cancel = mode.hooks.cancel.clone();
         let will_exec_remotely = mode.allow_remote_exec
             && self.exec_remotely_enabled()
             && may_be_executed_remotely(spawn)
             && !ra.scrubbed;
+        // `RemoteSpawnCache` (local execution + cache) deduplicates; remote execution leaves
+        // that to the executor.
+        if !will_exec_remotely {
+            *in_flight_slot.borrow_mut() = self.begin_in_flight(spawn, &ra, mode, deduplicated);
+        }
 
         if ra.scrubbed
             && mode.allow_remote_exec
@@ -2317,8 +2495,16 @@ impl RemoteSpawnRunner {
                                 stderr,
                                 wall_time_ms: start.elapsed().as_millis() as u64,
                                 runner_name: runner.to_string(),
+                                digest: Some((
+                                    ra.action_digest.hash.clone(),
+                                    ra.action_digest.size_bytes,
+                                )),
+                                executor_hostname: executor_hostname(&r),
                                 ..Default::default()
                             });
+                        }
+                        Err(e) if e.is_cancelled_by_caller() => {
+                            return Err(zel_sandbox::cancelled_error())
                         }
                         Err(e) if e.is_credential_helper_error() => {
                             return Ok(self.failed_with_code(
@@ -2358,6 +2544,7 @@ impl RemoteSpawnRunner {
                 }
             }
             Ok(None) => {}
+            Err(e) if e.is_cancelled_by_caller() => return Err(zel_sandbox::cancelled_error()),
             Err(e) if e.is_credential_helper_error() => {
                 return Ok(self.failed_with_code(
                     format!("Credential helper failed: {e}"),
@@ -2505,8 +2692,16 @@ impl RemoteSpawnRunner {
                                     } else {
                                         "remote".to_string()
                                     },
+                                    digest: Some((
+                                        ra.action_digest.hash.clone(),
+                                        ra.action_digest.size_bytes,
+                                    )),
+                                    executor_hostname: executor_hostname(&r),
                                     ..Default::default()
                                 });
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e)
                                 if cached
@@ -2516,6 +2711,9 @@ impl RemoteSpawnRunner {
                                 retried_stale_exec_cache = true;
                                 skip_cache = true;
                                 continue;
+                            }
+                            Err(e) if e.is_cancelled_by_caller() => {
+                                return Err(zel_sandbox::cancelled_error())
                             }
                             Err(e) => {
                                 if self.opts.local_fallback
@@ -2553,6 +2751,9 @@ impl RemoteSpawnRunner {
                                 return Ok(sr);
                             }
                         }
+                    }
+                    Err(e) if e.is_cancelled_by_caller() => {
+                        return Err(zel_sandbox::cancelled_error())
                     }
                     Err(e) => {
                         if let RemoteError::Exec(status) = &e {
@@ -2950,4 +3151,12 @@ mod path_mapping_tests {
         let mapped = rewrite_result_paths(real, |p| map_exec_path(&mapper, p));
         assert_eq!(mapped.output_files[0].path, "bazel-out/cfg/bin/p/o.txt");
     }
+}
+
+/// The worker that produced an action result (`ExecutedActionMetadata.worker`).
+fn executor_hostname(r: &ActionResult) -> Option<String> {
+    r.execution_metadata
+        .as_ref()
+        .map(|m| m.worker.clone())
+        .filter(|w| !w.is_empty())
 }

@@ -52,6 +52,9 @@ fn dispatch(
     if let Some(r) = cc_native(st, ctx, name, &pos, &kw) {
         return r;
     }
+    if name == "cc_internal.check_private_api" {
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+    }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
     if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
@@ -934,12 +937,14 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             }
         }
         "actions" => err(format!("'actions' value has no field or method '{attr}'")),
-        "configuration" => match attr {
-            "coverage_enabled" => Ok(Value::Bool(coverage_enabled(&st.cfg))),
+        "configuration" => {
+            let cfg = st.configuration_of(recv).ok_or_else(|| StarlarkError("invalid configuration".into()))?;
+            match attr {
+            "coverage_enabled" => Ok(Value::Bool(coverage_enabled(&cfg))),
             // `BuildConfigurationValue.getLocalShellEnvironment`: the fixed part of the action
             // environment (the variables inherited from the client are only known at execution).
             "default_shell_env" => Ok(mk_dict(
-                st.cfg
+                cfg
                     .action_environment()
                     .fixed_env()
                     .iter()
@@ -948,7 +953,7 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
             )),
             // `BuildConfigurationValue.getTestEnv`: the fixed variables of `--test_env`.
             "test_env" => Ok(mk_dict(
-                st.cfg
+                cfg
                     .test_action_environment()
                     .fixed_env()
                     .iter()
@@ -956,9 +961,9 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                     .collect(),
             )),
             "host_path_separator" => Ok(Value::String(if cfg!(windows) { ";" } else { ":" }.into())),
-            "short_id" => Ok(Value::String(st.cfg.short_hash())),
-            "bin_dir" => Ok(file_root_value(st.bin_dir(), ArtifactRoot::Bin)),
-            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir(), st.cfg.genfiles_root())),
+            "short_id" => Ok(Value::String(cfg.short_hash())),
+            "bin_dir" => Ok(file_root_value(st.bin_dir_in(&cfg), ArtifactRoot::Bin)),
+            "genfiles_dir" => Ok(file_root_value(st.genfiles_dir_in(&cfg), cfg.genfiles_root())),
             // Methods are first-class values in Starlark: `ctx.configuration.stamp_binaries`
             // (rules_python reads it without calling it) is a (truthy) bound builtin.
             "stamp_binaries"
@@ -970,7 +975,8 @@ fn host_attr(st: &Arc<CtxState>, kind: &str, attr: &str, pos: &[Value]) -> HostR
                 Ok(Value::BuiltinFunction(format!("host:method:configuration.{attr}")))
             }
             other => err(format!("'configuration' value has no field or method '{other}'")),
-        },
+        }
+        }
         "fragments" => fragment_value(st, attr),
         "toolchains" | "rule_toolchains" | "exec_group_toolchains" | "rule_exec_group_toolchains" => {
             if attr == "toolchain_types" {
@@ -1445,7 +1451,12 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
             }
             st.outputs_struct.clone()
         }
-        "actions" => Value::Host("actions".into(), "0".into()),
+        "actions" => {
+            if is_materializer_rule(&st.rule) {
+                return err("ctx.actions is not available in materializer rules");
+            }
+            Value::Host("actions".into(), "0".into())
+        }
         "toolchains" => {
             let labels: BTreeSet<String> = st
                 .inputs
@@ -1504,12 +1515,34 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
                 st.rule.extra.location.as_deref(),
             ))
         }
-        "var" => mk_dict(
-            st.make_vars
-                .iter()
-                .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
-                .collect(),
-        ),
+        "var" => {
+            let var = mk_dict(
+                st.make_vars
+                    .iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            );
+            // `StarlarkRuleContext.getMakeVariables`: a key-tracking dict, so looked-up `--define`
+            // variables become required config fragments.
+            if let Value::Dict(d) = &var {
+                let defines: std::collections::HashSet<String> =
+                    st.cfg.user_defines.keys().cloned().collect();
+                let sink = Arc::clone(&st.required_defines);
+                d.lock().unwrap().observer = Some(zel_starlark::KeyObserver(Arc::new(
+                    move |key: &Value| {
+                        if let Value::String(name) = key {
+                            if defines.contains(name) {
+                                let mut seen = sink.lock().unwrap();
+                                if !seen.iter().any(|d| d == name) {
+                                    seen.push(name.clone());
+                                }
+                            }
+                        }
+                    },
+                )));
+            }
+            var
+        }
         "fragments" => Value::Host("fragments".into(), "0".into()),
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the

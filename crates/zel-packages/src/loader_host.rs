@@ -413,6 +413,10 @@ impl PackageLoader {
                 return h(ctx, name, pos, kw);
             }
         }
+        if name == "cc_internal.check_private_api" {
+            return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw)
+                .map_err(|e| herr(ctx, e.0));
+        }
         if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
             return r;
         }
@@ -546,6 +550,7 @@ impl PackageLoader {
         }
         match name {
             "rule" => return self.define_rule(ctx, owner, pos, kw),
+            "materializer_rule" => return self.define_materializer_rule(ctx, owner, pos, kw),
             "macro" => return self.define_macro(ctx, owner, pos, kw),
             "aspect" => return self.define_aspect(ctx, owner, pos, kw),
             "subrule" => return self.define_subrule(ctx, owner, pos, kw),
@@ -954,7 +959,7 @@ impl PackageLoader {
                 ))));
             }
             "exec_group" => {
-                let mut f = kw.clone();
+                let mut f = kw;
                 f.insert("_exec_group".into(), Value::Bool(true));
                 return Ok(Value::Struct(Arc::new(StructValue::new_builtin(f, "exec_group"))));
             }
@@ -1780,7 +1785,7 @@ impl PackageLoader {
             }
         };
         let mut visibility = explicit_vis
-            .clone()
+            
             .unwrap_or_else(|| vec![Label::parse_canonical("//visibility:public").unwrap()]);
         if let Some((_, def_pkg, _)) = s.macro_stack.last() {
             visibility = crate::pkg_spec::concat_visibility_with_package(&visibility, def_pkg);
@@ -2810,7 +2815,7 @@ impl PackageLoader {
         }
         s.targets.insert(name.clone(), Target::Rule(rule));
         s.rule_order.push(name.clone());
-        s.target_locations.insert(name, rule_loc.clone());
+        s.target_locations.insert(name, rule_loc);
         s.any_target_declared = true;
         for e in soft_errors {
             s.error(Some(loc.clone()), e);
@@ -3144,6 +3149,7 @@ impl PackageLoader {
             other => return Err(format!("unsupported attribute type attr.{other}")),
         };
         let mut a = Attribute::new(name, ty);
+        a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -3816,6 +3822,49 @@ impl PackageLoader {
         Ok(crate::aspect::register_aspect(def))
     }
 
+    /// `materializer_rule(implementation, attrs, doc, allow_real_deps)`: a rule whose targets are
+    /// replaced, in the attributes of the targets that depend on them, by the dependencies their
+    /// implementation returns in `MaterializedDepsInfo`.
+    fn define_materializer_rule(
+        &self,
+        ctx: &mut EvalContext,
+        owner: &PackageIdentifier,
+        pos: Vec<Value>,
+        mut kw: BTreeMap<String, Value>,
+    ) -> HostResult {
+        if !pos.is_empty() {
+            return Err(herr(
+                ctx,
+                format!(
+                    "materializer_rule() accepts no positional arguments, but got {}",
+                    pos.len()
+                ),
+            ));
+        }
+        check_kwargs(
+            "materializer_rule",
+            &kw,
+            &["implementation", "attrs", "doc", "allow_real_deps"],
+        )
+        .map_err(|e| {
+            let trace = ctx.thread.format_stack_trace_at(&ctx.last_call_loc);
+            StarlarkError(format!("{trace}Error in materializer_rule: {e}"))
+        })?;
+        let allow_real_deps = match kw.remove("allow_real_deps") {
+            None | Some(Value::None) => false,
+            Some(Value::Bool(b)) => b,
+            Some(other) => {
+                return Err(herr(
+                    ctx,
+                    type_mismatch("allow_real_deps", &other, "bool", "materializer_rule"),
+                ))
+            }
+        };
+        kw.insert("_materializer_rule".into(), Value::Bool(true));
+        kw.insert("_allow_real_deps".into(), Value::Bool(allow_real_deps));
+        self.define_rule(ctx, owner, Vec::new(), kw)
+    }
+
     fn define_rule(
         &self,
         ctx: &mut EvalContext,
@@ -3857,6 +3906,8 @@ impl PackageLoader {
                 "subrules",
                 "_skylark_testable",
                 "dependency_resolution_rule",
+                "_materializer_rule",
+                "_allow_real_deps",
             ],
         )
         .map_err(|e| {
@@ -4884,7 +4935,7 @@ impl PackageLoader {
                 };
                 let site = Label::create(loc_pkg, "__pkg__").unwrap();
                 let mut out: Vec<Label> = if parsed.contains(&public) {
-                    vec![public.clone()]
+                    vec![public]
                 } else {
                     let mut o: Vec<Label> =
                         parsed.iter().filter(|l| **l != private).cloned().collect();
@@ -5425,7 +5476,7 @@ impl PackageLoader {
             for env_label in envs {
                 if let Some(cyc) = visit_fulfills(env_label, &direct_fulfillers, &mut state) {
                     env_errors.push((
-                        gloc.clone(),
+                        gloc,
                         format!(
                             "cycle detected in environment_group '{gname}' involving environment {}",
                             cyc.canonical_form()

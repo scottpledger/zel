@@ -237,7 +237,7 @@ fn upload_and_accept_flags_and_execution_requirements() {
     run(&r, &s, &ws);
     assert_eq!(server.ac_count(), 0, "--noremote_upload_local_results");
 
-    let r = runner(&server, false, &[], fb.clone());
+    let r = runner(&server, false, &[], fb);
     let lookups_before_tagged = server.request_count("GetActionResult");
     let mut tagged = s.clone();
     tagged
@@ -389,12 +389,7 @@ fn lazy_outputs_toplevel_mode_and_materialization() {
     assert_eq!(r.pending_remote_outputs(), 1);
     // A local spawn needing the lazy intermediate triggers materialization first.
     let fb = counting();
-    let r_local = runner(
-        &server,
-        false,
-        &["--remote_download_outputs=toplevel"],
-        fb.clone(),
-    );
+    let r_local = runner(&server, false, &["--remote_download_outputs=toplevel"], fb);
     let _ = r_local; // (lazy state is per-runner; use the same runner with a no-exec spawn instead)
     let mut s3 = spawn(
         &["sh", "-c", "cat mid.txt > copy.txt"],
@@ -825,12 +820,7 @@ fn cached_nonzero_exit_or_missing_output_reruns_with_skip_cache_lookup() {
 
     // Run once to populate AC, then poison AC with exit_code = 7.
     let fb = counting();
-    let r = runner(
-        &server,
-        true,
-        &["--remote_download_outputs=all"],
-        fb.clone(),
-    );
+    let r = runner(&server, true, &["--remote_download_outputs=all"], fb);
     assert_eq!(run(&r, &s, &ws).status, SpawnStatus::Success);
     assert_eq!(server.executions(), 1);
 
@@ -1088,7 +1078,7 @@ fn credential_helper_failure_aborts_spawn_even_in_remote_spawn_cache_mode() {
     let mut no_check_opts = opts;
     no_check_opts.accept_cached = true;
     // check_compatibility itself also fails with CredentialHelper error:
-    let init_err = RemoteSpawnRunner::new(no_check_opts.clone(), Some(client.clone()), counting())
+    let init_err = RemoteSpawnRunner::new(no_check_opts, Some(client), counting())
         .err()
         .unwrap();
     assert!(init_err.contains("Credential helper"), "{init_err}");
@@ -1335,12 +1325,7 @@ fn path_mapped_actions_hit_the_remote_cache_across_configurations() {
         std::fs::write(ws.join(format!("bazel-out/{cfg}/bin/in.txt")), "same").unwrap();
     }
     let fb = counting();
-    let r = runner(
-        &server,
-        true,
-        &["--remote_download_outputs=all"],
-        fb.clone(),
-    );
+    let r = runner(&server, true, &["--remote_download_outputs=all"], fb);
     let mapped = |cfg: &str| {
         let mut s = spawn(
             // `StrippingPathMapper` already rewrote the command line.
@@ -1466,4 +1451,80 @@ fn download_symlink_template_applies_to_lazy_materialization() {
         std::fs::read_link(ws.join("o")).unwrap().to_str().unwrap(),
         format!("/cas/{}/{}", d.hash, d.size_bytes)
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn concurrent_path_mapped_spawns_with_one_action_key_are_deduplicated() {
+    let server = FakeReapiServer::new();
+    let ws = tmp("dedup");
+    for cfg in ["k8-fastbuild", "k8-opt"] {
+        std::fs::create_dir_all(ws.join(format!("bazel-out/{cfg}/bin"))).unwrap();
+        std::fs::write(ws.join(format!("bazel-out/{cfg}/bin/in.txt")), "same").unwrap();
+    }
+    let fb = counting();
+    let r = runner(
+        &server,
+        false,
+        &["--remote_download_outputs=all"],
+        fb.clone(),
+    );
+    let mapped = |cfg: &str| {
+        let mut s = spawn(
+            &[
+                "sh",
+                "-c",
+                "sleep 0.4; for d in bazel-out/*/bin; do echo SAME > $d/out.txt; done",
+            ],
+            &[&format!("bazel-out/{cfg}/bin/in.txt")],
+            &[&format!("bazel-out/{cfg}/bin/out.txt")],
+        );
+        s.path_mapper = zel_sandbox::PathMapper::Stripping {
+            output_root: PathFragment::create("bazel-out"),
+        };
+        s
+    };
+    let (a, b) = (mapped("k8-fastbuild"), mapped("k8-opt"));
+    let (ra, rb) = std::thread::scope(|sc| {
+        let ha = sc.spawn(|| run(&r, &a, &ws));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let hb = sc.spawn(|| run(&r, &b, &ws));
+        (ha.join().unwrap(), hb.join().unwrap())
+    });
+    assert_eq!(
+        fb.n.load(Ordering::SeqCst),
+        1,
+        "second spawn must not execute"
+    );
+    assert_eq!(ra.runner_name, "local");
+    assert_eq!(rb.runner_name, "deduplicated");
+    for cfg in ["k8-fastbuild", "k8-opt"] {
+        assert_eq!(
+            std::fs::read_to_string(ws.join(format!("bazel-out/{cfg}/bin/out.txt"))).unwrap(),
+            "SAME\n"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn local_execution_upload_records_execution_metadata_timestamps() {
+    let server = FakeReapiServer::new();
+    let ws = tmp("exec_metadata");
+    std::fs::write(ws.join("i"), "x").unwrap();
+    let s = spawn(&["sh", "-c", "sleep 0.05; echo r > o"], &["i"], &["o"]);
+    let r = runner(&server, false, &[], counting());
+    let res = run(&r, &s, &ws);
+    assert!(res.wall_time_ms > 0);
+    assert_eq!(server.ac_count(), 1);
+    let ar = server.action_results().pop().unwrap();
+    let m = ar.execution_metadata.expect("execution metadata");
+    let (ws_ts, we_ts) = (
+        m.execution_start_timestamp.unwrap(),
+        m.execution_completed_timestamp.unwrap(),
+    );
+    assert_eq!(m.worker_start_timestamp.as_ref(), Some(&ws_ts));
+    assert_eq!(m.worker_completed_timestamp.as_ref(), Some(&we_ts));
+    let ms = |t: &Timestamp| t.seconds * 1000 + i64::from(t.nanos) / 1_000_000;
+    assert_eq!(ms(&we_ts) - ms(&ws_ts), res.wall_time_ms as i64);
 }

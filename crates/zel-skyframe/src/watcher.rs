@@ -638,7 +638,7 @@ mod linux {
                     let child = dir.get_relative_str(name);
                     view.modified_paths.insert(child.clone());
                     if (ev.mask & DIR_ENTRY_EVENTS) != 0 {
-                        view.dirty_directories.insert(dir.clone());
+                        view.dirty_directories.insert(dir);
                     }
                     if is_dir {
                         if (ev.mask & IN_CREATE) != 0 {

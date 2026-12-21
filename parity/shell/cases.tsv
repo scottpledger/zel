@@ -29,3 +29,176 @@ pass	src/test/shell/integration/loading_phase_test.sh	test_target_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_directory_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_missing_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_matching_BUILD
+# Added with #75 follow-up; xfail rows are known zel divergences.
+pass	src/test/shell/integration/output_filter_test.sh	test_output_filter_java
+pass	src/test/shell/integration/output_filter_test.sh	test_workspace_status_command_error_output_printed
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_terminal_columns_honored
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_options_override
+# BEP OptionsParsed/StructuredCommandLine omits option source (#99)
+xfail	src/test/shell/integration/rc_options_test.sh	test_bep_option_source
+pass	src/test/shell/integration/test_test.sh	test_passing_test_is_reported_correctly
+pass	src/test/shell/integration/test_test.sh	test_failing_test_is_reported_correctly
+# terse test summary lacks the "were skipped" note
+xfail	src/test/shell/integration/test_test.sh	test_build_fail_terse_summary
+pass	src/test/shell/integration/test_test.sh	test_process_spawned_by_test_doesnt_block_test_from_completing
+# test_suite expansion with tests=[] / non-expansion
+xfail	src/test/shell/integration/test_test.sh	test_test_suite_non_expansion
+pass	src/test/shell/integration/test_test.sh	test_print_relative_test_log_paths
+pass	src/test/shell/integration/test_test.sh	test_a_test_rule_with_input_from_stdin
+pass	src/test/shell/integration/test_test.sh	test_env_attribute
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateful_runfiles
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateless_runfiles
+pass	src/test/shell/integration/run_test.sh	test_run_py_binary
+pass	src/test/shell/integration/run_test.sh	test_run_py_test
+pass	src/test/shell/integration/run_test.sh	test_runfiles_present_cc_binary
+pass	src/test/shell/integration/run_test.sh	test_runfiles_updated_correctly_with_nobuild_runfile_links
+pass	src/test/shell/integration/run_test.sh	test_run_with_no_build_runfile_manifests
+pass	src/test/shell/integration/run_test.sh	test_script_file_generation
+pass	src/test/shell/integration/run_test.sh	test_consistent_command_line_encoding
+pass	src/test/shell/integration/run_test.sh	test_consistent_env_var_encoding
+pass	src/test/shell/integration/run_test.sh	test_no_color_on_failed_run
+pass	src/test/shell/integration/run_test.sh	test_no_ansi_stripping_in_stdout_or_stderr
+pass	src/test/shell/integration/run_test.sh	test_location_in_args
+pass	src/test/shell/integration/run_test.sh	test_run_for_alias
+pass	src/test/shell/integration/run_test.sh	test_run_for_custom_executable
+pass	src/test/shell/integration/run_test.sh	test_run_a_test_and_a_binary_rule_with_input_from_stdin
+pass	src/test/shell/integration/run_test.sh	test_default_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_blaze_run_with_custom_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_run_binary_with_env_attribute
+pass	src/test/shell/integration/run_test.sh	test_run_under_script
+pass	src/test/shell/integration/run_test.sh	test_run_under_script_script_path
+pass	src/test/shell/integration/run_test.sh	test_run_under_label
+pass	src/test/shell/integration/run_test.sh	test_build_id_env_var
+pass	src/test/shell/integration/run_test.sh	test_execroot_env_var
+# --cache_computed_file_digests digest cache behavior
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_behavior
+# --cache_computed_file_digests default / UI
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_ui
+pass	src/test/shell/integration/execution_phase_tests.sh	test_max_open_file_descriptors
+pass	src/test/shell/integration/execution_phase_tests.sh	test_action_symlink_output_change_detected
+pass	src/test/shell/integration/execution_phase_tests.sh	test_resource_flags_syntax
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_move_detected_as_change
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_source_file
+# client_test.sh / startup_options_test.sh. Omitted: test_noblock_for_lock_new_server and test_sigquit (hang
+# on a fifo/signal zel does not yet handle) and test_nonwritable_output_base and test_readonly_install_base (outcome depends on running as root).
+xfail	src/test/shell/integration/startup_options_test.sh	test_different_startup_options
+pass	src/test/shell/integration/startup_options_test.sh	test_command_args_are_not_parsed_as_startup_args
+pass	src/test/shell/integration/startup_options_test.sh	test_autodetect_server_javabase
+pass	src/test/shell/integration/startup_options_test.sh	test_multiple_bazelrc_later_overwrites_earlier
+pass	src/test/shell/integration/startup_options_test.sh	test_multiple_bazelrc_set_different_options
+pass	src/test/shell/integration/startup_options_test.sh	test_bazelrc_after_devnull_ignored
+xfail	src/test/shell/integration/client_test.sh	test_client_debug
+pass	src/test/shell/integration/client_test.sh	test_client_debug_change_does_not_restart_server
+pass	src/test/shell/integration/client_test.sh	test_server_restart_due_to_startup_options
+pass	src/test/shell/integration/client_test.sh	test_multiple_requests_same_server
+pass	src/test/shell/integration/client_test.sh	test_no_server_restart_if_options_order_changes
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_if_number_of_option_instances_increases
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_if_number_of_option_instances_decreases
+pass	src/test/shell/integration/client_test.sh	test_server_not_restarted_when_only_TMPDIR_changes
+pass	src/test/shell/integration/client_test.sh	test_server_restarted_on_explicit_heap_dump_path_change
+xfail	src/test/shell/integration/client_test.sh	test_shutdown
+pass	src/test/shell/integration/client_test.sh	test_shutdown_different_options
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_due_to_startup_options_with_client_debug_information
+pass	src/test/shell/integration/client_test.sh	test_exit_code
+pass	src/test/shell/integration/client_test.sh	test_output_base
+pass	src/test/shell/integration/client_test.sh	test_output_base_is_file
+pass	src/test/shell/integration/client_test.sh	test_cannot_create_output_base
+pass	src/test/shell/integration/client_test.sh	test_install_base_races_dont_leave_temp_files
+xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_deleted_file
+xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_touched_file
+pass	src/test/shell/integration/client_test.sh	test_output_user_root
+pass	src/test/shell/integration/client_test.sh	test_multiple_commands_same_output_base
+pass	src/test/shell/integration/client_test.sh	test_multiple_commands_different_output_base
+xfail	src/test/shell/integration/client_test.sh	test_noblock_for_lock_reuse_server
+pass	src/test/shell/integration/client_test.sh	test_noblock_for_lock_with_batch
+pass	src/test/shell/integration/client_test.sh	test_no_arguments
+pass	src/test/shell/integration/client_test.sh	test_empty_command
+xfail	src/test/shell/integration/client_test.sh	test_local_startup_timeout
+xfail	src/test/shell/integration/client_test.sh	test_max_idle_secs
+pass	src/test/shell/integration/client_test.sh	test_dashdash_before_command
+pass	src/test/shell/integration/client_test.sh	test_dashdash_after_command
+pass	src/test/shell/integration/client_test.sh	test_nobatch
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_dash_help_is_passed_through
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_help
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_h
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_s_is_not_parsed
+xfail	src/test/shell/integration/client_test.sh	test_batch
+pass	src/test/shell/integration/client_test.sh	test_cmdline_not_written_in_batch_mode
+pass	src/test/shell/integration/client_test.sh	test_bad_command_batch
+pass	src/test/shell/integration/client_test.sh	test_bad_command_nobatch
+pass	src/test/shell/integration/client_test.sh	test_proxy_settings
+pass	src/test/shell/integration/client_test.sh	test_macos_qos_class
+xfail	src/test/shell/integration/client_test.sh	test_ignores_jdk_option_environment_variables
+xfail	src/test/shell/integration/client_test.sh	test_client_is_quiet_by_default
+# runfiles "obscured by" warning missing
+xfail	src/test/shell/integration/runfiles_test.sh	test_hidden
+pass	src/test/shell/integration/runfiles_test.sh	test_foo_runfiles
+# OutputGroupInfo lacks _hidden_top_level_INTERNAL_
+xfail	src/test/shell/integration/runfiles_test.sh	test_fail_on_runfiles_tree_in_transitive_runfiles_for_executable
+# runfiles manifest does not embed workspace path
+xfail	src/test/shell/integration/runfiles_test.sh	test_manifest_action_reruns_on_output_base_change
+pass	src/test/shell/integration/runfiles_test.sh	test_removal_of_old_tempfiles
+pass	src/test/shell/integration/runfiles_test.sh	test_rebuilt_when_mapping_changes
+# special characters in runfiles source paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_paths
+pass	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_target_paths
+# special characters in runfiles source/target paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_and_target_paths
+# package/BUILD setup of upstream snippet test fails
+xfail	src/test/shell/integration/runfiles_test.sh	test_compatibility_with_bash_runfiles_library_snippet
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_text
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_commands
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_proto
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_jsonproto
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_prunable_headers
+pass	src/test/shell/integration/aquery_test.sh	test_unused_inputs
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_starlark_env
+# aspect parameter default validated for values-restricted attrs
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_all_filters_only_match_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_exact_mnemonic_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_non_aquery_enclosing_function_query_error
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_inputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_outputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_mnemonic_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_noinclude_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_starlark_rule
+# aquery tree-artifact write output path
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_files_tree_artifact_writes_unexpanded_dir
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_not_enabled_by_default
+# aquery lacks CppCompileActionTemplate
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_cpp_action_template_treeartifact_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_single_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_aspect_on_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_no_previous_build_empty
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_wrong_syntax
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_with_previous_build
+# MODULE.bazel written by the test fails to parse
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_textproto_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_default_output
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_to_specified_file
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_summary_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_of_py_binary
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
+pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
+pass	src/test/shell/integration/aquery_test.sh	test_execution_info
+pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
+pass	src/test/shell/integration/aquery_test.sh	test_file_write
+pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
+pass	src/test/shell/integration/aquery_test.sh	test_source_symlink_manifest
+pass	src/test/shell/integration/aquery_test.sh	test_does_not_fail_horribly_with_file
+pass	src/test/shell/integration/aquery_test.sh	test_cpp_compile_action_env

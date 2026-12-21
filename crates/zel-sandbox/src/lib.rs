@@ -31,6 +31,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use zel_proto::worker_protocol::{Input as WorkerInput, WorkRequest, WorkResponse};
+use zel_util::spawn_status::SpawnFailureStatus;
 use zel_util::{Clock, JavaClock};
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -1173,6 +1174,29 @@ pub enum SpawnStatus {
     MissingOutputs,
 }
 
+impl SpawnStatus {
+    /// The corresponding Bazel `SpawnResult.Status` constant (`None` for success).
+    pub fn failure_status(self, catastrophic: bool) -> Option<SpawnFailureStatus> {
+        Some(match self {
+            SpawnStatus::Success => return None,
+            SpawnStatus::NonZeroExit => SpawnFailureStatus::NonZeroExit,
+            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => SpawnFailureStatus::Timeout,
+            SpawnStatus::OutOfMemory => SpawnFailureStatus::OutOfMemory,
+            SpawnStatus::ExecutionDenied if catastrophic => {
+                SpawnFailureStatus::ExecutionDeniedCatastrophically
+            }
+            SpawnStatus::ExecutionDenied => SpawnFailureStatus::ExecutionDenied,
+            SpawnStatus::RemoteCacheEvicted => SpawnFailureStatus::RemoteCacheFailed,
+            SpawnStatus::ExecutionFailed if catastrophic => {
+                SpawnFailureStatus::ExecutionFailedCatastrophically
+            }
+            SpawnStatus::ExecutionFailed
+            | SpawnStatus::MissingInputs
+            | SpawnStatus::MissingOutputs => SpawnFailureStatus::ExecutionFailed,
+        })
+    }
+}
+
 /// The command line/environment/cwd actually used (shown in failure messages; differs from the
 /// spawn's own with `--sandbox_debug`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1197,6 +1221,10 @@ pub struct SpawnResult {
     pub executed_command: Option<ExecutedCommand>,
     pub failure_message: Option<String>,
     pub catastrophic: bool,
+    /// Digest of the remote action (`SpawnResult.getDigest`): `(hash, size)`.
+    pub digest: Option<(String, i64)>,
+    /// Host that executed the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl SpawnResult {
@@ -1732,5 +1760,31 @@ mod tests {
             "{out}"
         );
         assert!(root_p.join("_bin/helper").exists());
+    }
+
+    #[test]
+    fn spawn_status_names_match_bazel() {
+        let name = |s: SpawnStatus, cat| s.failure_status(cat).map(|f| f.to_string());
+        assert_eq!(name(SpawnStatus::Success, false), None);
+        assert_eq!(
+            name(SpawnStatus::NonZeroExit, false).as_deref(),
+            Some("NON_ZERO_EXIT")
+        );
+        assert_eq!(
+            name(SpawnStatus::Timeout, false).as_deref(),
+            Some("TIMEOUT")
+        );
+        assert_eq!(
+            name(SpawnStatus::OutOfMemory, false).as_deref(),
+            Some("OUT_OF_MEMORY")
+        );
+        assert_eq!(
+            name(SpawnStatus::MissingOutputs, false).as_deref(),
+            Some("EXECUTION_FAILED")
+        );
+        assert_eq!(
+            name(SpawnStatus::ExecutionFailed, true).as_deref(),
+            Some("EXECUTION_FAILED_CATASTROPHICALLY")
+        );
     }
 }

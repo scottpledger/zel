@@ -684,7 +684,7 @@ impl<'a> PostEnv<'a> {
             &|failing: &str| {
                 let fl = Label::parse_canonical(failing).ok()?;
                 match self.tenv.info(&fl).ok().map(|i| i.target.clone()) {
-                    Some(Target::Rule(r)) => r.extra.location.clone(),
+                    Some(Target::Rule(r)) => r.extra.location,
                     _ => None,
                 }
             },
@@ -2788,6 +2788,19 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
             }
         }
 
+        // `RequiredFragmentsUtil.addRequiredFragmentsFromRuleTransitions`: the options a Starlark
+        // rule transition and the attribute transitions of the rule read or write.
+        if let Some(rc) = &r.extra.rule_class {
+            if let Some(cfg) = rc.starlark.as_ref().and_then(|st| st.kwargs.get("cfg")) {
+                transition_required_fragments(cfg, fragments);
+            }
+            for attr in rc.attrs.values() {
+                if let Some(t) = &attr.cfg_transition {
+                    transition_required_fragments(t, fragments);
+                }
+            }
+        }
+
         if (rc_name == "label_flag"
             || rc_name == "label_setting"
             || r.attrs.contains_key("build_setting")
@@ -2795,7 +2808,7 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
             && rc_name != "config_setting"
             && rc_name != "constraint_setting"
         {
-            fragments.insert(r.label.canonical_form());
+            fragments.insert(label_to_string(&r.label));
         }
 
         for a in rule_attributes(r) {
@@ -2816,6 +2829,29 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
                     }
                 }
             }
+        }
+    }
+}
+
+/// `Label.toString()`: `//pkg:name` for the main repository.
+fn label_to_string(l: &Label) -> String {
+    let c = l.canonical_form();
+    c.strip_prefix("@@//")
+        .map(|r| format!("//{r}"))
+        .unwrap_or(c)
+}
+
+/// `StarlarkTransition.addRequiredFragments`: every input and output of a Starlark transition is a
+/// required Starlark option (a label) or the options class of a native `--flag`
+/// (`BuildOptionDetails.getOptionClass`). Composed transitions contribute each step.
+fn transition_required_fragments(t: &zel_starlark::Value, fragments: &mut BTreeSet<String>) {
+    for setting in zel_analysis::transition::transition_setting_names(t) {
+        if let Some(native) = setting.strip_prefix("//command_line_option:") {
+            if let Some((class, _)) = zel_analysis::build_options::find_option(native) {
+                fragments.insert(class.rsplit('.').next().unwrap_or(class).to_string());
+            }
+        } else if let Ok(label) = Label::parse_canonical(&setting) {
+            fragments.insert(label_to_string(&label));
         }
     }
 }

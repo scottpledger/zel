@@ -67,13 +67,17 @@ pub enum CheckMode {
     Error,
 }
 
-impl CheckMode {
-    pub fn parse(s: &str) -> Option<CheckMode> {
+impl CheckMode {}
+
+impl std::str::FromStr for CheckMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_lowercase().as_str() {
-            "off" => Some(CheckMode::Off),
-            "warning" => Some(CheckMode::Warning),
-            "error" => Some(CheckMode::Error),
-            _ => None,
+            "off" => Ok(CheckMode::Off),
+            "warning" => Ok(CheckMode::Warning),
+            "error" => Ok(CheckMode::Error),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -542,7 +546,7 @@ impl Ctx<'_> {
                     ));
                 }
             };
-            let dir2 = dir.clone();
+            let dir2 = dir;
             let opts = ModuleFileOptions {
                 key: key.clone(),
                 ignore_dev_deps: true,
@@ -783,7 +787,7 @@ fn eval_root(
             Some(i) => r.module.extension_usages.remove(i),
             None => ExtensionUsage {
                 bzl_file: "//:MODULE.bazel".into(),
-                extension_name: ext.clone(),
+                extension_name: ext,
                 isolation_key: None,
                 proxies: vec![],
                 tags: vec![],
@@ -855,7 +859,7 @@ fn eval_root(
     for b in builtin_modules() {
         if !overrides.iter().any(|(n, _)| *n == b) {
             overrides.push((
-                b.clone(),
+                b,
                 ModuleOverride::NonRegistry(RepoSpec::new(LOCAL_BZL, "local_repository", vec![])),
             ));
         }
@@ -1780,7 +1784,7 @@ pub fn resolve(opts: &ResolveOptions) -> Result<Resolution, ResolveError> {
         loop {
             let cand = unique_name_candidate(&id, attempt);
             if taken.insert(cand.clone()) {
-                unique.insert(id.clone(), cand);
+                unique.insert(id, cand);
                 break;
             }
             attempt += 1;

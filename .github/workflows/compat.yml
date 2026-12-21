@@ -1,0 +1,68 @@
+name: Real-world compat
+
+# Nightly (and on demand) smoke checks of zel against pinned real-world Bazel rulesets.
+# The repositories, pins and per-row expectations live in scripts/compat/manifest.tsv.
+
+on:
+  schedule:
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      only:
+        description: Comma separated manifest row names to run (default all)
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  compat:
+    name: Ruleset compatibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install pinned Rust toolchain (mise)
+        uses: ./.github/actions/setup-deps
+        with:
+          tools: rust
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: compat-release-v1
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build zel (release)
+        run: cargo build --release --locked --bin zel
+        env:
+          ZEL_EMBED_LABEL: "0.0.0-compat"
+
+      - name: Run compatibility smoke checks
+        env:
+          ONLY: ${{ inputs.only }}
+          KEEP_LOGS: ${{ runner.temp }}/compat-logs
+        run: |
+          rc=0
+          ./scripts/compat/run.sh --zel="$PWD/target/release/zel" \
+            --only="$ONLY" --report="$RUNNER_TEMP/compat-report.md" || rc=$?
+          [ -f "$RUNNER_TEMP/compat-report.md" ] && cat "$RUNNER_TEMP/compat-report.md" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: compat-logs
+          path: ${{ runner.temp }}/compat-logs
+          if-no-files-found: ignore

@@ -110,8 +110,12 @@ pub enum WindowsSandboxMode {
     Yes,
 }
 
-impl WindowsSandboxMode {
-    pub fn parse(s: &str) -> Result<Self, String> {
+impl WindowsSandboxMode {}
+
+impl std::str::FromStr for WindowsSandboxMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(Self::Auto),
             "no" | "false" | "0" | "n" | "f" => Ok(Self::No),

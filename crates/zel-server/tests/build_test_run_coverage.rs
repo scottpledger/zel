@@ -1,5 +1,6 @@
 #![cfg(unix)]
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use zel_proto::command_server::{ExecRequest, RunRequest};
@@ -31,9 +32,7 @@ fn shell_loads(rel: &str, content: &str) -> String {
     let mut out = String::new();
     for name in ["sh_binary", "sh_test", "sh_library"] {
         if content.contains(&format!("{name}(")) && !content.contains(&format!("\"{name}\")")) {
-            out.push_str(&format!(
-                "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")\n"
-            ));
+            let _ = writeln!(out, "load(\"@rules_shell//shell:{name}.bzl\", \"{name}\")");
         }
     }
     out.push_str(content);
@@ -2469,6 +2468,32 @@ genrule(name = "so", outs = ["so.out"], cmd = "echo hello-stdout; echo warn >&2;
 }
 
 #[test]
+fn package_default_deprecation_is_not_reported_for_requested_target() {
+    let w = make_ws("pkg-default-deprecation");
+    w.write(
+        "dep/BUILD",
+        r#"
+package(default_deprecation = "pkg default")
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@")
+genrule(name = "explicit", outs = ["e.out"], cmd = "echo e > $@", deprecation = "own")
+"#,
+    );
+    let res = w.run(&["build", "//dep:old", "//dep:explicit"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(
+        !res.err.contains("target '//dep:old' is deprecated"),
+        "{}",
+        res.err
+    );
+    assert!(
+        res.err
+            .contains("target '//dep:explicit' is deprecated: own"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
 fn round7_deprecation_warnings_and_source_file_target() {
     let w = make_ws("r7-deprecation");
     w.write(
@@ -3834,4 +3859,62 @@ outputs = rule(implementation = _impl)
         assert!(line.contains("\"fileSets\""), "{line}");
         assert!(!line.contains("\"name\":\"s1\""), "{line}");
     }
+}
+
+/// `TestSummary.shard_count` is `TestParams.getShards()`: the effective shard count, so an explicit
+/// `shard_count = 1` is reported as 1 and an unset one as 0 (the field is then absent from JSON).
+#[test]
+fn test_summary_reports_the_effective_shard_count() {
+    let w = make_ws("summary-shard-count");
+    w.write(
+        "pkg/BUILD",
+        r#"
+sh_test(name = "unsharded", srcs = ["s.sh"])
+sh_test(name = "one", srcs = ["s.sh"], shard_count = 1)
+sh_test(name = "two", srcs = ["s.sh"], shard_count = 2)
+"#,
+    );
+    w.write(
+        "pkg/s.sh",
+        "#!/bin/sh\n[ -n \"$TEST_SHARD_STATUS_FILE\" ] && touch \"$TEST_SHARD_STATUS_FILE\"\nexit 0\n",
+    );
+    let bep = w.ws.join("bep.json");
+    let bep_arg = format!("--build_event_json_file={}", bep.display());
+    let res = w.run(&[
+        "test",
+        &bep_arg,
+        "//pkg:unsharded",
+        "//pkg:one",
+        "//pkg:two",
+    ]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    let json = std::fs::read_to_string(&bep).unwrap();
+    let summary = |name: &str| -> String {
+        json.lines()
+            .find(|l| {
+                l.starts_with("{\"id\":{\"testSummary\"") && l.contains(&format!("//pkg:{name}\""))
+            })
+            .unwrap_or_else(|| panic!("{name}: {json}"))
+            .to_string()
+    };
+    assert!(
+        !summary("unsharded").contains("shardCount"),
+        "{}",
+        summary("unsharded")
+    );
+    assert!(
+        summary("one").contains("\"shardCount\":1"),
+        "{}",
+        summary("one")
+    );
+    assert!(
+        summary("two").contains("\"shardCount\":2"),
+        "{}",
+        summary("two")
+    );
+    assert!(
+        summary("two").contains("\"totalRunCount\":2"),
+        "{}",
+        summary("two")
+    );
 }

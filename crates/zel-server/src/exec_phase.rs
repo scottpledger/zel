@@ -3,6 +3,7 @@
 //! and prints Bazel's test summary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_analysis::{Artifact, ConfiguredTarget, Runfiles};
@@ -45,6 +46,22 @@ pub(crate) fn opt_all(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
 
 pub(crate) fn opt_list(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
     opt_all(p, name)
+}
+
+/// `CommaSeparatedOptionSetConverter`: every occurrence is split on commas; a later occurrence
+/// replaces earlier ones.
+fn opt_csv_set(p: &ParsedCommandOptions, name: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in opt_last(p, name)
+        .iter()
+        .flat_map(|v| v.split(','))
+        .filter(|v| !v.is_empty())
+    {
+        if !out.iter().any(|o| o == item) {
+            out.push(item.to_string());
+        }
+    }
+    out
 }
 
 pub(crate) fn opt_last(p: &ParsedCommandOptions, name: &str) -> Option<String> {
@@ -270,10 +287,9 @@ pub(crate) fn exec_config_with_env(
     strategy_opts.remote_local_fallback_strategy =
         opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
     // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
-    if let Some(p) = parsed
-        .get_str("invocation_policy")
+    if let Some(p) = Some(zel_options::dispatch_policy())
         .filter(|p| !p.is_empty())
-        .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
+        .and_then(|p| zel_options::InvocationPolicy::parse(&p).ok())
     {
         strategy_opts.policy = p.strategy_policy;
     }
@@ -305,6 +321,7 @@ pub(crate) fn exec_config_with_env(
     // `DynamicExecutionModule` registers `dynamic` when `--internal_spawn_scheduler` (default
     // true) is set; `--experimental_spawn_scheduler` expands to it.
     av.dynamic = opt_bool(parsed, "internal_spawn_scheduler", true);
+    av.worker_allowlist = opt_csv_set(parsed, "experimental_worker_allowlist");
     // `RemoteModule`: the executor makes `remote` usable and part of the default strategy list.
     av.remote_exec = remote.remote_executor.is_some();
     // Without a client environment (flag validation only) the binary cannot be located.
@@ -500,8 +517,55 @@ pub(crate) fn exec_config_with_env(
         multiplex_sandboxing: opt_bool(parsed, "experimental_worker_multiplex_sandboxing", false),
         strict_flagfiles: opt_bool(parsed, "experimental_worker_strict_flagfiles", false),
         cancellation: opt_bool(parsed, "experimental_worker_cancellation", false),
+        allowlist: opt_csv_set(parsed, "experimental_worker_allowlist"),
+        in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
+    // `WorkerLifecycleManager`: the MB limits are compared against KB usage as `limit * 1000`.
+    for (flag, slot) in [
+        (
+            "experimental_total_worker_memory_limit_mb",
+            &mut wopts.total_memory_limit_kb,
+        ),
+        (
+            "experimental_worker_memory_limit_mb",
+            &mut wopts.memory_limit_kb,
+        ),
+    ] {
+        if let Some(v) = opt_last(parsed, flag) {
+            let mb = zel_util::resource_converter::IntegerSpec::RAM
+                .convert(&v, &|| host)
+                .map_err(|e| flag_err(flag, &v, e))?;
+            *slot = mb.max(0) as u64 * 1000;
+        }
+    }
+    wopts.use_cgroups_on_linux =
+        opt_bool(parsed, "experimental_worker_use_cgroups_on_linux", false);
+    if opt_bool(parsed, "experimental_worker_sandbox_hardening", false) {
+        // `WorkerModule.buildStarting`: the linux-sandbox binary is located per exec root in
+        // `build_runtime`; everything else comes from the sandbox options.
+        wopts.hardening = Some(worker::HardenedSandbox {
+            sandbox_binary: String::new(),
+            fake_hostname: sandbox_opts.fake_hostname,
+            fake_username: sandbox_opts.fake_username,
+            tmpfs_paths: sandbox_opts.tmpfs_paths.clone(),
+            writable_paths: sandbox_opts.writable_paths.clone(),
+            inaccessible_paths: sandbox_opts.block_paths.clone(),
+            additional_mounts: sandbox_opts.mount_pairs.clone(),
+            limits: sandbox_opts.limits.clone(),
+        });
+    }
+    wopts.shrink_pool = opt_bool(parsed, "experimental_shrink_worker_pool", false);
+    if let Some(v) = opt_last(parsed, "experimental_worker_metrics_poll_interval") {
+        wopts.metrics_poll_interval =
+            zel_options::converters::convert_duration(&v).map_err(|e| {
+                flag_err(
+                    "experimental_worker_metrics_poll_interval",
+                    &v,
+                    e.to_string(),
+                )
+            })?;
+    }
     for v in opt_all(parsed, "worker_max_instances") {
         if let Some(entry) = worker::parse_instances_flag_opt(&v, 4)
             .map_err(|e| flag_err("worker_max_instances", &v, e))?
@@ -696,9 +760,9 @@ fn format_worker_memory_and_recency(memory_kb: u64, now_ms: u64, last_start_ms: 
     let minutes = diff_seconds / 60;
     let mut s = format!("{}MB, last action ", memory_kb / 1024);
     if minutes > 0 {
-        s.push_str(&format!("{minutes}m "));
+        let _ = write!(s, "{minutes}m ");
     }
-    s.push_str(&format!("{}s ago, ", diff_seconds - 60 * minutes));
+    let _ = write!(s, "{}s ago, ", diff_seconds - 60 * minutes);
     s
 }
 
@@ -716,24 +780,25 @@ pub fn worker_metrics_text(output_base: &str) -> String {
     let now_ms = zel_events::now_millis().max(0) as u64;
     let mut out = String::new();
     for r in rows {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "- pid {}, {} (hash: {:x}), ",
             r.pid, r.mnemonic, r.key_hash
-        ));
+        );
         if let (Some(rss), Some(start)) = (
             crate::sys::process_resident_bytes(r.pid),
             r.last_action_start_ms,
         ) {
             out.push_str(&format_worker_memory_and_recency(rss / 1024, now_ms, start));
         }
-        out.push_str(&format!("executed {} actions, ", r.actions_executed));
+        let _ = write!(out, "executed {} actions, ", r.actions_executed);
         if r.sandboxed {
             out.push_str("sandboxed, ");
         }
         if r.multiplex {
             out.push_str("multiplexed, ");
         }
-        out.push_str(&format!("id {}\n", r.worker_id));
+        let _ = writeln!(out, "id {}", r.worker_id);
     }
     out
 }
@@ -744,6 +809,16 @@ pub fn worker_metrics_text(output_base: &str) -> String {
 static WORKER_POOLS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, (String, Arc<WorkerPool>)>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Warnings recorded by the worker lifecycle manager of `output_base` since the last call.
+fn take_worker_warnings(output_base: &str) -> Vec<String> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.take_warnings())
+        .unwrap_or_default()
+}
 
 /// Shuts down and removes the persistent worker pool for `output_base` during server shutdown.
 pub(crate) fn shutdown_worker_pools(output_base: &str) {
@@ -917,17 +992,43 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
-    let sig = format!("{:?}|{}", cfg.worker, exec_root.display());
+    // Hardened workers need linux-sandbox; without it (or off Linux) workers run unhardened.
+    if let Some(h) = cfg.worker.hardening.as_mut() {
+        match cfg!(target_os = "linux")
+            .then(|| sandbox::find_linux_sandbox_binary(&exec_root))
+            .flatten()
+        {
+            Some(bin) => h.sandbox_binary = bin,
+            None => cfg.worker.hardening = None,
+        }
+    }
+    let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
-            Some((s, p)) if *s == sig => p.clone(),
+            Some((s, p)) if *s == sig => {
+                // `WorkerPoolImpl.reset`: shrinking from memory pressure lasts one command.
+                p.reset();
+                p.set_options(cfg.worker.clone());
+                p.clone()
+            }
             other => {
                 if let Some((_, old)) = other {
                     old.shutdown();
                 }
+                // `WorkerModule`: the first build of a server removes worker logs left over from
+                // earlier server processes (pool removal after `clean` or
+                // `--worker_quit_after_build` must not retrigger it).
+                static LOGS_CLEANED: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !LOGS_CLEANED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
+                }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
+                p.start_lifecycle_manager(|pid| {
+                    crate::sys::process_resident_bytes(pid).map(|bytes| bytes / 1024)
+                });
                 pools.insert(key, (sig, p.clone()));
                 p
             }
@@ -1127,7 +1228,7 @@ pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
     }
     let mut salt = format!("remote_cache_enabled={cache_enabled}");
     for (k, v) in &props {
-        salt.push_str(&format!(";{k}={v}"));
+        let _ = write!(salt, ";{k}={v}");
     }
     salt
 }
@@ -1354,6 +1455,15 @@ pub(crate) fn prepare_execution(
             if let Some(w) = &r.init_warning {
                 reporter.handle(zel_events::Event::warning(None, w.clone()));
             }
+        }
+    }
+    // Worker lifecycle manager kills since the previous command are always reported.
+    if let Some(ob) = std::path::Path::new(execroot.path_string())
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        for w in take_worker_warnings(&ob.to_string_lossy()) {
+            reporter.handle(zel_events::Event::warning(None, w));
         }
     }
     if let Some(r) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
@@ -1672,6 +1782,17 @@ pub(crate) fn finish_execution(
             writeln(stderr, &format!("ERROR: {msg}"));
             if fatal.is_none() {
                 fatal = Some(34);
+            }
+        }
+    }
+    // Lifecycle manager kills during this build, before `--worker_quit_after_build` drops the pool.
+    if runtime.is_some() {
+        if let Some(ob) = std::path::Path::new(execroot.path_string())
+            .parent()
+            .and_then(|p| p.parent())
+        {
+            for w in take_worker_warnings(&ob.to_string_lossy()) {
+                writeln(stderr, &format!("WARNING: {w}"));
             }
         }
     }
@@ -3340,7 +3461,7 @@ pub(crate) fn run_tests(
                     .join("baseline_coverage.dat");
             let mut content = String::new();
             for src in &sources {
-                content.push_str(&format!("SF:{src}\nend_of_record\n"));
+                let _ = write!(content, "SF:{src}\nend_of_record\n");
             }
             baseline_content.push_str(&content);
             let rel = baseline_file
@@ -4067,7 +4188,7 @@ pub(crate) fn run_tests(
             }
             let mut s = format!("FLAKY: {} (Summary)\n", j.label);
             for log in &logs {
-                s.push_str(&format!("      {}\n", log.display()));
+                let _ = writeln!(s, "      {}", log.display());
             }
             err_buf.extend_from_slice(s.as_bytes());
         } else if !r.status.is_passed() {
@@ -4079,13 +4200,14 @@ pub(crate) fn run_tests(
                 );
                 if j.spec.runs_per_test <= 1 {
                     for idx in 1..r.attempts.len() {
-                        s.push_str(&format!(
-                            "      {}\n",
+                        let _ = writeln!(
+                            s,
+                            "      {}",
                             j.spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"))
                                 .display()
-                        ));
+                        );
                     }
                 }
                 err_buf.extend_from_slice(s.as_bytes());
@@ -4149,23 +4271,23 @@ pub(crate) fn run_tests(
                                 .spec
                                 .test_log_dir
                                 .join(format!("run_{run_idx}_of_{}", j.spec.runs_per_test));
-                            s.push_str(&format!("      {}\n", run_dir.join("test.log").display()));
+                            let _ = writeln!(s, "      {}", run_dir.join("test.log").display());
                             for att in 1..j.spec.flaky_attempts {
                                 let att_log =
                                     run_dir.join(format!("test_attempts/attempt_{att}.log"));
                                 if att_log.exists() {
-                                    s.push_str(&format!("      {}\n", att_log.display()));
+                                    let _ = writeln!(s, "      {}", att_log.display());
                                 }
                             }
                         }
                     } else {
-                        s.push_str(&format!("      {}\n", r.log_path.display()));
+                        let _ = writeln!(s, "      {}", r.log_path.display());
                         for idx in 1..r.attempts.len() {
                             let att_log = j
                                 .spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"));
-                            s.push_str(&format!("      {}\n", att_log.display()));
+                            let _ = writeln!(s, "      {}", att_log.display());
                         }
                     }
                     err_buf.extend_from_slice(s.as_bytes());
@@ -4812,7 +4934,7 @@ pub(crate) fn run_tests(
                 .and_then(|sc| sc.materialization_error.as_ref())
             {
                 report_failed = true;
-                gen_msgs.push_str(&format!("ERROR: {err}\n"));
+                let _ = writeln!(gen_msgs, "ERROR: {err}");
                 true
             } else {
                 false
@@ -4829,7 +4951,7 @@ pub(crate) fn run_tests(
                     if let Some(res) = res {
                         if let Some(e) = &res.io_error {
                             report_failed = true;
-                            gen_msgs.push_str(&format!("ERROR: {loc}: {e}\n"));
+                            let _ = writeln!(gen_msgs, "ERROR: {loc}: {e}");
                             continue;
                         }
                         if let Some(o) = &res.outcome {
@@ -4869,13 +4991,13 @@ pub(crate) fn run_tests(
                         out_file.to_string_lossy().into_owned(),
                     ));
                 }
-                gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
+                let _ = write!(gen_msgs, "INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string());
                 if gen_ct.is_none()
                     && std::fs::metadata(out_file)
                         .map(|m| m.len() == 0)
                         .unwrap_or(true)
                 {
-                    gen_msgs.push_str(&format!("INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false)));
+                    let _ = write!(gen_msgs, "INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false));
                 }
             }
             live_out.extend_from_slice(gen_msgs.as_bytes());
@@ -5154,7 +5276,7 @@ pub(crate) fn run_tests(
             }
             let mut shown_label = display_label(canonical_label, input.main_mapping);
             if with_config {
-                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
+                let _ = write!(shown_label, " ({})", mnemonic_of(canonical_label, nth));
             }
             let label: &String = canonical_label;
             match r {
@@ -6106,7 +6228,9 @@ fn post_test_bep_events(
         // `TestSummary.totalRuns`: one result per run and shard.
         runs as i32 * shards.max(1) as i32,
         runs as i32,
-        if shards > 1 { shards as i32 } else { 0 },
+        // `TestSummary.shard_count`: `TestParams.getShards()`, so an explicit `shard_count = 1`
+        // is reported as 1.
+        r.shard_count as i32,
         attempt_count,
         &passed,
         &failed,
@@ -6561,6 +6685,55 @@ mod remote_setup_error_tests {
         assert_eq!(
             format_remote_setup_error("unix:/tmp/remote.sock", unix_err),
             unix_err
+        );
+    }
+
+    #[test]
+    fn worker_allowlist_and_in_memory_tracking_flags_are_plumbed() {
+        use super::exec_config;
+        use zel_options::ParsedCommandOptions;
+        let parse = |args: &[&str]| {
+            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            ParsedCommandOptions::parse_for_command("build", &a).unwrap()
+        };
+        let cfg = exec_config(&parse(&[])).unwrap();
+        assert!(cfg.worker.allowlist.is_empty());
+        assert!(cfg.worker.in_memory_tracking.is_empty());
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_allowlist=Javac,Turbine",
+            "--experimental_worker_sandbox_inmemory_tracking=Javac",
+            "--experimental_worker_sandbox_inmemory_tracking=Turbine",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
+        assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
+        assert!(cfg.worker.hardening.is_none() && !cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_sandbox_hardening",
+            "--experimental_worker_use_cgroups_on_linux",
+            "--sandbox_fake_hostname",
+            "--sandbox_tmpfs_path=/scratch",
+            "--sandbox_writable_path=/extra",
+        ]))
+        .unwrap();
+        let h = cfg.worker.hardening.as_ref().expect("hardening requested");
+        assert!(h.fake_hostname && !h.fake_username);
+        assert_eq!(h.tmpfs_paths, ["/scratch"]);
+        assert_eq!(h.writable_paths, ["/extra"]);
+        assert!(cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_total_worker_memory_limit_mb=2048",
+            "--experimental_worker_memory_limit_mb=512",
+            "--experimental_shrink_worker_pool",
+            "--experimental_worker_metrics_poll_interval=2s",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.total_memory_limit_kb, 2_048_000);
+        assert_eq!(cfg.worker.memory_limit_kb, 512_000);
+        assert!(cfg.worker.shrink_pool);
+        assert_eq!(
+            cfg.worker.metrics_poll_interval,
+            std::time::Duration::from_secs(2)
         );
     }
 

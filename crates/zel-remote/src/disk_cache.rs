@@ -839,7 +839,7 @@ mod tests {
             exit_code: 0,
             output_files: vec![OutputFile {
                 path: "o".into(),
-                digest: Some(d.clone()),
+                digest: Some(d),
                 ..Default::default()
             }],
             ..Default::default()

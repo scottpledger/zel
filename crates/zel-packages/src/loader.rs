@@ -748,7 +748,7 @@ impl PackageLoader {
     pub fn load_bzl_export(self: &Arc<Self>, label: &Label, name: &str) -> Result<Value, String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         m.exports.get(name).cloned().ok_or_else(|| {
@@ -777,7 +777,7 @@ impl PackageLoader {
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), String> {
         let m = self.load_bzl(label, &[]).map_err(|e| {
             let mut lines: Vec<String> = e.events.iter().map(|ev| ev.render()).collect();
-            lines.push(e.message.clone());
+            lines.push(e.message);
             lines.join("\n")
         })?;
         let mut modules = vec![label.canonical_form()];
@@ -1161,7 +1161,7 @@ impl PackageLoader {
         st.events.extend(repo_file_warnings);
         let state = Arc::new(Mutex::new(st));
 
-        let mut ctx = EvalContext::new(pkg_dir.clone(), Some(Arc::clone(&self.cfg.lookup.fs)));
+        let mut ctx = EvalContext::new(pkg_dir, Some(Arc::clone(&self.cfg.lookup.fs)));
         ctx.semantics = self.cfg.semantics.clone();
         ctx.thread.semantics = ctx.semantics.clone();
         ctx.semantics.experimental_sibling_repository_layout = self.cfg.sibling_repository_layout;
@@ -1221,7 +1221,9 @@ impl PackageLoader {
             None,
             Arc::clone(&sink),
             Arc::clone(&load_fatal),
-            Vec::new(),
+            // The BUILD file heads the load stack so a `.bzl` cycle reports the file that led
+            // into it (`BzlLoadCycleReporter`).
+            vec![build_file_chain_entry(id)],
             Arc::new(Mutex::new(Vec::new())),
             None,
             Arc::clone(&loaded_modules),
@@ -1557,6 +1559,16 @@ impl PackageLoader {
             });
         }
         install_analysis_modules(ctx);
+        if self.cfg.experimental_dormant_deps {
+            ctx.globals.insert(
+                "materializer_rule".into(),
+                Value::BuiltinFunction("host:materializer_rule".into()),
+            );
+            ctx.globals.insert(
+                "MaterializedDepsInfo".into(),
+                provider("MaterializedDepsInfo"),
+            );
+        }
         // Natives that Bazel's builtins reference through `_builtins.toplevel`.
         let mut pcdnu = BTreeMap::new();
         pcdnu.insert(
@@ -1786,7 +1798,7 @@ impl PackageLoader {
                     sink.lock().unwrap().extend(e.events.clone());
                     let msg = match &call_loc {
                         Some(loc) => format!("at {loc}: {}", e.message),
-                        None => e.message.clone(),
+                        None => e.message,
                     };
                     *fatal_override.lock().unwrap() = Some(msg.clone());
                     Err(msg)
@@ -1874,10 +1886,11 @@ impl PackageLoader {
                     fatal: "malformed load statements".to_string(),
                 });
             }
+            let build_chain = [build_file_chain_entry(&owner_pkg)];
             let mut canonical = Vec::new();
             let mut has_visibility_violation = false;
             for (label, line, col) in labels {
-                match this.load_bzl(&label, &[]) {
+                match this.load_bzl(&label, &build_chain) {
                     Ok(m) => {
                         if this
                             .check_bzl_load_visibility(
@@ -2009,12 +2022,10 @@ impl PackageLoader {
 
     fn load_bzl(self: &Arc<Self>, label: &Label, chain: &[String]) -> BzlResult {
         let key = label.canonical_form();
-        if chain.contains(&key) {
-            let mut cyc = chain.to_vec();
-            cyc.push(key.clone());
+        if let Some(start) = chain.iter().position(|k| *k == key) {
             return Err(BzlError {
                 events: Vec::new(),
-                message: format!("Starlark load cycle detected: {}", cyc.join(" -> ")),
+                message: format_bzl_load_cycle(&chain[..start], &chain[start..]),
                 observed_files: Vec::new(),
             });
         }
@@ -2040,6 +2051,18 @@ impl PackageLoader {
             }
         }
         let result = self.load_bzl_uncached(label, chain);
+        // A load-cycle report names the BUILD file and the load path that led into the cycle, so
+        // it is specific to this request and must not be replayed for another package.
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.message.contains(BZL_LOAD_CYCLE_HEADER))
+        {
+            // Drop any earlier entry so a stale success is not left cached after a failed reload.
+            self.bzl_cache.lock().unwrap().remove(&key);
+            self.bzl_validated.lock().unwrap().remove(&key);
+            return result;
+        }
         self.bzl_cache
             .lock()
             .unwrap()
@@ -2734,6 +2757,7 @@ impl PackageLoader {
                 .resolver
                 .mapping(label.package_identifier().repository()),
         ));
+        *ctx.module_env.bzl_label.lock().unwrap() = Some(label.canonical_form());
         if is_scl {
             // `.scl` files predeclare only `visibility` and `struct` + Starlark universe.
             ctx.globals.remove("json");
@@ -3628,3 +3652,39 @@ fn apply_package_args(
 }
 
 include!("loader_host.rs");
+
+/// `PackageIdentifier.toString() + "/BUILD"`: the load-stack entry for a BUILD file.
+fn build_file_chain_entry(id: &PackageIdentifier) -> String {
+    if id.repository().is_main() {
+        format!("{}/BUILD", id.package_fragment())
+    } else {
+        format!(
+            "{}//{}/BUILD",
+            id.repository().canonical_form(),
+            id.package_fragment()
+        )
+    }
+}
+
+const BZL_LOAD_CYCLE_HEADER: &str = "cycle detected in extension files: ";
+
+/// `BzlLoadCycleReporter`: the "cycle detected in extension files" message, listing the load
+/// path that led into the cycle followed by `AbstractLabelCycleReporter.printCycle`.
+fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
+    let mut msg = String::from(BZL_LOAD_CYCLE_HEADER);
+    for k in path_to_cycle {
+        msg.push_str("\n    ");
+        msg.push_str(k);
+    }
+    let first = &cycle[0];
+    if cycle.len() == 1 {
+        msg.push_str(&format!("\n.-> {first} [self-edge]\n`--"));
+        return msg;
+    }
+    msg.push_str(&format!("\n.-> {first}"));
+    for k in &cycle[1..] {
+        msg.push_str(&format!("\n|   {k}"));
+    }
+    msg.push_str(&format!("\n`-- {first}"));
+    msg
+}

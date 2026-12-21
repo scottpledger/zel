@@ -371,7 +371,7 @@ pub(crate) fn run(
                         }
                         break;
                     }
-                    target_label = cur_label.clone();
+                    target_label = cur_label;
                     let terminal_target = env.info_of(&target_label).map(|ti| ti.target.clone());
                     if let Some(ct) = env.analyzed(n).map_err(|e| e.message)? {
                         match terminal_target {
@@ -407,10 +407,7 @@ pub(crate) fn run(
                                 let mut def_fields = BTreeMap::new();
                                 def_fields
                                     .insert("data_runfiles".into(), default_runfiles_obj.clone());
-                                def_fields.insert(
-                                    "default_runfiles".into(),
-                                    default_runfiles_obj.clone(),
-                                );
+                                def_fields.insert("default_runfiles".into(), default_runfiles_obj);
                                 def_fields.insert("files".into(), ds_val);
                                 def_fields.insert("files_to_run".into(), ftr_obj);
                                 providers_ordered.push((
@@ -439,7 +436,7 @@ pub(crate) fn run(
                                     .as_ref()
                                     .map(|rc| !rc.is_starlark)
                                     .unwrap_or(true);
-                                let runfiles_obj = default_runfiles_obj.clone();
+                                let runfiles_obj = default_runfiles_obj;
                                 let single_exec = is_native
                                     && eff_rule.rule_class == "filegroup"
                                     && ct.default_info.files.len() == 1;
@@ -685,7 +682,7 @@ pub(crate) fn run(
                     providers_ordered.push(("FilesToRunProvider".into(), files_to_run_obj.clone()));
                     let mut def_fields = BTreeMap::new();
                     def_fields.insert("data_runfiles".into(), default_runfiles_obj.clone());
-                    def_fields.insert("default_runfiles".into(), default_runfiles_obj.clone());
+                    def_fields.insert("default_runfiles".into(), default_runfiles_obj);
                     def_fields.insert("files".into(), ds_val);
                     def_fields.insert("files_to_run".into(), files_to_run_obj);
                     providers_ordered.push((
@@ -785,7 +782,7 @@ pub(crate) fn run(
                         .unwrap_or(c)
                 };
                 let vis_repr = format!("<input file target {vis_lbl}>");
-                let runfiles_obj = default_runfiles_obj.clone();
+                let runfiles_obj = default_runfiles_obj;
                 let files_to_run_obj = host_obj(
                     "<unknown object com.google.devtools.build.lib.analysis.FilesToRunProvider$SingleExecutableFilesToRunProvider>",
                 );
@@ -882,7 +879,7 @@ pub(crate) fn run(
                 if let Some(attr) = op.strip_prefix("attr:file.") {
                     return match attr {
                         "path" => Ok(Value::String(art.exec_path.path_string().to_string())),
-                        "short_path" => Ok(Value::String(art.short_path().to_string())),
+                        "short_path" => Ok(Value::String(art.short_path())),
                         "is_source" => Ok(Value::Bool(art.is_source)),
                         "basename" => Ok(Value::String(art.exec_path.base_name().to_string())),
                         "dirname" => Ok(Value::String(

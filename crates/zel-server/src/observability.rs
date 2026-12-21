@@ -18,12 +18,15 @@
 
 use crate::exec_phase::{opt_all, opt_last};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::time::Instant;
 use zel_analysis::ConfiguredTarget;
 use zel_events::bep::{self, ids, BepBuilder, BepOptions};
 use zel_events::bes;
-use zel_events::exec_log::{ExecLogOptions, ExecutionLogWriter, SpawnFile, SpawnRecord};
+use zel_events::exec_log::{
+    ExecLogOptions, ExecutionLogWriter, RunfilesTreeRecord, SpawnFile, SpawnRecord,
+};
 use zel_events::profiler::{self, ProfilePhase, Profiler, ProfilerOptions, ProfilerTask};
 use zel_events::ui::{self, BufferOutErr, UiEventHandler, UiOptions};
 use zel_events::{ActionInfo, ActionListener, ActionResultInfo, Event, Reporter};
@@ -42,6 +45,8 @@ struct ActionSpan {
     mnemonic: String,
     runner: String,
     description: String,
+    /// The owning target's label (`ActionOwner.getLabel`), when there is one.
+    target_label: String,
     inputs: Vec<String>,
     outputs: Vec<String>,
 }
@@ -77,6 +82,124 @@ fn strip_critical_path_item(text: &str) -> String {
             }
         })
         .collect()
+}
+
+/// `CriticalPathComputer`: the spans' critical path as `(total ns, span indices from the last
+/// action back to the first)`; `None` without spans.
+fn critical_path(spans: &[ActionSpan]) -> Option<(i64, Vec<usize>)> {
+    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        for out in &s.outputs {
+            producer.entry(out.as_str()).or_insert(i);
+        }
+    }
+    let mut cum_ns = vec![0i64; spans.len()];
+    let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
+    for (i, s) in spans.iter().enumerate() {
+        let mut seen_p = HashSet::new();
+        let dur = (s.end_ns - s.start_ns).max(0);
+        // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
+        // action started, the overlapping run time is counted only once.
+        let mut best_p: Option<(usize, i64)> = None;
+        for inp in &s.inputs {
+            if let Some(&p) = producer.get(inp.as_str()) {
+                if p < i && seen_p.insert(p) {
+                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
+                    let pf = cum_ns[p] + dur - overlap;
+                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
+                        best_p = Some((p, pf));
+                    }
+                }
+            }
+        }
+        pred[i] = best_p.map(|(p, _)| p);
+        // A component never aggregates less than its own run time.
+        cum_ns[i] = best_p.map(|(_, b)| b.max(dur)).unwrap_or(dur);
+    }
+    let mut best_root: Option<(usize, i64)> = None;
+    for (i, &c) in cum_ns.iter().enumerate() {
+        if best_root.map(|(_, b)| c > b).unwrap_or(true) {
+            best_root = Some((i, c));
+        }
+    }
+    let (root_idx, total_ns) = best_root?;
+    let mut path = Vec::new();
+    let mut cur = Some(root_idx);
+    while let Some(ci) = cur {
+        path.push(ci);
+        cur = pred[ci];
+    }
+    Some((total_ns, path))
+}
+
+/// Whether `body` is `SpawnStats.convertSummaryToString`'s `INFO: N process(es)...` line.
+fn is_process_summary(body: &str) -> bool {
+    body.strip_prefix("INFO: ").is_some_and(|r| {
+        let (n, rest) = r.split_once(' ').unwrap_or(("", ""));
+        !n.is_empty()
+            && n.bytes().all(|b| b.is_ascii_digit())
+            && (rest.starts_with("process:")
+                || rest.starts_with("processes")
+                || rest.starts_with("process."))
+    })
+}
+
+/// `--experimental_execution_graph_log_dep_type`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ExecutionGraphDeps {
+    None,
+    Runfiles,
+    All,
+}
+
+/// `ExecutionGraphModule`: length-delimited `execution_graph.Node` records, one per executed
+/// action, with a dense index and the producers of its inputs as `dependent_index` when
+/// dependencies are logged.
+fn execution_graph_dump(spans: &[ActionSpan], deps: ExecutionGraphDeps) -> Vec<u8> {
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push((v as u8 & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    let mut producer: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for (i, s) in spans.iter().enumerate() {
+        for o in &s.outputs {
+            producer.entry(o.as_str()).or_insert(i);
+        }
+    }
+    let mut out = Vec::new();
+    for (i, s) in spans.iter().enumerate() {
+        let duration = (s.end_millis - s.start_millis).max(0);
+        let mut metrics = zel_proto::dynamic::Msg::new("execution_graph.Metrics");
+        metrics.set_int("start_timestamp_millis", s.start_millis);
+        metrics.set_int("duration_millis", duration);
+        metrics.set_int("process_millis", duration);
+        let mut node = zel_proto::dynamic::Msg::new("execution_graph.Node");
+        node.set_str("description", s.description.clone());
+        if deps != ExecutionGraphDeps::None {
+            node.set_int("index", i as i64);
+        }
+        node.set_str("target_label", s.target_label.clone());
+        node.set_str("mnemonic", s.mnemonic.clone());
+        node.set_msg("metrics", metrics);
+        if deps != ExecutionGraphDeps::None {
+            let mut seen = HashSet::new();
+            for inp in &s.inputs {
+                if let Some(&p) = producer.get(inp.as_str()) {
+                    if p != i && seen.insert(p) {
+                        node.set_int("dependent_index", p as i64);
+                    }
+                }
+            }
+        }
+        node.set_str("runner", s.runner.clone());
+        let bytes = node.encode_to_vec();
+        varint(bytes.len() as u64, &mut out);
+        out.extend_from_slice(&bytes);
+    }
+    out
 }
 
 /// `ActionExecutionInactivityWatchdog`: reports "Still waiting for N jobs to complete:" when no
@@ -448,6 +571,12 @@ pub(crate) struct BuildObserver {
     watchdog: std::sync::Mutex<Option<InactivityWatchdog>>,
     /// `--experimental_enable_critical_path_profiling` (default true).
     critical_path_profiling: bool,
+    /// `--experimental_stats_summary`.
+    stats_summary: bool,
+    /// `--experimental_enable_execution_graph_log`: the dump file and the dependency level.
+    execution_graph: Option<(String, ExecutionGraphDeps)>,
+    /// Elapsed seconds of a withheld `Elapsed time` line, awaiting the process summary.
+    pending_elapsed: std::sync::Mutex<Option<f64>>,
     memory_profile: bool,
     namer: std::sync::Mutex<bep::ArtifactGroupNamer>,
     workspace_dir: std::sync::Mutex<String>,
@@ -581,6 +710,7 @@ impl ActionListener for ActionObserver {
             mnemonic: a.mnemonic.clone(),
             runner: runner_name,
             description: a.progress_message.clone(),
+            target_label: a.owner.clone(),
             inputs: a.inputs.iter().map(|(p, _)| p.clone()).collect(),
             outputs: a.outputs.clone(),
         });
@@ -632,55 +762,128 @@ impl ActionListener for ActionObserver {
                 fd.as_ref(),
             ));
         }
-        if let (Some(log), true) = (&self.exec_log, a.is_spawn) {
+        // An action-cache hit runs no spawn, so it has no log entry.
+        let ran_spawn = !(r.cache_hit && r.runner.is_none());
+        if let (Some(log), Some((input, output)), true) = (&self.exec_log, &a.symlink, r.success) {
+            if !r.cache_hit {
+                log.log_symlink_action(input, output, &a.owner, &a.mnemonic);
+            }
+        }
+        if let (Some(log), true) = (&self.exec_log, a.is_spawn && ran_spawn) {
+            // Digests and symlink targets come from the files as they are on disk now (inputs
+            // were materialized for the spawn, outputs were just produced).
+            let execroot = self.execroot.lock().unwrap().clone();
+            let digest_fn = zel_exec::digest::server_digest_function();
+            let describe = |path: &str, is_tool: bool| -> SpawnFile {
+                let mut f = SpawnFile {
+                    path: path.to_string(),
+                    is_tool,
+                    ..Default::default()
+                };
+                if execroot.is_empty() {
+                    return f;
+                }
+                let full = std::path::Path::new(&execroot).join(path);
+                // An unresolved symlink is logged as the link itself, never as its target.
+                if a.unresolved_symlinks.contains(path) {
+                    if let Ok(t) = std::fs::read_link(&full) {
+                        f.symlink_target = t.to_string_lossy().into_owned();
+                    }
+                    return f;
+                }
+                // Follow symlinks: execroot inputs are usually links to the real files, and
+                // only a link that cannot be resolved is recorded by its target.
+                match std::fs::metadata(&full) {
+                    Ok(m) if m.is_file() => {
+                        if let Ok(h) = digest_fn.hex_file(&full) {
+                            f.hash = h;
+                            f.size = m.len() as i64;
+                        }
+                    }
+                    // A tree artifact or source directory: record every file in it.
+                    Ok(m) if m.is_dir() => {
+                        f.dir_files = walk_exec_log_dir(&full, &digest_fn);
+                    }
+                    Err(_) => {
+                        if let Ok(t) = std::fs::read_link(&full) {
+                            f.symlink_target = t.to_string_lossy().into_owned();
+                        }
+                    }
+                    _ => {}
+                }
+                f
+            };
             let files = |paths: &[(String, bool)]| -> Vec<SpawnFile> {
                 paths
                     .iter()
-                    .map(|(p, _)| SpawnFile {
-                        path: p.clone(),
-                        is_tool: a.tool_inputs.contains(p),
-                        ..Default::default()
-                    })
+                    .map(|(p, _)| describe(p, a.tool_inputs.contains(p)))
                     .collect()
             };
             let (remotable, cacheable, remote_cacheable) =
                 zel_events::exec_log::execution_flags(&a.execution_info);
             let _ = self.include_label;
+            let runfiles_trees = a
+                .runfiles_trees
+                .iter()
+                .map(|t| {
+                    let mut tree = RunfilesTreeRecord {
+                        path: t.path.clone(),
+                        workspace: t.workspace.clone(),
+                        is_tool: true,
+                        ..Default::default()
+                    };
+                    for (rel, target) in &t.entries {
+                        if target.is_empty() {
+                            tree.empty_files.push(rel.clone());
+                        } else {
+                            tree.files.push((rel.clone(), describe(target, false)));
+                        }
+                    }
+                    tree
+                })
+                .collect();
             log.log(&SpawnRecord {
+                runfiles_trees,
+                platform: log.platform_for(&a.execution_info),
                 args: a.argv.clone(),
                 env: a.env.clone(),
                 inputs: files(&a.inputs),
                 listed_outputs: a.outputs.clone(),
-                actual_outputs: if r.success {
-                    a.outputs
-                        .iter()
-                        .map(|p| SpawnFile {
-                            path: p.clone(),
-                            ..Default::default()
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                },
+                // The outputs that actually exist, whether or not the spawn succeeded.
+                actual_outputs: a
+                    .outputs
+                    .iter()
+                    .filter(|p| {
+                        !execroot.is_empty()
+                            && std::fs::symlink_metadata(std::path::Path::new(&execroot).join(p))
+                                .is_ok()
+                    })
+                    .map(|p| describe(p, false))
+                    .collect(),
                 remotable,
                 cacheable,
                 remote_cacheable,
+                timeout_millis: zel_events::exec_log::timeout_millis(&a.execution_info),
                 mnemonic: a.mnemonic.clone(),
                 target_label: a.owner.clone(),
-                runner: if r.cache_hit {
-                    "remote cache hit".into()
-                } else {
-                    r.runner.clone().unwrap_or_else(|| "local".into())
+                // The runner is the spawn runner's own name, which already distinguishes
+                // `disk cache hit` from `remote cache hit`.
+                runner: match (&r.runner, r.cache_hit) {
+                    (Some(n), _) if !n.is_empty() => n.clone(),
+                    _ => "local".into(),
                 },
                 cache_hit: r.cache_hit,
-                status: if r.exit_code == 0 {
-                    String::new()
+                status: if r.spawn_status.is_some() {
+                    r.spawn_status
+                } else if r.exit_code == 0 {
+                    None
                 } else {
-                    "NON_ZERO_EXIT".into()
+                    Some(zel_util::spawn_status::SpawnFailureStatus::NonZeroExit)
                 },
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
-                ..Default::default()
+                action_digest: r.spawn_digest.clone(),
+                executor_hostname: r.executor_hostname.clone().unwrap_or_default(),
             });
         }
     }
@@ -692,6 +895,7 @@ impl BuildObserver {
         command: &str,
         output_base: &str,
         workspace_dir: &str,
+        working_dir: &str,
         fallback_invocation_id: Option<&str>,
         client_env: &std::collections::BTreeMap<String, String>,
     ) -> Self {
@@ -918,7 +1122,59 @@ impl BuildObserver {
         profiler.log_simple_task(0, 0, ProfilerTask::PHASE, ProfilePhase::INIT.description);
 
         // Execution logs.
-        let exec_opts = ExecLogOptions::from_flags(&get);
+        let mut exec_opts = ExecLogOptions::from_flags(&get);
+        exec_opts.default_exec_properties = get_all("remote_default_exec_properties")
+            .iter()
+            .filter_map(|v| v.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        // Digests are computed with the server's digest function, so label them with it.
+        exec_opts.hash_function_name = zel_exec::digest::server_digest_function()
+            .name()
+            .to_string();
+        // `ExecutionLogModule.beforeCommand`: at most one format may be requested.
+        let exec_formats = [
+            &exec_opts.json_file,
+            &exec_opts.binary_file,
+            &exec_opts.compact_file,
+        ]
+        .iter()
+        .filter(|f| f.is_some())
+        .count();
+        if exec_formats > 1 {
+            setup_errors.push(
+                "Must specify at most one of --execution_log_binary_file, --execution_log_json_file and --execution_log_compact_file"
+                    .to_string(),
+            );
+            exec_opts.json_file = None;
+            exec_opts.binary_file = None;
+            exec_opts.compact_file = None;
+        }
+        // Relative log paths are resolved against the client's working directory.
+        let exec_base = if working_dir.is_empty() {
+            workspace_dir
+        } else {
+            working_dir
+        };
+        for f in [
+            &mut exec_opts.json_file,
+            &mut exec_opts.binary_file,
+            &mut exec_opts.compact_file,
+        ] {
+            if let Some(p) = f.as_mut() {
+                // Bazel does no `~` expansion here: relative paths are plain client-cwd paths.
+                // `SpawnLogModule.getAbsolutePath`: `%workspace%` is the workspace root.
+                let raw = if workspace_dir.is_empty() {
+                    p.clone()
+                } else {
+                    p.replace("%workspace%", workspace_dir)
+                };
+                *p = std::path::Path::new(exec_base)
+                    .join(raw)
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        }
         let exec_log_compact_file = exec_opts.compact_file.clone();
         let exec_log = if exec_opts.enabled() {
             match ExecutionLogWriter::open(exec_opts, &invocation_id) {
@@ -970,6 +1226,63 @@ impl BuildObserver {
             parse_bool("experimental_record_metrics_for_all_mnemonics", false);
         let critical_path_profiling =
             parse_bool("experimental_enable_critical_path_profiling", true);
+        let stats_summary = parse_bool("experimental_stats_summary", false);
+        // `WorkspaceRuleModule.beforeCommand`: the log of repository / extension operations is
+        // created up front, relative to the client's working directory.
+        {
+            let log_path = get("experimental_workspace_rules_log_file").filter(|p| !p.is_empty());
+            let opened = match log_path {
+                Some(p) => {
+                    let base = if working_dir.is_empty() {
+                        workspace_dir
+                    } else {
+                        working_dir
+                    };
+                    // `PathFragmentConverter` already expanded a leading `~` with the client's home.
+                    let full = std::path::Path::new(base).join(p);
+                    zel_bzlmod::workspace_log::set_log_file(Some(&full)).map_err(|e| e.to_string())
+                }
+                None => zel_bzlmod::workspace_log::set_log_file(None).map_err(|e| e.to_string()),
+            };
+            if let Err(e) = opened {
+                setup_errors.push(e);
+            }
+        }
+        // `ExecutionGraphModule` (build only): the log is written to the output base unless
+        // `--experimental_execution_graph_log_path` names another file.
+        let execution_graph = if command == "build" {
+            let path = get("experimental_execution_graph_log_path").unwrap_or_default();
+            if parse_bool("experimental_enable_execution_graph_log", false) {
+                let path = if path.trim().is_empty() {
+                    "execution_graph_dump.proto.zst".to_string()
+                } else {
+                    path
+                };
+                let deps = match get("experimental_execution_graph_log_dep_type")
+                    .map(|v| v.to_ascii_lowercase())
+                    .as_deref()
+                {
+                    Some("all") => ExecutionGraphDeps::All,
+                    Some("runfiles") => ExecutionGraphDeps::Runfiles,
+                    _ => ExecutionGraphDeps::None,
+                };
+                Some((
+                    std::path::Path::new(output_base)
+                        .join(path)
+                        .to_string_lossy()
+                        .into_owned(),
+                    deps,
+                ))
+            } else {
+                if !path.trim().is_empty() {
+                    setup_errors.push("experimental_execution_graph_log_path cannot be set when experimental_enable_execution_graph_log is false".to_string());
+                }
+                None
+            }
+        } else {
+            None
+        };
+        ui.set_new_stats_summary(stats_summary);
         let progress_report_interval = get("progress_report_interval")
             .and_then(|v| v.trim().parse::<i32>().ok())
             .unwrap_or(0)
@@ -1044,6 +1357,9 @@ impl BuildObserver {
             progress_report_interval,
             watchdog: std::sync::Mutex::new(None),
             critical_path_profiling,
+            stats_summary,
+            execution_graph,
+            pending_elapsed: Default::default(),
             memory_profile,
             namer: std::sync::Mutex::new(bep::ArtifactGroupNamer::new()),
             workspace_dir: std::sync::Mutex::new(workspace_dir.to_string()),
@@ -1801,10 +2117,103 @@ impl BuildObserver {
     /// `BuildSummaryStatsModule`: without critical path profiling the `Elapsed time` line has no
     /// `Critical Path` item.
     fn without_critical_path(&self, text: &str) -> String {
+        let text = if self.stats_summary {
+            self.stats_summary_text(text)
+        } else {
+            text.to_string()
+        };
         if self.critical_path_profiling {
-            return text.to_string();
+            return text;
         }
-        strip_critical_path_item(text)
+        strip_critical_path_item(&text)
+    }
+
+    /// `BuildSummaryStatsModule` with `--experimental_stats_summary`: the `Elapsed time` line
+    /// moves behind the process summary, which is followed by the total action wall time, the
+    /// execution critical path and the preparation/execution split; `Build completed` no longer
+    /// lists the action count.
+    fn stats_summary_text(&self, text: &str) -> String {
+        let mut out = String::new();
+        let mut pending = self.pending_elapsed.lock().unwrap();
+        let mut elapsed_secs: Option<f64> = pending.take();
+        for line in text.split_inclusive('\n') {
+            let body = line.strip_suffix('\n').unwrap_or(line);
+            if let Some(rest) = body.strip_prefix("INFO: Elapsed time: ") {
+                elapsed_secs = rest.split(['s', ',']).next().and_then(|n| n.parse().ok());
+                continue;
+            }
+            if let Some(rest) = body.strip_prefix("INFO: Build completed") {
+                if let Some(i) = rest.rfind(", ") {
+                    let tail = &rest[i + 2..];
+                    if tail.ends_with(" total action") || tail.ends_with(" total actions") {
+                        let _ = write!(
+                            out,
+                            "INFO: Build completed{}{}",
+                            &rest[..i],
+                            &line[body.len()..]
+                        );
+                        continue;
+                    }
+                }
+            }
+            out.push_str(line);
+            if is_process_summary(body) {
+                if let Some(secs) = elapsed_secs.take() {
+                    for l in self.stats_summary_lines(secs) {
+                        out.push_str(&l);
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        // Still waiting for the process summary (it may arrive in a later chunk).
+        *pending = elapsed_secs;
+        out
+    }
+
+    fn stats_summary_lines(&self, elapsed_secs: f64) -> Vec<String> {
+        let spans = self.actions.spans.lock().unwrap();
+        let wall_ns: i64 = spans
+            .iter()
+            .filter(|s| !s.cache_hit)
+            .map(|s| (s.end_ns - s.start_ns).max(0))
+            .sum();
+        let mut lines = vec![format!(
+            "INFO: Total action wall time {:.2}s",
+            (wall_ns / 1_000_000) as f64 / 1000.0
+        )];
+        if self.critical_path_profiling {
+            if let Some((total_ns, path)) = critical_path(&spans) {
+                // The path total already excludes overlapping run time, so the raw durations
+                // are capped by it: setup + action wall time never exceeds the total.
+                let action_ns: i64 = path
+                    .iter()
+                    .map(|&i| (spans[i].end_ns - spans[i].start_ns).max(0))
+                    .sum::<i64>()
+                    .min(total_ns);
+                let setup_ns = total_ns - action_ns;
+                lines.push(format!(
+                    "INFO: Execution critical path {:.2}s (setup {:.2}s, action wall time {:.2}s)",
+                    (total_ns / 1_000_000) as f64 / 1000.0,
+                    (setup_ns / 1_000_000) as f64 / 1000.0,
+                    (action_ns / 1_000_000) as f64 / 1000.0
+                ));
+            }
+        }
+        let exec_secs = match (
+            spans.iter().map(|s| s.start_ns).min(),
+            spans.iter().map(|s| s.end_ns).max(),
+        ) {
+            (Some(a), Some(b)) => ((b - a).max(0) / 1_000_000) as f64 / 1000.0,
+            _ => 0.0,
+        };
+        lines.push(format!(
+            "INFO: Elapsed time {:.2}s (preparation {:.2}s, execution {:.2}s)",
+            elapsed_secs,
+            (elapsed_secs - exec_secs).max(0.0),
+            exec_secs
+        ));
+        lines
     }
 
     /// Converts the complete console lines written to `stderr` since the last call into events
@@ -1909,6 +2318,7 @@ impl BuildObserver {
         }
         // Stop collecting once loading is over; the recorder is read for the BEP below.
         crate::package_metrics::remove_listener();
+        let _ = zel_bzlmod::workspace_log::set_log_file(None);
         // `PackageMetricsModule.afterCommand` -> `ExtremaPackageMetricsRecorder.loadingFinished`.
         for line in self.package_metrics.lock().unwrap().log_lines() {
             let _ = zel_exec::layout::append_server_log(
@@ -1957,46 +2367,9 @@ impl BuildObserver {
                 }
                 // `--noexperimental_enable_critical_path_profiling`: no `CriticalPathComputer`.
                 if self.critical_path_profiling {
-                    let mut producer: std::collections::HashMap<&str, usize> =
-                        std::collections::HashMap::new();
-                    for (i, s) in spans.iter().enumerate() {
-                        for out in &s.outputs {
-                            producer.entry(out.as_str()).or_insert(i);
-                        }
-                    }
-                    let mut cum_ns = vec![0i64; spans.len()];
-                    let mut pred: Vec<Option<usize>> = vec![None; spans.len()];
-                    for (i, s) in spans.iter().enumerate() {
-                        let mut seen_p = HashSet::new();
-                        let dur = (s.end_ns - s.start_ns).max(0);
-                        // `CriticalPathComponent.addDepInfo`: when the dependency finishes after this
-                        // action started, the overlapping run time is counted only once.
-                        let mut best_p: Option<(usize, i64)> = None;
-                        for inp in &s.inputs {
-                            if let Some(&p) = producer.get(inp.as_str()) {
-                                if p < i && seen_p.insert(p) {
-                                    let overlap = (spans[p].end_ns - s.start_ns).max(0);
-                                    let pf = cum_ns[p] + dur - overlap;
-                                    if best_p.map(|(_, b)| pf > b).unwrap_or(true) {
-                                        best_p = Some((p, pf));
-                                    }
-                                }
-                            }
-                        }
-                        pred[i] = best_p.map(|(p, _)| p);
-                        // A component never aggregates less than its own run time.
-                        cum_ns[i] = best_p.map(|(_, b)| b.max(dur)).unwrap_or(dur);
-                    }
-                    let mut best_root: Option<(usize, i64)> = None;
-                    for (i, &c) in cum_ns.iter().enumerate() {
-                        if best_root.map(|(_, b)| c > b).unwrap_or(true) {
-                            best_root = Some((i, c));
-                        }
-                    }
-                    if let Some((root_idx, total_ns)) = best_root {
+                    if let Some((total_ns, path)) = critical_path(&spans) {
                         critical_path_ns = total_ns;
-                        let mut cur = Some(root_idx);
-                        while let Some(ci) = cur {
+                        for ci in path {
                             let s = &spans[ci];
                             self.profiler.log_critical_path_component(
                                 s.start_ns,
@@ -2008,10 +2381,24 @@ impl BuildObserver {
                                 ((s.end_ns - s.start_ns).max(0) / 1_000_000) as f64 / 1000.0,
                                 s.description
                             ));
-                            cur = pred[ci];
                         }
                     }
                 }
+            }
+        }
+        if let Some((path, deps)) = &self.execution_graph {
+            let raw = execution_graph_dump(&self.actions.spans.lock().unwrap(), *deps);
+            let data = zel_events::exec_log::zstd_store(&raw);
+            let _ = std::fs::create_dir_all(
+                std::path::Path::new(path)
+                    .parent()
+                    .unwrap_or(std::path::Path::new(".")),
+            );
+            if let Err(e) = std::fs::write(path, data) {
+                self.reporter.handle(Event::error(
+                    None,
+                    format!("Could not write execution graph log {path}: {e}"),
+                ));
             }
         }
         // Counter lanes of `CollectLocalResourceUsage`.
@@ -2849,7 +3236,7 @@ impl BuildObserver {
                 let mut ps =
                     Msg::new("build_event_stream.BuildMetrics.WorkerPoolMetrics.WorkerPoolStats");
                 ps.set_int("hash", hash as i32 as i64);
-                ps.set_str("mnemonic", now.mnemonic.clone());
+                ps.set_str("mnemonic", now.mnemonic);
                 ps.set_int("created_count", created as i64);
                 // The reason a worker was destroyed is not tracked.
                 ps.set_int("destroyed_count", destroyed as i64);
@@ -3424,6 +3811,59 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
     }
 }
 
+/// Lists the regular files below `root` (following symlinks) with digests, sorted by relative
+/// path. A symlink back to a directory that is currently being walked is skipped, but a
+/// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
+/// cannot be read or the tree is implausibly deep (a cycle that could not be identified).
+fn walk_exec_log_dir(
+    root: &std::path::Path,
+    digest_fn: &zel_exec::digest::DigestFunction,
+) -> Option<Vec<SpawnFile>> {
+    const MAX_DEPTH: usize = 128;
+    let mut files = Vec::new();
+    // Each pending directory carries the identities of the directories above it.
+    let mut stack: Vec<(std::path::PathBuf, String, Vec<std::path::PathBuf>)> =
+        vec![(root.to_path_buf(), String::new(), Vec::new())];
+    while let Some((dir, rel, mut ancestors)) = stack.pop() {
+        let identity = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if ancestors.contains(&identity) {
+            continue;
+        }
+        if ancestors.len() >= MAX_DEPTH {
+            return None;
+        }
+        ancestors.push(identity);
+        for entry in std::fs::read_dir(&dir).ok()?.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel_path = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let p = entry.path();
+            match std::fs::metadata(&p) {
+                Ok(fm) if fm.is_dir() => stack.push((p, rel_path, ancestors.clone())),
+                Ok(fm) if fm.is_file() => {
+                    // An unreadable file is still listed, as a top-level input would be.
+                    let (hash, size) = match digest_fn.hex_file(&p) {
+                        Ok(h) => (h, fm.len() as i64),
+                        Err(_) => (String::new(), 0),
+                    };
+                    files.push(SpawnFile {
+                        path: rel_path,
+                        hash,
+                        size,
+                        ..Default::default()
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
+    Some(files)
+}
+
 fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
     if raw == "~" {
         if let Ok(home) = std::env::var("HOME") {
@@ -3453,6 +3893,34 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn exec_log_dir_walk_terminates_on_symlink_cycles() {
+        let root = std::env::temp_dir().join(format!("zel-dirwalk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("a/b")).unwrap();
+        std::fs::write(root.join("a/b/f.txt"), "hi").unwrap();
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        assert_eq!(files.len(), 1, "{files:?}");
+        assert_eq!(files[0].path, "a/b/f.txt");
+        // A non-cyclic alias of an already-listed directory is listed too.
+        std::fs::remove_file(root.join("a/b/loop")).unwrap();
+        std::os::unix::fs::symlink(root.join("a/b"), root.join("a/alias")).unwrap();
+        let files = walk_exec_log_dir(&root, &zel_exec::digest::server_digest_function())
+            .expect("readable");
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, ["a/alias/f.txt", "a/b/f.txt"]);
+        std::os::unix::fs::symlink(&root, root.join("a/b/loop")).unwrap();
+        assert!(walk_exec_log_dir(
+            &root.join("missing"),
+            &zel_exec::digest::server_digest_function()
+        )
+        .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn critical_path_item_is_stripped_from_elapsed_time_lines() {
         assert_eq!(
@@ -3466,6 +3934,88 @@ mod tests {
             "INFO: Elapsed time: 2.000s"
         );
         assert_eq!(strip_critical_path_item("other\n"), "other\n");
+    }
+
+    #[test]
+    fn execution_graph_dump_links_actions_through_their_inputs() {
+        fn span(desc: &str, inputs: &[&str], outputs: &[&str]) -> ActionSpan {
+            ActionSpan {
+                start_ns: 0,
+                end_ns: 0,
+                start_millis: 1000,
+                end_millis: 1250,
+                is_local_spawn: true,
+                cache_hit: false,
+                mnemonic: "Genrule".into(),
+                runner: "local".into(),
+                description: desc.into(),
+                target_label: "//a:b".into(),
+                inputs: inputs.iter().map(|s| s.to_string()).collect(),
+                outputs: outputs.iter().map(|s| s.to_string()).collect(),
+            }
+        }
+        let spans = [span("first", &[], &["x"]), span("second", &["x"], &["y"])];
+        let nodes = |deps| {
+            let bytes = execution_graph_dump(&spans, deps);
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < bytes.len() {
+                let (len, n) = (bytes[i] as usize, 1);
+                out.push(bytes[i + n..i + n + len].to_vec());
+                i += n + len;
+            }
+            out
+        };
+        let with_edges = nodes(ExecutionGraphDeps::All);
+        assert_eq!(with_edges.len(), 2);
+        let contains = |hay: &[u8], needle: &[u8]| hay.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(&with_edges[1], b"second"));
+        // `dependent_index` (packed field 6) = [0], and the node's own index (field 2) = 1.
+        assert!(contains(&with_edges[1], &[0x32, 0x01, 0x00]));
+        assert!(contains(&with_edges[1], &[0x10, 0x01]));
+        // Without dependency info there is neither an index nor an edge.
+        let none = nodes(ExecutionGraphDeps::None);
+        assert!(!contains(&none[1], &[0x32, 0x01, 0x00]));
+    }
+
+    #[test]
+    fn stats_summary_reorders_the_elapsed_time_and_drops_the_action_count() {
+        let env = Default::default();
+        let ob = std::env::temp_dir()
+            .join(format!("zel-obs-stats-unit-{}", std::process::id()))
+            .to_string_lossy()
+            .into_owned();
+        let parsed = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--experimental_stats_summary".to_string()],
+        )
+        .unwrap();
+        let obs = BuildObserver::new_with_fallback_invocation_id(
+            Some(&parsed),
+            "build",
+            &ob,
+            "",
+            "",
+            None,
+            &env,
+        );
+        // The elapsed time is withheld until the process summary (possibly in a later chunk).
+        let first = obs.without_critical_path(
+            "INFO: Found 1 target...\nINFO: Elapsed time: 2.500s, Critical Path: 0.10s\n",
+        );
+        assert_eq!(first, "INFO: Found 1 target...\n");
+        let second = obs.without_critical_path(
+            "INFO: 1 process: 1 internal.\nINFO: Build completed successfully, 1 total action\n",
+        );
+        assert_eq!(
+            second,
+            "INFO: 1 process: 1 internal.\n\
+             INFO: Total action wall time 0.00s\n\
+             INFO: Elapsed time 2.50s (preparation 2.50s, execution 0.00s)\n\
+             INFO: Build completed successfully\n"
+        );
+        assert!(is_process_summary("INFO: 0 processes."));
+        assert!(!is_process_summary("INFO: Found 1 target..."));
     }
 
     #[test]
@@ -3754,7 +4304,6 @@ mod tests {
                 &format!("--build_event_text_file={}", r("bep.txt")),
                 &format!("--profile={}", r("prof.gz")),
                 "--build_event_publish_all_actions",
-                &format!("--execution_log_json_file={}", r("exec.json")),
                 &format!("--execution_log_compact_file={}", r("exec.zst")),
                 "//p:ok",
             ],
@@ -3805,14 +4354,7 @@ mod tests {
                 && json.contains("\"type\":\"Genrule\""),
             "{json}"
         );
-        // Execution logs: JSON lines and a zstd-framed compact log.
-        let exec = std::fs::read_to_string(root.join("exec.json")).unwrap();
-        assert_eq!(exec.lines().count(), 1, "{exec}");
-        assert!(
-            exec.contains("\"mnemonic\":\"Genrule\"")
-                && exec.contains("\"targetLabel\":\"//p:ok\""),
-            "{exec}"
-        );
+        // Execution log: a zstd-framed compact log.
         let z = std::fs::read(root.join("exec.zst")).unwrap();
         let raw = zel_events::exec_log::zstd_unstore(&z).unwrap();
         assert!(!raw.is_empty());
@@ -3905,6 +4447,68 @@ mod tests {
             bad.contains("\"spawn\":{\"code\":\"NON_ZERO_EXIT\"}"),
             "{bad}"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn profile_counter_lanes_follow_collection_flags() {
+        let root = std::env::temp_dir().join(format!("zel-obs-prof-flags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(ws.join("p")).unwrap();
+        std::fs::write(ws.join("MODULE.bazel"), "module(name = \"w\")\n").unwrap();
+        std::fs::write(
+            ws.join("p/BUILD"),
+            "genrule(name='ok', outs=['ok.txt'], cmd='echo hi > $@')\n",
+        )
+        .unwrap();
+        let rt = runtime(&root, &ws);
+        let prof = root.join("prof.gz");
+        let (code, err, _) = run(
+            &rt,
+            &[
+                "build",
+                "--curses=no",
+                &format!("--profile={}", prof.to_str().unwrap()),
+                "--noexperimental_collect_load_average_in_profiler",
+                "--noexperimental_collect_system_network_usage",
+                "--noexperimental_collect_worker_data_in_profiler",
+                "--experimental_collect_skyframe_counts_in_profiler",
+                "--experimental_collect_resource_estimation",
+                "//p:ok",
+            ],
+        );
+        assert_eq!(code, 0, "{err}");
+        let trace =
+            String::from_utf8(zel_util::deflate::gunzip(&std::fs::read(&prof).unwrap()).unwrap())
+                .unwrap();
+        for lane in [
+            "CPU usage (Bazel)",
+            "Memory usage (Bazel)",
+            "CPU usage estimation",
+            "Memory usage estimation",
+        ] {
+            assert!(
+                trace.contains(&format!("\"name\":\"{lane}\"")),
+                "missing counter lane {lane}"
+            );
+        }
+        assert!(
+            trace.contains("\"name\":\"SkyFunction ("),
+            "missing Skyframe lanes"
+        );
+        // Disabled collectors emit no lanes at all.
+        for lane in [
+            "System load average",
+            "Network Down usage (total)",
+            "Network Up usage (total)",
+            "Total worker memory usage",
+        ] {
+            assert!(
+                !trace.contains(&format!("\"name\":\"{lane}\"")),
+                "unexpected counter lane {lane}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -4094,6 +4698,7 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             Some("99999999-9999-4999-8999-999999999999"),
             &env,
         );
@@ -4111,6 +4716,7 @@ mod tests {
             Some(&parsed_empty),
             "build",
             &ob,
+            "",
             "",
             Some(env_inv),
             &env,
@@ -4130,10 +4736,70 @@ mod tests {
             "build",
             &ob,
             "",
+            "",
             None,
             &env,
         );
         assert!(is_valid_uuid_v4(obs_auto.invocation_id()));
+
+        // Execution log formats are mutually exclusive and relative paths use the client cwd.
+        let both = ParsedCommandOptions::parse_for_command(
+            "build",
+            &[
+                "--execution_log_json_file=a.json".to_string(),
+                "--execution_log_compact_file=a.zst".to_string(),
+            ],
+        )
+        .unwrap();
+        let obs_both = BuildObserver::new_with_fallback_invocation_id(
+            Some(&both),
+            "build",
+            &ob,
+            "",
+            "/tmp",
+            None,
+            &env,
+        );
+        assert!(obs_both.actions.exec_log.is_none());
+        assert!(obs_both
+            .take_setup_errors()
+            .iter()
+            .any(|e| e.contains("Must specify at most one of")));
+        let one = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=zel_el_cwd_test.json".to_string()],
+        )
+        .unwrap();
+        let cwd = std::env::temp_dir();
+        let obs_one = BuildObserver::new_with_fallback_invocation_id(
+            Some(&one),
+            "build",
+            &ob,
+            "",
+            cwd.to_str().unwrap(),
+            None,
+            &env,
+        );
+        assert!(obs_one.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_cwd_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_cwd_test.json"));
+        let ws = ParsedCommandOptions::parse_for_command(
+            "build",
+            &["--execution_log_json_file=%workspace%/zel_el_ws_test.json".to_string()],
+        )
+        .unwrap();
+        let obs_ws = BuildObserver::new_with_fallback_invocation_id(
+            Some(&ws),
+            "build",
+            &ob,
+            cwd.to_str().unwrap(),
+            "/nonexistent-cwd",
+            None,
+            &env,
+        );
+        assert!(obs_ws.actions.exec_log.is_some());
+        assert!(cwd.join("zel_el_ws_test.json").exists());
+        let _ = std::fs::remove_file(cwd.join("zel_el_ws_test.json"));
         assert_eq!(obs_auto.reporter.invocation_id(), obs_auto.invocation_id());
         assert!(is_valid_uuid_v4(obs_auto.build_request_id()));
         assert_eq!(
