@@ -811,23 +811,18 @@ fn trace_single_resolution(
                 done = false;
                 continue;
             }
-            let exec_cvs: Vec<Arc<ConfiguredTarget>> = if d.use_target_constraints {
-                match platform_constraints(target)
-                    .values()
-                    .map(|v| resolver.configured_target(v, cfg))
-                    .collect::<Result<_, _>>()
-                {
-                    Ok(cvs) => cvs,
-                    Err(_) => {
-                        // Tracing is best-effort: keep what was traced so far.
-                        resolution_debug_emit(trace.0.join("\n"));
-                        return Ok(());
-                    }
-                }
+            let mismatch: Vec<(String, String)> = if d.use_target_constraints {
+                // Selection compares the target platform's explicit constraint values with the
+                // execution platform's (no setting defaults), so the trace does too.
+                let ep_c = platform_constraints(ep);
+                platform_constraints(target)
+                    .iter()
+                    .filter(|(k, v)| ep_c.get(*k) != Some(*v))
+                    .map(|(k, v)| (k.clone(), v.name().to_string()))
+                    .collect()
             } else {
-                d.exec_cvs.clone()
+                constraint_mismatches(ep, &d.exec_cvs)
             };
-            let mismatch = constraint_mismatches(ep, &exec_cvs);
             if !mismatch.is_empty() {
                 trace.add(
                     EXEC,
