@@ -1257,9 +1257,7 @@ impl RemoteSpawnRunner {
                 InputKind::Remote { digest, .. } => {
                     zel_util::from_hex(&digest.hash).unwrap_or_default()
                 }
-                InputKind::Symlink { target } => {
-                    zel_util::sha256::digest(target.as_bytes()).to_vec()
-                }
+                InputKind::Symlink { target } => hash_bytes(target.as_bytes()),
                 InputKind::EmptyDirectory => continue,
             };
             files.insert(PathFragment::create(&i.path), digest);
