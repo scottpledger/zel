@@ -332,6 +332,7 @@ pass	src/test/shell/integration/target_compatible_with_test.sh	test_dep_on_label
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_fails_as_incompatible
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_compatible_ref_succeeds
 pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_implicity_is_skipped
+# Most toolchain_test xfails share one cause: print() in a rule/aspect implementation is not surfaced as DEBUG: output during analysis (the Starlark context in starlark_rule_driver.rs has no print sink).
 # Expected regexp 'extra_label = "@@\?//test_toolchain_provider:dep_rule"' not found.
 xfail	src/test/shell/integration/toolchain_test.sh	test_toolchain_provider
 # Expected regexp 'Using toolchain: rule message: "this is the rule", toolchain extra_str: "foo from test_toolch
