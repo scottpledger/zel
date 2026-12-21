@@ -1651,6 +1651,7 @@ dependencies = [
 name = "zel-query"
 version = "0.0.1"
 dependencies = [
+ "thiserror",
  "zel-analysis",
  "zel-cmdline",
  "zel-packages",

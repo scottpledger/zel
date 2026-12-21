@@ -1112,7 +1112,7 @@ impl Rt {
                 continue;
             }
             if let Some(d) = &a.default {
-                a.default = Some(resolve_default(&a.kind, d)?);
+                a.default = Some(resolve_default(a.kind.as_str(), d)?);
             }
             out.push((n, a));
         }
@@ -1176,7 +1176,7 @@ impl Rt {
             (
                 "name".into(),
                 AttrDef {
-                    kind: "string".into(),
+                    kind: crate::model::AttrKind::String,
                     default: None,
                     mandatory: false,
                     values: vec![],
@@ -4472,6 +4472,68 @@ my_ext = _make_ext()
         assert!(
             err_bzl_init.contains("existing_rule() can only be used while evaluating a BUILD file"),
             "unexpected error for nested bzl init existing_rule: {err_bzl_init}"
+        );
+    }
+
+    #[test]
+    fn extension_calls_into_plain_bzl_closures_using_native_provider_and_platform_common() {
+        // Plain `.bzl` files (no extension machinery) load through the package loader; their closures
+        // later run inside a module extension (rules_ruby's `native.existing_rules()` guard,
+        // rules_android's `provider()` constructor, rules_ruby's `platform_common.ToolchainInfo`).
+        let base = tmpdir("plain_bzl_closures");
+        let ws = base.join("ws");
+        write(&ws, "BUILD.bazel", "");
+        write(
+            &ws,
+            "lib.bzl",
+            concat!(
+                "P = provider(fields = {'a': 'doc'})\n",
+                "def describe(name):\n",
+                "    guard = name in native.existing_rules().values()\n",
+                "    return '%s|%s' % (guard, P(a = name).a)\n",
+            ),
+        );
+        write(
+            &ws,
+            "ext.bzl",
+            concat!(
+                "load(':lib.bzl', 'describe')\n",
+                "def _r(rctx):\n",
+                "    rctx.file('BUILD.bazel', '')\n",
+                "    rctx.file('out.txt', rctx.attr.body)\n",
+                "r = repository_rule(\n",
+                "    implementation = _r,\n",
+                "    attrs = {'body': attr.string(), 'tc': attr.label(providers = [platform_common.ToolchainInfo])},\n",
+                ")\n",
+                "def _e(mctx):\n",
+                "    r(name = 'gen', body = describe('x').split('|')[0] + '|' + describe('x').split('|')[1])\n",
+                "ext = module_extension(implementation = _e)\n",
+            ),
+        );
+        write(
+            &ws,
+            "MODULE.bazel",
+            concat!(
+                "module(name = 'root')\n",
+                "ext = use_extension('//:ext.bzl', 'ext')\n",
+                "use_repo(ext, 'gen')\n",
+            ),
+        );
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let rt = Rt::new(
+            ExternalOptions {
+                output_base: base.join("ob"),
+                workspace_root: ws,
+                client_env: std::env::vars().collect(),
+                ..Default::default()
+            },
+            res,
+        );
+        let dir = rt.fetch_repo("+ext+gen").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("out.txt")).unwrap(),
+            "False|x"
         );
     }
 

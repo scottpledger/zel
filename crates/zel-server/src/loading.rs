@@ -943,7 +943,7 @@ mod tests {
                 .unwrap();
             fs.write_file(&path, c.as_bytes()).unwrap();
         }
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: ws,
             output_base: ob,
             install_base: PathFragment::create(&format!("/tmp/ib-loading-{uniq}")),
@@ -1661,7 +1661,7 @@ mod tests {
         }
 
         let fs: Arc<dyn FileSystem> = Arc::new(zel_vfs::LocalFileSystem::default());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: PathFragment::create(ws_dir.to_str().unwrap()),
             output_base: PathFragment::create(ob_dir.to_str().unwrap()),
             install_base: PathFragment::create(base.join("ib").to_str().unwrap()),
@@ -1834,7 +1834,7 @@ mod tests {
         let marker = external.join("marker");
         std::fs::write(&marker, "source").unwrap();
         let fragment = |path: &std::path::Path| PathFragment::create(path.to_str().unwrap());
-        let dirs = BlazeDirectories {
+        let dirs = ServerDirectories {
             workspace_dir: fragment(&workspace),
             output_base: fragment(&output),
             install_base: fragment(&base.join("install")),
