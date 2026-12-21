@@ -243,12 +243,12 @@ message!(
 message!(
     /// `build.bazel.remote.asset.v1.FetchBlobRequest`.
     FetchBlobRequest {
-        1 timeout: Option<Duration>,
-        2 oldest_content_accepted: Option<Timestamp>,
-        3 uris: Vec<String>,
-        4 qualifiers: Vec<Qualifier>,
-        5 digest_function: i32,
-        9 instance_name: String,
+        1 instance_name: String,
+        2 timeout: Option<Duration>,
+        3 oldest_content_accepted: Option<Timestamp>,
+        4 uris: Vec<String>,
+        5 qualifiers: Vec<Qualifier>,
+        6 digest_function: i32,
     }
 );
 message!(

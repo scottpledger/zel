@@ -1478,9 +1478,17 @@ impl RemoteOptions {
         let Some(client) = self.build_client(tool_invocation_id)? else {
             return Ok(None);
         };
-        let asset = self.channel_for(endpoint, &self.downloader_headers)?;
+        // `RemoteModule`: the cache channel serves the downloader when both name the same
+        // endpoint; the downloader headers are attached to each call either way.
+        let asset = if self.remote_cache.as_deref() == Some(endpoint.as_str()) {
+            client.cache_channel().clone()
+        } else {
+            self.channel_for(endpoint, &[])?
+        };
+        let headers = collapse_headers(&self.downloader_headers);
         Ok(Some(crate::remote_downloader::RemoteDownloader::new(
             asset,
+            headers,
             Arc::new(client),
             self.remote_instance_name.clone(),
             self.digest_fn,

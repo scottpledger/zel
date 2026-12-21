@@ -49,6 +49,8 @@ pub struct FetchParams {
 
 pub struct RemoteDownloader {
     asset: Arc<Channel>,
+    /// `--remote_downloader_header`, sent with every call (`newDownloaderHeadersInterceptor`).
+    headers: Vec<(String, String)>,
     client: Arc<ReapiClient>,
     instance_name: String,
     digest_fn: DigestFn,
@@ -68,6 +70,7 @@ impl RemoteDownloader {
     /// `asset` is the Remote Asset endpoint's channel; blobs are read through `client`'s cache.
     pub fn new(
         asset: Arc<Channel>,
+        headers: Vec<(String, String)>,
         client: Arc<ReapiClient>,
         instance_name: String,
         digest_fn: DigestFn,
@@ -75,6 +78,7 @@ impl RemoteDownloader {
     ) -> Self {
         Self {
             asset,
+            headers,
             client,
             instance_name,
             digest_fn,
@@ -108,7 +112,7 @@ impl RemoteDownloader {
         };
         let response: FetchBlobResponse =
             self.client
-                .call_unary(&self.asset, FETCH_BLOB, &request, &meta)?;
+                .call_unary(&self.asset, FETCH_BLOB, &request, &meta, &self.headers)?;
         let status = response.status.clone().unwrap_or_default();
         if status.code != code::OK {
             return Err(RemoteError::Grpc(GrpcStatus::new(
@@ -186,6 +190,7 @@ mod tests {
         let client = ReapiClient::new(channel(), None, ReapiConfig::default());
         RemoteDownloader::new(
             channel(),
+            vec![("x-dl".to_string(), "1".to_string())],
             Arc::new(client),
             "inst".into(),
             DigestFn::Sha256,
@@ -254,6 +259,23 @@ mod tests {
         let seen = server.fetch_blob_requests();
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].uris, vec!["https://example.com/f.txt"]);
+        let headers = server.last_headers("FetchBlob").unwrap();
+        assert!(
+            headers.iter().any(|(k, v)| k == "x-dl" && v == "1"),
+            "{headers:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_blob_request_uses_the_remote_asset_field_numbers() {
+        let r = FetchBlobRequest {
+            instance_name: "i".into(),
+            uris: vec!["u".into()],
+            digest_function: 1,
+            ..Default::default()
+        };
+        // instance_name = 1, uris = 4, digest_function = 6.
+        assert_eq!(r.encode_to_vec(), [0x0a, 1, b'i', 0x22, 1, b'u', 0x30, 1]);
     }
 
     #[test]
