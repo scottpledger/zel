@@ -597,6 +597,8 @@ pub struct RemoteOptions {
     pub remote_cache_lease_extension: bool,
     pub scrubbing_config: Option<String>,
     pub grpc_log: Option<String>,
+    /// `--remote_grpc_service_config` JSON file (replaces the `--remote_timeout` config).
+    pub grpc_service_config: Option<String>,
     pub capture_corrupted_outputs: Option<String>,
     pub guard_against_concurrent_changes: bool,
     pub build_request_id: Option<String>,
@@ -667,6 +669,7 @@ impl Default for RemoteOptions {
             remote_cache_lease_extension: false,
             scrubbing_config: None,
             grpc_log: None,
+            grpc_service_config: None,
             capture_corrupted_outputs: None,
             guard_against_concurrent_changes: false,
             build_request_id: None,
@@ -1133,6 +1136,9 @@ impl RemoteOptions {
         o.scrubbing_config = src
             .last("experimental_remote_scrubbing_config")
             .and_then(|v| normalize_path_option(&v));
+        o.grpc_service_config = src
+            .last("remote_grpc_service_config")
+            .and_then(|v| normalize_path_option(&v));
         o.grpc_log = src
             .last("remote_grpc_log")
             .or_else(|| src.last("experimental_remote_grpc_log"))
@@ -1168,6 +1174,7 @@ impl RemoteOptions {
                 ));
             }
         }
+        self.load_service_config()?;
         for pat in &self.download_regex {
             zel_util::java_regex::Regex::new(&format!("(?s){pat}"))
                 .map_err(|e| format!("While parsing option --remote_download_regex={pat}: {e}"))?;
@@ -1208,6 +1215,7 @@ impl RemoteOptions {
             digest_fn: self.digest_fn,
             timeout: self.timeout,
             download_idle_timeout: self.grpc_download_idle_timeout,
+            service_config_timeouts: self.grpc_service_config.is_some(),
             retry: self.retry_policy(),
             tool_invocation_id: tool_invocation_id.to_string(),
             correlated_invocations_id: self
@@ -1380,8 +1388,21 @@ impl RemoteOptions {
                 },
             )
             .with_keepalive(self.grpc_keepalive)
+            .with_service_config(self.load_service_config()?)
             .with_grpc_log(grpc_log),
         ))
+    }
+
+    /// Loads `--remote_grpc_service_config` (`None` when the flag is unset).
+    fn load_service_config(
+        &self,
+    ) -> Result<Option<Arc<crate::service_config::ServiceConfig>>, String> {
+        let Some(path) = &self.grpc_service_config else {
+            return Ok(None);
+        };
+        crate::service_config::ServiceConfig::load(path)
+            .map(|c| Some(Arc::new(c)))
+            .map_err(|e| format!("Invalid --remote_grpc_service_config: {e}"))
     }
 
     /// Opens `--remote_grpc_log` once per command (`None` when the flag is unset).
@@ -1732,6 +1753,29 @@ mod tests {
         assert_eq!(o.download_symlink_template, "/cas/{hash}-{size_bytes}");
         let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
         assert!(o.download_symlink_template.is_empty());
+    }
+
+    #[test]
+    fn grpc_service_config_option_loads_validates_and_replaces_remote_timeout() {
+        let dir = std::env::temp_dir().join(format!("zel-svc-opt-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let good = dir.join("good.json");
+        std::fs::write(&good, br#"{"methodConfig":[{"name":[{}],"timeout":"9s"}]}"#).unwrap();
+        let flag = format!("--remote_grpc_service_config={}", good.display());
+        let o = RemoteOptions::from_source(&options_from_args(&[flag.as_str()])).unwrap();
+        assert_eq!(o.grpc_service_config.as_deref(), good.to_str());
+        assert!(o.reapi_config("i").service_config_timeouts);
+        assert!(o.validate().is_ok());
+        let o = RemoteOptions::from_source(&options_from_args(&[])).unwrap();
+        assert!(!o.reapi_config("i").service_config_timeouts);
+
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, br#"{"retryThrottling":{}}"#).unwrap();
+        let flag = format!("--remote_grpc_service_config={}", bad.display());
+        let e = RemoteOptions::from_source(&options_from_args(&[flag.as_str()])).unwrap_err();
+        assert!(e.contains("Invalid --remote_grpc_service_config"), "{e}");
+        assert!(e.contains("unsupported field 'retryThrottling'"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
