@@ -162,3 +162,48 @@ fn a_missing_image_is_an_execution_failure() {
     // The docker client was never started.
     assert!(!Path::new(&f.log).exists());
 }
+
+#[test]
+fn tool_runfiles_are_copied_not_linked() {
+    let f = fixture("runfiles", "img:1");
+    let er = f.root.join("execroot/ws");
+    std::fs::create_dir_all(er.join("tool.runfiles/_main")).unwrap();
+    std::os::unix::fs::symlink(
+        er.join("pkg/in.txt"),
+        er.join("tool.runfiles/_main/data.txt"),
+    )
+    .unwrap();
+    std::fs::write(
+        er.join("tool.runfiles_manifest"),
+        "_main/data.txt pkg/in.txt\n",
+    )
+    .unwrap();
+    let mut s = spawn(
+        "test ! -L tool.runfiles/_main/data.txt && test ! -L tool.runfiles_manifest && cat tool.runfiles/_main/data.txt > out/o.txt",
+        &[],
+        &["out/o.txt"],
+    );
+    s.tool_inputs = vec![PathFragment::create("tool")];
+    let res = f.runner.exec(&s).unwrap();
+    assert_eq!(
+        res.status,
+        SpawnStatus::Success,
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(er.join("out/o.txt")).unwrap(),
+        "data"
+    );
+}
+
+#[test]
+fn a_timed_out_spawn_removes_its_container() {
+    let f = fixture("timeout", "img:1");
+    let mut s = spawn("sleep 30", &[], &[]);
+    s.execution_info.insert("timeout".into(), "1".into());
+    let res = f.runner.exec(&s).unwrap();
+    assert_eq!(res.status, SpawnStatus::Timeout);
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    assert!(log.contains("rm -fv zel-"), "{log}");
+}

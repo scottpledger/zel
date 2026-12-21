@@ -276,7 +276,12 @@ fn resolve_docker(
     if !sandbox_docker::is_supported(&client, env, &cwd, verbose) {
         return None;
     }
-    options.client = client;
+    // The client runs with other working directories than this probe.
+    options.client = if client.is_absolute() {
+        client
+    } else {
+        cwd.join(client)
+    };
     Some(options)
 }
 

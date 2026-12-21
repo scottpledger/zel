@@ -205,9 +205,17 @@ pub fn is_supported(
     }
 }
 
-fn image_map() -> &'static Mutex<HashMap<String, String>> {
-    static M: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+/// One slot per base image, so that building one image does not block spawns of others.
+type ImageSlot = std::sync::Arc<Mutex<Option<String>>>;
+
+fn image_slot(base_image: &str) -> ImageSlot {
+    static M: OnceLock<Mutex<HashMap<String, ImageSlot>>> = OnceLock::new();
     M.get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entry(base_image.to_string())
+        .or_default()
+        .clone()
 }
 
 /// The Dockerfile that adds the host user to `image` (`getOrCreateCustomizedImage`).
@@ -302,10 +310,11 @@ pub fn get_or_create_customized_image(
     if !options.use_customized_images || (uid == 0 && gid == 0) || !cfg!(target_os = "linux") {
         return Ok(base_image.to_string());
     }
-    let mut map = image_map()
+    let slot = image_slot(base_image);
+    let mut built = slot
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some(i) = map.get(base_image) {
+    if let Some(i) = built.as_ref() {
         return Ok(i.clone());
     }
     eprintln!("INFO: Preparing Docker image {base_image} for use...");
@@ -322,7 +331,7 @@ pub fn get_or_create_customized_image(
         client_env,
         exec_root,
     )?;
-    map.insert(base_image.to_string(), id.clone());
+    *built = Some(id.clone());
     Ok(id)
 }
 

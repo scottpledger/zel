@@ -1909,18 +1909,31 @@ pub fn resolve_additional_mounts(
 /// `HardlinkedSandboxedSpawn.copyFile`: resolves symlinks, hardlinks regular files (falling back
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
-/// Copies a sandbox input (a file, or a directory tree) to `dest`.
+/// Copies a sandbox input (a file, or a directory tree) to `dest`, following symlinks. A symlink
+/// that leads back into the directory being copied is an error instead of endless recursion.
 fn copy_input(src: &Path, dest: &Path) -> io::Result<()> {
-    if src.is_dir() {
-        std::fs::create_dir_all(dest)?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            copy_input(&entry.path(), &dest.join(entry.file_name()))?;
+    fn go(src: &Path, dest: &Path, ancestors: &mut Vec<PathBuf>) -> io::Result<()> {
+        if src.is_dir() {
+            let real = std::fs::canonicalize(src)?;
+            if ancestors.contains(&real) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("symlink cycle at {}", src.display()),
+                ));
+            }
+            ancestors.push(real);
+            std::fs::create_dir_all(dest)?;
+            for entry in std::fs::read_dir(src)? {
+                let entry = entry?;
+                go(&entry.path(), &dest.join(entry.file_name()), ancestors)?;
+            }
+            ancestors.pop();
+            Ok(())
+        } else {
+            std::fs::copy(src, dest).map(|_| ())
         }
-        Ok(())
-    } else {
-        std::fs::copy(src, dest).map(|_| ())
     }
+    go(src, dest, &mut Vec::new())
 }
 
 fn materialize_hardlinked_input(
@@ -2507,11 +2520,13 @@ impl SandboxRunner {
             let rf_src = self.exec_root.join(&rf_rel);
             if rf_src.is_dir() {
                 let rf_dest = sandbox_exec_root.join(&rf_rel);
-                io_context(
-                    stage_runfiles_dir(&rf_src, &rf_dest),
-                    "staging runfiles tree",
-                    &rf_dest,
-                )?;
+                // Links to the host would dangle inside the Docker container.
+                let staged = if self.kind == SandboxKind::Docker {
+                    copy_input(&rf_src, &rf_dest)
+                } else {
+                    stage_runfiles_dir(&rf_src, &rf_dest)
+                };
+                io_context(staged, "staging runfiles tree", &rf_dest)?;
             }
             let mf_rel = format!("{ps}.runfiles_manifest");
             let mf_src = self.exec_root.join(&mf_rel);
@@ -2520,7 +2535,14 @@ impl SandboxRunner {
                 if let Some(p) = mf_dest.parent() {
                     std::fs::create_dir_all(p)?;
                 }
-                if std::fs::symlink_metadata(&mf_dest).is_err() {
+                if std::fs::symlink_metadata(&mf_dest).is_err() && self.kind == SandboxKind::Docker
+                {
+                    io_context(
+                        std::fs::copy(&mf_src, &mf_dest),
+                        "copying runfiles manifest",
+                        &mf_dest,
+                    )?;
+                } else if std::fs::symlink_metadata(&mf_dest).is_err() {
                     #[cfg(unix)]
                     let _ = std::os::unix::fs::symlink(&mf_src, &mf_dest);
                     #[cfg(windows)]
@@ -3070,7 +3092,13 @@ impl SandboxRunner {
         // A cancelled or failed `docker run` can leave a container that was created but never
         // started; `--rm` does not remove those.
         if let (Some(container), Some(docker)) = (&docker_container, &self.options.docker) {
-            if !matches!(&outcome, Ok(o) if !o.cancelled) {
+            let ran_to_completion = matches!(
+                &outcome,
+                Ok(o) if !o.cancelled
+                    && !o.timed_out
+                    && !matches!(o.termination, Termination::Exited(137 | 142 | 143) | Termination::Signaled(_))
+            );
+            if !ran_to_completion {
                 crate::docker::remove_containers(
                     &docker.client,
                     std::slice::from_ref(container),
@@ -3436,6 +3464,23 @@ mod tests {
             execution_info: BTreeMap::new(),
             ..Default::default()
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_input_copies_trees_and_rejects_symlink_cycles() {
+        let root = tmp("copy-input");
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/f.txt"), "x").unwrap();
+        copy_input(&src, &root.join("dest")).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dest/sub/f.txt")).unwrap(),
+            "x"
+        );
+        std::os::unix::fs::symlink(&src, src.join("sub/loop")).unwrap();
+        let err = copy_input(&src, &root.join("dest2")).unwrap_err();
+        assert!(err.to_string().contains("symlink cycle"), "{err}");
     }
 
     #[test]
