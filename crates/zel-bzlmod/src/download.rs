@@ -1394,6 +1394,8 @@ pub struct Downloader {
     pub cache_hardlinks: bool,
     pub credential_helpers: Vec<(String, PathBuf)>,
     pub client_env: BTreeMap<String, String>,
+    /// `--experimental_remote_downloader`.
+    pub remote_downloader: Option<Arc<dyn crate::remote_downloader::RemoteDownloader>>,
     #[cfg(test)]
     pub(crate) extra_root_certs: Option<Vec<Vec<u8>>>,
     #[cfg(test)]
@@ -1416,6 +1418,7 @@ impl std::fmt::Debug for Downloader {
             .field("cache_hardlinks", &self.cache_hardlinks)
             .field("credential_helpers", &self.credential_helpers)
             .field("client_env", &self.client_env)
+            .field("remote_downloader", &self.remote_downloader)
             .finish()
     }
 }
@@ -1436,6 +1439,7 @@ impl Default for Downloader {
             cache_hardlinks: false,
             credential_helpers: Vec::new(),
             client_env: BTreeMap::new(),
+            remote_downloader: None,
             #[cfg(test)]
             extra_root_certs: None,
             #[cfg(test)]
@@ -1624,6 +1628,50 @@ impl Downloader {
             ));
         }
 
+        // `DownloadManager` hands the download to `GrpcRemoteDownloader` when
+        // `--experimental_remote_downloader` is set; `file:` URLs never use it, and it falls back
+        // to the HTTP downloader on failure only with `--experimental_remote_downloader_local_fallback`.
+        if let Some(rd) = &self.remote_downloader {
+            if !urls.iter().any(|u| u.starts_with("file:")) {
+                match self.remote_download(rd.as_ref(), &urls, req, checksum.as_ref(), &context) {
+                    Ok(data) => {
+                        if req.output.is_dir() {
+                            return Err(format!("{} (Is a directory)", req.output.display()));
+                        }
+                        self.write_output(&req.output, &data, req.executable)?;
+                        if let Some(cache) = &self.repo_cache {
+                            let key = match &checksum {
+                                Some(c) => c.clone(),
+                                None => Checksum {
+                                    algorithm: Algorithm::Sha256,
+                                    digest: crate::hash::sha256(&data).to_vec(),
+                                },
+                            };
+                            if let Err(e) = cache.put(&key, &data, &req.canonical_id) {
+                                eprintln!(
+                                    "WARNING: Failed to copy {} to repository cache: {}",
+                                    req.output.display(),
+                                    e
+                                );
+                            }
+                        }
+                        return finish(&data, main_url.clone(), false);
+                    }
+                    Err(e) if rd.local_fallback() => {
+                        eprintln!("WARNING: Remote Cache: {e}");
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "Error downloading [{}] to {}: {}",
+                            urls.join(", "),
+                            req.output.display(),
+                            e
+                        ));
+                    }
+                }
+            }
+        }
+
         let mut attempt = 0u32;
         let mut wait = if self.retry_max_timeout.is_zero() {
             self.retry_wait
@@ -1722,6 +1770,50 @@ impl Downloader {
                 last_err
             ));
         }
+    }
+
+    /// `GrpcRemoteDownloader.download`: asks the remote downloader for the file and verifies the
+    /// checksum of what it returns.
+    fn remote_download(
+        &self,
+        rd: &dyn crate::remote_downloader::RemoteDownloader,
+        urls: &[String],
+        req: &DownloadRequest,
+        checksum: Option<&Checksum>,
+        context: &str,
+    ) -> Result<Vec<u8>, String> {
+        let mut fetch = crate::remote_downloader::RemoteFetch {
+            urls: urls.to_vec(),
+            headers: req
+                .headers
+                .iter()
+                .map(|(k, v)| (k.clone(), vec![v.clone()]))
+                .collect(),
+            checksum_sri: checksum.map(Checksum::to_integrity),
+            canonical_id: req.canonical_id.clone(),
+            context: context.to_string(),
+            ..Default::default()
+        };
+        if rd.propagate_credentials() {
+            for url in urls {
+                let credentials = match Url::parse(url) {
+                    Ok(parsed) => self
+                        .headers_for(url, req, &parsed)
+                        .map_err(|e| e.msg)?
+                        .into_iter()
+                        // Only what the credentials add on top of the request's own headers.
+                        .filter(|(k, v)| req.headers.get(k) != Some(v))
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                fetch.url_credentials.push(credentials);
+            }
+        }
+        let data = rd.download(&fetch)?;
+        if let Some(c) = checksum {
+            c.verify(&data)?;
+        }
+        Ok(data)
     }
 
     fn set_mode(&self, p: &Path, exec: bool) -> Result<(), String> {
@@ -2914,6 +3006,116 @@ mod tests {
                 .to_url_string(),
             "https://lol.example/b"
         );
+    }
+
+    #[derive(Debug)]
+    struct MockRemoteDownloader {
+        result: Result<Vec<u8>, String>,
+        fallback: bool,
+        propagate: bool,
+        seen: Mutex<Vec<crate::remote_downloader::RemoteFetch>>,
+    }
+
+    impl crate::remote_downloader::RemoteDownloader for MockRemoteDownloader {
+        fn download(&self, f: &crate::remote_downloader::RemoteFetch) -> Result<Vec<u8>, String> {
+            self.seen.lock().unwrap().push(f.clone());
+            self.result.clone()
+        }
+        fn local_fallback(&self) -> bool {
+            self.fallback
+        }
+        fn propagate_credentials(&self) -> bool {
+            self.propagate
+        }
+    }
+
+    fn mock(result: Result<Vec<u8>, String>, fallback: bool) -> Arc<MockRemoteDownloader> {
+        Arc::new(MockRemoteDownloader {
+            result,
+            fallback,
+            propagate: false,
+            seen: Mutex::new(Vec::new()),
+        })
+    }
+
+    #[test]
+    fn remote_downloader_serves_the_download_and_receives_checksum_and_canonical_id() {
+        let d = tmpdir("remote_dl_ok");
+        let rd = mock(Ok(b"hello".to_vec()), false);
+        let dl = Downloader {
+            remote_downloader: Some(rd.clone()),
+            ..quick()
+        };
+        // The URL is unreachable: only the remote downloader can serve it.
+        let mut r = req(vec!["http://127.0.0.1:1/f.txt".into()], d.join("out/f.txt"));
+        r.sha256 = sha256_hex(b"hello");
+        r.canonical_id = "cid".into();
+        r.headers.insert("Accept".into(), "x".into());
+        let res = dl.download(&r).unwrap();
+        assert_eq!(fs::read(d.join("out/f.txt")).unwrap(), b"hello");
+        assert_eq!(res.url, "http://127.0.0.1:1/f.txt");
+        let seen = rd.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].canonical_id, "cid");
+        assert_eq!(
+            seen[0].checksum_sri.as_deref(),
+            Some(format!("sha256-{}", base64_encode(&crate::hash::sha256(b"hello"))).as_str())
+        );
+        assert_eq!(seen[0].headers["Accept"], vec!["x"]);
+    }
+
+    #[test]
+    fn remote_downloader_failure_is_an_error_unless_local_fallback_is_enabled() {
+        let d = tmpdir("remote_dl_fail");
+        let failing = |fallback| {
+            Arc::new(MockRemoteDownloader {
+                result: Err("boom".into()),
+                fallback,
+                propagate: false,
+                seen: Mutex::new(Vec::new()),
+            })
+        };
+        let (port, _) = serve(1, |_, _| {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nlocal".to_vec()
+        });
+        let url = format!("http://127.0.0.1:{port}/f.txt");
+
+        let strict = Downloader {
+            remote_downloader: Some(failing(false)),
+            ..quick()
+        };
+        let err = strict
+            .download(&req(vec![url.clone()], d.join("a/f.txt")))
+            .unwrap_err();
+        assert!(err.contains("boom"), "{err}");
+
+        let lenient = Downloader {
+            remote_downloader: Some(failing(true)),
+            ..quick()
+        };
+        lenient
+            .download(&req(vec![url], d.join("b/f.txt")))
+            .unwrap();
+        assert_eq!(fs::read(d.join("b/f.txt")).unwrap(), b"local");
+    }
+
+    #[test]
+    fn remote_downloader_is_skipped_for_file_urls_and_checksum_mismatches_fail() {
+        let d = tmpdir("remote_dl_file");
+        fs::write(d.join("src.txt"), b"hello").unwrap();
+        let rd = mock(Ok(b"nope".to_vec()), false);
+        let dl = Downloader {
+            remote_downloader: Some(rd.clone()),
+            ..quick()
+        };
+        dl.download(&req(vec![file_url(&d.join("src.txt"))], d.join("o/f.txt")))
+            .unwrap();
+        assert!(rd.seen.lock().unwrap().is_empty());
+
+        let mut r = req(vec!["http://127.0.0.1:1/x".into()], d.join("o/g.txt"));
+        r.sha256 = sha256_hex(b"hello");
+        assert!(dl.download(&r).is_err());
+        assert!(!d.join("o/g.txt").exists());
     }
 
     #[test]

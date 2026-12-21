@@ -375,6 +375,7 @@ impl BzlmodConfig {
             .map(PathBuf::from)
             .unwrap_or_else(|| workspace.to_path_buf());
         crate::remote_repo_cache::configure(output_base, parsed);
+        crate::remote_downloader::configure(output_base, parsed);
         let user_home = resolve_user_home(&client_env);
         let windows_mode = cfg!(windows);
         let abs = |p: &str| -> PathBuf {
