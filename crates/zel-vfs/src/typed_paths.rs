@@ -61,7 +61,7 @@ macro_rules! relative_path_newtype {
                 if child.is_absolute() {
                     return Err(format!("cannot join absolute path: {child}"));
                 }
-                Ok(Self(self.0.get_relative(&child)))
+                Self::new(self.0.get_relative(&child))
             }
 
             pub fn parent(&self) -> Option<Self> {
@@ -100,8 +100,10 @@ relative_path_newtype!(
 
 impl RootRelativePath {
     /// The exec path of this artifact given its root's exec prefix (empty for source roots).
-    pub fn to_exec_path(&self, root_exec_path: &ExecPath) -> ExecPath {
-        ExecPath(root_exec_path.0.get_relative(&self.0))
+    ///
+    /// Fails if joining would produce an absolute path (e.g. a bare drive like `C:` as prefix).
+    pub fn to_exec_path(&self, root_exec_path: &ExecPath) -> Result<ExecPath, String> {
+        ExecPath::new(root_exec_path.0.get_relative(&self.0))
     }
 }
 
@@ -129,10 +131,23 @@ mod tests {
         let rr = RootRelativePath::parse("pkg/out.txt").unwrap();
         let root = ExecPath::parse("bazel-out/k8-fastbuild/bin").unwrap();
         assert_eq!(
-            rr.to_exec_path(&root).as_str(),
+            rr.to_exec_path(&root).unwrap().as_str(),
             "bazel-out/k8-fastbuild/bin/pkg/out.txt"
         );
-        assert_eq!(rr.to_exec_path(&ExecPath::empty()).as_str(), "pkg/out.txt");
+        assert_eq!(
+            rr.to_exec_path(&ExecPath::empty()).unwrap().as_str(),
+            "pkg/out.txt"
+        );
+    }
+
+    #[test]
+    fn join_never_yields_absolute() {
+        let drive = RootRelativePath::new(PathFragment::create_already_normalized("C:")).unwrap();
+        assert!(drive.join("x").is_err());
+        let rr = RootRelativePath::parse("x").unwrap();
+        assert!(rr
+            .to_exec_path(&ExecPath::new(PathFragment::create_already_normalized("C:")).unwrap())
+            .is_err());
     }
 
     #[test]
