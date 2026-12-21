@@ -31,6 +31,7 @@ mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod remote_repo_cache;
 mod result_printer;
 mod scl_config;
 mod skymeld;
@@ -742,6 +743,7 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        remote_repo_cache::install();
         let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
@@ -851,6 +853,7 @@ impl BlazeRuntime {
             .iter()
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
+        zel_bzlmod::remote_repo_cache::set_enabled_from_startup_options(&startup);
         // `CommandLogModule`: tee the command's output into `command.log` while it runs.
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
