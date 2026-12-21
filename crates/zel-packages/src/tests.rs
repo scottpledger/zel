@@ -808,6 +808,46 @@ fn bzl_load_errors() {
         ),
         "{e}"
     );
+    // A label in a directory that is not a package, inside an enclosing package.
+    let ws = Ws::new(&[
+        ("BUILD", "load('//a/b:c.bzl', 'x')"),
+        ("a/BUILD", ""),
+        ("a/b/c.bzl", "x = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "Label '//a/b:c.bzl' is invalid because 'a/b' is not a package; perhaps you meant to put the colon here: '//a:b/c.bzl'?"
+        ),
+        "{e}"
+    );
+    // A label whose own package does not exist but whose file lives in a package below it.
+    let ws = Ws::new(&[
+        ("BUILD", "load('//x:y/z.bzl', 'v')"),
+        ("x/y/BUILD", ""),
+        ("x/y/z.bzl", "v = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "Label '//x:y/z.bzl' is invalid because 'x/y' is a subpackage; perhaps you meant to put the colon here: '//x/y:z.bzl'?"
+        ),
+        "{e}"
+    );
+    // A cycle reached through the prelude starts at the package's BUILD file, then the prelude.
+    let ws = Ws::new(&[
+        ("BUILD", ""),
+        ("tools/build_rules/prelude_bazel", "load('//:a.bzl', 'x')\n"),
+        ("a.bzl", "load(':b.bzl', 'y')\nx = 1\n"),
+        ("b.bzl", "load(':a.bzl', 'x')\ny = 1\n"),
+    ]);
+    let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains(
+            "cycle detected in extension files: \n    /BUILD\n    //tools/build_rules:prelude_bazel\n.-> //:a.bzl\n|   //:b.bzl\n`-- //:a.bzl"
+        ),
+        "{e}"
+    );
     // A cached cycle failure is not replayed with another package's BUILD path.
     let ws = Ws::new(&[
         ("BUILD", "load(':a.bzl', 'x')"),
@@ -835,7 +875,18 @@ fn bzl_load_errors() {
         ("BUILD", "load('//nopkg:a.bzl', 'x')"),
         ("nopkg/a.bzl", "x=1"),
     ]);
+    // The root package encloses `nopkg`, so Bazel reports the label crossing a package boundary.
     let e = load_errors(&ws, "").join("\n");
+    assert!(
+        e.contains("Label '//nopkg:a.bzl' is invalid because 'nopkg' is not a package; perhaps you meant to put the colon here: '//:nopkg/a.bzl'?"),
+        "{e}"
+    );
+    // With no enclosing package at all, the file simply has no package.
+    let ws = Ws::new(&[
+        ("p/BUILD", "load('//nopkg:a.bzl', 'x')"),
+        ("nopkg/a.bzl", "x=1"),
+    ]);
+    let e = load_errors(&ws, "p").join("\n");
     assert!(e.contains("Every .bzl file must have a corresponding package, but '//nopkg:a.bzl' does not have one."), "{e}");
     // load crossing a package boundary
     let ws = Ws::new(&[
