@@ -2972,6 +2972,48 @@ impl PackageLoader {
                 return Err(herr(ctx, type_mismatch("doc", v, "string or NoneType", &fname)));
             }
         }
+        // `StarlarkAttrModule.createAttributeDescriptor`: a materializer replaces the value, so it
+        // excludes the parameters that would also provide one.
+        if let Some(m) = kw
+            .get("materializer")
+            .filter(|m| !matches!(m, Value::None) && self.cfg.experimental_dormant_deps)
+        {
+            if !matches!(m, Value::UserFunction(_)) {
+                return Err(herr(
+                    ctx,
+                    format!(
+                        "Expected a function in 'materializer' parameter, got '{}'",
+                        m.type_name()
+                    ),
+                ));
+            }
+            let default_set = match kw.get("default") {
+                None | Some(Value::None) => false,
+                // `attr.label_list` defaults to `[]`; `attr.label` defaults to `None`.
+                Some(Value::List(l)) if kind == "label_list" => {
+                    !l.lock().unwrap().elements.is_empty()
+                }
+                Some(_) => true,
+            };
+            if default_set {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'default' parameters are incompatible",
+                ));
+            }
+            if matches!(kw.get("mandatory"), Some(Value::Bool(true))) {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'mandatory' parameters are incompatible",
+                ));
+            }
+            if matches!(kw.get("configurable"), Some(v) if !matches!(v, Value::None)) {
+                return Err(herr(
+                    ctx,
+                    "The 'materializer' and 'configurable' parameters are incompatible",
+                ));
+            }
+        }
         if matches!(kw.get("executable"), Some(Value::Bool(true))) && !kw.contains_key("cfg") {
             return Err(herr(
                 ctx,
@@ -3930,7 +3972,8 @@ impl PackageLoader {
         let own_exec = bool_kw("executable")?;
         let output_to_genfiles = bool_kw("output_to_genfiles")?;
         let skylark_testable = bool_kw("_skylark_testable")?;
-        let _ = bool_kw("dependency_resolution_rule")?;
+        let dependency_resolution_rule = bool_kw("dependency_resolution_rule")?;
+        let is_materializer_rule = bool_kw("_materializer_rule")?;
         let raw_extendable = match kw.get("extendable") {
             None | Some(Value::None) => None,
             Some(Value::Bool(b)) => Some(*b),
@@ -4183,6 +4226,7 @@ impl PackageLoader {
         }
         let executable = own_exec || parent_exec || test;
         let mut attrs = parent_attrs;
+        let mut dormant_attrs: Vec<String> = Vec::new();
         if let Some(a) = kw.get("attrs") {
             let Value::Dict(d) = a else {
                 return Err(herr(ctx, type_mismatch("attrs", a, "dict", "rule")));
@@ -4201,7 +4245,47 @@ impl PackageLoader {
                         ));
                     }
                 }
-                let parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                let mut parsed = self.attr_from_value(&k, &v, owner).map_err(|e| herr(ctx, e))?;
+                if let Some(s) = resolve_attr_struct(&v)
+                    .ok()
+                    .filter(|_| self.cfg.experimental_dormant_deps)
+                {
+                    let materializing = s
+                        .fields
+                        .get("materializer")
+                        .is_some_and(|m| !matches!(m, Value::None));
+                    if materializing && !k.starts_with('_') {
+                        return Err(herr(ctx, format!("When an attribute value is a function, the attribute must be private (i.e. start with '_'). Found '{k}'")));
+                    }
+                    let is_dependency = !parsed.dormant
+                        && matches!(
+                            parsed.ty,
+                            AttrType::Label
+                                | AttrType::LabelList
+                                | AttrType::LabelKeyedStringDict
+                                | AttrType::StringKeyedLabelDict
+                                | AttrType::LabelListDict
+                        );
+                    if dependency_resolution_rule && materializing {
+                        return Err(herr(
+                            ctx,
+                            format!("attribute '{k}' has a materializer which is not allowed on rules for dependency resolution"),
+                        ));
+                    }
+                    if dependency_resolution_rule && is_dependency {
+                        if matches!(s.fields.get("for_dependency_resolution"), Some(Value::Bool(false))) {
+                            return Err(herr(
+                                ctx,
+                                format!("attribute '{k}' is explicitly marked as not for dependency resolution, which is disallowed on rules for dependency resolution"),
+                            ));
+                        }
+                        // `nonconfigurable("On a rule used in dependency resolution")`.
+                        parsed.configurable = false;
+                    }
+                }
+                if parsed.dormant {
+                    dormant_attrs.push(k.clone());
+                }
                 if matches!(parsed.computed_default, Some(Value::UserFunction(_))) {
                     if !matches!(parsed.ty, AttrType::Label | AttrType::LabelList) {
                         return Err(herr(ctx, format!("function defaults are not allowed for attribute type '{}'", parsed.ty.name())));
@@ -4219,6 +4303,23 @@ impl PackageLoader {
                     attrs.push(parsed);
                 }
             }
+        }
+        if self.cfg.experimental_dormant_deps
+            && !dormant_attrs.is_empty()
+            && !dependency_resolution_rule
+            && !is_materializer_rule
+        {
+            return Err(herr(
+                ctx,
+                format!(
+                    "Has dormant attributes ({}) but is not marked as allowed in materializers",
+                    dormant_attrs
+                        .iter()
+                        .map(|n| format!("'{n}'"))
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            ));
         }
         if let Some(o) = kw.get("outputs") {
             match o {
