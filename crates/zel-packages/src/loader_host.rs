@@ -3193,6 +3193,17 @@ impl PackageLoader {
         };
         let mut a = Attribute::new(name, ty);
         a.dormant = matches!(kind.as_str(), "dormant_label" | "dormant_label_list");
+        if self.cfg.experimental_dormant_deps {
+            a.materializer = s
+                .fields
+                .get("materializer")
+                .filter(|m| matches!(m, Value::UserFunction(_)))
+                .cloned();
+            a.for_dependency_resolution = matches!(
+                s.fields.get("for_dependency_resolution"),
+                Some(Value::Bool(true))
+            );
+        }
         if let Some(Value::String(doc_str)) = s.fields.get("doc") {
             a.doc = doc_str.clone();
         }
@@ -4281,6 +4292,7 @@ impl PackageLoader {
                         }
                         // `nonconfigurable("On a rule used in dependency resolution")`.
                         parsed.configurable = false;
+                        parsed.for_dependency_resolution = true;
                     }
                 }
                 if parsed.dormant {
