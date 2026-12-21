@@ -4524,7 +4524,7 @@ my_ext = _make_ext()
         let rt = Rt::new(
             ExternalOptions {
                 output_base: base.join("ob"),
-                workspace_root: ws.clone(),
+                workspace_root: ws,
                 client_env: std::env::vars().collect(),
                 ..Default::default()
             },
