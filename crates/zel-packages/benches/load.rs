@@ -6,6 +6,7 @@
 use criterion::{criterion_group, criterion_main, Criterion};
 use std::hint::black_box;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use zel_cmdline::PackageIdentifier;
 use zel_packages::{LoaderConfig, PackageLoader, SimpleRepoResolver};
 use zel_vfs::{FileSystem, InMemoryFileSystem, PathFragment};
@@ -37,7 +38,20 @@ fn bench_load(c: &mut Criterion, name: &str, files: &[(String, String)], pkg: &s
     let loaded = loader.load_package_uncached(&id).unwrap();
     assert!(!loaded.contains_errors, "{:?}", loaded.events);
     c.bench_function(name, |b| {
-        b.iter(|| loader.load_package_uncached(black_box(&id)).unwrap())
+        // Evaluated modules form cycles that only the cycle collector reclaims, so collect after
+        // each iteration, outside the timed region.
+        b.iter_custom(|iters| {
+            let mut total = Duration::ZERO;
+            for _ in 0..iters {
+                let start = Instant::now();
+                drop(black_box(
+                    loader.load_package_uncached(black_box(&id)).unwrap(),
+                ));
+                total += start.elapsed();
+                zel_starlark::gc::collect_unreachable_modules();
+            }
+            total
+        })
     });
 }
 
