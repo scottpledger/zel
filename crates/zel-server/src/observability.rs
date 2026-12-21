@@ -887,9 +887,7 @@ impl ActionListener for ActionObserver {
                 // sandboxed runners) report this machine's short host name.
                 executor_hostname: match &r.executor_hostname {
                     Some(h) => h.clone(),
-                    None if !r.cache_hit
-                        && !r.runner.as_deref().is_some_and(|n| n.starts_with("remote")) =>
-                    {
+                    None if !r.cache_hit && r.runner.as_deref().is_some_and(is_local_runner) => {
                         zel_exec::layout::hostname()
                     }
                     None => String::new(),
@@ -3825,6 +3823,15 @@ impl zel_remote::options::OptionSource for BepRemoteSource<'_> {
 /// path. A symlink back to a directory that is currently being walked is skipped, but a
 /// directory reachable by several non-cyclic paths is listed under each. `None` when a directory
 /// cannot be read or the tree is implausibly deep (a cycle that could not be identified).
+/// Whether a spawn runner executes spawns on this machine: not the remote runner, not a
+/// cache (`disk cache hit`, `remote cache hit`) and not a deduplicated result.
+fn is_local_runner(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with("remote")
+        && name != "disk cache hit"
+        && name != "deduplicated"
+}
+
 fn walk_exec_log_dir(
     root: &std::path::Path,
     digest_fn: &zel_exec::digest::DigestFunction,
@@ -3904,6 +3911,22 @@ mod tests {
     use super::*;
 
     #[cfg(unix)]
+    #[test]
+    fn only_runners_that_execute_here_report_the_local_host() {
+        for local in ["local", "worker", "linux-sandbox", "processwrapper-sandbox"] {
+            assert!(is_local_runner(local), "{local}");
+        }
+        for other in [
+            "",
+            "remote",
+            "remote cache hit",
+            "disk cache hit",
+            "deduplicated",
+        ] {
+            assert!(!is_local_runner(other), "{other}");
+        }
+    }
+
     #[test]
     fn exec_log_dir_walk_terminates_on_symlink_cycles() {
         let root = std::env::temp_dir().join(format!("zel-dirwalk-{}", std::process::id()));
