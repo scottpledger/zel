@@ -3043,6 +3043,10 @@ impl DepResolver for TargetResolver {
         self.aspects.lock().unwrap().get(key).cloned()
     }
 
+    fn report_warnings(&self, lines: &[String]) {
+        self.warnings.lock().unwrap().extend(lines.iter().cloned());
+    }
+
     fn aspect_cache_put(&self, key: String, value: Arc<ConfiguredTarget>) {
         self.aspects.lock().unwrap().insert(key, value);
     }

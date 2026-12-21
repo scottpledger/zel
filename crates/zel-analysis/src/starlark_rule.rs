@@ -176,6 +176,9 @@ pub trait DepResolver: Send + Sync {
 
     fn aspect_cache_put(&self, _key: String, _value: Arc<ConfiguredTarget>) {}
 
+    /// Reports analysis-time events (`DEBUG:` lines from `print()` in an aspect implementation).
+    fn report_warnings(&self, _lines: &[String]) {}
+
     /// Scopes dependency recording to `(label, cfg)` while evaluating an aspect on that target
     /// so aspect-added dependencies (e.g., private `_tool` / label attributes and aspect
     /// toolchains) are recorded for reachability without modifying rule-analysis cycle stacks or

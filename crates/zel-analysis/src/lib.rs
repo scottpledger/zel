@@ -2912,7 +2912,9 @@ pub struct ConfiguredTarget {
     /// `VisibilityProvider.isCreatedInSymbolicMacro`: whether this target was created inside a
     /// symbolic macro.
     pub created_in_symbolic_macro: bool,
-    /// Analysis-time rule warnings emitted while configuring this target.
+    /// Analysis-time events emitted while configuring this target, rendered as report lines
+    /// (`DEBUG: <file>:<line>:<col>: <msg>` for `print()` in the rule implementation). The
+    /// server replays them on every build that analyzes (or reuses) the target, like Bazel.
     pub warnings: Vec<String>,
     /// `RequiredConfigFragmentsProvider.defines()`: user-defined Make variables (`--define`) this
     /// target's analysis looked up, in lookup order.

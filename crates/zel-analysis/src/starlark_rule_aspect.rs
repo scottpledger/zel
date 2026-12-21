@@ -892,6 +892,8 @@ fn apply_aspect_path(
         let st2 = st.clone();
         ectx.host = Some(Arc::new(move |c, n, p, k| dispatch(&st2, c, n, p, k)));
         let target_v = target_value(current_ct.clone());
+        // `print()` output of the implementation is replayed as `DEBUG:` events.
+        ectx.captured_prints = Some(Vec::new());
         let ret = ectx
             .call_value(
                 def.implementation.clone(),
@@ -901,6 +903,14 @@ fn apply_aspect_path(
             .map_err(|e| wrap(format!("\n{}", e.0)));
         *st.frozen.lock().unwrap() = true;
         ectx.mutability.freeze();
+        let impl_prints: Vec<String> = ectx
+            .captured_prints
+            .take()
+            .unwrap_or_default()
+            .iter()
+            .map(|(loc, msg)| format!("DEBUG: {}:{}:{}: {msg}", loc.file, loc.line, loc.column))
+            .collect();
+        resolver.report_warnings(&impl_prints);
         let ret = ret?;
         ret.freeze();
 
@@ -957,6 +967,7 @@ fn apply_aspect_path(
         let typed: Vec<Action> = st.actions.lock().unwrap().clone();
         let mut out = (*current_ct).clone();
         out.aspect_name = Some(aspect_id.clone());
+        out.warnings.extend(impl_prints);
         // `ConfiguredAspect.forAlias`: aspects forwarded through an alias drop the real aspect's actions.
         if !is_alias {
             for a in &typed {
