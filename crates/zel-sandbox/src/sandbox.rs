@@ -1956,6 +1956,11 @@ fn copy_input_with(src: &Path, dest: &Path, keep_existing: bool) -> io::Result<(
             if let Some((_, target)) = ancestors.iter().find(|(r, _)| *r == real) {
                 #[cfg(unix)]
                 if std::fs::symlink_metadata(src)?.file_type().is_symlink() {
+                    // A directory created earlier (as the parent of another input or of an
+                    // output) is replaced as long as it is empty.
+                    if std::fs::symlink_metadata(dest).is_ok_and(|m| m.is_dir()) {
+                        let _ = std::fs::remove_dir(dest);
+                    }
                     if std::fs::symlink_metadata(dest).is_err() {
                         let parent = dest.parent().unwrap_or(dest);
                         std::os::unix::fs::symlink(relative_path(parent, target), dest)?;
@@ -1982,6 +1987,13 @@ fn copy_input_with(src: &Path, dest: &Path, keep_existing: bool) -> io::Result<(
             ancestors.pop();
             Ok(())
         } else if keep_existing && std::fs::symlink_metadata(dest).is_ok() {
+            Ok(())
+        } else if !src.exists() && std::fs::symlink_metadata(src).is_ok() {
+            // A dangling link stays a link (it dangles in the original as well).
+            #[cfg(unix)]
+            if std::fs::symlink_metadata(dest).is_err() {
+                std::os::unix::fs::symlink(std::fs::read_link(src)?, dest)?;
+            }
             Ok(())
         } else {
             std::fs::copy(src, dest).map(|_| ())
@@ -2523,11 +2535,30 @@ impl SandboxRunner {
                 }
             } else if let Some(symlink_dest) = inputs.symlinks.get(fragment) {
                 #[cfg(unix)]
-                io_context(
-                    std::os::unix::fs::symlink(symlink_dest.path_string(), &dest),
-                    "linking sandbox symlink input",
-                    &dest,
-                )?;
+                {
+                    // An absolute target below the exec root would dangle inside the Docker
+                    // container: point at the same file inside the sandbox exec root instead.
+                    let target = symlink_dest.path_string();
+                    let link_target = match Path::new(target).strip_prefix(&self.exec_root) {
+                        Ok(rel)
+                            if self.kind == SandboxKind::Docker
+                                && Path::new(target).is_absolute() =>
+                        {
+                            relative_path(
+                                dest.parent().unwrap_or(&dest),
+                                &sandbox_exec_root.join(rel),
+                            )
+                            .to_string_lossy()
+                            .into_owned()
+                        }
+                        _ => target.to_string(),
+                    };
+                    io_context(
+                        std::os::unix::fs::symlink(link_target, &dest),
+                        "linking sandbox symlink input",
+                        &dest,
+                    )?;
+                }
                 #[cfg(windows)]
                 {
                     let target = Path::new(symlink_dest.path_string());
@@ -2852,7 +2883,17 @@ impl SandboxRunner {
                 gid: gid.into(),
                 command_id: String::new(),
                 privileged: docker.privileged,
-                additional_mounts: self.options.mount_pairs.clone(),
+                additional_mounts: match resolve_additional_mounts(
+                    &self.options.mount_pairs,
+                    &layout.sandbox_exec_root,
+                ) {
+                    // `(target, source)` bind-mount entries; Docker wants `(source, target)`.
+                    Ok(m) => m
+                        .into_iter()
+                        .map(|(target, source)| (source, target))
+                        .collect(),
+                    Err(e) => return fail(e),
+                },
             };
             // Without an external process-wrapper binary the in-process wrapper supervises the
             // client (timeout, kill delay and statistics).
@@ -3543,6 +3584,20 @@ mod tests {
             std::fs::read_to_string(root.join("dest2/sub/loop/sub/f.txt")).unwrap(),
             "x"
         );
+        // Dangling links stay links instead of failing the copy.
+        std::os::unix::fs::symlink("/nonexistent/target", src.join("dangling")).unwrap();
+        copy_input(&src, &root.join("dest3")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("dest3/dangling"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        // An empty directory that was created earlier gives way to a link to an ancestor.
+        std::fs::create_dir_all(root.join("dest4/sub/loop")).unwrap();
+        copy_input(&src, &root.join("dest4")).unwrap();
+        assert!(std::fs::symlink_metadata(root.join("dest4/sub/loop"))
+            .unwrap()
+            .file_type()
+            .is_symlink());
         // Existing (even read-only) destination files are kept when asked.
         std::fs::write(root.join("dest/sub/f.txt"), "old").unwrap();
         std::fs::set_permissions(

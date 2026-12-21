@@ -207,3 +207,51 @@ fn a_timed_out_spawn_removes_its_container() {
     let log = std::fs::read_to_string(&f.log).unwrap();
     assert!(log.contains("rm -fv zel-"), "{log}");
 }
+
+#[test]
+fn mount_pairs_are_resolved_like_the_other_runners() {
+    let mut f = fixture("mounts", "img:1");
+    f.runner.options.mount_pairs = vec![
+        ("/host/src".to_string(), "/in/container".to_string()),
+        ("rel".to_string(), "/rel/target".to_string()),
+    ];
+    let res = f.runner.exec(&spawn("true", &[], &[])).unwrap();
+    assert_eq!(res.status, SpawnStatus::Success);
+    let log = std::fs::read_to_string(&f.log).unwrap();
+    assert!(log.contains("-v /host/src:/in/container"), "{log}");
+    // A relative source is resolved against the sandbox execroot.
+    assert!(log.contains("/execroot/ws/rel:/rel/target"), "{log}");
+
+    // A relative target is rejected.
+    f.runner.options.mount_pairs = vec![("/a".to_string(), "rel".to_string())];
+    let res = f.runner.exec(&spawn("true", &[], &[])).unwrap();
+    assert_eq!(res.status, SpawnStatus::ExecutionFailed);
+    assert!(res
+        .failure_message
+        .unwrap()
+        .contains("must be an absolute path"));
+}
+
+#[test]
+fn symlink_inputs_below_the_exec_root_stay_valid_inside_the_sandbox() {
+    let f = fixture("symlinks", "img:1");
+    let er = f.root.join("execroot/ws");
+    std::os::unix::fs::symlink(er.join("pkg/in.txt"), er.join("pkg/link.txt")).unwrap();
+    let mut s = spawn(
+        "test -L pkg/link.txt && cat pkg/link.txt > out/o.txt",
+        &["pkg/in.txt", "pkg/link.txt"],
+        &["out/o.txt"],
+    );
+    s.symlink_inputs = vec![PathFragment::create("pkg/link.txt")];
+    let res = f.runner.exec(&s).unwrap();
+    assert_eq!(
+        res.status,
+        SpawnStatus::Success,
+        "{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    assert_eq!(
+        std::fs::read_to_string(er.join("out/o.txt")).unwrap(),
+        "data"
+    );
+}
