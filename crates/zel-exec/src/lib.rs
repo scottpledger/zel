@@ -3038,6 +3038,7 @@ fn execute_action_with_rewind(
     if let Some(primary) = outputs.first() {
         // Remote-only outputs recorded by an earlier server are trusted again while their lease
         // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
+        let mut restored_remote = 0;
         if let (Some(r), Some(e)) = (
             remote_runner,
             action_cache.get_entry(primary.exec_path.path_string()),
@@ -3049,7 +3050,7 @@ fn execute_action_with_rewind(
                     .filter(|(p, _)| fs.stat(&execroot.get_relative_str(p), false).is_err())
                     .map(|(p, o)| (p.clone(), o.clone()))
                     .collect();
-                r.restore_remote_outputs(&absent);
+                restored_remote = r.restore_remote_outputs(&absent);
             }
         }
         let current: Vec<(String, Option<String>)> = outputs
@@ -3092,6 +3093,16 @@ fn execute_action_with_rewind(
                 }
             }
             return Ok(ActionExecutionOutcome::ok(true));
+        }
+        // The action is going to run: outputs restored from the persisted entry are stale.
+        if restored_remote > 0 {
+            if let Some(r) = remote_runner {
+                let stale: Vec<String> = outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect();
+                r.invalidate_outputs(&stale);
+            }
         }
         // `ActionCacheChecker.mustExecute` miss accounting. An up-to-date entry held back only
         // by missing generated inputs is rewound, not a miss.
