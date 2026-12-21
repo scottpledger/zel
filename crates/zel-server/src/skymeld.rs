@@ -605,7 +605,11 @@ mod tests {
     #[test]
     fn features_needing_the_whole_analysis_do_not_overlap() {
         assert!(overlap("coverage", &["//a:b"], true));
-        assert!(overlap("build", &["--collect_code_coverage", "//a:b"], true));
+        assert!(overlap(
+            "build",
+            &["--collect_code_coverage", "//a:b"],
+            true
+        ));
         assert!(!overlap("build", &["//a:b"], false));
         assert!(!overlap("build", &["--nobuild", "//a:b"], true));
         assert!(!overlap("build", &["--subcommands", "//a:b"], true));
