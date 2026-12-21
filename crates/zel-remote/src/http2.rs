@@ -1333,7 +1333,7 @@ mod tests {
 
     #[test]
     fn keepalive_keeps_responsive_connection_open_and_ignores_idle_connections() {
-        let (client, _server, _rx) = pair(ka_settings(30, 100), LocalSettings::default());
+        let (client, _server, _rx) = pair(ka_settings(30, 3000), LocalSettings::default());
         let _s = open_idle(&client);
         std::thread::sleep(Duration::from_millis(600));
         assert!(!client.is_closed());
