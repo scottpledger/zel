@@ -2778,11 +2778,11 @@ mod tests {
         std::fs::write(&bad_netrc, "machine bes.example login\n").unwrap();
         let mut bad_netrc_env = std::collections::BTreeMap::new();
         bad_netrc_env.insert("NETRC".into(), bad_netrc.to_string_lossy().into_owned());
-        let err_netrc =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_netrc_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected malformed NETRC to fail BES credential setup"),
-            };
+        let Err(err_netrc) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_netrc_env)
+        else {
+            panic!("expected malformed NETRC to fail BES credential setup")
+        };
         assert!(
             err_netrc.contains("Failed to parse"),
             "unexpected error: {err_netrc}"
@@ -2794,11 +2794,11 @@ mod tests {
         std::fs::write(bad_home.join(".netrc"), "unexpected_keyword\n").unwrap();
         let mut bad_home_env = std::collections::BTreeMap::new();
         bad_home_env.insert("HOME".into(), bad_home.to_string_lossy().into_owned());
-        let err_home =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_home_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected malformed HOME/.netrc to fail BES credential setup"),
-            };
+        let Err(err_home) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_home_env)
+        else {
+            panic!("expected malformed HOME/.netrc to fail BES credential setup")
+        };
         assert!(
             err_home.contains("Failed to parse"),
             "unexpected error: {err_home}"
@@ -2809,11 +2809,11 @@ mod tests {
         std::fs::create_dir_all(&dir_as_netrc).unwrap();
         let mut dir_env = std::collections::BTreeMap::new();
         dir_env.insert("NETRC".into(), dir_as_netrc.to_string_lossy().into_owned());
-        let err_dir =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &dir_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected unreadable NETRC directory to fail BES credential setup"),
-            };
+        let Err(err_dir) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &dir_env)
+        else {
+            panic!("expected unreadable NETRC directory to fail BES credential setup")
+        };
         assert!(
             err_dir.contains("Failed to parse"),
             "unexpected error: {err_dir}"
@@ -2828,11 +2828,10 @@ mod tests {
             if std::fs::File::open(&unreadable).is_err() {
                 let mut perm_env = std::collections::BTreeMap::new();
                 perm_env.insert("NETRC".into(), unreadable.to_string_lossy().into_owned());
-                let err_perm = match transport_from_options_with_env(
-                    &opts, "b-1", "inv-1", "build", &perm_env,
-                ) {
-                    Err(e) => e,
-                    Ok(_) => panic!("expected unreadable NETRC file to fail BES credential setup"),
+                let Err(err_perm) =
+                    transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &perm_env)
+                else {
+                    panic!("expected unreadable NETRC file to fail BES credential setup")
                 };
                 assert!(
                     err_perm.contains("Failed to parse"),

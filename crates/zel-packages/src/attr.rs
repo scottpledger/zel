@@ -178,6 +178,12 @@ pub struct Attribute {
     pub proto_type: Option<&'static str>,
     /// `Attribute.orderIndependent()`: plain list values are sorted when converted.
     pub order_independent: bool,
+    /// `attr.label(materializer = fn)`: the attribute's dependencies are computed at analysis
+    /// time from the rule's `for_dependency_resolution` attributes (`MaterializingDefault`).
+    pub materializer: Option<zel_starlark::Value>,
+    /// `for_dependency_resolution`: the attribute is visible to materializers
+    /// (`Attribute.isForDependencyResolution`).
+    pub for_dependency_resolution: bool,
 }
 
 impl Attribute {
@@ -211,6 +217,8 @@ impl Attribute {
             tool_dep: None,
             proto_type: None,
             order_independent: false,
+            materializer: None,
+            for_dependency_resolution: false,
         }
     }
 

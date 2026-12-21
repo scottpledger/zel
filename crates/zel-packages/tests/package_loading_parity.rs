@@ -352,9 +352,8 @@ fn bzl_rule_toolchains_resolve_against_defining_repo() {
     let pkg = loader
         .load_package(&PackageIdentifier::create_in_main_repo("").unwrap())
         .unwrap();
-    let rule = match pkg.targets.get("t").unwrap() {
-        zel_packages::Target::Rule(r) => r,
-        _ => panic!("expected rule"),
+    let zel_packages::Target::Rule(rule) = pkg.targets.get("t").unwrap() else {
+        panic!("expected rule")
     };
     let rc = rule.extra.rule_class.as_ref().unwrap();
     let spec = rc.starlark.as_ref().unwrap();

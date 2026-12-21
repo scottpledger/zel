@@ -94,16 +94,11 @@ impl EventKind {
         }
     }
 
-    pub fn from_name(s: &str) -> Option<Self> {
-        let u = s.to_ascii_uppercase();
-        Self::ALL.into_iter().find(|k| k.name() == u)
-    }
-
     /// Console prefix including the trailing `": "` (empty for stdout/stderr).
     pub fn prefix(&self) -> String {
         match self {
             Self::Stdout | Self::Stderr => String::new(),
-            k => format!("{}: ", k.name()),
+            k => format!("{k}: "),
         }
     }
 }
@@ -113,6 +108,26 @@ pub struct Location {
     pub file: String,
     pub line: usize,
     pub column: usize,
+}
+
+impl fmt::Display for EventKind {
+    /// The upper-case enum name, as Java's `Enum.toString()`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for EventKind {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Case-insensitive inverse of `Display`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let u = s.to_ascii_uppercase();
+        Self::ALL
+            .into_iter()
+            .find(|k| k.name() == u)
+            .ok_or(zel_util::invalid_value::InvalidValue)
+    }
 }
 
 impl fmt::Display for Location {
@@ -1324,7 +1339,7 @@ mod tests {
 
     #[test]
     fn event_kind_names() {
-        assert_eq!(EventKind::from_name("warning"), Some(EventKind::Warning));
+        assert_eq!("warning".parse::<EventKind>(), Ok(EventKind::Warning));
         assert_eq!(EventKind::Subcommand.prefix(), "SUBCOMMAND: ");
         assert_eq!(
             Event::error(

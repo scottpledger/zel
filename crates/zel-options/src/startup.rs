@@ -361,7 +361,7 @@ impl StartupOptions {
         }
         // `--digest_function`, `--bazelrc`, and `--host_jvm_args` take raw unary strings in the C++
         // client (`StartupOptions::ProcessArg` / `GetAllUnaryOptionValues`), not comma-split lists.
-        let converted = match if def.name == "digest_function" {
+        let Ok(converted) = (if def.name == "digest_function" {
             Ok(OptionValue::String(val_str.to_string()))
         } else if matches!(def.name, "bazelrc" | "host_jvm_args") {
             Ok(OptionValue::List(vec![OptionValue::String(
@@ -369,14 +369,11 @@ impl StartupOptions {
             )]))
         } else {
             convert_option(val_str, def)
-        } {
-            Ok(v) => v,
-            Err(_) => {
-                return Err(OptionsParsingError::new(format!(
-                    "Invalid argument to --{}: '{val_str}'.",
-                    def.name
-                )));
-            }
+        }) else {
+            return Err(OptionsParsingError::new(format!(
+                "Invalid argument to --{}: '{val_str}'.",
+                def.name
+            )));
         };
 
         let should_override = self

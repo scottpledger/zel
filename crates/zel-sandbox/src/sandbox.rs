@@ -165,6 +165,12 @@ pub enum SandboxKind {
     Docker,
 }
 
+impl std::fmt::Display for SandboxKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
 impl SandboxKind {
     pub fn name(self) -> &'static str {
         match self {
@@ -1910,36 +1916,59 @@ pub fn resolve_additional_mounts(
 /// to a full file copy when hardlinking fails or `force_copy_for_debug` is true), and recursively
 /// walks directories hardlinking each child.
 /// Copies a sandbox input (a file, or a directory tree) to `dest`, following symlinks. A symlink
-/// to one of the directories being copied is recreated as a symlink (it resolves inside the copy
-/// when relative) instead of being expanded forever. With `keep_existing`, files that already
-/// exist at the destination are left alone.
+/// to one of the directories being copied is recreated as a relative symlink to that directory's
+/// copy (instead of being expanded forever), so it resolves inside the copy whatever its original
+/// target looked like. With `keep_existing`, files that already exist at the destination are
+/// left alone.
 fn copy_input(src: &Path, dest: &Path) -> io::Result<()> {
     copy_input_with(src, dest, false)
 }
 
+/// The relative path that leads from the directory `from_dir` to `to`.
+fn relative_path(from_dir: &Path, to: &Path) -> PathBuf {
+    let from: Vec<_> = from_dir.components().collect();
+    let to_c: Vec<_> = to.components().collect();
+    let common = from.iter().zip(&to_c).take_while(|(a, b)| a == b).count();
+    let mut out = PathBuf::new();
+    for _ in common..from.len() {
+        out.push("..");
+    }
+    for c in &to_c[common..] {
+        out.push(c);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
+}
+
 fn copy_input_with(src: &Path, dest: &Path, keep_existing: bool) -> io::Result<()> {
+    /// (canonical source, destination) of the directories being copied.
+    type Ancestors = Vec<(PathBuf, PathBuf)>;
     fn go(
         src: &Path,
         dest: &Path,
         keep_existing: bool,
-        ancestors: &mut Vec<PathBuf>,
+        ancestors: &mut Ancestors,
     ) -> io::Result<()> {
         if src.is_dir() {
             let real = std::fs::canonicalize(src)?;
-            if ancestors.contains(&real) {
+            if let Some((_, target)) = ancestors.iter().find(|(r, _)| *r == real) {
                 #[cfg(unix)]
                 if std::fs::symlink_metadata(src)?.file_type().is_symlink() {
                     if std::fs::symlink_metadata(dest).is_err() {
-                        std::os::unix::fs::symlink(std::fs::read_link(src)?, dest)?;
+                        let parent = dest.parent().unwrap_or(dest);
+                        std::os::unix::fs::symlink(relative_path(parent, target), dest)?;
                     }
                     return Ok(());
                 }
+                let _ = target;
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("directory cycle at {}", src.display()),
                 ));
             }
-            ancestors.push(real);
+            ancestors.push((real, dest.to_path_buf()));
             std::fs::create_dir_all(dest)?;
             for entry in std::fs::read_dir(src)? {
                 let entry = entry?;
@@ -2810,39 +2839,38 @@ impl SandboxRunner {
                     .map_or(0, |d| d.as_nanos())
             );
             let builder = crate::docker::DockerCommandLineBuilder {
+                process_wrapper: pw_bin.clone().unwrap_or_default(),
                 docker_client: docker.client.to_string_lossy().into_owned(),
                 image_name: image,
                 command_arguments: argv.clone(),
-                sandbox_exec_root: layout.sandbox_exec_root.clone(),
+                sandbox_exec_root: layout.sandbox_exec_root.to_string_lossy().into_owned(),
                 environment_variables: env.clone(),
+                timeout: timeout_dur,
                 create_network_namespace: !self.allow_network(spawn),
                 uuid: Some(container.clone()),
-                uid,
-                gid,
+                uid: uid.into(),
+                gid: gid.into(),
                 command_id: String::new(),
                 privileged: docker.privileged,
                 additional_mounts: self.options.mount_pairs.clone(),
             };
-            let docker_argv = match builder.build() {
-                Ok(a) => a,
-                Err(e) => return fail(e),
-            };
             // Without an external process-wrapper binary the in-process wrapper supervises the
             // client (timeout, kill delay and statistics).
             if let Some(pw) = pw_bin.as_deref() {
-                argv = PwCommandLineBuilder {
+                let mut wrapped = PwCommandLineBuilder {
                     wrapper: pw.to_string(),
-                    args: docker_argv,
+                    args: builder.docker_command(),
                     timeout: timeout_dur,
                     kill_delay: Some(spawn.kill_delay.unwrap_or(self.kill_delay)),
                     stats_path: Some(stats_path.to_string_lossy().into_owned()),
                     graceful_sigterm: graceful,
                     ..Default::default()
-                }
-                .build();
+                };
+                wrapped.timeout = timeout_dur;
+                argv = wrapped.build();
                 external_pw_used = true;
             } else {
-                argv = docker_argv;
+                argv = builder.docker_command();
             }
             docker_container = Some(container);
         } else if self.kind == SandboxKind::Linux {
@@ -3503,8 +3531,9 @@ mod tests {
             std::fs::read_to_string(root.join("dest/sub/f.txt")).unwrap(),
             "x"
         );
-        // A link back to an ancestor is recreated as a link, which resolves inside the copy.
-        std::os::unix::fs::symlink("..", src.join("sub/loop")).unwrap();
+        // A link back to an ancestor is recreated as a relative link inside the copy, even when
+        // the original target was absolute.
+        std::os::unix::fs::symlink(&src, src.join("sub/loop")).unwrap();
         copy_input(&src, &root.join("dest2")).unwrap();
         assert!(std::fs::symlink_metadata(root.join("dest2/sub/loop"))
             .unwrap()

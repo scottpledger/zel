@@ -381,14 +381,11 @@ fn type_name(v: &Value) -> &'static str {
 }
 
 fn files_in(v: &Value, what: &str) -> Result<Vec<Artifact>, StarlarkError> {
-    let items = match sequence(v) {
-        Some(i) => i,
-        None => {
-            return err(format!(
-                "expected value of type 'sequence or depset' for {what} but got {} instead",
-                type_name(v)
-            ))
-        }
+    let Some(items) = sequence(v) else {
+        return err(format!(
+            "expected value of type 'sequence or depset' for {what} but got {} instead",
+            type_name(v)
+        ));
     };
     items
         .iter()

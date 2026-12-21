@@ -3954,3 +3954,39 @@ sh_test(name = "two", srcs = ["s.sh"], shard_count = 2)
         summary("two")
     );
 }
+
+#[test]
+fn registered_toolchain_that_requires_toolchains_reports_misconfigured_toolchains() {
+    let w = make_ws("misconfigured-toolchain");
+    w.write(
+        "MODULE.bazel",
+        "module(name = \"w\")\nregister_toolchains(\"//tc:impl\")\n",
+    );
+    w.write(
+        "tc/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+needy = rule(implementation = _impl, toolchains = ["//tc:type"])
+def _use(ctx):
+    return []
+user = rule(implementation = _use, toolchains = ["//tc:type"])
+"#,
+    );
+    w.write(
+        "tc/BUILD",
+        r#"
+load(":defs.bzl", "needy", "user")
+toolchain_type(name = "type")
+needy(name = "impl")
+user(name = "u")
+"#,
+    );
+    let res = w.run(&["build", "//tc:u"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err.contains("ERROR: Misconfigured toolchains: //tc:impl is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.\n.-> RegisteredToolchains\n|   //tc:impl\n|   toolchain types //tc:type\n|   toolchain type //tc:type\n`-- RegisteredToolchains"),
+        "{}",
+        res.err
+    );
+}
