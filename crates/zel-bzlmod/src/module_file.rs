@@ -3,6 +3,7 @@
 use crate::model::*;
 use crate::version::Version;
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use zel_starlark::{EvalContext, StarlarkError, Value};
 
@@ -97,7 +98,7 @@ fn tb_frame(loc: &str) -> String {
         .ok()
         .and_then(|l| zel_starlark::source_line(file, l))
     {
-        out.push_str(&format!("\t\t{src}\n"));
+        let _ = writeln!(out, "\t\t{src}");
     }
     out
 }
@@ -745,9 +746,9 @@ fn run_file(
                     e.as_str()
                 };
                 if clean.starts_with("ERROR: ") {
-                    msg.push_str(&format!("{clean}\n"));
+                    let _ = writeln!(msg, "{clean}");
                 } else {
-                    msg.push_str(&format!("ERROR: {clean}\n"));
+                    let _ = writeln!(msg, "ERROR: {clean}");
                 }
             }
             return Err(msg.trim_end().to_string());
@@ -799,14 +800,14 @@ fn run_file(
             let line = e.trim_matches(|c| c == '\n' || c == '\r');
             if is_syntax {
                 if line.starts_with("ERROR: ") {
-                    msg.push_str(&format!("{line}\n"));
+                    let _ = writeln!(msg, "{line}");
                 } else {
-                    msg.push_str(&format!("ERROR: {line}\n"));
+                    let _ = writeln!(msg, "ERROR: {line}");
                 }
             } else if line.starts_with("ERROR: ") {
-                msg.push_str(&format!("{line}\n"));
+                let _ = writeln!(msg, "{line}");
             } else {
-                msg.push_str(&format!("ERROR: {line}\n"));
+                let _ = writeln!(msg, "ERROR: {line}");
             }
         }
         if !is_syntax
@@ -814,17 +815,13 @@ fn run_file(
                 .iter()
                 .any(|e| e.contains("Traceback (most recent call last)"))
         {
-            msg.push_str(&format!(
-                "ERROR: error executing MODULE.bazel file for {key}"
-            ));
+            let _ = write!(msg, "ERROR: error executing MODULE.bazel file for {key}");
         }
         if is_syntax {
             if errors.iter().any(|e| e.contains("syntax error at")) {
-                msg.push_str(&format!("ERROR: error parsing MODULE.bazel file for {key}"));
+                let _ = write!(msg, "ERROR: error parsing MODULE.bazel file for {key}");
             } else {
-                msg.push_str(&format!(
-                    "ERROR: syntax error in MODULE.bazel file for {key}"
-                ));
+                let _ = write!(msg, "ERROR: syntax error in MODULE.bazel file for {key}");
             }
         }
         return Err(msg.trim_end().to_string());

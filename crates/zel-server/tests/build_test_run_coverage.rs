@@ -2534,6 +2534,33 @@ genrule(name = "user", srcs = ["//dep:old"], outs = ["u.out"], cmd = "cat $< > $
 }
 
 #[test]
+fn deprecation_warning_follows_output_files_and_skips_deprecated_consumers() {
+    let w = make_ws("deprecation-edges");
+    w.write(
+        "dep/BUILD",
+        r#"
+genrule(name = "old", outs = ["old.out"], cmd = "echo o > $@", deprecation = "use new", visibility = ["//visibility:public"])
+alias(name = "old_alias", actual = ":old", visibility = ["//visibility:public"])
+"#,
+    );
+    w.write(
+        "pkg/BUILD",
+        r#"
+genrule(name = "file_user", srcs = ["//dep:old.out"], outs = ["f.out"], cmd = "cat $< > $@")
+genrule(name = "quiet", srcs = ["//dep:old"], outs = ["q.out"], cmd = "cat $< > $@", deprecation = "mine")
+"#,
+    );
+    let res = w.run(&["build", "//pkg:file_user", "//pkg:quiet"]);
+    assert_eq!(res.code, 0, "{}", res.err);
+    assert!(res.err.contains("target '//pkg:file_user' depends on the output file //dep:old.out of a deprecated rule //dep:old': use new"), "{}", res.err);
+    assert!(
+        !res.err.contains("target '//pkg:quiet' depends on"),
+        "{}",
+        res.err
+    );
+}
+
+#[test]
 fn round7_invalid_test_strategy_and_directory_output() {
     let w = make_ws("r7-strategy");
     w.write("pkg/BUILD", "sh_test(name = \"t\", srcs = [\"t.sh\"])\ngenrule(name = \"d\", outs = [\"dout\"], cmd = \"mkdir $@\")\n");
@@ -3925,5 +3952,41 @@ sh_test(name = "two", srcs = ["s.sh"], shard_count = 2)
         summary("two").contains("\"totalRunCount\":2"),
         "{}",
         summary("two")
+    );
+}
+
+#[test]
+fn registered_toolchain_that_requires_toolchains_reports_misconfigured_toolchains() {
+    let w = make_ws("misconfigured-toolchain");
+    w.write(
+        "MODULE.bazel",
+        "module(name = \"w\")\nregister_toolchains(\"//tc:impl\")\n",
+    );
+    w.write(
+        "tc/defs.bzl",
+        r#"
+def _impl(ctx):
+    return [platform_common.ToolchainInfo()]
+needy = rule(implementation = _impl, toolchains = ["//tc:type"])
+def _use(ctx):
+    return []
+user = rule(implementation = _use, toolchains = ["//tc:type"])
+"#,
+    );
+    w.write(
+        "tc/BUILD",
+        r#"
+load(":defs.bzl", "needy", "user")
+toolchain_type(name = "type")
+needy(name = "impl")
+user(name = "u")
+"#,
+    );
+    let res = w.run(&["build", "//tc:u"]);
+    assert_eq!(res.code, 1, "{}", res.err);
+    assert!(
+        res.err.contains("ERROR: Misconfigured toolchains: //tc:impl is declared as a toolchain but has inappropriate dependencies. Declared toolchains should be created with the 'toolchain' rule and should not have dependencies that themselves require toolchains.\n.-> RegisteredToolchains\n|   //tc:impl\n|   toolchain types //tc:type\n|   toolchain type //tc:type\n`-- RegisteredToolchains"),
+        "{}",
+        res.err
     );
 }

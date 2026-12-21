@@ -1272,7 +1272,7 @@ impl PackageLoader {
                 .map(|s| s.is_file)
                 .unwrap_or(false)
             {
-                match self.load_prelude(id.repository(), &prelude) {
+                match self.load_prelude(id, &prelude) {
                     Ok((exports, loaded)) => {
                         loaded_modules.lock().unwrap().extend(loaded);
                         for (k, v) in exports {
@@ -1945,22 +1945,27 @@ impl PackageLoader {
 
     fn load_prelude(
         self: &Arc<Self>,
-        repo: &RepositoryName,
+        owner: &PackageIdentifier,
         path: &PathFragment,
     ) -> Result<(BTreeMap<String, Value>, Vec<String>), BzlError> {
-        let pkg =
-            PackageIdentifier::create(repo.clone(), PathFragment::create("tools/build_rules"))
-                .map_err(|e| BzlError {
-                    events: Vec::new(),
-                    message: e.to_string(),
-                    observed_files: Vec::new(),
-                })?;
+        let pkg = PackageIdentifier::create(
+            owner.repository().clone(),
+            PathFragment::create("tools/build_rules"),
+        )
+        .map_err(|e| BzlError {
+            events: Vec::new(),
+            message: e.to_string(),
+            observed_files: Vec::new(),
+        })?;
         let label = Label::create(pkg, "prelude_bazel").map_err(|e| BzlError {
             events: Vec::new(),
             message: e.to_string(),
             observed_files: Vec::new(),
         })?;
-        self.eval_bzl_module(&label, path, &[], true)
+        // The prelude is requested by the package's own `PackageFunction`, so a load cycle
+        // through it starts at that package's BUILD file (`BzlLoadCycleReporter`).
+        let build_chain = [build_file_chain_entry(owner)];
+        self.eval_bzl_module(&label, path, &build_chain, true)
             .map(|(m, all_globals)| {
                 // The prelude and everything it loads count as loaded by the package.
                 let mut loaded = vec![label.canonical_form()];
@@ -2113,6 +2118,10 @@ impl PackageLoader {
                 .parent_directory()
                 .unwrap_or_else(PathFragment::empty),
             PackageLookup::NoBuildFile => {
+                // `BzlLoadFunction.labelCrossesPackageBoundary`: an enclosing package exists.
+                if let Some(msg) = self.cfg.lookup.label_in_nonexistent_package_error(label) {
+                    return Err(fail(msg));
+                }
                 // `BzlLoadFunction.noBuildFile` without a reason.
                 return Err(fail(format!(
                     "Every .bzl file must have a corresponding package, but '{}' does not have one. Please create a BUILD file in the same or any parent directory. Note that this BUILD file does not need to do anything except exist.",
@@ -3688,13 +3697,13 @@ fn format_bzl_load_cycle(path_to_cycle: &[String], cycle: &[String]) -> String {
     }
     let first = &cycle[0];
     if cycle.len() == 1 {
-        msg.push_str(&format!("\n.-> {first} [self-edge]\n`--"));
+        let _ = write!(msg, "\n.-> {first} [self-edge]\n`--");
         return msg;
     }
-    msg.push_str(&format!("\n.-> {first}"));
+    let _ = write!(msg, "\n.-> {first}");
     for k in &cycle[1..] {
-        msg.push_str(&format!("\n|   {k}"));
+        let _ = write!(msg, "\n|   {k}");
     }
-    msg.push_str(&format!("\n`-- {first}"));
+    let _ = write!(msg, "\n`-- {first}");
     msg
 }

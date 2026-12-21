@@ -17,6 +17,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/exec` and `actions/cache`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -49,7 +50,7 @@ use zel_sandbox::{execute_spawn_local, Spawn, SpawnStatus};
 use zel_vfs::{FileSystem, PathFragment};
 
 pub use action_cache::{
-    ActionCacheEntry, ActionKeyParts, CompactPersistentActionCache, MustExecuteReason,
+    ActionCacheEntry, ActionKeyParts, ActionKind, CompactPersistentActionCache, MustExecuteReason,
 };
 pub use digest::DigestFunction;
 
@@ -1323,15 +1324,15 @@ fn describe_command_pretty(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
     let quoted: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
     for (i, a) in quoted.iter().enumerate() {
         let indent = if i == 0 { "  " } else { "    " };
         if i + 1 == quoted.len() {
-            s.push_str(&format!("{indent}{a})"));
+            let _ = write!(s, "{indent}{a})");
         } else {
-            s.push_str(&format!("{indent}{a} \\\n"));
+            let _ = writeln!(s, "{indent}{a} \\");
         }
     }
     s
@@ -1354,10 +1355,11 @@ fn describe_command(
             // Java `String.length()` counts UTF-16 code units.
             let utf16_len = |t: &str| t.encode_utf16().count();
             if utf16_len(&message) + utf16_len(a) > APPROXIMATE_MAXIMUM_MESSAGE_LENGTH {
-                message.push_str(&format!(
+                let _ = write!(
+                    message,
                     " ... (remaining {remaining} argument{} skipped)",
                     if remaining == 1 { "" } else { "s" }
-                ));
+                );
                 break;
             }
             if remaining < size {
@@ -1374,9 +1376,9 @@ fn describe_command(
         shell_quote(execroot.path_string())
     );
     for (k, v) in env {
-        s.push_str(&format!("    {}={} \\\n", shell_quote(k), shell_quote(v)));
+        let _ = writeln!(s, "    {}={} \\", shell_quote(k), shell_quote(v));
     }
-    s.push_str(&format!("  {})", quoted.join(" ")));
+    let _ = write!(s, "  {})", quoted.join(" "));
     s
 }
 
@@ -2431,7 +2433,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             unused_inputs_list,
             ..
         } => {
-            p.kind = "spawn".into();
+            p.kind = ActionKind::Spawn;
             p.command_line = argv.clone();
             p.env = env.clone();
             p.inherited_env = inherited_env.iter().cloned().collect();
@@ -2450,7 +2452,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             param_file_spec,
             ..
         } => {
-            p.kind = "file_write".into();
+            p.kind = ActionKind::FileWrite;
             p.payload = content.clone();
             p.payload.push(*is_executable as u8);
             if let Some(spec) = param_file_spec {
@@ -2476,7 +2478,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SourceSymlinkManifestAction { spec, inputs, .. } => {
-            p.kind = "source_symlink_manifest".into();
+            p.kind = ActionKind::SourceSymlinkManifest;
             p.payload
                 .extend_from_slice(&(spec.workspace_name.len() as u32).to_le_bytes());
             p.payload.extend_from_slice(spec.workspace_name.as_bytes());
@@ -2503,11 +2505,11 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             }
         }
         ActionAnalysisMetadata::SymlinkAction { input_path, .. } => {
-            p.kind = "symlink".into();
+            p.kind = ActionKind::Symlink;
             p.payload = input_path.path_string().as_bytes().to_vec();
         }
         ActionAnalysisMetadata::TemplateExpansionAction { substitutions, .. } => {
-            p.kind = "template".into();
+            p.kind = ActionKind::Template;
             for (k, v) in substitutions {
                 p.payload.extend_from_slice(k.as_bytes());
                 p.payload.push(0);
@@ -2522,7 +2524,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
             translator,
             ..
         } => {
-            p.kind = "build_info_translate".into();
+            p.kind = ActionKind::BuildInfoTranslate;
             p.payload
                 .extend_from_slice(template.exec_path.path_string().as_bytes());
             p.payload.push(0);
@@ -2536,7 +2538,7 @@ pub fn action_key_parts(action: &ActionAnalysisMetadata) -> ActionKeyParts {
                 buf.extend_from_slice(&(s.len() as u64).to_le_bytes());
                 buf.extend_from_slice(s.as_bytes());
             }
-            p.kind = "map_directory".into();
+            p.kind = ActionKind::MapDirectory;
             p.env = spec.env.clone();
             p.inherited_env = spec.inherited_env.iter().cloned().collect();
             p.unset_env = spec.unset_env.iter().cloned().collect();
@@ -3034,6 +3036,23 @@ fn execute_action_with_rewind(
     // Cache check (`ActionCacheChecker.mustExecute`): every output must exist and match the
     // recorded digest, and the action key / inputs (incl. discovered inputs) must be unchanged.
     if let Some(primary) = outputs.first() {
+        // Remote-only outputs recorded by an earlier server are trusted again while their lease
+        // lasts (`ActionCacheChecker` honoring the expiration time of remote metadata).
+        let mut restored_remote = 0;
+        if let (Some(r), Some(e)) = (
+            remote_runner,
+            action_cache.get_entry(primary.exec_path.path_string()),
+        ) {
+            if e.action_key == action_key && !e.remote_outputs.is_empty() {
+                let absent: BTreeMap<_, _> = e
+                    .remote_outputs
+                    .iter()
+                    .filter(|(p, _)| fs.stat(&execroot.get_relative_str(p), false).is_err())
+                    .map(|(p, o)| (p.clone(), o.clone()))
+                    .collect();
+                restored_remote = r.restore_remote_outputs(&absent);
+            }
+        }
         let current: Vec<(String, Option<String>)> = outputs
             .iter()
             .map(|o| (o.exec_path.path_string().to_string(), out_digest(o)))
@@ -3050,7 +3069,40 @@ fn execute_action_with_rewind(
             && reason == MustExecuteReason::UpToDate
         {
             action_cache.account_hit();
+            // Leases extended since the entry was written are persisted with it
+            // (`RemoteLeaseExtension.extendLeaseForAction` updating the action cache).
+            if let Some(r) = remote_runner {
+                if let Some(mut e) = action_cache.get_entry(primary.exec_path.path_string()) {
+                    if !e.remote_outputs.is_empty() {
+                        let fresh = r.persisted_remote_outputs(
+                            outputs.iter().map(|o| o.exec_path.path_string()),
+                        );
+                        let mut changed = false;
+                        for (p, o) in e.remote_outputs.iter_mut() {
+                            if let Some(f) = fresh.get(p) {
+                                if f.hash == o.hash && f.expires_at_ms > o.expires_at_ms {
+                                    o.expires_at_ms = f.expires_at_ms;
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            action_cache.put_entry(primary.exec_path.path_string(), e);
+                        }
+                    }
+                }
+            }
             return Ok(ActionExecutionOutcome::ok(true));
+        }
+        // The action is going to run (`--check_up_to_date` never runs it): outputs restored from the persisted entry are stale.
+        if restored_remote > 0 && !opts.check_up_to_date {
+            if let Some(r) = remote_runner {
+                let stale: Vec<String> = outputs
+                    .iter()
+                    .map(|o| o.exec_path.path_string().to_string())
+                    .collect();
+                r.invalidate_outputs(&stale);
+            }
         }
         // `ActionCacheChecker.mustExecute` miss accounting. An up-to-date entry held back only
         // by missing generated inputs is rewound, not a miss.
@@ -5105,6 +5157,13 @@ fn execute_action_with_rewind(
                     md_digest: recorded_md,
                     files,
                     discovered_inputs: discovered,
+                    remote_outputs: remote_runner
+                        .map(|r| {
+                            r.persisted_remote_outputs(
+                                outputs.iter().map(|o| o.exec_path.path_string()),
+                            )
+                        })
+                        .unwrap_or_default(),
                 },
             );
         }

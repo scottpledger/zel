@@ -16,6 +16,7 @@
 
 use crate::classfile::strip_class;
 use crate::deflate::{crc32, inflate};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 const LOCAL_FILE_HEADER_SIG: u32 = 0x0403_4b50;
@@ -266,7 +267,7 @@ pub fn process_jar_bytes(
             }
             if is_verbatim_strip_entry(name) {
                 if verbose {
-                    log.push_str(&format!("copy: {name}\n"));
+                    let _ = writeln!(log, "copy: {name}");
                 }
                 out_entries.push(JarEntry {
                     name: entry.name,
@@ -275,7 +276,7 @@ pub fn process_jar_bytes(
                 });
             } else if name.ends_with(".class") {
                 if verbose {
-                    log.push_str(&format!("strip: {name}\n"));
+                    let _ = writeln!(log, "strip: {name}");
                 }
                 if let Some(stripped) =
                     strip_class(&entry.data).map_err(|e| format!("{name}: {e}"))?
@@ -324,7 +325,7 @@ pub fn process_jar_bytes(
                 continue;
             }
             if verbose {
-                log.push_str(&format!("copy: {}\n", entry.name));
+                let _ = writeln!(log, "copy: {}", entry.name);
             }
             let is_dir = entry.is_dir();
             let attr = if is_dir {
@@ -354,11 +355,12 @@ pub fn process_jar_bytes(
     let out_bytes = write_stored_jar(&out_entries)?;
     if verbose && !input_bytes.is_empty() {
         let pct = (out_bytes.len() as f64 * 100.0) / (input_bytes.len() as f64);
-        log.push_str(&format!(
-            "ijar: {} -> {} bytes ({pct:.1}%)\n",
+        let _ = writeln!(
+            log,
+            "ijar: {} -> {} bytes ({pct:.1}%)",
             input_bytes.len(),
             out_bytes.len()
-        ));
+        );
     }
     Ok((out_bytes, log.into_bytes()))
 }
@@ -852,6 +854,65 @@ mod tests {
         assert!(mf2.contains("Target-Label: //new:label\r\n"), "{mf2}");
         assert!(!mf2.contains("very_long_repository_name"), "{mf2}");
         assert!(!mf2.contains("Injecting-Rule-Kind"), "{mf2}");
+    }
+
+    /// Compiles `source` (class `pkg.A`) with the real `javac` and returns its ABI jar bytes
+    /// (`ijar` of the compiled classes), or `None` when no JDK is available.
+    fn abi_jar_of(tag: &str, source: &str) -> Option<Vec<u8>> {
+        let javac = Path::new("/usr/bin/javac");
+        // On macOS `/usr/bin/javac` is a stub that fails when no JDK is installed.
+        let usable = javac.exists()
+            && Command::new(javac)
+                .arg("-version")
+                .output()
+                .is_ok_and(|o| o.status.success());
+        if !usable {
+            return None;
+        }
+        let dir = std::env::temp_dir().join(format!("zel_ijar_abi_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cls = dir.join("classes");
+        std::fs::create_dir_all(&cls).unwrap();
+        let a_java = dir.join("A.java");
+        std::fs::write(&a_java, source).unwrap();
+        let st = Command::new(javac)
+            .arg("-d")
+            .arg(&cls)
+            .arg(&a_java)
+            .status()
+            .unwrap();
+        assert!(st.success(), "javac failed");
+        let class = std::fs::read(cls.join("pkg/A.class")).unwrap();
+        let jar = write_stored_jar(&[JarEntry {
+            name: "pkg/A.class".to_string(),
+            external_attr: UNIX_FILE_ATTR,
+            data: class,
+        }])
+        .unwrap();
+        let (abi, _) = process_jar_bytes(&jar, true, Some("//pkg:a"), None, false).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Some(abi)
+    }
+
+    /// Header jars drive incremental Java rebuilds: an implementation-only change must leave the
+    /// ABI jar byte-identical (so dependents are not recompiled), while an ABI change must not.
+    #[test]
+    fn abi_jar_is_stable_for_implementation_only_changes_and_differs_for_abi_changes() {
+        let base = "package pkg;\npublic class A {\n  public int f(int x) { return x + 1; }\n  private int hidden = 1;\n}\n";
+        let impl_only = "package pkg;\npublic class A {\n  public int f(int x) { int y = x * 2; return y - x + 1; }\n  private int hidden = 42;\n  private void extra() { System.out.println(\"impl\"); }\n}\n";
+        let abi_change = "package pkg;\npublic class A {\n  public long f(int x) { return x + 1; }\n  private int hidden = 1;\n}\n";
+        let (Some(a), Some(b), Some(c)) = (
+            abi_jar_of("base", base),
+            abi_jar_of("impl", impl_only),
+            abi_jar_of("abi", abi_change),
+        ) else {
+            return;
+        };
+        assert_eq!(
+            a, b,
+            "implementation-only change must not alter the ABI jar"
+        );
+        assert_ne!(a, c, "public signature change must alter the ABI jar");
     }
 
     #[test]

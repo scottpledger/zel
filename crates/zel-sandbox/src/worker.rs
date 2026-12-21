@@ -27,6 +27,7 @@ use crate::{
     RunfilesTreeUpdater, Spawn, SpawnResult, SpawnStatus,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
@@ -516,7 +517,7 @@ impl<'a, R: Read + ?Sized> RecordingReader<'a, R> {
                 if idx > 0 {
                     out.push(' ');
                 }
-                out.push_str(&format!("{b:02x}"));
+                let _ = write!(out, "{b:02x}");
             }
             out.push('\n');
         }
@@ -574,7 +575,9 @@ pub fn json_escape(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(o, "\\u{:04x}", c as u32);
+            }
             c => o.push(c),
         }
     }
@@ -2100,7 +2103,7 @@ fn format_worker_files_diff(old_key: &WorkerKey, new_key: &WorkerKey) -> String 
             let new_s = new_d
                 .map(|b| zel_util::to_hex(b))
                 .unwrap_or_else(|| "<none>".to_string());
-            lines.push_str(&format!("\n  {path}: {old_s} -> {new_s}"));
+            let _ = write!(lines, "\n  {path}: {old_s} -> {new_s}");
         }
     }
     if lines.is_empty() {

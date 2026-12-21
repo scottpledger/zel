@@ -4,6 +4,7 @@
 //! `VendorFileFunction`, and `RepositoryUtils.replantSymlinks`.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -125,17 +126,17 @@ impl VendorFile {
             if syntax {
                 for e in &errors {
                     let line = e.trim_matches(|c| c == '\n' || c == '\r');
-                    out.push_str(&if line.starts_with("ERROR: ") {
-                        format!("{line}\n")
+                    let _ = if line.starts_with("ERROR: ") {
+                        writeln!(out, "{line}")
                     } else {
-                        format!("ERROR: {line}\n")
-                    });
+                        writeln!(out, "ERROR: {line}")
+                    };
                 }
                 out.push_str("ERROR: error parsing VENDOR.bazel file");
             } else {
                 let e = errors.first().cloned().unwrap_or_default();
                 let msg = strip_location(&e);
-                out.push_str(&format!("ERROR: error parsing VENDOR.bazel file: {msg}"));
+                let _ = write!(out, "ERROR: error parsing VENDOR.bazel file: {msg}");
             }
             return Err(out);
         }

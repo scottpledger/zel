@@ -16,6 +16,7 @@
 //! Mirrors `src/main/cpp/blaze.cc` (workspace discovery, `.bazelrc` loading, server lifecycle,
 //! gRPC `CommandServer` connection, streaming `RunResponse`, and `ExecRequest` execution).
 
+use std::fmt::Write as _;
 pub mod bazelisk;
 #[cfg(target_os = "linux")]
 mod cgroup;
@@ -430,7 +431,7 @@ fn fatal_after_rc_parsing(startup: &StartupOptions, msg: &str) -> String {
         out.push('\n');
     }
     for (loc, m) in zel_options::rc::take_client_log() {
-        out.push_str(&format!("[INFO {} {loc}] {m}\n", client_timestamp()));
+        let _ = writeln!(out, "[INFO {} {loc}] {m}", client_timestamp());
     }
     out.push_str(&fatal_blaze_error(msg));
     out

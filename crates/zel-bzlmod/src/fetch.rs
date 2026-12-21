@@ -6,6 +6,7 @@ use crate::model::*;
 use crate::resolve::ExtensionId;
 use crate::rt::*;
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_starlark::Value;
@@ -825,6 +826,23 @@ impl Rt {
                 }
             }
         }
+        // Remote repo contents cache lookup (`--experimental_remote_repo_contents_cache`).
+        if let Some(remote) = &self.opts.remote_repo_contents_cache {
+            if can_use_cached && !is_local && !self.opts.nofetch {
+                let _ = remove_any(dir);
+                match remote.lookup_cache(canonical, dir, &fp, &marker_ok) {
+                    Ok(Some(m)) => {
+                        let _ = std::fs::write(&marker, &m);
+                        return Ok(());
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        let _ = remove_any(dir);
+                        self.info(format!("WARNING: {e}"));
+                    }
+                }
+            }
+        }
         if self.opts.nofetch {
             // `RepositoryFetchFunction` with `FETCH_DISABLED`: use whatever is on disk (with a warning), or fail.
             if dir.exists() {
@@ -859,7 +877,7 @@ impl Rt {
                 Some(s) => crate::ctx::escape_input(s),
                 None => "\\0".to_string(),
             };
-            marker_text.push_str(&format!("{k} {val}\n"));
+            let _ = writeln!(marker_text, "{k} {val}");
         }
         std::fs::write(&marker, &marker_text).map_err(|e| e.to_string())?;
 
@@ -876,6 +894,13 @@ impl Rt {
         }
         // If repo_contents_cache is enabled, cache reproducible non-local repos when symlinks are self-contained.
         if is_reproducible && !is_local {
+            if let Some(remote) = &self.opts.remote_repo_contents_cache {
+                if is_safe_for_repo_contents_cache(dir, &self.opts.workspace_root) {
+                    if let Err(e) = remote.add_to_cache(canonical, dir, &marker, &fp) {
+                        self.info(format!("WARNING: {e}"));
+                    }
+                }
+            }
             if let Some(rcc_dir) = &self.opts.repo_contents_cache {
                 if is_safe_for_repo_contents_cache(dir, &self.opts.workspace_root) {
                     let cache = crate::repo_contents_cache::RepoContentsCache::new(rcc_dir);
@@ -1173,6 +1198,19 @@ impl Rt {
             }
             _ => attr_struct,
         };
+        let exec_properties: BTreeMap<String, String> = match &attr_struct {
+            Value::Struct(sv) if def.remotable => match sv.fields.get("exec_properties") {
+                Some(Value::Dict(d)) => d
+                    .lock()
+                    .unwrap()
+                    .entries
+                    .iter()
+                    .map(|(k, v)| (k.to_string(), v.to_string()))
+                    .collect(),
+                _ => BTreeMap::new(),
+            },
+            _ => BTreeMap::new(),
+        };
         let reproducible_flag = Arc::new(Mutex::new(false));
         let rec = Arc::new(Mutex::new(Vec::new()));
         let data = CtxData {
@@ -1199,6 +1237,8 @@ impl Rt {
             facts: Value::None,
             is_isolated: false,
             extension_id: None,
+            remotable: def.remotable,
+            exec_properties,
         };
         let idx = self.register_ctx(data);
         crate::ctx::CTX_CACHE_HITS.with(|h| h.borrow_mut().clear());
@@ -1227,11 +1267,11 @@ impl Rt {
                     crate::ctx::CTX_CACHE_HITS.with(|h| std::mem::take(&mut *h.borrow_mut()));
                 if !hits.is_empty() {
                     let ctx = format!("repository @@{canonical}");
-                    pre.push_str(&format!("INFO: {ctx}' used the following cache hits instead of downloading the corresponding file.\n"));
+                    let _ = writeln!(pre, "INFO: {ctx}' used the following cache hits instead of downloading the corresponding file.");
                     for (hash, url) in &hits {
-                        pre.push_str(&format!(" * Hash '{hash}' for {url}\n"));
+                        let _ = writeln!(pre, " * Hash '{hash}' for {url}");
                     }
-                    pre.push_str(&format!("If the definition of '{ctx}' was updated, verify that the hashes were also updated.\n"));
+                    let _ = writeln!(pre, "If the definition of '{ctx}' was updated, verify that the hashes were also updated.");
                 }
                 pre
             };
@@ -1399,7 +1439,7 @@ impl Rt {
             let (r, p, f) = parse_bzl_label(&id.bzl_file);
             let mut ext_id = format!("@@{r}//{p}:{f}%{}", id.name);
             if let Some((module, usage)) = &id.isolation_key {
-                ext_id.push_str(&format!("%{module}+{usage}"));
+                let _ = write!(ext_id, "%{module}+{usage}");
             }
             let overrides_for_ext = res.repo_overrides.get(id);
             for (mk, u) in &usages {
@@ -2213,6 +2253,8 @@ impl Rt {
             facts: facts_value,
             is_isolated: id.isolation_key.is_some(),
             extension_id: Some(lock_key.clone()),
+            remotable: false,
+            exec_properties: BTreeMap::new(),
         };
         let env_seen = data.env_seen.clone();
         let file_inputs = data.file_inputs.clone();
@@ -4763,6 +4805,105 @@ my_ext = _make_ext()
             std::fs::read(ha_cached_dir.join("extra.bin")).unwrap(),
             b"non-ascii-ok"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[derive(Debug)]
+    struct DirStoreRemoteCache {
+        root: PathBuf,
+        adds: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::remote_repo_cache::RemoteRepoContentsCache for DirStoreRemoteCache {
+        fn add_to_cache(
+            &self,
+            _repo_name: &str,
+            repo_dir: &Path,
+            marker_file: &Path,
+            hash: &str,
+        ) -> Result<(), String> {
+            self.adds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let d = self.root.join(hash);
+            copy_tree(repo_dir, &d.join("repo_contents"))?;
+            std::fs::copy(marker_file, d.join("marker")).map_err(|e| e.to_string())?;
+            Ok(())
+        }
+
+        fn lookup_cache(
+            &self,
+            _repo_name: &str,
+            repo_dir: &Path,
+            hash: &str,
+            accept_marker: &dyn Fn(&str) -> bool,
+        ) -> Result<Option<String>, String> {
+            let d = self.root.join(hash);
+            let Ok(m) = std::fs::read_to_string(d.join("marker")) else {
+                return Ok(None);
+            };
+            if !accept_marker(&m) {
+                return Ok(None);
+            }
+            copy_tree(&d.join("repo_contents"), repo_dir)?;
+            Ok(Some(m))
+        }
+    }
+
+    #[test]
+    fn remote_repo_contents_cache_stores_reproducible_repos_and_restores_them() {
+        let base = tmpdir("remote_rcc");
+        let ws = base.join("ws");
+        let payload = base.join("blob.bin");
+        std::fs::write(&payload, b"remote-ok").unwrap();
+        let sri = format!(
+            "sha512-{}",
+            crate::hash::base64_encode(&crate::hash::sha512(b"remote-ok"))
+        );
+        write(
+            &ws,
+            "MODULE.bazel",
+            &format!(
+                "module(name='root')\nhttp_file = use_repo_rule('@bazel_tools//tools/build_defs/repo:http.bzl', 'http_file')\nhttp_file(name='f', urls=['{}'], integrity='{sri}')\n",
+                file_url(&payload)
+            ),
+        );
+        let o = hermetic_opts(&ws, &base);
+        let res = Arc::new(resolve(&o).unwrap_or_else(|e| panic!("{e}")));
+        let store = Arc::new(DirStoreRemoteCache {
+            root: base.join("remote"),
+            adds: Default::default(),
+        });
+        let mk = |ob: &str, nodl: bool| {
+            Rt::new(
+                ExternalOptions {
+                    output_base: base.join(ob),
+                    workspace_root: ws.clone(),
+                    remote_repo_contents_cache: Some(store.clone()),
+                    disable_download: nodl,
+                    ..Default::default()
+                },
+                res.clone(),
+            )
+        };
+        let canon = res
+            .repo_mapping(&ModuleKey::root())
+            .get("f")
+            .unwrap()
+            .clone();
+        let dir1 = mk("ob1", false).fetch_repo(&canon).unwrap();
+        assert_eq!(
+            std::fs::read(dir1.join("file/downloaded")).unwrap(),
+            b"remote-ok"
+        );
+        assert_eq!(store.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // A fresh output base with the source gone is satisfied from the remote cache.
+        std::fs::remove_file(&payload).unwrap();
+        let dir2 = mk("ob2", true).fetch_repo(&canon).unwrap();
+        assert_eq!(
+            std::fs::read(dir2.join("file/downloaded")).unwrap(),
+            b"remote-ok"
+        );
+        assert_eq!(store.adds.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 

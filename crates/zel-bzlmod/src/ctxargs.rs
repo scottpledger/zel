@@ -4,6 +4,7 @@
 //! `net.starlark.java.eval.BuiltinFunction` argument processing.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use zel_starlark::{StarlarkError, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -223,7 +224,7 @@ fn bind_with(
                 let names: Vec<&str> = params.iter().map(|p| p.name).collect();
                 let mut msg = format!("{fname}() got unexpected keyword argument '{k}'");
                 if let Some(best) = suggest(k, &names) {
-                    msg.push_str(&format!(" (did you mean '{best}'?)"));
+                    let _ = write!(msg, " (did you mean '{best}'?)");
                 }
                 return Err(e(msg));
             }

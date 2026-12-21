@@ -31,6 +31,7 @@ use crate::priority::{OptionPriority, PriorityCategory};
 use crate::spellcheck::did_you_mean;
 use crate::types::{OptionType, OptionValue};
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use zel_vfs::PathFragment;
 
 /// A skipped option token (e.g. Starlark flag `--//...` or `--@...`) recorded with priority
@@ -1040,7 +1041,7 @@ impl ParsedCommandOptions {
                 }
                 let mut msg = format!("Expected value after {raw_arg}");
                 if let Some(nxt) = args.get(i + 1).filter(|s| !s.starts_with('-')) {
-                    msg.push_str(&format!(". Did you mean {raw_arg}={nxt}?"));
+                    let _ = write!(msg, ". Did you mean {raw_arg}={nxt}?");
                 }
                 return Err(OptionsParsingError::new(msg));
             } else {

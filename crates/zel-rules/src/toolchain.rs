@@ -16,6 +16,7 @@
 //! `SingleToolchainResolutionFunction`, `PlatformLookupUtil`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_analysis::starlark_rule::{mk_dict, provider_instance, DepResolver};
 use zel_analysis::{BuildConfigurationKey, ConfiguredTarget, DefaultInfo};
@@ -822,11 +823,12 @@ pub(crate) fn resolve_toolchains_lazy(
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        missing_descriptions.push_str(&format!(
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
@@ -996,11 +998,12 @@ pub fn resolve_toolchains(
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        missing_descriptions.push_str(&format!(
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",

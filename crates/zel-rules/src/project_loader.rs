@@ -16,6 +16,7 @@
 //! `--scl_config` flagset resolution in [`crate::project_flags`].
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use zel_cmdline::{Label, PackageIdentifier};
@@ -328,7 +329,7 @@ pub fn compute_project_flags(
         lines.truncate(5);
         msg += &lines.concat();
         if extra > 0 {
-            msg += &format!("\n  (...and {extra} more)");
+            let _ = write!(msg, "\n  (...and {extra} more)");
         }
         return Err(format!("Cannot parse options: {msg}"));
     }

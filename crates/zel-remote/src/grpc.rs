@@ -21,6 +21,7 @@ use crate::hpack::Header;
 use crate::http2::{Conn, Event, LocalSettings, Stream};
 use crate::transport::Connector;
 use std::fmt;
+use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -228,7 +229,7 @@ pub fn percent_encode(s: &str) -> String {
         if (0x20..=0x7e).contains(&b) && b != b'%' {
             out.push(b as char);
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            let _ = write!(out, "%{b:02X}");
         }
     }
     out
@@ -484,6 +485,8 @@ pub struct Channel {
     default_metadata: Vec<Header>,
     scheme: &'static str,
     settings: LocalSettings,
+    /// `--remote_grpc_service_config` per-method timeouts.
+    service_config: Option<Arc<crate::service_config::ServiceConfig>>,
     credentials: Option<Arc<dyn CallCredentialsProvider>>,
     auth_uri: String,
     /// `--remote_grpc_log` sink; see [`Channel::with_grpc_log`].
@@ -546,6 +549,7 @@ impl Channel {
                 .collect(),
             scheme: if cfg.tls { "https" } else { "http" },
             settings: LocalSettings::default(),
+            service_config: None,
             grpc_log: None,
             credentials: cfg.credentials,
             auth_uri,
@@ -755,6 +759,7 @@ impl Channel {
         method: &str,
         opts: &CallOptions,
     ) -> Result<(BidiStream, Option<Instant>), GrpcStatus> {
+        let opts = &*self.call_options(method, opts);
         let deadline = opts.timeout.map(|t| Instant::now() + t);
         let headers = self.build_request_headers(method, opts)?;
         let conn = self.pick_conn(deadline, None)?;
@@ -782,6 +787,40 @@ impl Channel {
     }
 
     /// Logs the REAPI/ByteStream calls made on this channel to `log` (`--remote_grpc_log`).
+    /// Enables HTTP/2 PING keep-alive on connections opened after this call
+    /// (`--grpc_keepalive_time` / `--grpc_keepalive_timeout`).
+    pub fn with_keepalive(mut self, ka: Option<crate::http2::Keepalive>) -> Self {
+        self.settings.keepalive = ka;
+        self
+    }
+
+    /// Applies `--remote_grpc_service_config`: a call's deadline becomes the earlier of the
+    /// caller's timeout and the matching method config's timeout.
+    pub fn with_service_config(
+        mut self,
+        cfg: Option<Arc<crate::service_config::ServiceConfig>>,
+    ) -> Self {
+        self.service_config = cfg;
+        self
+    }
+
+    fn call_options<'a>(
+        &self,
+        method: &str,
+        opts: &'a CallOptions,
+    ) -> std::borrow::Cow<'a, CallOptions> {
+        let Some(cfg_t) = self
+            .service_config
+            .as_ref()
+            .and_then(|c| c.timeout_for(method))
+        else {
+            return std::borrow::Cow::Borrowed(opts);
+        };
+        let mut o = opts.clone();
+        o.timeout = Some(o.timeout.map_or(cfg_t, |t| t.min(cfg_t)));
+        std::borrow::Cow::Owned(o)
+    }
+
     pub fn with_grpc_log(mut self, log: Option<Arc<crate::grpc_log::GrpcLog>>) -> Self {
         self.grpc_log = log;
         self
@@ -838,6 +877,7 @@ impl Channel {
         if is_call_cancelled(opts.cancel.as_ref()) {
             return Err(GrpcStatus::cancelled_by_caller());
         }
+        let opts = &*self.call_options(method, opts);
         let deadline = opts.timeout.map(|t| Instant::now() + t);
         let headers = self.build_request_headers(method, opts)?;
         let conn = self.pick_conn(deadline, opts.cancel.as_ref())?;
@@ -1887,6 +1927,46 @@ mod tests {
             "direct dial took too long: {:?}",
             started2.elapsed()
         );
+    }
+
+    #[test]
+    fn service_config_timeout_caps_call_deadline_per_method() {
+        struct NoConnect;
+        impl Connector for NoConnect {
+            fn connect(&self) -> std::io::Result<crate::transport::Transport> {
+                Err(std::io::Error::other("unused"))
+            }
+            fn authority(&self) -> String {
+                "x".into()
+            }
+        }
+        let cfg = crate::service_config::ServiceConfig::parse(
+            br#"{"methodConfig":[{"name":[{"service":"a.B"}],"timeout":"2s"}]}"#,
+        )
+        .unwrap();
+        let ch =
+            Channel::new(Arc::new(NoConnect), 1, vec![]).with_service_config(Some(Arc::new(cfg)));
+        let with = |t: Option<Duration>| CallOptions {
+            timeout: t,
+            ..Default::default()
+        };
+        // No caller timeout: the config applies; a longer one is capped; a shorter one wins.
+        assert_eq!(
+            ch.call_options("/a.B/M", &with(None)).timeout,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            ch.call_options("/a.B/M", &with(Some(Duration::from_secs(60))))
+                .timeout,
+            Some(Duration::from_secs(2))
+        );
+        assert_eq!(
+            ch.call_options("/a.B/M", &with(Some(Duration::from_millis(5))))
+                .timeout,
+            Some(Duration::from_millis(5))
+        );
+        // Unmatched methods are untouched.
+        assert_eq!(ch.call_options("/c.D/M", &with(None)).timeout, None);
     }
 
     #[test]

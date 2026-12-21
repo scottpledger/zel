@@ -33,7 +33,10 @@ pub mod module_file;
 pub mod netrc;
 pub mod patch;
 pub mod registry;
+pub mod remote_downloader;
+pub mod remote_repo_cache;
 pub mod repo_contents_cache;
+pub mod repo_remote_exec;
 pub mod resolve;
 pub mod resolver;
 #[cfg(test)]

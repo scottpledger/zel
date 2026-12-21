@@ -633,6 +633,23 @@ enum CacheHit {
     Remote(ActionResult),
 }
 
+/// A remote-only output as stored in the persisted action cache: its digest and the time (Unix
+/// epoch milliseconds) until which the remote cache is trusted to still hold it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PersistedRemoteOutput {
+    pub hash: String,
+    pub size_bytes: i64,
+    pub executable: bool,
+    pub expires_at_ms: u64,
+}
+
+fn epoch_millis() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 pub struct RemoteSpawnRunner {
     pub opts: RemoteOptions,
     client: Option<Arc<ReapiClient>>,
@@ -912,6 +929,82 @@ impl RemoteSpawnRunner {
             .collect()
     }
 
+    /// The remote-only outputs at or under the exec-root-relative `paths` in the form stored in
+    /// the persisted action cache (`ActionCache.Entry.outputFile/outputTrees` with their
+    /// expiration time).
+    pub fn persisted_remote_outputs<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> BTreeMap<String, PersistedRemoteOutput> {
+        let paths: Vec<(&str, String)> = paths.into_iter().map(|p| (p, format!("{p}/"))).collect();
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let lazy = self.lazy.lock().unwrap();
+        let mut out = BTreeMap::new();
+        for (k, o) in lazy.iter() {
+            if paths
+                .iter()
+                .any(|(p, prefix)| k == p || k.starts_with(prefix.as_str()))
+            {
+                let remaining = o.expires_at.saturating_duration_since(now).as_millis() as u64;
+                out.insert(
+                    k.clone(),
+                    PersistedRemoteOutput {
+                        hash: o.digest.hash.clone(),
+                        size_bytes: o.digest.size_bytes,
+                        executable: o.executable,
+                        expires_at_ms: now_ms + remaining,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// Re-learns outputs recorded in the persisted action cache by an earlier server (or run) that
+    /// are not on disk, as long as their lease has not expired (`ActionCacheChecker` trusting a
+    /// `RemoteFileArtifactValue` with a future expiration time). Existing entries are kept.
+    /// Returns how many outputs were restored.
+    pub fn restore_remote_outputs(
+        &self,
+        entries: &BTreeMap<String, PersistedRemoteOutput>,
+    ) -> usize {
+        let (now, now_ms) = (Instant::now(), epoch_millis());
+        let mut restored = 0;
+        {
+            let mut lazy = self.lazy.lock().unwrap();
+            for (path, o) in entries {
+                if o.expires_at_ms <= now_ms || lazy.contains_key(path) {
+                    continue;
+                }
+                lazy.insert(
+                    path.clone(),
+                    RemoteOutput {
+                        digest: Digest {
+                            hash: o.hash.clone(),
+                            size_bytes: o.size_bytes,
+                        },
+                        executable: o.executable,
+                        expires_at: now
+                            + std::time::Duration::from_millis(o.expires_at_ms - now_ms),
+                    },
+                );
+                restored += 1;
+            }
+        }
+        // `LeaseService`: restored outputs are known to the build, so their leases are extended
+        // right away.
+        if restored > 0 && self.opts.remote_cache_lease_extension {
+            if let Some(client) = &self.client {
+                self.lease_extension.start(
+                    self.lazy.clone(),
+                    client.clone(),
+                    self.opts.remote_cache_ttl,
+                );
+            }
+        }
+        restored
+    }
+
     /// Number of outputs currently known only by digest (not downloaded).
     pub fn pending_remote_outputs(&self) -> usize {
         self.lazy.lock().unwrap().len()
@@ -1112,13 +1205,107 @@ impl RemoteSpawnRunner {
         Ok(out)
     }
 
+    /// `RemoteExecutionService.getToolSignature`: for worker-capable spawns with tools (and
+    /// `--experimental_remote_mark_tool_inputs`), the persistent worker key and the tool paths.
+    fn tool_signature(
+        &self,
+        spawn: &Spawn,
+        inputs: &[MerkleInput],
+    ) -> Result<Option<ToolSignature>, ActionBuildError> {
+        use zel_sandbox::worker::{
+            split_spawn_args, supports_workers, WorkerFilesHash, WorkerOptions,
+        };
+        if !self.opts.mark_tool_inputs
+            || !supports_workers(&spawn.execution_info)
+            || !spawn.has_tools()
+        {
+            return Ok(None);
+        }
+        // Hash the tool files from the already-collected inputs, so remote-only tools (known
+        // only by digest) and directory tools (expanded into child files) are covered.
+        let mut tool_paths: Vec<String> = spawn
+            .tool_inputs
+            .iter()
+            .map(|p| spawn.path_mapper.map(p).path_string().to_string())
+            .collect();
+        tool_paths.extend(
+            spawn
+                .tool_tree_inputs
+                .keys()
+                .map(|p| spawn.path_mapper.map(p).path_string().to_string()),
+        );
+        let is_tool = |path: &str| {
+            tool_paths.iter().any(|t| {
+                path == t
+                    || path
+                        .strip_prefix(t.as_str())
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        };
+        // All kinds use the configured digest function, so the key doesn't depend on whether
+        // a tool is present locally or known only by its remote digest.
+        let hash_bytes =
+            |b: &[u8]| zel_util::from_hex(&self.opts.digest_fn.digest(b).hash).unwrap_or_default();
+        let mut files = BTreeMap::new();
+        for i in inputs.iter().filter(|i| is_tool(&i.path)) {
+            let digest = match &i.kind {
+                InputKind::File { local, .. } => match std::fs::read(local) {
+                    Ok(b) => hash_bytes(&b),
+                    Err(_) => return Ok(None),
+                },
+                InputKind::Bytes { data, .. } => hash_bytes(data),
+                InputKind::Remote { digest, .. } => {
+                    zel_util::from_hex(&digest.hash).unwrap_or_default()
+                }
+                InputKind::Symlink { target } => hash_bytes(target.as_bytes()),
+                InputKind::EmptyDirectory => continue,
+            };
+            files.insert(PathFragment::create(&i.path), digest);
+        }
+        if files.is_empty() {
+            return Ok(None);
+        }
+        let combined =
+            zel_util::from_hex(&WorkerFilesHash::get_combined_hash(&files)).unwrap_or_default();
+        // A spawn that is not a well-formed worker request is simply not marked.
+        let Ok((worker_args, _)) = split_spawn_args(spawn, &WorkerOptions::default()) else {
+            return Ok(None);
+        };
+        // `computePersistentWorkerSignature`.
+        let mut fp = zel_util::Fingerprint::new();
+        fp.add_bytes(&combined);
+        fp.add_strings(&worker_args);
+        fp.add_string_map(&spawn.env);
+        Ok(Some(ToolSignature {
+            key: fp.hex_digest_and_reset(),
+            tool_inputs: files.keys().map(|p| p.path_string().to_string()).collect(),
+        }))
+    }
+
     fn build_action(
         &self,
         spawn: &Spawn,
         execroot: &Path,
     ) -> Result<RemoteAction, ActionBuildError> {
         let scrub_rule = self.scrubber.match_spawn(spawn);
-        let inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let mut inputs = self.collect_inputs(spawn, execroot, scrub_rule)?;
+        let tool_signature = self.tool_signature(spawn, &inputs)?;
+        if let Some(sig) = &tool_signature {
+            // `MerkleTreeComputer.TOOL_NODE_PROPERTIES`.
+            let tool_props = NodeProperties {
+                properties: vec![NodeProperty {
+                    name: "bazel_tool_input".into(),
+                    value: String::new(),
+                }],
+                ..Default::default()
+            };
+            for i in inputs
+                .iter_mut()
+                .filter(|i| sig.tool_inputs.contains(&i.path))
+            {
+                i.node_properties = Some(tool_props.clone());
+            }
+        }
         let tree = self
             .merkle
             .build(&inputs)
@@ -1190,6 +1377,13 @@ impl RemoteSpawnRunner {
         for (k, v) in &spawn.execution_info {
             if let Some(name) = k.strip_prefix("exec-property:") {
                 props.insert(name.to_string(), v.clone());
+            }
+        }
+        if let Some(sig) = &tool_signature {
+            // `PlatformProperties.PERSISTENT_WORKER_KEY` / `PERSISTENT_WORKER_PROTOCOL`.
+            props.insert("persistentWorkerKey".into(), sig.key.clone());
+            if let Some(p) = spawn.execution_info.get("requires-worker-protocol") {
+                props.insert("persistentWorkerProtocol".into(), p.clone());
             }
         }
         let platform = if !props.is_empty() {
@@ -2833,6 +3027,11 @@ impl RemoteSpawnRunner {
         // 3. Local execution (`RemoteSpawnCache` or local-only spawn).
         self.run_local(spawn, execroot, fs, Some(&ra), mode)
     }
+}
+
+struct ToolSignature {
+    key: String,
+    tool_inputs: HashSet<String>,
 }
 
 enum ActionBuildError {

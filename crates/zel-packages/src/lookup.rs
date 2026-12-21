@@ -17,6 +17,7 @@
 
 use crate::glob;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::{Label, PackageIdentifier, RepositoryMapping, RepositoryName};
 use zel_vfs::{FileSystem, PathFragment};
@@ -555,6 +556,75 @@ impl PackageLookupConfig {
         })
     }
 
+    /// `ContainingPackageLookupValue.getErrorMessageForLabelCrossingPackageBoundary` for a label
+    /// whose own package does not exist (no BUILD file): the closest enclosing package of the
+    /// label's directory is either an ancestor ("... is not a package") or, when the file lives in
+    /// a package below, a subpackage. Used by `.bzl` loading (`BzlLoadFunction.labelCrossesPackageBoundary`),
+    /// which passes the containing package's own root, so the colon hint is always given.
+    /// Returns `None` when no package contains the label's directory.
+    pub fn label_in_nonexistent_package_error(&self, label: &Label) -> Option<String> {
+        let repo = label.package_identifier().repository();
+        let label_pkg = label.package_identifier().package_fragment().clone();
+        let name_segs: Vec<String> = PathFragment::create(label.name())
+            .segments()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        // `Label.getContainingDirectory`: the directory of the file named by the label.
+        let mut dir = label_pkg.clone();
+        for seg in &name_segs[..name_segs.len().saturating_sub(1)] {
+            dir = dir.get_relative_str(seg);
+        }
+        let containing = loop {
+            let id = PackageIdentifier::create(repo.clone(), dir.clone()).ok()?;
+            if let PackageLookup::Found { .. } = self.lookup(&id) {
+                break dir;
+            }
+            dir = dir.parent_directory()?;
+        };
+        let display = |frag: &PathFragment| {
+            if repo.is_main() {
+                frag.path_string().to_string()
+            } else {
+                format!("{}//{}", repo.canonical_form(), frag.path_string())
+            }
+        };
+        let label_str = label.canonical_form();
+        let containing_segs = containing.segments().len();
+        let label_pkg_segs = label_pkg.segments().len();
+        let below = containing_segs >= label_pkg_segs
+            && containing.segments()[..label_pkg_segs] == label_pkg.segments()[..];
+        let mut message = if below {
+            format!(
+                "Label '{label_str}' is invalid because '{}' is a subpackage",
+                display(&containing)
+            )
+        } else {
+            format!(
+                "Label '{label_str}' is invalid because '{}' is not a package",
+                label_pkg.path_string()
+            )
+        };
+        let in_containing = if below {
+            name_segs[containing_segs - label_pkg_segs..].join("/")
+        } else {
+            let full: Vec<String> = label_pkg
+                .segments()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .chain(name_segs.iter().cloned())
+                .collect();
+            full[containing_segs..].join("/")
+        };
+        let colon_prefix = if repo.is_main() { "//" } else { "" };
+        let _ = write!(
+            message,
+            "; perhaps you meant to put the colon here: '{colon_prefix}{}:{in_containing}'?",
+            display(&containing)
+        );
+        Some(message)
+    }
+
     /// For a label `l`, finds the deepest enclosing sub-package that makes the label cross a
     /// package boundary, and renders Bazel's error (`ContainingPackageLookupValue`). Returns `None`
     /// if the label's package is the closest containing package of the label's path.
@@ -608,13 +678,14 @@ impl PackageLookupConfig {
         let sub_root = self.package_root_of(&PackageIdentifier::create(repo.clone(), sub).ok()?);
         if pkg_root == sub_root {
             let colon_prefix = if repo.is_main() { "//" } else { "" };
-            message.push_str(&format!(
+            let _ =
+                write!(message,
                 "; perhaps you meant to put the colon here: '{colon_prefix}{sub_display}:{rest}'?"
-            ));
+            );
         } else {
-            message.push_str(&format!(
+            let _ = write!(message,
                 "; have you deleted {sub_display}/BUILD? If so, use the --deleted_packages={sub_display} option"
-            ));
+            );
         }
         Some(message)
     }

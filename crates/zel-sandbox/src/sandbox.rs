@@ -26,6 +26,7 @@ use crate::{
     Spawn, SpawnResult, SpawnStatus, DEFAULT_KILL_DELAY_MS,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -545,18 +546,14 @@ fn format_interactive_debug_command(
 ) -> String {
     let mut s = format!("(cd {} && \\\n  exec env - \\\n", shell_escape_arg(cwd));
     for (k, v) in env {
-        s.push_str(&format!(
-            "    {}={} \\\n",
-            shell_escape_arg(k),
-            shell_escape_arg(v)
-        ));
+        let _ = writeln!(s, "    {}={} \\", shell_escape_arg(k), shell_escape_arg(v));
     }
     let cmd = argv
         .iter()
         .map(|a| shell_escape_arg(a))
         .collect::<Vec<_>>()
         .join(" ");
-    s.push_str(&format!("  {cmd})"));
+    let _ = write!(s, "  {cmd})");
     s
 }
 
@@ -699,16 +696,16 @@ pub fn darwin_sandbox_config(
     o.push_str("(deny file-write*)\n");
     o.push_str("(allow file-write*\n");
     for p in writable_dirs {
-        o.push_str(&format!("    (subpath \"{}\")\n", escape_scheme_string(p)));
+        let _ = writeln!(o, "    (subpath \"{}\")", escape_scheme_string(p));
     }
     if let Some(s) = statistics_path {
-        o.push_str(&format!("    (literal \"{}\")\n", escape_scheme_string(s)));
+        let _ = writeln!(o, "    (literal \"{}\")", escape_scheme_string(s));
     }
     o.push_str(")\n");
     if !inaccessible_paths.is_empty() {
         o.push_str("(deny file-read*\n");
         for p in inaccessible_paths {
-            o.push_str(&format!("    (subpath \"{}\")\n", escape_scheme_string(p)));
+            let _ = writeln!(o, "    (subpath \"{}\")", escape_scheme_string(p));
         }
         o.push_str(")\n");
     }

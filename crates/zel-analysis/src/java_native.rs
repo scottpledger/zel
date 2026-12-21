@@ -1,6 +1,7 @@
 // Analysis-time natives of `_builtins.internal.java_common_internal_do_not_use`
 // (`JavaStarlarkCommon.java`) that need the rule context. Included into `starlark_rule.rs`.
 
+use std::fmt::Write as _;
 fn java_native(
     st: &Arc<CtxState>,
     name: &str,
@@ -560,13 +561,13 @@ fn java_progress(prefix: &str, out: &Artifact, nsrc: usize, njars: usize, proces
                 s.push_str(", ");
             }
             first = false;
-            s.push_str(&format!("{n} {name}{}", if n > 1 { "s" } else { "" }));
+            let _ = write!(s, "{n} {name}{}", if n > 1 { "s" } else { "" });
         }
     }
     s.push(')');
     if !processors.is_empty() {
         let short: Vec<&str> = processors.iter().map(|p| p.rsplit('.').next().unwrap_or(p)).collect();
-        s.push_str(&format!(" and running annotation processors ({})", short.join(", ")));
+        let _ = write!(s, " and running annotation processors ({})", short.join(", "));
     }
     s
 }
