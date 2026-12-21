@@ -373,8 +373,8 @@ mod tests {
 
         // Artifacts overwrite symlinks at the same runfiles path, and empty_filenames overwrite files.
         let mut r3 = Runfiles::default();
-        r3.symlinks.insert("p/a".into(), a2.clone());
-        r3.artifacts.push(a1.clone());
+        r3.symlinks.insert("p/a".into(), a2);
+        r3.artifacts.push(a1);
         let entries = r3.manifest_entries("_main");
         assert_eq!(entries["_main/p/a"], "p/a");
 
@@ -520,8 +520,8 @@ mod tests {
         assert_eq!(
             m2.ordered_root_symlinks(),
             vec![
-                ("map_root_sym".to_string(), r1.clone()),
-                ("vec_root_sym".to_string(), r2.clone()),
+                ("map_root_sym".to_string(), r1),
+                ("vec_root_sym".to_string(), r2),
             ]
         );
 

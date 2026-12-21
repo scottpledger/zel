@@ -175,7 +175,7 @@ fn label_list_dict_conversion_and_validation() {
                 entries[0]
                     .1
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 vec!["//quux:foo", "//bang:bang"]
             );
@@ -352,9 +352,8 @@ fn bzl_rule_toolchains_resolve_against_defining_repo() {
     let pkg = loader
         .load_package(&PackageIdentifier::create_in_main_repo("").unwrap())
         .unwrap();
-    let rule = match pkg.targets.get("t").unwrap() {
-        zel_packages::Target::Rule(r) => r,
-        _ => panic!("expected rule"),
+    let zel_packages::Target::Rule(rule) = pkg.targets.get("t").unwrap() else {
+        panic!("expected rule")
     };
     let rc = rule.extra.rule_class.as_ref().unwrap();
     let spec = rc.starlark.as_ref().unwrap();
@@ -635,7 +634,7 @@ genrule(
         let errs = pkg
             .events
             .iter()
-            .map(|e| e.render())
+            .map(zel_packages::PackageEvent::render)
             .collect::<Vec<_>>()
             .join("\n");
         assert!(errs.contains(expected), "for {bad_call}: {errs}");
@@ -872,7 +871,7 @@ fn bzl_load_visibility_and_extension_checks() {
         "load('@repo//lib:bar.bzl', 'Y')\n",
     );
 
-    let mut resolver = SimpleRepoResolver::new(root.clone());
+    let mut resolver = SimpleRepoResolver::new(root);
     resolver.external.insert("repo+".into(), ext);
     resolver
         .apparent
@@ -1321,8 +1320,8 @@ make_analysis_test(name = "my_check", dep = ":c")
 "#,
     );
 
-    let resolver = SimpleRepoResolver::new(root.clone());
-    let mut cfg = LoaderConfig::new(fs.clone(), Arc::new(resolver));
+    let resolver = SimpleRepoResolver::new(root);
+    let mut cfg = LoaderConfig::new(fs, Arc::new(resolver));
     cfg.use_prelude = false;
     let loader = PackageLoader::new(cfg);
     let pkg = loader
@@ -1524,12 +1523,16 @@ fn bazel9_removed_bzl_symbols_and_autoload_externally() {
                 assert!(pkg.contains_errors, "expected errors loading {id}");
                 pkg.events
                     .iter()
-                    .map(|e| e.render())
+                    .map(zel_packages::PackageEvent::render)
                     .collect::<Vec<_>>()
                     .join("\n")
             }
             Err(err) => {
-                let mut parts: Vec<String> = err.events.iter().map(|e| e.render()).collect();
+                let mut parts: Vec<String> = err
+                    .events
+                    .iter()
+                    .map(zel_packages::PackageEvent::render)
+                    .collect();
                 parts.push(err.message);
                 parts.join("\n")
             }
@@ -1699,7 +1702,7 @@ fn bazel9_removed_bzl_symbols_and_autoload_externally() {
     );
 
     // 7. Unknown symbol in --incompatible_autoload_externally fails package load.
-    let mut cfg = LoaderConfig::new(fs.clone(), make_resolver());
+    let mut cfg = LoaderConfig::new(fs, make_resolver());
     cfg.use_prelude = false;
     cfg.incompatible_autoload_externally = vec!["+nonexistent_symbol".to_string()];
     let loader = PackageLoader::new(cfg);
@@ -1865,7 +1868,7 @@ fn same_rule_output_prefix_conflict_is_order_independent() {
         );
         let loader = PackageLoader::new(LoaderConfig::new(
             Arc::clone(&fs) as Arc<dyn FileSystem>,
-            Arc::new(SimpleRepoResolver::new(root.clone())),
+            Arc::new(SimpleRepoResolver::new(root)),
         ));
         let pkg = loader
             .load_package(&PackageIdentifier::create_in_main_repo("pkg").unwrap())

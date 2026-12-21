@@ -16,6 +16,7 @@
 //! Mirrors `src/main/java/com/google/devtools/build/lib/sandbox` and `worker`.
 
 pub mod cgroups;
+pub mod docker;
 pub mod linux;
 pub mod linux_sandbox;
 pub mod path_mappers;
@@ -31,6 +32,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 use zel_proto::worker_protocol::{Input as WorkerInput, WorkRequest, WorkResponse};
+use zel_util::spawn_status::SpawnFailureStatus;
 use zel_util::{Clock, JavaClock};
 use zel_vfs::{FileSystem, PathFragment};
 
@@ -493,7 +495,10 @@ impl RunfilesTreeUpdater {
                         result: None,
                     };
                     let res = update_single_runfiles_tree(exec_root, tree);
-                    let stored = res.as_ref().map(|_| ()).map_err(|e| e.to_string());
+                    let stored = res
+                        .as_ref()
+                        .map(|_| ())
+                        .map_err(std::string::ToString::to_string);
                     guard.result = Some(stored);
                     drop(guard);
                     return_or_ok(res)?;
@@ -1174,21 +1179,25 @@ pub enum SpawnStatus {
 }
 
 impl SpawnStatus {
-    /// Name of the corresponding Bazel `SpawnResult.Status` constant (empty for success).
-    pub fn bazel_name(self, catastrophic: bool) -> &'static str {
-        match self {
-            SpawnStatus::Success => "",
-            SpawnStatus::NonZeroExit => "NON_ZERO_EXIT",
-            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => "TIMEOUT",
-            SpawnStatus::OutOfMemory => "OUT_OF_MEMORY",
-            SpawnStatus::ExecutionDenied if catastrophic => "EXECUTION_DENIED_CATASTROPHICALLY",
-            SpawnStatus::ExecutionDenied => "EXECUTION_DENIED",
-            SpawnStatus::RemoteCacheEvicted => "REMOTE_CACHE_FAILED",
-            SpawnStatus::ExecutionFailed if catastrophic => "EXECUTION_FAILED_CATASTROPHICALLY",
+    /// The corresponding Bazel `SpawnResult.Status` constant (`None` for success).
+    pub fn failure_status(self, catastrophic: bool) -> Option<SpawnFailureStatus> {
+        Some(match self {
+            SpawnStatus::Success => return None,
+            SpawnStatus::NonZeroExit => SpawnFailureStatus::NonZeroExit,
+            SpawnStatus::Timeout | SpawnStatus::InvalidTimeout => SpawnFailureStatus::Timeout,
+            SpawnStatus::OutOfMemory => SpawnFailureStatus::OutOfMemory,
+            SpawnStatus::ExecutionDenied if catastrophic => {
+                SpawnFailureStatus::ExecutionDeniedCatastrophically
+            }
+            SpawnStatus::ExecutionDenied => SpawnFailureStatus::ExecutionDenied,
+            SpawnStatus::RemoteCacheEvicted => SpawnFailureStatus::RemoteCacheFailed,
+            SpawnStatus::ExecutionFailed if catastrophic => {
+                SpawnFailureStatus::ExecutionFailedCatastrophically
+            }
             SpawnStatus::ExecutionFailed
             | SpawnStatus::MissingInputs
-            | SpawnStatus::MissingOutputs => "EXECUTION_FAILED",
-        }
+            | SpawnStatus::MissingOutputs => SpawnFailureStatus::ExecutionFailed,
+        })
     }
 }
 
@@ -1216,6 +1225,10 @@ pub struct SpawnResult {
     pub executed_command: Option<ExecutedCommand>,
     pub failure_message: Option<String>,
     pub catastrophic: bool,
+    /// Digest of the remote action (`SpawnResult.getDigest`): `(hash, size)`.
+    pub digest: Option<(String, i64)>,
+    /// Host that executed the spawn remotely (`SpawnResult.getExecutorHostName`).
+    pub executor_hostname: Option<String>,
 }
 
 impl SpawnResult {
@@ -1371,8 +1384,11 @@ fn execute_spawn_local_once(
     }
 
     // Declared inputs must exist (symlinks are followed like stat()).
-    let virtual_paths: Vec<&PathFragment> =
-        spawn.virtual_inputs.iter().map(|v| v.exec_path()).collect();
+    let virtual_paths: Vec<&PathFragment> = spawn
+        .virtual_inputs
+        .iter()
+        .map(VirtualInput::exec_path)
+        .collect();
     let missing_inputs: Vec<String> = spawn
         .inputs
         .iter()
@@ -1755,17 +1771,27 @@ mod tests {
 
     #[test]
     fn spawn_status_names_match_bazel() {
-        assert_eq!(SpawnStatus::Success.bazel_name(false), "");
-        assert_eq!(SpawnStatus::NonZeroExit.bazel_name(false), "NON_ZERO_EXIT");
-        assert_eq!(SpawnStatus::Timeout.bazel_name(false), "TIMEOUT");
-        assert_eq!(SpawnStatus::OutOfMemory.bazel_name(false), "OUT_OF_MEMORY");
+        let name = |s: SpawnStatus, cat| s.failure_status(cat).map(|f| f.to_string());
+        assert_eq!(name(SpawnStatus::Success, false), None);
         assert_eq!(
-            SpawnStatus::MissingOutputs.bazel_name(false),
-            "EXECUTION_FAILED"
+            name(SpawnStatus::NonZeroExit, false).as_deref(),
+            Some("NON_ZERO_EXIT")
         );
         assert_eq!(
-            SpawnStatus::ExecutionFailed.bazel_name(true),
-            "EXECUTION_FAILED_CATASTROPHICALLY"
+            name(SpawnStatus::Timeout, false).as_deref(),
+            Some("TIMEOUT")
+        );
+        assert_eq!(
+            name(SpawnStatus::OutOfMemory, false).as_deref(),
+            Some("OUT_OF_MEMORY")
+        );
+        assert_eq!(
+            name(SpawnStatus::MissingOutputs, false).as_deref(),
+            Some("EXECUTION_FAILED")
+        );
+        assert_eq!(
+            name(SpawnStatus::ExecutionFailed, true).as_deref(),
+            Some("EXECUTION_FAILED_CATASTROPHICALLY")
         );
     }
 }

@@ -195,6 +195,7 @@ toolchain(
         repo_contents_cache: None,
         experimental_repository_ctx_execute_wasm: false,
         experimental_sibling_repository_layout: false,
+        experimental_repo_remote_exec: false,
         incompatible_enable_deprecated_label_apis: true,
         incompatible_stop_exporting_language_modules: false,
         incompatible_enable_proto_toolchain_resolution: true,
@@ -222,9 +223,7 @@ alias(name = "cc_toolchain", actual = "@@//toolchains:cc_proto_lang_toolchain")
     )
     .unwrap();
 
-    let repo_resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(
-        session.rt.clone(),
-    ));
+    let repo_resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(session.rt));
     let fs = Arc::new(LocalFileSystem::new(DigestHashFunction::Sha256));
     let loader = PackageLoader::new(LoaderConfig::new(fs, repo_resolver));
     let mut acfg = AnalysisConfig::new();

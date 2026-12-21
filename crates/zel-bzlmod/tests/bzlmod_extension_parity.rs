@@ -190,7 +190,7 @@ fn non_root_module_extension_labels_bind_to_own_repo_and_rule_allowed_at_load() 
     )
     .unwrap();
 
-    let dep_path = dep.clone();
+    let dep_path = dep;
     let mut opts = ResolveOptions::new(ws.clone());
     opts.registries = vec![zel_bzlmod::file_url_for_path(&reg)];
     opts.check_direct_dependencies = CheckMode::Off;
@@ -223,7 +223,7 @@ fn non_root_module_extension_labels_bind_to_own_repo_and_rule_allowed_at_load() 
         .clone();
     let ext_opts = ExternalOptions {
         output_base: root.join("ob"),
-        workspace_root: ws.clone(),
+        workspace_root: ws,
         ..Default::default()
     };
     let rt = Rt::new(ext_opts, Arc::new(graph));
@@ -469,6 +469,7 @@ ext = module_extension(implementation = _ext_impl)
             output_base: ob2,
             workspace_root: ws.clone(),
             experimental_sibling_repository_layout: true,
+            experimental_repo_remote_exec: false,
             ..Default::default()
         },
         Arc::clone(&graph),
@@ -654,7 +655,7 @@ ext = module_extension(implementation = _ext_impl)
     let rt = Rt::new(
         ExternalOptions {
             output_base: ob,
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             ..Default::default()
         },
         Arc::clone(&graph),
@@ -731,7 +732,7 @@ ext = module_extension(implementation = _ext_impl)
     let rt = Rt::new(
         ExternalOptions {
             output_base: root.join("ob"),
-            workspace_root: ws.clone(),
+            workspace_root: ws,
             ..Default::default()
         },
         Arc::clone(&graph),

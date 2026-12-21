@@ -16,6 +16,7 @@
 //! `--scl_config` flagset resolution in [`crate::project_flags`].
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use zel_cmdline::{Label, PackageIdentifier};
@@ -58,7 +59,7 @@ pub fn find_project_file(
             let file = package_dir.get_relative_str("PROJECT.scl");
             match ProjectInput::read(lookup.fs.as_ref(), &file)? {
                 ProjectInput::File(_) => {
-                    let p = PackageIdentifier::create(pkg.repository().clone(), path.clone())
+                    let p = PackageIdentifier::create(pkg.repository().clone(), path)
                         .map_err(|e| e.to_string())?;
                     return Ok(Some(
                         Label::create(p, "PROJECT.scl").map_err(|e| e.to_string())?,
@@ -184,7 +185,7 @@ pub fn load_project_configs(
                     );
                 }
                 return Ok((
-                    label.clone(),
+                    label,
                     ProjectConfigs {
                         enforcement_policy: parse_enforcement(get("enforcement_policy"), &file)?,
                         buildable_units: units,
@@ -250,7 +251,7 @@ pub fn load_project_configs(
                     }
                 }
                 return Ok((
-                    label.clone(),
+                    label,
                     ProjectConfigs {
                         enforcement_policy: parse_enforcement(
                             s.fields.get("enforcement_policy"),
@@ -307,7 +308,7 @@ pub fn compute_project_flags(
         }
         let (actual, configs) = loaded[&found].clone();
         by_project
-            .entry(actual.clone())
+            .entry(actual)
             .or_insert_with(|| (found.clone(), configs, Vec::new()))
             .2
             .push(t);
@@ -328,7 +329,7 @@ pub fn compute_project_flags(
         lines.truncate(5);
         msg += &lines.concat();
         if extra > 0 {
-            msg += &format!("\n  (...and {extra} more)");
+            let _ = write!(msg, "\n  (...and {extra} more)");
         }
         return Err(format!("Cannot parse options: {msg}"));
     }

@@ -58,7 +58,11 @@ fetch_upstream
 RUNFILES_BASH="$(ls "${ROOT}"/third_party/bcr/rules_shell/*/shell/runfiles/runfiles.bash | tail -1)"
 unset USE_ZEL_VERSION USE_BAZEL_VERSION ZEL_SKIP_WRAPPER BAZELISK_SKIP_WRAPPER
 
-WORK="$(mktemp -d "${TMPDIR:-/tmp}/zel-parity-sh.XXXXXX")"
+# Not under /tmp: the upstream test bazelrc passes --sandbox_tmpfs_path=/tmp, and
+# (like Bazel) a sandbox below a tmpfs path cannot work.
+WORK_ROOT="${PARITY_WORK_ROOT:-${HOME}/.cache/zel-parity/work}"
+mkdir -p "${WORK_ROOT}"
+WORK="$(mktemp -d "${WORK_ROOT}/run.XXXXXX")"
 cleanup() {
   chmod -R u+w "${WORK}" 2>/dev/null
   rm -rf "${WORK}"
@@ -76,6 +80,12 @@ cat > "${SRC}/io_bazel/src/bazel" <<EOS
 #!/usr/bin/env bash
 exec "${ZEL}" "\$@"
 EOS
+# Some tests (e.g. client_test.sh) rely on the Bash runfiles library being
+# preloaded by the Bazel test runner; preload it for every test via BASH_ENV.
+cat > "${SRC}/preload.bash" <<EOS
+export RUNFILES_DIR="${SRC}"
+source "${SRC}/bazel_tools/tools/bash/runfiles/runfiles.bash"
+EOS
 chmod +x "${SRC}/io_bazel/src/bazel" "${SRC}/io_bazel/src/test/shell/bin/bazel"
 
 pass=0; xfail=0; failed=0
@@ -88,7 +98,7 @@ while IFS=$'\t' read -r expect path func; do
   out="$(cd "${tdir}" && env \
     RUNFILES_DIR="${SRC}" TEST_SRCDIR="${SRC}" TEST_TMPDIR="${tdir}/tmp" \
     TEST_UNDECLARED_OUTPUTS_DIR="${tdir}/undeclared" TEST_WORKSPACE=_main \
-    TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel \
+    TESTBRIDGE_TEST_ONLY="${func}" PRODUCT_NAME=bazel BASH_ENV="${SRC}/preload.bash" \
     bash "${SRC}/io_bazel/${path}" 2>&1)"
   rc=$?
   if [[ "${expect}" == xfail ]]; then

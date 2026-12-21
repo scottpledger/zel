@@ -498,7 +498,7 @@ impl VirtualCgroup {
         });
         self.children
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push(Arc::clone(&child));
         Ok(child)
     }
@@ -520,7 +520,11 @@ impl VirtualCgroup {
     }
 
     pub fn exists(&self) -> bool {
-        self.memory.as_ref().is_some_and(|m| m.exists())
+        // At least one controller, and every controller we have must have its directory, since
+        // all of `paths` are handed to the process.
+        (self.memory.is_some() || self.cpu.is_some())
+            && self.memory.as_ref().is_none_or(MemoryController::exists)
+            && self.cpu.as_ref().is_none_or(CpuController::exists)
     }
 
     /// `VirtualCgroup.destroy`: removes the (empty) cgroup directories, children first.
@@ -528,7 +532,7 @@ impl VirtualCgroup {
         let children: Vec<_> = self
             .children
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         for c in children {
             c.destroy();
@@ -548,7 +552,9 @@ static INSTANCE: Mutex<Option<Arc<VirtualCgroup>>> = Mutex::new(None);
 /// destroyed instance is recreated by the next call, so a later build in the same server doesn't
 /// reuse a slice whose directory (and enabled controllers) is gone.
 pub fn instance() -> Arc<VirtualCgroup> {
-    let mut slot = INSTANCE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut slot = INSTANCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(i) = slot.as_ref() {
         return Arc::clone(i);
     }
@@ -571,7 +577,10 @@ pub fn instance() -> Arc<VirtualCgroup> {
 
 /// `VirtualCgroup.deleteInstance`: destroys the slice; the next [`instance`] creates a new one.
 pub fn delete_instance() {
-    let old = INSTANCE.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let old = INSTANCE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take();
     if let Some(i) = old {
         i.destroy();
     }
@@ -628,7 +637,7 @@ impl VirtualCgroupFactory {
         let cgroup = self.root.create_child(&child_name)?;
         self.cgroups
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .insert(id, Arc::clone(&cgroup));
         if memory_limit > 0 {
             if let Some(mem) = cgroup.memory() {
@@ -656,7 +665,7 @@ impl VirtualCgroupFactory {
     pub fn get(&self, id: u64) -> Option<Arc<VirtualCgroup>> {
         self.cgroups
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&id)
             .cloned()
     }
@@ -667,7 +676,7 @@ impl VirtualCgroupFactory {
         let cg = self
             .cgroups
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&id);
         if let Some(c) = &cg {
             c.destroy();

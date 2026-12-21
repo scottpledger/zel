@@ -124,10 +124,6 @@ pub struct Attribute {
     /// `attr.dormant_label()` / `attr.dormant_label_list()`: the attribute holds possible
     /// dependencies (`DormantDependency`), not real ones.
     pub dormant: bool,
-    /// `for_dependency_resolution = True`: the attribute is available to materializers.
-    pub for_dependency_resolution: bool,
-    /// `for_dependency_resolution` was passed explicitly (`False` included).
-    pub for_dependency_resolution_explicit: bool,
     pub ty: AttrType,
     pub mandatory: bool,
     pub non_empty: bool,
@@ -182,6 +178,12 @@ pub struct Attribute {
     pub proto_type: Option<&'static str>,
     /// `Attribute.orderIndependent()`: plain list values are sorted when converted.
     pub order_independent: bool,
+    /// `attr.label(materializer = fn)`: the attribute's dependencies are computed at analysis
+    /// time from the rule's `for_dependency_resolution` attributes (`MaterializingDefault`).
+    pub materializer: Option<zel_starlark::Value>,
+    /// `for_dependency_resolution`: the attribute is visible to materializers
+    /// (`Attribute.isForDependencyResolution`).
+    pub for_dependency_resolution: bool,
 }
 
 impl Attribute {
@@ -203,8 +205,6 @@ impl Attribute {
             executable: false,
             skip_validations: false,
             dormant: false,
-            for_dependency_resolution: false,
-            for_dependency_resolution_explicit: false,
             cfg_exec: false,
             cfg_exec_group: None,
             late_bound: None,
@@ -217,6 +217,8 @@ impl Attribute {
             tool_dep: None,
             proto_type: None,
             order_independent: false,
+            materializer: None,
+            for_dependency_resolution: false,
         }
     }
 
@@ -241,11 +243,12 @@ impl Attribute {
         self
     }
     pub fn allowed_values(mut self, v: &[&str]) -> Self {
-        self.allowed_values = Some(v.iter().map(|s| s.to_string()).collect());
+        self.allowed_values = Some(v.iter().map(std::string::ToString::to_string).collect());
         self
     }
     pub fn extensions(mut self, e: &[&str]) -> Self {
-        self.allowed_files = FileTypes::Extensions(e.iter().map(|s| s.to_string()).collect());
+        self.allowed_files =
+            FileTypes::Extensions(e.iter().map(std::string::ToString::to_string).collect());
         self
     }
     pub fn no_files(mut self) -> Self {
@@ -1030,7 +1033,7 @@ impl AttrValue {
             Self::StrList(l) => l.clone(),
             Self::Label(Some(l)) | Self::Output(Some(l)) => vec![l.canonical_form()],
             Self::LabelList(l) | Self::OutputList(l) => {
-                l.iter().map(|l| l.canonical_form()).collect()
+                l.iter().map(zel_cmdline::Label::canonical_form).collect()
             }
             Self::LabelKeyedStrDict(d) => d.iter().map(|(k, _)| k.canonical_form()).collect(),
             Self::StrKeyedLabelDict(d) => d.iter().map(|(_, v)| v.canonical_form()).collect(),

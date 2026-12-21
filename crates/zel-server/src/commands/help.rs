@@ -18,6 +18,7 @@
 use super::{expand_product, info, product_name, COMMANDS};
 use crate::{writeln_bytes, BlazeRuntime};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use zel_options::{
     OptionDefinition, OptionDocumentationCategory as Cat, OptionEffectTag, OptionMetadataTag,
     OptionType, ParsedCommandOptions, ALL_COMMAND_OPTIONS, ALL_STARTUP_OPTIONS,
@@ -337,17 +338,19 @@ fn option_usage(d: &OptionDefinition, usage: &mut String, v: HelpVerbosity, incl
         return;
     }
     if let Some(a) = d.abbrev {
-        usage.push_str(&format!(" [-{a}]"));
+        let _ = write!(usage, " [-{a}]");
     }
     let td = type_description(d);
     if !td.is_empty() {
-        usage.push_str(&format!(" ({td}; "));
+        let _ = write!(usage, " ({td}; ");
         if d.allow_multiple {
             usage.push_str("may be used multiple times");
         } else {
             match d.default_value {
                 None => usage.push_str("default: see description"),
-                Some(dv) => usage.push_str(&format!("default: \"{dv}\"")),
+                Some(dv) => {
+                    let _ = write!(usage, "default: \"{dv}\"");
+                }
             }
         }
         usage.push(')');
@@ -570,22 +573,23 @@ fn generic_help() -> String {
         if c.hidden {
             continue;
         }
-        s.push_str(&format!(
-            "  {:<19} {}\n",
+        let _ = writeln!(
+            s,
+            "  {:<19} {}",
             c.name,
             expand_product(c.short_description)
-        ));
+        );
     }
-    s.push_str(&format!(
+    let _ = write!(s,
         "\nGetting more help:\n  {p} help <command>\n                   Prints help and options for <command>.\n  {p} help startup_options\n                   Options for the JVM hosting {p}.\n  {p} help target-syntax\n                   Explains the syntax for specifying targets.\n  {p} help info-keys\n                   Displays a list of keys used by the info command.\n"
-    ));
+    );
     s
 }
 
 /// `OptionsUsage.getCompletion`: keyed on the Java *field type* of the option (`List` options and other
 /// types give a bare `=`); Zel recovers the field type from the converter (`enum_values` for enum types).
 fn completion_line(d: &OptionDefinition, out: &mut String) {
-    out.push_str(&format!("--{}", d.name));
+    let _ = write!(out, "--{}", d.name);
     let conv = match &d.option_type {
         OptionType::Custom(c) => *c,
         _ => "",
@@ -600,17 +604,20 @@ fn completion_line(d: &OptionDefinition, out: &mut String) {
         return;
     }
     match &d.option_type {
-        OptionType::Boolean => out.push_str(&format!("\n--no{}\n", d.name)),
-        OptionType::TriState => out.push_str(&format!("={{auto,yes,no}}\n--no{}\n", d.name)),
+        OptionType::Boolean => {
+            let _ = write!(out, "\n--no{}\n", d.name);
+        }
+        OptionType::TriState => {
+            let _ = write!(out, "={{auto,yes,no}}\n--no{}\n", d.name);
+        }
         OptionType::Enum(spec) => {
-            out.push_str(&format!("={{{}}}\n", spec.values.join(",").to_lowercase()))
+            let _ = writeln!(out, "={{{}}}", spec.values.join(",").to_lowercase());
         }
         OptionType::Label => out.push_str("=label\n"),
         OptionType::Void => out.push('\n'),
-        OptionType::Custom(_) if !d.enum_values.is_empty() => out.push_str(&format!(
-            "={{{}}}\n",
-            d.enum_values.join(",").to_lowercase()
-        )),
+        OptionType::Custom(_) if !d.enum_values.is_empty() => {
+            let _ = writeln!(out, "={{{}}}", d.enum_values.join(",").to_lowercase());
+        }
         OptionType::Custom(_)
             if matches!(
                 conv,
@@ -657,7 +664,7 @@ fn completion_variables() -> String {
     let mut sorted_commands: Vec<&super::CommandSpec> = COMMANDS.iter().collect();
     sorted_commands.sort_by_key(|c| c.name);
     let cmd_names: Vec<&str> = sorted_commands.iter().map(|c| c.name).collect();
-    out.push_str(&format!("BAZEL_COMMAND_LIST=\"{}\"\n", cmd_names.join(" ")));
+    let _ = writeln!(out, "BAZEL_COMMAND_LIST=\"{}\"", cmd_names.join(" "));
 
     out.push_str("BAZEL_INFO_KEYS=\"\n");
     for name in info::hardwired_info_item_names() {
@@ -677,12 +684,13 @@ fn completion_variables() -> String {
     for c in &sorted_commands {
         let var_name = upper_underscore(c.name);
         if !c.completion.is_empty() {
-            out.push_str(&format!(
-                "BAZEL_COMMAND_{var_name}_ARGUMENT=\"{}\"\n",
+            let _ = writeln!(
+                out,
+                "BAZEL_COMMAND_{var_name}_ARGUMENT=\"{}\"",
                 c.completion
-            ));
+            );
         }
-        out.push_str(&format!("BAZEL_COMMAND_{var_name}_FLAGS=\"\n"));
+        let _ = writeln!(out, "BAZEL_COMMAND_{var_name}_FLAGS=\"");
         let defs = command_options(c.name);
         out.push_str(&completion_options(&defs));
         out.push_str("\"\n");
@@ -705,9 +713,10 @@ fn fish_completion() -> String {
         "function __zel_complete_targets\n    command $argv[1] query --output=label //... 2>/dev/null\nend\n",
     );
     for executable in ["zel", "bazel"] {
-        out.push_str(&format!(
-            "complete -c {executable} -n '__fish_use_subcommand' -a '{commands}'\n"
-        ));
+        let _ = writeln!(
+            out,
+            "complete -c {executable} -n '__fish_use_subcommand' -a '{commands}'"
+        );
         fish_completion_options(&mut out, executable, "__fish_use_subcommand", &startup_defs);
         for command in COMMANDS {
             fish_completion_options(
@@ -717,9 +726,9 @@ fn fish_completion() -> String {
                 &command_options(command.name),
             );
         }
-        out.push_str(&format!(
-            "complete -c {executable} -n '__fish_seen_subcommand_from build test run query cquery aquery' -a '(__zel_complete_targets {executable})'\n"
-        ));
+        let _ = writeln!(out,
+            "complete -c {executable} -n '__fish_seen_subcommand_from build test run query cquery aquery' -a '(__zel_complete_targets {executable})'"
+        );
     }
     out
 }
@@ -736,15 +745,13 @@ fn fish_completion_options(
             Some((name, value)) => (name, Some(value)),
             None => (line, None),
         };
-        out.push_str(&format!(
-            "complete -c {executable} -n '{condition}' -l {name}"
-        ));
+        let _ = write!(out, "complete -c {executable} -n '{condition}' -l {name}");
         if let Some(value) = value {
             out.push_str(" -r");
             if let Some(values) = value.strip_prefix('{').and_then(|v| v.strip_suffix('}')) {
-                out.push_str(&format!(" -a '{}'", values.replace(',', " ")));
+                let _ = write!(out, " -a '{}'", values.replace(',', " "));
             } else if value == "label" {
-                out.push_str(&format!(" -a '(__zel_complete_targets {executable})'"));
+                let _ = write!(out, " -a '(__zel_complete_targets {executable})'");
             }
         }
         out.push('\n');
@@ -760,14 +767,14 @@ fn zsh_completion() -> String {
         .filter(|d| !d.is_internal())
         .collect();
     for line in zsh_completion_options(&startup_defs) {
-        out.push_str(&format!("  options+=({})\n", shell_single_quote(&line)));
+        let _ = writeln!(out, "  options+=({})", shell_single_quote(&line));
     }
     out.push_str("  case \"$command\" in\n");
     for command in COMMANDS {
         let defs = command_options(command.name);
-        out.push_str(&format!("    {})\n", command.name));
+        let _ = writeln!(out, "    {})", command.name);
         for line in zsh_completion_options(&defs) {
-            out.push_str(&format!("      options+=({})\n", shell_single_quote(&line)));
+            let _ = writeln!(out, "      options+=({})", shell_single_quote(&line));
         }
         if matches!(
             command.name,
@@ -1026,21 +1033,21 @@ fn option_usage_html(d: &OptionDefinition, usage: &mut String, command: Option<&
         Some(c) => format!("{c}-flag--{plain}"),
         None => format!("flag--{plain}"),
     };
-    usage.push_str(&format!("<dt id=\"{anchor}\"><code"));
+    let _ = write!(usage, "<dt id=\"{anchor}\"><code");
     if command.is_some() {
-        usage.push_str(&format!(" id=\"{plain}\""));
+        let _ = write!(usage, " id=\"{plain}\"");
     }
-    usage.push_str(&format!("><a href=\"#{anchor}\">--{flag}</a>"));
+    let _ = write!(usage, "><a href=\"#{anchor}\">--{flag}</a>");
     let td = type_description(d);
     if !d.requires_value() {
     } else if !d.value_help.is_empty() {
-        usage.push_str(&format!("={}", html_escape(d.value_help)));
+        let _ = write!(usage, "={}", html_escape(d.value_help));
     } else if !td.is_empty() {
-        usage.push_str(&format!("=&lt;{}&gt;", html_escape(&td)));
+        let _ = write!(usage, "=&lt;{}&gt;", html_escape(&td));
     }
     usage.push_str("</code>");
     if let Some(a) = d.abbrev {
-        usage.push_str(&format!(" [<code>-{a}</code>]"));
+        let _ = write!(usage, " [<code>-{a}</code>]");
     }
     if d.allow_multiple {
         usage.push_str(" multiple uses are accumulated");
@@ -1048,7 +1055,9 @@ fn option_usage_html(d: &OptionDefinition, usage: &mut String, command: Option<&
     } else {
         match d.default_value {
             None => usage.push_str(" default: see description"),
-            Some(dv) => usage.push_str(&format!(" default: \"{}\"", html_escape(dv))),
+            Some(dv) => {
+                let _ = write!(usage, " default: \"{}\"", html_escape(dv));
+            }
         }
     }
     usage.push_str("</dt>\n<dd>\n");
@@ -1062,10 +1071,11 @@ fn option_usage_html(d: &OptionDefinition, usage: &mut String, command: Option<&
             for e in exp {
                 let name = html_escape(e);
                 let name = name.split('=').next().unwrap_or("");
-                usage.push_str(&format!(
-                    "<br/>&nbsp;&nbsp;<code><a href=\"#flag{name}\">{}</a></code>\n",
+                let _ = writeln!(
+                    usage,
+                    "<br/>&nbsp;&nbsp;<code><a href=\"#flag{name}\">{}</a></code>",
                     html_escape(e)
-                ));
+                );
             }
             usage.push_str("</p>");
         }
@@ -1095,7 +1105,7 @@ fn option_usage_html(d: &OptionDefinition, usage: &mut String, command: Option<&
             }),
     );
     if !tags.is_empty() {
-        usage.push_str(&format!("<p>Tags:\n{}\n</p>", tags.join(", ")));
+        let _ = write!(usage, "<p>Tags:\n{}\n</p>", tags.join(", "));
     }
     usage.push_str("</dd>\n");
 }
@@ -1110,10 +1120,7 @@ fn options_html(defs: &[&OptionDefinition], command: Option<&str>) -> String {
         if list.is_empty() {
             continue;
         }
-        desc.push_str(&format!(
-            "<dl>{}:\n",
-            html_escape(category_description(cat))
-        ));
+        let _ = writeln!(desc, "<dl>{}:", html_escape(category_description(cat)));
         for d in list {
             option_usage_html(d, &mut desc, command);
         }
@@ -1154,11 +1161,12 @@ fn everything_as_html() -> String {
     for c in sorted_commands.iter().filter(|c| !c.hidden) {
         let short_desc = expand_product(c.short_description);
         result.push_str("<tr>\n");
-        result.push_str(&format!(
-            "  <td><a href=\"#{}\"><code>{}</code></a></td>\n",
+        let _ = writeln!(
+            result,
+            "  <td><a href=\"#{}\"><code>{}</code></a></td>",
             c.name, c.name
-        ));
-        result.push_str(&format!("  <td>{}</td>\n", html_escape(&short_desc)));
+        );
+        let _ = writeln!(result, "  <td>{}</td>", html_escape(&short_desc));
         result.push_str("</tr>\n");
     }
     result.push_str("</table>\n\n");
@@ -1181,10 +1189,11 @@ fn everything_as_html() -> String {
 
     for c in &sorted_commands {
         let cap_name = capitalize(c.name);
-        result.push_str(&format!(
-            "<h2><a name=\"{}\">{} Options</a></h2>\n",
+        let _ = writeln!(
+            result,
+            "<h2><a name=\"{}\">{} Options</a></h2>",
             c.name, cap_name
-        ));
+        );
         if c.hidden {
             continue;
         }
@@ -1194,10 +1203,11 @@ fn everything_as_html() -> String {
                 .iter()
                 .map(|n| format!("<a href=\"#{n}\">{n}</a>"))
                 .collect();
-            result.push_str(&format!(
+            let _ = write!(
+                result,
                 "<p>Inherits all options from {}.</p>\n\n",
                 join_english_and(&links)
-            ));
+            );
         }
         let direct: &[&str] = COMMAND_OPTION_CLASSES
             .iter()
@@ -1240,12 +1250,13 @@ fn everything_as_html() -> String {
     for tag in ALL_EFFECT_TAGS {
         let desc = effect_tag_description(*tag);
         result.push_str("<tr>\n");
-        result.push_str(&format!(
-            "<td id=\"effect_tag_{}\"><code>{}</code></td>\n",
+        let _ = writeln!(
+            result,
+            "<td id=\"effect_tag_{}\"><code>{}</code></td>",
             tag.as_str(),
             tag.as_str().to_ascii_lowercase()
-        ));
-        result.push_str(&format!("<td>{}</td>\n", html_escape(&desc)));
+        );
+        let _ = writeln!(result, "<td>{}</td>", html_escape(&desc));
         result.push_str("</tr>\n");
     }
     result.push_str("</table>\n");
@@ -1257,12 +1268,13 @@ fn everything_as_html() -> String {
         }
         let desc = metadata_tag_description(*tag);
         result.push_str("<tr>\n");
-        result.push_str(&format!(
-            "<td id=\"metadata_tag_{}\"><code>{}</code></td>\n",
+        let _ = writeln!(
+            result,
+            "<td id=\"metadata_tag_{}\"><code>{}</code></td>",
             tag.as_str(),
             tag.as_str().to_ascii_lowercase()
-        ));
-        result.push_str(&format!("<td>{}</td>\n", html_escape(desc)));
+        );
+        let _ = writeln!(result, "<td>{}</td>", html_escape(desc));
         result.push_str("</tr>\n");
     }
     result.push_str("</table>\n");

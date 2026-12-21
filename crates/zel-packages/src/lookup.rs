@@ -17,6 +17,7 @@
 
 use crate::glob;
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::{Label, PackageIdentifier, RepositoryMapping, RepositoryName};
 use zel_vfs::{FileSystem, PathFragment};
@@ -152,12 +153,18 @@ impl RepoResolverSlot {
 
     /// Installs (or clears) the resolver.
     pub fn set(&self, resolver: Option<Arc<dyn RepoResolver>>) {
-        *self.0.write().unwrap_or_else(|e| e.into_inner()) = resolver;
+        *self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = resolver;
     }
 
     /// The installed resolver, if any.
     pub fn get(&self) -> Option<Arc<dyn RepoResolver>> {
-        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
+        self.0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -269,11 +276,17 @@ pub fn find_build_file_checked(
                 }
             }
             Err(zel_vfs::SymlinkError::Cycle { chain, .. }) => {
-                let s: Vec<&str> = chain.iter().map(|x| x.path_string()).collect();
+                let s: Vec<&str> = chain
+                    .iter()
+                    .map(zel_vfs::PathFragment::path_string)
+                    .collect();
                 return Err(format!("Symlink cycle: {}", s.join("- > ")));
             }
             Err(zel_vfs::SymlinkError::InfiniteExpansion { chain, .. }) => {
-                let s: Vec<&str> = chain.iter().map(|x| x.path_string()).collect();
+                let s: Vec<&str> = chain
+                    .iter()
+                    .map(zel_vfs::PathFragment::path_string)
+                    .collect();
                 return Err(format!("Infinite symlink expansion: {}", s.join("- > ")));
             }
             Err(zel_vfs::SymlinkError::Io(e)) => {
@@ -528,12 +541,100 @@ impl PackageLookupConfig {
         }
     }
 
+    /// The package path root `pkg`'s BUILD file is found under: the first root, in lookup order,
+    /// that actually contains a BUILD file for the package.
+    fn package_root_of(&self, pkg: &PackageIdentifier) -> Option<PathFragment> {
+        let roots: Vec<PathFragment> =
+            if pkg.repository().is_main() && !self.package_roots.is_empty() {
+                self.package_roots.clone()
+            } else {
+                vec![self.resolver.repo_root(pkg.repository())?]
+            };
+        roots.into_iter().find(|root| {
+            let dir = root.get_relative(pkg.package_fragment());
+            matches!(find_build_file_checked(self.fs.as_ref(), &dir), Ok(Some(_)))
+        })
+    }
+
+    /// `ContainingPackageLookupValue.getErrorMessageForLabelCrossingPackageBoundary` for a label
+    /// whose own package does not exist (no BUILD file): the closest enclosing package of the
+    /// label's directory is either an ancestor ("... is not a package") or, when the file lives in
+    /// a package below, a subpackage. Used by `.bzl` loading (`BzlLoadFunction.labelCrossesPackageBoundary`),
+    /// which passes the containing package's own root, so the colon hint is always given.
+    /// Returns `None` when no package contains the label's directory.
+    pub fn label_in_nonexistent_package_error(&self, label: &Label) -> Option<String> {
+        let repo = label.package_identifier().repository();
+        let label_pkg = label.package_identifier().package_fragment().clone();
+        let name_segs: Vec<String> = PathFragment::create(label.name())
+            .segments()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
+        // `Label.getContainingDirectory`: the directory of the file named by the label.
+        let mut dir = label_pkg.clone();
+        for seg in &name_segs[..name_segs.len().saturating_sub(1)] {
+            dir = dir.get_relative_str(seg);
+        }
+        let containing = loop {
+            let id = PackageIdentifier::create(repo.clone(), dir.clone()).ok()?;
+            if let PackageLookup::Found { .. } = self.lookup(&id) {
+                break dir;
+            }
+            dir = dir.parent_directory()?;
+        };
+        let display = |frag: &PathFragment| {
+            if repo.is_main() {
+                frag.path_string().to_string()
+            } else {
+                format!("{}//{}", repo.canonical_form(), frag.path_string())
+            }
+        };
+        let label_str = label.canonical_form();
+        let containing_segs = containing.segments().len();
+        let label_pkg_segs = label_pkg.segments().len();
+        let below = containing_segs >= label_pkg_segs
+            && containing.segments()[..label_pkg_segs] == label_pkg.segments()[..];
+        let mut message = if below {
+            format!(
+                "Label '{label_str}' is invalid because '{}' is a subpackage",
+                display(&containing)
+            )
+        } else {
+            format!(
+                "Label '{label_str}' is invalid because '{}' is not a package",
+                label_pkg.path_string()
+            )
+        };
+        let in_containing = if below {
+            name_segs[containing_segs - label_pkg_segs..].join("/")
+        } else {
+            let full: Vec<String> = label_pkg
+                .segments()
+                .iter()
+                .map(std::string::ToString::to_string)
+                .chain(name_segs.iter().cloned())
+                .collect();
+            full[containing_segs..].join("/")
+        };
+        let colon_prefix = if repo.is_main() { "//" } else { "" };
+        let _ = write!(
+            message,
+            "; perhaps you meant to put the colon here: '{colon_prefix}{}:{in_containing}'?",
+            display(&containing)
+        );
+        Some(message)
+    }
+
     /// For a label `l`, finds the deepest enclosing sub-package that makes the label cross a
     /// package boundary, and renders Bazel's error (`ContainingPackageLookupValue`). Returns `None`
     /// if the label's package is the closest containing package of the label's path.
     pub fn label_crossing_subpackage_error(&self, label: &Label) -> Option<String> {
         let name_path = PathFragment::create(label.name());
-        let segs: Vec<String> = name_path.segments().iter().map(|s| s.to_string()).collect();
+        let segs: Vec<String> = name_path
+            .segments()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect();
         if segs.len() < 2 {
             return None;
         }
@@ -544,7 +645,7 @@ impl PackageLookupConfig {
         // Examine directories pkg/seg0, pkg/seg0/seg1, ... (all but the file itself); the deepest
         // existing sub-package wins.
         let mut found: Option<(usize, PathFragment)> = None;
-        let mut cur = pkg_frag.clone();
+        let mut cur = pkg_frag;
         for (i, seg) in segs[..segs.len() - 1].iter().enumerate() {
             cur = cur.get_relative_str(seg);
             let Ok(id) = PackageIdentifier::create(
@@ -560,16 +661,33 @@ impl PackageLookupConfig {
         let (depth, sub) = found?;
         let rest = segs[depth..].join("/");
         let label_str = label.canonical_form();
-        let sub_display = sub.path_string().to_string();
         let repo = label.package_identifier().repository();
-        let prefix = if repo.is_main() {
-            "//".to_string()
+        // `PackageIdentifier.toString`: bare package path in the main repository,
+        // `@@repo//path` elsewhere.
+        let sub_display = if repo.is_main() {
+            sub.path_string().to_string()
         } else {
-            format!("{}//", repo.canonical_form())
+            format!("{}//{}", repo.canonical_form(), sub.path_string())
         };
-        Some(format!(
-            "Label '{label_str}' is invalid because '{sub_display}' is a subpackage; perhaps you meant to put the colon here: '{prefix}{sub_display}:{rest}'?"
-        ))
+        let mut message =
+            format!("Label '{label_str}' is invalid because '{sub_display}' is a subpackage");
+        // `ContainingPackageLookupValue.getErrorMessageForLabelCrossingPackageBoundary`: when the
+        // enclosing package lives under a different package path root than the label's package,
+        // suggest `--deleted_packages` instead of moving the colon.
+        let pkg_root = self.package_root_of(label.package_identifier());
+        let sub_root = self.package_root_of(&PackageIdentifier::create(repo.clone(), sub).ok()?);
+        if pkg_root == sub_root {
+            let colon_prefix = if repo.is_main() { "//" } else { "" };
+            let _ =
+                write!(message,
+                "; perhaps you meant to put the colon here: '{colon_prefix}{sub_display}:{rest}'?"
+            );
+        } else {
+            let _ = write!(message,
+                "; have you deleted {sub_display}/BUILD? If so, use the --deleted_packages={sub_display} option"
+            );
+        }
+        Some(message)
     }
 }
 
@@ -668,5 +786,61 @@ mod tests {
         assert_eq!(short_repo_fetch_error(nofetch), nofetch);
         assert_eq!(repo_fetch_error_preamble(nofetch), None);
         assert!(format_repo_fetch_error(nofetch).starts_with("ERROR: to fix, run"));
+    }
+
+    struct TwoRepoResolver;
+
+    impl RepoResolver for TwoRepoResolver {
+        fn repo_root(&self, repo: &RepositoryName) -> Option<PathFragment> {
+            Some(PathFragment::create(if repo.is_main() {
+                "/ws"
+            } else {
+                "/ext"
+            }))
+        }
+
+        fn resolve_repo_root(&self, repo: &RepositoryName) -> Result<PathFragment, RepoRootError> {
+            Ok(self.repo_root(repo).unwrap())
+        }
+
+        fn mapping(&self, owner: &RepositoryName) -> RepositoryMapping {
+            RepositoryMapping::new(std::collections::HashMap::new(), owner.clone())
+        }
+    }
+
+    fn touch(fs: &InMemoryFileSystem, path: &str) {
+        let p = PathFragment::create(path);
+        fs.create_directory_and_parents(&p.parent_directory().unwrap())
+            .unwrap();
+        fs.write_file(&p, b"").unwrap();
+    }
+
+    #[test]
+    fn subpackage_error_keeps_repo_prefix_and_deleted_packages_hint() {
+        let fs = Arc::new(InMemoryFileSystem::default());
+        touch(&fs, "/ext/a/BUILD");
+        touch(&fs, "/ext/a/sub/BUILD");
+        touch(&fs, "/ws/a/BUILD");
+        touch(&fs, "/other/a/sub/BUILD");
+        let mut cfg = PackageLookupConfig {
+            fs,
+            resolver: Arc::new(TwoRepoResolver),
+            deleted_packages: BTreeSet::new(),
+            package_roots: Vec::new(),
+        };
+        let repo = RepositoryName::create_unvalidated("ext+");
+        let label = Label::parse_canonical("@@ext+//a:sub/f.txt").unwrap();
+        assert_eq!(repo.canonical_form(), "@@ext+");
+        assert_eq!(
+            cfg.label_crossing_subpackage_error(&label).unwrap(),
+            "Label '@@ext+//a:sub/f.txt' is invalid because '@@ext+//a/sub' is a subpackage; perhaps you meant to put the colon here: '@@ext+//a/sub:f.txt'?"
+        );
+
+        cfg.package_roots = vec![PathFragment::create("/ws"), PathFragment::create("/other")];
+        let label = Label::parse_canonical("//a:sub/f.txt").unwrap();
+        assert_eq!(
+            cfg.label_crossing_subpackage_error(&label).unwrap(),
+            "Label '//a:sub/f.txt' is invalid because 'a/sub' is a subpackage; have you deleted a/sub/BUILD? If so, use the --deleted_packages=a/sub option"
+        );
     }
 }

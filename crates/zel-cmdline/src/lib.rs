@@ -511,14 +511,14 @@ impl RepositoryMapping {
         if max_dist == 0 {
             return String::new();
         }
-        let req_lower: Vec<char> = requested.chars().flat_map(|c| c.to_lowercase()).collect();
+        let req_lower: Vec<char> = requested.chars().flat_map(char::to_lowercase).collect();
         let mut best_dist = max_dist + 1;
         let mut best: Option<&str> = None;
         for (cand, _) in self.entries() {
             if cand.is_empty() || cand == requested {
                 continue;
             }
-            let cand_lower: Vec<char> = cand.chars().flat_map(|c| c.to_lowercase()).collect();
+            let cand_lower: Vec<char> = cand.chars().flat_map(char::to_lowercase).collect();
             if req_lower.len().abs_diff(cand_lower.len()) >= best_dist {
                 continue;
             }
@@ -1737,8 +1737,7 @@ mod tests {
     #[test]
     fn parse_with_package_context_rules() {
         let ext_repo = RepositoryName::create("ext+1").unwrap();
-        let ext_pkg =
-            PackageIdentifier::create(ext_repo.clone(), PathFragment::create("sub")).unwrap();
+        let ext_pkg = PackageIdentifier::create(ext_repo, PathFragment::create("sub")).unwrap();
         let mapping = RepositoryMapping::new(HashMap::new(), RepositoryName::main());
         // `//pkg:t` resolves against the package context's repository (`@ext+1`),
         // except `//conditions:*` and `//visibility:*` which always resolve to main repo.
@@ -1803,8 +1802,7 @@ mod tests {
         // `@//` resolves to the main repository even when owned by an external repo.
         assert_eq!(mapping.get(""), RepositoryName::main());
 
-        let base_pkg =
-            PackageIdentifier::create(ext_repo.clone(), PathFragment::create("baz")).unwrap();
+        let base_pkg = PackageIdentifier::create(ext_repo, PathFragment::create("baz")).unwrap();
         // Relative and `//foo:bar` labels inherit the base package's repository.
         assert_eq!(
             Label::parse_with_package_context("//foo:bar", &base_pkg, &mapping)

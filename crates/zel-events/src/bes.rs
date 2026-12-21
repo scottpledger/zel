@@ -728,6 +728,7 @@ pub struct BesConfig {
     pub command_name: String,
     pub remote_bytestream_uri_prefix: Option<String>,
     pub tls_config: TlsConfig,
+    pub grpc_keepalive: Option<zel_remote::http2::Keepalive>,
     pub google_default_credentials: bool,
     pub google_credentials: Option<String>,
     pub google_auth_scopes: Vec<String>,
@@ -768,11 +769,13 @@ impl BesConfig {
             invocation_id: invocation_id.to_string(),
             command_name: command.to_string(),
             remote_bytestream_uri_prefix: o.remote_bytestream_uri_prefix.clone(),
+            grpc_keepalive: o.grpc_keepalive,
             tls_config: TlsConfig {
                 ca_certificate: o.tls_certificate.as_ref().map(PathBuf::from),
                 client_certificate: o.tls_client_certificate.as_ref().map(PathBuf::from),
                 client_key: o.tls_client_key.as_ref().map(PathBuf::from),
                 authority_override: o.tls_authority_override.clone(),
+                tcp_keepalive: o.tcp_keepalive,
             },
             google_default_credentials: o.google_default_credentials,
             google_credentials: o.google_credentials.clone(),
@@ -977,17 +980,20 @@ impl BesConfig {
         };
         let creds = self.build_credentials_with_userinfo(userinfo_hdr)?;
         let auth_uri = ep.auth_uri();
-        Ok(Arc::new(Channel::with_config(
-            conn,
-            ChannelConfig {
-                tls: ep.is_tls(),
-                max_connections: 1,
-                max_concurrency_per_connection: 100,
-                default_metadata: collapsed,
-                credentials: creds,
-                auth_uri,
-            },
-        )))
+        Ok(Arc::new(
+            Channel::with_config(
+                conn,
+                ChannelConfig {
+                    tls: ep.is_tls(),
+                    max_connections: 1,
+                    max_concurrency_per_connection: 100,
+                    default_metadata: collapsed,
+                    credentials: creds,
+                    auth_uri,
+                },
+            )
+            .with_keepalive(self.grpc_keepalive),
+        ))
     }
 }
 
@@ -2113,7 +2119,7 @@ mod tests {
         std::fs::write(&tlog, b"test-log-bytes").unwrap();
 
         let uploader_all = ByteStreamBuildEventArtifactUploader::new(
-            Some(client.clone()),
+            Some(client),
             None,
             DigestFn::Sha256,
             BuildEventUploadMode::All,
@@ -2302,7 +2308,9 @@ mod tests {
 
     #[test]
     fn fully_async_close_never_hangs_on_lifecycle_or_open_stream_failure() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let run_case = |srv: FakeBes| {
             let channel = Arc::new(Channel::new(Arc::new(Conn2(srv)), 1, vec![]));
             let mut c = cfg();
@@ -2679,7 +2687,9 @@ mod tests {
 
     #[test]
     fn drain_previous_uploads_surfaces_async_upload_errors_and_timeouts_as_warnings() {
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. `nowait_for_upload_complete` failing with PERMISSION_DENIED surfaces Bazel's warning
@@ -2768,11 +2778,11 @@ mod tests {
         std::fs::write(&bad_netrc, "machine bes.example login\n").unwrap();
         let mut bad_netrc_env = std::collections::BTreeMap::new();
         bad_netrc_env.insert("NETRC".into(), bad_netrc.to_string_lossy().into_owned());
-        let err_netrc =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_netrc_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected malformed NETRC to fail BES credential setup"),
-            };
+        let Err(err_netrc) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_netrc_env)
+        else {
+            panic!("expected malformed NETRC to fail BES credential setup")
+        };
         assert!(
             err_netrc.contains("Failed to parse"),
             "unexpected error: {err_netrc}"
@@ -2784,11 +2794,11 @@ mod tests {
         std::fs::write(bad_home.join(".netrc"), "unexpected_keyword\n").unwrap();
         let mut bad_home_env = std::collections::BTreeMap::new();
         bad_home_env.insert("HOME".into(), bad_home.to_string_lossy().into_owned());
-        let err_home =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_home_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected malformed HOME/.netrc to fail BES credential setup"),
-            };
+        let Err(err_home) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &bad_home_env)
+        else {
+            panic!("expected malformed HOME/.netrc to fail BES credential setup")
+        };
         assert!(
             err_home.contains("Failed to parse"),
             "unexpected error: {err_home}"
@@ -2799,11 +2809,11 @@ mod tests {
         std::fs::create_dir_all(&dir_as_netrc).unwrap();
         let mut dir_env = std::collections::BTreeMap::new();
         dir_env.insert("NETRC".into(), dir_as_netrc.to_string_lossy().into_owned());
-        let err_dir =
-            match transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &dir_env) {
-                Err(e) => e,
-                Ok(_) => panic!("expected unreadable NETRC directory to fail BES credential setup"),
-            };
+        let Err(err_dir) =
+            transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &dir_env)
+        else {
+            panic!("expected unreadable NETRC directory to fail BES credential setup")
+        };
         assert!(
             err_dir.contains("Failed to parse"),
             "unexpected error: {err_dir}"
@@ -2818,11 +2828,10 @@ mod tests {
             if std::fs::File::open(&unreadable).is_err() {
                 let mut perm_env = std::collections::BTreeMap::new();
                 perm_env.insert("NETRC".into(), unreadable.to_string_lossy().into_owned());
-                let err_perm = match transport_from_options_with_env(
-                    &opts, "b-1", "inv-1", "build", &perm_env,
-                ) {
-                    Err(e) => e,
-                    Ok(_) => panic!("expected unreadable NETRC file to fail BES credential setup"),
+                let Err(err_perm) =
+                    transport_from_options_with_env(&opts, "b-1", "inv-1", "build", &perm_env)
+                else {
+                    panic!("expected unreadable NETRC file to fail BES credential setup")
                 };
                 assert!(
                     err_perm.contains("Failed to parse"),
@@ -2961,7 +2970,9 @@ mod tests {
             }
         }
 
-        let _guard = ASYNC_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = ASYNC_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = drain_previous_uploads_ext(true, Duration::from_millis(50));
 
         // 1. Non-shutdown drain (`is_shutdown = false`) after half-close retains the still-running

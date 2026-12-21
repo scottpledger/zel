@@ -68,6 +68,11 @@ impl RemoteError {
         matches!(self, Self::Grpc(g) if g.credential_helper_error)
     }
 
+    /// The call was aborted because its caller was cancelled.
+    pub fn is_cancelled_by_caller(&self) -> bool {
+        matches!(self, Self::Grpc(g) if g.cancelled_by_caller)
+    }
+
     pub fn is_capabilities_error(&self) -> bool {
         matches!(self, Self::Capabilities(_))
     }
@@ -87,8 +92,8 @@ impl fmt::Display for RemoteError {
             Self::Grpc(s) => write!(f, "{s}"),
             Self::Exec(s) => write!(
                 f,
-                "remote execution failed (code {}): {}",
-                s.code, s.message
+                "{}",
+                crate::status_details::format_execution_status(s).trim_end()
             ),
             Self::ActionTimeout(s) => {
                 if s.message.is_empty() {
@@ -447,6 +452,9 @@ pub struct ReapiConfig {
     /// `--remote_grpc_download_idle_timeout`: max gap between `ByteStream.Read` responses
     /// (zero disables).
     pub download_idle_timeout: Duration,
+    /// `--remote_grpc_service_config` replaces the `--remote_timeout` deadline with the
+    /// channel's per-method timeouts.
+    pub service_config_timeouts: bool,
     pub retry: RetryPolicy,
     pub tool_invocation_id: String,
     pub correlated_invocations_id: String,
@@ -466,6 +474,7 @@ impl Default for ReapiConfig {
             digest_fn: DigestFn::Sha256,
             timeout: Duration::from_secs(60),
             download_idle_timeout: Duration::from_secs(60),
+            service_config_timeouts: false,
             retry: RetryPolicy::default(),
             tool_invocation_id: String::new(),
             correlated_invocations_id: String::new(),
@@ -486,6 +495,8 @@ pub struct ActionMeta {
     pub action_id: String,
     pub mnemonic: String,
     pub target_id: String,
+    /// Cancels the in-flight RPCs made for this action (the losing branch of a dynamic race).
+    pub cancel: Option<zel_sandbox::process_wrapper::CancelFlag>,
 }
 
 #[derive(Default)]
@@ -547,7 +558,7 @@ impl ReapiClient {
             configuration_id: String::new(),
         };
         CallOptions {
-            timeout: if with_timeout {
+            timeout: if with_timeout && !self.cfg.service_config_timeouts {
                 Some(self.cfg.timeout)
             } else {
                 None
@@ -557,6 +568,7 @@ impl ReapiClient {
                 REQUEST_METADATA_HEADER.into(),
                 base64_encode(&rm.encode_to_vec()),
             )],
+            cancel: meta.cancel.clone(),
         }
     }
 
@@ -571,6 +583,28 @@ impl ReapiClient {
         let opts = self.opts(meta, true);
         let resp = self.cfg.retry.run(|| ch.unary(method, &bytes, &opts))?;
         Ok(R::decode(&resp)?)
+    }
+
+    /// A unary call on a channel other than the cache's (for example the Remote Asset endpoint),
+    /// with this client's retry policy and request metadata plus `extra_metadata`.
+    pub fn call_unary<M: Message, R: Message>(
+        &self,
+        ch: &Channel,
+        method: &str,
+        req: &M,
+        meta: &ActionMeta,
+        extra_metadata: &[(String, String)],
+    ) -> Result<R> {
+        let bytes = req.encode_to_vec();
+        let mut opts = self.opts(meta, true);
+        opts.metadata.extend(extra_metadata.iter().cloned());
+        let resp = self.cfg.retry.run(|| ch.unary(method, &bytes, &opts))?;
+        Ok(R::decode(&resp)?)
+    }
+
+    /// The channel of the cache endpoint.
+    pub fn cache_channel(&self) -> &Arc<Channel> {
+        &self.cache
     }
 
     fn exec_channel(&self) -> Result<&Arc<Channel>> {
@@ -1096,7 +1130,8 @@ impl ReapiClient {
                     // attempt is not wasted.
                     Err(e)
                         if (e.code == code::CANCELLED && self.cfg.retry.is_caller_cancelled())
-                            || e.circuit_breaker_rejected =>
+                            || e.circuit_breaker_rejected
+                            || e.cancelled_by_caller =>
                     {
                         return Err(e)
                     }
@@ -1190,7 +1225,7 @@ impl ReapiClient {
                     let uuid2 = zel_util::uuid_v4();
                     let resource2 = self.write_resource_name_ext(&uuid2, d, compress);
                     // Later retries must query the upload that is actually in flight.
-                    uuid = uuid2.clone();
+                    uuid = uuid2;
                     chunker.reset();
                     let mut msgs2 = Vec::new();
                     let mut total_wire2: i64 = 0;
@@ -1862,6 +1897,13 @@ impl ReapiClient {
                     "Interrupted",
                 )));
             }
+            if opts
+                .cancel
+                .as_ref()
+                .is_some_and(|c| zel_sandbox::process_wrapper::is_cancelled(Some(c)))
+            {
+                return Err(RemoteError::Grpc(GrpcStatus::cancelled_by_caller()));
+            }
             let mut done: Option<Operation> = None;
             let current = op_name.clone();
             let mut seen_name: Option<String> = None;
@@ -2040,6 +2082,57 @@ mod tests {
             ..Default::default()
         };
         ReapiClient::new(ch.clone(), if exec { Some(ch) } else { None }, cfg)
+    }
+
+    #[test]
+    fn grpc_log_records_calls_made_through_a_logged_channel() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"logged payload");
+        s.configure(|cfg| cfg.max_batch_total_size_bytes = 1);
+        let path = std::env::temp_dir().join(format!("zel-grpc-log-e2e-{}", std::process::id()));
+        let log = Arc::new(crate::grpc_log::GrpcLog::create(&path).unwrap());
+        let ch = Arc::new(Channel::new(s.connector(), 4, vec![]).with_grpc_log(Some(log)));
+        let c = ReapiClient::new(ch, None, ReapiConfig::default());
+        assert_eq!(c.download_blob(&d, &meta()).unwrap(), b"logged payload");
+        let bytes = std::fs::read(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+        // Entries are length-delimited and carry the ByteStream method name.
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("google.bytestream.ByteStream/Read"), "{text}");
+    }
+
+    #[test]
+    fn cancelling_a_call_aborts_it_mid_rpc_without_retries() {
+        let s = FakeReapiServer::new();
+        let d = s.put_blob(b"slow blob");
+        s.configure(|cfg| {
+            cfg.read_delay = Duration::from_secs(5);
+            cfg.max_batch_total_size_bytes = 1;
+        });
+        let c = client_for(&s, false);
+        let cancel = zel_sandbox::process_wrapper::CancelFlag::new();
+        let m = ActionMeta {
+            cancel: Some(cancel.clone()),
+            ..meta()
+        };
+        let canceller = {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(150));
+                cancel.cancel();
+            })
+        };
+        let started = std::time::Instant::now();
+        let err = c.download_blob(&d, &m).unwrap_err();
+        canceller.join().unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "cancel took {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(&err, RemoteError::Grpc(g) if g.cancelled_by_caller),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

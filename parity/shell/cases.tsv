@@ -29,3 +29,306 @@ pass	src/test/shell/integration/loading_phase_test.sh	test_target_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_directory_with_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_missing_BUILD
 pass	src/test/shell/integration/loading_phase_test.sh	test_glob_matching_BUILD
+# Added with #75 follow-up; xfail rows are known zel divergences.
+pass	src/test/shell/integration/output_filter_test.sh	test_output_filter_java
+pass	src/test/shell/integration/output_filter_test.sh	test_workspace_status_command_error_output_printed
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_terminal_columns_honored
+# --terminal_columns not applied to curses progress output
+xfail	src/test/shell/integration/rc_options_test.sh	test_options_override
+# BEP OptionsParsed/StructuredCommandLine omits option source (#99)
+xfail	src/test/shell/integration/rc_options_test.sh	test_bep_option_source
+pass	src/test/shell/integration/test_test.sh	test_passing_test_is_reported_correctly
+pass	src/test/shell/integration/test_test.sh	test_failing_test_is_reported_correctly
+# terse test summary lacks the "were skipped" note
+xfail	src/test/shell/integration/test_test.sh	test_build_fail_terse_summary
+pass	src/test/shell/integration/test_test.sh	test_process_spawned_by_test_doesnt_block_test_from_completing
+# test_suite expansion with tests=[] / non-expansion
+xfail	src/test/shell/integration/test_test.sh	test_test_suite_non_expansion
+pass	src/test/shell/integration/test_test.sh	test_print_relative_test_log_paths
+pass	src/test/shell/integration/test_test.sh	test_a_test_rule_with_input_from_stdin
+pass	src/test/shell/integration/test_test.sh	test_env_attribute
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateful_runfiles
+pass	src/test/shell/integration/test_test.sh	test_executable_in_symlinks_only_stateless_runfiles
+pass	src/test/shell/integration/run_test.sh	test_run_py_binary
+pass	src/test/shell/integration/run_test.sh	test_run_py_test
+pass	src/test/shell/integration/run_test.sh	test_runfiles_present_cc_binary
+pass	src/test/shell/integration/run_test.sh	test_runfiles_updated_correctly_with_nobuild_runfile_links
+pass	src/test/shell/integration/run_test.sh	test_run_with_no_build_runfile_manifests
+pass	src/test/shell/integration/run_test.sh	test_script_file_generation
+pass	src/test/shell/integration/run_test.sh	test_consistent_command_line_encoding
+pass	src/test/shell/integration/run_test.sh	test_consistent_env_var_encoding
+pass	src/test/shell/integration/run_test.sh	test_no_color_on_failed_run
+pass	src/test/shell/integration/run_test.sh	test_no_ansi_stripping_in_stdout_or_stderr
+pass	src/test/shell/integration/run_test.sh	test_location_in_args
+pass	src/test/shell/integration/run_test.sh	test_run_for_alias
+pass	src/test/shell/integration/run_test.sh	test_run_for_custom_executable
+pass	src/test/shell/integration/run_test.sh	test_run_a_test_and_a_binary_rule_with_input_from_stdin
+pass	src/test/shell/integration/run_test.sh	test_default_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_blaze_run_with_custom_test_tmpdir
+pass	src/test/shell/integration/run_test.sh	test_run_binary_with_env_attribute
+pass	src/test/shell/integration/run_test.sh	test_run_under_script
+pass	src/test/shell/integration/run_test.sh	test_run_under_script_script_path
+pass	src/test/shell/integration/run_test.sh	test_run_under_label
+pass	src/test/shell/integration/run_test.sh	test_build_id_env_var
+pass	src/test/shell/integration/run_test.sh	test_execroot_env_var
+# --cache_computed_file_digests digest cache behavior
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_behavior
+# --cache_computed_file_digests default / UI
+xfail	src/test/shell/integration/execution_phase_tests.sh	test_cache_computed_file_digests_ui
+pass	src/test/shell/integration/execution_phase_tests.sh	test_max_open_file_descriptors
+pass	src/test/shell/integration/execution_phase_tests.sh	test_action_symlink_output_change_detected
+pass	src/test/shell/integration/execution_phase_tests.sh	test_resource_flags_syntax
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_move_detected_as_change
+pass	src/test/shell/integration/execution_phase_tests.sh	test_fixed_mtime_source_file
+# client_test.sh / startup_options_test.sh. Omitted: test_noblock_for_lock_new_server and test_sigquit (hang
+# on a fifo/signal zel does not yet handle) and test_nonwritable_output_base and test_readonly_install_base (outcome depends on running as root).
+xfail	src/test/shell/integration/startup_options_test.sh	test_different_startup_options
+pass	src/test/shell/integration/startup_options_test.sh	test_command_args_are_not_parsed_as_startup_args
+pass	src/test/shell/integration/startup_options_test.sh	test_autodetect_server_javabase
+pass	src/test/shell/integration/startup_options_test.sh	test_multiple_bazelrc_later_overwrites_earlier
+pass	src/test/shell/integration/startup_options_test.sh	test_multiple_bazelrc_set_different_options
+pass	src/test/shell/integration/startup_options_test.sh	test_bazelrc_after_devnull_ignored
+xfail	src/test/shell/integration/client_test.sh	test_client_debug
+pass	src/test/shell/integration/client_test.sh	test_client_debug_change_does_not_restart_server
+pass	src/test/shell/integration/client_test.sh	test_server_restart_due_to_startup_options
+pass	src/test/shell/integration/client_test.sh	test_multiple_requests_same_server
+pass	src/test/shell/integration/client_test.sh	test_no_server_restart_if_options_order_changes
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_if_number_of_option_instances_increases
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_if_number_of_option_instances_decreases
+pass	src/test/shell/integration/client_test.sh	test_server_not_restarted_when_only_TMPDIR_changes
+pass	src/test/shell/integration/client_test.sh	test_server_restarted_on_explicit_heap_dump_path_change
+xfail	src/test/shell/integration/client_test.sh	test_shutdown
+pass	src/test/shell/integration/client_test.sh	test_shutdown_different_options
+xfail	src/test/shell/integration/client_test.sh	test_server_restart_due_to_startup_options_with_client_debug_information
+pass	src/test/shell/integration/client_test.sh	test_exit_code
+pass	src/test/shell/integration/client_test.sh	test_output_base
+pass	src/test/shell/integration/client_test.sh	test_output_base_is_file
+pass	src/test/shell/integration/client_test.sh	test_cannot_create_output_base
+pass	src/test/shell/integration/client_test.sh	test_install_base_races_dont_leave_temp_files
+xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_deleted_file
+xfail	src/test/shell/integration/client_test.sh	test_install_base_corrupted_by_touched_file
+pass	src/test/shell/integration/client_test.sh	test_output_user_root
+pass	src/test/shell/integration/client_test.sh	test_multiple_commands_same_output_base
+pass	src/test/shell/integration/client_test.sh	test_multiple_commands_different_output_base
+xfail	src/test/shell/integration/client_test.sh	test_noblock_for_lock_reuse_server
+pass	src/test/shell/integration/client_test.sh	test_noblock_for_lock_with_batch
+pass	src/test/shell/integration/client_test.sh	test_no_arguments
+pass	src/test/shell/integration/client_test.sh	test_empty_command
+xfail	src/test/shell/integration/client_test.sh	test_local_startup_timeout
+xfail	src/test/shell/integration/client_test.sh	test_max_idle_secs
+pass	src/test/shell/integration/client_test.sh	test_dashdash_before_command
+pass	src/test/shell/integration/client_test.sh	test_dashdash_after_command
+pass	src/test/shell/integration/client_test.sh	test_nobatch
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_dash_help_is_passed_through
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_help
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_h
+pass	src/test/shell/integration/client_test.sh	test_bazel_dash_s_is_not_parsed
+xfail	src/test/shell/integration/client_test.sh	test_batch
+pass	src/test/shell/integration/client_test.sh	test_cmdline_not_written_in_batch_mode
+pass	src/test/shell/integration/client_test.sh	test_bad_command_batch
+pass	src/test/shell/integration/client_test.sh	test_bad_command_nobatch
+pass	src/test/shell/integration/client_test.sh	test_proxy_settings
+pass	src/test/shell/integration/client_test.sh	test_macos_qos_class
+xfail	src/test/shell/integration/client_test.sh	test_ignores_jdk_option_environment_variables
+xfail	src/test/shell/integration/client_test.sh	test_client_is_quiet_by_default
+# runfiles "obscured by" warning missing
+xfail	src/test/shell/integration/runfiles_test.sh	test_hidden
+pass	src/test/shell/integration/runfiles_test.sh	test_foo_runfiles
+# OutputGroupInfo lacks _hidden_top_level_INTERNAL_
+xfail	src/test/shell/integration/runfiles_test.sh	test_fail_on_runfiles_tree_in_transitive_runfiles_for_executable
+# runfiles manifest does not embed workspace path
+xfail	src/test/shell/integration/runfiles_test.sh	test_manifest_action_reruns_on_output_base_change
+pass	src/test/shell/integration/runfiles_test.sh	test_removal_of_old_tempfiles
+pass	src/test/shell/integration/runfiles_test.sh	test_rebuilt_when_mapping_changes
+# special characters in runfiles source paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_paths
+pass	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_target_paths
+# special characters in runfiles source/target paths
+xfail	src/test/shell/integration/runfiles_test.sh	test_special_chars_in_runfiles_source_and_target_paths
+# package/BUILD setup of upstream snippet test fails
+xfail	src/test/shell/integration/runfiles_test.sh	test_compatibility_with_bash_runfiles_library_snippet
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_text
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_commands
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_proto
+pass	src/test/shell/integration/aquery_test.sh	test_basic_aquery_jsonproto
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_prunable_headers
+pass	src/test/shell/integration/aquery_test.sh	test_unused_inputs
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_starlark_env
+# aspect parameter default validated for values-restricted attrs
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_all_filters_only_match_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_inputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_outputs_filter_exact_filename_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_mnemonic_filter_exact_mnemonic_only_mach_foo
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_non_aquery_enclosing_function_query_error
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_inputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_outputs_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_filters_chain_mnemonic_only_match_one
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_noinclude_artifacts
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_starlark_rule
+# aquery tree-artifact write output path
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_files_tree_artifact_writes_unexpanded_dir
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_param_file_not_enabled_by_default
+# aquery lacks CppCompileActionTemplate
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_cpp_action_template_treeartifact_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_single_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_aspect_on_aspect
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_no_previous_build_empty
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_wrong_syntax
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_no_filter_with_previous_build
+# MODULE.bazel written by the test fails to parse
+xfail	src/test/shell/integration/aquery_test.sh	test_aquery_skyframe_state_with_filter_with_previous_build
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_textproto_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_json_skyframe_state_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_default_output
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_to_specified_file
+pass	src/test/shell/integration/aquery_test.sh	test_dump_skyframe_state_after_build_invalid_format
+pass	src/test/shell/integration/aquery_test.sh	test_summary_output
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_of_py_binary
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_include_template_substitution_for_template_expand_action
+pass	src/test/shell/integration/aquery_test.sh	test_aquery_multiple_expand_templates
+pass	src/test/shell/integration/aquery_test.sh	test_starlark_action_with_reqs_has_deterministic_action_key
+pass	src/test/shell/integration/aquery_test.sh	test_execution_info
+pass	src/test/shell/integration/aquery_test.sh	test_unicode_text
+pass	src/test/shell/integration/aquery_test.sh	test_file_write
+pass	src/test/shell/integration/aquery_test.sh	test_file_write_is_executable
+pass	src/test/shell/integration/aquery_test.sh	test_source_symlink_manifest
+pass	src/test/shell/integration/aquery_test.sh	test_does_not_fail_horribly_with_file
+pass	src/test/shell/integration/aquery_test.sh	test_cpp_compile_action_env
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query_output_textproto
+pass	src/test/shell/integration/configured_query_test.sh	test_basic_query_output_labelkind
+pass	src/test/shell/integration/configured_query_test.sh	test_config_checksum_determinism
+pass	src/test/shell/integration/configured_query_test.sh	test_respects_selects
+pass	src/test/shell/integration/configured_query_test.sh	test_empty_results_printed
+pass	src/test/shell/integration/configured_query_test.sh	test_universe_scope_specified
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_lite
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_full
+# FAILED: Expected regexp '//test_transitions_incompatible_target:input' found in 'output' Copied 'output' to '<
+xfail	src/test/shell/integration/configured_query_test.sh	test_transitions_incompatible_target
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments
+# FAILED: Expected regexp '//test_show_transitive_config_fragments_select:cclib .*PythonOptions' not found in 'o
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_select
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_alias
+pass	src/test/shell/integration/configured_query_test.sh	test_direct_alias_requirements
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_host_deps
+pass	src/test/shell/integration/configured_query_test.sh	test_show_transitive_config_fragments_through_output_file
+pass	src/test/shell/integration/configured_query_test.sh	test_show_direct_config_fragments
+# FAILED: Expected regexp '//test_show_direct_config_fragments_select:py_reading_condition .*PythonOptions' not 
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_direct_config_fragments_select
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_select_on_starlark_option
+# FAILED: Expected regexp '//test_show_config_fragments_starlark_rule_requires_starlark_option:my_rule .*//test_
+xfail	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_starlark_rule_requires_starlark_option
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_select_on_feature_flag_info_provider
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_on_define
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_on_starlark_required_fragments
+pass	src/test/shell/integration/configured_query_test.sh	test_show_config_fragments_includes_starlark_aspects
+pass	src/test/shell/integration/configured_query_test.sh	test_manual_tagged_targets_always_included_for_queries
+pass	src/test/shell/integration/configured_query_test.sh	test_include_test_suites
+pass	src/test/shell/integration/configured_query_test.sh	test_build_tests_only_override
+pass	src/test/shell/integration/configured_query_test.sh	test_label_output_shows_alias_labels
+pass	src/test/shell/integration/configured_query_test.sh	test_transitions_output_shows_alias_labels
+# FAILED: Expected regexp '^//test_starlark_output_mode:pylib%foo$' not found in 'output' Copied 'output' to '<p
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_mode
+# FAILED: terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_build_options
+# FAILED: terminated because this command returned a non-zero status:
+xfail	src/test/shell/integration/configured_query_test.sh	test_string_set_starlark_build_option
+# ERROR: Starlark evaluation error for //test_starlark_build_options_invalid_arg:foo: Traceback (most recent cal
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_build_options_invalid_arg
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_both_options
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_invalid_expression
+# ERROR: Error doing post analysis query: invalid --starlark:file: failed to read <path>
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_missing_file
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_missing_format
+# ERROR: Error doing post analysis query: invalid --starlark:file: 'format' function must take 1 argument
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_format_wrong_number_args
+# ERROR: Error doing post analysis query: invalid --starlark:file: expected function value for 'format', got int
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_format_not_function
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_cc_library_files
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_file_output
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_common_libs
+# ERROR: Starlark evaluation error for //test_starlark_output_providers_function:srcfile.txt: Traceback (most re
+xfail	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_function
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_starlark_provider
+pass	src/test/shell/integration/configured_query_test.sh	test_starlark_output_providers_starlark_provider_for_alias
+pass	src/test/shell/integration/configured_query_test.sh	test_bazelignore_error_cquery_nocrash
+pass	src/test/shell/integration/configured_query_test.sh	test_external_repo_scope
+pass	src/test/shell/integration/configured_query_test.sh	test_external_repo_scope_with_bazelignore
+pass	src/test/shell/integration/configured_query_test.sh	test_test_arg_in_bazelrc
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function_wrong_order
+pass	src/test/shell/integration/configured_query_test.sh	test_config_function_invalid_config
+# ERROR: Skipping '//test_error_keep_going:oak': no such target '//test_error_keep_going:oak': target 'oak' not 
+xfail	src/test/shell/integration/configured_query_test.sh	test_error_keep_going
+pass	src/test/shell/integration/configured_query_test.sh	test_does_not_fail_horribly_with_file
+pass	src/test/shell/integration/configured_query_test.sh	test_files_include_source_files
+pass	src/test/shell/integration/configured_query_test.sh	test_invalid_select_no_crash
+pass	src/test/shell/integration/configured_query_test.sh	test_stale_rdeps
+# ERROR: Target //target_skipping:pass_on_foo3_config_setting is incompatible and cannot be built, but was expli
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_config_setting_in_target_compatible_with
+# ERROR: Target //target_skipping:target_with_duplicate_constraints is incompatible and cannot be built, but was
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_duplicate_constraint_values_in_target_compatible_with
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_console_log_for_builds
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_console_log_for_tests
+# FAILED: Bazel passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_skipping_for_rules_that_dont_create_actions
+# FAILED: Bazel passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_failure_on_incompatible_top_level_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_success_on_incompatible_top_level_target_with_skipping
+# FAILED: Expected regexp 'reason: SKIPPED\>' not found exactly 3 times (found 0 times instead).
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_build_event_protocol
+# ERROR: <path> Creating symlink target_skipping/sh_foo2 failed: 'bazel-out/k8-fastbuild/bin/target_skipping/foo
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_non_top_level_skipping
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_starlark_skipping
+# FAILED: Expected regexp '^Target //target_skipping:dummy2 was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_dependencies_with_providers
+# FAILED: Expected regexp '^Target //target_skipping:dummy_cc_lib was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_dependencies_with_extensions
+# ERROR: No test targets were found, yet testing was requested
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cc_test
+# ERROR: <path> Unexpected lost inputs (attempting action rewinding): bazel-out/k8-fastbuild/bin/target_skipping
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cc_test_multiple_constraints
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_or_logic
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_missing_default
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_inverse_logic
+# ERROR: in target_compatible_with attribute of sh_test rule //target_skipping:pass_on_foo3_and_bar2: Label '@@p
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_composition
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_aliased_constraint
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_aliased_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_alias_incompatibility
+# ERROR: <path> in objc_library rule //target_skipping:objc: 
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_incompatible_with_missing_toolchain
+# ERROR: <path> in cc_binary rule //target_skipping:incompatible_tool: no such package 'nonexistent_dep': BUILD 
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_invalid_deps_are_ignored_when_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_host_tool
+# FAILED: Expected regexp '^Target //target_skipping:foo3_analysistest_test was skipped' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_analysistest
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_query
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_query_no_tools
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_compatible_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_with_glob
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_incompatible_target
+# ERROR: Error doing post analysis query: invalid --starlark:file: failed to read <path>
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_cquery_with_starlark_formatting
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_compatible_target
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_with_glob
+# FAILED: Bazel aquery passed unexpectedly..
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_aquery_incompatible_target
+# FAILED: Expected regexp 'Running aspect on <target //target_skipping:basic_universal_target>' not found.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_aspect_skipping
+# ERROR: While resolving toolchains for target //missing_toolchain:my_rule: No matching toolchains found for tar
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_skipping_with_missing_toolchain
+# ERROR: Target //target_skipping:mytarget is incompatible and cannot be built, but was explicitly requested.
+xfail	src/test/shell/integration/target_compatible_with_test.sh	test_config_setting_on_label_flag_works_when_actual_is_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_dep_on_label_flag_is_incompatible_when_reference_is_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_fails_as_incompatible
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_compatible_ref_succeeds
+pass	src/test/shell/integration/target_compatible_with_test.sh	test_building_label_flag_with_incompatible_ref_implicity_is_skipped

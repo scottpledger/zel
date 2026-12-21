@@ -219,7 +219,7 @@ pub fn export_provider(idx: usize, name: &str, bzl_label: &str) -> Option<Value>
     let (new_fields, new_init) = {
         let d = reg.get_mut(idx)?;
         if d.key.is_none() {
-            d.key = Some(full_key.clone());
+            d.key = Some(full_key);
         }
         (d.fields.clone(), d.init.clone())
     };

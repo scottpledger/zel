@@ -684,7 +684,7 @@ impl<'a> PostEnv<'a> {
             &|failing: &str| {
                 let fl = Label::parse_canonical(failing).ok()?;
                 match self.tenv.info(&fl).ok().map(|i| i.target.clone()) {
-                    Some(Target::Rule(r)) => r.extra.location.clone(),
+                    Some(Target::Rule(r)) => r.extra.location,
                     _ => None,
                 }
             },
@@ -2788,6 +2788,19 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
             }
         }
 
+        // `RequiredFragmentsUtil.addRequiredFragmentsFromRuleTransitions`: the options a Starlark
+        // rule transition and the attribute transitions of the rule read or write.
+        if let Some(rc) = &r.extra.rule_class {
+            if let Some(cfg) = rc.starlark.as_ref().and_then(|st| st.kwargs.get("cfg")) {
+                transition_required_fragments(cfg, fragments);
+            }
+            for attr in rc.attrs.values() {
+                if let Some(t) = &attr.cfg_transition {
+                    transition_required_fragments(t, fragments);
+                }
+            }
+        }
+
         if (rc_name == "label_flag"
             || rc_name == "label_setting"
             || r.attrs.contains_key("build_setting")
@@ -2795,7 +2808,7 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
             && rc_name != "config_setting"
             && rc_name != "constraint_setting"
         {
-            fragments.insert(r.label.canonical_form());
+            fragments.insert(label_to_string(&r.label));
         }
 
         for a in rule_attributes(r) {
@@ -2816,6 +2829,29 @@ fn target_direct_fragments(env: &mut PostEnv<'_>, n: &Node, fragments: &mut BTre
                     }
                 }
             }
+        }
+    }
+}
+
+/// `Label.toString()`: `//pkg:name` for the main repository.
+fn label_to_string(l: &Label) -> String {
+    let c = l.canonical_form();
+    c.strip_prefix("@@//")
+        .map(|r| format!("//{r}"))
+        .unwrap_or(c)
+}
+
+/// `StarlarkTransition.addRequiredFragments`: every input and output of a Starlark transition is a
+/// required Starlark option (a label) or the options class of a native `--flag`
+/// (`BuildOptionDetails.getOptionClass`). Composed transitions contribute each step.
+fn transition_required_fragments(t: &zel_starlark::Value, fragments: &mut BTreeSet<String>) {
+    for setting in zel_analysis::transition::transition_setting_names(t) {
+        if let Some(native) = setting.strip_prefix("//command_line_option:") {
+            if let Some((class, _)) = zel_analysis::build_options::find_option(native) {
+                fragments.insert(class.rsplit('.').next().unwrap_or(class).to_string());
+            }
+        } else if let Ok(label) = Label::parse_canonical(&setting) {
+            fragments.insert(label_to_string(&label));
         }
     }
 }
@@ -3172,7 +3208,9 @@ fn format_cquery(
                     to_cfgs: Vec<BuildConfigurationKey>,
                 }
                 let mut grouped_edges: Vec<GroupedEdge> = Vec::new();
-                let parent_full = env.node_config_key(n).map(|k| k.checksum());
+                let parent_full = env
+                    .node_config_key(n)
+                    .map(zel_analysis::BuildConfigurationKey::checksum);
                 for (attr, d) in by_attr {
                     if attr.is_empty() || attr == "$target_platform" {
                         continue;
@@ -3183,7 +3221,9 @@ fn format_cquery(
                         attr.clone()
                     };
                     let dep_cfg = env.node_config_key(&d).cloned();
-                    let dep_full = dep_cfg.as_ref().map(|k| k.checksum());
+                    let dep_full = dep_cfg
+                        .as_ref()
+                        .map(zel_analysis::BuildConfigurationKey::checksum);
                     let (tname, to_hash) = if d.cfg.is_none() {
                         ("(null transition)".to_string(), String::new())
                     } else if dep_full == parent_full {
@@ -3263,8 +3303,11 @@ fn format_cquery(
                             }
                         } else {
                             let from_bo = from_cfg.build_options();
-                            let to_bos: Vec<_> =
-                                g.to_cfgs.iter().map(|c| c.build_options()).collect();
+                            let to_bos: Vec<_> = g
+                                .to_cfgs
+                                .iter()
+                                .map(zel_analysis::BuildConfigurationKey::build_options)
+                                .collect();
                             for (cls, o1) in &from_bo.fragments {
                                 for (name, v1) in o1 {
                                     let mut vals = Vec::new();
@@ -3489,7 +3532,7 @@ fn cquery_proto(
                         cri.str(1, "label", lp(&dep_node.label));
                         let dep_full = env
                             .node_config_key(dep_node)
-                            .map(|k| k.checksum())
+                            .map(zel_analysis::BuildConfigurationKey::checksum)
                             .or_else(|| dep_node.cfg_full.clone());
                         if let Some(cs) = dep_full {
                             cri.str(2, "configuration_checksum", cs.clone());
@@ -3510,7 +3553,7 @@ fn cquery_proto(
         if popts.proto_include_configurations {
             let checksum = env
                 .node_config_key(n)
-                .map(|k| k.checksum())
+                .map(zel_analysis::BuildConfigurationKey::checksum)
                 .unwrap_or_else(|| "null".to_string());
             let mut cfg = Msg::new();
             cfg.str(4, "checksum", checksum);

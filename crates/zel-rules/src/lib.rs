@@ -121,8 +121,10 @@ pub fn analyze_target_with(
             let cycle_err = ACTIVE_PKG_GROUPS.with(|stack| {
                 let mut st = stack.borrow_mut();
                 if let Some(pos) = st.iter().position(|x| x == label) {
-                    let mut cyc: Vec<String> =
-                        st[pos..].iter().map(|l| l.canonical_form()).collect();
+                    let mut cyc: Vec<String> = st[pos..]
+                        .iter()
+                        .map(zel_cmdline::Label::canonical_form)
+                        .collect();
                     cyc.push(label.canonical_form());
                     return Some(format!("cycle in dependency graph: {}", cyc.join(" -> ")));
                 }
@@ -168,9 +170,9 @@ pub fn analyze_target_with(
                             .events
                             .iter()
                             .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                            .map(|ev| ev.render())
+                            .map(zel_packages::PackageEvent::render)
                             .collect();
-                        lines.push(e.message.clone());
+                        lines.push(e.message);
                         lines.join("\n")
                     })?;
                 if pkg.contains_errors {
@@ -178,7 +180,7 @@ pub fn analyze_target_with(
                         .events
                         .iter()
                         .filter(|ev| ev.kind == zel_packages::lookup::EventKind::Error)
-                        .map(|ev| ev.render())
+                        .map(zel_packages::PackageEvent::render)
                         .collect();
                     return Err(format!(
                         "error loading package '{}': {}",
@@ -1021,7 +1023,7 @@ fn analyze_output_file(
             generator
                 .actions
                 .iter()
-                .flat_map(|a| a.outputs())
+                .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
                 .find(|a| {
                     a.root_relative_path == rel
                         || a.exec_path
@@ -1115,14 +1117,14 @@ fn add_native_validations(ct: &mut ConfiguredTarget, validations: Vec<zel_analys
             .into_iter()
             .filter(|a| seen.insert(a.exec_path.clone())),
     );
-    let fields = match ct
+    let Value::ProviderInstance { fields, .. } = ct
         .providers
         .entry("OutputGroupInfo".into())
         .or_insert_with(|| {
             zel_analysis::starlark_rule::provider_instance("OutputGroupInfo", vec![])
-        }) {
-        Value::ProviderInstance { fields, .. } => fields,
-        _ => unreachable!("OutputGroupInfo must be a provider"),
+        })
+    else {
+        unreachable!("OutputGroupInfo must be a provider")
     };
     fields.insert(
         "_validation".into(),

@@ -10,6 +10,7 @@ use crate::registry::testutil::*;
 use crate::resolve::{resolve, CheckMode, ResolveOptions};
 use crate::version::Version;
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 fn key(n: &str, v: &str) -> ModuleKey {
@@ -23,7 +24,7 @@ fn aug(k: ModuleKey) -> AB {
         name: k.name.clone(),
         version: k.version.clone(),
         key: k.clone(),
-        repo_name: k.name.clone(),
+        repo_name: k.name,
         dependants: vec![],
         original_dependants: vec![],
         deps: vec![],
@@ -103,9 +104,10 @@ fn root() -> ModuleKey {
 fn dump(g: &ResultGraph) -> String {
     let mut s = String::new();
     for (k, n) in g {
-        s.push_str(&format!("{k}{}:", if n.target { " #" } else { "" }));
+        let _ = write!(s, "{k}{}:", if n.target { " #" } else { "" });
         for (c, m) in n.children_sorted_by_edge_type() {
-            s.push_str(&format!(
+            let _ = write!(
+                s,
                 " {c}[{}{}{}]",
                 if m.expanded == IsExpanded::True {
                     "E"
@@ -118,7 +120,7 @@ fn dump(g: &ResultGraph) -> String {
                     "-"
                 },
                 if m.cycle == IsCycle::True { "C" } else { "-" }
-            ));
+            );
         }
         s.push('\n');
     }
@@ -651,12 +653,15 @@ fn extension_fixture() -> (Inspector, ExtensionId, ExtensionId) {
             maven.clone(),
             ["repo6", "repo1", "repo2", "repo3", "repo4", "repo5"]
                 .iter()
-                .map(|s| s.to_string())
+                .map(std::string::ToString::to_string)
                 .collect(),
         ),
         (
             gradle.clone(),
-            ["repo1", "repo2"].iter().map(|s| s.to_string()).collect(),
+            ["repo1", "repo2"]
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
         ),
     ];
     (
@@ -1185,7 +1190,7 @@ fn mvs_resolution(tag: &str) -> Resolution {
 }
 
 fn run(res: &Resolution, sub: &str, args: &[&str], opts: &ModOptions) -> Result<String, ModError> {
-    let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let args: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
     run_mod(res, sub, &args, opts, &NoRepoSpecs, &NoExtensionInfo)
 }
 
@@ -1579,10 +1584,7 @@ fn e2e_show_extension_and_extension_info() {
     assert_eq!(ext_id.bzl_file, "@@b+//:ext.bzl");
     let provider = TestProvider {
         specs: BTreeMap::new(),
-        repos: vec![(
-            ext_id.clone(),
-            vec!["hub".into(), "repo2".into(), "other".into()],
-        )],
+        repos: vec![(ext_id, vec!["hub".into(), "repo2".into(), "other".into()])],
     };
     let o = ModOptions::default();
     let args = vec!["@b//:ext.bzl%myext".to_string()];
@@ -1608,7 +1610,7 @@ fn e2e_show_extension_and_extension_info() {
     let innate = res
         .extension_ids()
         .into_iter()
-        .find(|i| i.is_innate())
+        .find(super::super::resolve::ExtensionId::is_innate)
         .unwrap();
     assert_eq!(innate.name, "@b//:r.bzl myrule");
     let iarg = format!("//:MODULE.bazel%{}", innate.name);
@@ -1757,7 +1759,7 @@ fn e2e_show_repo() {
         "load(\"@@bazel_tools//tools/build_defs/repo:http.bzl\", \"http_archive\")\nhttp_archive(\n  name = \"a+\",\n",
     );
     for (k, v) in &spec.attrs {
-        expected.push_str(&format!("  {k} = {},\n", v.repr()));
+        let _ = writeln!(expected, "  {k} = {},", v.repr());
     }
     expected.push_str(")\n\n");
     assert_eq!(out, expected);
@@ -1954,7 +1956,7 @@ fn mod_options_from_parsed_flags() {
         "--extension_usages=a",
     ]
     .iter()
-    .map(|s| s.to_string())
+    .map(std::string::ToString::to_string)
     .collect();
     let parsed = zel_options::ParsedCommandOptions::parse_for_command("mod", &args).unwrap();
     let o = ModOptions::from_parsed(&parsed).unwrap();
@@ -2045,7 +2047,7 @@ fn show_repo_overlapping_unique_prefix_falls_back_to_shorter_owner_and_provider_
     let provider_both = TestProvider {
         specs: specs.clone(),
         repos: vec![
-            (long_id.clone(), vec!["other".into()]),
+            (long_id, vec!["other".into()]),
             (short_id.clone(), vec!["++iso_ext+from_short".into()]),
         ],
     };

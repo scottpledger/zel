@@ -257,6 +257,8 @@ impl BlazeRuntime {
             let mut seen_pats = std::collections::HashSet::new();
             pats.retain(|p| !(p.starts_with('$') && p.len() > 1) && seen_pats.insert(p.clone()));
             // With an empty expression there are no top-level targets, whatever the universe.
+            // `qopts` is used again below (by reference), so this clone is required.
+            #[allow(clippy::redundant_clone)]
             let top = if qopts.universe_scope.is_empty() || expr.trim().is_empty() {
                 pats
             } else {
@@ -438,5 +440,83 @@ impl BlazeRuntime {
             }
         }
         Ok(())
+    }
+}
+
+/// `BuildTool.getDefaultOutputFileName`.
+fn aquery_dump_default_file_name(format: &str) -> Option<&'static str> {
+    Some(match format {
+        "proto" => "aquery_dump.proto",
+        "streamed_proto" => "aquery_dump.pb",
+        "textproto" => "aquery_dump.textproto",
+        "jsonproto" => "aquery_dump.json",
+        _ => return None,
+    })
+}
+
+impl BlazeRuntime {
+    /// `--experimental_aquery_dump_after_build_format` (`BuildTool.dumpSkyframeStateAfterBuild`):
+    /// dumps the actions of the analysis state after a successful build, with the fixed
+    /// options of `aquery --skyframe_state` (`--noinclude_commandline`, artifacts and pruned
+    /// inputs included). The dump goes to `--experimental_aquery_dump_after_build_output_file`
+    /// (relative to the output base) or `aquery_dump.<ext>` in the output base. Err is the
+    /// message of the failed dump.
+    pub(crate) fn dump_aquery_after_build(
+        &self,
+        parsed: &ParsedCommandOptions,
+        stderr: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        let Some(format) = parsed
+            .get_str("experimental_aquery_dump_after_build_format")
+            .map(str::to_string)
+        else {
+            return Ok(());
+        };
+        let Some(default_name) = aquery_dump_default_file_name(&format) else {
+            return Err(
+                "--skyframe_state must be used with --output=proto|streamed_proto|textproto|jsonproto."
+                    .to_string(),
+            );
+        };
+        let Some(tr) = self.last_resolver.lock().unwrap().clone() else {
+            return Ok(());
+        };
+        let output_base = std::path::PathBuf::from(self.dirs.output_base.path_string());
+        let path = match parsed
+            .get_str("experimental_aquery_dump_after_build_output_file")
+            .filter(|s| !s.is_empty())
+        {
+            Some(f) => output_base.join(f),
+            None => output_base.join(default_name),
+        };
+        writeln_bytes(
+            stderr,
+            &format!("INFO: Writing aquery dump to {}", path.display()),
+        );
+        let resolver = self.pattern_resolver(parsed);
+        let config = self.build_config_key(parsed, resolver.loader())?;
+        let qopts = self.query_opts(parsed);
+        let mut fopts = self.query_format_opts(parsed, &resolver, "text");
+        fopts.output = format.clone();
+        let popts = PostOpts {
+            aquery: true,
+            output: format,
+            skyframe_state: true,
+            include_commandline: false,
+            include_artifacts: true,
+            include_pruned_inputs: true,
+            include_param_files: false,
+            include_file_write_contents: false,
+            ..Default::default()
+        };
+        let outcome = run_post_analysis(&resolver, tr, config, "", &qopts, &fopts, &popts);
+        if outcome.exit_code != 0 {
+            return Err(outcome.stderr.join("\n"));
+        }
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        std::fs::write(&path, &outcome.stdout)
+            .map_err(|e| format!("cannot write aquery dump {}: {e}", path.display()))
     }
 }

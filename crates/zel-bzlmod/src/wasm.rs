@@ -1306,9 +1306,8 @@ impl Instance {
                 0x37 => {
                     // i64.store
                     let offset = self.read_mem_offset(code, &mut pc)?;
-                    let val = match stack.pop().ok_or("Stack underflow")? {
-                        WasmVal::I64(v) => v,
-                        _ => return Err("Expected I64 in i64.store".into()),
+                    let WasmVal::I64(val) = stack.pop().ok_or("Stack underflow")? else {
+                        return Err("Expected I64 in i64.store".into());
                     };
                     let addr = (stack.pop().ok_or("Stack underflow")?.as_i32()? as usize) + offset;
                     self.check_mem(addr, 8)?;
@@ -1317,9 +1316,8 @@ impl Instance {
                 0x38 => {
                     // f32.store
                     let offset = self.read_mem_offset(code, &mut pc)?;
-                    let val = match stack.pop().ok_or("Stack underflow")? {
-                        WasmVal::F32(v) => v,
-                        _ => return Err("Expected F32 in f32.store".into()),
+                    let WasmVal::F32(val) = stack.pop().ok_or("Stack underflow")? else {
+                        return Err("Expected F32 in f32.store".into());
                     };
                     let addr = (stack.pop().ok_or("Stack underflow")?.as_i32()? as usize) + offset;
                     self.check_mem(addr, 4)?;
@@ -1328,9 +1326,8 @@ impl Instance {
                 0x39 => {
                     // f64.store
                     let offset = self.read_mem_offset(code, &mut pc)?;
-                    let val = match stack.pop().ok_or("Stack underflow")? {
-                        WasmVal::F64(v) => v,
-                        _ => return Err("Expected F64 in f64.store".into()),
+                    let WasmVal::F64(val) = stack.pop().ok_or("Stack underflow")? else {
+                        return Err("Expected F64 in f64.store".into());
                     };
                     let addr = (stack.pop().ok_or("Stack underflow")?.as_i32()? as usize) + offset;
                     self.check_mem(addr, 8)?;
@@ -1524,13 +1521,11 @@ impl Instance {
                 },
                 // i64 arithmetic & ops
                 0x7C..=0x8A => {
-                    let b = match stack.pop().ok_or("Stack underflow")? {
-                        WasmVal::I64(v) => v,
-                        _ => return Err("Expected I64".into()),
+                    let WasmVal::I64(b) = stack.pop().ok_or("Stack underflow")? else {
+                        return Err("Expected I64".into());
                     };
-                    let a = match stack.pop().ok_or("Stack underflow")? {
-                        WasmVal::I64(v) => v,
-                        _ => return Err("Expected I64".into()),
+                    let WasmVal::I64(a) = stack.pop().ok_or("Stack underflow")? else {
+                        return Err("Expected I64".into());
                     };
                     let res = match op {
                         0x7C => a.wrapping_add(b),

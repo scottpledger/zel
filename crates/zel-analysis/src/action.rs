@@ -1225,7 +1225,7 @@ impl Action {
                                 "{}/",
                                 self.outputs
                                     .first()
-                                    .map(|o| o.root_path())
+                                    .map(super::Artifact::root_path)
                                     .unwrap_or_default()
                             ))
                             .unwrap_or(&path),
@@ -1847,7 +1847,7 @@ pub(crate) fn debug_suffix(a: &Action, b: &Action) -> String {
     );
     let pi = |x: &Action| {
         x.primary_input()
-            .map(|i| i.to_string())
+            .map(std::string::ToString::to_string)
             .unwrap_or("(null)".into())
     };
     let pi_a = pi(a);
@@ -1855,7 +1855,7 @@ pub(crate) fn debug_suffix(a: &Action, b: &Action) -> String {
     detail(&mut sb, "PrimaryInput", &pi_a, &pi_b);
     let po = |x: &Action| {
         x.primary_output()
-            .map(|i| i.to_string())
+            .map(std::string::ToString::to_string)
             .unwrap_or("(null)".into())
     };
     detail(&mut sb, "PrimaryOutput", &po(a), &po(b));
@@ -2647,7 +2647,7 @@ mod tests {
             tree_before.clone(),
             tree_fmt.clone(),
             tree_pos.clone(),
-            tree_short.clone(),
+            tree_short,
         ];
         ungrouped.outputs.push(art("a/ungrouped.out"));
         let lowered_ungrouped = ungrouped.expand_command_line(&list_dir).unwrap().lower();

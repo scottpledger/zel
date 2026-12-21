@@ -23,6 +23,7 @@ use crate::types::set::StarlarkSet;
 use crate::types::struct_value::StructValue;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex};
 use zel_cmdline::Label;
@@ -285,15 +286,15 @@ impl Value {
             Self::List(l) => l.lock().unwrap().is_frozen(),
             Self::Dict(d) => d.lock().unwrap().is_frozen(),
             Self::Set(s) => s.lock().unwrap().is_frozen(),
-            Self::Tuple(items) => items.iter().all(|x| x.is_immutable()),
-            Self::Struct(s) => s.fields.values().all(|x| x.is_immutable()),
+            Self::Tuple(items) => items.iter().all(Value::is_immutable),
+            Self::Struct(s) => s.fields.values().all(Value::is_immutable),
             // Unexported (anonymous) provider instances stay mutable/unhashable (StarlarkInfo).
             Self::ProviderInstance {
                 provider_name,
                 fields,
             } => {
                 !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
-                    && fields.values().all(|x| x.is_immutable())
+                    && fields.values().all(Value::is_immutable)
             }
             Self::Host(k, id) => {
                 !host_kind_is_mutable(k)
@@ -314,18 +315,18 @@ impl Value {
             | Self::UserFunction(_)
             | Self::Provider { .. }
             | Self::RuleCallable { .. } => true,
-            Self::Tuple(items) => items.iter().all(|x| x.is_hashable()),
+            Self::Tuple(items) => items.iter().all(Value::is_hashable),
             Self::Struct(s) => {
                 // `SymlinkEntry` is immutable in Bazel (`isImmutable() == true`), hence hashable.
                 matches!(s.builtin_type(), None | Some("SymlinkEntry"))
-                    && s.fields.values().all(|x| x.is_hashable())
+                    && s.fields.values().all(Value::is_hashable)
             }
             Self::ProviderInstance {
                 provider_name,
                 fields,
             } => {
                 !resolve_provider_instance_key(provider_name).starts_with("%anonymous#")
-                    && fields.values().all(|x| x.is_hashable())
+                    && fields.values().all(Value::is_hashable)
             }
             Self::Host(k, id) => {
                 k != "repo_metadata"
@@ -809,7 +810,9 @@ impl Value {
                 s.repr_into(out, stack);
                 stack.pop();
             }
-            Self::Provider { name } => out.push_str(&format!("<provider {name}>")),
+            Self::Provider { name } => {
+                let _ = write!(out, "<provider {name}>");
+            }
             Self::ProviderInstance {
                 provider_name,
                 fields,
@@ -831,7 +834,9 @@ impl Value {
                 }
                 out.push(')');
             }
-            Self::RuleCallable { rule_class, .. } => out.push_str(&format!("<rule {rule_class}>")),
+            Self::RuleCallable { rule_class, .. } => {
+                let _ = write!(out, "<rule {rule_class}>");
+            }
             Self::UserFunction(func) => out.push_str(&user_function_repr(func)),
             Self::BuiltinFunction(name) => out.push_str(&builtin_function_repr(name)),
             Self::Host(k, id) => {
@@ -843,15 +848,15 @@ impl Value {
                     quote_starlark_string(id, out);
                 } else if k == "pending_download" {
                     let path = id.split_once('|').map(|(_, p)| p).unwrap_or(id);
-                    out.push_str(&format!("<pending download to '{path}'>"));
+                    let _ = write!(out, "<pending download to '{path}'>");
                 } else if k == "dotted_version" || k == "obj" {
                     out.push_str(id);
                 } else if let Some(r) = unknown_object_class(k) {
-                    out.push_str(&format!("<unknown object {r}>"));
+                    let _ = write!(out, "<unknown object {r}>");
                 } else if let Some(r) = host_repr(k, id) {
                     out.push_str(&r);
                 } else {
-                    out.push_str(&format!("<{k} {id}>"));
+                    let _ = write!(out, "<{k} {id}>");
                 }
             }
         }
@@ -870,7 +875,7 @@ pub fn quote_starlark_string(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 32 => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
+                let _ = write!(out, "\\x{:02x}", c as u32);
             }
             other => out.push(other),
         }
@@ -1209,7 +1214,7 @@ impl fmt::Display for Value {
             Self::Float(fl) => write!(f, "{}", format_float(*fl)),
             Self::String(s) => f.write_str(s),
             Self::Label(l) => {
-                if AMBIGUOUS_LABEL_STR.with(|c| c.get()) {
+                if AMBIGUOUS_LABEL_STR.with(std::cell::Cell::get) {
                     // `--noincompatible_unambiguous_label_stringification`: the main repository
                     // has no prefix.
                     if l.repository().is_main() {

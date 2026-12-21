@@ -94,16 +94,11 @@ impl EventKind {
         }
     }
 
-    pub fn from_name(s: &str) -> Option<Self> {
-        let u = s.to_ascii_uppercase();
-        Self::ALL.into_iter().find(|k| k.name() == u)
-    }
-
     /// Console prefix including the trailing `": "` (empty for stdout/stderr).
     pub fn prefix(&self) -> String {
         match self {
             Self::Stdout | Self::Stderr => String::new(),
-            k => format!("{}: ", k.name()),
+            k => format!("{k}: "),
         }
     }
 }
@@ -113,6 +108,26 @@ pub struct Location {
     pub file: String,
     pub line: usize,
     pub column: usize,
+}
+
+impl fmt::Display for EventKind {
+    /// The upper-case enum name, as Java's `Enum.toString()`.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl std::str::FromStr for EventKind {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    /// Case-insensitive inverse of `Display`.
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let u = s.to_ascii_uppercase();
+        Self::ALL
+            .into_iter()
+            .find(|k| k.name() == u)
+            .ok_or(zel_util::invalid_value::InvalidValue)
+    }
 }
 
 impl fmt::Display for Location {
@@ -320,6 +335,22 @@ pub struct ActionInfo {
     pub is_spawn: bool,
     pub execution_info: std::collections::BTreeMap<String, String>,
     pub tool_inputs: std::collections::BTreeSet<String>,
+    /// For a `SymlinkAction`: `(input path, output path)`, as logged by the compact execution log.
+    pub symlink: Option<(String, String)>,
+    /// Exec paths of the inputs that are unresolved symlinks (`Artifact.isSymlink`).
+    pub unresolved_symlinks: std::collections::BTreeSet<String>,
+    /// The runfiles trees (`<executable>.runfiles`) of the tools of a spawn.
+    pub runfiles_trees: Vec<RunfilesTreeInfo>,
+}
+
+/// The mapping of a tool's runfiles tree, as logged by the compact execution log.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunfilesTreeInfo {
+    /// Exec path of the tree (`<executable>.runfiles`).
+    pub path: String,
+    pub workspace: String,
+    /// `(path relative to the tree root, exec path of the target)`; an empty target is an empty file.
+    pub entries: Vec<(String, String)>,
 }
 
 /// Outcome of an executed action.
@@ -334,8 +365,12 @@ pub struct ActionResultInfo {
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
     pub error: Option<String>,
-    /// Bazel `SpawnResult.Status` name of the spawn (empty when it succeeded or none ran).
-    pub spawn_status: String,
+    /// Bazel `SpawnResult.Status` of the spawn (`None` when it succeeded or none ran).
+    pub spawn_status: Option<zel_util::spawn_status::SpawnFailureStatus>,
+    /// Digest of the remote action of the spawn, if it ran or hit the cache remotely.
+    pub spawn_digest: Option<(String, i64)>,
+    /// Host that ran the spawn remotely.
+    pub executor_hostname: Option<String>,
 }
 
 /// Observes action execution (UI progress, BEP `ActionExecuted`, execution logs, profiling).
@@ -1304,7 +1339,7 @@ mod tests {
 
     #[test]
     fn event_kind_names() {
-        assert_eq!(EventKind::from_name("warning"), Some(EventKind::Warning));
+        assert_eq!("warning".parse::<EventKind>(), Ok(EventKind::Warning));
         assert_eq!(EventKind::Subcommand.prefix(), "SUBCOMMAND: ");
         assert_eq!(
             Event::error(

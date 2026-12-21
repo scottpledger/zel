@@ -3,6 +3,7 @@
 //! and prints Bazel's test summary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use zel_analysis::{Artifact, ConfiguredTarget, Runfiles};
@@ -286,10 +287,9 @@ pub(crate) fn exec_config_with_env(
     strategy_opts.remote_local_fallback_strategy =
         opt_last(parsed, "remote_local_fallback_strategy").unwrap_or_else(|| "local".to_string());
     // `ExecutionTool`: `SpawnStrategyRegistry.builder(invocationPolicy.getStrategyPolicy())`.
-    if let Some(p) = parsed
-        .get_str("invocation_policy")
+    if let Some(p) = Some(zel_options::dispatch_policy())
         .filter(|p| !p.is_empty())
-        .and_then(|p| zel_options::InvocationPolicy::parse(p).ok())
+        .and_then(|p| zel_options::InvocationPolicy::parse(&p).ok())
     {
         strategy_opts.policy = p.strategy_policy;
     }
@@ -521,6 +521,51 @@ pub(crate) fn exec_config_with_env(
         in_memory_tracking: opt_all(parsed, "experimental_worker_sandbox_inmemory_tracking"),
         ..Default::default()
     };
+    // `WorkerLifecycleManager`: the MB limits are compared against KB usage as `limit * 1000`.
+    for (flag, slot) in [
+        (
+            "experimental_total_worker_memory_limit_mb",
+            &mut wopts.total_memory_limit_kb,
+        ),
+        (
+            "experimental_worker_memory_limit_mb",
+            &mut wopts.memory_limit_kb,
+        ),
+    ] {
+        if let Some(v) = opt_last(parsed, flag) {
+            let mb = zel_util::resource_converter::IntegerSpec::RAM
+                .convert(&v, &|| host)
+                .map_err(|e| flag_err(flag, &v, e))?;
+            *slot = mb.max(0) as u64 * 1000;
+        }
+    }
+    wopts.use_cgroups_on_linux =
+        opt_bool(parsed, "experimental_worker_use_cgroups_on_linux", false);
+    if opt_bool(parsed, "experimental_worker_sandbox_hardening", false) {
+        // `WorkerModule.buildStarting`: the linux-sandbox binary is located per exec root in
+        // `build_runtime`; everything else comes from the sandbox options.
+        wopts.hardening = Some(worker::HardenedSandbox {
+            sandbox_binary: String::new(),
+            fake_hostname: sandbox_opts.fake_hostname,
+            fake_username: sandbox_opts.fake_username,
+            tmpfs_paths: sandbox_opts.tmpfs_paths.clone(),
+            writable_paths: sandbox_opts.writable_paths.clone(),
+            inaccessible_paths: sandbox_opts.block_paths.clone(),
+            additional_mounts: sandbox_opts.mount_pairs.clone(),
+            limits: sandbox_opts.limits.clone(),
+        });
+    }
+    wopts.shrink_pool = opt_bool(parsed, "experimental_shrink_worker_pool", false);
+    if let Some(v) = opt_last(parsed, "experimental_worker_metrics_poll_interval") {
+        wopts.metrics_poll_interval =
+            zel_options::converters::convert_duration(&v).map_err(|e| {
+                flag_err(
+                    "experimental_worker_metrics_poll_interval",
+                    &v,
+                    e.to_string(),
+                )
+            })?;
+    }
     for v in opt_all(parsed, "worker_max_instances") {
         if let Some(entry) = worker::parse_instances_flag_opt(&v, 4)
             .map_err(|e| flag_err("worker_max_instances", &v, e))?
@@ -715,9 +760,9 @@ fn format_worker_memory_and_recency(memory_kb: u64, now_ms: u64, last_start_ms: 
     let minutes = diff_seconds / 60;
     let mut s = format!("{}MB, last action ", memory_kb / 1024);
     if minutes > 0 {
-        s.push_str(&format!("{minutes}m "));
+        let _ = write!(s, "{minutes}m ");
     }
-    s.push_str(&format!("{}s ago, ", diff_seconds - 60 * minutes));
+    let _ = write!(s, "{}s ago, ", diff_seconds - 60 * minutes);
     s
 }
 
@@ -735,24 +780,25 @@ pub fn worker_metrics_text(output_base: &str) -> String {
     let now_ms = zel_events::now_millis().max(0) as u64;
     let mut out = String::new();
     for r in rows {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "- pid {}, {} (hash: {:x}), ",
             r.pid, r.mnemonic, r.key_hash
-        ));
+        );
         if let (Some(rss), Some(start)) = (
             crate::sys::process_resident_bytes(r.pid),
             r.last_action_start_ms,
         ) {
             out.push_str(&format_worker_memory_and_recency(rss / 1024, now_ms, start));
         }
-        out.push_str(&format!("executed {} actions, ", r.actions_executed));
+        let _ = write!(out, "executed {} actions, ", r.actions_executed);
         if r.sandboxed {
             out.push_str("sandboxed, ");
         }
         if r.multiplex {
             out.push_str("multiplexed, ");
         }
-        out.push_str(&format!("id {}\n", r.worker_id));
+        let _ = writeln!(out, "id {}", r.worker_id);
     }
     out
 }
@@ -763,6 +809,16 @@ pub fn worker_metrics_text(output_base: &str) -> String {
 static WORKER_POOLS: std::sync::LazyLock<
     Mutex<std::collections::HashMap<String, (String, Arc<WorkerPool>)>>,
 > = std::sync::LazyLock::new(|| Mutex::new(std::collections::HashMap::new()));
+
+/// Warnings recorded by the worker lifecycle manager of `output_base` since the last call.
+fn take_worker_warnings(output_base: &str) -> Vec<String> {
+    WORKER_POOLS
+        .lock()
+        .unwrap()
+        .get(output_base)
+        .map(|(_, p)| p.take_warnings())
+        .unwrap_or_default()
+}
 
 /// Shuts down and removes the persistent worker pool for `output_base` during server shutdown.
 pub(crate) fn shutdown_worker_pools(output_base: &str) {
@@ -855,7 +911,7 @@ pub(crate) fn build_runtime(
     let output_base = exec_root
         .parent()
         .and_then(|p| p.parent())
-        .map(|p| p.to_path_buf())
+        .map(std::path::Path::to_path_buf)
         .ok_or_else(|| RuntimeError::Config("cannot determine output base".to_string()))?;
     let ws_name = exec_root
         .file_name()
@@ -936,12 +992,24 @@ pub(crate) fn build_runtime(
         .map_err(RuntimeError::Config)?;
 
     let workers_dir = output_base.join("bazel-workers");
+    // Hardened workers need linux-sandbox; without it (or off Linux) workers run unhardened.
+    if let Some(h) = cfg.worker.hardening.as_mut() {
+        match cfg!(target_os = "linux")
+            .then(|| sandbox::find_linux_sandbox_binary(&exec_root))
+            .flatten()
+        {
+            Some(bin) => h.sandbox_binary = bin,
+            None => cfg.worker.hardening = None,
+        }
+    }
     let sig = format!("{}|{}", cfg.worker.pool_signature(), exec_root.display());
     let pool = {
         let mut pools = WORKER_POOLS.lock().unwrap();
         let key = output_base.to_string_lossy().into_owned();
         match pools.get(&key) {
             Some((s, p)) if *s == sig => {
+                // `WorkerPoolImpl.reset`: shrinking from memory pressure lasts one command.
+                p.reset();
                 p.set_options(cfg.worker.clone());
                 p.clone()
             }
@@ -958,6 +1026,9 @@ pub(crate) fn build_runtime(
                     zel_sandbox::worker::delete_stale_worker_logs(&workers_dir);
                 }
                 let p = Arc::new(WorkerPool::new(cfg.worker.clone(), &workers_dir, &ws_name));
+                p.start_lifecycle_manager(|pid| {
+                    crate::sys::process_resident_bytes(pid).map(|bytes| bytes / 1024)
+                });
                 pools.insert(key, (sig, p.clone()));
                 p
             }
@@ -1157,7 +1228,7 @@ pub(crate) fn action_execution_salt(parsed: &ParsedCommandOptions) -> String {
     }
     let mut salt = format!("remote_cache_enabled={cache_enabled}");
     for (k, v) in &props {
-        salt.push_str(&format!(";{k}={v}"));
+        let _ = write!(salt, ";{k}={v}");
     }
     salt
 }
@@ -1384,6 +1455,15 @@ pub(crate) fn prepare_execution(
             if let Some(w) = &r.init_warning {
                 reporter.handle(zel_events::Event::warning(None, w.clone()));
             }
+        }
+    }
+    // Worker lifecycle manager kills since the previous command are always reported.
+    if let Some(ob) = std::path::Path::new(execroot.path_string())
+        .parent()
+        .and_then(|p| p.parent())
+    {
+        for w in take_worker_warnings(&ob.to_string_lossy()) {
+            reporter.handle(zel_events::Event::warning(None, w));
         }
     }
     if let Some(r) = runtime.as_ref().and_then(|rt| rt.remote.as_ref()) {
@@ -1705,6 +1785,17 @@ pub(crate) fn finish_execution(
             }
         }
     }
+    // Lifecycle manager kills during this build, before `--worker_quit_after_build` drops the pool.
+    if runtime.is_some() {
+        if let Some(ob) = std::path::Path::new(execroot.path_string())
+            .parent()
+            .and_then(|p| p.parent())
+        {
+            for w in take_worker_warnings(&ob.to_string_lossy()) {
+                writeln(stderr, &format!("WARNING: {w}"));
+            }
+        }
+    }
     if let Some(rt) = &runtime {
         if quit_workers {
             if let Some(ob) = std::path::Path::new(execroot.path_string())
@@ -1868,7 +1959,7 @@ pub(crate) fn finish_execution(
         let mut ok = ct
             .actions
             .iter()
-            .flat_map(|a| a.outputs())
+            .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
             .filter(|o| !aspect_outputs.contains(o.exec_path.path_string()))
             .all(|o| sched.output_ok(o.exec_path.path_string()).unwrap_or(true))
             && ct
@@ -2157,7 +2248,11 @@ pub(crate) fn compute_build_proc(
     let mut by_output: HashMap<&str, K> = HashMap::new();
     for a in &out.schedule.actions {
         let Some(o) = &a.outcome else { continue };
-        let first = a.outputs.first().map(|s| s.as_str()).unwrap_or("");
+        let first = a
+            .outputs
+            .first()
+            .map(std::string::String::as_str)
+            .unwrap_or("");
         // Param files of spawn actions are lowered to separate writes here, but Bazel writes
         // them as part of the spawn action itself: they are no actions of their own.
         if is_lowered_param_file(first) {
@@ -2214,7 +2309,7 @@ pub(crate) fn compute_build_proc(
             );
         }
     }
-    let is_test = crate::analysis_phase::TEST_COMMAND.with(|c| c.get());
+    let is_test = crate::analysis_phase::TEST_COMMAND.with(std::cell::Cell::get);
     if is_test && !parsed.keep_going && !out.success && !targets.iter().all(|c| c.is_test) {
         return ProcStats {
             total: 2,
@@ -2718,7 +2813,11 @@ fn passes_filters(attrs: &TestAttrs, parsed: &ParsedCommandOptions) -> bool {
             }
             inc.is_empty() || inc.iter().any(|t| values.iter().any(|v| v == t))
         };
-    let tags: Vec<&str> = attrs.filter_tags.iter().map(|s| s.as_str()).collect();
+    let tags: Vec<&str> = attrs
+        .filter_tags
+        .iter()
+        .map(std::string::String::as_str)
+        .collect();
     // `TestTargetUtils.sortTagsBySense`: a bare `manual` is not a filter (it is a test_suite property).
     let tag_spec = opt_last(parsed, "test_tag_filters").map(|v| {
         v.split(',')
@@ -2851,7 +2950,9 @@ pub(crate) fn instrumented_sources(
         if let Some(Target::Rule(r)) = pkg_targets.get(&ct.label.canonical_form()) {
             let srcs: Vec<String> = match r.attr_or_default("srcs") {
                 Some(AttrValue::StrList(v)) => v,
-                Some(AttrValue::LabelList(v)) => v.iter().map(|l| l.canonical_form()).collect(),
+                Some(AttrValue::LabelList(v)) => {
+                    v.iter().map(zel_cmdline::Label::canonical_form).collect()
+                }
                 _ => Vec::new(),
             };
             {
@@ -3119,7 +3220,7 @@ fn run_coverage_actions(
     // Reports produced remotely are read locally by the test phase: materialize them.
     let report_outputs: Vec<String> = actions
         .iter()
-        .flat_map(|a| a.outputs())
+        .flat_map(zel_analysis::ActionAnalysisMetadata::outputs)
         .map(|o| o.exec_path.path_string().to_string())
         .filter(|p| p.ends_with("_report.dat"))
         .collect();
@@ -3370,7 +3471,7 @@ pub(crate) fn run_tests(
                     .join("baseline_coverage.dat");
             let mut content = String::new();
             for src in &sources {
-                content.push_str(&format!("SF:{src}\nend_of_record\n"));
+                let _ = write!(content, "SF:{src}\nend_of_record\n");
             }
             baseline_content.push_str(&content);
             let rel = baseline_file
@@ -4097,7 +4198,7 @@ pub(crate) fn run_tests(
             }
             let mut s = format!("FLAKY: {} (Summary)\n", j.label);
             for log in &logs {
-                s.push_str(&format!("      {}\n", log.display()));
+                let _ = writeln!(s, "      {}", log.display());
             }
             err_buf.extend_from_slice(s.as_bytes());
         } else if !r.status.is_passed() {
@@ -4109,13 +4210,14 @@ pub(crate) fn run_tests(
                 );
                 if j.spec.runs_per_test <= 1 {
                     for idx in 1..r.attempts.len() {
-                        s.push_str(&format!(
-                            "      {}\n",
+                        let _ = writeln!(
+                            s,
+                            "      {}",
                             j.spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"))
                                 .display()
-                        ));
+                        );
                     }
                 }
                 err_buf.extend_from_slice(s.as_bytes());
@@ -4179,23 +4281,23 @@ pub(crate) fn run_tests(
                                 .spec
                                 .test_log_dir
                                 .join(format!("run_{run_idx}_of_{}", j.spec.runs_per_test));
-                            s.push_str(&format!("      {}\n", run_dir.join("test.log").display()));
+                            let _ = writeln!(s, "      {}", run_dir.join("test.log").display());
                             for att in 1..j.spec.flaky_attempts {
                                 let att_log =
                                     run_dir.join(format!("test_attempts/attempt_{att}.log"));
                                 if att_log.exists() {
-                                    s.push_str(&format!("      {}\n", att_log.display()));
+                                    let _ = writeln!(s, "      {}", att_log.display());
                                 }
                             }
                         }
                     } else {
-                        s.push_str(&format!("      {}\n", r.log_path.display()));
+                        let _ = writeln!(s, "      {}", r.log_path.display());
                         for idx in 1..r.attempts.len() {
                             let att_log = j
                                 .spec
                                 .test_log_dir
                                 .join(format!("test_attempts/attempt_{idx}.log"));
-                            s.push_str(&format!("      {}\n", att_log.display()));
+                            let _ = writeln!(s, "      {}", att_log.display());
                         }
                     }
                     err_buf.extend_from_slice(s.as_bytes());
@@ -4842,7 +4944,7 @@ pub(crate) fn run_tests(
                 .and_then(|sc| sc.materialization_error.as_ref())
             {
                 report_failed = true;
-                gen_msgs.push_str(&format!("ERROR: {err}\n"));
+                let _ = writeln!(gen_msgs, "ERROR: {err}");
                 true
             } else {
                 false
@@ -4859,7 +4961,7 @@ pub(crate) fn run_tests(
                     if let Some(res) = res {
                         if let Some(e) = &res.io_error {
                             report_failed = true;
-                            gen_msgs.push_str(&format!("ERROR: {loc}: {e}\n"));
+                            let _ = writeln!(gen_msgs, "ERROR: {loc}: {e}");
                             continue;
                         }
                         if let Some(o) = &res.outcome {
@@ -4899,13 +5001,13 @@ pub(crate) fn run_tests(
                         out_file.to_string_lossy().into_owned(),
                     ));
                 }
-                gen_msgs.push_str(&format!("INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string()));
+                let _ = write!(gen_msgs, "INFO: LCOV coverage report is located at {}/bazel-out/_coverage/{rep}\n and execpath is bazel-out/_coverage/{rep}\n", input.execroot.path_string());
                 if gen_ct.is_none()
                     && std::fs::metadata(out_file)
                         .map(|m| m.len() == 0)
                         .unwrap_or(true)
                 {
-                    gen_msgs.push_str(&format!("INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false)));
+                    let _ = write!(gen_msgs, "INFO: From Coverage report generation:\n{}\nWARNING: There was no coverage found.\n", java_log_header("com.google.devtools.coverageoutputgenerator.Main runWithArgs", false));
                 }
             }
             live_out.extend_from_slice(gen_msgs.as_bytes());
@@ -5184,7 +5286,7 @@ pub(crate) fn run_tests(
             }
             let mut shown_label = display_label(canonical_label, input.main_mapping);
             if with_config {
-                shown_label.push_str(&format!(" ({})", mnemonic_of(canonical_label, nth)));
+                let _ = write!(shown_label, " ({})", mnemonic_of(canonical_label, nth));
             }
             let label: &String = canonical_label;
             match r {
@@ -5218,7 +5320,7 @@ pub(crate) fn run_tests(
                             print_test_case(tc, summary_out, &mut ansi);
                         }
                         if !status.is_passed() && *status == TestStatus::Failed {
-                            if units.last().is_none_or(|u| u.is_none()) {
+                            if units.last().is_none_or(std::option::Option::is_none) {
                                 writeln(
                                     summary_out,
                                     &ansi.render(&format!(
@@ -5624,7 +5726,10 @@ mod tests {
     #[test]
     fn action_execution_salt_tracks_remote_config() {
         let salt = |args: &[&str]| {
-            let args = args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+            let args = args
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect::<Vec<_>>();
             let parsed = ParsedCommandOptions::parse_for_command("build", &args).unwrap();
             action_execution_salt(&parsed)
         };
@@ -6056,7 +6161,7 @@ fn post_test_bep_events(
     let dir = r
         .log_path
         .parent()
-        .map(|p| p.to_path_buf())
+        .map(std::path::Path::to_path_buf)
         .unwrap_or_default();
     let runs = r.runs.max(1) as u32;
     let shards = r.attempts.iter().map(|a| a.shard + 1).max().unwrap_or(1);
@@ -6236,7 +6341,7 @@ pub(crate) fn collect_test_attempt_outputs(
                 continue;
             };
             let mut entries: Vec<_> = rd.filter_map(Result::ok).collect();
-            entries.sort_by_key(|e| e.file_name());
+            entries.sort_by_key(std::fs::DirEntry::file_name);
             for ent in entries {
                 let child = ent.path();
                 let Ok(md) = std::fs::metadata(&child) else {
@@ -6601,7 +6706,7 @@ mod remote_setup_error_tests {
         use super::exec_config;
         use zel_options::ParsedCommandOptions;
         let parse = |args: &[&str]| {
-            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let a: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             ParsedCommandOptions::parse_for_command("build", &a).unwrap()
         };
         let cfg = exec_config(&parse(&[])).unwrap();
@@ -6615,6 +6720,34 @@ mod remote_setup_error_tests {
         .unwrap();
         assert_eq!(cfg.worker.allowlist, ["Javac", "Turbine"]);
         assert_eq!(cfg.worker.in_memory_tracking, ["Javac", "Turbine"]);
+        assert!(cfg.worker.hardening.is_none() && !cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_worker_sandbox_hardening",
+            "--experimental_worker_use_cgroups_on_linux",
+            "--sandbox_fake_hostname",
+            "--sandbox_tmpfs_path=/scratch",
+            "--sandbox_writable_path=/extra",
+        ]))
+        .unwrap();
+        let h = cfg.worker.hardening.as_ref().expect("hardening requested");
+        assert!(h.fake_hostname && !h.fake_username);
+        assert_eq!(h.tmpfs_paths, ["/scratch"]);
+        assert_eq!(h.writable_paths, ["/extra"]);
+        assert!(cfg.worker.use_cgroups_on_linux);
+        let cfg = exec_config(&parse(&[
+            "--experimental_total_worker_memory_limit_mb=2048",
+            "--experimental_worker_memory_limit_mb=512",
+            "--experimental_shrink_worker_pool",
+            "--experimental_worker_metrics_poll_interval=2s",
+        ]))
+        .unwrap();
+        assert_eq!(cfg.worker.total_memory_limit_kb, 2_048_000);
+        assert_eq!(cfg.worker.memory_limit_kb, 512_000);
+        assert!(cfg.worker.shrink_pool);
+        assert_eq!(
+            cfg.worker.metrics_poll_interval,
+            std::time::Duration::from_secs(2)
+        );
     }
 
     #[test]
@@ -6624,7 +6757,7 @@ mod remote_setup_error_tests {
         use zel_options::ParsedCommandOptions;
         let env = BTreeMap::new();
         let parse = |args: &[&str]| {
-            let a: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+            let a: Vec<String> = args.iter().map(std::string::ToString::to_string).collect();
             ParsedCommandOptions::parse_for_command("build", &a).unwrap()
         };
         // Default (auto) and `no` never register windows-sandbox without a usable binary, and

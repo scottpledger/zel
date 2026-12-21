@@ -1,6 +1,7 @@
 //! `ZEL_EVAL_FILE=<path.bzl> cargo test -p zel-starlark --test eval_file_probe -- --nocapture`
 //! evaluates a .bzl with its load() statements removed and loaded symbols bound to None; reports
 //! the first evaluation error. Debug aid for engine conformance.
+use std::fmt::Write as _;
 use zel_starlark::EvalContext;
 
 #[test]
@@ -50,10 +51,10 @@ fn eval_file() {
     }
     let mut pre = String::new();
     for n in &names {
-        pre.push_str(&format!("{n} = struct()\n"));
+        let _ = writeln!(pre, "{n} = struct()");
     }
     let mut c = EvalContext {
-        file_name: path.clone(),
+        file_name: path,
         ..Default::default()
     };
     match c.eval_str(&format!("{pre}{out}")) {

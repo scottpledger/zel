@@ -239,7 +239,7 @@ fn cc_native(
         // artifacts are declared like ordinary outputs and must sit under the package directory.
         // `build_configuration` is not modelled (zel analyses a rule under one configuration).
         "wrap_link_actions" => {
-            let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(|v| v.is_truthy());
+            let shareable = kw.get("sharable_artifacts").or_else(|| pos.get(2)).is_some_and(zel_starlark::Value::is_truthy);
             // `build_configuration`: artifacts are rooted in that configuration's output directory.
             let cfg_idx = match cc_kw(pos, kw, 1, "build_configuration").and_then(|v| st.configuration_of(v)) {
                 Some(cfg) => match st.configuration_value(&cfg) {
@@ -404,7 +404,7 @@ fn cc_declare_compile_output(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<St
         None => (st.cfg.mnemonic(), st.root()),
     };
     let mut artifact = Artifact::derived_in_root_with_layout(
-        &mnemonic, root, PathFragment::create(&rel), label.clone(), st.inputs.sibling_repository_layout,
+        &mnemonic, root, PathFragment::create(&rel), label, st.inputs.sibling_repository_layout,
     );
     artifact.owner_label = st.label.clone();
     Ok(file_value(&artifact))
@@ -1229,8 +1229,8 @@ fn cc_dynamic_library_symlink(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<S
     let solib_dir = PathFragment::create(&cc_str(pos, kw, 2, "solib_directory", "dynamic_library_symlink")?)
         .path_string()
         .to_string();
-    let preserve = cc_kw(pos, kw, 3, "preserve_name").map(|v| v.is_truthy()).unwrap_or(false);
-    let prefix_consumer = cc_kw(pos, kw, 4, "prefix_consumer").map(|v| v.is_truthy()).unwrap_or(false);
+    let preserve = cc_kw(pos, kw, 3, "preserve_name").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+    let prefix_consumer = cc_kw(pos, kw, 4, "prefix_consumer").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     let lib_path = library.root_relative_path.path_string().to_string();
     let escaped_rule = cc_escaped_path(&format!("_{}", st.label.canonical_form()));
     let soname = cc_soname(&lib_path, preserve, &st.cfg.mnemonic());
@@ -1260,7 +1260,7 @@ fn cc_dynamic_library_symlink2(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<
 
 fn cc_dynamic_library_soname(st: &Arc<CtxState>, pos: &[Value], kw: &BTreeMap<String, Value>) -> HostResult {
     let path = cc_str(pos, kw, 1, "path", "dynamic_library_soname")?;
-    let preserve = cc_kw(pos, kw, 2, "preserve_name").map(|v| v.is_truthy()).unwrap_or(false);
+    let preserve = cc_kw(pos, kw, 2, "preserve_name").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     Ok(Value::String(cc_soname(&path, preserve, &st.cfg.mnemonic())))
 }
 
@@ -1817,7 +1817,7 @@ mod cc_native_tests {
                     "action_name".to_string(),
                     Value::String("c++-link-executable".into()),
                 ),
-                ("feature_configuration".to_string(), lit_fc_val.clone()),
+                ("feature_configuration".to_string(), lit_fc_val),
                 ("build_variables".to_string(), cleared_vars),
                 (
                     "parameter_file_type".to_string(),
@@ -1920,7 +1920,7 @@ mod cc_native_tests {
             declared_artifacts: Mutex::new(Vec::new()),
             artifact_origins: Mutex::new(BTreeMap::new()),
             rule_errors: Mutex::new(Vec::new()),
-            required_defines: Mutex::new(Vec::new()),
+            required_defines: Arc::new(Mutex::new(Vec::new())),
             make_vars: BTreeMap::new(),
             frozen: Mutex::new(false),
             ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -2081,7 +2081,7 @@ mod cc_native_tests {
         let mut bc_tree = Artifact::derived(
             "k8-fastbuild",
             PathFragment::create("pkg/bc_tree"),
-            label.clone(),
+            label,
         );
         bc_tree.is_tree_artifact = true;
         cc_create_lto_backend_action_template(
@@ -2249,14 +2249,14 @@ mod cc_native_tests {
             "per_file_copt".into(),
             crate::NativeSetting {
                 raw: String::new(),
-                value: pfc_converted.clone(),
+                value: pfc_converted,
             },
         );
         bo_only_cfg.native.insert(
             "per_file_ltobackendopt".into(),
             crate::NativeSetting {
                 raw: String::new(),
-                value: lto_converted.clone(),
+                value: lto_converted,
             },
         );
         bo_only_cfg.native.insert(

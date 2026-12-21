@@ -371,9 +371,8 @@ impl Parser<'_> {
                 }
                 loop {
                     self.ws();
-                    let k = match self.value()? {
-                        Json::Str(s) => s,
-                        _ => return self.err("object key must be a string"),
+                    let Json::Str(k) = self.value()? else {
+                        return self.err("object key must be a string");
                     };
                     self.ws();
                     if self.b.get(self.i) != Some(&b':') {

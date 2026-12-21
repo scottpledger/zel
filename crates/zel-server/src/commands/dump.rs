@@ -301,6 +301,32 @@ impl Regex {
     }
 }
 
+const MAX_RULE_NAME_WIDTH: usize = 30;
+
+/// `DumpCommand.truncateName`: names longer than 30 UTF-16 code units keep their tail
+/// behind a `...` prefix.
+fn truncate_rule_name(name: &str) -> String {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    if units.len() <= MAX_RULE_NAME_WIDTH {
+        return name.to_string();
+    }
+    let start = units.len() - MAX_RULE_NAME_WIDTH + 3;
+    format!("...{}", String::from_utf16_lossy(&units[start..]))
+}
+
+/// Java `String.format("%,d", n)` for the US locale.
+fn group_thousands(n: usize) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl BlazeRuntime {
     fn dump_packages(&self, out: &mut Vec<u8>) {
         use std::io::Write;
@@ -382,7 +408,7 @@ impl BlazeRuntime {
         for (rule_class, n) in self
             .rule_action_counts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .values()
         {
             if let Some(e) = counts.get_mut(rule_class) {
@@ -400,33 +426,47 @@ impl BlazeRuntime {
             counts.into_iter().map(|(k, (c, a))| (k, c, a)).collect();
         // Bazel sorts by COUNT desc, then name asc (SkyKeyStats.BY_COUNT_DESC)
         rows.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        let longest_name = rows.iter().map(|r| r.0.len()).max().unwrap_or(4);
-        let name_col = longest_name.clamp(4, 30);
+        // Mirrors `DumpCommand.printRuleStatsOfType` (without the allocation-tracker
+        // BYTES/EACH columns): names are measured in UTF-16 code units, the name column
+        // is `min(longest, 30)` wide plus two spaces, numbers are right-aligned in ten
+        // columns with `%,d` grouping followed by two spaces, and a blank line ends
+        // the table.
+        let longest_name = rows
+            .iter()
+            .map(|r| r.0.encode_utf16().count())
+            .max()
+            .unwrap_or(0);
+        let name_col = longest_name.min(MAX_RULE_NAME_WIDTH);
+        let pad_after = |s: &str, width: usize| {
+            let n = s.encode_utf16().count();
+            format!("{s}{}", " ".repeat((width + 2).saturating_sub(n)))
+        };
+        let pad_before =
+            |s: &str, width: usize| format!("{}{s}  ", " ".repeat(width.saturating_sub(s.len())));
         let _ = writeln!(
             out,
-            "{:<width$}{:>10}{:>10}",
-            "RULE",
-            "COUNT",
-            "ACTIONS",
-            width = name_col
+            "{}{}{}",
+            pad_after("RULE", name_col),
+            pad_before("COUNT", 10),
+            pad_before("ACTIONS", 10)
         );
         for (kind, count, actions) in rows {
             let _ = writeln!(
                 out,
-                "{:<width$}{:>10}{:>10}",
-                kind,
-                count,
-                actions,
-                width = name_col
+                "{}{}{}",
+                pad_after(&truncate_rule_name(&kind), name_col),
+                pad_before(&group_thousands(count), 10),
+                pad_before(&group_thousands(actions), 10)
             );
         }
+        let _ = writeln!(out);
     }
 
     fn sky_dump(&self, mode: &str, filter: &RegexFilter, out: &mut Vec<u8>) -> Result<(), String> {
         use std::io::Write;
         let ev = &self.skyframe.evaluator;
         let mut keys: Vec<SkyKey> = ev.keys_by_function(SKY_FUNCTIONS);
-        keys.sort_by_key(|k| k.to_string());
+        keys.sort_by_key(std::string::ToString::to_string);
         let name = |k: &SkyKey| k.to_string();
         // The enum converter is case-insensitive, so dispatch on the lowercased mode.
         match mode.to_ascii_lowercase().as_str() {
@@ -473,7 +513,7 @@ impl BlazeRuntime {
                         ev.reverse_deps(k)
                     }
                     .iter()
-                    .map(|d| d.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect();
                     deps.sort();
                     for d in deps {
@@ -700,7 +740,7 @@ fn skyframe_enum_error(value: &str) -> String {
 
 #[cfg(test)]
 mod regex_filter_tests {
-    use super::RegexFilter;
+    use super::{group_thousands, truncate_rule_name, RegexFilter};
 
     #[test]
     fn comma_and_negative_patterns() {
@@ -718,5 +758,17 @@ mod regex_filter_tests {
         assert!(RegexFilter::parse("-").unwrap().find("anything"));
         let esc = RegexFilter::parse("a\\,b").unwrap();
         assert!(esc.find("a,b") && !esc.find("a"));
+    }
+
+    #[test]
+    fn rule_stats_number_and_name_formatting() {
+        assert_eq!(group_thousands(0), "0");
+        assert_eq!(group_thousands(999), "999");
+        assert_eq!(group_thousands(1234567), "1,234,567");
+        assert_eq!(truncate_rule_name("cc_library"), "cc_library");
+        let long = "abcdefghijklmnopqrstuvwxyz0123456789";
+        let t = truncate_rule_name(long);
+        assert_eq!(t, format!("...{}", &long[long.len() - 27..]));
+        assert_eq!(t.chars().count(), 30);
     }
 }

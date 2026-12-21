@@ -87,7 +87,7 @@ impl Root {
         }
         match self {
             Self::AbsoluteRoot => Ok(path.clone()),
-            Self::PathRoot(base) => path.relative_to(base),
+            Self::PathRoot(base) => path.relative_to(base).map_err(String::from),
         }
     }
 
@@ -234,7 +234,9 @@ impl VfsPath {
         if self.fs.id != base.fs.id {
             return Err("Paths reside on different filesystems".to_string());
         }
-        self.fragment.relative_to(&base.fragment)
+        self.fragment
+            .relative_to(&base.fragment)
+            .map_err(String::from)
     }
 
     pub fn stat(&self, follow_symlinks: bool) -> io::Result<FileStatus> {
@@ -402,7 +404,7 @@ impl SearchPath {
         raw.split(sep)
             .filter(|entry| !entry.is_empty())
             .map(|entry| PathFragment::create_for_os(entry, policy))
-            .filter(|pf| pf.is_absolute())
+            .filter(super::PathFragment::is_absolute)
             .collect()
     }
 

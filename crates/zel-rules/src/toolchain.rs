@@ -16,6 +16,7 @@
 //! `SingleToolchainResolutionFunction`, `PlatformLookupUtil`).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_analysis::starlark_rule::{mk_dict, provider_instance, DepResolver};
 use zel_analysis::{BuildConfigurationKey, ConfiguredTarget, DefaultInfo};
@@ -489,7 +490,7 @@ fn toolchain_debug(msg: impl FnOnce() -> String) {
     if toolchain_debug_enabled() {
         let mut log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if log.len() < 400 {
             log.push(msg());
         }
@@ -526,9 +527,8 @@ fn check_toolchain_candidate(
     else {
         return Ok(None);
     };
-    let raw_ty = match f.get("toolchain_type") {
-        Some(Value::Label(tl)) => tl,
-        _ => return Ok(None),
+    let Some(Value::Label(raw_ty)) = f.get("toolchain_type") else {
+        return Ok(None);
     };
     let resolved_ty = resolve_toolchain_type_label(raw_ty, core_cfg, resolver, acfg);
     if resolved_ty != *wanted_ty {
@@ -556,7 +556,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("exec_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 use_target_exec,
                 constraint_summary(ep)
@@ -575,7 +575,7 @@ fn check_toolchain_candidate(
                 tc.label.canonical_form(),
                 list_labels(f.get("target_compatible_with"))
                     .iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>(),
                 constraint_summary(target)
             )
@@ -822,19 +822,20 @@ pub(crate) fn resolve_toolchains_lazy(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        missing_descriptions.push_str(&format!(
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }
 
@@ -996,18 +997,19 @@ pub fn resolve_toolchains(
     if toolchain_debug_enabled() {
         let log = TOOLCHAIN_DEBUG_LOG
             .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        missing_descriptions.push_str(&format!(
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = write!(
+            missing_descriptions,
             "\nZEL_TOOLCHAIN_DEBUG ({} entries):\n{}",
             log.len(),
             log.join("\n")
-        ));
+        );
     }
     Err(format!(
         "While resolving toolchains for target {}: No matching toolchains found for target platform {}:\n{}\nTo debug, rerun with --toolchain_resolution_debug='{}'\n",
         owner.canonical_form(),
         tp_label,
         missing_descriptions,
-        missing_for_all.iter().map(|t| t.canonical_form()).collect::<Vec<_>>().join("|")
+        missing_for_all.iter().map(zel_cmdline::Label::canonical_form).collect::<Vec<_>>().join("|")
     ))
 }

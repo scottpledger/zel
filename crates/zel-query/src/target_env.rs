@@ -450,7 +450,10 @@ pub fn rule_attributes(rule: &RuleInstance) -> Vec<AttrEntry> {
             // `timeout` defaults according to `size` (`TestSize.getDefaultTimeout`).
             let size = match rule.extra.attr_values.get("size") {
                 Some(AttrValue::Str(s)) => s.clone(),
-                _ => match rc.and_then(|rc| rc.attr("size")).map(|a| a.default_value()) {
+                _ => match rc
+                    .and_then(|rc| rc.attr("size"))
+                    .map(zel_packages::Attribute::default_value)
+                {
                     Some(AttrValue::Str(s)) => s,
                     _ => "medium".to_string(),
                 },
@@ -537,7 +540,7 @@ pub fn java_string(v: &AttrValue) -> Option<String> {
         format!(
             "[{}]",
             l.iter()
-                .map(|x| x.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", ")
         )
@@ -1141,7 +1144,9 @@ pub fn aspect_attrs_for_rule(
             .attr_values
             .get(attr_name)
             .or(attr.default.as_ref());
-        let dep_labels: Vec<Label> = attr_val.map(|v| v.labels()).unwrap_or_default();
+        let dep_labels: Vec<Label> = attr_val
+            .map(zel_packages::AttrValue::labels)
+            .unwrap_or_default();
         if precise && dep_labels.is_empty() {
             continue;
         }
@@ -1842,7 +1847,7 @@ impl<'a> TargetEnv<'a> {
         if !seen.insert(label.clone()) {
             return Ok(PackageGroupContents::default());
         }
-        let info = self.info(label).map_err(|e| e.to_string())?;
+        let info = self.info(label)?;
         let Target::PackageGroup { packages, .. } = &info.target else {
             return Err(format!(
                 "target '{}' does not refer to a package group",
@@ -2517,7 +2522,7 @@ impl QueryEnv for TargetEnv<'_> {
             }
             diag.had_error |= errors.iter().any(|e| silent(e));
             for e in errors.iter().filter(|e| !silent(e)) {
-                diag.report(e.to_string());
+                diag.report(e.clone());
             }
         }
         let validated = self.validate_genquery_targets(expr, nodes)?;
@@ -2545,9 +2550,8 @@ impl QueryEnv for TargetEnv<'_> {
         n: &Node,
         diag: &mut Diag,
     ) -> Result<Vec<Node>, QueryError> {
-        let info = match self.info(&n.label) {
-            Ok(i) => i,
-            Err(_) => return Ok(Vec::new()),
+        let Ok(info) = self.info(&n.label) else {
+            return Ok(Vec::new());
         };
         let mut raw: Vec<(Label, Option<Label>)> = Vec::new();
         match &info.target {
@@ -2602,7 +2606,7 @@ impl QueryEnv for TargetEnv<'_> {
                         from: n.clone(),
                         dep: node(&l),
                         loc,
-                        msg: msg.clone(),
+                        msg,
                     });
                     diag.closure_error = true;
                     let _ = expr;
@@ -3188,9 +3192,8 @@ impl QueryEnv for TargetEnv<'_> {
     }
 
     fn unfiltered_direct_deps(&mut self, n: &Node) -> Option<Vec<Node>> {
-        let info = match self.info(&n.label) {
-            Ok(i) => i,
-            Err(_) => return Some(Vec::new()),
+        let Ok(info) = self.info(&n.label) else {
+            return Some(Vec::new());
         };
         let mut raw: Vec<Label> = Vec::new();
         match &info.target {
@@ -3249,7 +3252,9 @@ pub fn sorted_labels(set: &[Node]) -> Vec<Node> {
 /// Adds package-level information used by the `package` and `location` formatters.
 pub fn package_display(l: &Label) -> String {
     let id = l.package_identifier().canonical_form();
-    id.strip_prefix("//").map(|s| s.to_string()).unwrap_or(id)
+    id.strip_prefix("//")
+        .map(std::string::ToString::to_string)
+        .unwrap_or(id)
 }
 
 #[allow(dead_code)]

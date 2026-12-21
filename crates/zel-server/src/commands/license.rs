@@ -15,6 +15,7 @@
 //! `license` (`LicenseCommand`) and `canonicalize-flags` (`CanonicalizeCommand`).
 
 use crate::{writeln_bytes, BlazeRuntime};
+use std::fmt::Write as _;
 use zel_options::invocation_policy::{
     AllowValues, DisallowValues, FlagPolicy, InvocationPolicy, PolicyOperation, ReplacementValue,
     SetValueBehavior,
@@ -38,12 +39,12 @@ fn quote(s: &str) -> String {
             '\x0b' => o.push_str("\\v"),
             '\'' => o.push_str("\\'"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                o.push_str(&format!("\\{:03o}", c as u32))
+                let _ = write!(o, "\\{:03o}", c as u32);
             }
             c if !c.is_ascii() => {
                 let mut buf = [0u8; 4];
                 for b in c.encode_utf8(&mut buf).bytes() {
-                    o.push_str(&format!("\\{b:03o}"));
+                    let _ = write!(o, "\\{b:03o}");
                 }
             }
             _ => o.push(c),
@@ -56,12 +57,12 @@ fn quote(s: &str) -> String {
 fn single_flag_policy_text(f: &FlagPolicy) -> String {
     let mut o = format!("flag_name: {}\n", quote(&f.flag_name));
     for c in &f.commands {
-        o.push_str(&format!("commands: {}\n", quote(c)));
+        let _ = writeln!(o, "commands: {}", quote(c));
     }
     if let Some(PolicyOperation::SetValue(s)) = &f.operation {
         o.push_str("set_value {\n");
         for v in &s.flag_values {
-            o.push_str(&format!("  flag_value: {}\n", quote(v)));
+            let _ = writeln!(o, "  flag_value: {}", quote(v));
         }
         match s.behavior {
             SetValueBehavior::Undefined if s.behavior_set => o.push_str("  behavior: UNDEFINED\n"),
@@ -85,15 +86,15 @@ fn policy_text(p: &InvocationPolicy) -> String {
     let mut o = String::new();
     for f in &p.flag_policies {
         o.push_str("flag_policies {\n");
-        o.push_str(&format!("  flag_name: {}\n", quote(&f.flag_name)));
+        let _ = writeln!(o, "  flag_name: {}", quote(&f.flag_name));
         for c in &f.commands {
-            o.push_str(&format!("  commands: {}\n", quote(c)));
+            let _ = writeln!(o, "  commands: {}", quote(c));
         }
         match &f.operation {
             Some(PolicyOperation::SetValue(s)) => {
                 o.push_str("  set_value {\n");
                 for v in &s.flag_values {
-                    o.push_str(&format!("    flag_value: {}\n", quote(v)));
+                    let _ = writeln!(o, "    flag_value: {}", quote(v));
                 }
                 let b = match s.behavior {
                     SetValueBehavior::Undefined if s.behavior_set => Some("UNDEFINED"),
@@ -108,7 +109,7 @@ fn policy_text(p: &InvocationPolicy) -> String {
                     }
                 };
                 if let Some(b) = b {
-                    o.push_str(&format!("    behavior: {b}\n"));
+                    let _ = writeln!(o, "    behavior: {b}");
                 }
                 o.push_str("  }\n");
             }
@@ -119,7 +120,7 @@ fn policy_text(p: &InvocationPolicy) -> String {
             })) => {
                 o.push_str("  disallow_values {\n");
                 for v in disallowed_values {
-                    o.push_str(&format!("    disallowed_values: {}\n", quote(v)));
+                    let _ = writeln!(o, "    disallowed_values: {}", quote(v));
                 }
                 push_replacement(&mut o, replacement, "new_value", "use_default");
                 o.push_str("  }\n");
@@ -130,7 +131,7 @@ fn policy_text(p: &InvocationPolicy) -> String {
             })) => {
                 o.push_str("  allow_values {\n");
                 for v in allowed_values {
-                    o.push_str(&format!("    allowed_values: {}\n", quote(v)));
+                    let _ = writeln!(o, "    allowed_values: {}", quote(v));
                 }
                 push_replacement(&mut o, replacement, "new_value", "use_default");
                 o.push_str("  }\n");
@@ -138,7 +139,7 @@ fn policy_text(p: &InvocationPolicy) -> String {
             None => {}
         }
         if let Some(m) = &f.custom_error_message {
-            o.push_str(&format!("  custom_error_message: {}\n", quote(m)));
+            let _ = writeln!(o, "  custom_error_message: {}", quote(m));
         }
         o.push_str("}\n");
     }
@@ -147,8 +148,12 @@ fn policy_text(p: &InvocationPolicy) -> String {
 
 fn push_replacement(o: &mut String, r: &Option<ReplacementValue>, nv: &str, ud: &str) {
     match r {
-        Some(ReplacementValue::NewValue(v)) => o.push_str(&format!("    {nv}: {}\n", quote(v))),
-        Some(ReplacementValue::UseDefault) => o.push_str(&format!("    {ud} {{\n    }}\n")),
+        Some(ReplacementValue::NewValue(v)) => {
+            let _ = writeln!(o, "    {nv}: {}", quote(v));
+        }
+        Some(ReplacementValue::UseDefault) => {
+            let _ = write!(o, "    {ud} {{\n    }}\n");
+        }
         None => {}
     }
 }
@@ -181,8 +186,8 @@ fn policy_for_command(p: &InvocationPolicy, command: &str) -> InvocationPolicy {
 
 fn walk_license_files(dir: &std::path::Path, file_names: &[&str], stdout: &mut Vec<u8>) {
     if let Ok(entries) = std::fs::read_dir(dir) {
-        let mut sorted_entries: Vec<_> = entries.filter_map(|e| e.ok()).collect();
-        sorted_entries.sort_by_key(|e| e.file_name());
+        let mut sorted_entries: Vec<_> = entries.filter_map(std::result::Result::ok).collect();
+        sorted_entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in sorted_entries {
             let path = entry.path();
             // Don't follow directory symlinks (cycle risk); `DirEntry::file_type` doesn't follow them.
@@ -424,18 +429,12 @@ impl BlazeRuntime {
                 return ExitCode::COMMAND_LINE_ERROR;
             }
         };
-        let for_command = parsed_cmd
-            .get_str("for_command")
-            .unwrap_or("build")
-            .to_string();
-        let policy_arg = parsed_cmd
-            .get_str("invocation_policy")
-            .unwrap_or("")
-            .to_string();
-        let canonicalize_policy = parsed_cmd.get_bool("canonicalize_policy").unwrap_or(false);
-        let include_defaults = parsed_cmd
-            .get_bool("experimental_include_default_values")
-            .unwrap_or(true);
+        let zel_options::typed::CanonicalizeFlagsOptions {
+            for_command,
+            invocation_policy: policy_arg,
+            canonicalize_policy,
+            include_default_values: include_defaults,
+        } = zel_options::typed::CanonicalizeFlagsOptions::from_parsed(&parsed_cmd);
         const BAZEL_COMMAND_ORDER: &[&str] = &[
             "mobile-install",
             "fetch",

@@ -43,8 +43,7 @@ fn group_for_environment(
     let package = load_package(loader, environment.package_identifier())?;
     for (name, (environments, defaults)) in package.environment_groups {
         if environments.contains(environment) {
-            let label =
-                Label::create(package.id.clone(), &name).map_err(|error| error.to_string())?;
+            let label = Label::create(package.id, &name).map_err(|error| error.to_string())?;
             return Ok(Some(EnvironmentGroup {
                 label,
                 environments,

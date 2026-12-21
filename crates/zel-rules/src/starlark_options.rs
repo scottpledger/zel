@@ -15,6 +15,7 @@
 //! Shared Starlark build-setting option parsing.
 
 use std::collections::{BTreeMap, HashMap};
+use std::fmt::Write as _;
 use std::sync::Arc;
 use zel_cmdline::{Label, RepositoryName};
 use zel_options::ParsedCommandOptions;
@@ -97,7 +98,7 @@ pub fn parse_and_validate_starlark_options(
                         alias_chain.join(" -> ")
                     ));
                 }
-                alias_chain.push(cf.clone());
+                alias_chain.push(cf);
                 let PkgTarget::Rule(ref r) = cur_target else {
                     return Err(format!("Unrecognized option: {}", alias_chain.join(" -> ")));
                 };
@@ -215,7 +216,7 @@ pub fn parse_and_validate_starlark_options(
                 } else {
                     let mut msg = format!("Expected value after {}", occ.raw_arg);
                     if let Some(ref nxt) = occ.next_non_flag_token {
-                        msg.push_str(&format!(". Did you mean {}={nxt}?", occ.raw_arg));
+                        let _ = write!(msg, ". Did you mean {}={nxt}?", occ.raw_arg);
                     }
                     return Err(msg);
                 }
@@ -418,7 +419,7 @@ pub fn parse_and_validate_starlark_options(
             Some(AttrValue::LabelList(ls)) => Some(format!(
                 "[{}]",
                 ls.iter()
-                    .map(|l| l.canonical_form())
+                    .map(zel_cmdline::Label::canonical_form)
                     .collect::<Vec<_>>()
                     .join(", ")
             )),
@@ -452,7 +453,7 @@ pub fn parse_and_validate_starlark_options(
                     Some(AttrValue::StrList(d)) => Some(d),
                     Some(AttrValue::Label(Some(l))) if is_multi => Some(vec![l.canonical_form()]),
                     Some(AttrValue::LabelList(ls)) => {
-                        Some(ls.iter().map(|l| l.canonical_form()).collect())
+                        Some(ls.iter().map(zel_cmdline::Label::canonical_form).collect())
                     }
                     _ => None,
                 };

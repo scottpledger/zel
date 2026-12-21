@@ -97,10 +97,13 @@ impl Ws {
         ) {
             full_args.push(reg);
         }
-        full_args.extend(args[1..].iter().map(|s| s.to_string()));
+        full_args.extend(args[1..].iter().map(std::string::ToString::to_string));
         let req = RunRequest {
             cookie: "c".into(),
-            arg: full_args.into_iter().map(|s| s.into_bytes()).collect(),
+            arg: full_args
+                .into_iter()
+                .map(std::string::String::into_bytes)
+                .collect(),
             client_description: "test".into(),
             ..Default::default()
         };
@@ -1113,6 +1116,49 @@ fn dispatch_validates_client_cwd_downloader_and_invocation_policy() {
     };
     let resp = w.rt.dispatch_command(&req, "");
     assert_eq!(resp.exit_code, 2);
+}
+
+/// `RunRequest.invocation_policy` is enforced on the options of ordinary commands; it is not passed
+/// to them as a (rejected) `--invocation_policy` argument.
+#[cfg(unix)]
+#[test]
+fn dispatch_enforces_invocation_policy_on_build_options() {
+    let w = make_ws("dispatch-policy");
+    w.write(
+        "BUILD",
+        "genrule(name = \"g\", outs = [\"g.txt\"], cmd = \"echo hi > $@\")\n",
+    );
+    let run = |policy: &str| {
+        let reg = format!(
+            "--registry={}",
+            zel_bzlmod::file_url_for_path(&local_registry())
+        );
+        let req = RunRequest {
+            cookie: "c".into(),
+            arg: ["build", reg.as_str(), "//:g"]
+                .iter()
+                .map(|s| s.as_bytes().to_vec())
+                .collect(),
+            client_description: "test".into(),
+            invocation_policy: policy.into(),
+            ..Default::default()
+        };
+        let r = w.rt.dispatch_command(&req, "r");
+        (
+            r.exit_code,
+            String::from_utf8_lossy(&r.standard_error).into_owned(),
+        )
+    };
+    let (code, err) = run("");
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("Target //:g up-to-date"), "{err}");
+
+    let (code, err) = run(
+        "flag_policies { flag_name: 'show_result' set_value { flag_value: '0' behavior: FINAL_VALUE_IGNORE_OVERRIDES } }",
+    );
+    assert_eq!(code, 0, "{err}");
+    assert!(!err.contains("Unrecognized option"), "{err}");
+    assert!(!err.contains("Target //:g up-to-date"), "{err}");
 }
 
 #[cfg(unix)]

@@ -174,10 +174,7 @@ impl<'a> Lexer<'a> {
             }
 
             self.at_line_start = false;
-            let c = match self.peek() {
-                Some(c) => c,
-                None => break,
-            };
+            let Some(c) = self.peek() else { break };
 
             // Line continuation with backslash: `\` followed by newline
             if c == '\\' {
@@ -742,14 +739,11 @@ impl<'a> Lexer<'a> {
                 }
             } else if !raw && c == '\\' {
                 self.advance();
-                let esc = match self.peek() {
-                    Some(ch) => ch,
-                    None => {
-                        return Err(LexerError {
-                            message: "unclosed string literal".to_string(),
-                            location: loc,
-                        })
-                    }
+                let Some(esc) = self.peek() else {
+                    return Err(LexerError {
+                        message: "unclosed string literal".to_string(),
+                        location: loc,
+                    });
                 };
                 self.advance();
                 match esc {

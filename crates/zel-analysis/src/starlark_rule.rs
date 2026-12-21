@@ -381,14 +381,11 @@ fn type_name(v: &Value) -> &'static str {
 }
 
 fn files_in(v: &Value, what: &str) -> Result<Vec<Artifact>, StarlarkError> {
-    let items = match sequence(v) {
-        Some(i) => i,
-        None => {
-            return err(format!(
-                "expected value of type 'sequence or depset' for {what} but got {} instead",
-                type_name(v)
-            ))
-        }
+    let Some(items) = sequence(v) else {
+        return err(format!(
+            "expected value of type 'sequence or depset' for {what} but got {} instead",
+            type_name(v)
+        ));
     };
     items
         .iter()
@@ -489,7 +486,7 @@ struct CtxState {
     artifact_origins: Mutex<BTreeMap<String, String>>,
     rule_errors: Mutex<Vec<String>>,
     /// `RuleContext.getRequiredConfigFragments`: user-defined Make variables looked up so far.
-    required_defines: Mutex<Vec<String>>,
+    required_defines: Arc<Mutex<Vec<String>>>,
     make_vars: BTreeMap<String, String>,
     frozen: Mutex<bool>,
     /// Unique identity of this context, carried by `Host("ctx", id)` values so a context
@@ -1847,10 +1844,9 @@ mod transition_attr_wrapping_tests {
             "t1_ll".into(),
             AttrValue::LabelList(vec![l1.clone(), l2.clone()]),
         );
-        rule.extra.attr_values.insert(
-            "t2_ll".into(),
-            AttrValue::LabelList(vec![l1.clone(), l2.clone()]),
-        );
+        rule.extra
+            .attr_values
+            .insert("t2_ll".into(), AttrValue::LabelList(vec![l1.clone(), l2]));
         rule.extra
             .attr_values
             .insert("exec_set".into(), AttrValue::Label(Some(l1.clone())));

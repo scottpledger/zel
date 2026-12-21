@@ -53,6 +53,7 @@ fn analyze_cc_binary() {
         repo_contents_cache: None,
         experimental_repository_ctx_execute_wasm: false,
         experimental_sibling_repository_layout: false,
+        experimental_repo_remote_exec: false,
         incompatible_enable_deprecated_label_apis: true,
         incompatible_stop_exporting_language_modules: false,
         incompatible_enable_proto_toolchain_resolution: true,
@@ -68,7 +69,7 @@ fn analyze_cc_binary() {
     let t = Instant::now();
     let s = Session::open(cfg).unwrap_or_else(|e| panic!("{}", e.message));
     eprintln!("session open: {:?}", t.elapsed());
-    let resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(s.rt.clone()));
+    let resolver = Arc::new(zel_bzlmod::resolver::BzlmodRepoResolver::new(s.rt));
     let lcfg = zel_packages::LoaderConfig::new(
         Arc::new(zel_vfs::LocalFileSystem::new(
             zel_vfs::DigestHashFunction::Sha256,

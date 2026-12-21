@@ -23,6 +23,7 @@ use crate::merkle::BlobSource;
 use crate::reapi_client::{RemoteError, Result};
 use crate::transport::Connector;
 use std::collections::{BTreeMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -610,13 +611,14 @@ impl HttpCacheClient {
             "{method} {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nUser-Agent: bazel/zel\r\n"
         );
         if let Some(b) = body {
-            req_head.push_str(&format!(
+            let _ = write!(
+                req_head,
                 "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n",
                 b.len()
-            ));
+            );
         }
         for (k, v) in hdrs {
-            req_head.push_str(&format!("{k}: {v}\r\n"));
+            let _ = write!(req_head, "{k}: {v}\r\n");
         }
         req_head.push_str("\r\n");
 
@@ -1211,8 +1213,8 @@ mod tests {
             Arc::new(Mutex::new(std::collections::HashMap::new()));
         let attempts = Arc::new(Mutex::new(0u32));
 
-        let store_srv = store.clone();
-        let attempts_srv = attempts.clone();
+        let store_srv = store;
+        let attempts_srv = attempts;
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let store = store_srv.clone();
@@ -1555,7 +1557,7 @@ mod tests {
         let put_ce_srv = put_content_encodings.clone();
         let get_ae_srv = get_accept_encodings.clone();
         let store_srv = store.clone();
-        let cnt_srv = get_counter.clone();
+        let cnt_srv = get_counter;
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 let put_ce = put_ce_srv.clone();

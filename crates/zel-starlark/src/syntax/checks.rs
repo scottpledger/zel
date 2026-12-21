@@ -393,7 +393,7 @@ pub fn check_undefined_names_with_guards(
             let mut c: Vec<String> = module.into_iter().collect();
             c.extend(predeclared.iter().cloned());
             c.extend(guarded.keys().cloned());
-            c.extend(UNIVERSE.iter().map(|s| s.to_string()));
+            c.extend(UNIVERSE.iter().map(std::string::ToString::to_string));
             c
         },
         errors: Vec::new(),
@@ -544,11 +544,12 @@ impl NameWalker<'_> {
                     } else {
                         let suggestion = did_you_mean(
                             name,
-                            self.candidates.iter().map(|s| s.as_str()).chain(
-                                self.scopes
-                                    .iter()
-                                    .flat_map(|scope| scope.iter().map(|s| s.as_str())),
-                            ),
+                            self.candidates
+                                .iter()
+                                .map(std::string::String::as_str)
+                                .chain(self.scopes.iter().flat_map(|scope| {
+                                    scope.iter().map(std::string::String::as_str)
+                                })),
                         );
                         self.errors.push(SyntaxError {
                             location: loc.clone(),

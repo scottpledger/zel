@@ -52,6 +52,9 @@ fn dispatch(
     if let Some(r) = cc_native(st, ctx, name, &pos, &kw) {
         return r;
     }
+    if name == "cc_internal.check_private_api" {
+        return zel_builtins::cc_internal::check_private_api_in(ctx, &pos, &kw);
+    }
     zel_builtins::set_artifact_path_resolver(|v| artifact_of(v).map(|a| a.exec_path.path_string().to_string()));
     // Native part of Bazel's builtins (`cc_internal`, `_builtins.internal.*`, DottedVersion).
     if let Some(r) = zel_builtins::call(name, pos.clone(), kw.clone()) {
@@ -124,7 +127,7 @@ fn dispatch(
         return Ok(Value::Tuple(zel_packages::provider::external_proto_infos()));
     }
     if name.starts_with("call:") && name != "call:provider" && name != "call:provider_raw" {
-        return err(format!("'{}' object is not callable", pos.first().map(|v| v.type_name()).unwrap_or("host_object")));
+        return err(format!("'{}' object is not callable", pos.first().map(zel_starlark::Value::type_name).unwrap_or("host_object")));
     }
     if name == "config_common.toolchain_type" {
         check_kwargs("toolchain_type", &pos, &kw, &["name", "mandatory"])?;
@@ -1183,6 +1186,32 @@ fn target_attr(ct: &Arc<ConfiguredTarget>, attr: &str) -> HostResult {
     }
 }
 
+/// `target[Provider]`: the provider instance of a dependency, with Bazel's error when the
+/// target does not declare it.
+pub(crate) fn target_provider_lookup(recv: &Value, key: &Value) -> HostResult {
+    let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
+    let pk = zel_packages::provider::provider_key_of(key).ok_or_else(|| {
+        StarlarkError(format!(
+            "unhashable or invalid provider key of type '{}'; expected a provider",
+            key.type_name()
+        ))
+    })?;
+    let actual = ct.get_actual();
+    let found = if is_alias_override_provider(&ct, &pk) {
+        None
+    } else {
+        actual.providers.get(&pk).cloned()
+    };
+    found.ok_or_else(|| {
+        StarlarkError(format!(
+            "<target {}> (rule '{}') doesn't contain declared provider '{}'",
+            actual.label.canonical_form(),
+            actual.rule_class,
+            zel_packages::provider::provider_display_name(&pk)
+        ))
+    })
+}
+
 fn host_index(
     _st: &Arc<CtxState>,
     ctx: &EvalContext,
@@ -1191,29 +1220,7 @@ fn host_index(
     key: &Value,
 ) -> HostResult {
     match kind {
-        "target" => {
-            let ct = target_of(recv).ok_or_else(|| StarlarkError("invalid Target".into()))?;
-            let pk = zel_packages::provider::provider_key_of(key).ok_or_else(|| {
-                StarlarkError(format!(
-                    "unhashable or invalid provider key of type '{}'; expected a provider",
-                    key.type_name()
-                ))
-            })?;
-            let actual = ct.get_actual();
-            let found = if is_alias_override_provider(&ct, &pk) {
-                None
-            } else {
-                actual.providers.get(&pk).cloned()
-            };
-            found.ok_or_else(|| {
-                StarlarkError(format!(
-                    "<target {}> (rule '{}') doesn't contain declared provider '{}'",
-                    actual.label.canonical_form(),
-                    actual.rule_class,
-                    zel_packages::provider::provider_display_name(&pk)
-                ))
-            })
-        }
+        "target" => target_provider_lookup(recv, key),
         "constraint_collection" => {
             let cc = crate::constraint_collection_of(recv)
                 .ok_or_else(|| StarlarkError("invalid ConstraintCollection".into()))?;
@@ -1512,12 +1519,34 @@ fn ctx_attr(st: &Arc<CtxState>, attr: &str) -> HostResult {
                 st.rule.extra.location.as_deref(),
             ))
         }
-        "var" => mk_dict(
-            st.make_vars
-                .iter()
-                .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
-                .collect(),
-        ),
+        "var" => {
+            let var = mk_dict(
+                st.make_vars
+                    .iter()
+                    .map(|(k, v)| (Value::String(k.clone()), Value::String(v.clone())))
+                    .collect(),
+            );
+            // `StarlarkRuleContext.getMakeVariables`: a key-tracking dict, so looked-up `--define`
+            // variables become required config fragments.
+            if let Value::Dict(d) = &var {
+                let defines: std::collections::HashSet<String> =
+                    st.cfg.user_defines.keys().cloned().collect();
+                let sink = Arc::clone(&st.required_defines);
+                d.lock().unwrap().observer = Some(zel_starlark::KeyObserver(Arc::new(
+                    move |key: &Value| {
+                        if let Value::String(name) = key {
+                            if defines.contains(name) {
+                                let mut seen = sink.lock().unwrap();
+                                if !seen.iter().any(|d| d == name) {
+                                    seen.push(name.clone());
+                                }
+                            }
+                        }
+                    },
+                )));
+            }
+            var
+        }
         "fragments" => Value::Host("fragments".into(), "0".into()),
         // `StarlarkRuleContext.getFeatures` returns a Java `ImmutableList`, which
         // `Starlark.fromJava` copies into a list owned by the calling thread's `Mutability`: the

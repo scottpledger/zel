@@ -276,7 +276,10 @@ struct CloseOnDrop<'a, A> {
 
 impl<A> Drop for CloseOnDrop<'_, A> {
     fn drop(&mut self) {
-        self.state.lock().unwrap_or_else(|e| e.into_inner()).closed = true;
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .closed = true;
         self.cv.notify_all();
     }
 }
@@ -652,7 +655,7 @@ where
                 };
                 let action: &ActionAnalysisMetadata = act.borrow();
                 let listening = reporter.has_action_listeners();
-                let info = listening.then(|| action_info(action));
+                let info = listening.then(|| action_info(action, opts));
                 let start_millis = zel_events::now_millis();
                 if let Some(i) = &info {
                     reporter.action_started(i);
@@ -849,7 +852,7 @@ where
             .as_ref()
             .map(|o| o.progress.clone())
             .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| action_info(st.actions[ci].borrow()).progress_message);
+            .unwrap_or_else(|| action_info(st.actions[ci].borrow(), opts).progress_message);
         critical_path.push(CriticalPathEntry {
             action_index: ci,
             duration_ms: dur_ms,
@@ -1077,13 +1080,13 @@ mod tests {
         let a = sh("exit 2", vec![], vec![a_out.clone()]);
         let b = sh(
             "echo B > bazel-out/k8-fastbuild/bin/pkg/b",
-            vec![a_out.clone()],
-            vec![b_out.clone()],
+            vec![a_out],
+            vec![b_out],
         );
         let c = sh(
             "echo C > bazel-out/k8-fastbuild/bin/pkg/c",
             vec![],
-            vec![c_out.clone()],
+            vec![c_out],
         );
         let r2 = root("deps2");
         let res = run(&[a, b, c], 1, true, &r2);
@@ -1529,7 +1532,7 @@ mod tests {
         let link = out("bazel-out/k8-fastbuild/bin/pkg/link");
         let consumer = ActionAnalysisMetadata::SymlinkAction {
             owner: Label::parse_canonical("//pkg:t").unwrap(),
-            input_path: intermediate.exec_path.clone(),
+            input_path: intermediate.exec_path,
             output: link.clone(),
             is_executable: false,
             progress_message: None,
@@ -1820,10 +1823,94 @@ mod tests {
         assert_eq!(res.actions[1].state, ActionState::NotRun);
         assert!(res.cycle.is_none(), "{:?}", res.cycle);
     }
+
+    #[test]
+    fn spawn_infos_carry_the_runfiles_trees_of_their_tools() {
+        let tool = out("bazel-out/k8-fastbuild/bin/pkg/tool");
+        let tool_path = tool.exec_path.path_string().to_string();
+        let mut a = sh(
+            "true",
+            Vec::new(),
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/o")],
+        );
+        if let ActionAnalysisMetadata::SpawnAction { tools, .. } = &mut a {
+            tools.push(tool);
+        }
+        let opts = ExecOptions::default();
+        opts.tool_runfiles.insert(
+            tool_path.clone(),
+            crate::ToolRunfilesSpec {
+                workspace_name: "_main".into(),
+                enable_runfiles: true,
+                unresolved_symlink_paths: ["pkg/f".to_string()].into(),
+                entries: BTreeMap::from([
+                    ("_main/pkg/f".to_string(), "pkg/f".to_string()),
+                    ("_main/pkg/empty".to_string(), String::new()),
+                ]),
+                ..Default::default()
+            },
+        );
+        let info = action_info(&a, &opts);
+        assert_eq!(info.runfiles_trees.len(), 1);
+        let t = &info.runfiles_trees[0];
+        assert_eq!(t.path, format!("{tool_path}.runfiles"));
+        assert_eq!(t.workspace, "_main");
+        assert_eq!(t.entries.len(), 2);
+        assert!(info.unresolved_symlinks.contains("pkg/f"));
+        assert!(action_info(&a, &ExecOptions::default())
+            .runfiles_trees
+            .is_empty());
+    }
+
+    #[test]
+    fn spawn_infos_list_their_unresolved_symlink_inputs() {
+        let mut link = out("bazel-out/k8-fastbuild/bin/pkg/link");
+        link.is_unresolved_symlink = true;
+        let file = out("bazel-out/k8-fastbuild/bin/pkg/file");
+        let a = sh(
+            "true",
+            vec![link, file],
+            vec![out("bazel-out/k8-fastbuild/bin/pkg/o")],
+        );
+        let info = action_info(&a, &ExecOptions::default());
+        assert_eq!(
+            info.unresolved_symlinks.iter().collect::<Vec<_>>(),
+            ["bazel-out/k8-fastbuild/bin/pkg/link"]
+        );
+    }
+
+    #[test]
+    fn symlink_actions_expose_their_paths_and_bazel_mnemonic() {
+        let link = |target_type| ActionAnalysisMetadata::SymlinkAction {
+            owner: Label::parse_canonical("//pkg:t").unwrap(),
+            input_path: zel_vfs::PathFragment::create("pkg/in"),
+            output: out("bazel-out/k8-fastbuild/bin/pkg/link"),
+            is_executable: false,
+            progress_message: None,
+            target_type,
+        };
+        let plain = action_info(
+            &link(zel_analysis::SymlinkTargetType::File),
+            &ExecOptions::default(),
+        );
+        assert_eq!(plain.mnemonic, "Symlink");
+        assert_eq!(
+            plain.symlink,
+            Some((
+                "pkg/in".to_string(),
+                "bazel-out/k8-fastbuild/bin/pkg/link".to_string()
+            ))
+        );
+        let exe = action_info(
+            &link(zel_analysis::SymlinkTargetType::Executable),
+            &ExecOptions::default(),
+        );
+        assert_eq!(exe.mnemonic, "ExecutableSymlink");
+    }
 }
 
 /// Plain-data view of an action for [`zel_events::ActionListener`]s.
-fn action_info(a: &ActionAnalysisMetadata) -> zel_events::ActionInfo {
+fn action_info(a: &ActionAnalysisMetadata, opts: &ExecOptions) -> zel_events::ActionInfo {
     let outputs: Vec<String> = a
         .outputs()
         .iter()
@@ -1839,6 +1926,12 @@ fn action_info(a: &ActionAnalysisMetadata) -> zel_events::ActionInfo {
             .map(|i| (i.exec_path.path_string().to_string(), i.is_source))
             .collect(),
         outputs,
+        unresolved_symlinks: a
+            .inputs()
+            .iter()
+            .filter(|i| i.is_unresolved_symlink)
+            .map(|i| i.exec_path.path_string().to_string())
+            .collect(),
         ..Default::default()
     };
     if let ActionAnalysisMetadata::SpawnAction {
@@ -1859,6 +1952,37 @@ fn action_info(a: &ActionAnalysisMetadata) -> zel_events::ActionInfo {
             .iter()
             .map(|t| t.exec_path.path_string().to_string())
             .collect();
+        // `Spawn.getRunfilesSupplier`: the `.runfiles` tree of every tool that has one.
+        for t in tools {
+            // With `--nobuild_runfile_links` only a minimal directory exists, so no tree to log.
+            if let Some(spec) = opts
+                .tool_runfiles
+                .get(t.exec_path.path_string())
+                .filter(|spec| spec.enable_runfiles)
+            {
+                // Unresolved symlinks that are only runfiles targets are logged as links too.
+                info.unresolved_symlinks
+                    .extend(spec.unresolved_symlink_paths.iter().cloned());
+                info.runfiles_trees.push(zel_events::RunfilesTreeInfo {
+                    path: format!("{}.runfiles", t.exec_path.path_string()),
+                    workspace: spec.workspace_name.clone(),
+                    entries: spec
+                        .entries
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                });
+            }
+        }
+    }
+    if let ActionAnalysisMetadata::SymlinkAction {
+        input_path, output, ..
+    } = a
+    {
+        info.symlink = Some((
+            input_path.path_string().to_string(),
+            output.exec_path.path_string().to_string(),
+        ));
     }
     if info.progress_message.is_empty() {
         info.progress_message = format!("{} {}", info.mnemonic, info.owner);
@@ -1881,7 +2005,9 @@ fn action_result_info(
             stdout: o.stdout.clone(),
             stderr: o.stderr.clone(),
             error: None,
-            spawn_status: o.spawn_status.unwrap_or_default().to_string(),
+            spawn_status: o.spawn_status,
+            spawn_digest: o.spawn_digest.clone(),
+            executor_hostname: o.executor_hostname.clone(),
         },
         Err(e) => zel_events::ActionResultInfo {
             success: false,

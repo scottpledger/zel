@@ -172,7 +172,9 @@ pub(crate) fn materialize() -> Result<PathFragment, String> {
     if dir.join("exports.bzl").exists() {
         return Ok(PathFragment::create(&dir.to_string_lossy()));
     }
-    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !dir.join("exports.bzl").exists() {
         let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = std::env::temp_dir().join(format!(
@@ -180,9 +182,13 @@ pub(crate) fn materialize() -> Result<PathFragment, String> {
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        zel_bazel_tools::materialize_builtins(&tmp)?;
-        if std::fs::rename(&tmp, &dir).is_err() {
-            let _ = std::fs::remove_dir_all(&tmp);
+        // Removes the partial or losing copy on every exit path (`?`, failed rename).
+        let tmp = zel_util::scratch::ScratchPath::new(tmp);
+        zel_bazel_tools::materialize_builtins(tmp.path())?;
+        if std::fs::rename(tmp.path(), &dir).is_ok() {
+            tmp.persist();
+        } else {
+            drop(tmp);
             if !dir.join("exports.bzl").exists() {
                 return Err(format!(
                     "failed to materialize builtins at {}",

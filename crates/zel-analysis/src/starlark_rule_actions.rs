@@ -501,14 +501,14 @@ fn ctx_method(
                 kw,
                 &["files", "transitive_files", "collect_data", "collect_default", "symlinks", "root_symlinks", "skip_conflict_checking"],
             )?;
-            let skip_conflict_checking = arg(pos, kw, 6, "skip_conflict_checking").map(|v| v.is_truthy()).unwrap_or(false);
+            let skip_conflict_checking = arg(pos, kw, 6, "skip_conflict_checking").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let mut out = Runfiles::default();
             let mut transitive_sets: Vec<crate::nested_set::NSet<(String, String)>> = Vec::new();
             let mut collected: Vec<Runfiles> = Vec::new();
             // `StarlarkRuleContext.runfiles`: collect_data, then collect_default, then files,
             // then transitive_files, then symlinks, then root_symlinks.
             for (idx, data) in [(2usize, true), (3, false)] {
-                if arg(pos, kw, idx, if data { "collect_data" } else { "collect_default" }).map(|v| v.is_truthy()).unwrap_or(false) {
+                if arg(pos, kw, idx, if data { "collect_data" } else { "collect_default" }).map(zel_starlark::Value::is_truthy).unwrap_or(false) {
                     out = out.merge(&collect_attr_runfiles(st, data));
                     let always_files_in_data = st
                         .cfg
@@ -651,7 +651,7 @@ fn ctx_method(
                 }
             }
             // `short_paths` (keyword-only, undocumented): runfiles paths instead of exec paths.
-            let mode = if arg(pos, kw, usize::MAX, "short_paths").map(|v| v.is_truthy()).unwrap_or(false) {
+            let mode = if arg(pos, kw, usize::MAX, "short_paths").map(zel_starlark::Value::is_truthy).unwrap_or(false) {
                 LocationMode::Runfiles
             } else {
                 LocationMode::Exec
@@ -702,7 +702,7 @@ fn ctx_method(
                 Some(Value::None) | None => None,
                 Some(v) => Some(want_str(v, "resolve_command", "attribute")?),
             };
-            let expand_loc = arg(pos, kw, 2, "expand_locations").map(|v| v.is_truthy()).unwrap_or(false);
+            let expand_loc = arg(pos, kw, 2, "expand_locations").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let make_vars = match arg(pos, kw, 3, "make_variables") {
                 Some(Value::None) | None => None,
                 Some(v) => Some(str_dict(v, "make_variables")?),
@@ -738,7 +738,7 @@ fn ctx_method(
                 inputs.extend(files_to_build.iter().cloned());
                 let key_label = ct.dependency_label().clone();
                 if let Some(exe) = fields.get("executable").and_then(artifact_of) {
-                    map.entry(key_label).or_default().push(exe.clone());
+                    map.entry(key_label).or_default().push(exe);
                     if let Some(rs) = &ct.runfiles_support {
                         inputs.push(rs.manifest.clone());
                         inputs.extend(rs.runfiles.artifacts.iter().cloned());
@@ -1205,7 +1205,7 @@ fn actions_method(
             let out = want_file(arg(pos, kw, 0, "output").ok_or_else(|| StarlarkError("write() missing 1 required positional argument: output".into()))?, "write", "output")?;
             check_output(&out, "write")?;
             let content = arg(pos, kw, 1, "content").ok_or_else(|| StarlarkError("write() missing 1 required positional argument: content".into()))?;
-            let is_exec = arg(pos, kw, 2, "is_executable").map(|v| v.is_truthy()).unwrap_or(false);
+            let is_exec = arg(pos, kw, 2, "is_executable").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let mnemonic = match none_or(arg(pos, kw, 3, "mnemonic")) {
                 Some(m) => want_str(m, "write", "mnemonic")?,
                 None => "FileWrite".to_string(),
@@ -1254,7 +1254,7 @@ fn actions_method(
                 Some(v) => str_dict_ordered(v, "substitutions")?,
                 None => Vec::new(),
             };
-            let is_exec = arg(pos, kw, 3, "is_executable").map(|v| v.is_truthy()).unwrap_or(false);
+            let is_exec = arg(pos, kw, 3, "is_executable").map(zel_starlark::Value::is_truthy).unwrap_or(false);
             let mut computed = Vec::new();
             if let Some(cs) = none_or(arg(pos, kw, 4, "computed_substitutions")) {
                 match cs {
@@ -1397,8 +1397,8 @@ fn actions_method(
             let tf = none_or(arg(pos, kw, 1, "target_file"));
             let tp = none_or(arg(pos, kw, 2, "target_path"));
             let tt = none_or(kw.get("target_type"));
-            let is_exec = arg(pos, kw, 3, "is_executable").map(|v| v.is_truthy()).unwrap_or(false);
-            let use_exec_root_for_source = none_or(kw.get("use_exec_root_for_source")).map(|v| v.is_truthy()).unwrap_or(false);
+            let is_exec = arg(pos, kw, 3, "is_executable").map(zel_starlark::Value::is_truthy).unwrap_or(false);
+            let use_exec_root_for_source = none_or(kw.get("use_exec_root_for_source")).map(zel_starlark::Value::is_truthy).unwrap_or(false);
             if tf.is_some() == tp.is_some() {
                 return err("Exactly one of \"target_file\" or \"target_path\" is required");
             }
@@ -1630,7 +1630,7 @@ fn run_action(
                 // `StarlarkActionFactory.runShell`: the sequence is the whole command line
                 // (`SpawnAction.Builder.setShellCommand(List<String>)`).
                 let items = match cmd {
-                    Value::List(l) => l.lock().unwrap().elements.to_vec(),
+                    Value::List(l) => l.lock().unwrap().elements.clone(),
                     Value::Tuple(t) => t.clone(),
                     _ => unreachable!(),
                 };
@@ -1710,7 +1710,7 @@ fn run_action(
     let mnemonic = match get("mnemonic") {
         Some(m) => {
             let m = want_str(m, func, "mnemonic")?;
-            if m.is_empty() || !m.chars().all(|c| c.is_alphanumeric()) {
+            if m.is_empty() || !m.chars().all(char::is_alphanumeric) {
                 return err(format!("mnemonic must only contain letters and/or digits, and have non-zero length, was: \"{m}\""));
             }
             m
@@ -1903,7 +1903,7 @@ fn run_action(
     a.outputs = all_outputs;
     a.unused_inputs_list = unused_inputs_list;
     a.resource_set = resource_set;
-    a.use_default_shell_env = get("use_default_shell_env").map(|v| v.is_truthy()).unwrap_or(false);
+    a.use_default_shell_env = get("use_default_shell_env").map(zel_starlark::Value::is_truthy).unwrap_or(false);
     a.exec_group = exec_group;
     st.register(a)?;
     Ok(Value::None)
@@ -2484,7 +2484,7 @@ impl crate::MapDirectoryExpander for StarlarkMapDirectoryExpander {
             .location
             .clone()
             .unwrap_or_else(|| "BUILD".to_string());
-        let tcall2 = tcall.clone();
+        let tcall2 = tcall;
         ectx.host = Some(Arc::new(move |c, name, mut pos, kw| {
             if let Some(rest) = name.strip_prefix("method:") {
                 let (kind, method) = rest.split_once('.').unwrap_or((rest, ""));
@@ -2552,7 +2552,7 @@ fn fresh_execution_state(b: &CtxState) -> Arc<CtxState> {
         declared_artifacts: Mutex::new(Vec::new()),
         artifact_origins: Mutex::new(BTreeMap::new()),
         rule_errors: Mutex::new(Vec::new()),
-        required_defines: Mutex::new(Vec::new()),
+        required_defines: Arc::new(Mutex::new(Vec::new())),
         make_vars: b.make_vars.clone(),
         frozen: Mutex::new(false),
         ctx_id: crate::starlark_rule::next_ctx_id(),
@@ -2796,7 +2796,7 @@ fn map_directory_action(
     let expanded_mnemonic = match get("mnemonic") {
         Some(m) => {
             let m = want_str(m, "map_directory", "mnemonic")?;
-            if m.is_empty() || !m.chars().all(|c| c.is_alphanumeric()) {
+            if m.is_empty() || !m.chars().all(char::is_alphanumeric) {
                 return err(format!(
                     "mnemonic must only contain letters and/or digits, and have non-zero length, was: \"{m}\""
                 ));
@@ -2811,7 +2811,7 @@ fn map_directory_action(
         env.extend(str_dict(v, "env")?);
     }
     let use_default_shell_env = get("use_default_shell_env")
-        .map(|v| v.is_truthy())
+        .map(zel_starlark::Value::is_truthy)
         .unwrap_or(false);
 
     let mut exec_req = match get("execution_requirements") {
@@ -3099,7 +3099,7 @@ fn eval_template_ctx_method(
                 is_constant_metadata: false,
                 exec_path: dir.exec_path.get_relative_str(&norm),
                 root_relative_path: dir.root_relative_path.get_relative_str(&norm),
-                owner_label: dir.owner_label.clone(),
+                owner_label: dir.owner_label,
             };
             st.declared_files
                 .lock()

@@ -782,7 +782,7 @@ mod tests {
         ct.typed_actions = vec![
             action,
             Action::new(
-                l.clone(),
+                l,
                 "FileWrite",
                 ActionKind::FileWrite {
                     content: FileContent::Literal("x".into()),
@@ -827,7 +827,7 @@ mod tests {
         ct.top_level_aspects = vec![crate::TopLevelAspect {
             name: "//a:b.bzl%asp".into(),
             action_outputs: vec!["bazel-out/k8-fastbuild/bin/a/o.asp".into()],
-            output_groups: vec![("asp_out".into(), vec![src.clone()])],
+            output_groups: vec![("asp_out".into(), vec![src])],
         }];
         ct.alias_chain = vec![label("//pkg:alias")];
         ct.actual_label = Some(label("//pkg:real"));

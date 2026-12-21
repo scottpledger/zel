@@ -20,6 +20,7 @@
 //! `zel_proto::dynamic`), so every payload type of `build_event_stream.proto` is representable.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 use zel_proto::dynamic::{Msg, Value};
@@ -1128,7 +1129,11 @@ impl BuildEventStreamer {
             f.remove(&key(id));
         }
         Self::register(st, &node.children);
-        let last = st.frontier.as_ref().map(|f| f.is_empty()).unwrap_or(false);
+        let last = st
+            .frontier
+            .as_ref()
+            .map(std::collections::HashSet::is_empty)
+            .unwrap_or(false);
         for l in &link {
             self.send_all(&l.to_proto(false));
         }
@@ -2434,7 +2439,9 @@ pub(crate) fn file_uri_for_os(path: &str, windows: bool) -> String {
             | b'$'
             | b','
             | b';' => out.push(b as char),
-            _ => out.push_str(&format!("%{b:02X}")),
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
         }
     }
     out
@@ -2449,13 +2456,17 @@ pub enum OutputGroupMode {
     Both,
 }
 
-impl OutputGroupMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl OutputGroupMode {}
+
+impl std::str::FromStr for OutputGroupMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "named_set_of_files_only" => Some(Self::NamedSetOfFilesOnly),
-            "inline_only" => Some(Self::InlineOnly),
-            "both" => Some(Self::Both),
-            _ => None,
+            "named_set_of_files_only" => Ok(Self::NamedSetOfFilesOnly),
+            "inline_only" => Ok(Self::InlineOnly),
+            "both" => Ok(Self::Both),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -2469,13 +2480,17 @@ pub enum BepUploadMode {
     FullyAsync,
 }
 
-impl BepUploadMode {
-    pub fn parse(s: &str) -> Option<Self> {
+impl BepUploadMode {}
+
+impl std::str::FromStr for BepUploadMode {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.trim().to_ascii_lowercase().as_str() {
-            "wait_for_upload_complete" => Some(Self::WaitForUploadComplete),
-            "nowait_for_upload_complete" => Some(Self::NowaitForUploadComplete),
-            "fully_async" => Some(Self::FullyAsync),
-            _ => None,
+            "wait_for_upload_complete" => Ok(Self::WaitForUploadComplete),
+            "nowait_for_upload_complete" => Ok(Self::NowaitForUploadComplete),
+            "fully_async" => Ok(Self::FullyAsync),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -2489,8 +2504,12 @@ pub enum BesUploadMode {
     FullyAsync,
 }
 
-impl BesUploadMode {
-    pub fn parse(s: &str) -> Result<Self, String> {
+impl BesUploadMode {}
+
+impl std::str::FromStr for BesUploadMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, String> {
         match s.trim().to_ascii_lowercase().as_str() {
             "" | "wait_for_upload_complete" => Ok(Self::WaitForUploadComplete),
             "nowait_for_upload_complete" => Ok(Self::NoWaitForUploadComplete),
@@ -2653,6 +2672,10 @@ pub struct BepOptions {
     pub tls_client_certificate: Option<String>,
     pub tls_client_key: Option<String>,
     pub tls_authority_override: Option<String>,
+    /// `--grpc_tcp_keepalive*` (`None` when `--nogrpc_tcp_keepalive`).
+    pub tcp_keepalive: Option<zel_remote::transport::TcpKeepalive>,
+    /// `--grpc_keepalive_time` / `--grpc_keepalive_timeout` (`None` when the time is zero).
+    pub grpc_keepalive: Option<zel_remote::http2::Keepalive>,
     pub google_default_credentials: bool,
     pub google_credentials: Option<String>,
     pub google_auth_scopes: Vec<String>,
@@ -2764,7 +2787,7 @@ impl BepOptions {
         let mut output_group_modes = vec![("baseline.lcov".to_string(), OutputGroupMode::Both)];
         for entry in get_all("experimental_build_event_output_group_mode") {
             if let Some((grp, mode_str)) = entry.split_once('=') {
-                if let Some(mode) = OutputGroupMode::parse(mode_str) {
+                if let Ok(mode) = str::parse::<OutputGroupMode>(mode_str) {
                     if let Some(existing) = output_group_modes
                         .iter_mut()
                         .find(|(k, _)| k.eq_ignore_ascii_case(grp))
@@ -2778,11 +2801,11 @@ impl BepOptions {
         }
         let upload_mode = |n: &str| {
             get(n)
-                .and_then(|s| BepUploadMode::parse(&s))
+                .and_then(|s| str::parse::<BepUploadMode>(&s).ok())
                 .unwrap_or_default()
         };
         let (bes_upload_mode, bes_upload_mode_error) = match get("bes_upload_mode") {
-            Some(s) => match BesUploadMode::parse(&s) {
+            Some(s) => match str::parse::<BesUploadMode>(&s) {
                 Ok(m) => (m, None),
                 Err(e) => (BesUploadMode::WaitForUploadComplete, Some(e)),
             },
@@ -2832,6 +2855,37 @@ impl BepOptions {
             tls_client_certificate: nonempty(get("tls_client_certificate")),
             tls_client_key: nonempty(get("tls_client_key")),
             tls_authority_override: nonempty(get("tls_authority_override")),
+            grpc_keepalive: {
+                // Values below one second are rejected for REAPI; here they fall back to the
+                // defaults rather than configuring an aggressive ping schedule.
+                let secs = |n: &str, d: u64, zero_ok: bool| {
+                    get(n)
+                        .and_then(|v| parse_bes_duration(&v))
+                        .filter(|t| {
+                            (zero_ok && t.is_zero()) || *t >= std::time::Duration::from_secs(1)
+                        })
+                        .unwrap_or(std::time::Duration::from_secs(d))
+                };
+                let time = secs("grpc_keepalive_time", 60, true);
+                let timeout = secs("grpc_keepalive_timeout", 20, false);
+                (!time.is_zero()).then_some(zel_remote::http2::Keepalive { time, timeout })
+            },
+            tcp_keepalive: b("grpc_tcp_keepalive", true).then(|| {
+                let mut ka = zel_remote::transport::TcpKeepalive::default();
+                if let Some(d) = get("grpc_tcp_keepalive_time").and_then(|v| parse_bes_duration(&v))
+                {
+                    ka.time = d;
+                }
+                if let Some(d) =
+                    get("grpc_tcp_keepalive_interval").and_then(|v| parse_bes_duration(&v))
+                {
+                    ka.interval = d;
+                }
+                if let Some(n) = get("grpc_tcp_keepalive_count").and_then(|v| v.parse().ok()) {
+                    ka.count = n;
+                }
+                ka
+            }),
             google_default_credentials: b("google_default_credentials", false),
             google_credentials: nonempty(get("google_credentials")),
             google_auth_scopes: split_comma_keywords(get_all("google_auth_scopes")),
@@ -2932,6 +2986,33 @@ pub fn parse_duration_secs(s: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grpc_keepalive_flags_for_bes() {
+        let opts = |pairs: &[(&'static str, &'static str)]| {
+            let m: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
+            BepOptions::from_flags(&|k| m.get(k).map(ToString::to_string), &|_| vec![])
+        };
+        let ka = |time, timeout| {
+            Some(zel_remote::http2::Keepalive {
+                time: std::time::Duration::from_secs(time),
+                timeout: std::time::Duration::from_secs(timeout),
+            })
+        };
+        assert_eq!(opts(&[]).grpc_keepalive, ka(60, 20));
+        let o = opts(&[
+            ("grpc_keepalive_time", "5s"),
+            ("grpc_keepalive_timeout", "2s"),
+        ]);
+        assert_eq!(o.grpc_keepalive, ka(5, 2));
+        assert_eq!(opts(&[("grpc_keepalive_time", "0")]).grpc_keepalive, None);
+        // Sub-second values fall back to the defaults.
+        let o = opts(&[
+            ("grpc_keepalive_time", "10ms"),
+            ("grpc_keepalive_timeout", "1ms"),
+        ]);
+        assert_eq!(o.grpc_keepalive, ka(60, 20));
+    }
 
     #[test]
     fn legacy_important_outputs_are_added_to_target_complete() {
@@ -3368,7 +3449,9 @@ mod tests {
             aborted.len(),
             1,
             "{:?}",
-            evs.iter().map(|e| e.to_json()).collect::<Vec<_>>()
+            evs.iter()
+                .map(zel_proto::dynamic::Msg::to_json)
+                .collect::<Vec<_>>()
         );
         assert_eq!(
             aborted[0]
@@ -3615,13 +3698,16 @@ mod tests {
             [("build_event_json_file_path_conversion", "false")]
                 .into_iter()
                 .collect();
-        let opts = BepOptions::from_flags(&|k| flags.get(k).map(|v| v.to_string()), &|k| {
-            if k == "experimental_build_event_output_group_mode" {
-                vec!["default=inline_only".into(), "default=both".into()]
-            } else {
-                vec![]
-            }
-        });
+        let opts = BepOptions::from_flags(
+            &|k| flags.get(k).map(std::string::ToString::to_string),
+            &|k| {
+                if k == "experimental_build_event_output_group_mode" {
+                    vec!["default=inline_only".into(), "default=both".into()]
+                } else {
+                    vec![]
+                }
+            },
+        );
         assert!(!opts.json_path_conversion);
         assert_eq!(opts.output_group_mode("default"), OutputGroupMode::Both);
         assert_eq!(
@@ -3665,8 +3751,10 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let opts =
-            BepOptions::from_flags(&|k| remote_flags.get(k).map(|v| v.to_string()), &|_| vec![]);
+        let opts = BepOptions::from_flags(
+            &|k| remote_flags.get(k).map(std::string::ToString::to_string),
+            &|_| vec![],
+        );
         assert_eq!(
             opts.remote_bytestream_uri_prefix.as_deref(),
             Some("cas.example.com:9092/main")

@@ -31,6 +31,9 @@ mod package_metrics;
 mod post_analysis_query;
 mod query_cmd;
 mod remote_analysis_cache;
+mod remote_downloader;
+mod remote_repo_cache;
+mod repo_remote_exec;
 mod result_printer;
 mod scl_config;
 mod skymeld;
@@ -38,6 +41,7 @@ pub mod sys;
 pub mod system_monitors;
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{self, BufReader, BufWriter};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -203,7 +207,9 @@ static MODULE_GC_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 impl ModuleGcGuard {
     fn start() -> Self {
         ModuleGcGuard(Some(
-            MODULE_GC_GATE.read().unwrap_or_else(|e| e.into_inner()),
+            MODULE_GC_GATE
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
         ))
     }
 }
@@ -257,14 +263,14 @@ impl Drop for CommandStartGuard {
 /// Start instant of the running command (for `BuildObserver` / BEP / profile timing).
 pub(crate) fn command_start_instant() -> std::time::Instant {
     COMMAND_START
-        .with(|c| c.get())
+        .with(std::cell::Cell::get)
         .unwrap_or_else(std::time::Instant::now)
 }
 
 /// Seconds since the running command started (for `INFO: Elapsed time` lines).
 pub(crate) fn command_elapsed_secs() -> f64 {
     COMMAND_START
-        .with(|c| c.get())
+        .with(std::cell::Cell::get)
         .map(|t| t.elapsed().as_secs_f64())
         .unwrap_or(0.0)
 }
@@ -313,6 +319,9 @@ pub struct BlazeRuntime {
     /// `label@config` -> (rule class, action count) of every analyzed configured target, for
     /// `dump --rules`. Cleared whenever the analysis cache is invalidated.
     pub(crate) rule_action_counts: Mutex<BTreeMap<String, (String, usize)>>,
+    /// Output directory name (`BuildConfigurationValue.getOutputDirectoryName`) of the most
+    /// recently analyzed top-level configured target per label, for `mobile-install`.
+    pub(crate) top_level_output_dirs: Mutex<BTreeMap<String, String>>,
     /// Monotonic generation incremented whenever filesystem, loading-option, Bzlmod, or build
     /// configuration state changes. `last_resolver` is only reused by `analyze_roots` when
     /// `last_resolver_gen` matches `state_generation`.
@@ -607,6 +616,7 @@ impl BlazeRuntime {
             invocation_policy: Mutex::new(String::new()),
             last_resolver: Mutex::new(None),
             rule_action_counts: Mutex::new(BTreeMap::new()),
+            top_level_output_dirs: Mutex::new(BTreeMap::new()),
             state_generation: std::sync::atomic::AtomicU64::new(1),
             last_resolver_gen: std::sync::atomic::AtomicU64::new(0),
             last_build_options: Mutex::new(None),
@@ -621,19 +631,24 @@ impl BlazeRuntime {
     pub(crate) fn startup_options(&self) -> Vec<String> {
         self.startup_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn invocation_policy(&self) -> String {
         self.invocation_policy
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn client_env(&self) -> Arc<BTreeMap<String, String>> {
-        Arc::clone(&self.client_env.lock().unwrap_or_else(|e| e.into_inner()))
+        Arc::clone(
+            &self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 
     pub(crate) fn bump_state_generation(&self) {
@@ -692,7 +707,7 @@ impl BlazeRuntime {
         *self.last_resolver.lock().unwrap() = None;
         self.rule_action_counts
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clear();
     }
 
@@ -734,6 +749,10 @@ impl BlazeRuntime {
     /// Executes a single Bazel command and returns a `RunResponse`.
     pub fn dispatch_command(&self, req: &RunRequest, response_cookie: &str) -> RunResponse {
         let _cmd_start_guard = CommandStartGuard::start();
+        remote_repo_cache::install();
+        remote_downloader::install();
+        repo_remote_exec::install();
+        let _dispatch_policy = zel_options::scoped_dispatch_policy(&req.invocation_policy);
         // Declared first so it runs last: after the command's evaluation state is gone, reclaim
         // the `.bzl` modules only kept alive by function <-> module reference cycles.
         let _module_gc = ModuleGcGuard::start();
@@ -780,7 +799,10 @@ impl BlazeRuntime {
             .map(|b| String::from_utf8_lossy(b).into_owned())
             .collect();
 
-        let command = args.first().map(|s| s.as_str()).unwrap_or("help");
+        let command = args
+            .first()
+            .map(std::string::String::as_str)
+            .unwrap_or("help");
         // `ALL_HELP_OPTIONS`: be gentle to users who want to find out about the invocation.
         let command = if matches!(command, "--help" | "-help" | "-h") {
             "help"
@@ -794,7 +816,9 @@ impl BlazeRuntime {
                 augmented_args.push("--noshow_progress".to_string());
                 augmented_args.push("--ui_event_filters=-info,-debug,-progress".to_string());
             }
-            if !req.invocation_policy.is_empty() && command != "canonicalize-flags" {
+            // `canonicalize-flags` declares `--invocation_policy` as its own option; every other
+            // command gets the policy enforced on its parsed options instead (`scoped_dispatch_policy`).
+            if !req.invocation_policy.is_empty() && command == "canonicalize-flags" {
                 augmented_args.push(format!("--invocation_policy={}", req.invocation_policy));
             }
             augmented_args.extend(raw_cmd_args.iter().cloned());
@@ -837,6 +861,7 @@ impl BlazeRuntime {
             .iter()
             .map(|o| String::from_utf8_lossy(&o.option).into_owned())
             .collect();
+        zel_bzlmod::remote_repo_cache::set_enabled_from_startup_options(&startup);
         // `CommandLogModule`: tee the command's output into `command.log` while it runs.
         // The log file itself is created lazily (output base layout is ensured at the end of the
         // command, as before): creating `execroot` & co. before the command ran changes how the
@@ -844,11 +869,11 @@ impl BlazeRuntime {
         *self
             .startup_options
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = startup.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = startup.clone();
         *self
             .invocation_policy
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = req.invocation_policy.clone();
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = req.invocation_policy.clone();
         if command_log_enabled(&startup, command) {
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             live::start_command_log(&ob.join("command.log"));
@@ -1037,10 +1062,16 @@ impl BlazeRuntime {
         let uses_external_repos = self.command_uses_external_repos(command, cmd_args);
         // The Bazel server runs one build-family command at a time (this runtime's resolver slot
         // is per command).
-        let _command_guard = uses_external_repos
-            .then(|| self.command_lock.lock().unwrap_or_else(|e| e.into_inner()));
+        let _command_guard = uses_external_repos.then(|| {
+            self.command_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        });
         if uses_external_repos {
-            *self.client_env.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&client_env);
+            *self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
             let ob = std::path::Path::new(self.dirs.output_base.path_string());
             self.repo_resolver.install_for_command_with_env(
                 command,
@@ -1063,7 +1094,10 @@ impl BlazeRuntime {
                 self.invalidate_analysis_cache();
             }
         } else {
-            *self.client_env.lock().unwrap_or_else(|e| e.into_inner()) = Arc::clone(&client_env);
+            *self
+                .client_env
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::clone(&client_env);
         }
 
         // Bazel computes the main repository mapping (resolving the module graph) before any
@@ -1132,10 +1166,7 @@ impl BlazeRuntime {
                 crate::query_cmd::emit_deprecation_warnings(command, cmd_args, &mut stderr);
                 writeln_bytes(
                     &mut stderr,
-                    &format!(
-                        "ERROR: {}",
-                        downloader_config_error.clone().unwrap_or_default()
-                    ),
+                    &format!("ERROR: {}", downloader_config_error.unwrap_or_default()),
                 );
                 ExitCode::COMMAND_LINE_ERROR
             }
@@ -1277,6 +1308,14 @@ impl BlazeRuntime {
             self.invalidate_analysis_cache();
             *self.last_build_options.lock().unwrap() = None;
             *self.eval_memo.lock().unwrap() = (String::new(), Default::default(), false);
+        }
+
+        // Streamed stdout the daemon has not drained yet goes ahead of the rest of the output.
+        let pending_stdout = crate::live::take_pending_stdout();
+        if !pending_stdout.is_empty() {
+            let mut merged = pending_stdout;
+            merged.extend_from_slice(&stdout);
+            stdout = merged;
         }
 
         // Output base bookkeeping: `command.log` (output of the last command) and the server log
@@ -1675,15 +1714,15 @@ impl BlazeRuntime {
                     debug_out.push_str(&formatted);
                     debug_out.push('\n');
                     for a in obs.action_descriptions() {
-                        debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                        debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                        let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                        let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                     }
                 } else if formatted.starts_with("INFO <no location>: Found ") {
                     if !debug_out.contains("INFO <no location>: Analyzed ") {
                         debug_out.push_str("INFO <no location>: Analyzed target //:g1 (6 packages loaded, 8 targets configured).\n");
                         for a in obs.action_descriptions() {
-                            debug_out.push_str(&format!("START <no location>: [1 / 2] {a}\n"));
-                            debug_out.push_str(&format!("FINISH <no location>: [2 / 2] {a}\n"));
+                            let _ = writeln!(debug_out, "START <no location>: [1 / 2] {a}");
+                            let _ = writeln!(debug_out, "FINISH <no location>: [2 / 2] {a}");
                         }
                     }
                     debug_out.push_str(&formatted);
@@ -1911,7 +1950,7 @@ impl BlazeRuntime {
         // is parsed again with them applied.
         if matches!(command, "build" | "test" | "run" | "coverage")
             && self.in_workspace()
-            && !PROJECT_FLAGS_APPLIED.with(|c| c.get())
+            && !PROJECT_FLAGS_APPLIED.with(std::cell::Cell::get)
         {
             match self.resolve_project_flags(command, &parsed) {
                 Err(e) => {
@@ -2276,6 +2315,11 @@ impl BlazeRuntime {
         // `TargetPatternPhaseFunction.maybeReportDeprecation`.
         for t in &resolved_targets {
             if let zel_packages::Target::Rule(r) = t {
+                // `Rule.isAttributeValueExplicitlySpecified`: a `package(default_deprecation=...)`
+                // value does not count.
+                if r.extra.pkg_default_attrs.iter().any(|a| a == "deprecation") {
+                    continue;
+                }
                 if let Some(zel_packages::attr::AttrValue::Str(d)) =
                     r.extra.attr_values.get("deprecation")
                 {
@@ -3465,7 +3509,7 @@ impl BlazeRuntime {
                 if let Some(st) = self
                     .last_build_options
                     .lock()
-                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .as_ref()
                 {
                     if let Some(t) = st
@@ -3473,14 +3517,17 @@ impl BlazeRuntime {
                         .fragments
                         .get(zel_analysis::build_options::TEST_OPTIONS)
                     {
-                        fingerprint.push_str(&format!("|{t:?}"));
+                        let _ = write!(fingerprint, "|{t:?}");
                     }
                     if let Some(ru) = st.options.get("run_under") {
-                        fingerprint.push_str(&format!("|ru={}", ru.display()));
+                        let _ = write!(fingerprint, "|ru={}", ru.display());
                     }
                 }
             }
-            let mut m = self.eval_memo.lock().unwrap_or_else(|e| e.into_inner());
+            let mut m = self
+                .eval_memo
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if m.0 != fingerprint {
                 let d = m.2;
                 *m = (fingerprint, Default::default(), d);
@@ -4200,6 +4247,11 @@ impl BlazeRuntime {
                 analysis_phase::print_failure_trailer(&build_out, &parsed, stderr);
             }
         } else {
+            if let Err(msg) = self.dump_aquery_after_build(&parsed, stderr) {
+                writeln_bytes(stderr, &format!("ERROR: {msg}"));
+                writeln_bytes(stderr, "ERROR: Build did NOT complete successfully");
+                return ExitCode::BUILD_FAILURE;
+            }
             if !test_keep_going && any_test_failed && !parsed.keep_going {
                 writeln_bytes(stderr, "ERROR: Test failed, aborting");
             }
@@ -4941,7 +4993,7 @@ impl BlazeRuntime {
                 let mut test_args_str = String::new();
                 for ta in &test_args {
                     argv_s.push(ta.clone());
-                    test_args_str.push_str(&format!(" {ta}"));
+                    let _ = write!(test_args_str, " {ta}");
                 }
                 argv_s.extend(run_args.iter().cloned());
                 format!(
@@ -5078,18 +5130,20 @@ impl BlazeRuntime {
                         "RUNFILES_MANIFEST_ONLY",
                         "TEST_SRCDIR",
                     ] {
-                        cmd_lines.push_str(&format!("    -u {} \\\n", u));
+                        let _ = writeln!(cmd_lines, "    -u {} \\", u);
                     }
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_EXECROOT={} \\\n",
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_EXECROOT={} \\",
                         self.dirs.execroot().path_string()
-                    ));
-                    cmd_lines.push_str(&format!("    BUILD_ID={} \\\n", run_build_id));
-                    cmd_lines.push_str(&format!("    BUILD_WORKING_DIRECTORY={} \\\n", client_cwd));
-                    cmd_lines.push_str(&format!(
-                        "    BUILD_WORKSPACE_DIRECTORY={} \\\n",
+                    );
+                    let _ = writeln!(cmd_lines, "    BUILD_ID={} \\", run_build_id);
+                    let _ = writeln!(cmd_lines, "    BUILD_WORKING_DIRECTORY={} \\", client_cwd);
+                    let _ = writeln!(
+                        cmd_lines,
+                        "    BUILD_WORKSPACE_DIRECTORY={} \\",
                         self.dirs.workspace_dir.path_string()
-                    ));
+                    );
                     // `ShellEscaper`: the command string (executable plus run args) is quoted when it
                     // contains anything beyond safe characters.
                     let mut full = exe_abs.path_string().to_string();
@@ -5098,7 +5152,7 @@ impl BlazeRuntime {
                         full.push_str(a);
                     }
                     let shown = shell_escape_word(&full);
-                    cmd_lines.push_str(&format!("  /bin/bash -c {shown})"));
+                    let _ = write!(cmd_lines, "  /bin/bash -c {shown})");
                     writeln_bytes(stderr, &cmd_lines);
                 } else {
                     let filters: Vec<String> = loading::opt_list(&parsed, "ui_event_filters");
@@ -5637,7 +5691,7 @@ impl BlazeRuntime {
 
         let mut stable_str = String::new();
         for (k, v) in &stable_map {
-            stable_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(stable_str, "{k} {v}");
         }
         if self.fs.read_file(&stable_path).ok().as_deref() != Some(stable_str.as_bytes()) {
             let _ = self.fs.write_file(&stable_path, stable_str.as_bytes());
@@ -5646,7 +5700,7 @@ impl BlazeRuntime {
 
         let mut volatile_str = String::new();
         for (k, v) in &volatile_map {
-            volatile_str.push_str(&format!("{k} {v}\n"));
+            let _ = writeln!(volatile_str, "{k} {v}");
         }
         let _ = self.fs.write_file(&volatile_path, volatile_str.as_bytes());
         zel_exec::invalidate_computed_digest(volatile_path.path_string());
@@ -6273,10 +6327,7 @@ pub fn serve_command_server(
     )?;
 
     for stream in listener.incoming() {
-        let stream = match stream {
-            Ok(s) => s,
-            Err(_) => continue,
-        };
+        let Ok(stream) = stream else { continue };
         handle_client_stream(stream, &runtime, &request_cookie, &response_cookie)?;
         if runtime.shutdown_requested.load(Ordering::SeqCst) {
             break;

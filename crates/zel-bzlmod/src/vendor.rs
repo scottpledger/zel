@@ -4,6 +4,7 @@
 //! `VendorFileFunction`, and `RepositoryUtils.replantSymlinks`.
 
 use std::collections::BTreeSet;
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -125,17 +126,17 @@ impl VendorFile {
             if syntax {
                 for e in &errors {
                     let line = e.trim_matches(|c| c == '\n' || c == '\r');
-                    out.push_str(&if line.starts_with("ERROR: ") {
-                        format!("{line}\n")
+                    let _ = if line.starts_with("ERROR: ") {
+                        writeln!(out, "{line}")
                     } else {
-                        format!("ERROR: {line}\n")
-                    });
+                        writeln!(out, "ERROR: {line}")
+                    };
                 }
                 out.push_str("ERROR: error parsing VENDOR.bazel file");
             } else {
                 let e = errors.first().cloned().unwrap_or_default();
                 let msg = strip_location(&e);
-                out.push_str(&format!("ERROR: error parsing VENDOR.bazel file: {msg}"));
+                let _ = write!(out, "ERROR: error parsing VENDOR.bazel file: {msg}");
             }
             return Err(out);
         }
@@ -193,9 +194,8 @@ pub fn replant_symlinks(
     collect_symlinks(repo_under_vendor, &mut symlinks)?;
 
     for symlink_path in symlinks {
-        let target = match fs::read_link(&symlink_path) {
-            Ok(t) => t,
-            Err(_) => continue,
+        let Ok(target) = fs::read_link(&symlink_path) else {
+            continue;
         };
 
         let parent = symlink_path.parent().unwrap_or(repo_under_vendor);
@@ -287,9 +287,8 @@ fn rel_depth(from: &Path, to: &Path) -> usize {
 }
 
 fn collect_symlinks(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
-    let rd = match fs::read_dir(dir) {
-        Ok(rd) => rd,
-        Err(_) => return Ok(()),
+    let Ok(rd) = fs::read_dir(dir) else {
+        return Ok(());
     };
     for entry in rd.flatten() {
         let p = entry.path();

@@ -341,7 +341,7 @@ impl Default for EvaluationOptions {
         Self {
             keep_going: true,
             threads: std::thread::available_parallelism()
-                .map(|n| n.get())
+                .map(std::num::NonZero::get)
                 .unwrap_or(4)
                 .min(32),
             cancel: None,
@@ -608,7 +608,7 @@ impl InMemoryMemoizingEvaluator {
             .graph
             .nodes
             .values()
-            .map(|n| n.deps.iter().map(|g| g.len()).sum::<usize>())
+            .map(|n| n.deps.iter().map(std::vec::Vec::len).sum::<usize>())
             .sum()
     }
 
@@ -624,7 +624,7 @@ impl InMemoryMemoizingEvaluator {
             .graph
             .nodes
             .get(key)
-            .map(|n| n.is_done())
+            .map(Node::is_done)
             .unwrap_or(false)
     }
 
@@ -1173,11 +1173,11 @@ impl InMemoryMemoizingEvaluator {
                 result.catastrophic = true;
             }
             if let Some(e) = &info.error {
-                result.errors.insert(k.clone(), e.clone());
+                result.errors.insert(k, e.clone());
             } else if !info.cycles.is_empty() {
                 result
                     .errors
-                    .insert(k.clone(), SkyFunctionError::persistent(info.message()));
+                    .insert(k, SkyFunctionError::persistent(info.message()));
             }
         }
         for r in &unique_roots {
@@ -1204,7 +1204,7 @@ impl InMemoryMemoizingEvaluator {
             .graph
             .nodes
             .get(key)
-            .map(|n| n.is_done())
+            .map(Node::is_done)
             .unwrap_or(false)
         {
             return;
@@ -1315,7 +1315,7 @@ impl InMemoryMemoizingEvaluator {
             Err(p) => {
                 let msg = p
                     .downcast_ref::<&str>()
-                    .map(|s| s.to_string())
+                    .map(std::string::ToString::to_string)
                     .or_else(|| p.downcast_ref::<String>().cloned())
                     .unwrap_or_else(|| "unknown panic".into());
                 let info = ErrorInfo::from_error(
@@ -1360,13 +1360,7 @@ impl InMemoryMemoizingEvaluator {
                 // Wait for the missing deps (which may have completed in the meantime).
                 let mut waiting = Vec::new();
                 for d in missing {
-                    if core
-                        .graph
-                        .nodes
-                        .get(&d)
-                        .map(|n| n.is_done())
-                        .unwrap_or(false)
-                    {
+                    if core.graph.nodes.get(&d).map(Node::is_done).unwrap_or(false) {
                         continue;
                     }
                     waiting.push(d);
@@ -1474,7 +1468,7 @@ impl InMemoryMemoizingEvaluator {
                     n.dirty = Dirty::NeedsRebuild;
                     return Some(true);
                 }
-                Self::wait_on(core, key, waiting, HashSet::new(), groups.clone());
+                Self::wait_on(core, key, waiting, HashSet::new(), groups);
                 return Some(false);
             }
             // Verified clean: nothing changed, keep the value (no function call).

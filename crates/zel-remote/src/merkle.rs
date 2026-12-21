@@ -536,7 +536,8 @@ pub(crate) fn strip_windows_prefix_case_insensitive(path: &str, root: &str) -> O
     } else if r_norm.ends_with('\\') {
         Some(rest.to_string())
     } else {
-        rest.strip_prefix('\\').map(|s| s.to_string())
+        rest.strip_prefix('\\')
+            .map(std::string::ToString::to_string)
     }
 }
 
@@ -1154,7 +1155,7 @@ mod tests {
         assert_eq!(t.root.symlinks[0].target, "a.txt");
         assert_eq!(t.input_files, 4);
         // Order of inputs must not change the digest.
-        let mut rev = inputs.clone();
+        let mut rev = inputs;
         rev.reverse();
         assert_eq!(c.build(&rev).unwrap().root_digest, t.root_digest);
         assert_eq!(
@@ -1212,7 +1213,7 @@ mod tests {
         assert!(entries.iter().any(
             |e| matches!(e, TreeEntry::Symlink { path, target } if path == "link" && target == "a")
         ));
-        let mut bad = tree.clone();
+        let mut bad = tree;
         bad.children.clear();
         assert!(flatten_tree(&bad, DigestFn::Sha256).is_err());
         let _ = std::fs::remove_dir_all(&tmp);

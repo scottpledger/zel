@@ -10,6 +10,7 @@ use crate::model::{AttrVal, ModuleKey};
 use crate::resolve::ExtensionId;
 use crate::version::Version;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum IsExpanded {
@@ -225,7 +226,7 @@ impl Explanation {
         let reason = match &self.requested_by_modules {
             Some(mods) => mods
                 .iter()
-                .map(|m| m.to_string())
+                .map(std::string::ToString::to_string)
                 .collect::<Vec<_>>()
                 .join(", "),
             None => self.resolution_reason.lower_name().to_string(),
@@ -634,7 +635,7 @@ impl<'a> ModExecutor<'a> {
                 .insp
                 .dep_graph
                 .get(key)
-                .map(|m| m.is_used())
+                .map(super::inspector::AugmentedModule::is_used)
                 .unwrap_or(false)
     }
 
@@ -673,8 +674,7 @@ impl<'a> ModExecutor<'a> {
         extension: &ExtensionId,
         from_usages: &[ModuleKey],
     ) -> Result<(), ModError> {
-        self.out
-            .push_str(&format!("## {}:\n", ext_id_string(extension)));
+        let _ = writeln!(self.out, "## {}:", ext_id_string(extension));
         self.println("");
         self.println("Fetched repositories:");
         let Some(imports) = self.ext_imports.get(extension).cloned() else {
@@ -695,14 +695,14 @@ impl<'a> ModExecutor<'a> {
                 "  - {} (imported by {})\n",
                 repo,
                 mods.iter()
-                    .map(|m| m.to_string())
+                    .map(std::string::ToString::to_string)
                     .collect::<Vec<_>>()
                     .join(", ")
             );
             self.out.push_str(&line);
         }
         for repo in &unused_repos {
-            self.out.push_str(&format!("  - {repo}\n"));
+            let _ = writeln!(self.out, "  - {repo}");
         }
         self.println("");
 
@@ -729,47 +729,49 @@ impl<'a> ModExecutor<'a> {
             let loc = first
                 .map(|p| short_location(&p.location))
                 .unwrap_or_default();
-            self.out
-                .push_str(&format!("## Usage in {module} from {loc}\n"));
+            let _ = writeln!(self.out, "## Usage in {module} from {loc}");
 
             if extension.is_innate() {
                 // Fake module extension created by use_repo_rule(); name is "<bzl_file_label> <rule_name>".
                 let last_space = extension.name.rfind(' ').unwrap_or(0);
                 let raw_label = &extension.name[..last_space];
                 let rule_name = &extension.name[last_space + 1..];
-                self.out.push_str(&format!(
-                    "{rule_name} = use_repo_rule(\"{raw_label}\", \"{rule_name}\")\n"
-                ));
+                let _ = writeln!(
+                    self.out,
+                    "{rule_name} = use_repo_rule(\"{raw_label}\", \"{rule_name}\")"
+                );
                 for tag in &usage.tags {
                     let callee = if tag.tag_name != "repo" {
                         format!("{}.{}", rule_name, tag.tag_name)
                     } else {
                         rule_name.to_string()
                     };
-                    self.out.push_str(&format!(
-                        "{}({})\n",
+                    let _ = writeln!(
+                        self.out,
+                        "{}({})",
                         callee,
                         Self::tag_to_function_args(&tag.attrs)
-                    ));
+                    );
                 }
                 self.println("");
             } else {
                 for tag in &usage.tags {
-                    self.out.push_str(&format!(
-                        "{}.{}({})\n",
+                    let _ = writeln!(
+                        self.out,
+                        "{}.{}({})",
                         extension.name,
                         tag.tag_name,
                         Self::tag_to_function_args(&tag.attrs)
-                    ));
+                    );
                 }
                 self.out.push_str("use_repo(\n");
-                self.out.push_str(&format!("  {},\n", extension.name));
+                let _ = writeln!(self.out, "  {},", extension.name);
                 for proxy in &usage.proxies {
                     for (local, exported) in &proxy.imports {
                         if local == exported {
-                            self.out.push_str(&format!("  \"{local}\",\n"));
+                            let _ = writeln!(self.out, "  \"{local}\",");
                         } else {
-                            self.out.push_str(&format!("  {local}=\"{exported}\",\n"));
+                            let _ = writeln!(self.out, "  {local}=\"{exported}\",");
                         }
                     }
                 }

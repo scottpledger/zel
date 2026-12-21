@@ -295,7 +295,7 @@ impl Pattern {
     pub fn names(&self) -> Vec<String> {
         match self {
             Pattern::Name(n) => vec![n.clone()],
-            Pattern::Tuple(ps) => ps.iter().flat_map(|p| p.names()).collect(),
+            Pattern::Tuple(ps) => ps.iter().flat_map(Pattern::names).collect(),
             Pattern::Index { .. } | Pattern::Attr { .. } => Vec::new(),
         }
     }
@@ -331,7 +331,7 @@ impl Pattern {
 
 /// All names bound by a list of patterns.
 pub fn pattern_names(ps: &[Pattern]) -> Vec<String> {
-    ps.iter().flat_map(|p| p.names()).collect()
+    ps.iter().flat_map(Pattern::names).collect()
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -374,6 +374,9 @@ pub struct ModuleEnv {
     >,
     /// Label of the `.bzl` file as Bazel prints it in `<function f from LABEL>` (`//:e.bzl`, `@@repo+//p:f.bzl`).
     pub label_string: std::sync::Mutex<Option<String>>,
+    /// Canonical label of the `.bzl` file, for diagnostics such as `check_private_api`. Unlike
+    /// `label_string` it does not take part in analysis fingerprints.
+    pub bzl_label: std::sync::Mutex<Option<String>>,
     /// Global variable `#:` doc comments in declaration order.
     pub doc_comments: std::sync::Mutex<Vec<(String, DocComments)>>,
     /// Unattached `#:` doc comment blocks in file order.

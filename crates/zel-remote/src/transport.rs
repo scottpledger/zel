@@ -77,12 +77,14 @@ pub struct TcpConnector {
     pub port: u16,
     pub connect_timeout: Duration,
     pub authority_override: Option<String>,
+    pub tcp_keepalive: Option<TcpKeepalive>,
 }
 
 fn connect_addrs_with<I, F>(
     addrs: I,
     connect_timeout: Duration,
     io_timeout: Option<Duration>,
+    keepalive: Option<&TcpKeepalive>,
     mut dial: F,
 ) -> io::Result<Transport>
 where
@@ -96,6 +98,9 @@ where
         match dial(&addr, dial_timeout) {
             Ok(s) => {
                 let _ = s.set_nodelay(true);
+                if let Some(ka) = keepalive {
+                    apply_tcp_keepalive(&s, ka);
+                }
                 if let Some(t) = active_io_timeout {
                     let _ = s.set_read_timeout(Some(t));
                     let _ = s.set_write_timeout(Some(t));
@@ -124,6 +129,7 @@ fn connect_addrs<I>(
     addrs: I,
     connect_timeout: Duration,
     io_timeout: Option<Duration>,
+    keepalive: Option<&TcpKeepalive>,
 ) -> io::Result<Transport>
 where
     I: IntoIterator<Item = SocketAddr>,
@@ -132,6 +138,7 @@ where
         addrs,
         connect_timeout,
         io_timeout,
+        keepalive,
         |addr, timeout| match timeout {
             Some(dur) => TcpStream::connect_timeout(addr, dur),
             None => TcpStream::connect(*addr),
@@ -152,6 +159,7 @@ impl TcpConnector {
             port,
             connect_timeout,
             authority_override: None,
+            tcp_keepalive: None,
         }
     }
 
@@ -162,7 +170,12 @@ impl TcpConnector {
     ) -> io::Result<Transport> {
         let lookup_host = strip_ipv6_brackets(&self.host);
         let addrs = (lookup_host, self.port).to_socket_addrs()?;
-        connect_addrs(addrs, connect_timeout, io_timeout)
+        connect_addrs(
+            addrs,
+            connect_timeout,
+            io_timeout,
+            self.tcp_keepalive.as_ref(),
+        )
     }
 }
 
@@ -202,7 +215,76 @@ pub struct TlsConfig {
     pub client_certificate: Option<PathBuf>,
     pub client_key: Option<PathBuf>,
     pub authority_override: Option<String>,
+    /// `--grpc_tcp_keepalive*`: kernel TCP keep-alive on dialed sockets (`None` leaves the OS
+    /// defaults untouched).
+    pub tcp_keepalive: Option<TcpKeepalive>,
 }
+
+/// TCP keep-alive probe schedule (`SO_KEEPALIVE` + `TCP_KEEPIDLE`/`INTVL`/`CNT`), mirroring
+/// Bazel's `--grpc_tcp_keepalive_time`, `--grpc_tcp_keepalive_interval` and
+/// `--grpc_tcp_keepalive_count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TcpKeepalive {
+    pub time: Duration,
+    pub interval: Duration,
+    pub count: u32,
+}
+
+impl Default for TcpKeepalive {
+    fn default() -> Self {
+        Self {
+            time: Duration::from_secs(60),
+            interval: Duration::from_secs(10),
+            count: 3,
+        }
+    }
+}
+
+/// Enables TCP keep-alive on `s`. Best effort: failures to set individual options are ignored,
+/// as on platforms without the tuning knobs.
+#[cfg(unix)]
+pub fn apply_tcp_keepalive(s: &TcpStream, ka: &TcpKeepalive) {
+    use std::os::fd::AsRawFd;
+    fn set(fd: i32, level: i32, name: i32, val: i32) -> bool {
+        // SAFETY: `val` outlives the call and the length matches its type.
+        unsafe {
+            libc::setsockopt(
+                fd,
+                level,
+                name,
+                &val as *const i32 as *const libc::c_void,
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            ) == 0
+        }
+    }
+    let fd = s.as_raw_fd();
+    let secs = |d: Duration| d.as_secs().clamp(1, i32::MAX as u64) as i32;
+    if !set(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, 1) {
+        return;
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, secs(ka.time));
+    #[cfg(target_vendor = "apple")]
+    set(fd, libc::IPPROTO_TCP, libc::TCP_KEEPALIVE, secs(ka.time));
+    #[cfg(not(any(target_os = "openbsd", target_os = "solaris", target_os = "illumos")))]
+    {
+        set(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPINTVL,
+            secs(ka.interval),
+        );
+        set(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_KEEPCNT,
+            ka.count.clamp(1, i32::MAX as u32) as i32,
+        );
+    }
+}
+
+#[cfg(not(unix))]
+pub fn apply_tcp_keepalive(_s: &TcpStream, _ka: &TcpKeepalive) {}
 
 impl TlsConfig {
     /// Validates TLS certificate and client key paths before connecting.
@@ -699,6 +781,9 @@ impl TlsConnector {
             match attempt {
                 Ok(s) => {
                     let _ = s.set_nodelay(true);
+                    if let Some(ka) = &self.tls.tcp_keepalive {
+                        apply_tcp_keepalive(&s, ka);
+                    }
                     return Ok(RawStream::Tcp(s));
                 }
                 Err(e) => last = e,
@@ -996,7 +1081,43 @@ pub fn memory_pair() -> (Transport, Transport) {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tcp_keepalive_sets_socket_options() {
+        use std::os::fd::AsRawFd;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        apply_tcp_keepalive(
+            &s,
+            &TcpKeepalive {
+                time: Duration::from_secs(41),
+                interval: Duration::from_secs(7),
+                count: 5,
+            },
+        );
+        let get = |level, name| {
+            let mut v: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    level,
+                    name,
+                    &mut v as *mut i32 as *mut libc::c_void,
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0);
+            v
+        };
+        assert_ne!(get(libc::SOL_SOCKET, libc::SO_KEEPALIVE), 0);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPIDLE), 41);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPINTVL), 7);
+        assert_eq!(get(libc::IPPROTO_TCP, libc::TCP_KEEPCNT), 5);
+    }
+
     use super::*;
+    use std::fmt::Write as _;
     use std::net::IpAddr;
 
     // Static Ed25519 test keypairs (seed + corresponding 32-byte public key) so TLS unit tests
@@ -1110,7 +1231,7 @@ mod tests {
             pem.push_str(std::str::from_utf8(chunk).unwrap());
             pem.push('\n');
         }
-        pem.push_str(&format!("-----END {label}-----\n"));
+        let _ = writeln!(pem, "-----END {label}-----");
         pem
     }
 
@@ -1310,6 +1431,7 @@ mod tests {
             [blackhole_addr, live_addr],
             per_addr_timeout,
             Some(Duration::from_millis(500)),
+            None,
             |addr, timeout| {
                 dialed.push((*addr, timeout));
                 if *addr == blackhole_addr {
@@ -1346,6 +1468,7 @@ mod tests {
             [closed_addr, live_addr],
             Duration::from_millis(500),
             Some(Duration::from_millis(500)),
+            None,
             |addr, timeout| {
                 if *addr == closed_addr {
                     Err(io::Error::from(io::ErrorKind::ConnectionRefused))
@@ -1430,9 +1553,8 @@ mod tests {
             unix_proxy: None,
         };
         let start = Instant::now();
-        let err = match conn.connect_with_timeout(Duration::from_millis(250)) {
-            Ok(_) => panic!("expected handshake against hanging server to time out"),
-            Err(e) => e,
+        let Err(err) = conn.connect_with_timeout(Duration::from_millis(250)) else {
+            panic!("expected handshake against hanging server to time out")
         };
         let elapsed = start.elapsed();
         let _ = done_tx.send(());
@@ -1573,6 +1695,7 @@ mod tests {
                 client_certificate: Some(cli_crt_pem.clone()),
                 client_key: Some(cli_key_pem.clone()),
                 authority_override: Some("override.zel.test:8443".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1595,6 +1718,7 @@ mod tests {
                 client_certificate: Some(cli_crt_pem.clone()),
                 client_key: Some(cli_key_pem.clone()),
                 authority_override: None,
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1616,6 +1740,7 @@ mod tests {
                 client_certificate: Some(cli_crt_pem.clone()),
                 client_key: Some(cli_key_pem.clone()),
                 authority_override: Some("wrong-host.example.com".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1646,6 +1771,7 @@ mod tests {
                 client_certificate: Some(cli_crt_pem),
                 client_key: Some(cli_key_pem),
                 authority_override: Some("localhost".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1674,6 +1800,7 @@ mod tests {
                 client_certificate: None,
                 client_key: None,
                 authority_override: Some("localhost".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1722,6 +1849,7 @@ mod tests {
                 client_certificate: None,
                 client_key: None,
                 authority_override: Some("localhost".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -1835,13 +1963,10 @@ mod tests {
                         let wants_write = {
                             let mut c = srv_tls_r.lock().unwrap();
                             let mut slice = &raw[pos..n];
-                            let fed = match c.read_tls(&mut slice) {
-                                Ok(fed) => fed,
-                                Err(_) => {
-                                    drop(c);
-                                    (bridge_tr.shutdown)();
-                                    return;
-                                }
+                            let Ok(fed) = c.read_tls(&mut slice) else {
+                                drop(c);
+                                (bridge_tr.shutdown)();
+                                return;
                             };
                             pos += fed;
                             if c.process_new_packets().is_err() {
@@ -1940,6 +2065,7 @@ mod tests {
                 client_certificate: None,
                 client_key: None,
                 authority_override: Some("localhost".into()),
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };
@@ -2076,6 +2202,7 @@ mod tests {
                 client_certificate: None,
                 client_key: None,
                 authority_override: None,
+                tcp_keepalive: None,
             },
             unix_proxy: Some(sock_path.to_string_lossy().into_owned()),
         };
@@ -2166,6 +2293,7 @@ mod tests {
                 client_certificate: None,
                 client_key: None,
                 authority_override: None,
+                tcp_keepalive: None,
             },
             unix_proxy: None,
         };

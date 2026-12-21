@@ -22,6 +22,7 @@ use crate::target_env::{
     target_location, visibility_group_labels, AttrEntry, TInfo, TargetEnv,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use zel_cmdline::Label;
 use zel_packages::attr::{AttrType, AttrValue, SelectPart};
 use zel_packages::Target;
@@ -35,14 +36,18 @@ pub enum OrderOutput {
     Full,
 }
 
-impl OrderOutput {
-    pub fn parse(s: &str) -> Option<Self> {
+impl OrderOutput {}
+
+impl std::str::FromStr for OrderOutput {
+    type Err = zel_util::invalid_value::InvalidValue;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s {
-            "no" => Some(Self::No),
-            "deps" => Some(Self::Deps),
-            "auto" => Some(Self::Auto),
-            "full" => Some(Self::Full),
-            _ => None,
+            "no" => Ok(Self::No),
+            "deps" => Ok(Self::Deps),
+            "auto" => Ok(Self::Auto),
+            "full" => Ok(Self::Full),
+            _ => Err(zel_util::invalid_value::InvalidValue),
         }
     }
 }
@@ -104,6 +109,74 @@ impl LabelPrinter {
     pub fn package(&self, l: &Label) -> String {
         format!("{}//{}", self.repo(l.repository().name()), l.package_name())
     }
+}
+
+/// Receives output as it is produced (`StreamedFormatter` writing to the client while the
+/// result is still being formatted).
+pub type StreamSink = Box<dyn FnMut(&[u8])>;
+
+thread_local! {
+    static STREAM_SINK: std::cell::RefCell<Option<StreamSink>> = const { std::cell::RefCell::new(None) };
+    static STREAM_ENABLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Installs (or clears) the sink that streaming-capable formatters flush to. Streaming only
+/// happens while a [`StreamGuard`] is alive, so only commands that print straight to the client
+/// (and not to `--output_file` or a wrapper) opt in.
+pub fn set_stream_sink(sink: Option<StreamSink>) {
+    STREAM_SINK.with(|s| *s.borrow_mut() = sink);
+}
+
+/// Enables streaming for the current thread until dropped.
+pub struct StreamGuard(bool);
+
+impl StreamGuard {
+    pub fn enable() -> StreamGuard {
+        StreamGuard(STREAM_ENABLED.with(|e| e.replace(true)))
+    }
+}
+
+impl Drop for StreamGuard {
+    fn drop(&mut self) {
+        STREAM_ENABLED.with(|e| e.set(self.0));
+    }
+}
+
+/// Chunk size at which a streaming formatter hands accumulated output to the sink.
+const STREAM_CHUNK: usize = 4096;
+
+/// `--order_output=no` streams results as they are formatted: flushes `out` to the sink once it
+/// is large enough. A no-op unless streaming is enabled, a sink is installed and the order is
+/// `no` (ordered output needs the whole result first).
+fn maybe_stream(opts: &FormatOpts, out: &mut String) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out.as_bytes());
+            out.clear();
+        }
+    });
+}
+
+/// [`maybe_stream`] for formatters that accumulate bytes (length-delimited protos).
+fn maybe_stream_bytes(opts: &FormatOpts, out: &mut Vec<u8>) {
+    if opts.order != OrderOutput::No
+        || out.len() < STREAM_CHUNK
+        || !STREAM_ENABLED.with(std::cell::Cell::get)
+    {
+        return;
+    }
+    STREAM_SINK.with(|s| {
+        if let Some(sink) = s.borrow_mut().as_mut() {
+            sink(out);
+            out.clear();
+        }
+    });
 }
 
 thread_local! {
@@ -379,31 +452,34 @@ pub fn format_targets(
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
                 if opts.output == "label_kind" {
-                    let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                    let info = env.info(&n.label)?;
                     out.push_str(&kind_of(&info, opts));
                     out.push(' ');
                 }
                 out.push_str(&lp(&n.label));
                 out.push_str(lt);
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
         "location" => {
             let mut out = String::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                let info = env.info(&n.label)?;
                 let loc = if let Some(ref_pkg) = env.fake_load_targets.borrow().get(&n.label) {
                     crate::target_env::fake_load_target_location(ref_pkg, opts.relative_locations)
                 } else {
                     target_location(&info, opts.relative_locations)
                 };
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "{}: {} {}{}",
                     loc,
                     info.target.target_kind(),
                     lp(&n.label),
                     lt
-                ));
+                );
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
@@ -412,7 +488,11 @@ pub fn format_targets(
             for n in nodes {
                 {
                     let id = lp_pkg(&n.label);
-                    set.insert(id.strip_prefix("//").map(|s| s.to_string()).unwrap_or(id));
+                    set.insert(
+                        id.strip_prefix("//")
+                            .map(std::string::ToString::to_string)
+                            .unwrap_or(id),
+                    );
                 }
             }
             let mut out = String::new();
@@ -426,16 +506,18 @@ pub fn format_targets(
             let mut out = String::new();
             let mut printed: BTreeSet<Label> = BTreeSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                maybe_stream(opts, &mut out);
+                let info = env.info(&n.label)?;
                 if let Target::PackageGroup { label, packages } = &info.target {
                     if !printed.insert(label.clone()) {
                         continue;
                     }
-                    out.push_str(&format!("# {}{lt}", target_location(&info, false)));
-                    out.push_str(&format!(
+                    let _ = write!(out, "# {}{lt}", target_location(&info, false));
+                    let _ = write!(
+                        out,
                         "package_group({lt}  name = {},{lt}",
                         starlark_quote(label.name())
-                    ));
+                    );
                     let pk: Vec<String> = if opts.package_group_build_output {
                         contained_packages(
                             &info,
@@ -447,16 +529,17 @@ pub fn format_targets(
                     };
                     if !pk.is_empty() {
                         if opts.package_group_build_output {
-                            out.push_str(&format!("  packages = [{lt}"));
+                            let _ = write!(out, "  packages = [{lt}");
                             for p in pk {
-                                out.push_str(&format!("    {},{lt}", starlark_quote(&p)));
+                                let _ = write!(out, "    {},{lt}", starlark_quote(&p));
                             }
-                            out.push_str(&format!("  ],{lt}"));
+                            let _ = write!(out, "  ],{lt}");
                         } else {
-                            out.push_str(&format!(
+                            let _ = write!(
+                                out,
                                 "  packages = {},{lt}",
                                 repr_list(&pk, |p| starlark_quote(p))
-                            ));
+                            );
                         }
                     }
                     let inc = info
@@ -467,22 +550,23 @@ pub fn format_targets(
                         .unwrap_or_default();
                     if !inc.is_empty() {
                         if opts.package_group_build_output {
-                            out.push_str(&format!("  includes = [{lt}"));
+                            let _ = write!(out, "  includes = [{lt}");
                             for i in inc {
-                                out.push_str(&format!("    {},{lt}", starlark_quote(&lp(&i))));
+                                let _ = write!(out, "    {},{lt}", starlark_quote(&lp(&i)));
                             }
-                            out.push_str(&format!("  ],{lt}"));
+                            let _ = write!(out, "  ],{lt}");
                         } else {
-                            out.push_str(&format!(
+                            let _ = write!(
+                                out,
                                 "  includes = {},{lt}",
                                 repr_list(&inc, |i| starlark_quote(&lp(i)))
-                            ));
+                            );
                         }
                     }
                     if opts.package_group_build_output {
-                        out.push_str(&format!("){lt}{lt}"));
+                        let _ = write!(out, "){lt}{lt}");
                     } else {
-                        out.push_str(&format!("){lt}"));
+                        let _ = write!(out, "){lt}");
                     }
                     continue;
                 }
@@ -514,7 +598,7 @@ pub fn format_targets(
             let mut qr = Msg::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 qr.rmsg(1, "target", tp);
             }
@@ -524,9 +608,10 @@ pub fn format_targets(
             let mut out = Vec::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.extend(tp.encode_delimited());
+                maybe_stream_bytes(opts, &mut out);
             }
             Ok(out)
         }
@@ -534,10 +619,11 @@ pub fn format_targets(
             let mut out = String::new();
             let mut seen_rule_classes = std::collections::HashSet::new();
             for n in order_nodes(env, nodes, opts, top_somepath) {
-                let info = env.info(&n.label).map_err(|e| e.to_string())?;
+                let info = env.info(&n.label)?;
                 let tp = try_target_proto_ex(env, &info, opts, false, &mut seen_rule_classes)?;
                 out.push_str(&tp.to_json_compact());
                 out.push('\n');
+                maybe_stream(opts, &mut out);
             }
             Ok(out.into_bytes())
         }
@@ -558,7 +644,7 @@ pub fn starlark_quote(s: &str) -> String {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32))
+                let _ = write!(out, "\\x{:02x}", c as u32);
             }
             c => out.push(c),
         }
@@ -581,7 +667,7 @@ pub fn repr_value(v: &AttrValue) -> String {
         AttrValue::Bool(b) => if *b { "True" } else { "False" }.to_string(),
         AttrValue::Tristate(t) => t.to_string(),
         AttrValue::StrList(l) => repr_list(l, |s| starlark_quote(s)),
-        AttrValue::IntList(l) => repr_list(l, |i| i.to_string()),
+        AttrValue::IntList(l) => repr_list(l, std::string::ToString::to_string),
         AttrValue::StrDict(d) => format!(
             "{{{}}}",
             d.iter()
@@ -690,11 +776,12 @@ fn build_rule(info: &TInfo, rule: &zel_packages::RuleInstance, lt: &str) -> Stri
         }
         let shown = public_attr_name(&a.name);
         if a.value.is_select() {
-            out.push_str(&format!(
+            let _ = write!(
+                out,
                 "  {} = {},{lt}",
                 shown,
                 reconstruct_select(select_parts(&a.value))
-            ));
+            );
             continue;
         }
         if !a.explicit {
@@ -704,9 +791,9 @@ fn build_rule(info: &TInfo, rule: &zel_packages::RuleInstance, lt: &str) -> Stri
         if vals.len() != 1 {
             continue;
         }
-        out.push_str(&format!("  {} = {},{lt}", shown, repr_value(&vals[0])));
+        let _ = write!(out, "  {} = {},{lt}", shown, repr_value(&vals[0]));
     }
-    out.push_str(&format!("){lt}"));
+    let _ = write!(out, "){lt}");
     // Call stack comments.
     let (_, inst_frames) = instantiation_stack(rule);
     append_stack(
@@ -910,7 +997,7 @@ fn rank_output(env: &TargetEnv<'_>, nodes: &[Node], opts: &FormatOpts, min: bool
     }
     let mut out = String::new();
     for (r, l) in items {
-        out.push_str(&format!("{r} {}{lt}", lp(&l)));
+        let _ = write!(out, "{r} {}{lt}", lp(&l));
     }
     out
 }
@@ -1050,20 +1137,21 @@ pub fn write_dot(
     if !factored {
         let order = g.topological_order(if sort { Some(cmp) } else { None });
         for i in order {
-            out.push_str(&format!("  \"{}\"{lt}", label(&g.nodes[i])));
+            let _ = write!(out, "  \"{}\"{lt}", label(&g.nodes[i]));
             let mut succ = g.succ[i].clone();
             if sort {
                 succ.sort_by(|&a, &b| cmp(&g.nodes[a], &g.nodes[b]));
             }
             for j in succ {
-                out.push_str(&format!(
+                let _ = write!(
+                    out,
                     "  \"{}\" -> \"{}\"{lt}",
                     label(&g.nodes[i]),
                     label(&g.nodes[j])
-                ));
+                );
                 let l = cond_fn(&[i], &[j]);
                 if !l.is_empty() {
-                    out.push_str(&format!("  [label=\"{l}\"];{lt}"));
+                    let _ = write!(out, "  [label=\"{l}\"];{lt}");
                 }
             }
         }
@@ -1168,10 +1256,8 @@ pub fn write_dot(
                     if max != -1
                         && (buf.encode_utf16().count() + s.encode_utf16().count()) as i64 > actual
                     {
-                        buf.push_str(&format!(
-                            "...and {} more items",
-                            sorted_classes[c].len() - count
-                        ));
+                        let _ =
+                            write!(buf, "...and {} more items", sorted_classes[c].len() - count);
                         break;
                     }
                 }
@@ -1210,19 +1296,19 @@ pub fn write_dot(
         }
         post.reverse();
         for c in post {
-            out.push_str(&format!("  \"{}\"{lt}", label_of(c)));
+            let _ = write!(out, "  \"{}\"{lt}", label_of(c));
             let mut succ = csucc[c].clone();
             succ.sort_unstable();
             for d in succ {
-                out.push_str(&format!("  \"{}\" -> \"{}\"{lt}", label_of(c), label_of(d)));
+                let _ = write!(out, "  \"{}\" -> \"{}\"{lt}", label_of(c), label_of(d));
                 let l = cond_fn(&sorted_classes[c], &sorted_classes[d]);
                 if !l.is_empty() {
-                    out.push_str(&format!("  [label=\"{l}\"];{lt}"));
+                    let _ = write!(out, "  [label=\"{l}\"];{lt}");
                 }
             }
         }
     }
-    out.push_str(&format!("}}{lt}"));
+    let _ = write!(out, "}}{lt}");
     out
 }
 
@@ -1266,7 +1352,7 @@ fn xml_escape_attr(s: &str) -> String {
             '\r' => out.push_str("&#13;"),
             '\t' => out.push_str("&#9;"),
             c if (c as u32) < 0x20 || matches!(c as u32, 0x7f..=0x84 | 0x86..=0x9f) => {
-                out.push_str(&format!("&#{};", c as u32));
+                let _ = write!(out, "&#{};", c as u32);
             }
             c => out.push(c),
         }
@@ -1280,7 +1366,7 @@ fn xml_write(el: &XmlEl, depth: usize, out: &mut String) {
     out.push('<');
     out.push_str(&el.name);
     for (k, v) in &el.attrs {
-        out.push_str(&format!(" {k}=\"{}\"", xml_escape_attr(v)));
+        let _ = write!(out, " {k}=\"{}\"", xml_escape_attr(v));
     }
     if el.children.is_empty() {
         out.push_str("/>\n");
@@ -1289,7 +1375,7 @@ fn xml_write(el: &XmlEl, depth: usize, out: &mut String) {
         for c in &el.children {
             xml_write(c, depth + 1, out);
         }
-        out.push_str(&format!("{pad}</{}>\n", el.name));
+        let _ = writeln!(out, "{pad}</{}>", el.name);
     }
 }
 
@@ -1348,7 +1434,9 @@ fn xml_value_element(e: &AttrEntry, values: &[AttrValue]) -> XmlEl {
             for v in values {
                 let items: Vec<String> = match v {
                     AttrValue::StrList(l) => l.clone(),
-                    AttrValue::IntList(l) => l.iter().map(|i| i.to_string()).collect(),
+                    AttrValue::IntList(l) => {
+                        l.iter().map(std::string::ToString::to_string).collect()
+                    }
                     AttrValue::LabelList(l) | AttrValue::OutputList(l) => {
                         l.iter().map(lp).collect()
                     }
@@ -1429,7 +1517,7 @@ fn xml_output(
 ) -> Result<String, String> {
     let mut root = XmlEl::new("query").attr("version", "2");
     for n in order_nodes(env, nodes, opts, false) {
-        let info = env.info(&n.label).map_err(|e| e.to_string())?;
+        let info = env.info(&n.label)?;
         let mut el = match &info.target {
             Target::Rule(r) => {
                 let class = r.rule_class.clone();
@@ -1477,7 +1565,7 @@ fn xml_output(
                             }
                             le.children.push(ex);
                             le.children.push(lt_);
-                            le.set("name", a.name.clone());
+                            le.set("name", a.name);
                             el.children.push(le);
                             continue;
                         }
@@ -1485,7 +1573,7 @@ fn xml_output(
                         if a.null_default && ve.name == "string" {
                             ve.attrs.remove("value");
                         }
-                        ve.set("name", a.name.clone());
+                        ve.set("name", a.name);
                         el.children.push(ve);
                     }
                 }
@@ -2307,7 +2395,7 @@ pub fn try_target_proto_ex(
                     };
                     let msg = attribute_proto_with_aspect(&asp_entry, v.as_ref(), None, src_opt);
                     if seen_asp_attr_bytes.insert(msg.encode()) {
-                        asp_msgs.push((asp_entry.name.clone(), msg));
+                        asp_msgs.push((asp_entry.name, msg));
                     }
                 }
                 asp_msgs.sort_by(|a, b| a.0.cmp(&b.0));
