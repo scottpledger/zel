@@ -1632,7 +1632,10 @@ impl Downloader {
         // `--experimental_remote_downloader` is set; `file:` URLs never use it, and it falls back
         // to the HTTP downloader on failure only with `--experimental_remote_downloader_local_fallback`.
         if let Some(rd) = &self.remote_downloader {
-            if !urls.iter().any(|u| u.starts_with("file:")) {
+            if !urls
+                .iter()
+                .any(|u| u.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:")))
+            {
                 match self.remote_download(rd.as_ref(), &urls, req, checksum.as_ref(), &context) {
                     Ok(data) => {
                         if req.output.is_dir() {
@@ -3110,6 +3113,10 @@ mod tests {
         };
         dl.download(&req(vec![file_url(&d.join("src.txt"))], d.join("o/f.txt")))
             .unwrap();
+        assert!(rd.seen.lock().unwrap().is_empty());
+        // URL schemes are case-insensitive.
+        let upper = file_url(&d.join("src.txt")).replacen("file:", "FILE:", 1);
+        dl.download(&req(vec![upper], d.join("o/h.txt"))).unwrap();
         assert!(rd.seen.lock().unwrap().is_empty());
 
         let mut r = req(vec!["http://127.0.0.1:1/x".into()], d.join("o/g.txt"));

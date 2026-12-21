@@ -43,6 +43,22 @@ pub trait RemoteDownloader: Send + Sync + std::fmt::Debug {
     fn sends_credentials(&self) -> bool;
 }
 
+/// Stands in for a remote downloader whose options could not be parsed: every download fails.
+#[derive(Debug)]
+struct MisconfiguredDownloader(String);
+
+impl RemoteDownloader for MisconfiguredDownloader {
+    fn download(&self, _fetch: &RemoteFetch) -> Result<Vec<u8>, String> {
+        Err(self.0.clone())
+    }
+    fn falls_back_locally(&self) -> bool {
+        false
+    }
+    fn sends_credentials(&self) -> bool {
+        false
+    }
+}
+
 pub type Factory = fn(&ParsedCommandOptions) -> Result<Option<Arc<dyn RemoteDownloader>>, String>;
 
 static FACTORY: OnceLock<Factory> = OnceLock::new();
@@ -63,7 +79,12 @@ pub(crate) fn configure(output_base: &Path, parsed: &ParsedCommandOptions) {
         .get_str("experimental_remote_downloader")
         .is_some_and(|s| !s.is_empty());
     let downloader = match (enabled, FACTORY.get()) {
-        (true, Some(f)) => f(parsed).ok().flatten(),
+        // A bad remote option must fail downloads rather than silently disable the remote
+        // downloader.
+        (true, Some(f)) => match f(parsed) {
+            Ok(d) => d,
+            Err(e) => Some(Arc::new(MisconfiguredDownloader(e)) as Arc<dyn RemoteDownloader>),
+        },
         _ => None,
     };
     if let Ok(mut m) = registry().lock() {
@@ -80,4 +101,27 @@ pub(crate) fn configure(output_base: &Path, parsed: &ParsedCommandOptions) {
 
 pub fn get(output_base: &Path) -> Option<Arc<dyn RemoteDownloader>> {
     registry().lock().ok()?.get(output_base).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_misconfigured_downloader_fails_downloads() {
+        let d = MisconfiguredDownloader("bad --remote_downloader_header".into());
+        let fetch = RemoteFetch {
+            urls: vec!["http://x/y".into()],
+            headers: Default::default(),
+            url_credentials: Default::default(),
+            checksum_sri: None,
+            canonical_id: String::new(),
+            context: String::new(),
+        };
+        assert_eq!(
+            d.download(&fetch).unwrap_err(),
+            "bad --remote_downloader_header"
+        );
+        assert!(!d.falls_back_locally());
+    }
 }
