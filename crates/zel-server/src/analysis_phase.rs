@@ -1015,6 +1015,8 @@ impl BlazeRuntime {
         }
         let roots = &transformed_roots;
 
+        // Drop any trace left over from an earlier command in this process.
+        let _ = zel_rules::toolchain::take_toolchain_resolution_info();
         let acfg = match self.analysis_config(parsed, loader) {
             Ok(a) => a,
             Err(e)
@@ -2585,6 +2587,10 @@ impl BlazeRuntime {
 /// Prints an analysis error as `ERROR: <message>`; messages of several lines keep their
 /// continuation lines unprefixed like Bazel's event output.
 pub(crate) fn report_analysis_error(stderr: &mut Vec<u8>, e: &str) {
+    // A failed analysis still prints the `--toolchain_resolution_debug` trace gathered so far.
+    for m in zel_rules::toolchain::take_toolchain_resolution_info() {
+        writeln_bytes(stderr, &format!("INFO: {m}"));
+    }
     for (i, line) in e.lines().enumerate() {
         if i == 0 && !line.starts_with("ERROR:") {
             writeln_bytes(stderr, &format!("ERROR: {line}"));

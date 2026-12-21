@@ -410,13 +410,17 @@ pub(crate) fn resolve_ctx_toolchains(
         resolver,
         acfg,
     )?;
-    if toolchain::debug_toolchain_resolution(
-        acfg,
-        &resolved_requests
-            .iter()
-            .map(|r| &r.toolchain_type)
-            .collect::<Vec<_>>(),
-    ) || toolchain::debug_toolchain_resolution(acfg, &[owner])
+    // `ToolchainResolutionFunction`: debug when the target or any requested toolchain type matches
+    // `--toolchain_resolution_debug`. Lookups with no toolchain types only name an execution
+    // platform and never go through toolchain resolution.
+    if !resolved_requests.is_empty()
+        && (toolchain::debug_toolchain_resolution(
+            acfg,
+            &type_aliases
+                .iter()
+                .map(|(requested, _, _)| requested)
+                .collect::<Vec<_>>(),
+        ) || toolchain::debug_toolchain_resolution(acfg, &[owner]))
     {
         let platform_label = |ct: &ConfiguredTarget| match ct.providers.get("PlatformInfo") {
             Some(Value::ProviderInstance { fields, .. }) => match fields.get("label") {
