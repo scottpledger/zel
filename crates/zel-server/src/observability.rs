@@ -3910,7 +3910,6 @@ fn resolve_bep_file_path(raw: &str, working_dir: Option<&str>) -> String {
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn only_runners_that_execute_here_report_the_local_host() {
         for local in ["local", "worker", "linux-sandbox", "processwrapper-sandbox"] {
@@ -3927,6 +3926,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     #[test]
     fn exec_log_dir_walk_terminates_on_symlink_cycles() {
         let root = std::env::temp_dir().join(format!("zel-dirwalk-{}", std::process::id()));
