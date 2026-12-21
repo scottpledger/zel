@@ -883,7 +883,17 @@ impl ActionListener for ActionObserver {
                 exit_code: r.exit_code,
                 total_time_ms: Some(r.wall_time_ms as i64),
                 action_digest: r.spawn_digest.clone(),
-                executor_hostname: r.executor_hostname.clone().unwrap_or_default(),
+                // Remote runners report their worker; local runners (`LocalSpawnRunner`, the
+                // sandboxed runners) report this machine's short host name.
+                executor_hostname: match &r.executor_hostname {
+                    Some(h) => h.clone(),
+                    None if !r.cache_hit
+                        && !r.runner.as_deref().is_some_and(|n| n.starts_with("remote")) =>
+                    {
+                        zel_exec::layout::hostname()
+                    }
+                    None => String::new(),
+                },
             });
         }
     }
